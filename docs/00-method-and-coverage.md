@@ -35,3 +35,34 @@ This documentation set was produced by one Muse workflow run with maximum fan-ou
 ## Honest status
 
 The run status is **partial**, not complete. The critic found entire workflow families with no owning slice (see `docs/03-completeness-critic.md` and `docs/04-unresolved-gaps.md`): the `hermes update` pipeline, kanban dispatch and worker lifecycle, the LSP service, goals and loops, bot fan-out coordination, the `session_rules` package, eval harnesses, the bootstrap installer product, and live voice and wake-word. Several slices also admit deep bodies they catalogued by name rather than line-reading. The next research pass should assign owners to those families before the Rust design is frozen.
+
+## Second and third passes
+
+Two further workflow passes closed the first-pass gaps. Pass two ran 16 agents: 9 gap families (update pipeline, kanban, LSP, goals/loops, bots fan-out, session_rules, evals, bootstrap installer, live voice) plus 7 deep-body slices line-reading bodies the first pass only catalogued, a critic, and 2 syntheses. Pass three ran 8 remainder agents (discord, slack, telegram adapters, acp_adapter, pm package, tui_gateway, gateway core/api_server, desktop/shared), a critic, and 2 syntheses. All passes were read-only with the same evidence rules.
+
+| # | Slice | Report characters |
+|---|---|---|
+| 17 | `gap-update-pipeline` | 8,796 |
+| 18 | `gap-kanban` | 6,119 |
+| 19 | `gap-lsp-service` | 5,423 |
+| 20 | `gap-goals-loops` | 12,446 |
+| 21 | `gap-bots-fanout` | 14,061 |
+| 22 | `gap-session-rules` | 18,973 |
+| 23 | `gap-evals` | 8,043 |
+| 24 | `gap-bootstrap-installer` | 9,703 |
+| 25 | `gap-live-voice` | 11,616 |
+| 26 | `deep-agent-recovery` | 1,863 |
+| 27 | `deep-providers-aux` | 21,256 |
+| 28 | `deep-gateway-platforms` | 5,048 |
+| 29 | `deep-browser-media` | 14,238 |
+| 30 | `deep-mcp-security` | 2,302 |
+| 31 | `deep-skills-config-sessions` | 21,255 |
+| 32 | `deep-tests-ci-observability` | 14,784 |
+| 33 | `deep-discord-adapter` | 7,785 |
+| 34 | `deep-slack-adapter` | 19,673 |
+| 35 | `deep-telegram-adapter` | 1,632 |
+| 36 | `deep-acp-adapter` | 15,003 |
+| 37 | `deep-pm-package` | 8,808 |
+| 38 | `deep-tui-gateway` | 8,526 |
+| 39 | `deep-gateway-core-api` | 17,684 |
+| 40 | `deep-desktop-shared` | 9,918 |

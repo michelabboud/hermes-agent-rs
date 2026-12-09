@@ -78,3 +78,31 @@ Logging queue single-writer profile routing rotation fallback CLH; Emitter drop-
 
 just setup/test/check/js-install; CI detect 17 lanes required v2; Linux slices per-file subprocess WAL assert durations; OS mac/win/arm markers; Lint ruff/ty-gate ratchet guards oxlint tsrs hadolint; Rust installer cargo --lib only; Catalog ...
 
+## Supplements: passes two and three
+
+Gap-family, deep-body, and remainder slice reports behind the catalogue supplements:
+
+- [gap-update-pipeline](slices/17-gap-update-pipeline.md)
+- [gap-kanban](slices/18-gap-kanban.md)
+- [gap-lsp-service](slices/19-gap-lsp-service.md)
+- [gap-goals-loops](slices/20-gap-goals-loops.md)
+- [gap-bots-fanout](slices/21-gap-bots-fanout.md)
+- [gap-session-rules](slices/22-gap-session-rules.md)
+- [gap-evals](slices/23-gap-evals.md)
+- [gap-bootstrap-installer](slices/24-gap-bootstrap-installer.md)
+- [gap-live-voice](slices/25-gap-live-voice.md)
+- [deep-agent-recovery](slices/26-deep-agent-recovery.md)
+- [deep-providers-aux](slices/27-deep-providers-aux.md)
+- [deep-gateway-platforms](slices/28-deep-gateway-platforms.md)
+- [deep-browser-media](slices/29-deep-browser-media.md)
+- [deep-mcp-security](slices/30-deep-mcp-security.md)
+- [deep-skills-config-sessions](slices/31-deep-skills-config-sessions.md)
+- [deep-tests-ci-observability](slices/32-deep-tests-ci-observability.md)
+- [deep-discord-adapter](slices/33-deep-discord-adapter.md)
+- [deep-slack-adapter](slices/34-deep-slack-adapter.md)
+- [deep-telegram-adapter](slices/35-deep-telegram-adapter.md)
+- [deep-acp-adapter](slices/36-deep-acp-adapter.md)
+- [deep-pm-package](slices/37-deep-pm-package.md)
+- [deep-tui-gateway](slices/38-deep-tui-gateway.md)
+- [deep-gateway-core-api](slices/39-deep-gateway-core-api.md)
+- [deep-desktop-shared](slices/40-deep-desktop-shared.md)

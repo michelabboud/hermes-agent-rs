@@ -33,3 +33,11 @@ Falsified: concrete gaps exist, so complete=false. Largest missing workflow owne
 - Docs-vs-impl audit sampled browser docs and model_tools shim only; the claimed 440-page docs tree was not systematically diffed against implementations.
 - 21 plugin platform adapter bodies (matrix/signal/email/sms/teams/line/etc.) and other slice-admitted unread bodies were not opened; gap assessment for those mirrors the slices' own admissions.
 - No code executed and no tests run (read-only); cited-line spot checks limited to ~10 anchors, so other inline citations in notes remain unverified.
+
+## Addendum: second-pass critic
+
+Handoff index read in full (2 pages); compact evidence notes used as prior-result bodies, individual 32 part files not all re-read verbatim - named as gap. Falsification spot-checks that HELD (not gaps): hermes_cli/update_cmd.py is 1984 lines; bootstrap lib.rs 254 lines; agent/turn_overflow.py:239 byte-scored 413; agent/lsp/edit_check.py:45 WRITE_BUDGET 0.08; hermes_cli/kanban_db.py:311/316 exit codes 75/78; test_update count 158, cron count 218, compression count 107 all wc-verified. Every slice self-reports complete=false with test-body sampling; combined with missed discord/slack/telegram adapters, unowned acp_adapter/pm/tui_gateway/api_server surfaces, and five undesignated canonical owners above, V1 closure is not established. No files written; no secret values printed.
+
+## Addendum: third-pass critic
+
+Critic verdict: complete=false. Production-body gaps (desktop renderer/main.ts remainder, pm cli/downloader/worker, telegram mixins, webhook family, ui-tui/web/terminal_backends/speech/persistence-authority) and admitted test sampling in all eight slices block complete=true. Seven owner questions answered in evidence/unresolved: five designatable (pricing, stores, compression layers, credential pool, approval; prompt caching designatable only as explicit 4-way split), GoalState/GoalGate dual copies remain unreconciled.
