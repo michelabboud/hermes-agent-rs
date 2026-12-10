@@ -1,0 +1,3302 @@
+//! Messaging channels + DM pairing dashboard APIs (fan-out package P4).
+//!
+//! Mirrors the Python `web_routers/messaging.py`,
+//! `web_routers/messaging_relay.py` shapes (see
+//! `~/projects/hermes-agent/web/src/lib/api-messaging.ts` and
+//! `api-whatsapp.ts`) over this profile's own files only:
+//! - `.env` presence decides `configured` (never another profile's env,
+//!   never the daemon process env);
+//! - `config.yaml` `platforms.<id>.enabled` / `home_channel` decides
+//!   enablement, mirroring Python `_platform_enablement`;
+//! - runtime `state` comes from [`crate::state::RuntimeState`]'s own
+//!   platform map (the Rust gateway's verdict), falling back to
+//!   `pending_restart` / `gateway_stopped` like Python;
+//! - DM pairing uses the Python `gateway/pairing.py` store layout and
+//!   fields under `<home>/platforms/pairing/`
+//!   (`{platform}-pending.json`, `{platform}-approved.json`,
+//!   `_rate_limits.json`), written atomically (temp + rename, 0600);
+//! - Telegram onboarding performs the pure token-validation step the
+//!   Python QR flow replaces with a setup-service pairing: `getMe`
+//!   against the Bot API (base URL injectable for tests, 5 s timeout);
+//! - WhatsApp onboarding reports an already-linked Baileys session
+//!   (`creds.json`) exactly like Python; the QR pairing subprocess
+//!   itself is not spawned by the Rust daemon (structured error).
+//!
+//! The platform registry below is the static catalog of the adapters
+//! that exist in this workspace: the fourteen `hermes-platforms`
+//! adapters plus `hermes-telegram` / `hermes-discord` /
+//! `hermes-slack` / `hermes-matrix` and WhatsApp (Baileys). Required
+//! env vars are each adapter's `from_env` contract as read in its
+//! crate source.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path as AxPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
+
+type ApiResult<T> = Result<T, Response>;
+
+fn err(status: StatusCode, detail: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "detail": detail.into(), "error": "api_error" })),
+    )
+        .into_response()
+}
+
+fn bad(detail: impl Into<String>) -> Response {
+    err(StatusCode::BAD_REQUEST, detail)
+}
+
+fn not_found(detail: impl Into<String>) -> Response {
+    err(StatusCode::NOT_FOUND, detail)
+}
+
+fn server_err(detail: impl Into<String>) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, detail)
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+// ---- local profile file helpers (own home only) ---------------------------
+
+fn env_path_of(home: &Path) -> PathBuf {
+    home.join(".env")
+}
+
+fn config_path_of(home: &Path) -> PathBuf {
+    home.join("config.yaml")
+}
+
+/// Read the profile's own `.env` (same parsing as `dashboard_api`).
+fn read_env_file(home: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(env_path_of(home)) else {
+        return out;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_start_matches("export ").trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut value = value.trim().to_owned();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = value[1..value.len() - 1].to_owned();
+        }
+        out.insert(key.to_owned(), value);
+    }
+    out
+}
+
+/// Atomically replace `path` with `bytes` (temp file + fsync + rename).
+fn atomic_write(path: &Path, bytes: &[u8]) -> ApiResult<()> {
+    atomic_write_mode(path, bytes, None)
+}
+
+fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> ApiResult<()> {
+    use std::io::Write as _;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))
+}
+
+fn write_env_file(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
+    let mut text = String::new();
+    for (key, value) in values {
+        text.push_str(&format!("{key}={value}\n"));
+    }
+    atomic_write(&env_path_of(home), text.as_bytes())
+}
+
+/// Raw profile config as a JSON object (missing file = empty object).
+fn read_config_object(home: &Path) -> ApiResult<Map<String, Value>> {
+    match std::fs::read_to_string(config_path_of(home)) {
+        Ok(text) if !text.trim().is_empty() => {
+            match hermes_yaml::parse_yaml_to_value(&text)
+                .map_err(|e| server_err(format!("config.yaml parse: {e}")))?
+            {
+                Value::Object(map) => Ok(map),
+                _ => Ok(Map::new()),
+            }
+        }
+        Ok(_) => Ok(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(server_err(format!("config.yaml read: {e}"))),
+    }
+}
+
+fn write_config_object(home: &Path, map: &Map<String, Value>) -> ApiResult<()> {
+    let yaml_text = hermes_yaml::emit_yaml(&Value::Object(map.clone()))
+        .map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
+    atomic_write(&config_path_of(home), yaml_text.as_bytes())
+}
+
+/// Set `platforms.<id>.enabled` in the profile's own `config.yaml`.
+fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiResult<()> {
+    let mut config = read_config_object(home)?;
+    let platforms = config
+        .entry("platforms".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !platforms.is_object() {
+        *platforms = Value::Object(Map::new());
+    }
+    let entry = platforms
+        .as_object_mut()
+        .expect("platforms just ensured object")
+        .entry(platform_id.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    entry
+        .as_object_mut()
+        .expect("platform entry just ensured object")
+        .insert("enabled".to_owned(), json!(enabled));
+    write_config_object(home, &config)
+}
+
+fn platform_config(config: &Map<String, Value>, platform_id: &str) -> Map<String, Value> {
+    match config
+        .get("platforms")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get(platform_id))
+    {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    }
+}
+
+// ---- platform registry (static catalog of this workspace's adapters) -----
+
+/// One env var declared by a platform card. `password` mirrors the
+/// Python card metadata (`is_password`); allowlists are detected by
+/// the `_ALLOWED...` suffix rule, as in Python `_ALLOWLIST_KEY_RE`.
+struct EnvVarDef {
+    key: &'static str,
+    description: &'static str,
+    prompt: &'static str,
+    password: bool,
+    advanced: bool,
+}
+
+struct PlatformDef {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    docs_url: &'static str,
+    required_env: &'static [&'static str],
+    env_vars: &'static [EnvVarDef],
+}
+
+const fn ev(
+    key: &'static str,
+    description: &'static str,
+    prompt: &'static str,
+    password: bool,
+) -> EnvVarDef {
+    EnvVarDef {
+        key,
+        description,
+        prompt,
+        password,
+        advanced: false,
+    }
+}
+
+const fn ev_adv(key: &'static str, description: &'static str, prompt: &'static str) -> EnvVarDef {
+    EnvVarDef {
+        key,
+        description,
+        prompt,
+        password: false,
+        advanced: true,
+    }
+}
+
+/// Registry order follows Python `_PLATFORM_ORDER` first, then the
+/// remaining adapters alphabetically (Python's fallback sort).
+static PLATFORMS: &[PlatformDef] = &[
+    PlatformDef {
+        id: "telegram",
+        name: "Telegram",
+        description: "Telegram bot via the Bot API (long polling).",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/telegram/",
+        required_env: &["TELEGRAM_BOT_TOKEN"],
+        env_vars: &[
+            ev(
+                "TELEGRAM_BOT_TOKEN",
+                "Telegram bot token from BotFather",
+                "Bot token",
+                true,
+            ),
+            ev(
+                "TELEGRAM_ALLOWED_USERS",
+                "Comma-separated Telegram user IDs allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+            ev(
+                "TELEGRAM_ALLOW_ALL_USERS",
+                "Allow any Telegram user to use the bot",
+                "Allow all users",
+                false,
+            ),
+            ev_adv(
+                "TELEGRAM_HOME_CHANNEL",
+                "Telegram chat ID for proactive messages",
+                "Home channel",
+            ),
+            ev_adv(
+                "TELEGRAM_HOME_CHANNEL_NAME",
+                "Display name for the Telegram home channel",
+                "Home channel name",
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "discord",
+        name: "Discord",
+        description: "Discord bot over the gateway websocket and REST API.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/discord/",
+        required_env: &["DISCORD_BOT_TOKEN"],
+        env_vars: &[
+            ev("DISCORD_BOT_TOKEN", "Discord bot token", "Bot token", true),
+            ev(
+                "DISCORD_ALLOWED_USERS",
+                "Comma-separated Discord user IDs allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+            ev(
+                "DISCORD_ALLOW_ALL_USERS",
+                "Allow any Discord user to use the bot",
+                "Allow all users",
+                false,
+            ),
+            ev_adv(
+                "DISCORD_HOME_CHANNEL",
+                "Discord channel ID for proactive messages",
+                "Home channel",
+            ),
+            ev_adv(
+                "DISCORD_HOME_CHANNEL_NAME",
+                "Display name for the Discord home channel",
+                "Home channel name",
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "slack",
+        name: "Slack",
+        description: "Slack bot over Socket Mode.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/slack/",
+        required_env: &["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+        env_vars: &[
+            ev(
+                "SLACK_BOT_TOKEN",
+                "Slack bot token (xoxb-...)",
+                "Bot token",
+                true,
+            ),
+            ev(
+                "SLACK_APP_TOKEN",
+                "Slack app-level token (xapp-...)",
+                "App token",
+                true,
+            ),
+            ev(
+                "SLACK_ALLOWED_USERS",
+                "Comma-separated Slack user IDs allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+            ev(
+                "SLACK_ALLOW_ALL_USERS",
+                "Allow any Slack user to use the bot",
+                "Allow all users",
+                false,
+            ),
+            ev_adv(
+                "SLACK_HOME_CHANNEL",
+                "Slack channel ID for proactive messages",
+                "Home channel",
+            ),
+            ev_adv(
+                "SLACK_HOME_CHANNEL_NAME",
+                "Display name for the Slack home channel",
+                "Home channel name",
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "mattermost",
+        name: "Mattermost",
+        description: "Mattermost bot via the REST API.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/mattermost/",
+        required_env: &["MATTERMOST_URL", "MATTERMOST_TOKEN"],
+        env_vars: &[
+            ev(
+                "MATTERMOST_URL",
+                "Mattermost server base URL",
+                "Server URL",
+                false,
+            ),
+            ev(
+                "MATTERMOST_TOKEN",
+                "Mattermost bot token",
+                "Bot token",
+                true,
+            ),
+            ev(
+                "MATTERMOST_ALLOWED_USERS",
+                "Comma-separated Mattermost user IDs allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "matrix",
+        name: "Matrix",
+        description: "Matrix bot over the Client-Server API.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/matrix/",
+        required_env: &["MATRIX_HOMESERVER", "MATRIX_ACCESS_TOKEN"],
+        env_vars: &[
+            ev(
+                "MATRIX_HOMESERVER",
+                "Matrix homeserver URL",
+                "Homeserver URL",
+                false,
+            ),
+            ev(
+                "MATRIX_HOMESERVER_URL",
+                "Matrix homeserver URL (alias)",
+                "Homeserver URL",
+                false,
+            ),
+            ev(
+                "MATRIX_ACCESS_TOKEN",
+                "Matrix access token",
+                "Access token",
+                true,
+            ),
+            ev(
+                "MATRIX_PASSWORD",
+                "Matrix account password",
+                "Password",
+                true,
+            ),
+            ev(
+                "MATRIX_USER_ID",
+                "Matrix user ID (@bot:server)",
+                "User ID",
+                false,
+            ),
+            ev(
+                "MATRIX_ALLOWED_USERS",
+                "Comma-separated Matrix user IDs allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+            ev_adv(
+                "MATRIX_ALLOWED_ROOMS",
+                "Comma-separated Matrix room IDs allowed beyond DMs",
+                "Allowed rooms",
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "whatsapp",
+        name: "WhatsApp",
+        description: "WhatsApp via the Baileys bridge (linked-device session).",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/whatsapp/",
+        required_env: &[],
+        env_vars: &[
+            ev_adv(
+                "WHATSAPP_ENABLED",
+                "Enable the WhatsApp gateway adapter",
+                "Enable WhatsApp",
+            ),
+            ev_adv(
+                "WHATSAPP_MODE",
+                "WhatsApp bridge mode (bot or self-chat)",
+                "WhatsApp mode",
+            ),
+            ev_adv(
+                "WHATSAPP_DM_POLICY",
+                "How WhatsApp direct messages are authorized",
+                "WhatsApp DM policy",
+            ),
+            ev(
+                "WHATSAPP_ALLOWED_USERS",
+                "Comma-separated WhatsApp users allowed to use the bot",
+                "Allowed WhatsApp users",
+                false,
+            ),
+            ev(
+                "WHATSAPP_ALLOW_ALL_USERS",
+                "Allow any WhatsApp user to use the bot",
+                "Allow all users",
+                false,
+            ),
+            ev_adv(
+                "WHATSAPP_HOME_CHANNEL",
+                "WhatsApp chat ID for proactive messages",
+                "Home channel",
+            ),
+            ev_adv(
+                "WHATSAPP_HOME_CHANNEL_NAME",
+                "Display name for the WhatsApp home channel",
+                "Home channel name",
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "signal",
+        name: "Signal",
+        description: "Signal via the signal-cli REST bridge.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/signal/",
+        required_env: &["SIGNAL_HTTP_URL", "SIGNAL_ACCOUNT"],
+        env_vars: &[
+            ev(
+                "SIGNAL_HTTP_URL",
+                "signal-cli REST API base URL, e.g. http://127.0.0.1:8080",
+                "Signal bridge URL",
+                false,
+            ),
+            ev(
+                "SIGNAL_SIDECAR_URL",
+                "signal-cli REST API base URL (sidecar alias)",
+                "Signal sidecar URL",
+                false,
+            ),
+            ev(
+                "SIGNAL_ACCOUNT",
+                "Signal account phone number registered with the bridge",
+                "Signal account",
+                false,
+            ),
+            ev(
+                "SIGNAL_ALLOWED_USERS",
+                "Comma-separated Signal users allowed to use the bot",
+                "Allowed Signal users",
+                false,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "bluebubbles",
+        name: "BlueBubbles",
+        description: "iMessage via a BlueBubbles server.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/bluebubbles/",
+        required_env: &["BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_PASSWORD"],
+        env_vars: &[
+            ev(
+                "BLUEBUBBLES_SERVER_URL",
+                "BlueBubbles server base URL",
+                "Server URL",
+                false,
+            ),
+            ev(
+                "BLUEBUBBLES_PASSWORD",
+                "BlueBubbles server password",
+                "Server password",
+                true,
+            ),
+            ev(
+                "BLUEBUBBLES_ALLOWED_USERS",
+                "Comma-separated iMessage users allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "email",
+        name: "Email",
+        description: "Email gateway over IMAP/SMTP.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/email/",
+        required_env: &["EMAIL_ADDRESS"],
+        env_vars: &[
+            ev(
+                "EMAIL_ADDRESS",
+                "Email address to send and receive from",
+                "Email address",
+                false,
+            ),
+            ev(
+                "EMAIL_PASSWORD",
+                "Email account password or app password",
+                "Email password",
+                true,
+            ),
+            ev(
+                "EMAIL_IMAP_HOST",
+                "IMAP server host (e.g. imap.gmail.com)",
+                "IMAP host",
+                false,
+            ),
+            ev(
+                "EMAIL_SMTP_HOST",
+                "SMTP server host (e.g. smtp.gmail.com)",
+                "SMTP host",
+                false,
+            ),
+            ev(
+                "EMAIL_ALLOWED_USERS",
+                "Comma-separated email senders allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "sms",
+        name: "SMS",
+        description: "SMS via Twilio.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/sms/",
+        required_env: &[
+            "TWILIO_ACCOUNT_SID",
+            "TWILIO_AUTH_TOKEN",
+            "TWILIO_PHONE_NUMBER",
+        ],
+        env_vars: &[
+            ev(
+                "TWILIO_ACCOUNT_SID",
+                "Twilio Account SID",
+                "Twilio Account SID",
+                false,
+            ),
+            ev(
+                "TWILIO_AUTH_TOKEN",
+                "Twilio Auth Token",
+                "Twilio Auth Token",
+                true,
+            ),
+            ev(
+                "TWILIO_PHONE_NUMBER",
+                "Twilio sending phone number",
+                "Phone number",
+                false,
+            ),
+            ev(
+                "SMS_ALLOWED_USERS",
+                "Comma-separated phone numbers allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "a2a",
+        name: "A2A",
+        description: "Agent-to-agent (A2A) local adapter; no credentials required.",
+        docs_url: "",
+        required_env: &[],
+        env_vars: &[
+            ev_adv(
+                "A2A_PUBLIC_URL",
+                "Public base URL advertised on A2A agent cards",
+                "Public URL",
+            ),
+            ev_adv(
+                "A2A_AGENT_NAME",
+                "Agent display name for A2A cards",
+                "Agent name",
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "buzz",
+        name: "Buzz",
+        description: "Buzz (Nostr) via the buzz CLI; no credentials required.",
+        docs_url: "",
+        required_env: &[],
+        env_vars: &[
+            ev_adv("BUZZ_CLI_PATH", "Path to the buzz CLI binary", "CLI path"),
+            ev_adv(
+                "BUZZ_SELF_PUBKEY",
+                "Own Buzz public key (echo suppression)",
+                "Self pubkey",
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "irc",
+        name: "IRC",
+        description: "IRC via a plain IRC connection.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/irc/",
+        required_env: &["IRC_SERVER", "IRC_CHANNEL"],
+        env_vars: &[
+            ev("IRC_SERVER", "IRC server hostname", "IRC server", false),
+            ev("IRC_NICKNAME", "Bot nickname on IRC", "Nickname", false),
+            ev(
+                "IRC_CHANNEL",
+                "Default IRC channel (#name)",
+                "Channel",
+                false,
+            ),
+            ev_adv("IRC_PORT", "IRC server port from config/env", "IRC port"),
+        ],
+    },
+    PlatformDef {
+        id: "line",
+        name: "LINE",
+        description: "LINE Messaging API bot.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/line/",
+        required_env: &["LINE_CHANNEL_ACCESS_TOKEN"],
+        env_vars: &[
+            ev(
+                "LINE_CHANNEL_ACCESS_TOKEN",
+                "LINE channel access token",
+                "Channel access token",
+                true,
+            ),
+            ev(
+                "LINE_CHANNEL_SECRET",
+                "LINE channel secret (webhook signature)",
+                "Channel secret",
+                true,
+            ),
+            ev(
+                "LINE_ALLOWED_USERS",
+                "Comma-separated LINE users allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "ntfy",
+        name: "ntfy",
+        description: "ntfy push notifications (subscribe topic).",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/ntfy/",
+        required_env: &["NTFY_TOPIC"],
+        env_vars: &[
+            ev(
+                "NTFY_SERVER_URL",
+                "ntfy server base URL",
+                "Server URL",
+                false,
+            ),
+            ev(
+                "NTFY_TOPIC",
+                "Subscribe topic (also the default publish topic)",
+                "Topic",
+                false,
+            ),
+            ev(
+                "NTFY_PUBLISH_TOPIC",
+                "Publish topic override",
+                "Publish topic",
+                false,
+            ),
+            ev(
+                "NTFY_TOKEN",
+                "ntfy access token (Bearer or user:pass)",
+                "Token",
+                true,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "photon",
+        name: "Photon",
+        description: "Photon (iMessage) via the spectrum-ts sidecar.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/photon/",
+        required_env: &["PHOTON_SIDECAR_URL"],
+        env_vars: &[
+            ev(
+                "PHOTON_SIDECAR_URL",
+                "Photon sidecar base URL",
+                "Sidecar URL",
+                false,
+            ),
+            ev(
+                "PHOTON_SIDECAR_TOKEN",
+                "Shared sidecar token",
+                "Sidecar token",
+                true,
+            ),
+            ev(
+                "PHOTON_ALLOWED_USERS",
+                "Comma-separated iMessage users allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "raft",
+        name: "Raft",
+        description: "Raft bridge adapter (shared bridge token).",
+        docs_url: "",
+        required_env: &["RAFT_BRIDGE_TOKEN"],
+        env_vars: &[
+            ev(
+                "RAFT_BRIDGE_TOKEN",
+                "Shared Raft bridge token",
+                "Bridge token",
+                true,
+            ),
+            ev_adv(
+                "RAFT_RUNTIME_SESSION",
+                "Runtime session id used as the wake chat id",
+                "Runtime session",
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "simplex",
+        name: "SimpleX",
+        description: "SimpleX Chat via the simplex daemon websocket.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/simplex/",
+        required_env: &["SIMPLEX_WS_URL"],
+        env_vars: &[
+            ev(
+                "SIMPLEX_WS_URL",
+                "SimpleX daemon websocket URL",
+                "Daemon URL",
+                false,
+            ),
+            ev(
+                "SIMPLEX_GROUP_ALLOWED",
+                "Comma-separated SimpleX groups allowed (\"*\" = all)",
+                "Allowed groups",
+                false,
+            ),
+        ],
+    },
+    PlatformDef {
+        id: "teams",
+        name: "Microsoft Teams",
+        description: "Microsoft Teams via the Bot Framework.",
+        docs_url: "https://hermes-agent.nousresearch.com/docs/user-guide/messaging/teams/",
+        required_env: &["TEAMS_CLIENT_ID", "TEAMS_CLIENT_SECRET", "TEAMS_TENANT_ID"],
+        env_vars: &[
+            ev("TEAMS_CLIENT_ID", "Azure app id", "Client ID", false),
+            ev(
+                "TEAMS_CLIENT_SECRET",
+                "Azure app secret",
+                "Client secret",
+                true,
+            ),
+            ev("TEAMS_TENANT_ID", "Azure tenant id", "Tenant ID", false),
+            ev_adv(
+                "TEAMS_SERVICE_URL",
+                "Bot Framework service URL override",
+                "Service URL",
+            ),
+            ev(
+                "TEAMS_ALLOWED_USERS",
+                "Comma-separated Teams users allowed to use the bot",
+                "Allowed users",
+                false,
+            ),
+        ],
+    },
+];
+
+fn platform_def(id: &str) -> Option<&'static PlatformDef> {
+    PLATFORMS.iter().find(|p| p.id == id)
+}
+
+/// Python `_ALLOWLIST_KEY_RE = _ALLOWED(?:_[A-Z]+)?$` equivalent.
+fn is_allowlist_key(key: &str) -> bool {
+    let Some(idx) = key.rfind("_ALLOWED") else {
+        return false;
+    };
+    let rest = &key[idx + "_ALLOWED".len()..];
+    rest.is_empty()
+        || (rest.starts_with('_')
+            && rest[1..]
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c == '_'))
+}
+
+fn env_is_set(env: &BTreeMap<String, String>, key: &str) -> bool {
+    env.get(key).is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Python `redacted_credential_preview`: null when unset, else the
+/// display-only `«redacted:...»` sentinel (mask via hermes-security,
+/// the same mask the dashboard env page uses).
+fn redacted_preview(value: &str) -> Value {
+    if value.trim().is_empty() {
+        Value::Null
+    } else {
+        json!(format!("«redacted:{}»", hermes_security::mask_token(value)))
+    }
+}
+
+/// True for values that are redacted previews, never real credentials
+/// (Python `is_redacted_credential_preview` shapes).
+fn is_redacted_preview(value: &str) -> bool {
+    let v = value.trim();
+    v == "***"
+        || v.starts_with("[REDACTED")
+        || v.starts_with("«redacted:")
+        || (v.len() >= 11
+            && v.as_bytes().get(4) == Some(&b'.')
+            && v.as_bytes().get(5) == Some(&b'.')
+            && v.as_bytes().get(6) == Some(&b'.')
+            && v.as_bytes().get(7) == Some(&b'.'))
+}
+
+fn truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes"
+    )
+}
+
+/// One SPA-shaped platform payload (Python `_messaging_platform_payload`).
+fn platform_payload(
+    state: &DashboardState,
+    def: &PlatformDef,
+    env: &BTreeMap<String, String>,
+    config: &Map<String, Value>,
+) -> Value {
+    let plat_cfg = platform_config(config, def.id);
+    let explicit_enabled = plat_cfg.get("enabled").and_then(Value::as_bool);
+    // Alias groups the adapters accept interchangeably (matrix
+    // homeserver env names; signal sidecar URL env names).
+    let required_set = match def.id {
+        "matrix" => {
+            (env_is_set(env, "MATRIX_HOMESERVER") || env_is_set(env, "MATRIX_HOMESERVER_URL"))
+                && env_is_set(env, "MATRIX_ACCESS_TOKEN")
+        }
+        "signal" => {
+            (env_is_set(env, "SIGNAL_HTTP_URL") || env_is_set(env, "SIGNAL_SIDECAR_URL"))
+                && env_is_set(env, "SIGNAL_ACCOUNT")
+        }
+        _ => def.required_env.iter().all(|k| env_is_set(env, k)),
+    };
+    // Token-free platforms (required empty): WhatsApp is flag-enabled
+    // via WHATSAPP_ENABLED; local CLI/agent adapters (buzz, a2a) need
+    // no credentials. Credential platforms follow Python: setup writes
+    // credentials without a platforms entry, so configured implies
+    // enabled unless explicitly disabled.
+    let (enabled, configured) = if def.id == "whatsapp" {
+        let flag = env.get("WHATSAPP_ENABLED").is_some_and(|v| truthy(v));
+        let enabled = explicit_enabled.unwrap_or(flag);
+        (enabled, enabled)
+    } else if def.required_env.is_empty() {
+        (explicit_enabled.unwrap_or(true), true)
+    } else {
+        let configured = required_set;
+        let enabled = explicit_enabled.unwrap_or(false) || configured;
+        (enabled && explicit_enabled != Some(false), configured)
+    };
+    let home_channel = plat_cfg
+        .get("home_channel")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let gateway_running = matches!(
+        state.gateway_state().as_str(),
+        crate::state::STATE_RUNNING | crate::state::STATE_DRAINING
+    );
+    let runtime_state = state.platforms().get(def.id).cloned();
+    let platform_state: String = if !enabled {
+        "disabled".to_owned()
+    } else if !configured {
+        "not_configured".to_owned()
+    } else if let Some(rs) = runtime_state.clone() {
+        rs
+    } else if gateway_running {
+        "pending_restart".to_owned()
+    } else {
+        "gateway_stopped".to_owned()
+    };
+    let env_vars: Vec<Value> = def
+        .env_vars
+        .iter()
+        .map(|var| {
+            let value = env.get(var.key).cloned().unwrap_or_default();
+            let is_list = !var.password && is_allowlist_key(var.key);
+            json!({
+                "key": var.key,
+                "required": def.required_env.contains(&var.key),
+                "is_set": env_is_set(env, var.key),
+                "redacted_value": redacted_preview(&value),
+                "value": if is_list { json!(value) } else { Value::Null },
+                "description": var.description,
+                "prompt": var.prompt,
+                "help": "",
+                "url": Value::Null,
+                "is_password": var.password,
+                "is_list": is_list,
+                "advanced": var.advanced,
+            })
+        })
+        .collect();
+    let mut payload = json!({
+        "id": def.id,
+        "name": def.name,
+        "description": def.description,
+        "docs_url": def.docs_url,
+        "enabled": enabled,
+        "configured": configured,
+        "gateway_running": gateway_running,
+        "state": platform_state,
+        "error_code": Value::Null,
+        "error_message": Value::Null,
+        "updated_at": Value::Null,
+        "home_channel": home_channel,
+        "env_vars": env_vars,
+        "disabled_by_relay": false,
+        "relay_fronted": false,
+        "relay_exclusive": false,
+        "ingress_url": Value::Null,
+    });
+    if def.id == "whatsapp" {
+        let mode = env.get("WHATSAPP_MODE").cloned().unwrap_or_default();
+        payload["whatsapp_setup"] = json!({
+            "mode": if mode == "bot" || mode == "self-chat" { mode } else { String::new() },
+            "allowed_users_set": env_is_set(env, "WHATSAPP_ALLOWED_USERS"),
+            "home_channel_set": !home_channel_is_null(&payload),
+        });
+    }
+    payload
+}
+
+fn home_channel_is_null(payload: &Value) -> bool {
+    payload.get("home_channel").is_none_or(|v| v.is_null())
+}
+
+fn all_platform_payloads(state: &DashboardState, home: &Path) -> ApiResult<Vec<Value>> {
+    let env = read_env_file(home);
+    let config = read_config_object(home)?;
+    Ok(PLATFORMS
+        .iter()
+        .map(|def| platform_payload(state, def, &env, &config))
+        .collect())
+}
+
+/// Stat-cheap digest of what the platforms list shows (Python
+/// `platform_list_signature`: gateway_state.json + config.yaml +
+/// installed-platform stamp; here also `.env` and the platforms dir
+/// listing, since credential presence moves the list in Rust).
+fn signature_of(home: &Path) -> String {
+    fn stamp(path: &Path) -> String {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("{}:{}:{}", path.display(), mtime, meta.len())
+            }
+            Err(_) => format!("{}:missing", path.display()),
+        }
+    }
+    let mut parts = vec![
+        stamp(&home.join("gateway_state.json")),
+        stamp(&config_path_of(home)),
+        stamp(&env_path_of(home)),
+    ];
+    if let Ok(entries) = std::fs::read_dir(home.join("platforms")) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        parts.push(format!("platforms:{}", names.join(",")));
+    }
+    let digest = Sha256::digest(parts.join("|").as_bytes());
+    digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()[..16]
+        .to_owned()
+}
+
+fn resolve_home(state: &DashboardState, uri: &axum::http::Uri) -> ApiResult<PathBuf> {
+    let query = parse_query(uri.query().unwrap_or(""));
+    profile_home(state, query.profile.as_deref())
+}
+
+pub async fn get_messaging_platforms(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let platforms = match all_platform_payloads(&state, &home) {
+        Ok(rows) => rows,
+        Err(e) => return e,
+    };
+    Json(json!({
+        "signature": signature_of(&home),
+        "env_path": env_path_of(&home).display().to_string(),
+        "gateway_start_command": "hermes gateway start",
+        "platforms": platforms,
+        "available": [],
+    }))
+    .into_response()
+}
+
+/// `GET /api/messaging/platforms/signature` (SPA polls this) and its
+/// `/api/messaging/signature` alias: the list digest plus the webhook
+/// signature schemes this daemon can verify (Python exposes no verify
+/// route; the schemes mirror `gateway/platforms/webhook.py`).
+pub async fn get_messaging_signature(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let sample_body = "hello";
+    let sample_signature = format!(
+        "sha256={}",
+        hmac_sha256_hex(b"test-secret", sample_body.as_bytes())
+    );
+    Json(json!({
+        "signature": signature_of(&home),
+        "schemes": signature_schemes(),
+        "verify": {
+            "method": "POST",
+            "path": "/api/messaging/signature/verify",
+            "schemes": ["github", "linear", "generic", "gitlab", "standard"],
+        },
+        "sample": {
+            "scheme": "github",
+            "secret": "test-secret",
+            "body": sample_body,
+            "signature": sample_signature,
+        },
+    }))
+    .into_response()
+}
+
+fn signature_schemes() -> Value {
+    json!([
+        {"scheme": "github", "header": "X-Hub-Signature-256", "algorithm": "sha256=<hex HMAC-SHA256(secret, body)>"},
+        {"scheme": "linear", "header": "linear-signature", "algorithm": "<hex HMAC-SHA256(secret, body)>"},
+        {"scheme": "generic", "header": "X-Webhook-Signature-V2", "algorithm": "<hex HMAC-SHA256(secret, \"<timestamp>.<body>\")> with X-Webhook-Timestamp"},
+        {"scheme": "gitlab", "header": "X-Gitlab-Token", "algorithm": "<constant-time equality with the configured secret>"},
+        {"scheme": "standard", "header": "webhook-signature", "algorithm": "v1,<base64 HMAC-SHA256(secret, \"<id>.<timestamp>.<body>\")> (Svix/Standard Webhooks)"},
+        {"scheme": "v1", "header": "X-Webhook-Signature", "algorithm": "legacy body-only HMAC; always rejected (replayable), as in Python"},
+    ])
+}
+
+/// `GET /api/messaging/catalog`: catalog metadata for every platform
+/// (name, description, required env vars) with live configured state.
+/// Superset of the task minimum; the SPA's catalog-install POST is
+/// listed as unresolved (no Python catalog-plugin installer in Rust).
+pub async fn get_messaging_catalog(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let env = read_env_file(home.as_path());
+    let config = match read_config_object(&home) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let platforms: Vec<Value> = PLATFORMS
+        .iter()
+        .map(|def| {
+            let mut row = platform_payload(&state, def, &env, &config);
+            row["required_env"] = json!(def.required_env);
+            row
+        })
+        .collect();
+    Json(json!({
+        "env_path": env_path_of(&home).display().to_string(),
+        "platforms": platforms,
+    }))
+    .into_response()
+}
+
+// ---- webhook signature verification ---------------------------------------
+
+fn hmac_sha256(secret: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
+    mac.update(data);
+    Some(mac.finalize().into_bytes().to_vec())
+}
+
+fn hmac_sha256_hex(secret: &[u8], data: &[u8]) -> String {
+    hmac_sha256(secret, data)
+        .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect())
+        .unwrap_or_default()
+}
+
+fn hmac_sha256_b64(secret: &[u8], data: &[u8]) -> String {
+    use base64::Engine as _;
+    hmac_sha256(secret, data)
+        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+        .unwrap_or_default()
+}
+
+/// Length-independent-ish equality (no early exit on content).
+fn secrets_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn body_str_field(body: &Value, key: &str) -> Option<String> {
+    body.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
+}
+
+/// `POST /api/messaging/signature/verify` — verify a webhook signature
+/// against a secret for one of the Python webhook families:
+/// `{"scheme","secret","body","signature","timestamp"?,"msg_id"?}` →
+/// `{"ok":true,"scheme":...,"valid":bool}`. The `v1` body-only family
+/// is always invalid, mirroring Python's replay rejection.
+pub async fn verify_messaging_signature(Json(body): Json<Value>) -> Response {
+    let Some(scheme) = body_str_field(&body, "scheme").filter(|s| !s.is_empty()) else {
+        return bad("missing scheme");
+    };
+    let Some(secret) = body_str_field(&body, "secret") else {
+        return bad("missing secret");
+    };
+    let Some(signature) = body_str_field(&body, "signature") else {
+        return bad("missing signature");
+    };
+    let payload = body_str_field(&body, "body").unwrap_or_default();
+    let valid = match scheme.as_str() {
+        "github" => secrets_eq(
+            &signature,
+            &format!(
+                "sha256={}",
+                hmac_sha256_hex(secret.as_bytes(), payload.as_bytes())
+            ),
+        ),
+        "linear" => secrets_eq(
+            &signature,
+            &hmac_sha256_hex(secret.as_bytes(), payload.as_bytes()),
+        ),
+        "generic" | "v2" => {
+            let Some(ts) = body_str_field(&body, "timestamp").filter(|s| !s.is_empty()) else {
+                return bad("generic scheme requires timestamp");
+            };
+            let signed = format!("{ts}.{payload}");
+            secrets_eq(
+                &signature,
+                &hmac_sha256_hex(secret.as_bytes(), signed.as_bytes()),
+            )
+        }
+        "gitlab" => secrets_eq(&signature, &secret),
+        "standard" | "svix" => {
+            let (Some(msg_id), Some(ts)) = (
+                body_str_field(&body, "msg_id").filter(|s| !s.is_empty()),
+                body_str_field(&body, "timestamp").filter(|s| !s.is_empty()),
+            ) else {
+                return bad("standard scheme requires msg_id and timestamp");
+            };
+            let signed = format!("{msg_id}.{ts}.{payload}");
+            let expected = hmac_sha256_b64(secret.as_bytes(), signed.as_bytes());
+            signature.split_whitespace().any(|part| {
+                let candidate = part.strip_prefix("v1,").unwrap_or(part);
+                secrets_eq(candidate, &expected)
+            })
+        }
+        "v1" => false,
+        other => {
+            return bad(format!("unknown signature scheme: {other}"));
+        }
+    };
+    Json(json!({ "ok": true, "scheme": scheme, "valid": valid })).into_response()
+}
+
+// ---- platform update + test ------------------------------------------------
+
+/// `PUT /api/messaging/platforms/{id}` (SPA `updateMessagingPlatform`):
+/// writes only catalog env keys to the profile's own `.env` and the
+/// `enabled` flag to its own `config.yaml`. Hot-apply to a running
+/// gateway is not available in the Rust daemon, so `live.applied`
+/// stays false honestly.
+pub async fn update_messaging_platform(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(platform_id): AxPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let home = match body_profile_home(&state, &uri, &body) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let Some(def) = platform_def(&platform_id) else {
+        return not_found(format!("Unknown messaging platform: {platform_id}"));
+    };
+    let allowed: Vec<&str> = def.env_vars.iter().map(|v| v.key).collect();
+    let clear_env: Vec<String> = body
+        .get("clear_env")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let env_updates: Vec<(String, String)> = body
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    for key in clear_env.iter().chain(env_updates.iter().map(|(k, _)| k)) {
+        if !allowed.contains(&key.as_str()) {
+            return bad(format!("{key} is not configurable for {}", def.name));
+        }
+    }
+    let mut updates: Vec<(String, String)> = Vec::new();
+    for (key, value) in &env_updates {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_redacted_preview(trimmed) {
+            return bad(
+                "Refusing to save a redacted credential preview; enter the real value or clear the field.",
+            );
+        }
+        updates.push((key.clone(), trimmed.to_owned()));
+    }
+    let mut env = read_env_file(&home);
+    for key in &clear_env {
+        env.remove(key);
+    }
+    for (key, value) in &updates {
+        env.insert(key.clone(), value.clone());
+    }
+    if let Err(e) = write_env_file(&home, &env) {
+        return e;
+    }
+    if let Some(enabled) = body.get("enabled").and_then(Value::as_bool)
+        && let Err(e) = set_platform_enabled(&home, &platform_id, enabled)
+    {
+        return e;
+    }
+    let live_state = all_platform_payloads(&state, &home)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(platform_id.as_str()))
+        .and_then(|row| {
+            row.get("state")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+    Json(json!({
+        "ok": true,
+        "platform": platform_id,
+        "hot_served": false,
+        "live": { "applied": false, "state": live_state },
+    }))
+    .into_response()
+}
+
+fn body_profile_home(
+    state: &DashboardState,
+    uri: &axum::http::Uri,
+    body: &Value,
+) -> ApiResult<PathBuf> {
+    let from_body = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match from_body {
+        Some(name) => profile_home(state, Some(name)),
+        None => resolve_home(state, uri),
+    }
+}
+
+/// `POST /api/messaging/platforms/{id}/test` (SPA
+/// `testMessagingPlatform`): Python's verdict ladder over this
+/// daemon's payload, including the connected-but-deny-all posture.
+pub async fn test_messaging_platform(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(platform_id): AxPath<String>,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let Some(def) = platform_def(&platform_id) else {
+        return not_found(format!("Unknown messaging platform: {platform_id}"));
+    };
+    let env = read_env_file(&home);
+    let config = match read_config_object(&home) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let payload = platform_payload(&state, def, &env, &config);
+    let state_str = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let result = |ok: bool, message: String| {
+        Json(json!({ "ok": ok, "state": state_str.clone(), "message": message })).into_response()
+    };
+    if payload.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return result(
+            false,
+            format!(
+                "{} is disabled. Enable it, then restart the gateway.",
+                def.name
+            ),
+        );
+    }
+    if payload.get("configured").and_then(Value::as_bool) != Some(true) {
+        let missing: Vec<String> = payload
+            .get("env_vars")
+            .and_then(Value::as_array)
+            .map(|vars| {
+                vars.iter()
+                    .filter(|v| {
+                        v.get("required").and_then(Value::as_bool) == Some(true)
+                            && v.get("is_set").and_then(Value::as_bool) != Some(true)
+                    })
+                    .filter_map(|v| v.get("key").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let message = if missing.is_empty() {
+            "Platform setup is incomplete.".to_owned()
+        } else {
+            format!("Missing required setup: {}", missing.join(", "))
+        };
+        return result(false, message);
+    }
+    if state_str != "connected" {
+        return result(
+            false,
+            "Setup looks complete, but the gateway has not reported a connection yet. Restart the gateway."
+                .to_owned(),
+        );
+    }
+    // Connected: surface the deny-all posture when no allowlist,
+    // allow-all flag, or pairing grant authorizes any user.
+    let allowed_env = def
+        .env_vars
+        .iter()
+        .map(|v| v.key)
+        .find(|k| is_allowlist_key(k));
+    if let Some(allowed_key) = allowed_env {
+        let allow_all_key = format!("{}_ALLOW_ALL_USERS", def.id.to_ascii_uppercase());
+        let authorized = env_is_set(&env, allowed_key)
+            || env_is_set(&env, "GATEWAY_ALLOWED_USERS")
+            || env.get(&allow_all_key).is_some_and(|v| truthy(v))
+            || env
+                .get("GATEWAY_ALLOW_ALL_USERS")
+                .is_some_and(|v| truthy(v))
+            || approved_count(&home, &platform_id) > 0;
+        if !authorized {
+            return Json(json!({
+                "ok": true,
+                "state": state_str,
+                "auth_posture": "deny_all",
+                "message": format!(
+                    "{} is connected, but no users are authorized yet — set {}, approve a pairing request, or enable pairing for new users.",
+                    def.name, allowed_key
+                ),
+            }))
+            .into_response();
+        }
+    }
+    result(true, format!("{} is connected.", def.name))
+}
+
+// ---- pairing store (Python gateway/pairing.py layout) ----------------------
+
+/// Python `CODE_TTL_SECONDS`: pending codes live one hour.
+const PAIRING_TTL_SECONDS: u64 = 3600;
+/// Python `MAX_FAILED_ATTEMPTS` before lockout on the code path.
+const PAIRING_MAX_FAILED: i64 = 5;
+/// Python `LOCKOUT_SECONDS`.
+const PAIRING_LOCKOUT_SECONDS: u64 = 3600;
+
+fn pairing_dir(home: &Path) -> PathBuf {
+    home.join("platforms").join("pairing")
+}
+
+fn pairing_pending_path(home: &Path, platform: &str) -> PathBuf {
+    pairing_dir(home).join(format!("{platform}-pending.json"))
+}
+
+fn pairing_approved_path(home: &Path, platform: &str) -> PathBuf {
+    pairing_dir(home).join(format!("{platform}-approved.json"))
+}
+
+fn pairing_limits_path(home: &Path) -> PathBuf {
+    pairing_dir(home).join("_rate_limits.json")
+}
+
+/// Read a JSON object file; missing/malformed/non-object = empty
+/// (Python `_load_json_file` semantics, minus its diagnostics).
+fn read_json_object(path: &Path) -> Map<String, Value> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        },
+        Err(_) => Map::new(),
+    }
+}
+
+fn write_json_object(path: &Path, map: &Map<String, Value>) -> ApiResult<()> {
+    let text = serde_json::to_string_pretty(&Value::Object(map.clone()))
+        .map_err(|e| server_err(format!("pairing json emit: {e}")))?;
+    atomic_write_mode(path, text.as_bytes(), Some(0o600))
+}
+
+fn pairing_platforms(home: &Path, suffix: &str) -> Vec<String> {
+    let tail = format!("-{suffix}.json");
+    let Ok(entries) = std::fs::read_dir(pairing_dir(home)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|name| name.strip_suffix(&tail).map(ToOwned::to_owned))
+        .filter(|p| !p.starts_with('_'))
+        .collect();
+    names.sort();
+    names
+}
+
+fn entry_created_at(entry: &Value) -> Option<f64> {
+    entry.get("created_at").and_then(Value::as_f64)
+}
+
+/// Drop expired/malformed pending entries; returns the live map and
+/// whether it changed (Python `_cleanup_expired`).
+fn cleanup_expired(
+    home: &Path,
+    platform: &str,
+    pending: &Map<String, Value>,
+) -> ApiResult<Map<String, Value>> {
+    let now = now_unix_s() as f64;
+    let mut live = Map::new();
+    for (id, entry) in pending {
+        if let Some(created) = entry_created_at(entry)
+            && now - created <= PAIRING_TTL_SECONDS as f64
+        {
+            live.insert(id.clone(), entry.clone());
+        }
+    }
+    if live.len() != pending.len() {
+        write_json_object(&pairing_pending_path(home, platform), &live)?;
+    }
+    Ok(live)
+}
+
+fn list_pending_rows(home: &Path) -> ApiResult<Vec<Value>> {
+    let mut rows = Vec::new();
+    for platform in pairing_platforms(home, "pending") {
+        let pending = read_json_object(&pairing_pending_path(home, &platform));
+        let live = cleanup_expired(home, &platform, &pending)?;
+        let mut entries: Vec<(&String, &Value)> = live.iter().collect();
+        entries.sort_by(|a, b| {
+            entry_created_at(a.1)
+                .unwrap_or(0.0)
+                .partial_cmp(&entry_created_at(b.1).unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (entry_id, info) in entries {
+            let Some(created) = entry_created_at(info) else {
+                continue;
+            };
+            let modern = info.get("hash").is_some_and(Value::is_string)
+                && info.get("salt").is_some_and(Value::is_string);
+            rows.push(json!({
+                "platform": platform,
+                "request_id": if modern { entry_id.clone() } else { String::new() },
+                "user_id": info.get("user_id").and_then(Value::as_str).unwrap_or(""),
+                "user_name": info.get("user_name").and_then(Value::as_str).unwrap_or(""),
+                "age_minutes": ((now_unix_s() as f64 - created) / 60.0) as i64,
+            }));
+        }
+    }
+    Ok(rows)
+}
+
+fn list_approved_rows(home: &Path) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for platform in pairing_platforms(home, "approved") {
+        let approved = read_json_object(&pairing_approved_path(home, &platform));
+        let mut ids: Vec<&String> = approved.keys().collect();
+        ids.sort();
+        for uid in ids {
+            if let Some(Value::Object(info)) = approved.get(uid) {
+                let mut row = json!({ "platform": platform, "user_id": uid });
+                for (k, v) in info {
+                    row[k] = v.clone();
+                }
+                rows.push(row);
+            } else {
+                rows.push(json!({ "platform": platform, "user_id": uid }));
+            }
+        }
+    }
+    rows
+}
+
+fn approved_count(home: &Path, platform: &str) -> usize {
+    read_json_object(&pairing_approved_path(home, platform)).len()
+}
+
+fn pairing_limits(home: &Path) -> Map<String, Value> {
+    read_json_object(&pairing_limits_path(home))
+}
+
+fn is_locked_out(home: &Path, platform: &str) -> bool {
+    let limits = pairing_limits(home);
+    limits
+        .get(&format!("_lockout:{platform}"))
+        .and_then(Value::as_f64)
+        .is_some_and(|until| (now_unix_s() as f64) < until)
+}
+
+fn record_failed_attempt(home: &Path, platform: &str) -> ApiResult<()> {
+    let mut limits = pairing_limits(home);
+    let key = format!("_failures:{platform}");
+    let fails = limits.get(&key).and_then(Value::as_i64).unwrap_or(0) + 1;
+    if fails >= PAIRING_MAX_FAILED {
+        limits.insert(
+            format!("_lockout:{platform}"),
+            json!((now_unix_s() + PAIRING_LOCKOUT_SECONDS) as f64),
+        );
+        limits.insert(key, json!(0));
+    } else {
+        limits.insert(key, json!(fails));
+    }
+    write_json_object(&pairing_limits_path(home), &limits)
+}
+
+fn reset_failed_attempts(home: &Path, platform: &str) -> ApiResult<()> {
+    let mut limits = pairing_limits(home);
+    let key = format!("_failures:{platform}");
+    if limits
+        .get(&key)
+        .and_then(Value::as_i64)
+        .is_some_and(|n| n != 0)
+    {
+        limits.insert(key, json!(0));
+        write_json_object(&pairing_limits_path(home), &limits)?;
+    }
+    Ok(())
+}
+
+fn looks_like_request_id(value: &str) -> bool {
+    value.len() == 16 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn hash_pairing_code(code: &str, salt: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update(code.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+/// Remove the matched pending entry and approve its user (Python
+/// `_finish_approval` + `_approve_user`, without the allowlist-env
+/// mirror and WhatsApp identity aliasing).
+fn finish_approval(
+    home: &Path,
+    platform: &str,
+    pending: &mut Map<String, Value>,
+    matched_key: &str,
+) -> ApiResult<Option<Value>> {
+    let Some(entry) = pending.remove(matched_key) else {
+        return Ok(None);
+    };
+    write_json_object(&pairing_pending_path(home, platform), pending)?;
+    reset_failed_attempts(home, platform)?;
+    let user_id = entry
+        .get("user_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let user_name = entry
+        .get("user_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut approved = read_json_object(&pairing_approved_path(home, platform));
+    approved.insert(
+        user_id.clone(),
+        json!({ "user_name": user_name, "approved_at": now_unix_s() as f64 }),
+    );
+    write_json_object(&pairing_approved_path(home, platform), &approved)?;
+    Ok(Some(json!({ "user_id": user_id, "user_name": user_name })))
+}
+
+/// `GET /api/pairing?profile=` → `{pending, approved}` (Python shapes).
+pub async fn list_pairing(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let pending = match list_pending_rows(&home) {
+        Ok(rows) => rows,
+        Err(e) => return e,
+    };
+    Json(json!({ "pending": pending, "approved": list_approved_rows(&home) })).into_response()
+}
+
+/// `POST /api/pairing/approve` `{platform, request_id|code, profile?}`.
+pub async fn approve_pairing(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let platform = body_str_field(&body, "platform")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let request_id = body_str_field(&body, "request_id").unwrap_or_default();
+    let code_field = body_str_field(&body, "code").unwrap_or_default();
+    let target = if !request_id.trim().is_empty() {
+        request_id.trim().to_owned()
+    } else {
+        code_field.trim().to_owned()
+    };
+    if platform.is_empty() || target.is_empty() {
+        return bad("platform and request_id or code are required");
+    }
+    let home = match body_profile_home_same(&state, &body) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let by_request_id = !request_id.trim().is_empty() || looks_like_request_id(&target);
+    let pending_raw = read_json_object(&pairing_pending_path(&home, &platform));
+    let mut pending = match cleanup_expired(&home, &platform, &pending_raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let matched: Option<String> = if by_request_id {
+        let wanted = target.to_ascii_lowercase();
+        pending
+            .keys()
+            .find(|id| id.to_ascii_lowercase() == wanted)
+            .cloned()
+    } else {
+        if is_locked_out(&home, &platform) {
+            return err(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Platform '{platform}' is locked out after too many failed approvals."),
+            );
+        }
+        let normalized: String = target
+            .to_ascii_uppercase()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        pending
+            .iter()
+            .find_map(|(entry_id, entry)| {
+                let hash = entry.get("hash").and_then(Value::as_str)?;
+                let salt_hex = entry.get("salt").and_then(Value::as_str)?;
+                let salt = decode_hex(salt_hex)?;
+                let candidate = hash_pairing_code(&normalized, &salt);
+                secrets_eq(&candidate, hash).then(|| entry_id.clone())
+            })
+            .or_else(|| {
+                // Record the failed attempt (may trip the lockout) and
+                // signal the 429-vs-404 verdict below.
+                if record_failed_attempt(&home, &platform).is_ok()
+                    && is_locked_out(&home, &platform)
+                {
+                    return None;
+                }
+                None
+            })
+    };
+    let Some(key) = matched else {
+        if !by_request_id && is_locked_out(&home, &platform) {
+            return err(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Platform '{platform}' is locked out after too many failed approvals."),
+            );
+        }
+        return not_found(format!(
+            "Pairing request or code not found or expired for platform '{platform}'."
+        ));
+    };
+    match finish_approval(&home, &platform, &mut pending, &key) {
+        Ok(Some(user)) => Json(json!({ "ok": true, "user": user })).into_response(),
+        Ok(None) => not_found(format!(
+            "Pairing request or code not found or expired for platform '{platform}'."
+        )),
+        Err(e) => e,
+    }
+}
+
+fn body_profile_home_same(state: &DashboardState, body: &Value) -> ApiResult<PathBuf> {
+    let name = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    profile_home(state, name)
+}
+
+/// `POST /api/pairing/revoke` `{platform, user_id, profile?}`.
+pub async fn revoke_pairing(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let platform = body_str_field(&body, "platform")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let user_id = body_str_field(&body, "user_id").unwrap_or_default();
+    if platform.is_empty() || user_id.trim().is_empty() {
+        return bad("platform and user_id are required");
+    }
+    let user_id = user_id.trim();
+    let home = match body_profile_home_same(&state, &body) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let mut approved = read_json_object(&pairing_approved_path(&home, &platform));
+    if !approved.contains_key(user_id) {
+        return not_found(format!(
+            "User {user_id} not found in approved list for {platform}."
+        ));
+    }
+    // Invalidate the user's pending codes too (Python revoke does).
+    let mut pending = read_json_object(&pairing_pending_path(&home, &platform));
+    let stale: Vec<String> = pending
+        .iter()
+        .filter(|(_, entry)| entry.get("user_id").and_then(Value::as_str) == Some(user_id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &stale {
+        pending.remove(id);
+    }
+    if !stale.is_empty()
+        && let Err(e) = write_json_object(&pairing_pending_path(&home, &platform), &pending)
+    {
+        return e;
+    }
+    approved.remove(user_id);
+    if let Err(e) = write_json_object(&pairing_approved_path(&home, &platform), &approved) {
+        return e;
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// `POST /api/pairing/clear-pending` → `{ok, cleared}` (Python count).
+pub async fn clear_pending_pairing(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+    };
+    let home = match body_profile_home_same(&state, &parsed) {
+        Ok(home)
+            if parsed
+                .get("profile")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.trim().is_empty()) =>
+        {
+            home
+        }
+        Ok(_) => match resolve_home(&state, &uri) {
+            Ok(home) => home,
+            Err(e) => return e,
+        },
+        Err(e) => return e,
+    };
+    let mut cleared = 0usize;
+    for platform in pairing_platforms(&home, "pending") {
+        let pending = read_json_object(&pairing_pending_path(&home, &platform));
+        cleared += pending.len();
+        if let Err(e) = write_json_object(&pairing_pending_path(&home, &platform), &Map::new()) {
+            return e;
+        }
+    }
+    Json(json!({ "ok": true, "cleared": cleared })).into_response()
+}
+
+// ---- shared onboarding helpers ---------------------------------------------
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Random-looking 16-hex-char id (Python `secrets.token_hex(8)` shape).
+/// Reads OS randomness where available; falls back to a hashed
+/// time/pid/counter mix. Used for pairing and onboarding ids only.
+fn random_id() -> String {
+    let mut buf = [0u8; 8];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| {
+            use std::io::Read as _;
+            f.read_exact(&mut buf)
+        })
+        .is_ok();
+    if filled {
+        return buf.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    let counter = ID_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let seed = format!(
+        "{}:{}:{}:{}",
+        now_unix_nanos(),
+        std::process::id(),
+        counter,
+        counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    );
+    let digest = Sha256::digest(seed.as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn save_env_updates(home: &Path, updates: &[(&str, &str)], removes: &[&str]) -> ApiResult<()> {
+    let mut env = read_env_file(home);
+    for key in removes {
+        env.remove(*key);
+    }
+    for (key, value) in updates {
+        env.insert((*key).to_owned(), (*value).to_owned());
+    }
+    write_env_file(home, &env)
+}
+
+const ONBOARDING_TTL_SECONDS: u64 = 600;
+
+// ---- Telegram onboarding -----------------------------------------------------
+//
+// Python's flow mints a pairing at the Nous setup service
+// (`POST /v1/telegram/pairings`) and polls it until the user claims a
+// bot. The Rust equivalent first step required here is the pure
+// token-validation call: when this profile already carries a
+// `TELEGRAM_BOT_TOKEN`, validate it with Bot API `getMe` (5 s timeout,
+// injectable base URL) and carry the pairing locally from there.
+
+const TELEGRAM_SESSION_NOT_FOUND: &str = "Telegram setup session was not found. Start a new setup.";
+const TELEGRAM_DEFAULT_API_BASE: &str = "https://api.telegram.org";
+
+fn telegram_onboarding_path(home: &Path) -> PathBuf {
+    pairing_dir(home).join("telegram-onboarding.json")
+}
+
+fn telegram_records(home: &Path) -> Map<String, Value> {
+    read_json_object(&telegram_onboarding_path(home))
+}
+
+fn prune_telegram_records(home: &Path, records: &mut Map<String, Value>) -> ApiResult<()> {
+    let now = now_unix_s() as f64;
+    records.retain(|_, rec| {
+        rec.get("expires_at_ts")
+            .and_then(Value::as_f64)
+            .is_none_or(|exp| exp > now)
+    });
+    write_json_object(&telegram_onboarding_path(home), records)
+}
+
+fn telegram_ready_payload(record: &Value) -> Value {
+    json!({
+        "status": "ready",
+        "bot_username": record.get("bot_username").cloned().unwrap_or(Value::Null),
+        "owner_user_id": record.get("owner_user_id").cloned().unwrap_or(Value::Null),
+        "expires_at": record.get("expires_at").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// `POST /api/messaging/telegram/onboarding/start` `{bot_name?, profile?}`.
+/// With a token already in this profile's `.env`, validates it via
+/// `getMe` and returns the Python start shape; without one, returns
+/// the structured `not_configured` state (the Python QR pairing
+/// service is listed as unresolved).
+pub async fn start_telegram_onboarding(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let home = match body_profile_home(&state, &uri, &body) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let expires_at_ts = now_unix_s() + ONBOARDING_TTL_SECONDS;
+    let expires_at = iso_from_unix(expires_at_ts);
+    let env = read_env_file(&home);
+    let token = env
+        .get("TELEGRAM_BOT_TOKEN")
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return Json(json!({
+            "pairing_id": "",
+            "suggested_username": "",
+            "deep_link": "",
+            "qr_payload": "",
+            "expires_at": expires_at,
+            "status": "not_configured",
+            "error": "TELEGRAM_BOT_TOKEN is not set in this profile's .env. Add a bot token from BotFather, or use the Telegram QR setup in the Python dashboard.",
+        }))
+        .into_response();
+    }
+    let base = body_str_field(&body, "api_base_url")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("TELEGRAM_BOT_API_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| TELEGRAM_DEFAULT_API_BASE.to_owned());
+    let base = base.trim().trim_end_matches('/');
+    let url = format!("{base}/bot{token}/getMe");
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => return server_err(format!("http client: {e}")),
+    };
+    let response = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "detail": format!("Telegram Bot API getMe failed: {e}"),
+                    "error": "api_error",
+                })),
+            )
+                .into_response();
+        }
+    };
+    let parsed: Value = match response.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "detail": format!("Telegram Bot API returned an invalid response: {e}"),
+                    "error": "api_error",
+                })),
+            )
+                .into_response();
+        }
+    };
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let detail = parsed
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("Telegram Bot API rejected the token in this profile's .env.");
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "detail": detail, "error": "api_error" })),
+        )
+            .into_response();
+    }
+    let username = parsed
+        .get("result")
+        .and_then(|r| r.get("username"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let pairing_id = random_id();
+    let mut records = telegram_records(&home);
+    records.insert(
+        pairing_id.clone(),
+        json!({
+            "bot_token": token,
+            "bot_username": if username.is_empty() { Value::Null } else { json!(username) },
+            "owner_user_id": Value::Null,
+            "expires_at": expires_at,
+            "expires_at_ts": expires_at_ts as f64,
+        }),
+    );
+    if let Err(e) = write_json_object(&telegram_onboarding_path(&home), &records) {
+        return e;
+    }
+    let deep_link = if username.is_empty() {
+        String::new()
+    } else {
+        format!("https://t.me/{username}")
+    };
+    Json(json!({
+        "pairing_id": pairing_id,
+        "suggested_username": username,
+        "deep_link": deep_link.clone(),
+        "qr_payload": deep_link,
+        "expires_at": expires_at,
+        "status": "ready",
+        "bot_username": if username.is_empty() { Value::Null } else { json!(username) },
+    }))
+    .into_response()
+}
+
+/// `GET /api/messaging/telegram/onboarding/{pairing_id}` (Python
+/// `waiting`/`ready` shapes; a validated-token pairing is `ready`).
+pub async fn get_telegram_onboarding_status(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(pairing_id): AxPath<String>,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let mut records = telegram_records(&home);
+    if let Err(e) = prune_telegram_records(&home, &mut records) {
+        return e;
+    }
+    let Some(record) = records.get(&pairing_id) else {
+        return not_found(TELEGRAM_SESSION_NOT_FOUND);
+    };
+    if record
+        .get("bot_token")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty())
+    {
+        return Json(telegram_ready_payload(record)).into_response();
+    }
+    Json(json!({
+        "status": "waiting",
+        "expires_at": record.get("expires_at").cloned().unwrap_or(Value::Null),
+    }))
+    .into_response()
+}
+
+/// `POST /api/messaging/telegram/onboarding/{id}/apply`
+/// `{allowed_user_ids:[...], profile?}`: saves the validated token and
+/// numeric allowlist to this profile's `.env`, enables the platform.
+pub async fn apply_telegram_onboarding(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(pairing_id): AxPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(raw_ids) = body.get("allowed_user_ids").and_then(Value::as_array) else {
+        return bad("allowed_user_ids must be an array");
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for raw in raw_ids {
+        let text = raw.as_str().unwrap_or_default().trim();
+        if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+            return bad("Allowed Telegram user IDs must be numeric.");
+        }
+        if !ids.contains(&text.to_owned()) {
+            ids.push(text.to_owned());
+        }
+    }
+    if ids.is_empty() {
+        return bad("Add at least one allowed Telegram user ID.");
+    }
+    let home = match body_profile_home(&state, &uri, &body) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let mut records = telegram_records(&home);
+    let Some(record) = records.get(&pairing_id).cloned() else {
+        return not_found(TELEGRAM_SESSION_NOT_FOUND);
+    };
+    let bot_token = record
+        .get("bot_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if bot_token.is_empty() {
+        return err(StatusCode::CONFLICT, "Telegram setup is not ready yet.");
+    }
+    let bot_username = record.get("bot_username").cloned().unwrap_or(Value::Null);
+    let joined = ids.join(",");
+    if let Err(e) = save_env_updates(
+        &home,
+        &[
+            ("TELEGRAM_BOT_TOKEN", bot_token.as_str()),
+            ("TELEGRAM_ALLOWED_USERS", joined.as_str()),
+        ],
+        &[],
+    ) {
+        return e;
+    }
+    if let Err(e) = set_platform_enabled(&home, "telegram", true) {
+        return e;
+    }
+    records.remove(&pairing_id);
+    if let Err(e) = write_json_object(&telegram_onboarding_path(&home), &records) {
+        return e;
+    }
+    Json(json!({
+        "ok": true,
+        "platform": "telegram",
+        "bot_username": bot_username,
+        "needs_restart": true,
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/messaging/telegram/onboarding/{pairing_id}`.
+pub async fn cancel_telegram_onboarding(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(pairing_id): AxPath<String>,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let mut records = telegram_records(&home);
+    records.remove(&pairing_id);
+    if let Err(e) = write_json_object(&telegram_onboarding_path(&home), &records) {
+        return e;
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+// ---- WhatsApp onboarding -----------------------------------------------------
+//
+// Python spawns the Baileys bridge (`bridge.js --pair-only`) to mint a
+// QR pairing session. The Rust daemon does not spawn Node bridges, so
+// `start` resolves the already-linked case from this profile's own
+// session `creds.json` (Python `_whatsapp_linked_account_from_session`)
+// and otherwise returns the structured error state. Records live as
+// one JSON file per pairing under `platforms/whatsapp/onboarding/`.
+
+const WHATSAPP_SESSION_NOT_FOUND: &str = "WhatsApp setup session was not found. Start a new setup.";
+const WHATSAPP_BRIDGE_UNAVAILABLE: &str = "WhatsApp QR pairing needs the Baileys bridge process, which the Rust daemon does not spawn. Link WhatsApp from the Python gateway, or set WHATSAPP_ENABLED/WHATSAPP_MODE/WHATSAPP_ALLOWED_USERS in this profile's .env and restart the gateway.";
+
+fn whatsapp_session_dir(home: &Path) -> PathBuf {
+    home.join("platforms").join("whatsapp").join("session")
+}
+
+fn whatsapp_onboarding_dir(home: &Path) -> PathBuf {
+    home.join("platforms").join("whatsapp").join("onboarding")
+}
+
+fn whatsapp_record_path(home: &Path, pairing_id: &str) -> PathBuf {
+    whatsapp_onboarding_dir(home).join(format!("{pairing_id}.json"))
+}
+
+fn normalize_whatsapp_mode(value: Option<&str>) -> Result<String, Response> {
+    let mode = value.unwrap_or("bot").trim().to_ascii_lowercase();
+    let mode = if mode.is_empty() {
+        "bot".to_owned()
+    } else {
+        mode
+    };
+    if mode != "bot" && mode != "self-chat" {
+        return Err(bad("WhatsApp mode must be 'bot' or 'self-chat'."));
+    }
+    Ok(mode)
+}
+
+fn normalize_whatsapp_users(value: &str) -> String {
+    value
+        .split(',')
+        .map(|part| part.replace(' ', ""))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn whatsapp_phone_from(identifier: &str) -> Option<String> {
+    let head = identifier.split('@').next().unwrap_or("");
+    let head = head.split(':').next().unwrap_or("");
+    let digits: String = head.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+fn first_str(candidates: &[&Value], keys: &[&str]) -> Option<String> {
+    for candidate in candidates {
+        for key in keys {
+            if let Some(text) = candidate.get(*key).and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `(account_id, account_name, account_phone)` from the profile's own
+/// Baileys `creds.json`, mirroring Python's candidate walk.
+fn whatsapp_linked_account(home: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(whatsapp_session_dir(home).join("creds.json")) else {
+        return (None, None, None);
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(payload) = serde_json::from_str::<Value>(text) else {
+        return (None, None, None);
+    };
+    let empty = json!({});
+    let candidates = [
+        payload.get("me").unwrap_or(&empty),
+        payload.get("account").unwrap_or(&empty),
+        &payload,
+    ];
+    let account_id = first_str(&candidates, &["id", "jid", "lid"]);
+    let account_name = first_str(&candidates, &["name", "verifiedName", "notify", "pushName"]);
+    let phone = account_id.as_deref().and_then(whatsapp_phone_from);
+    (account_id, account_name, phone)
+}
+
+fn whatsapp_payload(pairing_id: &str, record: &Value) -> Value {
+    json!({
+        "pairing_id": pairing_id,
+        "status": record.get("status").cloned().unwrap_or(Value::Null),
+        "qr_payload": record.get("qr_payload").cloned().unwrap_or(Value::Null),
+        "expires_at": record.get("expires_at").cloned().unwrap_or(Value::Null),
+        "mode": record.get("mode").cloned().unwrap_or(Value::Null),
+        "allowed_users": record.get("allowed_users").cloned().unwrap_or(Value::Null),
+        "account_id": record.get("account_id").cloned().unwrap_or(Value::Null),
+        "account_name": record.get("account_name").cloned().unwrap_or(Value::Null),
+        "account_phone": record.get("account_phone").cloned().unwrap_or(Value::Null),
+        "error": record.get("error").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn save_whatsapp_record(home: &Path, pairing_id: &str, record: &Value) -> ApiResult<()> {
+    let map = record.as_object().cloned().unwrap_or_default();
+    write_json_object(&whatsapp_record_path(home, pairing_id), &map)
+}
+
+fn load_whatsapp_record(home: &Path, pairing_id: &str) -> Option<Value> {
+    let path = whatsapp_record_path(home, pairing_id);
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v @ Value::Object(_)) => Some(v),
+        _ => None,
+    }
+}
+
+/// `POST /api/messaging/whatsapp/onboarding/start`
+/// `{mode?, allowed_users?, reset_session?, profile?}`.
+pub async fn start_whatsapp_onboarding(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let mode = match normalize_whatsapp_mode(body.get("mode").and_then(Value::as_str)) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let allowed_users = normalize_whatsapp_users(
+        body.get("allowed_users")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
+    let reset_session = body.get("reset_session").and_then(Value::as_bool) == Some(true);
+    let home = match body_profile_home(&state, &uri, &body) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let env = read_env_file(&home);
+    let bridge_configured = env_is_set(&env, "WHATSAPP_BRIDGE_URL")
+        || env_is_set(&env, "BAILEYS_BRIDGE_URL")
+        || env_is_set(&env, "WHATSAPP_BRIDGE_TOKEN");
+    let expires_at_ts = now_unix_s() + ONBOARDING_TTL_SECONDS;
+    let creds_path = whatsapp_session_dir(&home).join("creds.json");
+    let mut record = json!({
+        "status": "error",
+        "qr_payload": Value::Null,
+        "expires_at": iso_from_unix(expires_at_ts),
+        "expires_at_ts": expires_at_ts as f64,
+        "mode": mode,
+        "allowed_users": allowed_users,
+        "account_id": Value::Null,
+        "account_name": Value::Null,
+        "account_phone": Value::Null,
+        "error": WHATSAPP_BRIDGE_UNAVAILABLE,
+        "bridge_configured": bridge_configured,
+    });
+    if creds_path.exists() && !reset_session {
+        let (account_id, account_name, account_phone) = whatsapp_linked_account(&home);
+        record["status"] = json!("connected");
+        record["error"] = Value::Null;
+        record["account_id"] = account_id.map_or(Value::Null, |v| json!(v));
+        record["account_name"] = account_name.map_or(Value::Null, |v| json!(v));
+        record["account_phone"] = account_phone.map_or(Value::Null, |v| json!(v));
+    } else if creds_path.exists() && reset_session {
+        // Python backs the session up before re-pairing; mirror with
+        // a rename aside (never a delete) in the session's own dir.
+        let backup = whatsapp_session_dir(&home).join(format!("creds.json.reset-{}", now_unix_s()));
+        if std::fs::rename(&creds_path, &backup).is_err() {
+            let _ = std::fs::copy(&creds_path, &backup);
+        }
+    }
+    let pairing_id = random_id();
+    if let Err(e) = save_whatsapp_record(&home, &pairing_id, &record) {
+        return e;
+    }
+    let mut payload = whatsapp_payload(&pairing_id, &record);
+    payload["bridge_configured"] = json!(bridge_configured);
+    Json(payload).into_response()
+}
+
+/// `GET /api/messaging/whatsapp/onboarding/{pairing_id}`.
+pub async fn get_whatsapp_onboarding_status(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(pairing_id): AxPath<String>,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let mut record = match load_whatsapp_record(&home, &pairing_id) {
+        Some(record) => record,
+        None => return not_found(WHATSAPP_SESSION_NOT_FOUND),
+    };
+    let status = record
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let expired = record
+        .get("expires_at_ts")
+        .and_then(Value::as_f64)
+        .is_some_and(|exp| (now_unix_s() as f64) > exp);
+    if expired && status != "connected" && status != "error" {
+        record["status"] = json!("expired");
+        let _ = save_whatsapp_record(&home, &pairing_id, &record);
+        return err(
+            StatusCode::GONE,
+            record
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("WhatsApp setup expired.")
+                .to_owned(),
+        );
+    }
+    if status == "expired" {
+        return err(
+            StatusCode::GONE,
+            record
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("WhatsApp setup expired.")
+                .to_owned(),
+        );
+    }
+    Json(whatsapp_payload(&pairing_id, &record)).into_response()
+}
+
+/// `POST /api/messaging/whatsapp/onboarding/{id}/apply`
+/// `{mode?, allowed_users?, profile?}`: persists the linked-session
+/// setup to this profile's `.env` + `config.yaml` (Python apply).
+pub async fn apply_whatsapp_onboarding(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(pairing_id): AxPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let home = match body_profile_home(&state, &uri, &body) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let record = match load_whatsapp_record(&home, &pairing_id) {
+        Some(record) => record,
+        None => return not_found(WHATSAPP_SESSION_NOT_FOUND),
+    };
+    if record.get("status").and_then(Value::as_str) != Some("connected") {
+        return err(StatusCode::CONFLICT, "WhatsApp setup is not connected yet.");
+    }
+    let record_mode = record
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mode = match normalize_whatsapp_mode(
+        body.get("mode")
+            .and_then(Value::as_str)
+            .or(record_mode.as_deref()),
+    ) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let mut allowed_users = match body.get("allowed_users") {
+        Some(Value::String(text)) => normalize_whatsapp_users(text),
+        _ => record
+            .get("allowed_users")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    if mode == "self-chat" && allowed_users.is_empty() {
+        allowed_users = record
+            .get("account_phone")
+            .and_then(Value::as_str)
+            .or_else(|| record.get("account_id").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned();
+    }
+    let mut updates: Vec<(&str, &str)> = vec![
+        ("WHATSAPP_MODE", mode.as_str()),
+        ("WHATSAPP_DM_POLICY", "pairing"),
+        ("WHATSAPP_ENABLED", "true"),
+    ];
+    if !allowed_users.is_empty() {
+        updates.push(("WHATSAPP_ALLOWED_USERS", allowed_users.as_str()));
+    }
+    if let Err(e) = save_env_updates(&home, &updates, &[]) {
+        return e;
+    }
+    if let Err(e) = set_platform_enabled(&home, "whatsapp", true) {
+        return e;
+    }
+    let _ = std::fs::remove_file(whatsapp_record_path(&home, &pairing_id));
+    Json(json!({
+        "ok": true,
+        "platform": "whatsapp",
+        "needs_restart": true,
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/messaging/whatsapp/onboarding/{pairing_id}`.
+pub async fn cancel_whatsapp_onboarding(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(pairing_id): AxPath<String>,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let _ = std::fs::remove_file(whatsapp_record_path(&home, &pairing_id));
+    Json(json!({ "ok": true })).into_response()
+}
+
+// ---- routes ------------------------------------------------------------------
+
+/// All P4 routes. The integrator merges this router into the
+/// dashboard router (handlers take `State<DashboardState>`).
+pub fn routes() -> axum::Router<crate::dashboard_api::DashboardState> {
+    use axum::routing::{get, post, put};
+    axum::Router::new()
+        .route("/api/messaging/platforms", get(get_messaging_platforms))
+        .route(
+            "/api/messaging/platforms/signature",
+            get(get_messaging_signature),
+        )
+        .route("/api/messaging/signature", get(get_messaging_signature))
+        .route(
+            "/api/messaging/signature/verify",
+            post(verify_messaging_signature),
+        )
+        .route("/api/messaging/catalog", get(get_messaging_catalog))
+        .route(
+            "/api/messaging/platforms/{platform_id}",
+            put(update_messaging_platform),
+        )
+        .route(
+            "/api/messaging/platforms/{platform_id}/test",
+            post(test_messaging_platform),
+        )
+        .route(
+            "/api/messaging/telegram/onboarding/start",
+            post(start_telegram_onboarding),
+        )
+        .route(
+            "/api/messaging/telegram/onboarding/{pairing_id}",
+            get(get_telegram_onboarding_status).delete(cancel_telegram_onboarding),
+        )
+        .route(
+            "/api/messaging/telegram/onboarding/{pairing_id}/apply",
+            post(apply_telegram_onboarding),
+        )
+        .route(
+            "/api/messaging/whatsapp/onboarding/start",
+            post(start_whatsapp_onboarding),
+        )
+        .route(
+            "/api/messaging/whatsapp/onboarding/{pairing_id}",
+            get(get_whatsapp_onboarding_status).delete(cancel_whatsapp_onboarding),
+        )
+        .route(
+            "/api/messaging/whatsapp/onboarding/{pairing_id}/apply",
+            post(apply_whatsapp_onboarding),
+        )
+        .route("/api/pairing", get(list_pairing))
+        .route("/api/pairing/approve", post(approve_pairing))
+        .route("/api/pairing/revoke", post(revoke_pairing))
+        .route("/api/pairing/clear-pending", post(clear_pending_pairing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::RuntimeState;
+    use std::sync::Arc;
+
+    fn test_state(home: &Path) -> DashboardState {
+        Arc::new(RuntimeState::new(4242, home.to_path_buf()))
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    async fn body_status(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        (status, body_json(resp).await)
+    }
+
+    fn uri(path: &str) -> axum::http::Uri {
+        path.parse().expect("uri")
+    }
+
+    fn find_platform<'a>(rows: &'a [Value], id: &str) -> &'a Value {
+        rows.iter()
+            .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("platform {id} present"))
+    }
+
+    #[tokio::test]
+    async fn platforms_configured_matrix_from_temp_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=123456:dummy-token-for-test\nSLACK_BOT_TOKEN=xoxb-dummy\n",
+        )
+        .expect("write env");
+        let state = test_state(dir.path());
+        let body = body_json(
+            get_messaging_platforms(State(state.clone()), uri("/api/messaging/platforms")).await,
+        )
+        .await;
+        let rows = body["platforms"].as_array().expect("platforms array");
+        assert_eq!(rows.len(), PLATFORMS.len());
+        let telegram = find_platform(rows, "telegram");
+        assert_eq!(telegram["configured"], true);
+        assert_eq!(telegram["enabled"], true);
+        assert_eq!(telegram["state"], "gateway_stopped");
+        // Slack needs BOTH tokens: one set is not configured. Python's
+        // ladder checks enablement first (enabled = explicit or
+        // configured), so an incomplete platform reads "disabled".
+        let slack = find_platform(rows, "slack");
+        assert_eq!(slack["configured"], false);
+        assert_eq!(slack["enabled"], false);
+        assert_eq!(slack["state"], "disabled");
+        // Token-free local adapters are configured; whatsapp is flag-driven.
+        assert_eq!(find_platform(rows, "buzz")["configured"], true);
+        assert_eq!(find_platform(rows, "whatsapp")["configured"], false);
+        assert_eq!(find_platform(rows, "whatsapp")["state"], "disabled");
+        // Secrets never leak raw; redacted sentinel instead.
+        let rendered = body.to_string();
+        assert!(!rendered.contains("dummy-token-for-test"));
+        assert!(!rendered.contains("xoxb-dummy"));
+        let token_row = telegram["env_vars"]
+            .as_array()
+            .expect("env vars")
+            .iter()
+            .find(|v| v["key"] == "TELEGRAM_BOT_TOKEN")
+            .expect("token row");
+        assert!(
+            token_row["redacted_value"]
+                .as_str()
+                .expect("redacted")
+                .starts_with("«redacted:")
+        );
+        assert!(token_row["value"].is_null());
+
+        // Signature endpoint agrees with the list digest, and the
+        // digest moves when .env changes.
+        let sig1 = body["signature"].as_str().expect("signature").to_owned();
+        let sig_body = body_json(
+            get_messaging_signature(
+                State(state.clone()),
+                uri("/api/messaging/platforms/signature"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(sig_body["signature"], sig1);
+        assert!(
+            sig_body["schemes"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty())
+        );
+        std::fs::write(
+            dir.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=123456:dummy-token-for-test-longer-value\nSLACK_BOT_TOKEN=xoxb-dummy\nSLACK_APP_TOKEN=xapp-dummy\n",
+        )
+        .expect("rewrite env");
+        let after = body_json(
+            get_messaging_platforms(State(state.clone()), uri("/api/messaging/platforms")).await,
+        )
+        .await;
+        assert_ne!(after["signature"], sig1);
+        let rows2 = after["platforms"].as_array().expect("platforms2");
+        assert_eq!(find_platform(rows2, "slack")["configured"], true);
+
+        // Catalog carries the same rows plus required_env metadata.
+        let catalog =
+            body_json(get_messaging_catalog(State(state), uri("/api/messaging/catalog")).await)
+                .await;
+        let cat_rows = catalog["platforms"].as_array().expect("catalog rows");
+        assert_eq!(cat_rows.len(), PLATFORMS.len());
+        let cat_slack = find_platform(cat_rows, "slack");
+        assert_eq!(
+            cat_slack["required_env"],
+            json!(["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"])
+        );
+    }
+
+    #[tokio::test]
+    async fn signature_verify_fixed_vectors() {
+        // Well-known HMAC-SHA256 vector: key "key", fox message.
+        let fox_hex = "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
+        let ok = body_json(
+            verify_messaging_signature(Json(json!({
+                "scheme": "linear",
+                "secret": "key",
+                "body": "The quick brown fox jumps over the lazy dog",
+                "signature": fox_hex,
+            })))
+            .await,
+        )
+        .await;
+        assert_eq!(ok["valid"], true);
+        let bad_sig = body_json(
+            verify_messaging_signature(Json(json!({
+                "scheme": "github",
+                "secret": "key",
+                "body": "The quick brown fox jumps over the lazy dog",
+                "signature": format!("sha256={fox_hex}"),
+            })))
+            .await,
+        )
+        .await;
+        assert_eq!(bad_sig["valid"], true);
+        let wrong = body_json(
+            verify_messaging_signature(Json(json!({
+                "scheme": "github",
+                "secret": "key",
+                "body": "tampered",
+                "signature": format!("sha256={fox_hex}"),
+            })))
+            .await,
+        )
+        .await;
+        assert_eq!(wrong["valid"], false);
+        // Generic V2 signs "<timestamp>.<body>".
+        let ts_sig = hmac_sha256_hex(b"test-secret", b"1700000000.hello");
+        let generic = body_json(
+            verify_messaging_signature(Json(json!({
+                "scheme": "generic",
+                "secret": "test-secret",
+                "body": "hello",
+                "timestamp": "1700000000",
+                "signature": ts_sig,
+            })))
+            .await,
+        )
+        .await;
+        assert_eq!(generic["valid"], true);
+        // GitLab is plain secret equality; v1 is always rejected.
+        let gitlab = body_json(
+            verify_messaging_signature(Json(json!({
+                "scheme": "gitlab", "secret": "s3cr3t", "body": "x", "signature": "s3cr3t",
+            })))
+            .await,
+        )
+        .await;
+        assert_eq!(gitlab["valid"], true);
+        let v1 = body_json(
+            verify_messaging_signature(Json(json!({
+                "scheme": "v1", "secret": "key", "body": "The quick brown fox jumps over the lazy dog",
+                "signature": fox_hex,
+            })))
+            .await,
+        )
+        .await;
+        assert_eq!(v1["valid"], false);
+        // Malformed input is a 400, never a panic.
+        let (status, _) = body_status(
+            verify_messaging_signature(Json(
+                json!({ "scheme": "nope", "secret": "x", "signature": "y" }),
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = body_status(
+            verify_messaging_signature(Json(
+                json!({ "scheme": "generic", "secret": "x", "signature": "y" }),
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn platform_update_and_test_verdicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        // Unknown platform.
+        let (status, _) = body_status(
+            update_messaging_platform(
+                State(state.clone()),
+                uri("/api/messaging/platforms/nope"),
+                AxPath("nope".to_owned()),
+                Json(json!({ "env": { "DISCORD_BOT_TOKEN": "x" } })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Key outside the platform's card is rejected.
+        let (status, _) = body_status(
+            update_messaging_platform(
+                State(state.clone()),
+                uri("/api/messaging/platforms/slack"),
+                AxPath("slack".to_owned()),
+                Json(json!({ "env": { "DISCORD_BOT_TOKEN": "x" } })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Valid update writes own .env and flips configured.
+        let updated = body_json(
+            update_messaging_platform(
+                State(state.clone()),
+                uri("/api/messaging/platforms/discord"),
+                AxPath("discord".to_owned()),
+                Json(json!({ "env": { "DISCORD_BOT_TOKEN": "dummy-discord-token" }, "enabled": true })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(updated["ok"], true);
+        assert_eq!(updated["live"]["applied"], false);
+        let env_text = std::fs::read_to_string(dir.path().join(".env")).expect("env file");
+        assert!(env_text.contains("DISCORD_BOT_TOKEN=dummy-discord-token"));
+        // Test verdict: configured but gateway never connected.
+        let verdict = body_json(
+            test_messaging_platform(
+                State(state.clone()),
+                uri("/api/messaging/platforms/discord/test"),
+                AxPath("discord".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(verdict["ok"], false);
+        assert!(
+            verdict["message"]
+                .as_str()
+                .expect("message")
+                .contains("not reported a connection")
+        );
+        // Explicit disable wins over configured credentials.
+        let _ = body_json(
+            update_messaging_platform(
+                State(state.clone()),
+                uri("/api/messaging/platforms/discord"),
+                AxPath("discord".to_owned()),
+                Json(json!({ "enabled": false })),
+            )
+            .await,
+        )
+        .await;
+        let verdict2 = body_json(
+            test_messaging_platform(
+                State(state),
+                uri("/api/messaging/platforms/discord/test"),
+                AxPath("discord".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(verdict2["state"], "disabled");
+        assert!(
+            verdict2["message"]
+                .as_str()
+                .expect("message")
+                .contains("disabled")
+        );
+    }
+
+    fn seed_pending(home: &Path, platform: &str, request_id: &str, code: &str, user_id: &str) {
+        let dir = pairing_dir(home);
+        std::fs::create_dir_all(&dir).expect("pairing dir");
+        let salt = [7u8; 16];
+        let salt_hex: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+        let entry = json!({
+            "hash": hash_pairing_code(code, &salt),
+            "salt": salt_hex,
+            "user_id": user_id,
+            "user_name": "Test User",
+            "created_at": now_unix_s() as f64,
+        });
+        let mut pending = Map::new();
+        pending.insert(request_id.to_owned(), entry);
+        write_json_object(&pairing_pending_path(home, platform), &pending).expect("seed pending");
+    }
+
+    #[tokio::test]
+    async fn pairing_roundtrip_approve_by_request_and_code() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_pending(home, "telegram", "0123456789abcdef", "ABCD2345", "user-1");
+        seed_pending(home, "discord", "fedcba9876543210", "EFGH6789", "user-2");
+        let state = test_state(home);
+        let listed = body_json(list_pairing(State(state.clone()), uri("/api/pairing")).await).await;
+        let pending = listed["pending"].as_array().expect("pending rows");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0]["platform"], "discord");
+        assert_eq!(pending[0]["request_id"], "fedcba9876543210");
+        assert_eq!(pending[0]["age_minutes"], 0);
+
+        // Wrong code: 404 and a recorded failed attempt, no approval.
+        let (status, _) = body_status(
+            approve_pairing(
+                State(state.clone()),
+                Json(json!({ "platform": "telegram", "code": "ZZZZZZZZ" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Approve by request id (admin path).
+        let approved = body_json(
+            approve_pairing(
+                State(state.clone()),
+                Json(json!({ "platform": "telegram", "request_id": "0123456789abcdef" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(approved["ok"], true);
+        assert_eq!(approved["user"]["user_id"], "user-1");
+        assert_eq!(approved["user"]["user_name"], "Test User");
+
+        // Approve by one-time code (lowercase + spaces normalize).
+        let approved2 = body_json(
+            approve_pairing(
+                State(state.clone()),
+                Json(json!({ "platform": "discord", "code": "efgh 6789" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(approved2["user"]["user_id"], "user-2");
+
+        let listed2 =
+            body_json(list_pairing(State(state.clone()), uri("/api/pairing")).await).await;
+        assert_eq!(listed2["pending"].as_array().expect("pending2").len(), 0);
+        let approved_rows = listed2["approved"].as_array().expect("approved rows");
+        assert_eq!(approved_rows.len(), 2);
+        assert!(approved_rows[0]["approved_at"].is_number());
+
+        // Revoke removes the grant; a second revoke is a 404.
+        let revoked = body_json(
+            revoke_pairing(
+                State(state.clone()),
+                Json(json!({ "platform": "telegram", "user_id": "user-1" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(revoked["ok"], true);
+        let (status, _) = body_status(
+            revoke_pairing(
+                State(state.clone()),
+                Json(json!({ "platform": "telegram", "user_id": "user-1" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Missing fields are 400s, malformed files list as empty.
+        let (status, _) = body_status(
+            approve_pairing(
+                State(state.clone()),
+                Json(json!({ "platform": "telegram" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        std::fs::write(pairing_pending_path(home, "telegram"), "not json{").expect("garbage file");
+        let listed3 =
+            body_json(list_pairing(State(state.clone()), uri("/api/pairing")).await).await;
+        assert_eq!(listed3["pending"].as_array().expect("pending3").len(), 0);
+
+        // Clear-pending counts what it removed.
+        seed_pending(home, "telegram", "aaaaaaaaaaaaaaaa", "ABCD2345", "user-3");
+        let cleared = body_json(
+            clear_pending_pairing(
+                State(state),
+                uri("/api/pairing/clear-pending"),
+                Bytes::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(cleared["ok"], true);
+        assert_eq!(cleared["cleared"], 1);
+    }
+
+    #[tokio::test]
+    async fn telegram_onboarding_with_stub_getme() {
+        // Local Bot API stub on an ephemeral loopback port.
+        async fn get_me() -> Response {
+            Json(json!({
+                "ok": true,
+                "result": { "id": 42, "is_bot": true, "username": "hermes_test_bot" },
+            }))
+            .into_response()
+        }
+        let stub = axum::Router::new().route("/bot123456:dummy/getMe", axum::routing::get(get_me));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, stub).await;
+        });
+        let base = format!("http://{addr}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+
+        // No token yet: structured not_configured state, no pairing.
+        let no_token = body_json(
+            start_telegram_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/start"),
+                Json(json!({ "bot_name": "Hermes Agent" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(no_token["status"], "not_configured");
+        assert_eq!(no_token["pairing_id"], "");
+
+        std::fs::write(home.join(".env"), "TELEGRAM_BOT_TOKEN=123456:dummy\n").expect("env");
+        let started = body_json(
+            start_telegram_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/start"),
+                Json(json!({ "api_base_url": base })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(started["status"], "ready");
+        assert_eq!(started["suggested_username"], "hermes_test_bot");
+        assert_eq!(started["deep_link"], "https://t.me/hermes_test_bot");
+        let pairing_id = started["pairing_id"]
+            .as_str()
+            .expect("pairing id")
+            .to_owned();
+        assert_eq!(pairing_id.len(), 16);
+
+        let status_body = body_json(
+            get_telegram_onboarding_status(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/x"),
+                AxPath(pairing_id.clone()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status_body["status"], "ready");
+        assert_eq!(status_body["bot_username"], "hermes_test_bot");
+
+        // Non-numeric allowlist id: 400 with Python's detail.
+        let (status, body) = body_status(
+            apply_telegram_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/x/apply"),
+                AxPath(pairing_id.clone()),
+                Json(json!({ "allowed_user_ids": ["12a"] })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["detail"].as_str().expect("detail").contains("numeric"));
+
+        let applied = body_json(
+            apply_telegram_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/x/apply"),
+                AxPath(pairing_id.clone()),
+                Json(json!({ "allowed_user_ids": ["123", "123", "456"] })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(applied["ok"], true);
+        assert_eq!(applied["platform"], "telegram");
+        let env_text = std::fs::read_to_string(home.join(".env")).expect("env after apply");
+        assert!(env_text.contains("TELEGRAM_ALLOWED_USERS=123,456"));
+        let config_text = std::fs::read_to_string(home.join("config.yaml")).expect("config");
+        assert!(config_text.contains("telegram:"));
+
+        // Pairing consumed: status now 404s; unknown ids 404 too.
+        let (status, _) = body_status(
+            get_telegram_onboarding_status(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/x"),
+                AxPath(pairing_id),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn whatsapp_onboarding_linked_session_and_bridge_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let session = whatsapp_session_dir(home);
+        std::fs::create_dir_all(&session).expect("session dir");
+        std::fs::write(
+            session.join("creds.json"),
+            json!({
+                "me": { "id": "15550001111:3@s.whatsapp.net", "name": "Hermes Test" },
+            })
+            .to_string(),
+        )
+        .expect("creds");
+        let state = test_state(home);
+
+        // Bad mode is a 400 before anything else.
+        let (status, _) = body_status(
+            start_whatsapp_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/whatsapp/onboarding/start"),
+                Json(json!({ "mode": "carrier-pigeon" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let started = body_json(
+            start_whatsapp_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/whatsapp/onboarding/start"),
+                Json(json!({ "mode": "bot", "allowed_users": "1555 000 2222" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(started["status"], "connected");
+        assert_eq!(started["account_phone"], "15550001111");
+        assert_eq!(started["account_name"], "Hermes Test");
+        assert_eq!(started["allowed_users"], "15550002222");
+        let pairing_id = started["pairing_id"]
+            .as_str()
+            .expect("pairing id")
+            .to_owned();
+
+        let applied = body_json(
+            apply_whatsapp_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/whatsapp/onboarding/x/apply"),
+                AxPath(pairing_id),
+                Json(json!({})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(applied["ok"], true);
+        assert_eq!(applied["platform"], "whatsapp");
+        let env_text = std::fs::read_to_string(home.join(".env")).expect("env after apply");
+        assert!(env_text.contains("WHATSAPP_DM_POLICY=pairing"));
+        assert!(env_text.contains("WHATSAPP_ENABLED=true"));
+        assert!(env_text.contains("WHATSAPP_ALLOWED_USERS=15550002222"));
+
+        // No session: structured bridge-unavailable error state, and
+        // apply refuses with Python's 409.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let state2 = test_state(dir2.path());
+        let started2 = body_json(
+            start_whatsapp_onboarding(
+                State(state2.clone()),
+                uri("/api/messaging/whatsapp/onboarding/start"),
+                Json(json!({})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(started2["status"], "error");
+        assert!(
+            started2["error"]
+                .as_str()
+                .expect("error")
+                .contains("Baileys bridge")
+        );
+        let pid2 = started2["pairing_id"]
+            .as_str()
+            .expect("pairing2")
+            .to_owned();
+        let (status, _) = body_status(
+            apply_whatsapp_onboarding(
+                State(state2.clone()),
+                uri("/api/messaging/whatsapp/onboarding/x/apply"),
+                AxPath(pid2.clone()),
+                Json(json!({})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // Unknown pairing id: 404 on status; cancel is idempotent-ok.
+        let (status, _) = body_status(
+            get_whatsapp_onboarding_status(
+                State(state2.clone()),
+                uri("/api/messaging/whatsapp/onboarding/nope"),
+                AxPath("nope".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let cancelled = body_json(
+            cancel_whatsapp_onboarding(
+                State(state2),
+                uri("/api/messaging/whatsapp/onboarding/x"),
+                AxPath(pid2),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(cancelled["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn wired_router_serves_platforms_over_http() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let router = routes().with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = reqwest::Client::new();
+        let resp: Value = client
+            .get(format!("http://{addr}/api/messaging/platforms"))
+            .send()
+            .await
+            .expect("request")
+            .json()
+            .await
+            .expect("json");
+        assert!(resp["platforms"].as_array().is_some_and(|r| !r.is_empty()));
+        let sig: Value = client
+            .get(format!("http://{addr}/api/messaging/signature"))
+            .send()
+            .await
+            .expect("request sig")
+            .json()
+            .await
+            .expect("json sig");
+        assert_eq!(sig["signature"], resp["signature"]);
+    }
+}

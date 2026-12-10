@@ -22,13 +22,25 @@ systemd = []
 
 [dependencies]
 async-trait = "0.1.92"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws", "multipart"] }
 fd-lock = "4.0.4"
 hermes-config = { path = "../hermes-config" }
 hermes-contracts = { path = "../hermes-contracts" }
 hermes-cron = { path = "../hermes-cron" }
 hermes-gateway = { path = "../hermes-gateway" }
 hermes-home = { path = "../hermes-home" }
+base64 = "0.23.1"
+futures = "0.3.34"
+hmac = "0.13.0"
+portable-pty = "0.9.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+sha2 = "0.11.3"
+tokio-tungstenite = "0.30.0"
+hermes-context = { path = "../hermes-context" }
+hermes-desktop-bridge = { path = "../hermes-desktop-bridge" }
+hermes-observe = { path = "../hermes-observe" }
+hermes-secrets = { path = "../hermes-secrets" }
+hermes-tools = { path = "../hermes-tools" }
 hermes-providers = { path = "../hermes-providers" }
 hermes-security = { path = "../hermes-security" }
 hermes-skills = { path = "../hermes-skills" }
@@ -44,4 +56,5 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 
 [dev-dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+secrecy = "0.10.3"
 tempfile = "3.27.0"

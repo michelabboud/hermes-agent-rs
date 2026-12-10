@@ -1,0 +1,1784 @@
+//! Dashboard ops/system APIs (package P3): doctor, checkpoints,
+//! hooks, prompt-size, backup, security-audit, curator, portal,
+//! analytics, and builtin memory files.
+//!
+//! Every handler is confined to the target profile's own home
+//! (resolved through [`crate::dashboard_api::profile_home`]):
+//! - doctor: `hermes-observe` `collect_status`/`doctor_checks`
+//!   over the profile's own paths (metadata only for `state.db`);
+//! - backup: `hermes-store` portability export of the profile's
+//!   own `state.db` into `<home>/backups/`;
+//! - analytics: read-only SQL aggregates over the profile's own
+//!   `state.db` via `hermes-store`'s never-create reader door;
+//! - prompt-size: `hermes-context` tier assembly over profile
+//!   facts read from the profile's own text files;
+//! - security-audit: `hermes-security` secret scanner over the
+//!   profile's own config/skill text files (findings carry file,
+//!   kind, and line only — never secret text);
+//! - hooks/curator/memory/portal: the profile's own `config.yaml`
+//!   sections, `memories/` files, and `.env` key presence.
+//!
+//! Response shapes mirror the Python routers
+//! (`web_routers/ops.py`, `status.py`, `analytics.py`) and the SPA
+//! types in `web/src/lib/api.ts`, as noted per handler.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
+
+use crate::dashboard_api::{ApiQuery, DashboardState, parse_query, profile_home};
+
+type ApiResult<T> = Result<T, Response>;
+
+fn err(status: StatusCode, detail: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "detail": detail.into(), "error": "api_error" })),
+    )
+        .into_response()
+}
+
+fn bad(detail: impl Into<String>) -> Response {
+    err(StatusCode::BAD_REQUEST, detail)
+}
+
+fn not_found(detail: impl Into<String>) -> Response {
+    err(StatusCode::NOT_FOUND, detail)
+}
+
+fn conflict(detail: impl Into<String>) -> Response {
+    err(StatusCode::CONFLICT, detail)
+}
+
+fn server_err(detail: impl Into<String>) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, detail)
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Resolve `?profile=` to (display name, home directory).
+fn resolve(state: &DashboardState, uri: &Uri) -> ApiResult<(String, PathBuf)> {
+    let query: ApiQuery = parse_query(uri.query().unwrap_or(""));
+    let home = profile_home(state, query.profile.as_deref())?;
+    let name = query
+        .profile
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .filter(|p| p != "current")
+        .unwrap_or_else(|| "default".to_owned());
+    Ok((name, home))
+}
+
+// ---- own-profile config.yaml / .env helpers ---------------------------
+
+fn config_path_of(home: &Path) -> PathBuf {
+    home.join("config.yaml")
+}
+
+fn read_config(home: &Path) -> ApiResult<Value> {
+    match std::fs::read_to_string(config_path_of(home)) {
+        Ok(text) if !text.trim().is_empty() => hermes_yaml::parse_yaml_to_value(&text)
+            .map_err(|e| server_err(format!("config.yaml parse: {e}"))),
+        Ok(_) => Ok(Value::Object(Map::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
+        Err(e) => Err(server_err(format!("config.yaml read: {e}"))),
+    }
+}
+
+fn write_config(home: &Path, value: &Value) -> ApiResult<()> {
+    use std::io::Write as _;
+    let yaml_text =
+        hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
+    let path = config_path_of(home);
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
+        file.write_all(yaml_text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
+    }
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))
+}
+
+/// Read a text file from the profile home; missing/unreadable = empty.
+fn read_text_opt(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Key names present in the profile's own `.env` (values never read
+/// into any response).
+fn env_keys(home: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in read_text_opt(&home.join(".env")).lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            let key = key.trim().trim_start_matches("export ").trim();
+            if !key.is_empty() {
+                out.insert(key.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// `(model, provider)` from the config `model` section, mirroring
+/// `dashboard_api::profile_row` (string or object form).
+fn config_model_provider(config: &Value) -> (String, String) {
+    match config.get("model") {
+        Some(Value::String(s)) => (s.clone(), String::new()),
+        Some(Value::Object(map)) => {
+            let model = map
+                .get("default")
+                .or_else(|| map.get("model"))
+                .or_else(|| map.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let provider = map
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            (model, provider)
+        }
+        _ => (String::new(), String::new()),
+    }
+}
+
+// ---- GET|POST /api/ops/doctor -------------------------------------------
+// Package shape: {checks:[{name,status,detail}]} from hermes-observe
+// doctor_checks (registered for both GET and POST; Python is POST).
+
+async fn doctor_handler(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (name, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let inputs = hermes_observe::StatusInputs {
+        profile: name.clone(),
+        profile_home: home.clone(),
+        logs_dir: home.join("logs"),
+        state_db_path: home.join("state.db"),
+        metrics_db_path: home.join("metrics.db"),
+    };
+    let snapshot = match hermes_observe::collect_status(&inputs) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("doctor collect: {e}")),
+    };
+    let checks: Vec<Value> = hermes_observe::doctor_checks(&snapshot)
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "status": if c.ok { "ok" } else { "fail" },
+                "ok": c.ok,
+                "detail": c.detail,
+            })
+        })
+        .collect();
+    let overall = if checks.iter().all(|c| c["ok"] == json!(true)) {
+        "ok"
+    } else {
+        "degraded"
+    };
+    Json(json!({
+        "checks": checks,
+        "overall": overall,
+        "profile": name,
+    }))
+    .into_response()
+}
+
+// ---- /api/ops/checkpoints (+ prune over backups/config-checkpoint) -----
+// Python GET shape: {sessions:[{session,files,bytes}],total_bytes}
+// over <home>/checkpoints. The package prune dir is
+// <home>/backups/config-checkpoint (files); both are reported.
+
+fn config_checkpoint_dir(home: &Path) -> PathBuf {
+    home.join("backups").join("config-checkpoint")
+}
+
+fn dir_file_stats(dir: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    fn walk(path: &Path, files: &mut u64, bytes: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, files, bytes);
+            } else if p.is_file() {
+                *files += 1;
+                *bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    walk(dir, &mut files, &mut bytes);
+    (files, bytes)
+}
+
+async fn list_checkpoints(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    // Python: per-session shadow-store checkpoints under <home>/checkpoints.
+    let mut sessions = Vec::new();
+    let mut total_bytes = 0u64;
+    let cp_dir = home.join("checkpoints");
+    if let Ok(entries) = std::fs::read_dir(&cp_dir) {
+        let mut children: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        children.sort();
+        // Symlink confinement: only direct children of the profile's
+        // own checkpoints dir are listed (no traversal).
+        for child in children {
+            let name = child
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (files, bytes) = dir_file_stats(&child);
+            total_bytes += bytes;
+            sessions.push(json!({ "session": name, "files": files, "bytes": bytes }));
+        }
+    }
+    // Package config-checkpoint files under <home>/backups/config-checkpoint.
+    let mut config_checkpoints = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(config_checkpoint_dir(&home)) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        for f in files {
+            let meta = std::fs::metadata(&f).ok();
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| crate::dashboard_api::iso_from_unix(d.as_secs()))
+                .unwrap_or_default();
+            config_checkpoints.push(json!({
+                "name": f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                "bytes": meta.map(|m| m.len()).unwrap_or(0),
+                "modified_at": modified,
+            }));
+        }
+    }
+    Json(json!({
+        "sessions": sessions,
+        "total_bytes": total_bytes,
+        "config_checkpoints": config_checkpoints,
+    }))
+    .into_response()
+}
+
+/// Prune the single oldest config-checkpoint file (by mtime, then
+/// name). The backups dir is created only here (on prune), never
+/// by a read.
+async fn prune_checkpoints(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    _body: Option<Json<Value>>,
+) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dir = config_checkpoint_dir(&home);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return server_err(format!("create {}: {e}", dir.display()));
+    }
+    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            candidates.push((modified, name, p));
+        }
+    }
+    candidates.sort();
+    let mut pruned = Vec::new();
+    if let Some((_, name, path)) = candidates.into_iter().next() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => pruned.push(name),
+            Err(e) => return server_err(format!("prune {name}: {e}")),
+        }
+    }
+    Json(json!({ "ok": true, "pruned": pruned, "dir": dir.display().to_string() })).into_response()
+}
+
+// ---- GET /api/ops/hooks ---------------------------------------------------
+// Python shape: {hooks:[{event,matcher,command,timeout,allowed,
+// approved_at,executable}], valid_events} from the config `hooks:`
+// block plus <home>/shell-hooks-allowlist.json consent records.
+
+const VALID_EVENTS: &[&str] = &[
+    "agent_loop_stopped",
+    "api_request_error",
+    "kanban_task_blocked",
+    "kanban_task_claimed",
+    "kanban_task_completed",
+    "on_human_input_request",
+    "on_human_input_resolved",
+    "on_interim_message",
+    "on_kanban_dispatch_tick",
+    "on_kanban_task_updated",
+    "on_kanban_worker_exited",
+    "on_kanban_worker_spawned",
+    "on_kanban_worker_stale_claim",
+    "on_room_member_activity",
+    "on_session_delete",
+    "on_session_end",
+    "on_session_finalize",
+    "on_session_open",
+    "on_session_prompt",
+    "on_session_prompt_settled",
+    "on_session_reset",
+    "on_session_start",
+    "on_skill_lifecycle",
+    "on_stream_delta",
+    "on_stream_end",
+    "on_stream_start",
+    "on_tool_start",
+    "post_api_request",
+    "post_approval_response",
+    "post_auxiliary_call",
+    "post_gateway_admission",
+    "post_llm_call",
+    "post_tool_call",
+    "pre_api_request",
+    "pre_approval_request",
+    "post_tool_call",
+    "pre_auxiliary_call",
+    "pre_gateway_dispatch",
+    "pre_llm_call",
+    "pre_tool_call",
+    "pre_transcription",
+    "pre_verify",
+    "subagent_start",
+    "subagent_stop",
+    "transform_api_error_classification",
+    "transform_llm_output",
+    "transform_terminal_output",
+    "transform_tool_result",
+];
+
+fn hook_executable(home: &Path, command: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Approximation of Python `_command_script_path`: first token
+        // with a script extension, else first path-like token.
+        let script_exts = [
+            ".sh", ".bash", ".zsh", ".fish", ".py", ".rb", ".pl", ".lua", ".js",
+        ];
+        let mut candidate: Option<String> = None;
+        for tok in command.split_whitespace() {
+            let lower = tok.to_lowercase();
+            if script_exts.iter().any(|e| lower.ends_with(e)) {
+                candidate = Some(tok.trim_matches(|c| c == '"' || c == '\'').to_owned());
+                break;
+            }
+        }
+        if candidate.is_none() {
+            candidate = command
+                .split_whitespace()
+                .find(|t| t.contains('/'))
+                .map(|t| t.trim_matches(|c| c == '"' || c == '\'').to_owned());
+        }
+        let Some(raw) = candidate else { return false };
+        let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+            home.join(rest)
+        } else if raw == "~" {
+            home.to_path_buf()
+        } else {
+            PathBuf::from(&raw)
+        };
+        std::fs::metadata(&expanded)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (home, command);
+        false
+    }
+}
+
+async fn list_hooks(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let config = match read_config(&home) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    // Consent allowlist: <home>/shell-hooks-allowlist.json
+    // {"approvals":[{"event","command","approved_at"}]}.
+    let allowlist_text = read_text_opt(&home.join("shell-hooks-allowlist.json"));
+    let approvals: Vec<Value> = serde_json::from_str::<Value>(&allowlist_text)
+        .ok()
+        .and_then(|v| v.get("approvals").cloned())
+        .filter(|v| v.is_array())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let mut hooks = Vec::new();
+    if let Some(hooks_cfg) = config.get("hooks").and_then(Value::as_object) {
+        for (event, entries) in hooks_cfg {
+            if event == "output_spill" || event == "outbound" {
+                continue;
+            }
+            let Some(entries) = entries.as_array() else {
+                continue;
+            };
+            for entry in entries {
+                let Some(command) = entry.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                if command.trim().is_empty() {
+                    continue;
+                }
+                // Matcher is honored only for tool events (Python).
+                let matcher = if event == "pre_tool_call" || event == "post_tool_call" {
+                    entry
+                        .get("matcher")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                };
+                let timeout = entry.get("timeout").and_then(Value::as_i64).unwrap_or(60);
+                let approval = approvals.iter().find(|a| {
+                    a.get("event").and_then(Value::as_str) == Some(event.as_str())
+                        && a.get("command").and_then(Value::as_str) == Some(command)
+                });
+                hooks.push(json!({
+                    "event": event,
+                    "matcher": matcher,
+                    "command": command,
+                    "timeout": timeout,
+                    "allowed": approval.is_some(),
+                    "approved_at": approval
+                        .and_then(|a| a.get("approved_at"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "executable": hook_executable(&home, command),
+                }));
+            }
+        }
+    }
+    let mut valid_events: Vec<&str> = VALID_EVENTS.to_vec();
+    valid_events.sort_unstable();
+    valid_events.dedup();
+    Json(json!({ "hooks": hooks, "valid_events": valid_events })).into_response()
+}
+
+// ---- POST /api/ops/prompt-size ---------------------------------------------
+// Real counts from hermes-context tier assembly over profile facts
+// (SOUL.md identity, memories/*.md facts, skills index, config model).
+
+fn memory_facts(home: &Path, file: &str) -> Vec<String> {
+    read_text_opt(&home.join("memories").join(file))
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .take(200)
+        .collect()
+}
+
+fn skills_index(home: &Path) -> String {
+    let Ok(entries) = std::fs::read_dir(home.join("skills")) else {
+        return String::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names.truncate(500);
+    names
+        .iter()
+        .map(|n| format!("- {n}:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn prompt_size(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (name, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let config = match read_config(&home) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let (model, provider) = config_model_provider(&config);
+    let identity = read_text_opt(&home.join("SOUL.md"));
+    let mem_facts = memory_facts(&home, "MEMORY.md");
+    let user_line_facts = memory_facts(&home, "USER.md");
+    let today = crate::dashboard_api::iso_from_unix(now_unix_s());
+    let date = today.get(..10).unwrap_or(&today).to_owned();
+    let facts = hermes_context::PromptFacts {
+        version: String::new(),
+        identity,
+        home_display: home.display().to_string(),
+        default_root_display: String::new(),
+        profile_name: name,
+        date,
+        model,
+        provider,
+        skills_index_text: skills_index(&home),
+        memory_facts: mem_facts,
+        user_facts: user_line_facts,
+        ..hermes_context::PromptFacts::default()
+    };
+    let prompt = hermes_context::assemble_system_prompt_min(&facts);
+    let parts = hermes_context::assemble_system_prompt_parts_min(&facts);
+    let sections = [
+        ("stable", parts.stable.chars().count()),
+        ("context", parts.context.chars().count()),
+        ("volatile", parts.volatile.chars().count()),
+    ]
+    .iter()
+    .map(|(n, c)| json!({ "name": n, "chars": c }))
+    .collect::<Vec<_>>();
+    Json(json!({
+        "total_chars": prompt.chars().count(),
+        "total_bytes": prompt.len(),
+        "sections": sections,
+        "sources": {
+            "config_yaml_bytes": file_len(&config_path_of(&home)),
+            "soul_bytes": file_len(&home.join("SOUL.md")),
+            "memory_bytes": file_len(&home.join("memories").join("MEMORY.md")),
+            "user_bytes": file_len(&home.join("memories").join("USER.md")),
+        },
+    }))
+    .into_response()
+}
+
+// ---- POST /api/ops/backup ----------------------------------------------------
+// hermes-store portability export of the profile's own state.db into
+// <home>/backups/. A requested output name is reduced to its file
+// name component and always lands inside that dir.
+
+fn backup_stamp() -> String {
+    let iso = crate::dashboard_api::iso_from_unix(now_unix_s());
+    iso.chars().filter(|c| *c != '-' && *c != ':').collect()
+}
+
+async fn run_backup(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    body: Option<Json<Value>>,
+) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let db_path = home.join("state.db");
+    if !db_path.is_file() {
+        return not_found("no session database (state.db) to back up");
+    }
+    let backups = home.join("backups");
+    let requested = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("output").and_then(Value::as_str))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let file_name = match requested {
+        Some(raw) => {
+            // Confine: basename only, never a caller-supplied path.
+            let base = Path::new(&raw)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let base = base.trim().trim_matches('.');
+            if base.is_empty() {
+                return bad("output must name a file inside the backups directory");
+            }
+            if Path::new(base).extension().is_none() {
+                format!("{base}.db")
+            } else {
+                base.to_owned()
+            }
+        }
+        None => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            format!(
+                "hermes-backup-{}-{}-{}.db",
+                backup_stamp(),
+                std::process::id(),
+                nanos
+            )
+        }
+    };
+    let output = backups.join(&file_name);
+    let holder = match hermes_store::StoreHolder::open_own_db(&db_path) {
+        Ok(h) => h,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    match hermes_store::portability::export_snapshot(&holder, &output) {
+        Ok(report) => Json(json!({
+            "ok": true,
+            "archive": output.display().to_string(),
+            "output_path": report.output_path.display().to_string(),
+            "session_count": report.session_count,
+            "message_count": report.message_count,
+            "schema_version": report.schema_version,
+            "bytes": file_len(&output),
+        }))
+        .into_response(),
+        Err(e) => server_err(format!("backup export: {e}")),
+    }
+}
+
+// ---- POST /api/ops/security-audit ---------------------------------------------
+// hermes-security scanner over the profile's own config + skills text
+// files. Findings carry {file,kind,line} only, capped.
+
+const AUDIT_MAX_FILES: usize = 2000;
+const AUDIT_MAX_FILE_BYTES: u64 = 512 * 1024;
+const AUDIT_MAX_FINDINGS: usize = 500;
+
+fn collect_audit_files(home: &Path, out: &mut Vec<PathBuf>) {
+    let mut roots: Vec<PathBuf> = vec![
+        home.join("config.yaml"),
+        home.join("SOUL.md"),
+        home.join("memories").join("MEMORY.md"),
+        home.join("memories").join("USER.md"),
+    ];
+    roots.push(home.join("skills"));
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, budget: &mut usize) {
+        if *budget == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if *budget == 0 {
+                return;
+            }
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.starts_with('.') {
+                continue;
+            }
+            if p.is_dir() {
+                walk(&p, out, budget);
+            } else if p.is_file() {
+                out.push(p);
+                *budget -= 1;
+            }
+        }
+    }
+    let mut budget = AUDIT_MAX_FILES;
+    for root in roots {
+        if root.is_file() {
+            out.push(root);
+        } else if root.is_dir() {
+            walk(&root, out, &mut budget);
+        }
+        if out.len() >= AUDIT_MAX_FILES {
+            break;
+        }
+    }
+    out.truncate(AUDIT_MAX_FILES);
+}
+
+async fn security_audit(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut files = Vec::new();
+    collect_audit_files(&home, &mut files);
+    use hermes_security::SecretScanner as _;
+    let scanner = hermes_security::RegexSecretScanner::new();
+    let mut findings: Vec<Value> = Vec::new();
+    let mut scanned_files = 0usize;
+    let mut truncated = false;
+    'outer: for path in &files {
+        if file_len(path) > AUDIT_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        scanned_files += 1;
+        let rel = path
+            .strip_prefix(&home)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        for finding in scanner.scan_text(&text) {
+            if findings.len() >= AUDIT_MAX_FINDINGS {
+                truncated = true;
+                break 'outer;
+            }
+            let line = text
+                .get(..finding.start.min(text.len()))
+                .unwrap_or("")
+                .matches('\n')
+                .count()
+                + 1;
+            findings.push(json!({ "file": rel, "kind": finding.kind, "line": line }));
+        }
+    }
+    findings.sort_by(|a, b| {
+        a["file"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["file"].as_str().unwrap_or(""))
+            .then_with(|| a["line"].as_u64().cmp(&b["line"].as_u64()))
+            .then_with(|| {
+                a["kind"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["kind"].as_str().unwrap_or(""))
+            })
+    });
+    Json(json!({
+        "findings": findings,
+        "scanned_files": scanned_files,
+        "truncated": truncated,
+    }))
+    .into_response()
+}
+
+// ---- /api/curator -----------------------------------------------------------
+// Python shape: {enabled,paused,interval_hours,last_run_at,
+// min_idle_hours,stale_after_days,archive_after_days}. Settings come
+// from the config `curator:` section (Python defaults when absent);
+// paused/last_run_at also honor <home>/skills/.curator_state, the
+// Python scheduler state file. PUT paused writes both places.
+
+fn curator_state(home: &Path) -> Value {
+    let text = read_text_opt(&home.join("skills").join(".curator_state"));
+    serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({}))
+}
+
+fn bounded_count(config: &Value, key: &str, default: i64) -> i64 {
+    let v = config.get(key).and_then(Value::as_i64).unwrap_or(default);
+    if v < 1 { default } else { v }
+}
+
+async fn get_curator(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let config = match read_config(&home) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let section = config.get("curator").cloned().unwrap_or_else(|| json!({}));
+    let state_file = curator_state(&home);
+    let paused = section
+        .get("paused")
+        .and_then(Value::as_bool)
+        .or_else(|| state_file.get("paused").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let last_run_at = state_file
+        .get("last_run_at")
+        .cloned()
+        .unwrap_or_else(|| section.get("last_run_at").cloned().unwrap_or(Value::Null));
+    Json(json!({
+        "enabled": section.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        "paused": paused,
+        "interval_hours": bounded_count(&section, "interval_hours", 168),
+        "last_run_at": last_run_at,
+        "min_idle_hours": section.get("min_idle_hours").and_then(Value::as_f64).unwrap_or(2.0),
+        "stale_after_days": bounded_count(&section, "stale_after_days", 14),
+        "archive_after_days": bounded_count(&section, "archive_after_days", 30),
+    }))
+    .into_response()
+}
+
+async fn set_curator_paused(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(paused) = body.get("paused").and_then(Value::as_bool) else {
+        return bad("paused must be a boolean");
+    };
+    let mut config = match read_config(&home) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !config.is_object() {
+        config = json!({});
+    }
+    {
+        let obj = config.as_object_mut().expect("object config");
+        let section = obj.entry("curator".to_owned()).or_insert_with(|| json!({}));
+        if !section.is_object() {
+            *section = json!({});
+        }
+        section
+            .as_object_mut()
+            .expect("object curator section")
+            .insert("paused".to_owned(), json!(paused));
+    }
+    if let Err(resp) = write_config(&home, &config) {
+        return resp;
+    }
+    // Mirror into Python's scheduler state file when present in shape.
+    let mut state_file = curator_state(&home);
+    if !state_file.is_object() {
+        state_file = json!({});
+    }
+    state_file
+        .as_object_mut()
+        .expect("object curator state")
+        .insert("paused".to_owned(), json!(paused));
+    let state_path = home.join("skills").join(".curator_state");
+    if let Some(parent) = state_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&state_file) {
+        let tmp = state_path.with_extension("tmp");
+        let _ = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &state_path));
+    }
+    Json(json!({ "ok": true, "paused": paused })).into_response()
+}
+
+async fn run_curator(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let _ = resolve(&state, &uri);
+    conflict("curator runner is not wired in this daemon")
+}
+
+// ---- GET /api/portal ----------------------------------------------------------
+// Python PortalStatus shape plus the package `configured` flag.
+// Derived only from own config + .env key presence (no secret values).
+
+async fn get_portal(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let config = match read_config(&home) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let (_, provider) = config_model_provider(&config);
+    let has_nous_key = env_keys(&home).contains("NOUS_API_KEY");
+    let configured = !provider.is_empty() || has_nous_key;
+    let portal_section = config.get("portal").cloned().unwrap_or_else(|| json!({}));
+    let portal_url = portal_section
+        .get("portal_url")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if has_nous_key {
+                Some("https://portal.nousresearch.com".to_owned())
+            } else {
+                None
+            }
+        });
+    let inference_url = portal_section
+        .get("inference_url")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Json(json!({
+        "configured": configured,
+        "logged_in": has_nous_key,
+        "portal_url": portal_url,
+        "inference_url": inference_url,
+        "provider": provider,
+        "free_tier": false,
+        "account_tier": Value::Null,
+        "subscription_url": "https://portal.nousresearch.com/manage-subscription",
+        "features": [],
+    }))
+    .into_response()
+}
+
+// ---- GET /api/analytics/usage, /api/analytics/models, /api/analytics ----------
+// SPA shapes: AnalyticsResponse (daily/by_model/totals/skills) and
+// ModelsAnalyticsResponse (models/totals/period_days). Aggregates are
+// read-only SQL over the profile's own state.db `sessions` table.
+// The package alias /api/analytics returns the usage shape plus a
+// by_source breakdown. Skills/tools breakdowns have no Rust store
+// source and are returned empty (see module docs/unresolved).
+
+fn parse_days(uri: &Uri) -> i64 {
+    for pair in uri.query().unwrap_or("").split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "days"
+            && let Ok(days) = v.parse::<i64>()
+        {
+            return days.clamp(1, 365);
+        }
+    }
+    30
+}
+
+fn empty_totals() -> Value {
+    json!({
+        "total_input": 0, "total_output": 0, "total_cache_read": 0,
+        "total_reasoning": 0, "total_estimated_cost": 0.0,
+        "total_actual_cost": 0.0, "total_sessions": 0, "total_api_calls": 0,
+    })
+}
+
+async fn analytics_usage(State(state): State<DashboardState>, uri: Uri) -> Response {
+    analytics_usage_inner(&state, &uri, false).await
+}
+
+async fn analytics_alias(State(state): State<DashboardState>, uri: Uri) -> Response {
+    analytics_usage_inner(&state, &uri, true).await
+}
+
+async fn analytics_usage_inner(
+    state: &DashboardState,
+    uri: &Uri,
+    include_sources: bool,
+) -> Response {
+    let (_, home) = match resolve(state, uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let days = parse_days(uri);
+    let db_path = home.join("state.db");
+    if !db_path.is_file() {
+        let mut out = json!({
+            "daily": [], "by_model": [], "totals": empty_totals(),
+            "period_days": days,
+            "skills": { "summary": {
+                "total_skill_loads": 0, "total_skill_edits": 0,
+                "total_skill_actions": 0, "distinct_skills_used": 0,
+            }, "top_skills": [] },
+            "tools": [],
+        });
+        if include_sources {
+            out.as_object_mut()
+                .expect("object")
+                .insert("by_source".to_owned(), json!([]));
+        }
+        return Json(out).into_response();
+    }
+    let store = match hermes_store::ReadOnlyStore::open_read_only(&db_path) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open own state.db read-only: {e}")),
+    };
+    let cutoff = now_unix_s() as f64 - (days as f64) * 86_400.0;
+    let result = store.with_connection(|conn| {
+        // totals
+        let totals_row = conn.query_row(
+            "SELECT COUNT(*), \
+             COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+             COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
+             COALESCE(SUM(estimated_cost_usd),0.0), COALESCE(SUM(actual_cost_usd),0.0), \
+             COALESCE(SUM(api_call_count),0) \
+             FROM sessions WHERE started_at >= ?1",
+            [cutoff],
+            |row| {
+                Ok(json!({
+                    "total_sessions": row.get::<_, i64>(0)?,
+                    "total_input": row.get::<_, i64>(1)?,
+                    "total_output": row.get::<_, i64>(2)?,
+                    "total_cache_read": row.get::<_, i64>(3)?,
+                    "total_reasoning": row.get::<_, i64>(4)?,
+                    "total_estimated_cost": row.get::<_, f64>(5)?,
+                    "total_actual_cost": row.get::<_, f64>(6)?,
+                    "total_api_calls": row.get::<_, i64>(7)?,
+                }))
+            },
+        )?;
+        // daily (UTC day via SQLite date())
+        let mut daily = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(date(started_at, 'unixepoch'), ''), COUNT(*), \
+                 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+                 COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
+                 COALESCE(SUM(estimated_cost_usd),0.0), COALESCE(SUM(actual_cost_usd),0.0), \
+                 COALESCE(SUM(api_call_count),0) \
+                 FROM sessions WHERE started_at >= ?1 \
+                 GROUP BY 1 ORDER BY 1",
+            )?;
+            let rows = stmt.query_map([cutoff], |row| {
+                Ok(json!({
+                    "day": row.get::<_, String>(0)?,
+                    "sessions": row.get::<_, i64>(1)?,
+                    "input_tokens": row.get::<_, i64>(2)?,
+                    "output_tokens": row.get::<_, i64>(3)?,
+                    "cache_read_tokens": row.get::<_, i64>(4)?,
+                    "reasoning_tokens": row.get::<_, i64>(5)?,
+                    "estimated_cost": row.get::<_, f64>(6)?,
+                    "actual_cost": row.get::<_, f64>(7)?,
+                    "api_calls": row.get::<_, i64>(8)?,
+                }))
+            })?;
+            for r in rows {
+                daily.push(r?);
+            }
+        }
+        // by_model
+        let mut by_model = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(NULLIF(model,''), 'unknown'), COUNT(*), \
+                 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+                 COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
+                 COALESCE(SUM(estimated_cost_usd),0.0), \
+                 COALESCE(SUM(api_call_count),0) \
+                 FROM sessions WHERE started_at >= ?1 \
+                 GROUP BY 1 ORDER BY (3 + 4) DESC",
+            )?;
+            let rows = stmt.query_map([cutoff], |row| {
+                Ok(json!({
+                    "model": row.get::<_, String>(0)?,
+                    "sessions": row.get::<_, i64>(1)?,
+                    "input_tokens": row.get::<_, i64>(2)?,
+                    "output_tokens": row.get::<_, i64>(3)?,
+                    "cache_read_tokens": row.get::<_, i64>(4)?,
+                    "reasoning_tokens": row.get::<_, i64>(5)?,
+                    "estimated_cost": row.get::<_, f64>(6)?,
+                    "api_calls": row.get::<_, i64>(7)?,
+                }))
+            })?;
+            for r in rows {
+                by_model.push(r?);
+            }
+        }
+        // by_source (package alias only; computed always, cheap)
+        let mut by_source = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(NULLIF(source,''), 'unknown'), COUNT(*), \
+                 COALESCE(SUM(message_count),0) \
+                 FROM sessions WHERE started_at >= ?1 \
+                 GROUP BY 1 ORDER BY 2 DESC",
+            )?;
+            let rows = stmt.query_map([cutoff], |row| {
+                Ok(json!({
+                    "source": row.get::<_, String>(0)?,
+                    "sessions": row.get::<_, i64>(1)?,
+                    "messages": row.get::<_, i64>(2)?,
+                }))
+            })?;
+            for r in rows {
+                by_source.push(r?);
+            }
+        }
+        Ok((totals_row, daily, by_model, by_source))
+    });
+    let (totals, daily, by_model, by_source) = match result {
+        Ok(v) => v,
+        Err(e) => return server_err(format!("analytics query: {e}")),
+    };
+    let mut out = json!({
+        "daily": daily,
+        "by_model": by_model,
+        "totals": totals,
+        "period_days": days,
+        "skills": { "summary": {
+            "total_skill_loads": 0, "total_skill_edits": 0,
+            "total_skill_actions": 0, "distinct_skills_used": 0,
+        }, "top_skills": [] },
+        "tools": [],
+    });
+    if include_sources {
+        out.as_object_mut()
+            .expect("object")
+            .insert("by_source".to_owned(), json!(by_source));
+    }
+    Json(out).into_response()
+}
+
+async fn analytics_models(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let days = parse_days(&uri);
+    let db_path = home.join("state.db");
+    if !db_path.is_file() {
+        let mut totals = empty_totals();
+        totals
+            .as_object_mut()
+            .expect("object")
+            .insert("distinct_models".to_owned(), json!(0));
+        return Json(json!({ "models": [], "totals": totals, "period_days": days }))
+            .into_response();
+    }
+    let store = match hermes_store::ReadOnlyStore::open_read_only(&db_path) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open own state.db read-only: {e}")),
+    };
+    let cutoff = now_unix_s() as f64 - (days as f64) * 86_400.0;
+    let result = store.with_connection(|conn| {
+        let mut models = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(NULLIF(model,''), 'unknown'), \
+                 COALESCE(billing_provider,''), COUNT(*), \
+                 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+                 COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
+                 COALESCE(SUM(estimated_cost_usd),0.0), COALESCE(SUM(actual_cost_usd),0.0), \
+                 COALESCE(SUM(api_call_count),0), COALESCE(SUM(tool_call_count),0), \
+                 COALESCE(MAX(COALESCE(last_activity_at, started_at)),0) \
+                 FROM sessions WHERE started_at >= ?1 \
+                 GROUP BY 1, 2 ORDER BY (4 + 5) DESC",
+            )?;
+            let rows = stmt.query_map([cutoff], |row| {
+                let sessions: i64 = row.get(2)?;
+                let input: i64 = row.get(3)?;
+                let output: i64 = row.get(4)?;
+                let avg = if sessions > 0 {
+                    (input + output) as f64 / sessions as f64
+                } else {
+                    0.0
+                };
+                Ok(json!({
+                    "model": row.get::<_, String>(0)?,
+                    "provider": row.get::<_, String>(1)?,
+                    "sessions": sessions,
+                    "input_tokens": input,
+                    "output_tokens": output,
+                    "cache_read_tokens": row.get::<_, i64>(5)?,
+                    "reasoning_tokens": row.get::<_, i64>(6)?,
+                    "estimated_cost": row.get::<_, f64>(7)?,
+                    "actual_cost": row.get::<_, f64>(8)?,
+                    "api_calls": row.get::<_, i64>(9)?,
+                    "tool_calls": row.get::<_, i64>(10)?,
+                    "last_used_at": row.get::<_, f64>(11)?,
+                    "avg_tokens_per_session": avg,
+                    "capabilities": {},
+                }))
+            })?;
+            for r in rows {
+                models.push(r?);
+            }
+        }
+        let totals_row = conn.query_row(
+            "SELECT COUNT(*), \
+             COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+             COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
+             COALESCE(SUM(estimated_cost_usd),0.0), COALESCE(SUM(actual_cost_usd),0.0), \
+             COALESCE(SUM(api_call_count),0) \
+             FROM sessions WHERE started_at >= ?1",
+            [cutoff],
+            |row| {
+                Ok(json!({
+                    "total_sessions": row.get::<_, i64>(0)?,
+                    "total_input": row.get::<_, i64>(1)?,
+                    "total_output": row.get::<_, i64>(2)?,
+                    "total_cache_read": row.get::<_, i64>(3)?,
+                    "total_reasoning": row.get::<_, i64>(4)?,
+                    "total_estimated_cost": row.get::<_, f64>(5)?,
+                    "total_actual_cost": row.get::<_, f64>(6)?,
+                    "total_api_calls": row.get::<_, i64>(7)?,
+                }))
+            },
+        )?;
+        Ok((models, totals_row))
+    });
+    let (models, mut totals) = match result {
+        Ok(v) => v,
+        Err(e) => return server_err(format!("analytics query: {e}")),
+    };
+    let distinct_models = models
+        .iter()
+        .filter_map(|m| m["model"].as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    totals
+        .as_object_mut()
+        .expect("object")
+        .insert("distinct_models".to_owned(), json!(distinct_models));
+    Json(json!({ "models": models, "totals": totals, "period_days": days })).into_response()
+}
+
+// ---- /api/memory (builtin provider status / select / reset) ------------------
+// Python shapes: GET {active, providers, builtin_files:{memory,user}}
+// over <home>/memories/{MEMORY.md,USER.md}; PUT provider writes the
+// config `memory.provider`; POST reset deletes builtin files.
+// Plugin provider discovery/configure endpoints have no Rust backing
+// and are not registered here (listed as unresolved).
+
+const MEMORY_FILES: [(&str, &str); 2] = [("MEMORY.md", "memory"), ("USER.md", "user")];
+
+async fn get_memory(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let config = match read_config(&home) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let active = config
+        .get("memory")
+        .and_then(|m| m.get("provider"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut files = Map::new();
+    for (fname, key) in MEMORY_FILES {
+        files.insert(
+            key.to_owned(),
+            json!(file_len(&home.join("memories").join(fname))),
+        );
+    }
+    Json(json!({
+        "active": active,
+        "providers": [],
+        "builtin_files": Value::Object(files),
+    }))
+    .into_response()
+}
+
+async fn set_memory_provider(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(provider) = body.get("provider").and_then(Value::as_str) else {
+        return bad("provider must be a string");
+    };
+    let provider = provider.trim().to_owned();
+    let mut config = match read_config(&home) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !config.is_object() {
+        config = json!({});
+    }
+    if let Some(obj) = config.as_object_mut() {
+        let section = obj.entry("memory".to_owned()).or_insert_with(|| json!({}));
+        if !section.is_object() {
+            *section = json!({});
+        }
+        if let Some(section_obj) = section.as_object_mut() {
+            section_obj.insert("provider".to_owned(), json!(provider));
+        }
+    }
+    if let Err(resp) = write_config(&home, &config) {
+        return resp;
+    }
+    Json(json!({ "ok": true, "active": provider })).into_response()
+}
+
+async fn reset_memory(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    body: Option<Json<Value>>,
+) -> Response {
+    let (_, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let target_raw = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("target").and_then(Value::as_str))
+        .unwrap_or("all");
+    let target = target_raw.trim().to_lowercase();
+    if !matches!(target.as_str(), "all" | "memory" | "user") {
+        return bad("target must be all, memory, or user");
+    }
+    let mut deleted = Vec::new();
+    for (fname, key) in MEMORY_FILES {
+        if target != "all" && target != key {
+            continue;
+        }
+        let path = home.join("memories").join(fname);
+        if path.is_file() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => deleted.push(fname),
+                Err(e) => return server_err(format!("Could not delete {fname}: {e}")),
+            }
+        }
+    }
+    Json(json!({ "ok": true, "deleted": deleted })).into_response()
+}
+
+// ---- route registration ---------------------------------------------------------
+
+/// All ops/system dashboard routes (merged by the integrator into
+/// the dashboard router).
+pub fn routes() -> axum::Router<crate::dashboard_api::DashboardState> {
+    use axum::routing::{get, post, put};
+    axum::Router::new()
+        .route("/api/ops/doctor", get(doctor_handler).post(doctor_handler))
+        .route("/api/ops/checkpoints", get(list_checkpoints))
+        .route("/api/ops/checkpoints/prune", post(prune_checkpoints))
+        .route("/api/ops/hooks", get(list_hooks))
+        .route("/api/ops/prompt-size", post(prompt_size))
+        .route("/api/ops/backup", post(run_backup))
+        .route("/api/ops/security-audit", post(security_audit))
+        .route("/api/curator", get(get_curator))
+        .route("/api/curator/paused", put(set_curator_paused))
+        .route("/api/curator/run", post(run_curator))
+        .route("/api/portal", get(get_portal))
+        .route("/api/analytics", get(analytics_alias))
+        .route("/api/analytics/usage", get(analytics_usage))
+        .route("/api/analytics/models", get(analytics_models))
+        .route("/api/memory", get(get_memory))
+        .route("/api/memory/provider", put(set_memory_provider))
+        .route("/api/memory/reset", post(reset_memory))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn test_state(home: &Path) -> DashboardState {
+        Arc::new(crate::state::RuntimeState::new(4242, home.to_path_buf()))
+    }
+
+    fn uri(path: &str) -> Uri {
+        path.parse().expect("uri")
+    }
+
+    async fn body_and_status(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let value = serde_json::from_slice(&bytes).expect("json body");
+        (status, value)
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        body_and_status(resp).await.1
+    }
+
+    fn insert_session(home: &Path, id: &str, source: &str, model: &str, started_at: f64) {
+        let holder =
+            hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+        let sql = format!(
+            "INSERT INTO sessions (id, source, model, billing_provider, started_at, \
+             input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, \
+             estimated_cost_usd, actual_cost_usd, api_call_count, tool_call_count, \
+             message_count, last_activity_at) VALUES ('{id}', '{source}', '{model}', \
+             'testprov', {started_at}, 100, 50, 10, 5, 0.25, 0.25, 3, 2, 7, {started_at})"
+        );
+        holder
+            .with_connection(|conn| {
+                conn.execute_batch(&sql).expect("insert session");
+                Ok(())
+            })
+            .expect("with_connection");
+    }
+
+    #[test]
+    fn routes_construct_without_state() {
+        let _router = routes();
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_checks_over_own_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let body = body_json(doctor_handler(State(state), uri("/api/ops/doctor")).await).await;
+        let checks = body["checks"].as_array().expect("checks");
+        assert_eq!(checks.len(), 4);
+        assert_eq!(checks[0]["name"], "profile_home");
+        assert_eq!(checks[0]["status"], "ok");
+        assert_eq!(checks[0]["ok"], true);
+        assert_eq!(body["overall"], "degraded");
+        assert_eq!(body["profile"], "default");
+    }
+
+    #[tokio::test]
+    async fn hooks_list_real_config_entries_with_consent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "hooks:\n  pre_tool_call:\n    - command: \"/bin/true --check\"\n      matcher: \"bash\"\n      timeout: 5\n    - command: \"/bin/false\"\n  session_start:\n    - command: \"/bin/echo hi\"\n",
+        )
+        .expect("config");
+        std::fs::write(
+            home.join("shell-hooks-allowlist.json"),
+            json!({ "approvals": [{ "event": "pre_tool_call", "command": "/bin/true --check", "approved_at": "2026-01-01T00:00:00Z" }] })
+                .to_string(),
+        )
+        .expect("allowlist");
+        let state = test_state(home);
+        let body = body_json(list_hooks(State(state), uri("/api/ops/hooks")).await).await;
+        let hooks = body["hooks"].as_array().expect("hooks");
+        assert_eq!(hooks.len(), 3);
+        let first = hooks
+            .iter()
+            .find(|h| h["command"] == "/bin/true --check")
+            .expect("approved hook");
+        assert_eq!(first["allowed"], true);
+        assert_eq!(first["approved_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(first["matcher"], "bash");
+        assert_eq!(first["timeout"], 5);
+        let third = hooks
+            .iter()
+            .find(|h| h["command"] == "/bin/false")
+            .expect("unapproved hook");
+        assert_eq!(third["allowed"], false);
+        assert!(body["valid_events"].as_array().expect("events").len() > 10);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_list_and_prune_oldest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let session_dir = home.join("checkpoints").join("sess-1");
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        std::fs::write(session_dir.join("state.bin"), b"12345").expect("checkpoint file");
+        let cc = home.join("backups").join("config-checkpoint");
+        std::fs::create_dir_all(&cc).expect("config checkpoint dir");
+        std::fs::write(cc.join("aaa-old.db"), b"old").expect("old file");
+        std::fs::write(cc.join("bbb-new.db"), b"new!").expect("new file");
+        let state = test_state(home);
+        let body =
+            body_json(list_checkpoints(State(state.clone()), uri("/api/ops/checkpoints")).await)
+                .await;
+        assert_eq!(body["sessions"][0]["session"], "sess-1");
+        assert_eq!(body["sessions"][0]["bytes"], 5);
+        assert_eq!(body["total_bytes"], 5);
+        assert_eq!(body["config_checkpoints"].as_array().expect("cc").len(), 2);
+        let pruned = body_json(
+            prune_checkpoints(
+                State(state),
+                uri("/api/ops/checkpoints/prune"),
+                Some(Json(json!({}))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(pruned["pruned"], json!(["aaa-old.db"]));
+        assert!(!cc.join("aaa-old.db").exists());
+        assert!(cc.join("bbb-new.db").exists());
+    }
+
+    #[tokio::test]
+    async fn prompt_size_counts_real_profile_facts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join("SOUL.md"), "You are a careful test agent.").expect("soul");
+        std::fs::create_dir_all(home.join("memories")).expect("memories");
+        std::fs::write(
+            home.join("memories").join("MEMORY.md"),
+            "- likes tea\n- prefers concise answers\n",
+        )
+        .expect("memory");
+        std::fs::create_dir_all(home.join("skills").join("demo-skill")).expect("skill");
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: testprov\n  default: test-model\n",
+        )
+        .expect("config");
+        let state = test_state(home);
+        let body =
+            body_json(prompt_size(State(state.clone()), uri("/api/ops/prompt-size")).await).await;
+        assert!(body["total_chars"].as_u64().expect("total") > 0);
+        let stable = body["sections"]
+            .as_array()
+            .expect("sections")
+            .iter()
+            .find(|s| s["name"] == "stable")
+            .expect("stable")
+            .clone();
+        assert!(stable["chars"].as_u64().expect("stable chars") > 0);
+        // Malformed profile must be a 400, never a panic.
+        let (status, _) = body_and_status(
+            prompt_size(State(state), uri("/api/ops/prompt-size?profile=..%2Fevil")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn backup_exports_own_state_db_and_missing_db_404s() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let (status, _) = body_and_status(
+            run_backup(
+                State(state.clone()),
+                uri("/api/ops/backup"),
+                Some(Json(json!({}))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        insert_session(home, "s1", "cli", "m1", now_unix_s() as f64);
+        let body = body_json(
+            run_backup(
+                State(state),
+                uri("/api/ops/backup"),
+                Some(Json(json!({ "output": "../../evil-name.db" }))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["session_count"], 1);
+        let archive = PathBuf::from(body["archive"].as_str().expect("archive"));
+        assert!(archive.parent().expect("parent").ends_with("backups"));
+        assert_eq!(
+            archive.file_name().expect("name"),
+            "evil-name.db",
+            "caller path must be confined to its basename inside backups/"
+        );
+        assert!(archive.is_file());
+    }
+
+    #[tokio::test]
+    async fn security_audit_finds_secrets_without_leaking_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: test\ntoken: sk-projScannerFixtureValue1234567890\n",
+        )
+        .expect("config");
+        let state = test_state(home);
+        let body =
+            body_json(security_audit(State(state), uri("/api/ops/security-audit")).await).await;
+        let findings = body["findings"].as_array().expect("findings");
+        assert!(
+            !findings.is_empty(),
+            "expected at least one finding: {body}"
+        );
+        assert!(findings.iter().all(|f| f["file"] == "config.yaml"));
+        assert!(
+            findings
+                .iter()
+                .all(|f| f["line"].as_u64().expect("line") >= 1)
+        );
+        let rendered = body.to_string();
+        assert!(
+            !rendered.contains("wJalrXUtnFEMI"),
+            "findings must not leak secret text"
+        );
+    }
+
+    #[tokio::test]
+    async fn curator_get_put_run409_and_malformed_400() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "curator:\n  enabled: false\n  interval_hours: 24\n",
+        )
+        .expect("config");
+        let state = test_state(home);
+        let body = body_json(get_curator(State(state.clone()), uri("/api/curator")).await).await;
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["paused"], false);
+        assert_eq!(body["interval_hours"], 24);
+        assert_eq!(body["stale_after_days"], 14);
+        let put = body_json(
+            set_curator_paused(
+                State(state.clone()),
+                uri("/api/curator/paused"),
+                Json(json!({ "paused": true })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(put, json!({ "ok": true, "paused": true }));
+        let after = body_json(get_curator(State(state.clone()), uri("/api/curator")).await).await;
+        assert_eq!(after["paused"], true);
+        let (status, _) = body_and_status(
+            set_curator_paused(
+                State(state.clone()),
+                uri("/api/curator/paused"),
+                Json(json!({ "paused": "yes" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, err_body) =
+            body_and_status(run_curator(State(state), uri("/api/curator/run")).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(err_body["error"], "api_error");
+    }
+
+    #[tokio::test]
+    async fn portal_derives_status_without_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let body = body_json(get_portal(State(state.clone()), uri("/api/portal")).await).await;
+        assert_eq!(body["configured"], false);
+        assert_eq!(body["logged_in"], false);
+        assert_eq!(body["provider"], "");
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: nous\n  default: hermes-3\n",
+        )
+        .expect("config");
+        std::fs::write(
+            home.join(".env"),
+            "NOUS_API_KEY=nous-secret-value-1234567890\n",
+        )
+        .expect("env");
+        let body = body_json(get_portal(State(state), uri("/api/portal")).await).await;
+        assert_eq!(body["configured"], true);
+        assert_eq!(body["logged_in"], true);
+        assert_eq!(body["provider"], "nous");
+        assert!(
+            !body.to_string().contains("nous-secret-value"),
+            "portal must not leak env values"
+        );
+    }
+
+    #[tokio::test]
+    async fn analytics_aggregates_own_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let now = now_unix_s() as f64;
+        insert_session(home, "s1", "cli", "m1", now);
+        insert_session(home, "s2", "cli", "m1", now - 40.0 * 86_400.0);
+        let state = test_state(home);
+        // No DB yet in a second home: empty aggregates, still 200.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let empty_state = test_state(empty_dir.path());
+        let empty = body_json(
+            analytics_usage(State(empty_state), uri("/api/analytics/usage?days=30")).await,
+        )
+        .await;
+        assert_eq!(empty["totals"]["total_sessions"], 0);
+        let usage = body_json(
+            analytics_usage(State(state.clone()), uri("/api/analytics/usage?days=30")).await,
+        )
+        .await;
+        assert_eq!(usage["totals"]["total_sessions"], 1);
+        assert_eq!(usage["totals"]["total_input"], 100);
+        assert_eq!(usage["by_model"][0]["model"], "m1");
+        assert_eq!(usage["daily"].as_array().expect("daily").len(), 1);
+        let alias =
+            body_json(analytics_alias(State(state.clone()), uri("/api/analytics?days=365")).await)
+                .await;
+        assert_eq!(alias["totals"]["total_sessions"], 2);
+        assert_eq!(alias["by_source"][0]["source"], "cli");
+        assert_eq!(alias["by_source"][0]["sessions"], 2);
+        let models =
+            body_json(analytics_models(State(state), uri("/api/analytics/models?days=365")).await)
+                .await;
+        assert_eq!(models["models"].as_array().expect("models").len(), 1);
+        assert_eq!(models["models"][0]["provider"], "testprov");
+        assert_eq!(models["totals"]["distinct_models"], 1);
+        assert_eq!(models["totals"]["total_sessions"], 2);
+    }
+
+    #[tokio::test]
+    async fn memory_get_put_reset_flow_and_malformed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("memories")).expect("memories");
+        std::fs::write(home.join("memories").join("MEMORY.md"), "remember the tea")
+            .expect("memory");
+        std::fs::write(home.join("memories").join("USER.md"), "user facts here").expect("user");
+        let state = test_state(home);
+        let body = body_json(get_memory(State(state.clone()), uri("/api/memory")).await).await;
+        assert_eq!(body["active"], "");
+        assert_eq!(body["builtin_files"]["memory"], 16);
+        assert_eq!(body["builtin_files"]["user"], 15);
+        let put = body_json(
+            set_memory_provider(
+                State(state.clone()),
+                uri("/api/memory/provider"),
+                Json(json!({ "provider": "builtin" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(put, json!({ "ok": true, "active": "builtin" }));
+        let (status, _) = body_and_status(
+            set_memory_provider(
+                State(state.clone()),
+                uri("/api/memory/provider"),
+                Json(json!({ "provider": 123 })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = body_and_status(
+            reset_memory(
+                State(state.clone()),
+                uri("/api/memory/reset"),
+                Some(Json(json!({ "target": "bogus" }))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let reset = body_json(
+            reset_memory(
+                State(state),
+                uri("/api/memory/reset"),
+                Some(Json(json!({ "target": "memory" }))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(reset, json!({ "ok": true, "deleted": ["MEMORY.md"] }));
+        assert!(!home.join("memories").join("MEMORY.md").exists());
+        assert!(home.join("memories").join("USER.md").exists());
+    }
+}

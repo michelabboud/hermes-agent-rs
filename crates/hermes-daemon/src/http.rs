@@ -205,6 +205,13 @@ pub fn dashboard_router(state: HttpState) -> Router {
         .route("/health", get(dashboard_health))
         .route("/api/health", get(dashboard_health))
         .merge(crate::dashboard_api::dashboard_api_routes())
+        .merge(crate::dashboard_api_chat::routes())
+        .merge(crate::dashboard_api_files::routes())
+        .merge(crate::dashboard_api_ops::routes())
+        .merge(crate::dashboard_api_messaging::routes())
+        .merge(crate::dashboard_api_ext::routes())
+        .merge(crate::dashboard_api_models::routes())
+        .merge(crate::dashboard_api_ops2::routes())
         .fallback(dashboard_spa)
         .with_state(state)
 }

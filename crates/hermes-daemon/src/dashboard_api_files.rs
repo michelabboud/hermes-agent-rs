@@ -1,0 +1,3843 @@
+//! Dashboard Files, Logs and Git APIs (fan-out package P2).
+//!
+//! Mirrors the Python `web_routers/files.py` managed-files and `/api/fs`
+//! surface, the `status.py` logs router, and `web_routers/git.py` review
+//! rail, backed only by the daemon profile's own home directory (hard
+//! constraint 1: no other component's files or databases are opened).
+//!
+//! Confinement (stricter than the Python host-wide defaults, per the
+//! package contract): every file and git path resolves under the
+//! canonical profile home. `..` components are rejected before
+//! resolution, symlink escapes are rejected by canonical-prefix checks,
+//! and credential-store names (`.env*`, `config.yaml`, `auth.json`,
+//! `.ssh/` trees, ...) are hidden from listings and refused for
+//! read/write/delete, mirroring Python's sensitive-path denylist.
+//! `state.db` / `cron.db` under the home are write/delete refused so the
+//! file browser can never corrupt the daemon's own stores.
+//!
+//! Git runs fixed-argv via `git -C <confined cwd>` (never a shell),
+//! stdin nulled, terminal prompts disabled, with a hard timeout.
+//! A missing `git` binary is a structured 503, never a panic.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, Write as IoWrite};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, UNIX_EPOCH};
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Multipart, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::{Value, json};
+
+use crate::dashboard_api::{DashboardState, iso_from_unix, profile_home};
+
+type ApiResult<T> = Result<T, Response>;
+
+fn err(status: StatusCode, detail: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "detail": detail.into(), "error": "api_error" })),
+    )
+        .into_response()
+}
+
+fn bad(detail: impl Into<String>) -> Response {
+    err(StatusCode::BAD_REQUEST, detail)
+}
+
+fn not_found(detail: impl Into<String>) -> Response {
+    err(StatusCode::NOT_FOUND, detail)
+}
+
+fn forbidden(detail: impl Into<String>) -> Response {
+    err(StatusCode::FORBIDDEN, detail)
+}
+
+fn server_err(detail: impl Into<String>) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, detail)
+}
+
+fn not_implemented(detail: impl Into<String>) -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({ "detail": detail.into(), "error": "not_implemented" })),
+    )
+        .into_response()
+}
+
+// ---- caps (mirror Python constants) ----------------------------------------
+
+/// Python `_MANAGED_FILE_MAX_BYTES` (web_server.py).
+const MANAGED_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// Python `_FS_TEXT_SOURCE_MAX_BYTES`.
+const FS_TEXT_SOURCE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Python `_FS_TEXT_PREVIEW_MAX_BYTES`.
+const FS_TEXT_PREVIEW_MAX_BYTES: usize = 512 * 1024;
+/// Python `_FS_TEXT_WRITE_MAX_BYTES`.
+const FS_TEXT_WRITE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Python `_FS_DATA_URL_MAX_BYTES` (= WEBAPP_ATTACHMENT_MAX_BYTES).
+const FS_DATA_URL_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Python `_GIT_TIMEOUT` seconds.
+const GIT_TIMEOUT_SECS: u64 = 30;
+
+/// Directory basenames hidden from `/api/fs/list` (Python `_FS_READDIR_HIDDEN`).
+const FS_READDIR_HIDDEN: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".cache",
+    ".next",
+    ".turbo",
+    ".venv",
+    "__pycache__",
+    "build",
+    "dist",
+    "node_modules",
+    "target",
+    "venv",
+];
+
+/// Credential-store basenames never listed/read/written (subset of Python's
+/// `_SENSITIVE_MANAGED_FILE_BASENAMES` covering Hermes' own stores).
+const SENSITIVE_BASENAMES: &[&str] = &[
+    "auth.json",
+    "auth.lock",
+    "credentials",
+    "credentials.db",
+    "config.yaml",
+    ".anthropic_oauth.json",
+    "google_token.json",
+    "google_client_secret.json",
+    "google_oauth_pending.json",
+    "google_oauth.json",
+    "webhook_subscriptions.json",
+    "vault.key",
+    "vault.json.enc",
+    ".netrc",
+    ".npmrc",
+    ".git-credentials",
+];
+
+/// Path components (lowercase) whose subtree is credential material.
+const SENSITIVE_DIR_PARTS: &[&str] = &[".ssh", ".aws", ".gnupg", "mcp-tokens"];
+
+/// The daemon's own database files: reads allowed (own profile), writes
+/// and deletes refused through the file browser.
+const OWN_DB_BASENAMES: &[&str] = &["state.db", "cron.db"];
+
+fn is_sensitive_filename(name: &str) -> bool {
+    let lowered = name.to_lowercase();
+    if lowered == ".env" || lowered.starts_with(".env.") || lowered == ".envrc" {
+        return true;
+    }
+    SENSITIVE_BASENAMES.contains(&lowered.as_str())
+}
+
+fn is_sensitive_path(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_sensitive_filename(name)
+    {
+        return true;
+    }
+    path.components().any(|c| match c {
+        Component::Normal(part) => part
+            .to_str()
+            .map(|s| SENSITIVE_DIR_PARTS.contains(&s.to_lowercase().as_str()))
+            .unwrap_or(false),
+        _ => false,
+    })
+}
+
+fn is_own_db_name(name: &str) -> bool {
+    OWN_DB_BASENAMES.contains(&name.to_lowercase().as_str())
+}
+
+// ---- query parsing ----------------------------------------------------------
+
+fn url_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Query parameters as a map (last value wins), mirroring the tiny
+/// hand parser in `dashboard_api.rs` but covering every key this
+/// module consumes. Malformed pairs are skipped, never panics.
+fn query_map(uri: &Uri) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(query) = uri.query() else {
+        return out;
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        match pair.split_once('=') {
+            Some((key, value)) => {
+                out.insert(url_decode(key), url_decode(value));
+            }
+            None => {
+                out.insert(url_decode(pair), String::new());
+            }
+        }
+    }
+    out
+}
+
+fn query_profile(params: &BTreeMap<String, String>) -> Option<String> {
+    params.get("profile").cloned()
+}
+
+// ---- MIME -------------------------------------------------------------------
+
+fn mime_type_of(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "avi" => "video/x-msvideo",
+        "bmp" => "image/bmp",
+        "flac" => "audio/flac",
+        "gif" => "image/gif",
+        "jpeg" | "jpg" => "image/jpeg",
+        "m4a" => "audio/mp4",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "wav" => "audio/wav",
+        "webm" => "video/webm",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "htm" | "html" => "text/html",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "md" => "text/markdown",
+        "py" => "text/x-python",
+        "rs" => "text/rustscript",
+        "sh" => "text/x-shellscript",
+        "toml" | "ini" | "conf" => "text/plain",
+        "txt" => "text/plain",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        _ => "application/octet-stream",
+    }
+}
+
+fn preview_language_of(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "c" | "h" => "c",
+        "conf" => "ini",
+        "cpp" | "hpp" => "cpp",
+        "css" => "css",
+        "csv" => "csv",
+        "go" => "go",
+        "graphql" => "graphql",
+        "html" | "htm" => "html",
+        "java" => "java",
+        "js" | "mjs" => "javascript",
+        "json" => "json",
+        "jsx" => "jsx",
+        "kt" => "kotlin",
+        "lua" => "lua",
+        "md" => "markdown",
+        "py" => "python",
+        "rb" => "ruby",
+        "rs" => "rust",
+        "sh" | "zsh" => "shell",
+        "sql" => "sql",
+        "svg" => "xml",
+        "toml" => "toml",
+        "ts" => "typescript",
+        "tsx" => "tsx",
+        "txt" => "text",
+        "xml" => "xml",
+        "yaml" | "yml" => "yaml",
+        _ => "text",
+    }
+}
+
+fn looks_binary(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    if data.contains(&0) {
+        return true;
+    }
+    let suspicious = data
+        .iter()
+        .filter(|b| **b < 32 && !matches!(**b, 9 | 10 | 13))
+        .count();
+    (suspicious as f64 / data.len() as f64) > 0.12
+}
+
+// ---- confinement ------------------------------------------------------------
+
+/// Canonical profile-home root (created when missing, as Python's
+/// managed-files policy creates its default root).
+fn canonical_root(state: &DashboardState, profile: Option<&str>) -> ApiResult<PathBuf> {
+    let home = profile_home(state, profile)?;
+    if !home.exists()
+        && let Err(e) = std::fs::create_dir_all(&home)
+    {
+        return Err(server_err(format!("create {}: {e}", home.display())));
+    }
+    home.canonicalize()
+        .map_err(|e| server_err(format!("resolve {}: {e}", home.display())))
+}
+
+fn has_dotdot(raw: &str) -> bool {
+    raw.split('/').any(|part| part == "..") || raw.split('\\').any(|part| part == "..")
+}
+
+/// Lexical candidate under `root` (no `..`, absolute paths admitted only
+/// when already under the root). The returned path is not yet canonical.
+fn lexical_candidate(root: &Path, raw: Option<&str>) -> ApiResult<PathBuf> {
+    let text = raw.map(str::trim).unwrap_or("");
+    if text.is_empty() || text == "." || text == "/" {
+        return Ok(root.to_path_buf());
+    }
+    if has_dotdot(text) {
+        return Err(bad("Path cannot contain '..'"));
+    }
+    if text.starts_with("file:") {
+        return Err(bad("Path must not be a file: URL"));
+    }
+    let candidate = PathBuf::from(text);
+    if candidate.is_absolute() {
+        // Normalize `.` components away lexically for the prefix check;
+        // canonicalization below settles symlinks.
+        Ok(candidate)
+    } else {
+        Ok(root.join(candidate))
+    }
+}
+
+/// Resolve `raw` under canonical `root`. Existing paths are fully
+/// canonicalized (symlink escapes become 403). For writes of not-yet
+/// existing paths the nearest existing ancestor is canonicalized and
+/// the remaining tail appended, then the prefix is re-checked.
+fn resolve_under(root: &Path, raw: Option<&str>, for_write: bool) -> ApiResult<PathBuf> {
+    let candidate = lexical_candidate(root, raw)?;
+    if !for_write || candidate.exists() {
+        let resolved = candidate.canonicalize().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                not_found("Path not found")
+            } else {
+                bad(format!("Invalid path: {e}"))
+            }
+        })?;
+        if !resolved.starts_with(root) {
+            return Err(forbidden("Path outside managed files root"));
+        }
+        return Ok(resolved);
+    }
+    // Write path that does not exist yet: canonicalize the nearest
+    // existing ancestor, append the (dotdot-free) tail, re-check.
+    let mut existing = candidate.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if existing.exists() {
+            break;
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .map_err(|e| bad(format!("Invalid path: {e}")))?;
+    if !resolved.starts_with(root) {
+        return Err(forbidden("Path outside managed files root"));
+    }
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+    if !resolved.starts_with(root) {
+        return Err(forbidden("Path outside managed files root"));
+    }
+    Ok(resolved)
+}
+
+/// Refuse reads/writes/deletes on credential names (403, Python parity).
+fn refuse_sensitive(target: &Path) -> ApiResult<()> {
+    if is_sensitive_path(target) {
+        return Err(forbidden("Access to sensitive files is not allowed"));
+    }
+    Ok(())
+}
+
+/// Refuse writes/deletes on credential names and the daemon's own DBs.
+fn refuse_sensitive_write(target: &Path) -> ApiResult<()> {
+    if is_sensitive_path(target) {
+        return Err(forbidden("Writing sensitive files is not allowed"));
+    }
+    if let Some(name) = target.file_name().and_then(|n| n.to_str())
+        && is_own_db_name(name)
+    {
+        return Err(forbidden("Writing sensitive files is not allowed"));
+    }
+    Ok(())
+}
+
+fn managed_meta(root: &Path) -> Value {
+    let root_text = root.display().to_string();
+    json!({
+        "root": root_text,
+        "locked_root": root_text,
+        "can_change_path": false,
+    })
+}
+
+fn merge_managed_meta(obj: &mut Value, root: &Path) {
+    if let (Some(map), Value::Object(meta)) = (obj.as_object_mut(), managed_meta(root)) {
+        map.extend(meta);
+    }
+}
+
+fn mtime_parts(meta: &std::fs::Metadata) -> (f64, String) {
+    let (secs, nanos) = match meta.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs(), d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                (0u64.wrapping_sub(d.as_secs()), d.subsec_nanos())
+            }
+        },
+        Err(_) => (0, 0),
+    };
+    let seconds = secs as f64 + nanos as f64 / 1_000_000_000.0;
+    (seconds, iso_from_unix(secs))
+}
+
+/// One directory-entry row. Carries both the SPA's `ManagedFileEntry`
+/// keys (`is_directory`, `mtime`, `mime_type`) and the package keys
+/// (`is_dir`, `modified_at`) so either consumer reads correctly.
+fn entry_json(root: &Path, path: &Path) -> Option<Value> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_owned();
+    if is_sensitive_filename(&name) {
+        return None;
+    }
+    // Symlink escapes are hidden from listings entirely.
+    let resolved = match path.canonicalize() {
+        Ok(p) => p,
+        Err(_) => {
+            // Broken link: keep a placeholder only when the link itself
+            // sits inside the root (Python parity).
+            let lexical_parent = path.parent().unwrap_or(root);
+            if lexical_parent
+                .canonicalize()
+                .ok()
+                .is_some_and(|p| p == *root)
+                || path.parent().is_some_and(|parent| parent.starts_with(root))
+            {
+                return Some(json!({
+                    "name": name,
+                    "path": path.display().to_string(),
+                    "is_directory": false,
+                    "is_dir": false,
+                    "broken_link": true,
+                    "size": Value::Null,
+                    "mtime": Value::Null,
+                    "modified_at": Value::Null,
+                    "mime_type": Value::Null,
+                }));
+            }
+            return None;
+        }
+    };
+    if !resolved.starts_with(root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&resolved).ok()?;
+    let is_dir = meta.is_dir();
+    let (mtime, modified_at) = mtime_parts(&meta);
+    Some(json!({
+        "name": name,
+        "path": resolved.display().to_string(),
+        "is_directory": is_dir,
+        "is_dir": is_dir,
+        "size": if is_dir { Value::Null } else { json!(meta.len()) },
+        "mtime": mtime,
+        "modified_at": modified_at,
+        "mime_type": if is_dir { Value::Null } else { json!(mime_type_of(&resolved)) },
+    }))
+}
+
+/// Atomically replace `path` with `bytes` (sibling temp + fsync + rename).
+/// Preserves an existing file's permissions when `preserve_mode` is set.
+fn atomic_write(path: &Path, bytes: &[u8], preserve_mode: bool) -> ApiResult<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hermes-file"),
+        std::process::id()
+    ));
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                server_err(format!("sync {}: {e}", tmp.display()))
+            })?;
+        if preserve_mode && let Ok(meta) = std::fs::metadata(path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = file
+                    .set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()));
+            }
+            #[cfg(not(unix))]
+            let _ = &meta;
+        }
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        server_err(format!("rename to {}: {e}", path.display()))
+    })
+}
+
+fn write_result(root: &Path, target: &Path) -> Response {
+    let entry = entry_json(root, target).unwrap_or_else(|| {
+        json!({
+            "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            "path": target.display().to_string(),
+            "is_directory": target.is_dir(),
+            "is_dir": target.is_dir(),
+            "size": std::fs::metadata(target).map(|m| m.len()).ok(),
+            "mtime": Value::Null,
+            "modified_at": Value::Null,
+            "mime_type": mime_type_of(target),
+        })
+    });
+    let mut obj = json!({
+        "ok": true,
+        "path": target.display().to_string(),
+        "entry": entry,
+    });
+    merge_managed_meta(&mut obj, root);
+    Json(obj).into_response()
+}
+
+/// Read a regular file fully, enforcing the managed size cap.
+fn read_regular_file(target: &Path, cap: u64) -> ApiResult<Vec<u8>> {
+    let meta = std::fs::metadata(target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            not_found("File not found")
+        } else {
+            server_err(format!("Could not stat file: {e}"))
+        }
+    })?;
+    if meta.is_dir() {
+        return Err(bad("Path is not a file"));
+    }
+    if !meta.is_file() {
+        return Err(bad("Only regular files can be read"));
+    }
+    if meta.len() > cap {
+        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "File is too large"));
+    }
+    std::fs::read(target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            forbidden("File is not readable")
+        } else {
+            server_err(format!("Could not read file: {e}"))
+        }
+    })
+}
+
+fn content_disposition(filename: &str) -> String {
+    let mut quoted = String::with_capacity(filename.len());
+    for byte in filename.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                quoted.push(byte as char);
+            }
+            _ => quoted.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    format!("attachment; filename*=UTF-8''{quoted}")
+}
+
+fn download_response(target: &Path, bytes: Vec<u8>) -> Response {
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download")
+        .to_owned();
+    let mut resp = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, mime_type_of(target).to_owned())],
+        Body::from(bytes),
+    )
+        .into_response();
+    if let Ok(value) = content_disposition(&name).parse() {
+        resp.headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+    }
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        header::HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+// ---- /api/files (managed files) ----------------------------------------------
+
+/// `GET /api/files?path=&profile=` — Python `list_managed_files`.
+pub async fn list_files(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let root = match canonical_root(&state, query_profile(&params).as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let target = match resolve_under(&root, params.get("path").map(String::as_str), false) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if !target.exists() {
+        return not_found("Path not found");
+    }
+    if !target.is_dir() {
+        return bad("Path is not a directory");
+    }
+    let read_dir = match std::fs::read_dir(&target) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return forbidden("Directory is not readable");
+        }
+        Err(e) => return server_err(format!("Could not read directory: {e}")),
+    };
+    let mut entries: Vec<Value> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        // Credential trees are hidden as whole subtrees, not just names.
+        if is_sensitive_path(&path) {
+            continue;
+        }
+        if let Some(row) = entry_json(&root, &path) {
+            entries.push(row);
+        }
+    }
+    entries.sort_by(|a, b| {
+        let a_dir = a["is_directory"].as_bool().unwrap_or(false);
+        let b_dir = b["is_directory"].as_bool().unwrap_or(false);
+        b_dir.cmp(&a_dir).then_with(|| {
+            let an = a["name"].as_str().unwrap_or("").to_lowercase();
+            let bn = b["name"].as_str().unwrap_or("").to_lowercase();
+            an.cmp(&bn)
+        })
+    });
+    let parent = if target != root {
+        json!(target.parent().map(|p| p.display().to_string()))
+    } else {
+        Value::Null
+    };
+    let mut obj = json!({
+        "path": target.display().to_string(),
+        "parent": parent,
+        "entries": entries,
+    });
+    merge_managed_meta(&mut obj, &root);
+    Json(obj).into_response()
+}
+
+fn resolve_readable_file(
+    state: &DashboardState,
+    params: &BTreeMap<String, String>,
+) -> ApiResult<(PathBuf, PathBuf)> {
+    let root = canonical_root(state, query_profile(params).as_deref())?;
+    let target = resolve_under(&root, params.get("path").map(String::as_str), false)?;
+    refuse_sensitive(&target)?;
+    Ok((root, target))
+}
+
+/// `GET /api/files/read?path=&profile=` — Python `read_managed_file`
+/// (base64 data URL, capped at the managed-file limit).
+pub async fn read_file(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let (root, target) = match resolve_readable_file(&state, &params) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !target.exists() {
+        return not_found("File not found");
+    }
+    let bytes = match read_regular_file(&target, MANAGED_FILE_MAX_BYTES) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let size = bytes.len() as u64;
+    let mime = mime_type_of(&target);
+    let mut obj = json!({
+        "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        "path": target.display().to_string(),
+        "size": size,
+        "mime_type": mime,
+        "data_url": format!("data:{mime};base64,{}", BASE64.encode(&bytes)),
+    });
+    merge_managed_meta(&mut obj, &root);
+    Json(obj).into_response()
+}
+
+/// `GET /api/files/download?path=&profile=` — attachment bytes.
+pub async fn download_file(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let (_root, target) = match resolve_readable_file(&state, &params) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !target.exists() {
+        return not_found("File not found");
+    }
+    match read_regular_file(&target, MANAGED_FILE_MAX_BYTES) {
+        Ok(bytes) => download_response(&target, bytes),
+        Err(e) => e,
+    }
+}
+
+/// Resolve a write target, refusing sensitive names and directories.
+fn resolve_write_target(
+    state: &DashboardState,
+    profile: Option<&str>,
+    raw_path: &str,
+    overwrite: bool,
+) -> ApiResult<(PathBuf, PathBuf)> {
+    let root = canonical_root(state, profile)?;
+    let target = resolve_under(&root, Some(raw_path), true)?;
+    refuse_sensitive_write(&target)?;
+    if target.exists() && target.is_dir() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "A directory already exists at that path",
+        ));
+    }
+    if target.exists() && !overwrite {
+        return Err(err(StatusCode::CONFLICT, "File already exists"));
+    }
+    Ok((root, target))
+}
+
+fn decode_data_url(text: &str) -> ApiResult<Vec<u8>> {
+    let text = text.trim();
+    let Some((header, encoded)) = text.split_once(',') else {
+        return Err(bad("Upload payload must be a data URL"));
+    };
+    if !header.starts_with("data:") {
+        return Err(bad("Upload payload must be a data URL"));
+    }
+    if !header.contains(";base64") {
+        return Err(bad("Upload payload must be base64 encoded"));
+    }
+    let data = BASE64
+        .decode(encoded.trim())
+        .map_err(|_| bad("Upload payload is not valid base64"))?;
+    if data.len() as u64 > MANAGED_FILE_MAX_BYTES {
+        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "File is too large"));
+    }
+    Ok(data)
+}
+
+/// `POST /api/files/upload` — JSON `{path, data_url, overwrite}`.
+pub async fn upload_file(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let params = query_map(&uri);
+    let (Some(raw_path), Some(data_url)) = (
+        body.get("path").and_then(Value::as_str),
+        body.get("data_url").and_then(Value::as_str),
+    ) else {
+        return bad("missing path or data_url");
+    };
+    let overwrite = body["overwrite"].as_bool().unwrap_or(true);
+    let profile = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| query_profile(&params));
+    let (root, target) = match resolve_write_target(&state, profile.as_deref(), raw_path, overwrite)
+    {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let data = match decode_data_url(data_url) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    match atomic_write(&target, &data, false) {
+        Ok(()) => write_result(&root, &target),
+        Err(e) => e,
+    }
+}
+
+/// `POST /api/files/upload-stream` — multipart `{path, overwrite, file}`
+/// (what the SPA Files page sends). Bytes are collected under the same
+/// size cap, then staged atomically like the JSON upload.
+pub async fn upload_stream(
+    State(state): State<DashboardState>,
+    mut multipart: Multipart,
+) -> Response {
+    let mut raw_path: Option<String> = None;
+    let mut overwrite = true;
+    let mut data: Vec<u8> = Vec::new();
+    let mut saw_file = false;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return bad(format!("malformed multipart upload: {e}")),
+        };
+        let name = field.name().unwrap_or("").to_owned();
+        match name.as_str() {
+            "path" => match field.text().await {
+                Ok(t) => raw_path = Some(t),
+                Err(e) => return bad(format!("malformed multipart field: {e}")),
+            },
+            "overwrite" => match field.text().await {
+                Ok(t) => overwrite = !matches!(t.trim().to_lowercase().as_str(), "false" | "0"),
+                Err(e) => return bad(format!("malformed multipart field: {e}")),
+            },
+            "file" => {
+                saw_file = true;
+                let mut field = field;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if (data.len() as u64) + (chunk.len() as u64) > MANAGED_FILE_MAX_BYTES {
+                                return err(StatusCode::PAYLOAD_TOO_LARGE, "File is too large");
+                            }
+                            data.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(e) => return bad(format!("malformed multipart upload: {e}")),
+                    }
+                }
+            }
+            _ => {
+                // Unknown fields are drained and ignored.
+                let mut field = field;
+                while let Ok(Some(_)) = field.chunk().await {}
+            }
+        }
+    }
+    let (Some(raw_path), true) = (raw_path, saw_file) else {
+        return bad("missing path or file");
+    };
+    let (root, target) = match resolve_write_target(&state, None, &raw_path, overwrite) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match atomic_write(&target, &data, false) {
+        Ok(()) => write_result(&root, &target),
+        Err(e) => e,
+    }
+}
+
+/// `POST /api/files/mkdir` — JSON `{path}`.
+pub async fn create_directory(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let params = query_map(&uri);
+    let Some(raw_path) = body.get("path").and_then(Value::as_str) else {
+        return bad("missing path");
+    };
+    let profile = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| query_profile(&params));
+    let root = match canonical_root(&state, profile.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let target = match resolve_under(&root, Some(raw_path), true) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Err(e) = refuse_sensitive_write(&target) {
+        return e;
+    }
+    if target.exists() && !target.is_dir() {
+        return err(StatusCode::CONFLICT, "A file already exists at that path");
+    }
+    if let Err(e) = std::fs::create_dir_all(&target) {
+        return server_err(format!("Could not create directory: {e}"));
+    }
+    write_result(&root, &target)
+}
+
+/// `DELETE /api/files` — JSON `{path, recursive}`.
+pub async fn delete_file(State(state): State<DashboardState>, Json(body): Json<Value>) -> Response {
+    let Some(raw_path) = body.get("path").and_then(Value::as_str) else {
+        return bad("missing path");
+    };
+    let recursive = body["recursive"].as_bool().unwrap_or(false);
+    let profile = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let root = match canonical_root(&state, profile.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let target = match resolve_under(&root, Some(raw_path), false) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Err(e) = refuse_sensitive_write(&target) {
+        return e;
+    }
+    if target == root {
+        return bad("Cannot delete the managed files root");
+    }
+    if !target.exists() {
+        return not_found("Path not found");
+    }
+    let result = if target.is_dir() {
+        if recursive {
+            std::fs::remove_dir_all(&target)
+        } else {
+            std::fs::remove_dir(&target)
+        }
+    } else {
+        std::fs::remove_file(&target)
+    };
+    if let Err(e) = result {
+        let status = if target.is_dir() && !recursive {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return err(status, format!("Could not delete path: {e}"));
+    }
+    let mut obj = json!({ "ok": true, "path": target.display().to_string() });
+    merge_managed_meta(&mut obj, &root);
+    Json(obj).into_response()
+}
+
+// ---- /api/fs (workspace browser, confined to the profile home) ----------------
+
+/// `GET /api/fs/list?path=&profile=` — Python `fs_list` local shape:
+/// `{entries: [{name, path, isDirectory}]}`; directory-read failures
+/// degrade to `{entries: [], error: <errno-ish code>}` with 200.
+pub async fn fs_list(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let root = match canonical_root(&state, query_profile(&params).as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let target = match resolve_under(&root, params.get("path").map(String::as_str), false) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.status() == StatusCode::NOT_FOUND {
+                return Json(json!({ "entries": [], "error": "ENOENT" })).into_response();
+            }
+            return e;
+        }
+    };
+    if !target.is_dir() {
+        return Json(json!({ "entries": [], "error": "ENOTDIR" })).into_response();
+    }
+    let read_dir = match std::fs::read_dir(&target) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Json(json!({ "entries": [], "error": "EACCES" })).into_response();
+        }
+        Err(_) => {
+            return Json(json!({ "entries": [], "error": "read-error" })).into_response();
+        }
+    };
+    let mut entries: Vec<Value> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if FS_READDIR_HIDDEN.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        if is_sensitive_path(&path) {
+            continue;
+        }
+        // Symlink escapes are hidden, as in the managed listing.
+        let resolved = match path.canonicalize() {
+            Ok(p) if p.starts_with(&root) => p,
+            Ok(_) => continue,
+            Err(_) => path.clone(),
+        };
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push(json!({
+            "name": name,
+            "path": resolved.display().to_string(),
+            "isDirectory": is_dir,
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let a_dir = a["isDirectory"].as_bool().unwrap_or(false);
+        let b_dir = b["isDirectory"].as_bool().unwrap_or(false);
+        b_dir.cmp(&a_dir).then_with(|| {
+            let an = a["name"].as_str().unwrap_or("").to_lowercase();
+            let bn = b["name"].as_str().unwrap_or("").to_lowercase();
+            an.cmp(&bn).then_with(|| {
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or(""))
+            })
+        })
+    });
+    Json(json!({ "entries": entries })).into_response()
+}
+
+/// Read a bounded prefix (or whole file) of a regular file.
+fn read_prefix(target: &Path, limit: usize) -> ApiResult<Vec<u8>> {
+    let mut file =
+        std::fs::File::open(target).map_err(|e| server_err(format!("Could not read file: {e}")))?;
+    let mut buf = vec![0u8; limit];
+    let mut filled = 0usize;
+    while filled < limit {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) => return Err(server_err(format!("Could not read file: {e}"))),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+/// `GET /api/fs/read-text?path=&profile=` — Python `fs_read_text`.
+pub async fn fs_read_text(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let (_root, target) = match resolve_readable_file(&state, &params) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let meta = match std::fs::metadata(&target) {
+        Ok(m) => m,
+        Err(_) => return not_found("File not found"),
+    };
+    if meta.is_dir() {
+        return bad("Path points to a directory");
+    }
+    if meta.len() > FS_TEXT_SOURCE_MAX_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "File too large");
+    }
+    let data = match read_prefix(&target, FS_TEXT_PREVIEW_MAX_BYTES.min(meta.len() as usize)) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    Json(json!({
+        "binary": looks_binary(&data[..data.len().min(4096)]),
+        "byteSize": meta.len(),
+        "language": preview_language_of(&target),
+        "mimeType": mime_type_of(&target),
+        "path": target.display().to_string(),
+        "text": String::from_utf8_lossy(&data).into_owned(),
+        "truncated": meta.len() as usize > FS_TEXT_PREVIEW_MAX_BYTES,
+    }))
+    .into_response()
+}
+
+/// `POST /api/fs/write-text?profile=` — JSON `{path, content}`.
+/// Parent must already exist (Python parity); atomic replace.
+pub async fn fs_write_text(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let params = query_map(&uri);
+    let Some(raw_path) = body.get("path").and_then(Value::as_str) else {
+        return bad("missing path");
+    };
+    let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+    let profile = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| query_profile(&params));
+    let root = match canonical_root(&state, profile.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let target = match resolve_under(&root, Some(raw_path), true) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Err(e) = refuse_sensitive_write(&target) {
+        return e;
+    }
+    if content.len() > FS_TEXT_WRITE_MAX_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "Content too large");
+    }
+    if target.exists() && target.is_dir() {
+        return bad("Path points to a directory");
+    }
+    let parent_ok = target.parent().is_some_and(|p| p.is_dir());
+    if !parent_ok {
+        return bad("Parent directory does not exist");
+    }
+    match atomic_write(&target, content.as_bytes(), true) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "path": target.display().to_string(),
+            "byteSize": content.len(),
+        }))
+        .into_response(),
+        Err(e) => e,
+    }
+}
+
+/// `POST /api/fs/rename?profile=` — JSON `{path, name}` (in-place rename).
+pub async fn fs_rename(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let params = query_map(&uri);
+    let (Some(raw_path), Some(name)) = (
+        body.get("path").and_then(Value::as_str),
+        body.get("name").and_then(Value::as_str),
+    ) else {
+        return bad("missing path or name");
+    };
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return bad("Invalid name");
+    }
+    let profile = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| query_profile(&params));
+    let root = match canonical_root(&state, profile.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let target = match resolve_under(&root, Some(raw_path), false) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if target == root {
+        return bad("Cannot rename the managed files root");
+    }
+    if let Err(e) = refuse_sensitive_write(&target) {
+        return e;
+    }
+    let parent = target.parent().expect("file inside root has a parent");
+    let dest = parent.join(name);
+    if let Err(e) = refuse_sensitive_write(&dest) {
+        return e;
+    }
+    if dest.exists() {
+        return err(StatusCode::CONFLICT, "Destination already exists");
+    }
+    match std::fs::rename(&target, &dest) {
+        Ok(()) => Json(json!({ "ok": true, "path": dest.display().to_string() })).into_response(),
+        Err(e) => server_err(format!("Could not rename path: {e}")),
+    }
+}
+
+// ---- fs stat / data-url / download / git-root / default-cwd -------------------
+
+/// Opaque change stamp (FNV-1a mix over path/dev-ish identity + size +
+/// mtime). Python uses a truncated SHA-256; the stamp is only an
+/// ETag-style validator the client echoes back, so the digest choice
+/// is internal to this server.
+fn stamp_of(target: &Path, meta: &std::fs::Metadata) -> String {
+    let (secs, nanos) = match meta.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs(), d.subsec_nanos()),
+            Err(e) => (0, e.duration().subsec_nanos()),
+        },
+        Err(_) => (0, 0),
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(target.to_string_lossy().as_bytes());
+    mix(&meta.len().to_le_bytes());
+    mix(&secs.to_le_bytes());
+    mix(&nanos.to_le_bytes());
+    format!(
+        "{hash:016x}{:016x}",
+        hash ^ (meta.len().wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    )
+}
+
+/// `GET /api/fs/read-data-url?path=&profile=` — Python `fs_read_data_url`
+/// (16 MiB cap, ETag + If-None-Match 304 support).
+pub async fn fs_read_data_url(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let params = query_map(&uri);
+    let (_root, target) = match resolve_readable_file(&state, &params) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let meta = match std::fs::metadata(&target) {
+        Ok(m) => m,
+        Err(_) => return not_found("File not found"),
+    };
+    if meta.is_dir() {
+        return bad("Path points to a directory");
+    }
+    if meta.len() > FS_DATA_URL_MAX_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "File too large");
+    }
+    let stamp = stamp_of(&target, &meta);
+    let etag = format!("\"{stamp}\"");
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let validators: Vec<&str> = if_none_match
+        .split(',')
+        .map(|t| t.trim().trim_start_matches("W/"))
+        .collect();
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-cache"),
+    );
+    if let Ok(value) = etag.parse() {
+        resp_headers.insert(header::ETAG, value);
+    }
+    if validators.contains(&etag.as_str()) || validators.contains(&"*") {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        resp.headers_mut().extend(resp_headers);
+        return resp;
+    }
+    let bytes = match read_regular_file(&target, FS_DATA_URL_MAX_BYTES) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let mut resp = Json(json!({
+        "dataUrl": format!("data:{};base64,{}", mime_type_of(&target), BASE64.encode(&bytes)),
+    }))
+    .into_response();
+    resp.headers_mut().extend(resp_headers);
+    resp
+}
+
+/// `GET /api/fs/stat?path=&profile=` — Python `fs_stat`.
+pub async fn fs_stat(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let (_root, target) = match resolve_readable_file(&state, &params) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let meta = match std::fs::metadata(&target) {
+        Ok(m) => m,
+        Err(_) => return not_found("File not found"),
+    };
+    if meta.is_dir() {
+        return bad("Path points to a directory");
+    }
+    let (mtime_s, _iso) = mtime_parts(&meta);
+    let mut resp = Json(json!({
+        "mtimeMs": mtime_s * 1000.0,
+        "path": target.display().to_string(),
+        "size": meta.len(),
+        "stamp": stamp_of(&target, &meta),
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+/// `GET|HEAD /api/fs/download?path=&profile=` — attachment bytes.
+pub async fn fs_download(State(state): State<DashboardState>, uri: Uri) -> Response {
+    download_file(State(state), uri).await
+}
+
+/// Walk up from `start` (file → parent dir) for a `.git` entry, stopping
+/// at (and including) the confined root. Python walks to the filesystem
+/// root; confinement stops at the profile home.
+fn find_git_root(start: &Path, root: &Path) -> Option<PathBuf> {
+    let mut dir = if start.is_dir() {
+        start.to_path_buf()
+    } else {
+        start
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.to_path_buf())
+    };
+    loop {
+        if dir.join(".git").exists() {
+            return Some(dir);
+        }
+        if dir == *root {
+            return None;
+        }
+        match dir.parent() {
+            Some(parent) if parent.starts_with(root) || parent == root => {
+                dir = parent.to_path_buf()
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// `GET /api/fs/git-root?path=&profile=` — Python `fs_git_root`.
+pub async fn fs_git_root(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let root = match canonical_root(&state, query_profile(&params).as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let target = match resolve_under(&root, params.get("path").map(String::as_str), false) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let found = find_git_root(&target, &root);
+    Json(json!({
+        "root": found.map(|p| p.display().to_string()),
+    }))
+    .into_response()
+}
+
+/// `GET /api/fs/default-cwd?profile=` — Python `fs_default_cwd`, confined:
+/// the profile home plus its current git branch ("" when not a repo or
+/// git is unavailable).
+pub async fn fs_default_cwd(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let root = match canonical_root(&state, query_profile(&params).as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let branch = match git_run(&root, &["branch", "--show-current"]) {
+        Ok(out) if out.code == 0 => out.stdout.trim().to_owned(),
+        _ => String::new(),
+    };
+    Json(json!({ "cwd": root.display().to_string(), "branch": branch })).into_response()
+}
+
+// ---- /api/logs -----------------------------------------------------------------
+
+/// Python `LOG_FILES` (hermes_cli/logs.py): route name → filename.
+const LOG_FILES: &[(&str, &str)] = &[
+    ("agent", "agent.log"),
+    ("errors", "errors.log"),
+    ("gateway", "gateway.log"),
+    ("gui", "gui.log"),
+    ("desktop", "desktop.log"),
+    ("update", "update.log"),
+    ("handoff", "desktop-update-handoff.log"),
+    ("mcp", "mcp-stderr.log"),
+];
+
+/// Python `COMPONENT_PREFIXES` (hermes_logging.py), minus the canonical
+/// logger-name remapping Python applies before prefix matching.
+const COMPONENT_PREFIXES: &[(&str, &[&str])] = &[
+    (
+        "gateway",
+        &[
+            "gateway",
+            "hermes_plugins",
+            "plugins.platforms",
+            "agent.memory_caller_scope",
+        ],
+    ),
+    (
+        "agent",
+        &["agent", "run_agent", "model_tools", "batch_runner"],
+    ),
+    (
+        "tools",
+        &[
+            "tools",
+            "browser",
+            "speech",
+            "utils.url_safety",
+            "approval",
+            "bots",
+            "terminal_backends",
+        ],
+    ),
+    ("cli", &["hermes_cli", "cli"]),
+    ("cron", &["cron"]),
+    (
+        "gui",
+        &[
+            "hermes_cli.web_server",
+            "hermes_cli.pty_bridge",
+            "hermes_cli.desktop",
+            "tui_gateway",
+            "uvicorn",
+        ],
+    ),
+];
+
+const LEVEL_ORDER: &[(&str, u8)] = &[
+    ("DEBUG", 0),
+    ("INFO", 1),
+    ("WARNING", 2),
+    ("ERROR", 3),
+    ("CRITICAL", 4),
+];
+
+fn level_rank(level: &str) -> Option<u8> {
+    LEVEL_ORDER
+        .iter()
+        .find(|(n, _)| *n == level)
+        .map(|(_, r)| *r)
+}
+
+/// Extract ` DEBUG|INFO|... ` level token from a log line (Python `_LEVEL_RE`).
+fn extract_level(line: &str) -> Option<&'static str> {
+    for (name, _) in LEVEL_ORDER {
+        let needle = format!(" {name} ");
+        if line.contains(&needle) {
+            return Some(match *name {
+                "DEBUG" => "DEBUG",
+                "INFO" => "INFO",
+                "WARNING" => "WARNING",
+                "ERROR" => "ERROR",
+                _ => "CRITICAL",
+            });
+        }
+    }
+    // Level at end-of-prefix positions like "INFO gateway.run:" is covered
+    // above; also accept a trailing " LEVEL\n" shape.
+    None
+}
+
+/// Whether the line carries a `YYYY-MM-DD[ T]HH:MM:SS` stamp (Python `_TS_RE`
+/// anchored anywhere; we scan for the digit pattern).
+fn has_timestamp(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    (0..bytes.len().saturating_sub(18)).any(|i| {
+        digit(i)
+            && digit(i + 1)
+            && digit(i + 2)
+            && digit(i + 3)
+            && bytes.get(i + 4) == Some(&b'-')
+            && digit(i + 5)
+            && digit(i + 6)
+            && bytes.get(i + 7) == Some(&b'-')
+            && digit(i + 8)
+            && digit(i + 9)
+            && matches!(bytes.get(i + 10), Some(b' ') | Some(b'T'))
+            && digit(i + 11)
+            && digit(i + 12)
+            && bytes.get(i + 13) == Some(&b':')
+            && digit(i + 14)
+            && digit(i + 15)
+            && bytes.get(i + 16) == Some(&b':')
+            && digit(i + 17)
+            && digit(i + 18)
+    })
+}
+
+/// Logger name after the level (and optional `[session]` tag), up to `:`
+/// (Python `_LOGGER_NAME_RE`), without canonical remapping.
+fn extract_logger_name(line: &str) -> Option<String> {
+    for (level, _) in LEVEL_ORDER {
+        let needle = format!(" {level} ");
+        if let Some(pos) = line.find(&needle) {
+            let mut rest = &line[pos + needle.len()..];
+            if let Some(close) = rest.strip_prefix('[').and_then(|r| r.find(']')) {
+                rest = rest[close + 2..].trim_start();
+            }
+            let name = rest.split(':').next().unwrap_or("").trim();
+            if !name.is_empty() && !name.contains(' ') {
+                return Some(name.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn line_matches(line: &str, min_level: Option<&str>, component_prefixes: Option<&[&str]>) -> bool {
+    if let Some(min) = min_level
+        && let Some(level) = extract_level(line)
+        && level_rank(level).unwrap_or(0) < level_rank(min).unwrap_or(0)
+    {
+        return false;
+    }
+    if let Some(prefixes) = component_prefixes {
+        let Some(name) = extract_logger_name(line) else {
+            return false;
+        };
+        if !prefixes.iter().any(|p| name.starts_with(p)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read the last `n` lines of a log file. Files over 8 MiB are read from
+/// a bounded tail window; lines keep Python's shape (trailing newline
+/// retained where the file had one).
+fn read_last_n_lines(path: &Path, n: usize) -> Vec<String> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let size = meta.len();
+    const TAIL_WINDOW: u64 = 8 * 1024 * 1024;
+    let start = size.saturating_sub(TAIL_WINDOW);
+    if start > 0 {
+        use std::io::{Read as _, Seek, SeekFrom};
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let mut lines: Vec<String> = text.lines().map(|l| format!("{l}\n")).collect();
+        // The first line in the window is partial; drop it unless the
+        // window began exactly at a line boundary (rare; dropping one
+        // partial line matches Python's join behavior closely enough).
+        if !lines.is_empty() {
+            lines.remove(0);
+        }
+        if lines.len() > n {
+            lines.split_off(lines.len() - n)
+        } else {
+            lines
+        }
+    } else {
+        let mut text = String::new();
+        if file.read_to_string(&mut text).is_err() {
+            // Lossy fallback for non-UTF-8 bytes.
+            let mut buf = Vec::new();
+            if file.seek(std::io::SeekFrom::Start(0)).is_ok() {
+                let _ = file.read_to_end(&mut buf);
+            }
+            text = String::from_utf8_lossy(&buf).into_owned();
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut rest = text.as_str();
+        while let Some(idx) = rest.find('\n') {
+            lines.push(rest[..=idx].to_owned());
+            rest = &rest[idx + 1..];
+        }
+        if !rest.is_empty() {
+            lines.push(rest.to_owned());
+        }
+        if lines.len() > n {
+            lines.split_off(lines.len() - n)
+        } else {
+            lines
+        }
+    }
+}
+
+/// `GET /api/logs?file=&lines=&level=&component=&search=&profile=` —
+/// Python `get_logs` in status.py: `{file, lines}` over the profile's
+/// own `logs/<mapped>.log`, capped at 500 returned lines.
+pub async fn get_logs(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let file = params
+        .get("file")
+        .cloned()
+        .unwrap_or_else(|| "agent".to_owned());
+    let Some((_, filename)) = LOG_FILES.iter().find(|(name, _)| *name == file) else {
+        return bad(format!("Unknown log file: {file}"));
+    };
+    let lines_wanted: i64 = params
+        .get("lines")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let keep = lines_wanted.clamp(0, 500) as usize;
+    let level_param = params.get("level").cloned();
+    let min_level: Option<String> = level_param
+        .filter(|l| !l.trim().is_empty() && l.trim().to_uppercase() != "ALL")
+        .map(|l| l.trim().to_uppercase());
+    if let Some(level) = &min_level
+        && level_rank(level).is_none()
+    {
+        return bad(format!("Unknown level: {level}"));
+    }
+    let component_param = params.get("component").cloned();
+    let mut component_prefixes: Option<Vec<&'static str>> = None;
+    if let Some(component) = component_param
+        .as_deref()
+        .filter(|c| !c.is_empty() && c.to_lowercase() != "all")
+    {
+        match COMPONENT_PREFIXES
+            .iter()
+            .find(|(n, _)| *n == component.to_lowercase())
+        {
+            Some((_, prefixes)) => component_prefixes = Some(prefixes.to_vec()),
+            None => {
+                let available: Vec<&str> = COMPONENT_PREFIXES.iter().map(|(n, _)| *n).collect();
+                return bad(format!(
+                    "Unknown component: {component}. Available: {}",
+                    available.join(", ")
+                ));
+            }
+        }
+    }
+    let search = params.get("search").cloned().filter(|s| !s.is_empty());
+    let home = match profile_home(&state, query_profile(&params).as_deref()) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let log_path = home.join("logs").join(filename);
+    if !log_path.exists() {
+        return Json(json!({ "file": file, "lines": [] })).into_response();
+    }
+    let has_filters = min_level.is_some() || component_prefixes.is_some() || search.is_some();
+    let read_n = if search.is_some() { 2000usize } else { keep };
+    let raw = if has_filters {
+        read_last_n_lines(&log_path, read_n.max(keep * 20).max(2000))
+    } else {
+        read_last_n_lines(&log_path, keep)
+    };
+    let prefixes_ref: Option<&[&str]> = component_prefixes.as_deref();
+    let mut filtered: Vec<String> = Vec::new();
+    let mut carry: Option<bool> = None;
+    for line in &raw {
+        let verdict = if has_timestamp(line) {
+            let v = line_matches(line, min_level.as_deref(), prefixes_ref);
+            carry = Some(v);
+            v
+        } else if let Some(c) = carry {
+            c
+        } else {
+            // Before the first stamp: a level filter marks the record
+            // timed (Python `_LineFilter`); unstamped lines then drop
+            // out unless they match on their own terms.
+            min_level.is_none() && line_matches(line, min_level.as_deref(), prefixes_ref)
+        };
+        if verdict {
+            filtered.push(line.clone());
+        }
+    }
+    let result: Vec<String> = if let Some(needle) = &search {
+        let needle = needle.to_lowercase();
+        let mut hits: Vec<String> = filtered
+            .into_iter()
+            .filter(|l| l.to_lowercase().contains(&needle))
+            .collect();
+        if hits.len() > keep {
+            hits = hits.split_off(hits.len() - keep);
+        }
+        hits
+    } else if filtered.len() > keep {
+        filtered.split_off(filtered.len() - keep)
+    } else {
+        filtered
+    };
+    Json(json!({ "file": file, "lines": result })).into_response()
+}
+
+// ---- /api/git -------------------------------------------------------------------
+
+struct GitOut {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run `git -C <cwd> <args...>` with stdin nulled, prompts disabled and
+/// a hard timeout (killed on expiry). `Err` only when git cannot be
+/// spawned at all (missing binary) — callers map that to a structured
+/// 503. Environment `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` are
+/// removed so a polluted daemon environment cannot redirect the repo.
+fn git_run(cwd: &Path, args: &[&str]) -> Result<GitOut, std::io::Error> {
+    git_run_timeout(cwd, args, GIT_TIMEOUT_SECS)
+}
+
+fn git_run_timeout(cwd: &Path, args: &[&str], timeout_secs: u64) -> Result<GitOut, std::io::Error> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .spawn()?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(match status {
+        Some(s) => GitOut {
+            code: s.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        },
+        None => GitOut {
+            code: -1,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: format!(
+                "{}\ngit timed out after {timeout_secs}s",
+                String::from_utf8_lossy(&stderr)
+            ),
+        },
+    })
+}
+
+fn git_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "detail": "git is not available", "error": "git_unavailable" })),
+    )
+        .into_response()
+}
+
+/// Mutation failure mapping (Python `_git_op`): git's stderr as a 400.
+fn git_failed(out: &GitOut) -> Response {
+    let detail = out.stderr.trim();
+    bad(if detail.is_empty() {
+        "git operation failed"
+    } else {
+        detail
+    })
+}
+
+fn git_out(cwd: &Path, args: &[&str]) -> Result<String, Response> {
+    match git_run(cwd, args) {
+        Ok(out) => Ok(if out.code == 0 {
+            out.stdout
+        } else {
+            String::new()
+        }),
+        Err(_) => Err(git_unavailable()),
+    }
+}
+
+fn git_line(cwd: &Path, args: &[&str]) -> Result<String, Response> {
+    Ok(git_out(cwd, args)?.trim().to_owned())
+}
+
+/// Resolve the `?path=` git cwd, confined to the profile home. Missing
+/// or non-directory paths resolve to the home itself so read endpoints
+/// degrade the Python way (empty/null) instead of erroring; escapes
+/// are 403.
+fn resolve_git_cwd(
+    state: &DashboardState,
+    params: &BTreeMap<String, String>,
+) -> ApiResult<PathBuf> {
+    let root = canonical_root(state, query_profile(params).as_deref())?;
+    match params.get("path").map(String::as_str) {
+        None => Ok(root),
+        Some(raw) => {
+            let candidate = lexical_candidate(&root, Some(raw))?;
+            match candidate.canonicalize() {
+                Ok(p) if p.starts_with(&root) => Ok(p),
+                Ok(_) => Err(forbidden("Path outside managed files root")),
+                Err(_) => Ok(root),
+            }
+        }
+    }
+}
+
+fn ref_is_safe(reference: &str) -> bool {
+    !reference.is_empty()
+        && !reference.starts_with('-')
+        && !reference
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        && !reference.contains("..")
+        && !reference.contains("//")
+}
+
+/// Porcelain-v2 `-z` walk (Python `_walk_entries`): yields
+/// `(tag, xy, path)` records, skipping branch headers and consuming
+/// rename/copy origin records.
+fn walk_status_entries(raw: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut records = raw.split('\0');
+    while let Some(rec) = records.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let tag = &rec[..1];
+        match tag {
+            "?" => out.push(("?".into(), "??".into(), rec[2..].to_owned())),
+            "u" => {
+                let xy = rec.split(' ').nth(1).unwrap_or("").to_owned();
+                let path = rec.splitn(11, ' ').last().unwrap_or("").to_owned();
+                out.push(("u".into(), xy, path));
+            }
+            "1" | "2" => {
+                let xy = rec.split(' ').nth(1).unwrap_or("").to_owned();
+                let path = if tag == "2" {
+                    rec.splitn(10, ' ').last().unwrap_or("").to_owned()
+                } else {
+                    rec.splitn(9, ' ').last().unwrap_or("").to_owned()
+                };
+                if tag == "2" {
+                    let _ = records.next();
+                }
+                out.push((tag.to_owned(), xy, path));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn entry_staged(tag: &str, xy: &str) -> bool {
+    (tag == "1" || tag == "2") && !xy.starts_with('.') && !xy.starts_with('?')
+}
+
+fn classify_entry(tag: &str, xy: &str, path: &str) -> Value {
+    let y = xy.chars().nth(1).unwrap_or('.');
+    json!({
+        "path": path,
+        "staged": entry_staged(tag, xy),
+        "unstaged": tag == "?" || ((tag == "1" || tag == "2") && y != '.' && y != '?'),
+        "untracked": tag == "?",
+        "conflicted": tag == "u",
+    })
+}
+
+fn status_letter(tag: &str, xy: &str) -> String {
+    if tag == "?" || tag == "u" {
+        return tag.to_uppercase();
+    }
+    let x = xy.chars().next().unwrap_or('.');
+    let y = xy.chars().nth(1).unwrap_or('.');
+    let code = if x != '.' { x } else { y };
+    (if code == '.' { 'M' } else { code })
+        .to_uppercase()
+        .to_string()
+}
+
+/// `git diff --numstat` → path → (added, removed); binary counts as 0.
+fn numstat(cwd: &Path, args: &[&str]) -> BTreeMap<String, (i64, i64)> {
+    let mut argv: Vec<&str> = vec!["diff", "--numstat"];
+    argv.extend_from_slice(args);
+    let mut counts = BTreeMap::new();
+    if let Ok(text) = git_out(cwd, &argv) {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 3 {
+                let added: i64 = if parts[0] == "-" {
+                    0
+                } else {
+                    parts[0].parse().unwrap_or(0)
+                };
+                let removed: i64 = if parts[1] == "-" {
+                    0
+                } else {
+                    parts[1].parse().unwrap_or(0)
+                };
+                let path = parts[2..].join("\t");
+                let path = path.split(" => ").last().unwrap_or(&path).to_owned();
+                counts.insert(path, (added, removed));
+            }
+        }
+    }
+    counts
+}
+
+fn untracked_insertions(cwd: &Path, rel: &str) -> i64 {
+    let target = cwd.join(rel);
+    let Ok(meta) = std::fs::metadata(&target) else {
+        return 0;
+    };
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return 0;
+    }
+    let Ok(data) = std::fs::read(&target) else {
+        return 0;
+    };
+    if data.contains(&0) {
+        return 0;
+    }
+    let lines = data.iter().filter(|b| **b == b'\n').count() as i64;
+    if !data.is_empty() && !data.ends_with(b"\n") {
+        lines + 1
+    } else {
+        lines
+    }
+}
+
+fn origin_head_abbrev(cwd: &Path) -> String {
+    git_line(cwd, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_default()
+}
+
+fn ref_exists(cwd: &Path, reference: &str) -> bool {
+    git_run(cwd, &["rev-parse", "--verify", "--quiet", reference])
+        .map(|o| o.code == 0)
+        .unwrap_or(false)
+}
+
+fn default_branch_name(cwd: &Path) -> Option<String> {
+    let head = origin_head_abbrev(cwd);
+    if !head.is_empty() && head != "origin/HEAD" {
+        return Some(head.split('/').next_back().unwrap_or(&head).to_owned());
+    }
+    for reference in [
+        "refs/heads/main",
+        "refs/heads/master",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ] {
+        if ref_exists(cwd, reference) {
+            return Some(reference.rsplit('/').next().unwrap_or("").to_owned());
+        }
+    }
+    None
+}
+
+/// `GET /api/git/status?path=&profile=` — Python `repo_status` shape,
+/// JSON `null` off a repo, structured 503 when git is missing.
+pub async fn git_status(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if !cwd.is_dir() {
+        return Json(Value::Null).into_response();
+    }
+    let out = match git_run(&cwd, &["status", "--porcelain=v2", "--branch", "-z"]) {
+        Ok(o) => o,
+        Err(_) => return git_unavailable(),
+    };
+    if out.code != 0 {
+        return Json(Value::Null).into_response();
+    }
+    let mut branch: Option<String> = None;
+    let mut detached = false;
+    let (mut ahead, mut behind) = (0i64, 0i64);
+    for rec in out.stdout.split('\0') {
+        if let Some(head) = rec.strip_prefix("# branch.head ") {
+            detached = head == "(detached)";
+            branch = if detached {
+                None
+            } else {
+                Some(head.to_owned())
+            };
+        } else if let Some(ab) = rec.strip_prefix("# branch.ab ") {
+            for tok in ab.split_whitespace() {
+                if let Some(n) = tok.strip_prefix('+') {
+                    ahead = n.parse().unwrap_or(0);
+                } else if let Some(n) = tok.strip_prefix('-') {
+                    behind = n.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    let entries = walk_status_entries(&out.stdout);
+    let files: Vec<Value> = entries
+        .iter()
+        .map(|(tag, xy, path)| classify_entry(tag, xy, path))
+        .collect();
+    let counts = numstat(&cwd, &["HEAD"]);
+    // `git diff HEAD --numstat` on a repo with no commits errors out and
+    // yields no counts; untracked insertions still fold in (Python parity).
+    let mut added: i64 = counts.values().map(|(a, _)| *a).sum();
+    let removed: i64 = counts.values().map(|(_, r)| *r).sum();
+    for (tag, _, path) in entries.iter().take(500) {
+        if tag == "?" {
+            added += untracked_insertions(&cwd, path);
+        }
+    }
+    let count_flag = |key: &str| -> i64 {
+        files
+            .iter()
+            .filter(|f| f[key].as_bool().unwrap_or(false))
+            .count() as i64
+    };
+    Json(json!({
+        "branch": branch,
+        "defaultBranch": default_branch_name(&cwd),
+        "detached": detached,
+        "ahead": ahead,
+        "behind": behind,
+        "staged": count_flag("staged"),
+        "unstaged": count_flag("unstaged"),
+        "untracked": count_flag("untracked"),
+        "conflicted": count_flag("conflicted"),
+        "changed": files.len(),
+        "added": added,
+        "removed": removed,
+        "files": files.iter().take(200).cloned().collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+fn ref_names(cwd: &Path, patterns: &[&str]) -> Result<Vec<String>, Response> {
+    let mut argv: Vec<&str> = vec![
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "--sort=-committerdate",
+    ];
+    argv.extend_from_slice(patterns);
+    Ok(git_out(cwd, &argv)?
+        .split('\n')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+fn worktree_list(cwd: &Path) -> Result<Vec<Value>, Response> {
+    let text = git_out(cwd, &["worktree", "list", "--porcelain"])?;
+    let mut trees: Vec<Value> = Vec::new();
+    for line in text.split('\n') {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            trees.push(json!({
+                "path": path.trim(),
+                "branch": Value::Null,
+                "isMain": trees.is_empty(),
+                "detached": false,
+                "locked": false,
+            }));
+        } else if !trees.is_empty() {
+            let last = trees.last_mut().expect("non-empty checked");
+            if let Some(branch) = line.strip_prefix("branch ") {
+                last["branch"] = json!(branch.trim().trim_start_matches("refs/heads/"));
+            } else if line == "detached" {
+                last["detached"] = json!(true);
+            } else if line.starts_with("locked") {
+                last["locked"] = json!(true);
+            }
+        }
+    }
+    Ok(trees)
+}
+
+fn default_branch(cwd: &Path) -> String {
+    let origin = git_line(
+        cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .unwrap_or_default();
+    if !origin.is_empty() {
+        return origin.strip_prefix("origin/").unwrap_or(&origin).to_owned();
+    }
+    let configured = git_line(cwd, &["config", "--get", "init.defaultBranch"]).unwrap_or_default();
+    if !configured.is_empty() {
+        return configured;
+    }
+    for trunk in ["main", "master"] {
+        if ref_exists(cwd, &format!("refs/heads/{trunk}")) {
+            return trunk.to_owned();
+        }
+    }
+    String::new()
+}
+
+/// `GET /api/git/branches?path=&profile=` — Python `branch_list`.
+pub async fn git_branches(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if !cwd.is_dir() {
+        return Json(json!({ "branches": [] })).into_response();
+    }
+    let locals = match ref_names(&cwd, &["refs/heads"]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if locals.is_empty() {
+        return Json(json!({ "branches": [] })).into_response();
+    }
+    let trees = match worktree_list(&cwd) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let mut path_by_branch: BTreeMap<String, Value> = BTreeMap::new();
+    for tree in &trees {
+        if let Some(branch) = tree["branch"].as_str() {
+            path_by_branch.insert(branch.to_owned(), tree["path"].clone());
+        }
+    }
+    let trunk = default_branch(&cwd);
+    let mut rows: Vec<Value> = locals
+        .iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "checkedOut": path_by_branch.contains_key(name),
+                "isDefault": !trunk.is_empty() && *name == trunk,
+                "isRemote": false,
+                "worktreePath": path_by_branch.get(name).cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let remotes = match ref_names(&cwd, &["refs/remotes"]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    for name in remotes {
+        if name.ends_with("/HEAD") {
+            continue;
+        }
+        let tail = name.split('/').nth(1).unwrap_or(&name);
+        if locals.iter().any(|l| l == tail) {
+            continue;
+        }
+        rows.push(json!({
+            "name": name,
+            "checkedOut": false,
+            "isDefault": false,
+            "isRemote": true,
+            "worktreePath": Value::Null,
+        }));
+    }
+    Json(json!({ "branches": rows })).into_response()
+}
+
+/// `GET /api/git/base-branches?path=&profile=` — Python `base_branch_list`.
+pub async fn git_base_branches(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if !cwd.is_dir() {
+        return Json(json!({ "branches": [] })).into_response();
+    }
+    let names = match ref_names(&cwd, &["refs/heads", "refs/remotes"]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if names.is_empty() {
+        return Json(json!({ "branches": [] })).into_response();
+    }
+    let origin = git_line(
+        &cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .unwrap_or_default();
+    let default = if !origin.is_empty() {
+        origin
+    } else {
+        default_branch(&cwd)
+    };
+    let rows: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "isRemote": name.starts_with("origin/"),
+                "isDefault": !default.is_empty() && *name == default,
+            })
+        })
+        .collect();
+    Json(json!({ "branches": rows })).into_response()
+}
+
+/// `GET /api/git/worktrees?path=&profile=` — Python `worktree_list`.
+pub async fn git_worktrees(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if !cwd.is_dir() {
+        return Json(json!({ "worktrees": [] })).into_response();
+    }
+    match worktree_list(&cwd) {
+        Ok(trees) => Json(json!({ "worktrees": trees })).into_response(),
+        Err(e) => e,
+    }
+}
+
+/// `GET /api/git/log?path=&limit=&profile=` — recent commits. Python
+/// exposes no git-log endpoint; this package adds one with fixed argv
+/// (`git log -n <clamped> --pretty=format:...`), degrading to an empty
+/// list off a repo and a structured 503 when git is missing.
+pub async fn git_log(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if !cwd.is_dir() {
+        return Json(json!({ "commits": [] })).into_response();
+    }
+    let limit: i64 = params
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20)
+        .clamp(1, 100);
+    let format = "--pretty=format:%H%x1f%s%x1f%an%x1f%aI";
+    let out = match git_run(&cwd, &["log", &format!("-n{limit}"), format]) {
+        Ok(o) => o,
+        Err(_) => return git_unavailable(),
+    };
+    if out.code != 0 {
+        return Json(json!({ "commits": [] })).into_response();
+    }
+    let commits: Vec<Value> = out
+        .stdout
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let mut parts = line.split('\u{1f}');
+            json!({
+                "sha": parts.next().unwrap_or(""),
+                "message": parts.next().unwrap_or(""),
+                "author": parts.next().unwrap_or(""),
+                "date": parts.next().unwrap_or(""),
+            })
+        })
+        .collect();
+    Json(json!({ "commits": commits })).into_response()
+}
+
+fn branch_base(cwd: &Path) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let head = origin_head_abbrev(cwd);
+    if !head.is_empty() {
+        candidates.push(head);
+    }
+    for c in ["origin/main", "origin/master", "main", "master"] {
+        candidates.push(c.to_owned());
+    }
+    for candidate in candidates {
+        let base = git_line(cwd, &["merge-base", "HEAD", &candidate]).unwrap_or_default();
+        if !base.is_empty() {
+            return Some(base);
+        }
+    }
+    None
+}
+
+fn review_result(cwd: &Path, mut files: Vec<Value>, base: Option<String>) -> Value {
+    files.sort_by(|a, b| {
+        a["path"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["path"].as_str().unwrap_or(""))
+    });
+    for file in &mut files {
+        if file["status"] == "?"
+            && file["added"].as_i64().unwrap_or(0) == 0
+            && file["removed"].as_i64().unwrap_or(0) == 0
+        {
+            let path = file["path"].as_str().unwrap_or("").to_owned();
+            file["added"] = json!(untracked_insertions(cwd, &path));
+        }
+    }
+    json!({ "files": files, "base": base })
+}
+
+/// `GET /api/git/review/list?path=&scope=&base=&profile=` — Python
+/// `review_list` (scopes: uncommitted default, branch, lastTurn).
+pub async fn git_review_list(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let scope = params
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| "uncommitted".to_owned());
+    let base_ref = params.get("base").cloned().filter(|b| !b.is_empty());
+    if !cwd.is_dir() {
+        return Json(json!({ "files": [], "base": Value::Null })).into_response();
+    }
+    if scope == "branch" || scope == "lastTurn" {
+        let (base, range) = if scope == "branch" {
+            match branch_base(&cwd) {
+                Some(b) => {
+                    let r = format!("{b}...HEAD");
+                    (Some(b), r)
+                }
+                None => {
+                    return Json(json!({ "files": [], "base": Value::Null })).into_response();
+                }
+            }
+        } else {
+            match base_ref {
+                Some(b) if ref_is_safe(&b) => {
+                    let r = b.clone();
+                    (Some(b), r)
+                }
+                _ => {
+                    return Json(json!({ "files": [], "base": Value::Null })).into_response();
+                }
+            }
+        };
+        let counts = numstat(&cwd, &[&range]);
+        let mut files: Vec<Value> = counts
+            .iter()
+            .map(|(path, (a, r))| {
+                json!({ "path": path, "added": a, "removed": r, "status": "M", "staged": false })
+            })
+            .collect();
+        if scope == "lastTurn" {
+            let seen: std::collections::HashSet<String> = counts.keys().cloned().collect();
+            if let Ok(out) = git_run(&cwd, &["status", "--porcelain=v2", "-z"]) {
+                for (tag, _, path) in walk_status_entries(&out.stdout) {
+                    if tag == "?" && !seen.contains(&path) {
+                        files.push(json!({
+                            "path": path, "added": 0, "removed": 0,
+                            "status": "?", "staged": false,
+                        }));
+                    }
+                }
+            }
+        }
+        return Json(review_result(&cwd, files, base)).into_response();
+    }
+    let out = match git_run(&cwd, &["status", "--porcelain=v2", "-z"]) {
+        Ok(o) => o,
+        Err(_) => return git_unavailable(),
+    };
+    if out.code != 0 {
+        return Json(json!({ "files": [], "base": Value::Null })).into_response();
+    }
+    let staged_counts = numstat(&cwd, &["--cached"]);
+    let unstaged_counts = numstat(&cwd, &[]);
+    let files: Vec<Value> = walk_status_entries(&out.stdout)
+        .iter()
+        .map(|(tag, xy, path)| {
+            let (sa, sr) = staged_counts.get(path).copied().unwrap_or((0, 0));
+            let (ua, ur) = unstaged_counts.get(path).copied().unwrap_or((0, 0));
+            json!({
+                "path": path,
+                "added": sa + ua,
+                "removed": sr + ur,
+                "status": status_letter(tag, xy),
+                "staged": entry_staged(tag, xy),
+            })
+        })
+        .collect();
+    Json(review_result(&cwd, files, None)).into_response()
+}
+
+/// Resolve a diff's `file=` param to a repo-relative literal pathspec.
+/// Refuses sensitive names and anything landing outside the repo root
+/// (Python `_diff_target`, confined). Returns (repo_root, relative).
+fn diff_target(cwd: &Path, file: &str) -> ApiResult<(PathBuf, String)> {
+    if has_dotdot(file) {
+        return Err(bad("Path cannot contain '..'"));
+    }
+    if is_sensitive_path(Path::new(file)) {
+        return Err(forbidden("Access to sensitive files is not allowed"));
+    }
+    let root_text = git_line(cwd, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+    let repo_root = if root_text.is_empty() {
+        cwd.to_path_buf()
+    } else {
+        PathBuf::from(&root_text)
+    };
+    let repo_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.clone());
+    let raw = PathBuf::from(file);
+    let candidate = if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    };
+    // Existing paths canonicalize (symlink escapes refused); missing
+    // paths (deletions) combine the canonical parent with the basename.
+    let resolved = match candidate.canonicalize() {
+        Ok(p) => p,
+        Err(_) => match (candidate.parent(), candidate.file_name()) {
+            (Some(parent), Some(name)) => match parent.canonicalize() {
+                Ok(p) => p.join(name),
+                Err(_) => candidate.clone(),
+            },
+            _ => candidate.clone(),
+        },
+    };
+    if !resolved.starts_with(&repo_root) {
+        return Err(forbidden("Path is outside the repository"));
+    }
+    if is_sensitive_path(&resolved) {
+        return Err(forbidden("Access to sensitive files is not allowed"));
+    }
+    let rel = resolved
+        .strip_prefix(&repo_root)
+        .map_err(|_| forbidden("Path is outside the repository"))?
+        .to_string_lossy()
+        .into_owned();
+    Ok((repo_root, rel))
+}
+
+fn single_file_diff(cwd: &Path, range_args: &[&str], rel_path: &str) -> String {
+    let literal = format!(":(literal){rel_path}");
+    let mut argv: Vec<&str> = vec!["diff"];
+    argv.extend_from_slice(range_args);
+    argv.extend(["--no-renames", "--", &literal]);
+    git_out(cwd, &argv).unwrap_or_default()
+}
+
+fn all_add_diff(root: &Path, rel_path: &str) -> String {
+    if !root.join(rel_path).is_file() {
+        return String::new();
+    }
+    git_run(root, &["diff", "--no-index", "--", "/dev/null", rel_path])
+        .map(|o| o.stdout)
+        .unwrap_or_default()
+}
+
+/// `GET /api/git/review/diff?path=&file=&scope=&base=&staged=` — Python
+/// `review_diff`.
+pub async fn git_review_diff(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(file) = params.get("file").cloned() else {
+        return bad("missing file");
+    };
+    let scope = params
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| "uncommitted".to_owned());
+    let base_ref = params.get("base").cloned().filter(|b| !b.is_empty());
+    let staged = params
+        .get("staged")
+        .map(|v| matches!(v.to_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false);
+    if !cwd.is_dir() {
+        return Json(json!({ "diff": "" })).into_response();
+    }
+    let (repo_root, rel) = match diff_target(&cwd, &file) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let diff = if scope == "branch" {
+        match branch_base(&cwd) {
+            Some(base) => {
+                let range = format!("{base}...HEAD");
+                single_file_diff(&cwd, &[&range], &rel)
+            }
+            None => String::new(),
+        }
+    } else if scope == "lastTurn" {
+        match base_ref.filter(|b| ref_is_safe(b)) {
+            Some(base) => single_file_diff(&cwd, &[&base], &rel),
+            None => String::new(),
+        }
+    } else if staged {
+        single_file_diff(&cwd, &["--cached"], &rel)
+    } else {
+        let worktree = single_file_diff(&cwd, &[], &rel);
+        if worktree.trim().is_empty() {
+            all_add_diff(&repo_root, &rel)
+        } else {
+            worktree
+        }
+    };
+    Json(json!({ "diff": diff })).into_response()
+}
+
+/// `GET /api/git/file-diff?path=&file=` — Python `file_diff_vs_head`.
+pub async fn git_file_diff(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(file) = params.get("file").cloned() else {
+        return bad("missing file");
+    };
+    if !cwd.is_dir() {
+        return Json(json!({ "diff": "" })).into_response();
+    }
+    let (repo_root, rel) = match diff_target(&cwd, &file) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let head = single_file_diff(&cwd, &["HEAD"], &rel);
+    if !head.trim().is_empty() {
+        return Json(json!({ "diff": head })).into_response();
+    }
+    let literal = format!(":(literal){rel}");
+    let status = git_out(&cwd, &["status", "--porcelain", "--", &literal]).unwrap_or_default();
+    let diff = if status.trim().starts_with("??") {
+        all_add_diff(&repo_root, &rel)
+    } else {
+        String::new()
+    };
+    Json(json!({ "diff": diff })).into_response()
+}
+
+/// `GET /api/git/review/rev-parse?path=&ref=` — Python `review_rev_parse`.
+pub async fn git_rev_parse(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let reference = params
+        .get("ref")
+        .cloned()
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "HEAD".to_owned());
+    if !ref_is_safe(&reference) {
+        return bad("invalid ref");
+    }
+    if !cwd.is_dir() {
+        return Json(json!({ "sha": Value::Null })).into_response();
+    }
+    match git_line(&cwd, &["rev-parse", &reference]) {
+        Ok(sha) => Json(json!({
+            "sha": if sha.is_empty() { Value::Null } else { json!(sha) },
+        }))
+        .into_response(),
+        Err(e) => e,
+    }
+}
+
+/// `GET /api/git/review/commit-context?path=` — Python
+/// `review_commit_context` without the locked-root path filter (this
+/// server's paths are already confined to the profile home).
+pub async fn git_commit_context(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if !cwd.is_dir() {
+        return Json(json!({ "diff": "", "recent": "" })).into_response();
+    }
+    let out = match git_run(&cwd, &["status", "--porcelain=v2", "-z"]) {
+        Ok(o) => o,
+        Err(_) => return git_unavailable(),
+    };
+    if out.code != 0 {
+        return Json(json!({ "diff": "", "recent": "" })).into_response();
+    }
+    let entries = walk_status_entries(&out.stdout);
+    let has_staged = entries.iter().any(|(tag, xy, _)| entry_staged(tag, xy));
+    let diff_args: &[&str] = if has_staged { &["--cached"] } else { &["HEAD"] };
+    let mut argv: Vec<&str> = vec!["diff"];
+    argv.extend_from_slice(diff_args);
+    let mut diff = git_out(&cwd, &argv).unwrap_or_default();
+    const MAX_CHARS: usize = 120_000;
+    if diff.len() > MAX_CHARS {
+        let omitted = diff.len() - MAX_CHARS;
+        let mut cut = MAX_CHARS;
+        while cut > 0 && !diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        diff = format!(
+            "{}\n# diff truncated: {omitted} chars omitted\n",
+            &diff[..cut]
+        );
+    }
+    let untracked: Vec<&str> = entries
+        .iter()
+        .filter(|(tag, _, _)| tag == "?")
+        .map(|(_, _, p)| p.as_str())
+        .collect();
+    if !untracked.is_empty() {
+        let visible = &untracked[..untracked.len().min(80)];
+        diff.push_str("\n# New (untracked) files:\n");
+        for p in visible {
+            diff.push_str(&format!("#   {p}\n"));
+        }
+        if untracked.len() > visible.len() {
+            diff.push_str(&format!(
+                "#   ... {} more omitted\n",
+                untracked.len() - visible.len()
+            ));
+        }
+    }
+    let recent = git_line(&cwd, &["log", "-n", "10", "--pretty=format:%s"]).unwrap_or_default();
+    Json(json!({ "diff": diff, "recent": recent })).into_response()
+}
+
+// ---- git mutations, ship-info, gh-auth ------------------------------------------
+
+fn git_ok(cwd: &Path, args: &[&str]) -> Result<(), Response> {
+    match git_run(cwd, args) {
+        Ok(out) if out.code == 0 => Ok(()),
+        Ok(out) => Err(git_failed(&out)),
+        Err(_) => Err(git_unavailable()),
+    }
+}
+
+fn body_git_cwd(state: &DashboardState, body: &Value, uri: &Uri) -> ApiResult<PathBuf> {
+    let params = query_map(uri);
+    let mut merged = params;
+    if let Some(p) = body.get("path").and_then(Value::as_str) {
+        merged.insert("path".to_owned(), p.to_owned());
+    }
+    if let Some(p) = body.get("profile").and_then(Value::as_str) {
+        merged.insert("profile".to_owned(), p.to_owned());
+    }
+    resolve_git_cwd(state, &merged)
+}
+
+fn body_file(body: &Value) -> Option<String> {
+    body.get("file")
+        .and_then(Value::as_str)
+        .filter(|f| !f.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// `POST /api/git/review/stage` — JSON `{path, file?}`.
+pub async fn git_stage(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let cwd = match body_git_cwd(&state, &body, &uri) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let result = match body_file(&body) {
+        Some(file) => git_ok(&cwd, &["add", "--", &file]),
+        None => git_ok(&cwd, &["add", "-A"]),
+    };
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => e,
+    }
+}
+
+/// `POST /api/git/review/unstage` — JSON `{path, file?}`.
+pub async fn git_unstage(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let cwd = match body_git_cwd(&state, &body, &uri) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let result = match body_file(&body) {
+        Some(file) => git_ok(&cwd, &["reset", "-q", "HEAD", "--", &file]),
+        None => git_ok(&cwd, &["reset", "-q", "HEAD"]),
+    };
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => e,
+    }
+}
+
+/// `POST /api/git/review/revert` — JSON `{path, file?}`: restore tracked
+/// changes and remove untracked at the path (Python `review_revert`).
+pub async fn git_revert(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let cwd = match body_git_cwd(&state, &body, &uri) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let file = body_file(&body).unwrap_or_else(|| ".".to_owned());
+    if let Err(e) = git_ok(&cwd, &["checkout", "HEAD", "--", &file]) {
+        return e;
+    }
+    if let Err(e) = git_ok(&cwd, &["clean", "-fd", "--", &file]) {
+        return e;
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+fn review_push_inner(cwd: &Path) -> Result<(), Response> {
+    let upstream = git_line(
+        cwd,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .unwrap_or_default();
+    if !upstream.is_empty() {
+        return git_ok(cwd, &["push"]);
+    }
+    let branch = git_line(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    if !branch.is_empty() && branch != "HEAD" {
+        return git_ok(cwd, &["push", "-u", "origin", &branch]);
+    }
+    Ok(())
+}
+
+/// `POST /api/git/review/commit` — JSON `{path, message, push}`. Stages
+/// everything first when nothing is staged (Python `review_commit`),
+/// minus Python's isolated identity-env plumbing: the daemon's own git
+/// identity applies, and a missing identity surfaces as git's 400.
+pub async fn git_commit(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let cwd = match body_git_cwd(&state, &body, &uri) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(message) = body.get("message").and_then(Value::as_str) else {
+        return bad("missing message");
+    };
+    let push = body["push"].as_bool().unwrap_or(false);
+    let staged_any = match git_run(&cwd, &["status", "--porcelain=v2", "-z"]) {
+        Ok(out) => walk_status_entries(&out.stdout)
+            .iter()
+            .any(|(tag, xy, _)| entry_staged(tag, xy)),
+        Err(_) => return git_unavailable(),
+    };
+    if !staged_any && let Err(e) = git_ok(&cwd, &["add", "-A"]) {
+        return e;
+    }
+    if let Err(e) = git_ok(&cwd, &["commit", "-m", message]) {
+        return e;
+    }
+    if push && let Err(e) = review_push_inner(&cwd) {
+        return e;
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// `POST /api/git/review/push` — JSON `{path}`.
+pub async fn git_push(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let cwd = match body_git_cwd(&state, &body, &uri) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match review_push_inner(&cwd) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => e,
+    }
+}
+
+/// Python `_sanitize_branch` character rules.
+fn sanitize_branch(name: &str) -> String {
+    let mut value = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_whitespace() {
+            value.push('-');
+        } else if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '/' | '-') {
+            value.push(ch);
+        }
+    }
+    while value.contains("--") {
+        value = value.replace("--", "-");
+    }
+    while value.contains("//") {
+        value = value.replace("//", "/");
+    }
+    while value.contains("..") {
+        value = value.replace("..", ".");
+    }
+    value
+        .trim_matches(|c| matches!(c, '-' | '.' | '/'))
+        .to_owned()
+}
+
+/// `POST /api/git/branch/switch` — JSON `{path, branch}`.
+pub async fn git_branch_switch(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let cwd = match body_git_cwd(&state, &body, &uri) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let raw = body.get("branch").and_then(Value::as_str).unwrap_or("");
+    let branch = sanitize_branch(raw);
+    if branch.is_empty() {
+        return bad("Branch name is required.");
+    }
+    match git_ok(&cwd, &["switch", &branch]) {
+        Ok(()) => Json(json!({ "branch": branch })).into_response(),
+        Err(e) => e,
+    }
+}
+
+/// Run `gh` with the same hard-timeout discipline as `git_run`
+/// (Python bounds its gh probes at 10s; 15s here covers slow auth
+/// lookups while still failing closed). `None` when gh is missing,
+/// spawn fails, or the deadline kills the child.
+fn gh_run(cwd: &Path, args: &[&str]) -> Option<GitOut> {
+    let mut child = Command::new("gh")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GH_PROMPT_DISABLED", "1")
+        .spawn()
+        .ok()?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    }?;
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Some(GitOut {
+        code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// `GET /api/git/ship-info?path=` — Python `review_ship_info`: gh
+/// availability/auth plus this branch's PR, via fixed-argv `gh`.
+/// No caching (Python caches PR previews; ship-info itself is direct).
+pub async fn git_ship_info(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match resolve_git_cwd(&state, &params) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let not_ready = || Json(json!({ "ghReady": false, "pr": Value::Null })).into_response();
+    if !cwd.is_dir() {
+        return not_ready();
+    }
+    if git_run(&cwd, &["--version"]).is_err() {
+        return not_ready();
+    }
+    let Some(auth) = gh_run(&cwd, &["auth", "status"]) else {
+        return not_ready();
+    };
+    if auth.code != 0 {
+        return not_ready();
+    }
+    let pr = gh_run(&cwd, &["pr", "view", "--json", "url,state,number"])
+        .and_then(|o| {
+            if o.code == 0 {
+                serde_json::from_str::<Value>(&o.stdout).ok()
+            } else {
+                None
+            }
+        })
+        .filter(|v| {
+            v.get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.is_empty())
+        });
+    let pr_json = pr.map(|v| {
+        json!({
+            "url": v.get("url").cloned().unwrap_or(Value::Null),
+            "state": v.get("state").cloned().unwrap_or(Value::Null),
+            "number": v.get("number").cloned().unwrap_or(Value::Null),
+        })
+    });
+    Json(json!({
+        "ghReady": true,
+        "pr": pr_json.unwrap_or(Value::Null),
+    }))
+    .into_response()
+}
+
+/// `GET /api/git/gh-auth` — Python `gh_auth_status_route` without the
+/// 5-minute cache (direct probe; `?refresh=` accepted and ignored).
+pub async fn git_gh_auth(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let params = query_map(&uri);
+    let cwd = match canonical_root(&state, query_profile(&params).as_deref()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    match gh_run(&cwd, &["auth", "status"]) {
+        None => Json(json!({ "available": false, "authenticated": false })).into_response(),
+        Some(out) => Json(json!({
+            "available": true,
+            "authenticated": out.code == 0,
+        }))
+        .into_response(),
+    }
+}
+
+// ---- structured-error stubs for surfaces this package does not serve -------------
+
+/// POST /api/files/ticket — Python mints path-bound download tickets
+/// tied to the session/token authority, which this daemon does not
+/// have. Explicit 501, never a silent fallback.
+pub async fn files_ticket_not_implemented() -> Response {
+    not_implemented("file ticket authority is not available in this daemon")
+}
+
+/// GET /api/media — Python's image allowlist server. Not served here:
+/// Files-page and fs previews cover the profile home; see package
+/// unresolved list.
+pub async fn media_not_implemented() -> Response {
+    not_implemented("media endpoint is not served by this daemon")
+}
+
+/// GET /api/media/proxy — remote-URL proxy, deliberately not served.
+pub async fn media_proxy_not_implemented() -> Response {
+    not_implemented("remote media proxying is not served by this daemon")
+}
+
+/// POST /api/chat/image-upload — chat paste staging owned by the chat
+/// transport package, not the files surface.
+pub async fn chat_image_upload_not_implemented() -> Response {
+    not_implemented("chat image upload is owned by the chat transport surface")
+}
+
+/// GET|HEAD /api/files/stream — ticketed inline Range streaming for
+/// audio/video players; only attachment download is served here.
+pub async fn files_stream_not_implemented() -> Response {
+    not_implemented("ticketed media streaming is not served by this daemon")
+}
+
+/// GET /api/git/github-pr — Python GraphQL PR hover-card preview.
+pub async fn git_github_pr_not_implemented() -> Response {
+    not_implemented("GitHub PR preview is not served by this daemon")
+}
+
+/// POST /api/git/review/pr-list — Python GraphQL PR list.
+pub async fn git_pr_list_not_implemented() -> Response {
+    not_implemented("GitHub PR listing is not served by this daemon")
+}
+
+/// POST /api/git/review/create-pr — Python `gh pr create` mutation.
+pub async fn git_create_pr_not_implemented() -> Response {
+    not_implemented("PR creation is not served by this daemon")
+}
+
+/// POST /api/git/worktree/add — worktree creation surface.
+pub async fn git_worktree_add_not_implemented() -> Response {
+    not_implemented("worktree creation is not served by this daemon")
+}
+
+/// POST /api/git/worktree/remove — worktree removal surface.
+pub async fn git_worktree_remove_not_implemented() -> Response {
+    not_implemented("worktree removal is not served by this daemon")
+}
+
+/// All Files/Logs/Git dashboard routes (merged into the dashboard
+/// router by the integrator alongside `dashboard_api_routes()`).
+pub fn routes() -> axum::Router<DashboardState> {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/api/files", get(list_files).delete(delete_file))
+        .route("/api/files/read", get(read_file))
+        .route("/api/files/download", get(download_file))
+        .route("/api/files/upload", post(upload_file))
+        .route("/api/files/upload-stream", post(upload_stream))
+        .route("/api/files/mkdir", post(create_directory))
+        .route("/api/files/ticket", post(files_ticket_not_implemented))
+        .route("/api/files/stream", get(files_stream_not_implemented))
+        .route("/api/media", get(media_not_implemented))
+        .route("/api/media/proxy", get(media_proxy_not_implemented))
+        .route(
+            "/api/chat/image-upload",
+            post(chat_image_upload_not_implemented),
+        )
+        .route("/api/fs/list", get(fs_list))
+        .route("/api/fs/read-text", get(fs_read_text))
+        .route("/api/fs/write-text", post(fs_write_text))
+        .route("/api/fs/rename", post(fs_rename))
+        .route("/api/fs/read-data-url", get(fs_read_data_url))
+        .route("/api/fs/stat", get(fs_stat))
+        .route("/api/fs/download", get(fs_download))
+        .route("/api/fs/git-root", get(fs_git_root))
+        .route("/api/fs/default-cwd", get(fs_default_cwd))
+        .route("/api/logs", get(get_logs))
+        .route("/api/git/status", get(git_status))
+        .route("/api/git/log", get(git_log))
+        .route("/api/git/branches", get(git_branches))
+        .route("/api/git/base-branches", get(git_base_branches))
+        .route("/api/git/worktrees", get(git_worktrees))
+        .route("/api/git/gh-auth", get(git_gh_auth))
+        .route("/api/git/github-pr", get(git_github_pr_not_implemented))
+        .route("/api/git/review/list", get(git_review_list))
+        .route("/api/git/review/diff", get(git_review_diff))
+        .route("/api/git/file-diff", get(git_file_diff))
+        .route("/api/git/review/commit-context", get(git_commit_context))
+        .route("/api/git/review/rev-parse", get(git_rev_parse))
+        .route("/api/git/review/ship-info", get(git_ship_info))
+        .route("/api/git/review/pr-list", post(git_pr_list_not_implemented))
+        .route("/api/git/review/stage", post(git_stage))
+        .route("/api/git/review/unstage", post(git_unstage))
+        .route("/api/git/review/revert", post(git_revert))
+        .route("/api/git/review/commit", post(git_commit))
+        .route("/api/git/review/push", post(git_push))
+        .route(
+            "/api/git/review/create-pr",
+            post(git_create_pr_not_implemented),
+        )
+        .route(
+            "/api/git/worktree/add",
+            post(git_worktree_add_not_implemented),
+        )
+        .route(
+            "/api/git/worktree/remove",
+            post(git_worktree_remove_not_implemented),
+        )
+        .route("/api/git/branch/switch", post(git_branch_switch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path as StdPath;
+
+    fn test_state(home: &StdPath) -> DashboardState {
+        std::sync::Arc::new(crate::state::RuntimeState::new(4242, home.to_path_buf()))
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    async fn body_bytes(resp: Response) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes")
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    fn uri(path: &str) -> Uri {
+        path.parse().expect("uri")
+    }
+
+    fn enc(p: &StdPath) -> String {
+        p.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn list_read_write_delete_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let root = dir.path().canonicalize().expect("canonical root");
+        // mkdir via the managed endpoint
+        let made = create_directory(
+            State(state.clone()),
+            uri("/api/files/mkdir"),
+            Json(json!({ "path": root.join("sub").display().to_string() })),
+        )
+        .await;
+        let made = body_json(made).await;
+        assert_eq!(made["ok"], true, "mkdir: {made}");
+        assert_eq!(made["entry"]["is_directory"], true);
+        assert_eq!(made["entry"]["is_dir"], true);
+        // upload via JSON data_url
+        let target = root.join("sub").join("hello.txt");
+        let encoded = BASE64.encode(b"hello files");
+        let up = upload_file(
+            State(state.clone()),
+            uri("/api/files/upload"),
+            Json(json!({
+                "path": target.display().to_string(),
+                "data_url": format!("data:text/plain;base64,{encoded}"),
+                "overwrite": true,
+            })),
+        )
+        .await;
+        let up = body_json(up).await;
+        assert_eq!(up["ok"], true, "upload: {up}");
+        assert_eq!(up["entry"]["size"], 11);
+        assert!(up["entry"]["modified_at"].is_string(), "modified_at: {up}");
+        // list the subdir
+        let listed = body_json(
+            list_files(
+                State(state.clone()),
+                uri(&format!(
+                    "/api/files?path={}",
+                    enc(target.parent().expect("parent"))
+                )),
+            )
+            .await,
+        )
+        .await;
+        let names: Vec<&str> = listed["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["hello.txt"], "listing: {listed}");
+        assert_eq!(listed["entries"][0]["is_dir"], false);
+        assert_eq!(listed["parent"], json!(root.display().to_string()));
+        // read back as data URL
+        let read = body_json(
+            read_file(
+                State(state.clone()),
+                uri(&format!("/api/files/read?path={}", enc(&target))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(read["size"], 11);
+        let data_url = read["data_url"].as_str().expect("data_url");
+        let payload = data_url.split(',').nth(1).expect("payload");
+        assert_eq!(BASE64.decode(payload).expect("decode"), b"hello files");
+        // overwrite=false conflicts
+        let conflict = upload_file(
+            State(state.clone()),
+            uri("/api/files/upload"),
+            Json(json!({
+                "path": target.display().to_string(),
+                "data_url": format!("data:text/plain;base64,{encoded}"),
+                "overwrite": false,
+            })),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        // delete non-recursive dir with content conflicts, then recursive works
+        let blocked = delete_file(
+            State(state.clone()),
+            Json(json!({ "path": target.parent().expect("parent").display().to_string(), "recursive": false })),
+        )
+        .await;
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        let gone = delete_file(
+            State(state.clone()),
+            Json(json!({ "path": target.display().to_string(), "recursive": false })),
+        )
+        .await;
+        assert_eq!(body_json(gone).await["ok"], true);
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn traversal_and_sensitive_paths_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.txt"), b"secret").expect("write outside");
+        std::fs::write(dir.path().join(".env"), b"KEY=val\n").expect("write .env");
+        std::fs::write(dir.path().join("vis.txt"), b"v").expect("write vis");
+        let state = test_state(dir.path());
+        // ../ escape in a relative path
+        let resp = list_files(State(state.clone()), uri("/api/files?path=..%2F")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "dotdot list");
+        // absolute path outside the root
+        let resp = read_file(
+            State(state.clone()),
+            uri(&format!(
+                "/api/files/read?path={}",
+                enc(&outside.path().join("secret.txt"))
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "outside read");
+        // .env is invisible and unreadable
+        let listed = body_json(list_files(State(state.clone()), uri("/api/files")).await).await;
+        let names: Vec<String> = listed["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["vis.txt".to_owned()],
+            "listing hides .env: {listed}"
+        );
+        let resp = read_file(
+            State(state.clone()),
+            uri(&format!(
+                "/api/files/read?path={}",
+                enc(&dir.path().join(".env"))
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, ".env read refused");
+        // symlink escape: link inside pointing outside
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                dir.path().join("link.txt"),
+            )
+            .expect("symlink");
+            let resp = read_file(
+                State(state.clone()),
+                uri(&format!(
+                    "/api/files/read?path={}",
+                    enc(&dir.path().join("link.txt"))
+                )),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "symlink escape refused"
+            );
+            let listed = body_json(list_files(State(state.clone()), uri("/api/files")).await).await;
+            let names: Vec<String> = listed["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .filter_map(|e| e["name"].as_str().map(ToOwned::to_owned))
+                .collect();
+            assert!(
+                !names.iter().any(|n| n == "link.txt"),
+                "symlink hidden: {listed}"
+            );
+        }
+        // writes: .. rejected, state.db refused, bad base64 refused
+        let resp = fs_write_text(
+            State(state.clone()),
+            uri("/api/fs/write-text"),
+            Json(json!({ "path": "../evil.txt", "content": "x" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "dotdot write");
+        let resp = fs_write_text(
+            State(state.clone()),
+            uri("/api/fs/write-text"),
+            Json(json!({
+                "path": dir.path().join("state.db").display().to_string(),
+                "content": "x",
+            })),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "state.db write refused"
+        );
+        let resp = upload_file(
+            State(state.clone()),
+            uri("/api/files/upload"),
+            Json(json!({
+                "path": dir.path().join("bad.txt").display().to_string(),
+                "data_url": "data:text/plain;base64,!!!not-base64!!!",
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad base64 refused");
+        assert!(!dir.path().join("bad.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn fs_text_write_read_rename_stat_and_download() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let file = dir.path().join("notes.rs");
+        let written = fs_write_text(
+            State(state.clone()),
+            uri("/api/fs/write-text"),
+            Json(json!({
+                "path": file.display().to_string(),
+                "content": "fn main() {}\n",
+            })),
+        )
+        .await;
+        let written = body_json(written).await;
+        assert_eq!(written["ok"], true, "write-text: {written}");
+        assert_eq!(written["byteSize"], 13);
+        let read = body_json(
+            fs_read_text(
+                State(state.clone()),
+                uri(&format!("/api/fs/read-text?path={}", enc(&file))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(read["text"], "fn main() {}\n");
+        assert_eq!(read["language"], "rust");
+        assert_eq!(read["binary"], false);
+        assert_eq!(read["truncated"], false);
+        // stat stamp is stable for an unchanged file
+        let stat1 = body_json(
+            fs_stat(
+                State(state.clone()),
+                uri(&format!("/api/fs/stat?path={}", enc(&file))),
+            )
+            .await,
+        )
+        .await;
+        let stat2 = body_json(
+            fs_stat(
+                State(state.clone()),
+                uri(&format!("/api/fs/stat?path={}", enc(&file))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(stat1["stamp"], stat2["stamp"]);
+        assert_eq!(stat1["size"], 13);
+        // rename in place; bad names refused without panic
+        let renamed = fs_rename(
+            State(state.clone()),
+            uri("/api/fs/rename"),
+            Json(json!({ "path": file.display().to_string(), "name": "main.rs" })),
+        )
+        .await;
+        assert_eq!(body_json(renamed).await["ok"], true);
+        assert!(dir.path().join("main.rs").exists());
+        let resp = fs_rename(
+            State(state.clone()),
+            uri("/api/fs/rename"),
+            Json(json!({
+                "path": dir.path().join("main.rs").display().to_string(),
+                "name": "../escape.rs",
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // binary download roundtrip with disposition header
+        let bin = dir.path().join("blob.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 0, 255]).expect("write bin");
+        let (status, headers, bytes) = body_bytes(
+            download_file(
+                State(state.clone()),
+                uri(&format!("/api/files/download?path={}", enc(&bin))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, vec![0u8, 1, 2, 0, 255]);
+        let disposition = headers
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            disposition.contains("blob.bin"),
+            "disposition: {disposition}"
+        );
+        // fs list hides .git-style dirs
+        std::fs::create_dir_all(dir.path().join("node_modules")).expect("mkdir");
+        let listed =
+            body_json(fs_list(State(state.clone()), uri("/api/fs/list?path=.")).await).await;
+        let names: Vec<String> = listed["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str().map(ToOwned::to_owned))
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "node_modules"),
+            "hidden dir: {listed}"
+        );
+        assert!(
+            names.iter().any(|n| n == "main.rs"),
+            "visible file: {listed}"
+        );
+        // missing dir degrades to ENOENT shape with 200 (Python parity)
+        let missing =
+            body_json(fs_list(State(state.clone()), uri("/api/fs/list?path=nope")).await).await;
+        assert_eq!(missing["error"], "ENOENT");
+        assert_eq!(missing["entries"].as_array().expect("entries").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn logs_tail_cap_level_component_and_search() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).expect("mkdir logs");
+        let mut content = String::new();
+        for i in 0..100 {
+            content.push_str(&format!(
+                "2026-01-01 00:00:{i:02} INFO gateway.run: info line {i}\n"
+            ));
+        }
+        content.push_str("2026-01-01 01:00:00 ERROR tools.terminal: boom happened\n");
+        content.push_str("2026-01-01 01:00:01 WARNING agent.loop: careful now\n");
+        content.push_str("continuation traceback line\n");
+        std::fs::write(logs.join("agent.log"), content).expect("write log");
+        let state = test_state(dir.path());
+        // cap respected
+        let resp =
+            body_json(get_logs(State(state.clone()), uri("/api/logs?file=agent&lines=5")).await)
+                .await;
+        assert_eq!(resp["file"], "agent");
+        let lines = resp["lines"].as_array().expect("lines");
+        assert_eq!(lines.len(), 5, "tail cap: {resp}");
+        assert!(lines[4].as_str().expect("line").contains("continuation"));
+        // level filter keeps ERROR and its continuation semantics:
+        // WARNING+ keeps ERROR, WARNING and the continuation of WARNING.
+        let resp = body_json(
+            get_logs(
+                State(state.clone()),
+                uri("/api/logs?file=agent&lines=100&level=WARNING"),
+            )
+            .await,
+        )
+        .await;
+        let text: Vec<String> = resp["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .filter_map(|l| l.as_str().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(text.len(), 3, "level filter: {text:?}");
+        assert!(text[0].contains("ERROR"));
+        // component filter: tools only
+        let resp = body_json(
+            get_logs(
+                State(state.clone()),
+                uri("/api/logs?file=agent&lines=100&component=tools"),
+            )
+            .await,
+        )
+        .await;
+        let text: Vec<String> = resp["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .filter_map(|l| l.as_str().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(text.len(), 1, "component filter: {text:?}");
+        assert!(text[0].contains("tools.terminal"));
+        // search
+        let resp = body_json(
+            get_logs(
+                State(state.clone()),
+                uri("/api/logs?file=agent&lines=10&search=BOOM"),
+            )
+            .await,
+        )
+        .await;
+        let lines = resp["lines"].as_array().expect("lines");
+        assert_eq!(lines.len(), 1, "search: {resp}");
+        // unknown file / component are 400s; missing log file is empty-ok
+        let resp = get_logs(State(state.clone()), uri("/api/logs?file=nope")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = get_logs(State(state.clone()), uri("/api/logs?component=nope")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = body_json(get_logs(State(state.clone()), uri("/api/logs?file=mcp")).await).await;
+        assert_eq!(resp["lines"].as_array().expect("lines").len(), 0);
+        // malformed lines param falls back to the default without panic
+        let resp = get_logs(State(state.clone()), uri("/api/logs?lines=abc")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_stream_via_router() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback ephemeral");
+        let addr = listener.local_addr().expect("addr");
+        let app = routes().with_state(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let target = dir.path().join("streamed.txt");
+        let boundary = "----hermes-test-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{path}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"streamed.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nstreamed-bytes\r\n--{boundary}--\r\n",
+            path = target.display()
+        );
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/api/files/upload-stream"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .expect("multipart post");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let payload: Value = resp.json().await.expect("json");
+        assert_eq!(payload["ok"], true, "upload-stream: {payload}");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read uploaded"),
+            "streamed-bytes"
+        );
+        // structured 501 stub through the same router
+        let resp = client
+            .post(format!("http://{addr}/api/files/ticket"))
+            .send()
+            .await
+            .expect("ticket post");
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+        let payload: Value = resp.json().await.expect("json");
+        assert_eq!(payload["error"], "not_implemented");
+    }
+
+    fn git_cli_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn run_git(cwd: &StdPath, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+    }
+
+    #[tokio::test]
+    async fn git_status_branches_stage_commit_and_log() {
+        if !git_cli_available() {
+            // Skipped with reason: no git binary on this host; the
+            // missing-git path is covered by the 503 shape test below
+            // only when git is absent, so nothing else to assert here.
+            eprintln!("skip: git CLI not available");
+            return;
+        }
+        // The commit handler runs git with this process's environment;
+        // give it a deterministic identity for the roundtrip.
+        // SAFETY: edition 2024 makes set_var unsafe; no other test in
+        // this module reads these keys, and values are identical on
+        // every call, so concurrent sets cannot race with reads here.
+        unsafe {
+            std::env::set_var("GIT_AUTHOR_NAME", "Test");
+            std::env::set_var("GIT_AUTHOR_EMAIL", "test@example.com");
+            std::env::set_var("GIT_COMMITTER_NAME", "Test");
+            std::env::set_var("GIT_COMMITTER_EMAIL", "test@example.com");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), b"one\n").expect("write a");
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+        std::fs::write(repo.join("a.txt"), b"one\ntwo\n").expect("modify a");
+        std::fs::write(repo.join("new.txt"), b"fresh\nline2\n").expect("write new");
+        let state = test_state(dir.path());
+        let path_q = enc(&repo);
+        // status: one unstaged modification + one untracked file
+        let status = body_json(
+            git_status(
+                State(state.clone()),
+                uri(&format!("/api/git/status?path={path_q}")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status["branch"], "main", "status: {status}");
+        assert_eq!(status["detached"], false);
+        assert_eq!(status["changed"], 2, "status: {status}");
+        assert_eq!(status["untracked"], 1, "status: {status}");
+        // Python `_classify` counts untracked files as unstaged too.
+        assert_eq!(status["unstaged"], 2, "status: {status}");
+        // branches: main checked out and default
+        let branches = body_json(
+            git_branches(
+                State(state.clone()),
+                uri(&format!("/api/git/branches?path={path_q}")),
+            )
+            .await,
+        )
+        .await;
+        let rows = branches["branches"].as_array().expect("branches");
+        assert_eq!(rows.len(), 1, "branches: {branches}");
+        assert_eq!(rows[0]["name"], "main");
+        assert_eq!(rows[0]["checkedOut"], true);
+        assert_eq!(rows[0]["isDefault"], true);
+        // review/list uncommitted shows both files, new.txt with added=2
+        let review = body_json(
+            git_review_list(
+                State(state.clone()),
+                uri(&format!("/api/git/review/list?path={path_q}")),
+            )
+            .await,
+        )
+        .await;
+        let rows = review["files"].as_array().expect("files");
+        assert_eq!(rows.len(), 2, "review: {review}");
+        // file-diff on the untracked file is an all-add diff
+        let diff = body_json(
+            git_file_diff(
+                State(state.clone()),
+                uri(&format!("/api/git/file-diff?path={path_q}&file=new.txt")),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            diff["diff"].as_str().expect("diff").contains("+fresh"),
+            "file-diff: {diff}"
+        );
+        // diff traversal outside the repo is refused
+        let resp = git_file_diff(
+            State(state.clone()),
+            uri(&format!(
+                "/api/git/file-diff?path={path_q}&file=..%2Fsecret"
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // rev-parse: HEAD resolves; option-like refs refused without panic
+        let sha = body_json(
+            git_rev_parse(
+                State(state.clone()),
+                uri(&format!("/api/git/review/rev-parse?path={path_q}")),
+            )
+            .await,
+        )
+        .await;
+        let sha_text = sha["sha"].as_str().expect("sha");
+        assert_eq!(sha_text.len(), 40, "sha: {sha}");
+        let resp = git_rev_parse(
+            State(state.clone()),
+            uri(&format!(
+                "/api/git/review/rev-parse?path={path_q}&ref=--upload-pack%3Dx"
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // stage only new.txt, then commit everything via the endpoint
+        let staged = git_stage(
+            State(state.clone()),
+            uri("/api/git/review/stage"),
+            Json(json!({ "path": path_q, "file": "new.txt" })),
+        )
+        .await;
+        assert_eq!(body_json(staged).await["ok"], true);
+        let status = body_json(
+            git_status(
+                State(state.clone()),
+                uri(&format!("/api/git/status?path={path_q}")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status["staged"], 1, "after stage: {status}");
+        let committed = git_commit(
+            State(state.clone()),
+            uri("/api/git/review/commit"),
+            Json(json!({ "path": path_q, "message": "second", "push": false })),
+        )
+        .await;
+        assert_eq!(body_json(committed).await["ok"], true);
+        // Python `review_commit` stages everything only when nothing is
+        // staged; the unstaged a.txt edit survives this commit.
+        let status = body_json(
+            git_status(
+                State(state.clone()),
+                uri(&format!("/api/git/status?path={path_q}")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status["changed"], 1, "after first commit: {status}");
+        let committed = git_commit(
+            State(state.clone()),
+            uri("/api/git/review/commit"),
+            Json(json!({ "path": path_q, "message": "third", "push": false })),
+        )
+        .await;
+        assert_eq!(body_json(committed).await["ok"], true);
+        let status = body_json(
+            git_status(
+                State(state.clone()),
+                uri(&format!("/api/git/status?path={path_q}")),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status["changed"], 0, "after second commit: {status}");
+        // log endpoint lists both commits, newest first
+        let log = body_json(
+            git_log(
+                State(state.clone()),
+                uri(&format!("/api/git/log?path={path_q}&limit=5")),
+            )
+            .await,
+        )
+        .await;
+        let commits = log["commits"].as_array().expect("commits");
+        assert_eq!(commits.len(), 3, "log: {log}");
+        assert_eq!(commits[0]["message"], "third");
+        assert_eq!(commits[1]["message"], "second");
+        // non-repo dir degrades to JSON null status
+        let plain =
+            body_json(git_status(State(state.clone()), uri("/api/git/status?path=.")).await).await;
+        assert_eq!(plain, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn malformed_inputs_never_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        // missing params everywhere
+        for resp in [
+            read_file(State(state.clone()), uri("/api/files/read")).await,
+            download_file(State(state.clone()), uri("/api/files/download")).await,
+            fs_read_text(State(state.clone()), uri("/api/fs/read-text")).await,
+            fs_stat(State(state.clone()), uri("/api/fs/stat")).await,
+            git_review_diff(State(state.clone()), uri("/api/git/review/diff")).await,
+            get_logs(State(state.clone()), uri("/api/logs?lines=-5")).await,
+        ] {
+            let _ = resp.status(); // any structured response, no panic
+        }
+        // garbage bodies via direct handlers
+        let resp = upload_file(
+            State(state.clone()),
+            uri("/api/files/upload"),
+            Json(json!({ "path": 42, "data_url": true })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = fs_rename(
+            State(state.clone()),
+            uri("/api/fs/rename"),
+            Json(json!({ "path": "x" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = git_branch_switch(
+            State(state.clone()),
+            uri("/api/git/branch/switch"),
+            Json(json!({ "path": ".", "branch": "!!!" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // 501 stubs are structured
+        let resp = media_proxy_not_implemented().await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"], "not_implemented");
+    }
+}
