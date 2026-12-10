@@ -1462,6 +1462,30 @@ fn run_update_apply(profile: &str, force: bool, background: bool) -> ExitCode {
 /// Internal post-update restarter: wait for the old service pids to
 /// exit, then start `gateway` (and `tui-gateway` when it was running)
 /// detached from the NEW binary with the snapshotted `PORT_*` env.
+/// SIGTERM one snapshot pid, but only when its current cmdline still
+/// proves it is our gateway/tui-gateway (pids can be recycled).
+fn terminate_service_pid(pid: u32, tui: bool) {
+    let cmdline = read_cmdline_flat(pid).unwrap_or_default();
+    let mine = if tui {
+        cmdline_is_tui_gateway(&cmdline)
+    } else {
+        cmdline_is_gateway(&cmdline)
+    };
+    if mine {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+}
+
+/// Escalate to SIGKILL and wait again; true when the pid exited.
+fn sigkill_and_wait(pid: u32, timeout: std::time::Duration) -> bool {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    wait_pid_exit(pid, timeout)
+}
+
 fn run_restart_services(args: &RestartServicesArgs) -> ExitCode {
     let home = match std::env::var("HERMES_HOME") {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
@@ -1487,7 +1511,8 @@ fn run_restart_services(args: &RestartServicesArgs) -> ExitCode {
     let mut failures = 0;
 
     if let Some(pid) = args.gateway_pid {
-        if wait_pid_exit(pid, timeout) {
+        terminate_service_pid(pid, false);
+        if wait_pid_exit(pid, timeout) || sigkill_and_wait(pid, timeout) {
             let mut env = vec![(
                 "HERMES_HOME".to_owned(),
                 home.to_string_lossy().into_owned(),
@@ -1503,14 +1528,18 @@ fn run_restart_services(args: &RestartServicesArgs) -> ExitCode {
             }
         } else {
             eprintln!(
-                "hermes-agent restart-services: old gateway pid {pid} still running after {}s; leaving it alone",
-                timeout.as_secs()
+                "hermes-agent restart-services: old gateway pid {pid} still running after TERM/KILL; leaving it alone"
             );
             failures += 1;
         }
     }
     if !tui_pids.is_empty() {
-        let all_exited = tui_pids.iter().all(|pid| wait_pid_exit(*pid, timeout));
+        for pid in &tui_pids {
+            terminate_service_pid(*pid, true);
+        }
+        let all_exited = tui_pids
+            .iter()
+            .all(|pid| wait_pid_exit(*pid, timeout) || sigkill_and_wait(*pid, timeout));
         if all_exited {
             let mut env = vec![(
                 "HERMES_HOME".to_owned(),
