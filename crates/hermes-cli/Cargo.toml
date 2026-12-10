@@ -1,0 +1,28 @@
+[package]
+name = "hermes-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Hermes Agent CLI binary (Wave 1 skeleton: chat REPL + oneshot)"
+
+[[bin]]
+name = "hermes"
+path = "src/main.rs"
+
+
+[dependencies]
+clap = { version = "=4.6.10", features = ["derive"] }
+reedline = "=0.53.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
+hermes-home = { path = "../hermes-home" }
+hermes-contracts = { path = "../hermes-contracts" }
+hermes-context = { path = "../hermes-context" }
+hermes-agent = { path = "../hermes-agent" }
+hermes-llm = { path = "../hermes-llm" }
+hermes-store = { path = "../hermes-store" }
+hermes-tools = { path = "../hermes-tools" }
+serde_json = "1.0.157"
+async-trait = "0.1.92"
+
+[dev-dependencies]
+tempfile = "3.27.0"

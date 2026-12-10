@@ -1,0 +1,18 @@
+[package]
+name = "hermes-agent"
+version = "0.1.0"
+edition = "2024"
+description = "Conversation turn loop for the Hermes Rust port (Wave 1 skeleton): IterationBudget, TurnRetryState, persist-before-execute outer loop over frozen Transport/SessionPort/ToolRegistry contracts"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+hermes-contracts = { path = "../hermes-contracts" }
+hermes-llm = { path = "../hermes-llm" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+async-trait = "0.1.92"
+tokio-util = "0.7.20"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }

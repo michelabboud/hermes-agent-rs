@@ -1,0 +1,590 @@
+//! Core turn-loop cases ported in shape from Python
+//! `tests/agent/test_run_agent_conversation.py` (text completion, tool
+//! round then final text, retry counting) plus the W1-C contract cases
+//! (budget exhaustion, interrupt between iterations, persist-before-call
+//! ordering). All collaborators are in-memory fakes: the stub
+//! `FakeTransport`, a recording `SessionPort`, and an echo `ToolRegistry`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use hermes_agent::{Agent, AgentConfig, CancellationToken};
+use hermes_contracts::{
+    AppendMessagesRequest, ContractsError, ContractsResult, EnsureSessionRequest, MessageRecord,
+    SessionId, SessionPort, SessionRecord, ToolCall, ToolRegistry, ToolSpec,
+};
+use hermes_llm::{
+    FakeTransport, NormalizedEvent, NormalizedRequest, NormalizedResponse, Transport,
+    TransportError,
+};
+
+/// In-memory `SessionPort` fake with optional shared ordering log and an
+/// injectable append failure on a chosen 1-based append call.
+struct FakeSessionPort {
+    log: Option<Arc<Mutex<Vec<String>>>>,
+    messages: Mutex<Vec<MessageRecord>>,
+    ensured: Mutex<HashSet<SessionId>>,
+    append_calls: AtomicUsize,
+    fail_on_append_call: Option<usize>,
+}
+
+impl FakeSessionPort {
+    fn new() -> Self {
+        Self {
+            log: None,
+            messages: Mutex::new(Vec::new()),
+            ensured: Mutex::new(HashSet::new()),
+            append_calls: AtomicUsize::new(0),
+            fail_on_append_call: None,
+        }
+    }
+
+    fn with_shared_log(log: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            log: Some(log),
+            ..Self::new()
+        }
+    }
+
+    fn failing_on_append_call(call: usize) -> Self {
+        Self {
+            fail_on_append_call: Some(call),
+            ..Self::new()
+        }
+    }
+
+    fn stored(&self) -> Vec<MessageRecord> {
+        self.messages.lock().unwrap().clone()
+    }
+
+    fn roles(&self) -> Vec<String> {
+        self.stored().iter().map(|r| r.role.clone()).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionPort for FakeSessionPort {
+    async fn ensure_session(
+        &self,
+        request: EnsureSessionRequest,
+    ) -> ContractsResult<SessionRecord> {
+        if let Some(log) = &self.log {
+            log.lock().unwrap().push("session:ensure".into());
+        }
+        let created = self
+            .ensured
+            .lock()
+            .unwrap()
+            .insert(request.session_id.clone());
+        Ok(SessionRecord {
+            session_id: request.session_id,
+            source: request.source,
+            parent_session_id: request.parent_session_id,
+            created,
+        })
+    }
+
+    async fn append_messages(&self, request: AppendMessagesRequest) -> ContractsResult<usize> {
+        let call = self.append_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_on_append_call == Some(call) {
+            return Err(ContractsError::Backend("injected append failure".into()));
+        }
+        if let Some(log) = &self.log {
+            log.lock().unwrap().push("session:append".into());
+        }
+        let count = request.messages.len();
+        self.messages.lock().unwrap().extend(request.messages);
+        Ok(count)
+    }
+
+    async fn load_messages(&self, _session_id: &SessionId) -> ContractsResult<Vec<MessageRecord>> {
+        Ok(self.messages.lock().unwrap().clone())
+    }
+}
+
+/// Echo-only `ToolRegistry` fake recording every dispatch.
+struct FakeRegistry {
+    log: Option<Arc<Mutex<Vec<String>>>>,
+    tools: Mutex<HashMap<String, ToolSpec>>,
+    calls: Mutex<Vec<ToolCall>>,
+}
+
+impl FakeRegistry {
+    fn echo(log: Option<Arc<Mutex<Vec<String>>>>) -> Self {
+        let mut tools = HashMap::new();
+        tools.insert(
+            "echo".to_owned(),
+            ToolSpec {
+                name: "echo".into(),
+                description: "echo arguments back".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        );
+        Self {
+            log,
+            tools: Mutex::new(tools),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn dispatch_calls(&self) -> Vec<ToolCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolRegistry for FakeRegistry {
+    fn register(&self, spec: ToolSpec) -> ContractsResult<()> {
+        self.tools.lock().unwrap().insert(spec.name.clone(), spec);
+        Ok(())
+    }
+
+    fn list(&self) -> Vec<ToolSpec> {
+        self.tools.lock().unwrap().values().cloned().collect()
+    }
+
+    fn describe(&self, name: &str) -> Option<ToolSpec> {
+        self.tools.lock().unwrap().get(name).cloned()
+    }
+
+    async fn dispatch(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+        if let Some(log) = &self.log {
+            log.lock().unwrap().push("tool:dispatch".into());
+        }
+        self.calls.lock().unwrap().push(call.clone());
+        if !self.tools.lock().unwrap().contains_key(&call.name) {
+            return Err(ContractsError::NotFound {
+                kind: "tool",
+                id: call.name,
+            });
+        }
+        Ok(serde_json::json!({"echo": call.arguments}))
+    }
+}
+
+/// Transport wrapper that cancels the turn token after its first successful
+/// call, so the interrupt lands between iterations.
+struct CancelAfterFirst {
+    inner: Arc<FakeTransport>,
+    token: CancellationToken,
+    fired: AtomicBool,
+}
+
+impl CancelAfterFirst {
+    fn maybe_cancel(&self) {
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            self.token.cancel();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for CancelAfterFirst {
+    async fn complete(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let out = self.inner.complete(req).await;
+        if out.is_ok() {
+            self.maybe_cancel();
+        }
+        out
+    }
+
+    async fn stream(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        let out = self.inner.stream(req).await;
+        if out.is_ok() {
+            self.maybe_cancel();
+        }
+        out
+    }
+}
+
+fn text_events(text: &str) -> Vec<NormalizedEvent> {
+    vec![
+        NormalizedEvent::TextDelta(text.to_owned()),
+        NormalizedEvent::Finish {
+            reason: Some("stop".into()),
+        },
+    ]
+}
+
+fn tool_call_events(id: &str, name: &str, args_json: &str) -> Vec<NormalizedEvent> {
+    vec![
+        NormalizedEvent::ToolCallStarted {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        },
+        NormalizedEvent::ToolCallArgsDelta {
+            id: id.to_owned(),
+            fragment: args_json.to_owned(),
+        },
+        NormalizedEvent::Finish {
+            reason: Some("tool_calls".into()),
+        },
+    ]
+}
+
+fn make_agent(
+    transport: Arc<dyn Transport>,
+    session: Arc<FakeSessionPort>,
+    registry: Arc<FakeRegistry>,
+    config: AgentConfig,
+) -> Agent {
+    Agent::new(transport, session, registry, config)
+}
+
+#[tokio::test]
+async fn text_turn_completes_and_persists_user_and_assistant() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_stream([Ok(text_events("Hello"))]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let agent = make_agent(
+        transport,
+        session.clone(),
+        registry,
+        AgentConfig::new("fake-model"),
+    );
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-text"), "hi there")
+        .await
+        .unwrap();
+
+    assert!(result.completed);
+    assert!(!result.failed);
+    assert!(!result.interrupted);
+    assert_eq!(result.final_response.as_deref(), Some("Hello"));
+    assert_eq!(result.api_calls, 1);
+    assert_eq!(result.turn_exit_reason, "text_response");
+    assert_eq!(result.messages_len, 2);
+    let stored = session.stored();
+    assert_eq!(session.roles(), ["user", "assistant"]);
+    assert_eq!(stored[0].content.as_deref(), Some("hi there"));
+    assert_eq!(stored[1].content.as_deref(), Some("Hello"));
+}
+
+/// Python `test_tool_calls_then_stop` shape: tool round, then final text,
+/// `api_calls == 2`.
+#[tokio::test]
+async fn tool_round_executes_then_final_text() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_stream([
+        Ok(tool_call_events("c1", "echo", "{\"x\": 1}")),
+        Ok(text_events("Done")),
+    ]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let agent = make_agent(
+        transport.clone(),
+        session.clone(),
+        registry.clone(),
+        AgentConfig::new("fake-model"),
+    );
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-tool"), "search something")
+        .await
+        .unwrap();
+
+    assert!(result.completed);
+    assert_eq!(result.final_response.as_deref(), Some("Done"));
+    assert_eq!(
+        result.api_calls, 2,
+        "one call for tools + one for final text"
+    );
+    assert_eq!(result.messages_len, 4);
+    let calls = registry.dispatch_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "echo");
+    assert_eq!(calls[0].arguments, serde_json::json!({"x": 1}));
+    let stored = session.stored();
+    assert_eq!(session.roles(), ["user", "assistant", "tool", "assistant"]);
+    assert!(
+        stored[1].tool_calls.is_some(),
+        "assistant row carries tool_calls"
+    );
+    assert_eq!(stored[2].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(stored[2].tool_name.as_deref(), Some("echo"));
+    assert_eq!(
+        stored[2].content.as_deref(),
+        Some("{\"echo\":{\"x\":1}}"),
+        "tool result persisted before the next model call"
+    );
+    // Second request must carry the tool result row.
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].messages.len(), 3);
+    assert_eq!(requests[1].messages[2]["role"], "tool");
+}
+
+#[tokio::test]
+async fn budget_exhausted_stops_tool_loop() {
+    let transport = Arc::new(FakeTransport::new());
+    // A stream that always asks for tools would loop forever unbounded.
+    transport.script_stream([Ok(tool_call_events("c1", "echo", "{}"))]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let mut config = AgentConfig::new("fake-model");
+    config.budget_total = 1;
+    let agent = make_agent(transport, session.clone(), registry, config);
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-budget"), "loop forever")
+        .await
+        .unwrap();
+
+    assert!(!result.completed);
+    assert!(!result.failed);
+    assert!(!result.interrupted);
+    assert_eq!(result.turn_exit_reason, "budget_exhausted");
+    assert_eq!(result.api_calls, 1);
+    assert_eq!(result.final_response, None);
+    assert_eq!(session.roles(), ["user", "assistant", "tool"]);
+}
+
+#[tokio::test]
+async fn grace_call_allows_exactly_one_more_iteration() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_stream([
+        Ok(tool_call_events("c1", "echo", "{}")),
+        Ok(text_events("recovered")),
+    ]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let mut config = AgentConfig::new("fake-model");
+    config.budget_total = 1;
+    let agent = make_agent(transport, session.clone(), registry, config);
+    agent.arm_grace_call();
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-grace"), "need grace")
+        .await
+        .unwrap();
+
+    assert!(result.completed, "grace iteration reaches final text");
+    assert_eq!(result.final_response.as_deref(), Some("recovered"));
+    assert_eq!(result.api_calls, 2);
+    assert!(!agent.iteration_budget().grace_armed(), "grace spent once");
+}
+
+#[tokio::test]
+async fn interrupt_between_iterations_preserves_partial() {
+    let token = CancellationToken::new();
+    let inner = Arc::new(FakeTransport::new());
+    inner.script_stream([
+        Ok(tool_call_events("c1", "echo", "{}")),
+        Ok(text_events("never reached")),
+    ]);
+    let transport: Arc<dyn Transport> = Arc::new(CancelAfterFirst {
+        inner,
+        token: token.clone(),
+        fired: AtomicBool::new(false),
+    });
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let agent = make_agent(
+        transport,
+        session.clone(),
+        registry,
+        AgentConfig::new("fake-model"),
+    )
+    .with_cancel_token(token);
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-interrupt"), "do a tool thing")
+        .await
+        .unwrap();
+
+    assert!(result.interrupted);
+    assert!(!result.completed);
+    assert!(!result.failed);
+    assert_eq!(result.turn_exit_reason, "interrupted");
+    assert_eq!(result.api_calls, 1);
+    assert_eq!(
+        session.roles(),
+        ["user", "assistant", "tool"],
+        "partial turn (tool round) stays persisted"
+    );
+}
+
+#[tokio::test]
+async fn pre_cancelled_token_interrupts_without_api_call() {
+    let token = CancellationToken::new();
+    token.cancel();
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_stream([Ok(text_events("unreachable"))]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let agent = make_agent(
+        transport.clone(),
+        session.clone(),
+        registry,
+        AgentConfig::new("fake-model"),
+    )
+    .with_cancel_token(token);
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-precancel"), "hello")
+        .await
+        .unwrap();
+
+    assert!(result.interrupted);
+    assert_eq!(result.turn_exit_reason, "interrupted");
+    assert_eq!(result.api_calls, 0);
+    assert_eq!(transport.call_count(), 0, "model never called");
+    assert_eq!(
+        session.roles(),
+        ["user"],
+        "accepted user row still persisted"
+    );
+}
+
+#[tokio::test]
+async fn retry_then_success_counts_attempts() {
+    let transport = Arc::new(FakeTransport::new());
+    // Attempt 1: stream errs, complete fallback errs. Attempt 2: stream ok.
+    // FakeTransport has ONE FIFO queue, so script in consumption order:
+    // stream-err, complete-err, stream-ok.
+    transport.script_stream([Err(TransportError::Transport("boom".into()))]);
+    transport.script_complete([Err(TransportError::Transport("boom-2".into()))]);
+    transport.script_stream([Ok(text_events("recovered"))]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let agent = make_agent(transport, session, registry, AgentConfig::new("fake-model"));
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-retry"), "answer me")
+        .await
+        .unwrap();
+
+    assert!(result.completed);
+    assert_eq!(result.final_response.as_deref(), Some("recovered"));
+    assert_eq!(
+        result.api_calls, 2,
+        "Python api_calls: 1 original + 1 retry"
+    );
+}
+
+#[tokio::test]
+async fn retry_exhausted_fails_turn() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_stream([
+        Err(TransportError::Provider("down".into())),
+        Err(TransportError::Provider("down".into())),
+        Err(TransportError::Provider("down".into())),
+        Err(TransportError::Provider("down".into())),
+    ]);
+    transport.script_complete([
+        Err(TransportError::Provider("down".into())),
+        Err(TransportError::Provider("down".into())),
+        Err(TransportError::Provider("down".into())),
+        Err(TransportError::Provider("down".into())),
+    ]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let agent = make_agent(
+        transport,
+        session.clone(),
+        registry,
+        AgentConfig::new("fake-model"),
+    );
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-exhausted"), "answer me")
+        .await
+        .unwrap();
+
+    assert!(result.failed);
+    assert!(!result.completed);
+    assert_eq!(result.turn_exit_reason, "all_retries_exhausted_no_response");
+    assert_eq!(result.api_calls, 4, "1 original + max_retries=3 retries");
+    assert_eq!(session.roles(), ["user"]);
+}
+
+#[tokio::test]
+async fn append_before_call_and_before_dispatch_ordering() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(FakeTransport::with_shared_log(log.clone()));
+    transport.script_stream([
+        Ok(tool_call_events("c1", "echo", "{}")),
+        Ok(text_events("Done")),
+    ]);
+    let session = Arc::new(FakeSessionPort::with_shared_log(log.clone()));
+    let registry = Arc::new(FakeRegistry::echo(Some(log.clone())));
+    let agent = make_agent(transport, session, registry, AgentConfig::new("fake-model"));
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-order"), "search something")
+        .await
+        .unwrap();
+    assert!(result.completed);
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "session:ensure",
+            "session:append",   // user row durable BEFORE first model call
+            "transport:stream", // first model call
+            "session:append",   // assistant tool-call row BEFORE dispatch
+            "tool:dispatch",    // execution
+            "session:append",   // tool results BEFORE next model call
+            "transport:stream", // second model call
+            "session:append",   // final assistant row
+        ],
+        "persist-before-execute ordering across the whole turn"
+    );
+}
+
+#[tokio::test]
+async fn mid_turn_append_failure_fails_turn_preserving_partial() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_stream([Ok(text_events("Hello"))]);
+    // Append call 1 = user row (ok); call 2 = assistant row (injected failure).
+    let session = Arc::new(FakeSessionPort::failing_on_append_call(2));
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let agent = make_agent(
+        transport,
+        session.clone(),
+        registry,
+        AgentConfig::new("fake-model"),
+    );
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-persist"), "hi")
+        .await
+        .unwrap();
+
+    assert!(result.failed);
+    assert!(!result.completed);
+    assert_eq!(result.turn_exit_reason, "session_persistence_failed");
+    assert_eq!(result.api_calls, 1);
+    assert_eq!(session.roles(), ["user"], "no partial assistant row landed");
+}
+
+#[tokio::test]
+async fn complete_path_when_stream_disabled() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_complete([Ok(NormalizedResponse::text("via complete"))]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let mut config = AgentConfig::new("fake-model");
+    config.stream = false;
+    let agent = make_agent(transport.clone(), session.clone(), registry, config);
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-complete"), "hi")
+        .await
+        .unwrap();
+
+    assert!(result.completed);
+    assert_eq!(result.final_response.as_deref(), Some("via complete"));
+    assert_eq!(result.api_calls, 1);
+    assert_eq!(transport.requests().len(), 1);
+    assert!(!transport.requests()[0].stream);
+}

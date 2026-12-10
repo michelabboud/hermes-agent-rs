@@ -1,0 +1,187 @@
+//! Binary tests for the Wave 1 `hermes` skeleton.
+//!
+//! Every test runs the real binary with `HOME` and `HERMES_HOME`
+//! pointed at a fresh temp dir. Nothing here touches the developer's
+//! real Hermes home or any database: the binary writes only its own
+//! profile `state.db` inside the temp home (opened through
+//! `hermes-store`, whose live-Python-DB guard also protects the dev
+//! machine). No provider key is set, so the offline echo transport runs.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn run(home: &Path, args: &[&str]) -> Output {
+    run_with_stdin(home, args, None)
+}
+
+fn run_with_stdin(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    command
+        .args(args)
+        .env("HOME", home)
+        .env("HERMES_HOME", home)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("HERMES_LLM_API_KEY")
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn hermes binary");
+    if let Some(input) = stdin {
+        child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+    }
+    child.wait_with_output().expect("wait for hermes binary")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn stored_roles(db: &Path) -> Vec<String> {
+    let store =
+        hermes_store::ReadOnlyStore::open_read_only(db).expect("open own state.db read-only");
+    store
+        .load_messages(&hermes_contracts::SessionId::new("chat-demo"))
+        .expect("load chat-demo messages")
+        .iter()
+        .map(|m| m.role.clone())
+        .collect()
+}
+
+#[test]
+fn version_exits_zero_before_any_home_or_config_work() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["--version"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).starts_with("hermes "), "got: {}", stdout(&out));
+    // Pre-config: the temp home must still be completely empty.
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+
+    // Version wins even over an invalid pre-scanned profile: the
+    // version scan runs before profile validation/resolution.
+    let out = run(home.path(), &["-p", "BAD PROFILE!", "--version"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).starts_with("hermes "));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+
+    let out = run(home.path(), &["-V"]);
+    assert!(out.status.success());
+}
+
+#[test]
+fn profile_prescan_selects_profile_home() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["-p", "coder", "doctor"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    let coder_home = home.path().join("profiles").join("coder");
+    assert!(text.contains("profile: coder"), "got: {text}");
+    assert!(
+        text.contains(&coder_home.display().to_string()),
+        "doctor must print the pre-scanned profile home; got: {text}"
+    );
+
+    // The same pre-scan re-homes chat persistence into the profile.
+    let out = run(home.path(), &["-p", "coder", "chat", "--oneshot", "hello"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("echo: hello"));
+    assert!(coder_home.join("state.db").is_file());
+}
+
+#[test]
+fn oneshot_echo_turn_persists_state_db_under_temp_home() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["chat", "--oneshot", "hello hermes"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("echo: hello hermes"));
+
+    let db = home.path().join("state.db");
+    assert!(db.is_file(), "own state.db must exist under temp home");
+    // system seeded once, then user, then assistant echo.
+    assert_eq!(stored_roles(&db), ["system", "user", "assistant"]);
+}
+
+#[test]
+fn message_alias_and_top_level_oneshot_both_echo() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["chat", "--message", "alias hi"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("echo: alias hi"));
+
+    let out = run(home.path(), &["--oneshot", "top level"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("echo: top level"));
+}
+
+#[test]
+fn stub_subcommands_exit_zero_and_help_exits_zero() {
+    let home = tempfile::tempdir().unwrap();
+    for name in ["gateway", "cron", "model", "setup"] {
+        let out = run(home.path(), &[name]);
+        assert!(out.status.success(), "{name} stderr: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("not implemented yet"),
+            "{name} got: {}",
+            stdout(&out)
+        );
+        let out = run(home.path(), &[name, "--help"]);
+        assert!(
+            out.status.success(),
+            "{name} --help stderr: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn doctor_prints_resolved_paths_for_default_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["doctor"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("profile: default"), "got: {text}");
+    assert!(
+        text.contains(&home.path().display().to_string()),
+        "got: {text}"
+    );
+    assert!(text.contains("profile_home:"), "got: {text}");
+    assert!(text.contains("state_db:"), "got: {text}");
+    // Doctor is read-only: it must not create the profile home.
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn invalid_profile_is_rejected_before_parse() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["-p", "BAD!", "doctor"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("invalid profile"),
+        "got: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn chat_with_piped_stdin_echoes_lines_and_exits_at_eof() {
+    // Non-interactive REPL path: no TTY in CI, so stdin lines are read
+    // through the same channel the reedline thread feeds on a TTY.
+    let home = tempfile::tempdir().unwrap();
+    let out = run_with_stdin(home.path(), &["chat"], Some("hello piped\n"));
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("echo: hello piped"));
+    assert!(home.path().join("state.db").is_file());
+}

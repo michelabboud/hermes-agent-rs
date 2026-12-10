@@ -1,0 +1,9 @@
+[package]
+name = "hermes-context"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Minimal prompt assembly tiers for the Hermes Rust port (Wave 1)"
+
+
+[dependencies]

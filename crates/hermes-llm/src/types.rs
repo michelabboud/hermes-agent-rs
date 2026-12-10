@@ -1,0 +1,215 @@
+//! Frozen normalized transport contract (Wave 1 coordinator freeze).
+//!
+//! Field-for-field the contract `hermes-agent` (W1-C) compiles against.
+//! Do not rename or retype without coordinator + consumer recompiles;
+//! extension goes through new variants/fields only with the same gate.
+
+use serde::{Deserialize, Serialize};
+
+/// One normalized chat request, provider-agnostic.
+///
+/// `messages` and `tools` stay as [`serde_json::Value`] so the contract
+/// carries no provider wire decisions; the OpenAI-chat transport forwards
+/// them verbatim (Python `ChatCompletionsTransport.convert_*` are
+/// near-identity for the same reason).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedRequest {
+    /// Model identifier. Empty means "use the transport's configured
+    /// default model" (see `OpenAiChatTransport`); transports without a
+    /// default reject an empty model.
+    pub model: String,
+    /// Chat messages in transcript order (OpenAI-shaped objects).
+    pub messages: Vec<serde_json::Value>,
+    /// Tool definitions (OpenAI-shaped objects). Empty means no tools;
+    /// the wire omits the key entirely, mirroring Python `_base_kwargs`
+    /// (`if tools:`).
+    pub tools: Vec<serde_json::Value>,
+    /// Caller intent: streaming preferred. `Transport::stream` always
+    /// streams regardless of this flag; `Transport::complete` always
+    /// sends `stream: false`. The flag records the caller's original
+    /// intent for logging/routing symmetry with the Python kwargs.
+    pub stream: bool,
+}
+
+impl NormalizedRequest {
+    /// Non-streaming request with no tools.
+    pub fn new(model: impl Into<String>, messages: Vec<serde_json::Value>) -> Self {
+        NormalizedRequest {
+            model: model.into(),
+            messages,
+            tools: Vec::new(),
+            stream: false,
+        }
+    }
+
+    /// Attach tool definitions.
+    pub fn with_tools(mut self, tools: Vec<serde_json::Value>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Mark streaming intent.
+    pub fn with_stream(mut self, stream: bool) -> Self {
+        self.stream = stream;
+        self
+    }
+}
+
+/// One normalized tool call requested by the model.
+///
+/// `arguments` is the parsed JSON value. Providers send arguments as a
+/// JSON *string* (OpenAI wire); transports parse it, falling back to
+/// [`serde_json::Value::String`] holding the raw text when it is not
+/// valid JSON, so no provider bytes are lost at this layer. A missing
+/// or null wire value becomes `{}` (Python `_normalize_tool_call`:
+/// `"{}" if arguments is None`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallReq {
+    /// Provider tool-call id (`tool_call_id`). Empty when the provider
+    /// omitted it in every delta; the agent fills ids before storing
+    /// history (Python `types.ToolCall` docstring).
+    pub id: String,
+    /// Tool name.
+    pub name: String,
+    /// Parsed arguments (see type-level note on the string fallback).
+    pub arguments: serde_json::Value,
+}
+
+/// One normalized non-streaming response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedResponse {
+    /// Concatenated assistant text. Empty string when the provider sent
+    /// no text content (e.g. a pure tool-call turn).
+    pub text: String,
+    /// Tool calls requested by the model, in provider order.
+    pub tool_calls: Vec<ToolCallReq>,
+    /// Normalized finish reason (`"stop"`, `"tool_calls"`, `"length"`,
+    /// `"content_filter"`, …) after Python `normalize_finish_reason`
+    /// folding, or `None` when the provider sent none. Callers apply
+    /// their own default; the transport does not fabricate `"stop"`.
+    pub finish_reason: Option<String>,
+    /// Provider usage object verbatim, when sent.
+    pub usage: Option<serde_json::Value>,
+}
+
+impl NormalizedResponse {
+    /// Text-only response with `finish_reason = "stop"` (test helper).
+    pub fn text(text: impl Into<String>) -> Self {
+        NormalizedResponse {
+            text: text.into(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".to_owned()),
+            usage: None,
+        }
+    }
+}
+
+/// One normalized streaming event, in wire order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NormalizedEvent {
+    /// A non-empty assistant text fragment.
+    TextDelta(String),
+    /// A tool call's name became known for the first time. `id` is the
+    /// slot's id at that moment (providers normally send id+name
+    /// together in the first delta, so it is the call id).
+    ToolCallStarted {
+        /// Tool-call id as known when the name first appeared.
+        id: String,
+        /// Tool name (arrives complete; never a name fragment).
+        name: String,
+    },
+    /// A non-empty tool-argument fragment for one call.
+    ToolCallArgsDelta {
+        /// Tool-call id as known for the slot receiving the fragment.
+        id: String,
+        /// Raw argument text fragment; concatenate per id to reassemble.
+        fragment: String,
+    },
+    /// Terminal event, emitted exactly once per stream: when the
+    /// `[DONE]` sentinel arrives or the byte stream ends, whichever
+    /// comes first. `reason` is the normalized finish reason when any
+    /// chunk carried one; `None` means the stream ended without one
+    /// (Python treats that as a dropped stream, not a clean stop).
+    Finish {
+        /// Normalized finish reason, if the provider sent one.
+        reason: Option<String>,
+    },
+}
+
+/// Errors from a [`Transport`].
+///
+/// The API key never appears in any variant's payload: HTTP errors carry
+/// the status and a truncated provider body, transport errors carry the
+/// `reqwest` error text (the key travels in a header, never the URL).
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum TransportError {
+    /// The provider answered with an error: HTTP status or an
+    /// error-shaped stream payload. Payload is a human-readable summary
+    /// (status + truncated body), never credentials.
+    #[error("provider error: {0}")]
+    Provider(String),
+    /// The request never produced a provider response (connect, TLS,
+    /// mid-stream drop, empty fake queue, …).
+    #[error("transport error: {0}")]
+    Transport(String),
+    /// The provider answered, but the answer does not match the wire
+    /// contract (non-JSON body, missing `choices[0]`, script mismatch
+    /// in `FakeTransport`, empty model with no configured default, …).
+    #[error("invalid response: {0}")]
+    InvalidResponse(String),
+}
+
+/// Result alias used across this crate.
+pub type TransportResult<T> = Result<T, TransportError>;
+
+/// Normalized LLM transport: one `complete` (non-streaming) and one
+/// `stream` (collect-the-events streaming) entry point.
+///
+/// `stream` collects the full event sequence before returning (the
+/// frozen Wave 1 shape); live per-token callbacks are an agent-loop
+/// concern layered on top later, not part of this trait.
+#[async_trait::async_trait]
+pub trait Transport: Send + Sync {
+    /// Run one non-streaming request (`stream: false` on the wire).
+    async fn complete(&self, req: &NormalizedRequest)
+    -> Result<NormalizedResponse, TransportError>;
+
+    /// Run one streaming request and collect every normalized event in
+    /// order, ending with exactly one [`NormalizedEvent::Finish`].
+    async fn stream(&self, req: &NormalizedRequest)
+    -> Result<Vec<NormalizedEvent>, TransportError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_builder_defaults() {
+        let req = NormalizedRequest::new("m", vec![serde_json::json!({"role": "user"})]);
+        assert_eq!(req.model, "m");
+        assert!(req.tools.is_empty());
+        assert!(!req.stream);
+        let req = req
+            .with_tools(vec![serde_json::json!({"type": "function"})])
+            .with_stream(true);
+        assert_eq!(req.tools.len(), 1);
+        assert!(req.stream);
+    }
+
+    #[test]
+    fn error_display_names() {
+        assert_eq!(
+            TransportError::Provider("HTTP 401".into()).to_string(),
+            "provider error: HTTP 401"
+        );
+        assert_eq!(
+            TransportError::Transport("boom".into()).to_string(),
+            "transport error: boom"
+        );
+        assert_eq!(
+            TransportError::InvalidResponse("no choices".into()).to_string(),
+            "invalid response: no choices"
+        );
+    }
+}

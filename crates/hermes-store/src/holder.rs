@@ -1,25 +1,34 @@
 //! Single-writer holder for the one database this crate owns.
 //!
-//! Wave 0 skeleton: [`StoreHolder::open_own_db`] opens *only* the path it is
-//! given (tests pass throwaway paths inside `tempfile::TempDir`s; never a
-//! Python-owned database), puts the connection in WAL mode with
-//! `foreign_keys=ON` and a 1000 ms busy timeout, applies the frozen SCHEMA35
-//! DDL inside one `BEGIN IMMEDIATE` transaction, and stamps the schema
-//! version row exactly as the Python store does on a fresh database.
+//! [`StoreHolder::open_own_db`] opens *only* the path it is given (tests
+//! pass throwaway paths inside `tempfile::TempDir`s; never a Python-owned
+//! database), puts the connection in WAL mode with `foreign_keys=ON` and
+//! a 1000 ms busy timeout, and initializes the schema inside a
+//! `BEGIN IMMEDIATE` transaction with the Python ordering: `SCHEMA_SQL`,
+//! column reconciliation, the two PK heals, the state-meta/platform
+//! indexes, deferred indexes and triggers, the NULL-`active` heal,
+//! schema-version stamping, the unique-title index, and the
+//! current-layout FTS5 DDL. Init retries under jittered lock patience
+//! (Python `_connect_and_init_with_lock_patience`), and every repository
+//! write runs through [`StoreHolder::run_write`]'s jittered
+//! `BEGIN IMMEDIATE` replay (Python `_execute_write`): the SQLite busy
+//! handler waits at most 1000 ms per attempt, then the whole callback
+//! retries after a random 20–150 ms fast-tier sleep (250–1000 ms slow
+//! tier after 2 s), bounded by a time-based patience budget — 20 s
+//! routine, 60 s for transcript writes.
 //!
-//! Fresh/reopen behavior mirrors the Python `_init_schema` fresh path:
-//! `SCHEMA_SQL`, the `state_meta` value indexes, the platform-message index,
-//! `DEFERRED_INDEX_SQL`, the sessions-list-revision triggers, the NULL
-//! `active` heal, the unique-title index, and the current-layout FTS5 DDL.
-//! Column reconciliation, table-shape heals, the version-gated
-//! data-migration ladder (v16/v18/v20/v22/v25/v33–v35), FTS
-//! realign/rebuild admission, and the settled-trigger skip are Wave 1 work.
+//! The version-gated *data* migration ladder (v16/v18/v20/v22/v25/
+//! v33–v35 row backfills), FTS rebuild/stale-detach machinery, the
+//! read pool, and the OFD WAL lock guard remain Wave 1+ work; column
+//! additions never need them (reconciliation is declarative).
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::schema::{
     DEFERRED_INDEX_SQL, FTS_SQL, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, PLATFORM_MESSAGE_INDEX_SQL,
@@ -36,20 +45,100 @@ const FTS_REBUILD_MARKERS: [&str; 2] = ["fts_rebuild_high_water", "fts_rebuild_p
 /// Provenance/backfill markers a fresh Python store stamps alongside v35.
 const FRESH_META_KEYS: [&str; 2] = ["message_uid_backfill", "legacy_refusal_repair"];
 
+/// Routine write patience in seconds (Python `_WRITE_PATIENCE_S`).
+pub(crate) const WRITE_PATIENCE_S: f64 = 20.0;
+/// Transcript write patience in seconds (Python
+/// `_TRANSCRIPT_WRITE_PATIENCE_S`): a failed flush aborts the turn, so
+/// these writes wait out a sibling's legitimate seconds-long lock hold.
+pub(crate) const TRANSCRIPT_WRITE_PATIENCE_S: f64 = 60.0;
+/// Fast jitter tier bounds in seconds (Python
+/// `_WRITE_RETRY_MIN_S`/`_WRITE_RETRY_MAX_S`) for the first
+/// `_WRITE_RETRY_SLOW_AFTER_S` of waiting.
+const WRITE_RETRY_MIN_S: f64 = 0.020;
+const WRITE_RETRY_MAX_S: f64 = 0.150;
+/// Elapsed seconds after which the slow jitter tier takes over.
+const WRITE_RETRY_SLOW_AFTER_S: f64 = 2.0;
+const WRITE_RETRY_SLOW_MIN_S: f64 = 0.250;
+const WRITE_RETRY_SLOW_MAX_S: f64 = 1.000;
+
 /// Sole writer holder for one owned `state.db` file.
 ///
 /// Holds the single writer [`Connection`] behind a [`Mutex`] and an
 /// exclusive `fd-lock` writer lock on a `<db>.writer.lock` sidecar for the
 /// holder's lifetime, so a second process cannot open the same file as a
-/// writer. Read pools and the OFD SQLite-fd guard are Wave 1 work.
+/// writer. Read pools and the OFD SQLite-fd guard are Wave 1+ work.
 pub struct StoreHolder {
     path: PathBuf,
     conn: Mutex<Connection>,
     // The fd-lock guard borrows the RwLock; the RwLock is leaked at open so
-    // the guard can be stored without a self-referential struct. Wave 1 may
-    // restructure ownership; the lock itself is released on holder drop when
-    // the guard drops (the leaked RwLock allocation is one per open).
+    // the guard can be stored without a self-referential struct. The lock
+    // itself is released on holder drop when the guard drops (the leaked
+    // RwLock allocation is one per open).
     _writer_guard: fd_lock::RwLockWriteGuard<'static, File>,
+}
+
+/// Whether a rusqlite failure is lock contention worth a jittered retry
+/// (SQLite `SQLITE_BUSY` / `SQLITE_LOCKED`, Python `is_sqlite_lock_error`).
+pub(crate) fn is_busy_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, _) => {
+            ffi.code == ErrorCode::DatabaseBusy || ffi.code == ErrorCode::DatabaseLocked
+        }
+        _ => {
+            let msg = err.to_string().to_lowercase();
+            msg.contains("database is locked")
+                || msg.contains("database table is locked")
+                || msg.contains("database is busy")
+        }
+    }
+}
+
+/// Uniform random value in `[0, 1)` from a process-local xorshift64*
+/// seeded by the wall clock and pid. Jitter only needs decorrelation
+/// between contenders, not cryptographic quality.
+fn jitter_unit() -> f64 {
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    let mut state = SEED.load(Ordering::Relaxed);
+    if state == 0 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        state = nanos ^ ((std::process::id() as u64) << 32) ^ 0x2545_F491_4F6C_DD1D;
+        let _ = SEED.compare_exchange(0, state, Ordering::Relaxed, Ordering::Relaxed);
+        state = SEED.load(Ordering::Relaxed);
+    }
+    // xorshift64*
+    let mut x = state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    SEED.store(x, Ordering::Relaxed);
+    let frac = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
+    frac.clamp(0.0, 0.999_999)
+}
+
+/// Sleep one jitter interval if the budget allows; `true` = retry,
+/// `false` = deadline passed. Fast tier for the first
+/// [`WRITE_RETRY_SLOW_AFTER_S`], slow tier after; never overshoots the
+/// deadline (Python `_sleep_before_write_retry`).
+fn sleep_before_retry(started: Instant, patience_s: f64) -> bool {
+    let deadline = started + Duration::from_secs_f64(patience_s);
+    let now = Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    let elapsed = now.duration_since(started).as_secs_f64();
+    let (lo, hi) = if elapsed < WRITE_RETRY_SLOW_AFTER_S {
+        (WRITE_RETRY_MIN_S, WRITE_RETRY_MAX_S)
+    } else {
+        (WRITE_RETRY_SLOW_MIN_S, WRITE_RETRY_SLOW_MAX_S)
+    };
+    let jitter = lo + jitter_unit() * (hi - lo);
+    let remaining = (deadline - now).as_secs_f64();
+    let sleep_s = jitter.min(remaining.max(0.001));
+    std::thread::sleep(Duration::from_secs_f64(sleep_s));
+    Instant::now() < deadline
 }
 
 impl StoreHolder {
@@ -101,11 +190,40 @@ impl StoreHolder {
             ));
         }
 
-        {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            init_schema(&tx)?;
-            tx.commit()?;
-        }
+        // Init under the FK-off window the PK heals need (the pragma is a
+        // no-op inside a transaction, so it is set before BEGIN and
+        // restored after COMMIT/rollback), retrying the whole init under
+        // jittered lock patience: a sibling's VACUUM or checkpoint must
+        // not fail the entire open (Python `_connect_and_init_with_lock_patience`).
+        conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+        let started = Instant::now();
+        let init_result = loop {
+            match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => {
+                    match init_schema(&tx).and_then(|()| tx.commit().map_err(StoreError::from)) {
+                        Ok(()) => break Ok(()),
+                        Err(err) if matches!(&err, StoreError::Sqlite(e) if is_busy_error(e)) => {
+                            if !sleep_before_retry(started, WRITE_PATIENCE_S) {
+                                break Err(StoreError::WriteBusy {
+                                    waited_s: started.elapsed().as_secs_f64(),
+                                });
+                            }
+                        }
+                        Err(err) => break Err(err),
+                    }
+                }
+                Err(err) if is_busy_error(&err) => {
+                    if !sleep_before_retry(started, WRITE_PATIENCE_S) {
+                        break Err(StoreError::WriteBusy {
+                            waited_s: started.elapsed().as_secs_f64(),
+                        });
+                    }
+                }
+                Err(err) => break Err(err.into()),
+            }
+        };
+        let _ = conn.execute_batch("PRAGMA foreign_keys=ON");
+        init_result?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -121,14 +239,83 @@ impl StoreHolder {
 
     /// Run `f` against the writer connection under the holder mutex.
     ///
-    /// Skeleton inspection hook (schema inventory, pragma checks in tests);
-    /// Wave 1 repository verbs own the real read/write surface.
+    /// Read/inspection hook (schema inventory, pragma checks in tests);
+    /// repository verbs own the real read/write surface.
     pub fn with_connection<R>(
         &self,
         f: impl FnOnce(&Connection) -> StoreResult<R>,
     ) -> StoreResult<R> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         f(&conn)
+    }
+
+    /// Run `f` inside `BEGIN IMMEDIATE` with jittered lock retry; commit
+    /// is handled here (callers must not commit). `BEGIN IMMEDIATE` takes
+    /// the WAL write lock up front so contention surfaces immediately; on
+    /// locked/busy the mutex is released, a jitter slept, and the WHOLE
+    /// callback retried — `f` must stay idempotent under retry (every
+    /// repository write here is: upserts replay verbatim, and a rolled
+    /// back batch re-inserts after rollback). Non-lock errors roll back
+    /// and propagate at once, so a failed batch lands nothing.
+    pub(crate) fn run_write<R>(
+        &self,
+        patience_s: f64,
+        f: impl Fn(&Connection) -> StoreResult<R>,
+    ) -> StoreResult<R> {
+        /// One attempt's outcome, with the transaction fully settled
+        /// before the mutex guard drops (the guard cannot drop while a
+        /// transaction borrows the connection).
+        enum Attempt<R> {
+            Done(R),
+            Busy,
+            Fatal(StoreError),
+        }
+        let attempt = |conn: &mut Connection| -> Attempt<R> {
+            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(err) if is_busy_error(&err) => return Attempt::Busy,
+                Err(err) => return Attempt::Fatal(err.into()),
+            };
+            match f(&tx) {
+                Ok(value) => match tx.commit() {
+                    Ok(()) => Attempt::Done(value),
+                    // Commit contention: nothing is known durable, so
+                    // the whole callback replays after rollback.
+                    Err(err) if is_busy_error(&err) => Attempt::Busy,
+                    Err(err) => Attempt::Fatal(err.into()),
+                },
+                Err(err) => {
+                    let _ = tx.rollback();
+                    let busy = matches!(&err, StoreError::Sqlite(e) if is_busy_error(e));
+                    if busy {
+                        Attempt::Busy
+                    } else {
+                        Attempt::Fatal(err)
+                    }
+                }
+            }
+        };
+        let started = Instant::now();
+        loop {
+            let outcome = {
+                let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+                attempt(&mut conn)
+                // Guard drops here, before any jitter sleep, so a
+                // same-holder sibling thread can take the writer mutex
+                // while this write waits out SQLite contention.
+            };
+            match outcome {
+                Attempt::Done(value) => return Ok(value),
+                Attempt::Fatal(err) => return Err(err),
+                Attempt::Busy => {
+                    if !sleep_before_retry(started, patience_s) {
+                        return Err(StoreError::WriteBusy {
+                            waited_s: started.elapsed().as_secs_f64(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Current `schema_version` row value.
@@ -144,11 +331,19 @@ impl StoreHolder {
 }
 
 /// `<db>.writer.lock` sidecar path next to the database file.
+pub(crate) fn writer_lock_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.db".to_owned());
+    path.with_file_name(format!("{file_name}.writer.lock"))
+}
+
 /// Constraint 1 guard: the Python install's live default-profile DB is
 /// `<home>/.hermes/state.db`. The Rust store must never open it as a
 /// working database (import into an owned DB instead). Profile DBs under
 /// `<home>/.hermes/profiles/<name>/state.db` do not match this shape.
-fn is_python_live_db_path(path: &Path) -> bool {
+pub(crate) fn is_python_live_db_path(path: &Path) -> bool {
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         if component.as_os_str() == ".hermes"
@@ -159,14 +354,6 @@ fn is_python_live_db_path(path: &Path) -> bool {
         }
     }
     false
-}
-
-fn writer_lock_path(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "state.db".to_owned());
-    path.with_file_name(format!("{file_name}.writer.lock"))
 }
 
 /// Probe FTS5 support the way Python does: a throwaway temp virtual table.
@@ -183,16 +370,30 @@ fn sqlite_supports_fts5(tx: &Transaction<'_>) -> bool {
     }
 }
 
-/// Apply the frozen fresh-install DDL and version stamping inside `tx`.
+/// Apply SCHEMA35 and version stamping inside `tx`, in Python
+/// `_init_schema` order: declarative DDL, column reconciliation, PK
+/// heals, the marker heal, state-meta/platform indexes, deferred
+/// indexes/triggers, list-revision triggers, NULL-`active` heal,
+/// version stamp/bump, unique-title index, then FTS.
 ///
-/// Mirrors `_init_schema` for a fresh store and for reopening a store this
-/// build created. Existing stores below SCHEMA_VERSION get the declarative
-/// DDL plus the version bump (gated on FTS5 availability, as in Python);
-/// the data-migration rows ladder is deferred to Wave 1.
+/// Mirrors `_init_schema` for a fresh store and for reopening a store
+/// this build created. Existing stores below SCHEMA_VERSION get the
+/// declarative DDL plus the version bump (gated on FTS5 availability,
+/// as in Python); the version-gated data-migration ladder and the
+/// settled-trigger skip are deferred (see module docs).
 fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
     let fts5_available = sqlite_supports_fts5(tx);
 
     tx.execute_batch(SCHEMA_SQL)?;
+
+    // Column reconciliation, then the table-shape repairs ADD COLUMN
+    // cannot express. Deferred indexes referencing reconciler-added
+    // columns must be created after this point.
+    crate::reconcile::reconcile_columns(tx)?;
+    crate::reconcile::heal_gateway_routing_pk(tx)?;
+    crate::reconcile::heal_session_model_usage_pk(tx)?;
+    crate::reconcile::heal_reset_delegate_marker(tx)?;
+
     tx.execute_batch(STATE_META_LINEAGE_INDEX_SQL)?;
     tx.execute_batch(STATE_META_LOCAL_POLICY_TARGET_INDEX_SQL)?;
     tx.execute_batch(STATE_META_LOCAL_TARGET_INDEX_SQL)?;
@@ -201,8 +402,18 @@ fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
     tx.execute_batch(SESSIONS_LIST_REVISION_SQL)?;
 
     // Heal NULL `active` rows (older reconcilers could add the column
-    // without NOT NULL DEFAULT 1); a no-op on a fresh store.
-    tx.execute("UPDATE messages SET active = 1 WHERE active IS NULL", [])?;
+    // without NOT NULL DEFAULT 1); probe first so a clean store writes
+    // nothing beyond the transaction itself. A no-op on a fresh store.
+    let has_null_active: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM messages WHERE active IS NULL LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if has_null_active.is_some() {
+        tx.execute("UPDATE messages SET active = 1 WHERE active IS NULL", [])?;
+    }
 
     let existing: Option<i64> = tx
         .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
@@ -241,8 +452,8 @@ fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
         }
         Some(found) if found < SCHEMA_VERSION => {
             // Declarative DDL above has landed; the Python version-gated
-            // data migrations are Wave 1. The bump itself stays gated on
-            // FTS5 availability so a no-FTS5 runtime never claims current.
+            // data migrations are deferred. The bump itself stays gated
+            // on FTS5 availability so a no-FTS5 runtime never claims current.
             if fts5_available {
                 tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
             }
@@ -267,8 +478,10 @@ fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
 
 /// Write `fts_storage_version` when the stored layout is exactly current.
 ///
-/// Wave 0 check: the base vtable reads `messages_fts_src` and no rebuild is
-/// in flight. The full stored-form layout comparison is Wave 1 work.
+/// Common-case check: the base vtable reads `messages_fts_src` and no
+/// rebuild is in flight. The full stored-form layout comparison,
+/// trash/empty-index probes, and newer-version protection are deferred
+/// with the rebuild machinery.
 fn stamp_settled_fts_layout(tx: &Transaction<'_>) -> StoreResult<()> {
     let fts_sql: Option<String> = tx
         .query_row(
@@ -304,4 +517,55 @@ fn stamp_settled_fts_layout(tx: &Transaction<'_>) -> StoreResult<()> {
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_classification_covers_locked_and_busy() {
+        // A real contender: hold BEGIN IMMEDIATE on a raw connection and
+        // confirm a second connection with a zero busy timeout reports
+        // busy/locked, and that run_write exhausts a short patience.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let holder = StoreHolder::open_own_db(&path).expect("open holder");
+
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL;")
+            .unwrap();
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let err = holder
+            .run_write(0.15, |conn| {
+                conn.execute("INSERT INTO state_meta (key, value) VALUES ('k', 'v')", [])?;
+                Ok(())
+            })
+            .expect_err("locked write must exhaust patience");
+        assert!(
+            matches!(err, StoreError::WriteBusy { .. }),
+            "expected WriteBusy, got {err:?}"
+        );
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        // After release the same write lands.
+        holder
+            .run_write(2.0, |conn| {
+                conn.execute("INSERT INTO state_meta (key, value) VALUES ('k', 'v')", [])?;
+                Ok(())
+            })
+            .expect("write after release");
+    }
+
+    #[test]
+    fn jitter_sleeps_stay_in_fast_tier_bounds() {
+        let started = Instant::now();
+        assert!(sleep_before_retry(started, 5.0));
+        let elapsed = started.elapsed().as_secs_f64();
+        assert!(
+            (0.015..=0.160).contains(&elapsed),
+            "fast jitter slept {elapsed}s, want ~20-150ms"
+        );
+    }
 }

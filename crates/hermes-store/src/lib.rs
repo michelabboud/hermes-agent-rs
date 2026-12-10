@@ -1,26 +1,47 @@
-//! `hermes-store`: sole owner of the Rust profile `state.db` (Wave 0).
+//! `hermes-store`: sole owner of the Rust profile `state.db`.
 //!
-//! Wave 0 freezes the contracts and the holder skeleton only:
+//! Wave 1 (`W1-A`) implements the store core on the Wave 0 skeleton:
 //!
 //! - [`schema`]: the SCHEMA35 DDL frozen byte-faithfully from the Python
 //!   store (`SCHEMA_SQL` plus the deferred/FTS/revision DDL an open applies).
 //! - [`StoreHolder::open_own_db`]: opens *only* a caller-supplied owned path
 //!   (tests use throwaway `tempfile::TempDir` databases), WAL +
 //!   `foreign_keys=ON` + `busy_timeout=1000`, SCHEMA35 applied under
-//!   `BEGIN IMMEDIATE`, schema-version stamping as in Python, one writer
-//!   connection behind a mutex plus an `fd-lock` single-writer sidecar lock.
-//! - [`SessionRepo`] / [`MessageRepo`] / [`LineageRepo`]: repository trait
-//!   declarations with no implementations yet (Wave 1, `W1-A`).
+//!   `BEGIN IMMEDIATE` with jittered lock-patience retry, in Python
+//!   `_init_schema` order — declarative DDL, [`reconcile`] column
+//!   reconciliation and PK heals, then deferred indexes — with
+//!   schema-version stamping as in Python.
+//! - [`SessionRepo`] / [`MessageRepo`] / [`LineageRepo`] on the holder,
+//!   plus the async [`hermes_contracts::SessionPort`] implementation:
+//!   create-or-return `ensure_session` (keep-existing upsert),
+//!   atomic all-or-nothing `append_messages` batches (a refused batch
+//!   lands nothing, so the caller can divert it, as Python's flush
+//!   diverts to its transcript rescue), and transcript-order
+//!   `load_messages`.
+//! - [`StoreHolder::search_messages`]: current-layout `messages_fts`
+//!   word-index search with Python's query sanitizer and shared
+//!   filter predicates.
+//! - [`ReadOnlyStore::open_read_only`]: the never-create reader door
+//!   (`mode=ro`, errors when the file is absent).
 //!
-//! No repository verbs, column reconciliation, data migrations, read pool,
-//! or OFD guard yet — see each module's Wave 1 notes.
+//! Deferred past Wave 1 (documented at each site): the version-gated
+//! data-migration ladder's row backfills, FTS rebuild/stale-detach and
+//! legacy-FTS layout handling, trigram/LIKE search routes, hit context
+//! windows, the bounded read pool and OFD WAL guard, session
+//! parent-metadata inheritance and turn-lease write guards,
+//! transcript repair/dedupe, and display-identity hashing.
 
 pub mod holder;
+pub mod read_only;
+pub mod reconcile;
 pub mod repo;
 pub mod schema;
+pub mod search;
 
 mod error;
 
 pub use error::{StoreError, StoreResult};
 pub use holder::StoreHolder;
+pub use read_only::ReadOnlyStore;
 pub use repo::{LineageRepo, MessageRepo, SessionRepo};
+pub use search::{MAX_SEARCH_QUERY_CHARS, MessageSearchFilter, MessageSearchHit, SearchSort};

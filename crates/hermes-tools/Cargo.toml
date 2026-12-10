@@ -1,0 +1,20 @@
+[package]
+name = "hermes-tools"
+version = "0.1.0"
+edition = "2024"
+description = "Tool registry, dispatch pipeline and file_read tool for the Hermes Rust port (Wave 1 skeleton)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+hermes-contracts = { path = "../hermes-contracts" }
+serde_json = "1.0.157"
+async-trait = "0.1.92"
+tokio = { version = "=1.54.1", features = ["fs"] }
+futures = "=0.3.34"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
+
+# Standalone-workspace marker so `cargo test` works in this worktree before
+# the integrator adds the crate to the root workspace; integrator strips it.

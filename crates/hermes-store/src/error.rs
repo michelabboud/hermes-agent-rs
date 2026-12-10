@@ -26,6 +26,25 @@ pub enum StoreError {
     /// The single-writer mutex was poisoned by a panicked holder of the lock.
     #[error("writer lock poisoned")]
     LockPoisoned,
+
+    /// Append refused: the session was ended by compression, so its
+    /// transcript is closed to ordinary writes (Python
+    /// `CompressionSessionClosedError`). The caller adopts the live tip or
+    /// diverts the batch; nothing from the batch landed.
+    #[error("session {session_id} is closed by compression; append refused")]
+    CompressionClosed {
+        /// Session whose append was refused.
+        session_id: String,
+    },
+
+    /// `BEGIN IMMEDIATE` could not be acquired within the patience budget
+    /// even after jittered retries (Python raises a locked OperationalError
+    /// naming the sibling holder; the holder list is Wave 1+ diagnostics).
+    #[error("database is locked: write waited {waited_s:.1}s without acquiring the write lock")]
+    WriteBusy {
+        /// Seconds spent retrying before giving up.
+        waited_s: f64,
+    },
 }
 
 /// Result alias used across this crate.

@@ -1,0 +1,21 @@
+[package]
+name = "hermes-llm"
+version = "0.1.0"
+edition = "2024"
+description = "Normalized LLM transport trait and OpenAI-chat wire implementation for the Hermes Rust port (Wave 1)"
+license = "MIT OR Apache-2.0"
+
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+async-trait = "0.1.92"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
+futures = "0.3.34"
+secrecy = "0.10.3"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+secrecy = "0.10.3"

@@ -1,0 +1,387 @@
+//! OpenAI-chat wire transport over `reqwest`.
+//!
+//! Wire semantics ported from Python `agent/transports/chat_completions.py`
+//! (the subset the frozen contract needs):
+//!
+//! - Request body is exactly `{model, messages[, tools], stream}`;
+//!   `tools` is omitted when empty (Python `_base_kwargs`: `if tools:`).
+//!   `complete()` always sends `stream: false`, `stream()` always
+//!   `stream: true`, whatever the request's intent flag says.
+//! - Non-streaming answers parse `choices[0].message`: content via the
+//!   same text-flattening as streaming, `tool_calls[]` via
+//!   `_normalize_tool_call` rules (entries lacking `function.name` are
+//!   dropped; null arguments become `{}`), finish reason via
+//!   `normalize_finish_reason`, usage passed through verbatim.
+//! - A sole-payload structured refusal (`message.refusal` with empty
+//!   content and no tool calls) is promoted to text with finish reason
+//!   `content_filter`, mirroring `normalize_response`.
+//! - Missing/empty `choices` is `InvalidResponse` (Python
+//!   `validate_response` rejects it; the transport layer surfaces it
+//!   rather than fabricating a stop). The router-timeout shim sentinel
+//!   is agent-layer retry policy in Python and stays there; this
+//!   transport returns it as ordinary text.
+//! - HTTP non-2xx is `Provider` (status + truncated body); network
+//!   failures are `Transport`; unparseable 2xx bodies are
+//!   `InvalidResponse`. The API key travels only in the
+//!   `Authorization` header and never appears in errors or `Debug`.
+
+use futures::StreamExt;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Value, json};
+
+use crate::sse::{SseAccumulator, flatten_text, normalize_finish_reason, parse_arguments};
+use crate::types::{
+    NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport, TransportError,
+};
+
+/// Configuration for [`OpenAiChatTransport`].
+///
+/// `Debug` is hand-written so the API key can never leak through logs.
+#[derive(Clone)]
+pub struct OpenAiChatConfig {
+    /// API root, with or without trailing slash, e.g.
+    /// `https://api.openai.com/v1`. A value already ending in
+    /// `/chat/completions` is used as the endpoint verbatim.
+    pub base_url: String,
+    /// Bearer key, when the endpoint requires one.
+    pub api_key: Option<SecretString>,
+    /// Model used when a request's model is empty.
+    pub default_model: Option<String>,
+}
+
+impl std::fmt::Debug for OpenAiChatConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiChatConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("default_model", &self.default_model)
+            .finish()
+    }
+}
+
+impl OpenAiChatConfig {
+    /// Config with an explicit base URL and optional key/default model.
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: Option<SecretString>,
+        default_model: Option<String>,
+    ) -> Self {
+        OpenAiChatConfig {
+            base_url: base_url.into(),
+            api_key,
+            default_model,
+        }
+    }
+
+    /// Chat-completions endpoint URL for this config.
+    pub fn endpoint(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
+        }
+    }
+}
+
+/// `Transport` for OpenAI-compatible chat-completions endpoints.
+pub struct OpenAiChatTransport {
+    client: reqwest::Client,
+    config: OpenAiChatConfig,
+}
+
+impl std::fmt::Debug for OpenAiChatTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiChatTransport")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenAiChatTransport {
+    /// Build with a default `reqwest` client (rustls).
+    pub fn new(config: OpenAiChatConfig) -> Self {
+        OpenAiChatTransport {
+            client: reqwest::Client::new(),
+            config,
+        }
+    }
+
+    /// Build with a caller-provided client (timeouts, proxies).
+    pub fn with_client(config: OpenAiChatConfig, client: reqwest::Client) -> Self {
+        OpenAiChatTransport { client, config }
+    }
+
+    /// Borrow the config (key stays redacted in its `Debug`).
+    pub fn config(&self) -> &OpenAiChatConfig {
+        &self.config
+    }
+
+    fn resolve_model(&self, req: &NormalizedRequest) -> Result<String, TransportError> {
+        if !req.model.trim().is_empty() {
+            return Ok(req.model.clone());
+        }
+        match self
+            .config
+            .default_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+        {
+            Some(model) => Ok(model.to_string()),
+            None => Err(TransportError::InvalidResponse(
+                "empty model and no configured default_model".into(),
+            )),
+        }
+    }
+
+    fn build_body(&self, req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
+        let mut body = json!({
+            "model": self.resolve_model(req)?,
+            "messages": req.messages,
+            "stream": stream,
+        });
+        if !req.tools.is_empty() {
+            body["tools"] = Value::Array(req.tools.clone());
+        }
+        Ok(body)
+    }
+
+    fn post(&self, body: Value) -> reqwest::RequestBuilder {
+        let mut request = self
+            .client
+            .post(self.config.endpoint())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&body);
+        if let Some(key) = &self.config.api_key {
+            request = request.bearer_auth(key.expose_secret());
+        }
+        request
+    }
+}
+
+/// Truncated provider error body for `Provider` errors (512 chars).
+/// The key is header-only, but scrub it defensively if a broken
+/// gateway echoes it back.
+async fn error_body(resp: reqwest::Response, api_key: Option<&SecretString>) -> String {
+    let text = resp.text().await.unwrap_or_default();
+    let text = text.chars().take(512).collect::<String>();
+    match api_key {
+        Some(key) if !key.expose_secret().is_empty() => {
+            text.replace(key.expose_secret(), "<redacted>")
+        }
+        _ => text,
+    }
+}
+
+/// Parse a non-streaming chat-completions JSON body.
+pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, TransportError> {
+    let choice = body
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .ok_or_else(|| TransportError::InvalidResponse("response has no choices[0]".into()))?;
+    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let mut text = message.get("content").map(flatten_text).unwrap_or_default();
+
+    let mut tool_calls = Vec::new();
+    if let Some(wire_calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for tc in wire_calls {
+            let function = tc.get("function");
+            let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str) else {
+                continue; // Python _normalize_tool_call: nameless -> dropped
+            };
+            let arguments = match function
+                .and_then(|f| f.get("arguments"))
+                .filter(|v| !v.is_null())
+            {
+                None => json!({}),
+                Some(Value::String(s)) => parse_arguments(s),
+                Some(other) => other.clone(),
+            };
+            let id = match tc.get("id") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            tool_calls.push(ToolCallReq {
+                id,
+                name: name.to_string(),
+                arguments,
+            });
+        }
+    }
+
+    let mut finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(normalize_finish_reason);
+
+    // Python normalize_response: a sole-payload refusal becomes the
+    // content and (from stop/none) a content_filter finish.
+    if let Some(refusal) = message.get("refusal").and_then(Value::as_str)
+        && !refusal.trim().is_empty()
+        && text.trim().is_empty()
+        && tool_calls.is_empty()
+    {
+        text = refusal.to_string();
+        if matches!(finish_reason.as_deref(), None | Some("stop")) {
+            finish_reason = Some("content_filter".to_string());
+        }
+    }
+
+    Ok(NormalizedResponse {
+        text,
+        tool_calls,
+        finish_reason,
+        usage: body.get("usage").filter(|v| !v.is_null()).cloned(),
+    })
+}
+
+#[async_trait::async_trait]
+impl Transport for OpenAiChatTransport {
+    async fn complete(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let body = self.build_body(req, false)?;
+        let resp = self
+            .post(body)
+            .send()
+            .await
+            .map_err(|e| TransportError::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = error_body(resp, self.config.api_key.as_ref()).await;
+            return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| TransportError::Transport(e.to_string()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
+        parse_complete_body(&value)
+    }
+
+    async fn stream(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        let body = self.build_body(req, true)?;
+        let resp = self
+            .post(body)
+            .send()
+            .await
+            .map_err(|e| TransportError::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = error_body(resp, self.config.api_key.as_ref()).await;
+            return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
+        }
+        let mut acc = SseAccumulator::new();
+        let mut events = Vec::new();
+        let mut byte_stream = resp.bytes_stream();
+        while let Some(chunk) = byte_stream.next().await {
+            let chunk = chunk.map_err(|e| TransportError::Transport(e.to_string()))?;
+            events.extend(acc.push_bytes(&chunk));
+        }
+        events.extend(acc.finish());
+        if let Some(err) = acc.stream_error() {
+            return Err(TransportError::Provider(err.to_string()));
+        }
+        Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_shapes() {
+        let cfg = |u: &str| OpenAiChatConfig::new(u, None, None).endpoint();
+        assert_eq!(
+            cfg("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            cfg("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            cfg("http://127.0.0.1:0/v1/chat/completions"),
+            "http://127.0.0.1:0/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn config_debug_redacts_key() {
+        let cfg = OpenAiChatConfig::new(
+            "https://example.invalid/v1",
+            Some(SecretString::from("sk-super-secret")),
+            None,
+        );
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("sk-super-secret"), "{rendered}");
+        assert!(rendered.contains("redacted"));
+    }
+
+    #[test]
+    fn parse_complete_with_tool_calls() {
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_9",
+                        "type": "function",
+                        "function": {"name": "file_read", "arguments": "{\"path\": \"/tmp/x\"}"}
+                    }, {
+                        "id": "call_bad",
+                        "function": {"arguments": "{}"}
+                    }]
+                },
+                "finish_reason": "TOOL_CALLS"
+            }],
+            "usage": {"total_tokens": 3}
+        });
+        let resp = parse_complete_body(&body).unwrap();
+        assert_eq!(resp.text, "");
+        assert_eq!(resp.tool_calls.len(), 1, "nameless call dropped");
+        assert_eq!(resp.tool_calls[0].id, "call_9");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"path": "/tmp/x"}));
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(resp.usage, Some(json!({"total_tokens": 3})));
+    }
+
+    #[test]
+    fn parse_complete_refusal_and_missing_choices() {
+        let body = json!({
+            "choices": [{
+                "message": {"content": "", "refusal": "cannot help"},
+                "finish_reason": "stop"
+            }]
+        });
+        let resp = parse_complete_body(&body).unwrap();
+        assert_eq!(resp.text, "cannot help");
+        assert_eq!(resp.finish_reason.as_deref(), Some("content_filter"));
+
+        let err = parse_complete_body(&json!({"choices": []})).unwrap_err();
+        assert!(matches!(err, TransportError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn parse_complete_list_content() {
+        let body = json!({
+            "choices": [{
+                "message": {"content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "text", "text": "b"}
+                ]},
+                "finish_reason": "stop"
+            }]
+        });
+        assert_eq!(parse_complete_body(&body).unwrap().text, "ab");
+    }
+}

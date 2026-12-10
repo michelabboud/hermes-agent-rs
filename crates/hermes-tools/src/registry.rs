@@ -1,0 +1,618 @@
+//! Tool registry and dispatch pipeline.
+//!
+//! Implements [`hermes_contracts::ToolRegistry`]. The dispatch order is
+//! frozen from Python `tools/calls.py` `handle_function_call` (Wave 1
+//! subset): canonicalize legacy alias → coerce args against the registered
+//! schema → unknown-tool error result → required/unknown arg checks →
+//! execute (handler panics contained) → `{content, is_error}` envelope.
+//! Python's hosted-scope refusal, bridge tools, middleware, hooks and
+//! approval guards sit in that pipeline upstream of execution in the full
+//! port; they are Wave 2 work and deliberately absent here.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+
+use hermes_contracts::{ContractsError, ContractsResult, ToolCall, ToolRegistry, ToolSpec};
+use serde_json::{Map, Value};
+
+use crate::coerce::coerce_tool_args;
+
+/// Future returned by a registered tool handler.
+pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, Value>> + Send>>;
+
+/// A tool handler: coerced arguments in, handler payload out.
+///
+/// `Ok(payload)` is the Python-style result dict (an `error` key marks
+/// failure); `Err(payload)` is a handler-reported failure the dispatcher
+/// envelopes the same way. Handlers should return, not panic — panics are
+/// contained and turned into error results, but they are bugs.
+pub type ToolHandler = Arc<dyn Fn(Value) -> HandlerFuture + Send + Sync>;
+
+/// Wrap a plain async closure as a [`ToolHandler`].
+pub fn handler_fn<F, Fut>(f: F) -> ToolHandler
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, Value>> + Send + 'static,
+{
+    Arc::new(move |args: Value| Box::pin(f(args)))
+}
+
+struct RegisteredTool {
+    spec: ToolSpec,
+    handler: Option<ToolHandler>,
+}
+
+/// In-memory [`ToolRegistry`] with handlers bound at registration.
+///
+/// The contracts trait's `register` carries no handler (the trait is the
+/// cycle-free shape shared with the agent loop); use
+/// [`HermesToolRegistry::register_with_handler`] to bind the callable.
+/// Trait-`register` replaces the spec and preserves any existing handler.
+pub struct HermesToolRegistry {
+    tools: RwLock<HashMap<String, RegisteredTool>>,
+    base_dir: PathBuf,
+}
+
+impl Default for HermesToolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HermesToolRegistry {
+    /// An empty registry resolving relative tool paths under the process
+    /// current directory.
+    pub fn new() -> Self {
+        let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::with_base_dir(base_dir)
+    }
+
+    /// An empty registry resolving relative tool paths under `base_dir`.
+    pub fn with_base_dir(base_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            tools: RwLock::new(HashMap::new()),
+            base_dir: base_dir.into(),
+        }
+    }
+
+    /// Directory that relative paths (currently `read_file`'s) resolve under.
+    pub fn base_dir(&self) -> &std::path::Path {
+        &self.base_dir
+    }
+
+    /// Register (or replace) a tool together with its handler.
+    ///
+    /// Replaces any existing registration of the same name, mirroring the
+    /// contracts "register (or replace)" semantics and Python's
+    /// same-name/same-toolset overwrite. The contracts `ToolSpec` carries
+    /// no toolset, so Python's cross-toolset shadow rejection cannot be
+    /// expressed yet; toolset tracking is Wave 2.
+    pub fn register_with_handler(
+        &self,
+        spec: ToolSpec,
+        handler: ToolHandler,
+    ) -> ContractsResult<()> {
+        let spec = validate_and_normalize_spec(spec)?;
+        let mut tools = self.tools.write().map_err(poisoned)?;
+        tools.insert(
+            spec.name.clone(),
+            RegisteredTool {
+                spec,
+                handler: Some(handler),
+            },
+        );
+        Ok(())
+    }
+
+    fn snapshot(&self, name: &str) -> Option<(ToolSpec, Option<ToolHandler>)> {
+        let tools = self.tools.read().ok()?;
+        tools
+            .get(name)
+            .map(|tool| (tool.spec.clone(), tool.handler.clone()))
+    }
+
+    /// OpenAI-format tool definitions for every registered tool, sorted by
+    /// name — the shape Python `registry.get_definitions` builds
+    /// (`{"type": "function", "function": {name, description, parameters}}`).
+    /// No `check_fn` gating exists in Wave 1.
+    pub fn definitions(&self) -> Vec<Value> {
+        self.list()
+            .iter()
+            .map(|spec| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.parameters,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Like [`Self::definitions`] restricted to `names`, in name order.
+    pub fn definitions_for(&self, names: &[&str]) -> Vec<Value> {
+        let wanted: std::collections::HashSet<&str> = names.iter().copied().collect();
+        let mut definitions = self.definitions();
+        definitions.retain(|definition| {
+            definition["function"]["name"]
+                .as_str()
+                .is_some_and(|name| wanted.contains(name))
+        });
+        definitions
+    }
+
+    /// Execute `calls` strictly in order, one at a time, collecting one
+    /// result envelope per call. Concurrent execution is Wave 2; the
+    /// sequential helper exists so the agent loop's ordering contract
+    /// (persist-before-execute is the caller's job via `SessionPort`)
+    /// has a stable seam now.
+    pub async fn execute_sequential(&self, calls: Vec<ToolCall>) -> Vec<Value> {
+        execute_sequential(self, calls).await
+    }
+}
+
+/// Execute `calls` against any [`ToolRegistry`] strictly in order.
+pub async fn execute_sequential(registry: &dyn ToolRegistry, calls: Vec<ToolCall>) -> Vec<Value> {
+    let mut results = Vec::with_capacity(calls.len());
+    for call in calls {
+        // This crate's dispatch never returns `Err` (tool failures are
+        // error envelopes, as in Python); a foreign impl that does is
+        // enveloped here rather than dropping the rest of the batch.
+        let envelope = match registry.dispatch(call).await {
+            Ok(value) => value,
+            Err(error) => error_envelope(error.to_string()),
+        };
+        results.push(envelope);
+    }
+    results
+}
+
+fn poisoned<T>(_: T) -> ContractsError {
+    ContractsError::Backend("tool registry lock poisoned".to_string())
+}
+
+/// Validate a spec at registration, mirroring Python `register`: the name
+/// must be non-empty and `parameters` must be a JSON Schema object.
+/// A missing (`null`) parameters value normalizes to an empty object
+/// schema, as Python's sanitizer does at serve time.
+fn validate_and_normalize_spec(mut spec: ToolSpec) -> ContractsResult<ToolSpec> {
+    if spec.name.trim().is_empty() {
+        return Err(ContractsError::InvalidInput(
+            "tool name must not be empty".to_string(),
+        ));
+    }
+    match &spec.parameters {
+        Value::Null => {
+            spec.parameters = serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+            });
+        }
+        Value::Object(_) => {}
+        other => {
+            return Err(ContractsError::InvalidInput(format!(
+                "Tool {:?}: schema['parameters'] must be an object (JSON Schema dict), got {}",
+                spec.name,
+                json_kind(other)
+            )));
+        }
+    }
+    Ok(spec)
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// Legacy dispatch aliases (Python `_LEGACY_TOOL_ALIASES` in `calls.py`).
+/// Only the Wave 1 file tool exists so far; the map grows with Wave 2
+/// tools. Dispatch canonicalizes before schema lookup and execution;
+/// `describe`/`list` stay exact-name, as in Python's registry.
+fn canonical_name(name: &str) -> &str {
+    match name {
+        "file_read" => "read_file",
+        other => other,
+    }
+}
+
+/// `{"error": msg, "content": msg, "is_error": true}` — the Python
+/// `tool_error` shape plus this crate's envelope keys.
+fn error_envelope(message: String) -> Value {
+    serde_json::json!({"error": message.clone(), "content": message, "is_error": true})
+}
+
+/// Wrap a handler outcome in the `{content, is_error}` envelope.
+///
+/// Subset of Python's `tool_result`/`tool_error` + `ReadResult.to_dict`
+/// contract: an object payload is hoisted (its keys become siblings of
+/// `is_error`), an `error` key marks failure and doubles as `content`
+/// when the payload has none, and a non-object payload becomes `content`.
+fn envelope(outcome: Result<Value, Value>) -> Value {
+    match outcome {
+        Ok(payload) => {
+            let is_error = payload_is_error(&payload);
+            envelope_payload(payload, is_error)
+        }
+        Err(payload) => envelope_payload(payload, true),
+    }
+}
+
+fn payload_is_error(payload: &Value) -> bool {
+    payload
+        .get("error")
+        .is_some_and(|error| !error.is_null() && error != &Value::Bool(false))
+}
+
+fn envelope_payload(payload: Value, is_error: bool) -> Value {
+    let Value::Object(mut map) = payload else {
+        return serde_json::json!({"content": payload, "is_error": is_error});
+    };
+    if is_error {
+        if !map.contains_key("content") {
+            let content = map.get("error").cloned().unwrap_or(Value::Null);
+            map.insert("content".to_string(), content);
+        }
+        map.insert("is_error".to_string(), Value::Bool(true));
+        return Value::Object(map);
+    }
+    if map.contains_key("content") {
+        map.insert("is_error".to_string(), Value::Bool(false));
+        Value::Object(map)
+    } else {
+        serde_json::json!({"content": Value::Object(map), "is_error": false})
+    }
+}
+
+/// Port of the closed-schema subset of Python `arg_validation`: when the
+/// registered parameters enumerate the arguments (non-empty `properties`,
+/// no open root keywords, `additionalProperties` not truthy), missing
+/// required names refuse the call and undeclared names are collected for
+/// the `_warning` stamp. Compat/self-checked args and third-party
+/// open-schema handling arrive with Wave 2 toolsets.
+struct ArgCheck {
+    refusal: Option<String>,
+    unknown: Vec<String>,
+    valid: String,
+}
+
+fn check_args(spec: &ToolSpec, args: &Map<String, Value>) -> ArgCheck {
+    let empty = || ArgCheck {
+        refusal: None,
+        unknown: Vec::new(),
+        valid: String::new(),
+    };
+    let params = &spec.parameters;
+    let Some(properties) = params.get("properties").and_then(Value::as_object) else {
+        return empty();
+    };
+    if properties.is_empty() {
+        return empty();
+    }
+    if params
+        .get("additionalProperties")
+        .is_some_and(|v| !(v.is_null() || *v == Value::Bool(false)))
+    {
+        return empty();
+    }
+    for keyword in ["anyOf", "oneOf", "allOf", "$ref", "patternProperties"] {
+        if params.get(keyword).is_some() {
+            return empty();
+        }
+    }
+    let valid = properties.keys().cloned().collect::<Vec<_>>().join(", ");
+    let unknown: Vec<String> = args
+        .keys()
+        .filter(|key| !properties.contains_key(*key))
+        .cloned()
+        .collect();
+    let required: Vec<String> = params
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|name| !args.contains_key(*name))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return ArgCheck {
+            refusal: None,
+            unknown,
+            valid,
+        };
+    }
+    let named: Vec<String> = missing
+        .iter()
+        .map(|key| {
+            let choices = properties
+                .get(key)
+                .and_then(|prop| prop.get("enum"))
+                .and_then(Value::as_array);
+            match choices {
+                Some(choices) if !choices.is_empty() => {
+                    let joined = choices
+                        .iter()
+                        .map(|choice| match choice {
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{key} (one of: {joined})")
+                }
+                _ => key.clone(),
+            }
+        })
+        .collect();
+    ArgCheck {
+        refusal: Some(format!(
+            "{} is missing required argument(s): {}. The tool was NOT invoked. Valid parameters: {}.",
+            spec.name,
+            named.join(", "),
+            valid
+        )),
+        unknown: Vec::new(),
+        valid,
+    }
+}
+
+/// Stamp the Python `_warning` for undeclared arguments onto an object
+/// envelope (appending to a handler's own string warning, once).
+fn stamp_unknown_warning(envelope_value: &mut Value, spec_name: &str, check: &ArgCheck) {
+    if check.unknown.is_empty() {
+        return;
+    }
+    let Value::Object(map) = envelope_value else {
+        return;
+    };
+    let warning = format!(
+        "{}: not a parameter of {} and was probably ignored. Valid parameters: {}.",
+        check.unknown.join(", "),
+        spec_name,
+        check.valid
+    );
+    match map.get("_warning").cloned() {
+        Some(Value::String(previous)) => {
+            if !previous.contains(&warning) {
+                map.insert(
+                    "_warning".to_string(),
+                    Value::String(format!("{previous}\n{warning}")),
+                );
+            }
+        }
+        Some(_) => {}
+        None => {
+            map.insert("_warning".to_string(), Value::String(warning));
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolRegistry for HermesToolRegistry {
+    /// Register (or replace) a spec, preserving any handler already bound
+    /// under that name. Use `register_with_handler` to bind a callable.
+    fn register(&self, spec: ToolSpec) -> ContractsResult<()> {
+        let spec = validate_and_normalize_spec(spec)?;
+        let mut tools = self.tools.write().map_err(poisoned)?;
+        let handler = match tools.get(&spec.name) {
+            Some(existing) => existing.handler.clone(),
+            None => None,
+        };
+        tools.insert(spec.name.clone(), RegisteredTool { spec, handler });
+        Ok(())
+    }
+
+    /// Every registered spec, sorted by name: registration-independent
+    /// order, as Python's sorted-name definitions build guarantees.
+    fn list(&self) -> Vec<ToolSpec> {
+        let Ok(tools) = self.tools.read() else {
+            return Vec::new();
+        };
+        let mut specs: Vec<ToolSpec> = tools.values().map(|tool| tool.spec.clone()).collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
+    }
+
+    /// Exact-name lookup (legacy aliases resolve at dispatch, not here).
+    fn describe(&self, name: &str) -> Option<ToolSpec> {
+        self.snapshot(name).map(|(spec, _)| spec)
+    }
+
+    /// Dispatch order (frozen): canonicalize alias → reset non-object
+    /// args to `{}` → coerce against the registered schema → unknown
+    /// tool error result → arg checks → execute (panics contained) →
+    /// envelope. Tool failures are `Ok` error envelopes, never `Err` and
+    /// never panics, matching Python `registry.dispatch` returning
+    /// `tool_error(...)`. This deviates from the contracts doc comment
+    /// suggesting `Err(NotFound)` for unknown tools; the Wave 1 package
+    /// contract (error JSON value) wins and the agent loop consumes
+    /// envelopes uniformly.
+    async fn dispatch(&self, call: ToolCall) -> ContractsResult<Value> {
+        use futures::FutureExt;
+        let name = canonical_name(&call.name).to_string();
+        let snapshot = self.snapshot(&name);
+        let mut args = if call.arguments.is_object() {
+            call.arguments
+        } else {
+            serde_json::json!({})
+        };
+        if let Some((spec, _)) = &snapshot {
+            args = coerce_tool_args(&spec.parameters, args);
+        }
+        let Some((spec, handler)) = snapshot else {
+            return Ok(error_envelope(format!("Unknown tool: {name}")));
+        };
+        let Some(object) = args.as_object().cloned() else {
+            // Unreachable: non-object args were reset to `{}` above and
+            // coercion preserves object-ness.
+            return Ok(error_envelope(
+                "tool arguments must be an object".to_string(),
+            ));
+        };
+        let check = check_args(&spec, &object);
+        if let Some(refusal) = check.refusal {
+            return Ok(error_envelope(refusal));
+        }
+        let Some(handler) = handler else {
+            return Ok(error_envelope(format!(
+                "Tool '{name}' has no handler registered"
+            )));
+        };
+        let outcome = std::panic::AssertUnwindSafe(handler(args))
+            .catch_unwind()
+            .await;
+        let mut result = match outcome {
+            Ok(handler_result) => envelope(handler_result),
+            Err(panic) => {
+                let message = panic_message(&panic);
+                error_envelope(format!("Tool execution failed: {message}"))
+            }
+        };
+        stamp_unknown_warning(&mut result, &spec.name, &check);
+        Ok(result)
+    }
+}
+
+fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = panic.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = panic.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_string(),
+            description: format!("tool {name}"),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            }),
+        }
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut future = Box::pin(future);
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("test future must not pend"),
+        }
+    }
+
+    #[test]
+    fn list_is_sorted_regardless_of_registration_order() {
+        let registry = HermesToolRegistry::new();
+        for name in ["zeta", "alpha", "mid"] {
+            registry.register(spec(name)).unwrap();
+        }
+        let names: Vec<String> = registry.list().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["alpha", "mid", "zeta"]);
+    }
+
+    #[test]
+    fn register_validation() {
+        let registry = HermesToolRegistry::new();
+        let mut empty = spec("x");
+        empty.name = "  ".to_string();
+        assert!(matches!(
+            registry.register(empty),
+            Err(ContractsError::InvalidInput(_))
+        ));
+        let mut bad_params = spec("x");
+        bad_params.parameters = json!(["not", "an", "object"]);
+        let err = registry.register(bad_params).unwrap_err();
+        assert!(err.to_string().contains("must be an object"), "{err}");
+    }
+
+    #[test]
+    fn envelope_shapes() {
+        // Object with content hoists; non-object wraps; error marks failure.
+        assert_eq!(
+            envelope(Ok(json!({"content": "hi", "extra": 1}))),
+            json!({"content": "hi", "extra": 1, "is_error": false})
+        );
+        assert_eq!(
+            envelope(Ok(json!("plain"))),
+            json!({"content": "plain", "is_error": false})
+        );
+        assert_eq!(
+            envelope(Ok(json!({"error": "boom", "code": 3}))),
+            json!({"error": "boom", "code": 3, "content": "boom", "is_error": true})
+        );
+        assert_eq!(
+            envelope(Err(json!("bad"))),
+            json!({"content": "bad", "is_error": true})
+        );
+    }
+
+    #[test]
+    fn unknown_tool_is_error_result_not_err() {
+        let registry = HermesToolRegistry::new();
+        let out = block_on(registry.dispatch(ToolCall {
+            name: "nope".to_string(),
+            arguments: json!({}),
+        }))
+        .unwrap();
+        assert_eq!(out["is_error"], json!(true));
+        assert_eq!(out["error"], json!("Unknown tool: nope"));
+    }
+
+    #[test]
+    fn missing_required_refuses_without_invoking() {
+        let registry = HermesToolRegistry::new();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = called.clone();
+        registry
+            .register_with_handler(
+                spec("probe"),
+                handler_fn(move |_args| {
+                    let flag = flag.clone();
+                    async move {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(json!({"content": "ran"}))
+                    }
+                }),
+            )
+            .unwrap();
+        let out = block_on(registry.dispatch(ToolCall {
+            name: "probe".to_string(),
+            arguments: json!({}),
+        }))
+        .unwrap();
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(out["is_error"], json!(true));
+        assert!(out["error"].as_str().unwrap().contains("NOT invoked"));
+    }
+}

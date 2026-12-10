@@ -1,16 +1,43 @@
-//! Store-side repository traits (declared Wave 0; implemented Wave 1).
+//! Store-side repository traits (declared Wave 0; implemented Wave 1)
+//! and their [`StoreHolder`] implementations — the synchronous,
+//! rusqlite-shaped verbs behind the async
+//! [`hermes_contracts::SessionPort`] surface.
 //!
-//! These are the synchronous, rusqlite-shaped verbs behind the async
-//! [`hermes_contracts::SessionPort`] surface. Wave 0 freezes the signatures
-//! only — there are deliberately no implementations yet; `hermes-store`
-//! Wave 1 (`W1-A`) provides them over the single-writer connection in
-//! [`StoreHolder`](crate::StoreHolder).
+//! Write semantics mirror the Python path
+//! (`persistence/sqlite/conversation/_store/{sessions,messages}.py`):
+//!
+//! - `ensure_session` is the keep-existing upsert: a repeat call never
+//!   overwrites what an earlier writer set (the one exception is the
+//!   `source = 'unknown'` accounting placeholder, which a later real
+//!   source replaces), and a retired (deleted) id refuses recreation.
+//! - `append_messages` is one `BEGIN IMMEDIATE` batch: every row lands
+//!   or none does, counters aggregate in one UPDATE, and a
+//!   compression-closed session refuses the batch untouched. On any
+//!   failure nothing from the batch is durable and the error
+//!   propagates — that atomic refusal is what lets the caller divert
+//!   the batch (Python's agent flush diverts to its transcript rescue
+//!   on replaced/quarantined stores; the store itself never partially
+//!   lands a batch for the caller to rescue around).
+//! - `load_messages` reads transcript order: insertion order by row
+//!   id, never timestamp (clocks regress), live rows only.
+//!
+//! Deliberately narrower than the Python verbs, because the frozen
+//! contracts carry only these fields: parent-metadata inheritance,
+//! turn-lease/compression-lock write guards, transcript repair
+//! (alternation/dedupe), and display-identity hashing are deferred;
+//! the fields they would fill stay NULL/default (see lib docs).
+
+use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_contracts::{
-    AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionRecord,
+    AppendMessagesRequest, ContractsError, EnsureSessionRequest, MessageRecord, SessionId,
+    SessionRecord,
 };
+use rusqlite::{Connection, OptionalExtension};
 
-use crate::StoreResult;
+use crate::holder::{TRANSCRIPT_WRITE_PATIENCE_S, is_busy_error};
+use crate::{StoreError, StoreHolder, StoreResult};
 
 /// Session row operations.
 pub trait SessionRepo: Send + Sync {
@@ -37,4 +64,479 @@ pub trait LineageRepo: Send + Sync {
 
     /// Ancestor chain of one session, nearest parent first.
     fn ancestors(&self, session_id: &SessionId) -> StoreResult<Vec<SessionRecord>>;
+}
+
+/// `state_meta` key prefix fencing a deleted session id from recreation
+/// (Python `RETIRED_PREFIX`).
+const RETIRED_PREFIX: &str = "gateway.retired_session.v1.";
+
+/// Reserved stored-content prefix for structured content (Python
+/// `_CONTENT_JSON_PREFIX`). Contract content is always text, so only
+/// the escaping direction matters: a literal string carrying the
+/// prefix is JSON-string-wrapped on write and unwrapped on read.
+const CONTENT_JSON_PREFIX: &str = "\u{0}json:";
+
+/// Sane epoch window for message timestamps (Python `EPOCH_MIN`/`EPOCH_MAX`);
+/// an out-of-window or non-finite value coerces to the store clock on
+/// write (`_coerce_timestamp`), never persists as-is.
+const EPOCH_MAX: f64 = 4_200_000_000.0;
+
+/// Current epoch seconds as the store keeps them (`REAL` floats).
+fn now_epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn invalid_input(message: impl Into<String>) -> StoreError {
+    StoreError::Contracts(ContractsError::InvalidInput(message.into()))
+}
+
+/// Encode contract content for the `content` column (Python
+/// `_encode_content`, string branch).
+fn encode_content(content: &Option<String>) -> Option<String> {
+    content.as_ref().map(|text| {
+        if text.starts_with(CONTENT_JSON_PREFIX) {
+            format!(
+                "{CONTENT_JSON_PREFIX}{}",
+                serde_json::to_string(text).unwrap_or_default()
+            )
+        } else {
+            text.clone()
+        }
+    })
+}
+
+/// Reverse [`encode_content`] (Python `_decode_content`): a
+/// reserved-prefix string that is not valid JSON reads back raw.
+/// Structured stored content (written by other paths as parts JSON)
+/// surfaces as its JSON text — the contract carries text only.
+fn decode_content(stored: Option<String>) -> Option<String> {
+    let text = stored?;
+    let Some(rest) = text.strip_prefix(CONTENT_JSON_PREFIX) else {
+        return Some(text);
+    };
+    match serde_json::from_str::<serde_json::Value>(rest) {
+        Ok(serde_json::Value::String(decoded)) => Some(decoded),
+        Ok(other) => Some(other.to_string()),
+        Err(_) => Some(text),
+    }
+}
+
+/// Stored `tool_calls` text for one record: Python binds
+/// `json.dumps(tool_calls)` when truthy, else NULL (an empty list or
+/// object is falsy there and stores NULL here too). The stored JSON is
+/// semantically equal to Python's; whitespace and non-ASCII escaping
+/// follow `serde_json`, not `json.dumps` defaults.
+fn encode_tool_calls(value: &Option<serde_json::Value>) -> Option<String> {
+    match value {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) if items.is_empty() => None,
+        Some(serde_json::Value::Object(map)) if map.is_empty() => None,
+        Some(other) => Some(other.to_string()),
+    }
+}
+
+/// Tool-call count of one parsed `tool_calls` value (Python
+/// `_tool_calls_count`): list length, 1 for any other truthy value.
+fn tool_calls_count(value: &Option<serde_json::Value>) -> i64 {
+    match value {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(serde_json::Value::Array(items)) => items.len() as i64,
+        Some(_) => 1,
+    }
+}
+
+/// Coerce a contract timestamp the way the write path does: finite and
+/// inside the sane epoch window passes (signed zero normalized to
+/// `0.0`, as SQLite reads it back); anything else takes the store
+/// clock — a bad row is never persisted verbatim.
+fn coerce_timestamp(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() && (0.0..=EPOCH_MAX).contains(&value) {
+        if value == 0.0 { 0.0 } else { value }
+    } else {
+        fallback
+    }
+}
+
+/// Keep-existing session upsert (Python `insert_session_row_in_transaction`,
+/// contract-fields subset). `model`/`user_id`/`session_key`/
+/// `parent_session_id` fill only NULLs; `source` replaces only the
+/// `unknown` accounting placeholder; `created_source` follows the
+/// unset-values rule (`''`/`unknown`/`local` never stamp over a real
+/// source, and `local` never stamps at all).
+const ENSURE_SESSION_SQL: &str = r#"INSERT INTO sessions (
+    id, source, created_source, user_id, session_key, parent_session_id, model, started_at
+) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7)
+ ON CONFLICT(id) DO UPDATE SET
+    source = CASE WHEN sessions.source = 'unknown' THEN excluded.source ELSE sessions.source END,
+    model = COALESCE(sessions.model, excluded.model),
+    user_id = COALESCE(sessions.user_id, excluded.user_id),
+    session_key = COALESCE(sessions.session_key, excluded.session_key),
+    parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
+    created_source = CASE WHEN COALESCE(sessions.created_source, '') IN ('', 'unknown', 'local')
+        THEN COALESCE(NULLIF(excluded.created_source, 'local'), sessions.created_source)
+        ELSE sessions.created_source END"#;
+
+/// One stored session row reduced to the contract record.
+fn stored_session_record(
+    conn: &Connection,
+    session_id: &SessionId,
+    created: bool,
+) -> StoreResult<SessionRecord> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT source, parent_session_id FROM sessions WHERE id = ?1",
+            [session_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((source, parent)) => Ok(SessionRecord {
+            session_id: session_id.clone(),
+            source,
+            parent_session_id: parent.map(SessionId::new),
+            created,
+        }),
+        None => Err(StoreError::Contracts(ContractsError::NotFound {
+            kind: "session",
+            id: session_id.to_string(),
+        })),
+    }
+}
+
+/// Load one session record on an already-open connection (shared by the
+/// writer holder and the read-only door).
+pub(crate) fn load_session_on_conn(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> StoreResult<Option<SessionRecord>> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT source, parent_session_id FROM sessions WHERE id = ?1",
+            [session_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(source, parent)| SessionRecord {
+        session_id: session_id.clone(),
+        source,
+        parent_session_id: parent.map(SessionId::new),
+        created: false,
+    }))
+}
+
+/// Load a session's live messages in transcript (id) order on an
+/// already-open connection (shared by writer and read-only doors).
+pub(crate) fn load_messages_on_conn(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> StoreResult<Vec<MessageRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT role, content, tool_name, tool_calls, tool_call_id, timestamp, message_uid \
+         FROM messages WHERE session_id = ?1 AND active = 1 ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([session_id.as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, f64>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (role, content, tool_name, tool_calls, tool_call_id, timestamp, message_uid) = row?;
+        out.push(MessageRecord {
+            role,
+            content: decode_content(content),
+            tool_name,
+            tool_calls: tool_calls
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()),
+            tool_call_id,
+            timestamp,
+            message_uid,
+        });
+    }
+    Ok(out)
+}
+
+impl SessionRepo for StoreHolder {
+    fn ensure_session(&self, request: &EnsureSessionRequest) -> StoreResult<SessionRecord> {
+        if request.session_id.as_str().is_empty() {
+            return Err(invalid_input("session_id must be non-empty"));
+        }
+        if request.source.is_empty() {
+            return Err(invalid_input("source must be non-empty"));
+        }
+        let session_id = request.session_id.clone();
+        self.run_write(TRANSCRIPT_WRITE_PATIENCE_S, |conn| {
+            let prior: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT parent_session_id FROM sessions WHERE id = ?1",
+                    [session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let created = prior.is_none();
+            if created {
+                let retired: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM state_meta WHERE key = ?1",
+                        [format!("{RETIRED_PREFIX}{session_id}")],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if retired.is_some() {
+                    return Err(StoreError::Contracts(ContractsError::Conflict(format!(
+                        "session {session_id} was deleted; its id cannot be reused"
+                    ))));
+                }
+            }
+            conn.execute(
+                ENSURE_SESSION_SQL,
+                rusqlite::params![
+                    session_id.as_str(),
+                    request.source,
+                    request.user_id,
+                    request.session_key,
+                    request.parent_session_id.as_ref().map(|id| id.as_str()),
+                    request.model,
+                    now_epoch(),
+                ],
+            )?;
+            stored_session_record(conn, &session_id, created)
+        })
+    }
+
+    fn load_session(&self, session_id: &SessionId) -> StoreResult<Option<SessionRecord>> {
+        self.with_connection(|conn| load_session_on_conn(conn, session_id))
+    }
+}
+
+/// Insert column list for one contract message (Python
+/// `_INSERT_MESSAGE_SQL`): fields the contract does not carry bind
+/// NULL/0 exactly as the Python writer binds its defaults, and
+/// `active` binds 1 explicitly so a reconciler-added column without
+/// its default can never hide the row. `display_identity` stays NULL:
+/// the display-order trigger assigns `display_order = id`, and the
+/// dedupe hashing that groups display copies is deferred.
+const INSERT_MESSAGE_SQL: &str = "INSERT INTO messages (session_id, role, content, tool_call_id,\
+    tool_calls, tool_name, effect_disposition, timestamp, token_count, finish_reason,\
+    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,\
+    codex_message_items, platform_message_id, observed, _compressed_summary, active,\
+    api_content, display_kind, display_metadata, display_identity, message_uid,\
+    absorbed_message_uids, tool_call_uids, tool_call_uid)\
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)";
+
+impl MessageRepo for StoreHolder {
+    fn append_messages(&self, request: &AppendMessagesRequest) -> StoreResult<usize> {
+        if request.messages.is_empty() {
+            return Ok(0);
+        }
+        // Validate the whole batch before any write, so a bad row
+        // refuses atomically with nothing to roll back (Python
+        // `NewMessage.__post_init__` role rule). Timestamps coerce
+        // instead of refusing, mirroring `_coerce_timestamp`.
+        for message in &request.messages {
+            if message.role.is_empty() {
+                return Err(invalid_input("message role must be non-empty"));
+            }
+        }
+        let session_id = request.session_id.clone();
+        let fallback_ts = now_epoch();
+        self.run_write(TRANSCRIPT_WRITE_PATIENCE_S, |conn| {
+            let end_reason: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT end_reason FROM sessions WHERE id = ?1",
+                    [session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(end_reason) = end_reason else {
+                return Err(StoreError::Contracts(ContractsError::NotFound {
+                    kind: "session",
+                    id: session_id.to_string(),
+                }));
+            };
+            if end_reason.as_deref() == Some("compression") {
+                return Err(StoreError::CompressionClosed {
+                    session_id: session_id.to_string(),
+                });
+            }
+            let mut tool_calls_total: i64 = 0;
+            for message in &request.messages {
+                let timestamp = coerce_timestamp(message.timestamp, fallback_ts);
+                conn.execute(
+                    INSERT_MESSAGE_SQL,
+                    rusqlite::params![
+                        session_id.as_str(),
+                        message.role,
+                        encode_content(&message.content),
+                        message.tool_call_id,
+                        encode_tool_calls(&message.tool_calls),
+                        message.tool_name,
+                        Option::<String>::None,
+                        timestamp,
+                        Option::<i64>::None,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        0i64,
+                        0i64,
+                        1i64,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        Option::<Vec<u8>>::None,
+                        message.message_uid,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                    ],
+                )?;
+                tool_calls_total += tool_calls_count(&message.tool_calls);
+            }
+            let inserted = request.messages.len() as i64;
+            if tool_calls_total > 0 {
+                conn.execute(
+                    "UPDATE sessions SET message_count = message_count + ?1, \
+                     tool_call_count = tool_call_count + ?2 WHERE id = ?3",
+                    rusqlite::params![inserted, tool_calls_total, session_id.as_str()],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE sessions SET message_count = message_count + ?1 WHERE id = ?2",
+                    rusqlite::params![inserted, session_id.as_str()],
+                )?;
+            }
+            Ok(request.messages.len())
+        })
+    }
+
+    fn load_messages(&self, session_id: &SessionId) -> StoreResult<Vec<MessageRecord>> {
+        // A session with no rows (or no row at all) loads as empty,
+        // mirroring Python `get_messages`; absence is not an error here.
+        self.with_connection(|conn| load_messages_on_conn(conn, session_id))
+    }
+}
+
+impl LineageRepo for StoreHolder {
+    fn children(&self, parent_session_id: &SessionId) -> StoreResult<Vec<SessionRecord>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source, parent_session_id FROM sessions \
+                 WHERE parent_session_id = ?1 ORDER BY started_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([parent_session_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, source, parent) = row?;
+                out.push(SessionRecord {
+                    session_id: SessionId::new(id),
+                    source,
+                    parent_session_id: parent.map(SessionId::new),
+                    created: false,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn ancestors(&self, session_id: &SessionId) -> StoreResult<Vec<SessionRecord>> {
+        self.with_connection(|conn| {
+            let mut out = Vec::new();
+            let mut visited: HashSet<String> = HashSet::new();
+            let mut current = session_id.clone();
+            loop {
+                if !visited.insert(current.to_string()) {
+                    break; // Cycle in corrupt parent edges: stop, never spin.
+                }
+                let parent: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT parent_session_id FROM sessions WHERE id = ?1",
+                        [current.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(Some(parent_id)) = parent else {
+                    break;
+                };
+                let parent_session = SessionId::new(parent_id);
+                match load_session_on_conn(conn, &parent_session)? {
+                    Some(record) => {
+                        current = parent_session;
+                        out.push(record);
+                    }
+                    None => break,
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// Map a store failure onto the contract taxonomy at the async edge.
+fn to_contracts(err: StoreError) -> ContractsError {
+    match err {
+        StoreError::Contracts(inner) => inner,
+        StoreError::CompressionClosed { session_id } => ContractsError::Conflict(format!(
+            "compression_closed: session {session_id} is closed by compression; append refused"
+        )),
+        StoreError::WriteBusy { waited_s } => ContractsError::Backend(format!(
+            "database is locked: write waited {waited_s:.1}s without acquiring the write lock"
+        )),
+        StoreError::UnsupportedVersion { found } => ContractsError::Backend(format!(
+            "unsupported schema version {found}: newer than this build"
+        )),
+        StoreError::LockPoisoned => ContractsError::Backend("writer lock poisoned".to_owned()),
+        StoreError::Sqlite(inner) => {
+            if is_busy_error(&inner) {
+                ContractsError::Backend(format!("database is locked: {inner}"))
+            } else {
+                ContractsError::Backend(format!("sqlite: {inner}"))
+            }
+        }
+        StoreError::Io(inner) => ContractsError::Backend(format!("io: {inner}")),
+    }
+}
+
+#[async_trait::async_trait]
+impl hermes_contracts::SessionPort for StoreHolder {
+    async fn ensure_session(
+        &self,
+        request: EnsureSessionRequest,
+    ) -> hermes_contracts::ContractsResult<SessionRecord> {
+        <Self as SessionRepo>::ensure_session(self, &request).map_err(to_contracts)
+    }
+
+    async fn append_messages(
+        &self,
+        request: AppendMessagesRequest,
+    ) -> hermes_contracts::ContractsResult<usize> {
+        <Self as MessageRepo>::append_messages(self, &request).map_err(to_contracts)
+    }
+
+    async fn load_messages(
+        &self,
+        session_id: &SessionId,
+    ) -> hermes_contracts::ContractsResult<Vec<MessageRecord>> {
+        self.with_connection(|conn| load_messages_on_conn(conn, session_id))
+            .map_err(to_contracts)
+    }
 }

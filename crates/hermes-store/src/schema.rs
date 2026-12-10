@@ -745,3 +745,36 @@ pub const PLATFORM_MESSAGE_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_mes
 
 /// Unique session-title index (`_TITLE_UNIQUE_INDEX_SQL` in Python).
 pub const TITLE_UNIQUE_INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_title_unique ON sessions(title) WHERE title IS NOT NULL";
+
+/// Fresh-table DDL for the `session_model_usage` PK heal
+/// (`_SESSION_MODEL_USAGE_HEAL_DDL` in Python): the `SCHEMA_SQL` body
+/// without `IF NOT EXISTS`, since the rebuild renames the legacy table
+/// away first and must create the live name anew.
+pub const SESSION_MODEL_USAGE_HEAL_DDL: &str = r##"CREATE TABLE session_model_usage (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    billing_provider TEXT NOT NULL DEFAULT '',
+    billing_base_url TEXT NOT NULL DEFAULT '',
+    billing_mode TEXT NOT NULL DEFAULT '',
+    task TEXT NOT NULL DEFAULT '',
+    api_call_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+    actual_cost_usd REAL NOT NULL DEFAULT 0,
+    cost_status TEXT,
+    cost_source TEXT,
+    first_seen REAL,
+    last_seen REAL,
+    PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+)"##;
+
+/// Indexes the PK heal recreates after the rebuild
+/// (`_SESSION_MODEL_USAGE_INDEX_SQL` in Python).
+pub const SESSION_MODEL_USAGE_INDEX_SQL: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usage(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model)",
+];
