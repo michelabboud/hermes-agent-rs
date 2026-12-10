@@ -409,6 +409,7 @@ fn build_chat_context(
             fallback_root.display()
         );
         let store = StoreHolder::open_own_db(&fallback_db).map_err(|e| e.to_string())?;
+        load_profile_dotenv(&fallback_home);
         return Ok(ChatContext {
             profile_name: profile.to_owned(),
             profile_home: fallback_home,
@@ -416,11 +417,34 @@ fn build_chat_context(
         });
     }
     let store = StoreHolder::open_own_db(&db_path).map_err(|e| e.to_string())?;
+    load_profile_dotenv(&profile_home);
     Ok(ChatContext {
         profile_name: profile.to_owned(),
         profile_home,
         store: Arc::new(store),
     })
+}
+
+/// Load the profile's own `.env` into process env for keys that are
+/// not already set, mirroring Python's startup dotenv loading. This
+/// is the default-value layer for terminal launches: a key or model
+/// recorded in `~/.hermes-rs/.env` (or the active profile's `.env`)
+/// applies without exporting anything in the shell. Explicit shell
+/// environment always wins; a missing or malformed file is ignored.
+fn load_profile_dotenv(profile_home: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(profile_home.join(".env")) else {
+        return;
+    };
+    let Ok(vars) = hermes_config::parse_dotenv_layer(&text) else {
+        return;
+    };
+    for (key, value) in vars {
+        if std::env::var_os(&key).is_none() {
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+    }
 }
 
 /// Mirrors hermes-store's live-path guard shape: a `.hermes` path
@@ -1657,6 +1681,33 @@ mod tests {
             unsafe {
                 std::env::set_var("PORT_DASHBOARD", value);
             }
+        }
+    }
+
+    #[test]
+    fn profile_dotenv_loads_missing_keys_and_preserves_existing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            "HERMES_CLI_TEST_DOTENV_MARKER=from-dotenv\nHERMES_CLI_TEST_DOTENV_EXISTING=from-file\n",
+        )
+        .expect("seed .env");
+        unsafe {
+            std::env::remove_var("HERMES_CLI_TEST_DOTENV_MARKER");
+            std::env::set_var("HERMES_CLI_TEST_DOTENV_EXISTING", "from-shell");
+        }
+        load_profile_dotenv(dir.path());
+        assert_eq!(
+            std::env::var("HERMES_CLI_TEST_DOTENV_MARKER").as_deref(),
+            Ok("from-dotenv")
+        );
+        assert_eq!(
+            std::env::var("HERMES_CLI_TEST_DOTENV_EXISTING").as_deref(),
+            Ok("from-shell")
+        );
+        unsafe {
+            std::env::remove_var("HERMES_CLI_TEST_DOTENV_MARKER");
+            std::env::remove_var("HERMES_CLI_TEST_DOTENV_EXISTING");
         }
     }
 

@@ -3,9 +3,11 @@
 //! Bind address comes from the `PORT_TUI_WS` environment variable (the
 //! troll-reserved `tui-ws` component port): a bare port number or a
 //! full `host:port` value is accepted. When the variable is unset or
-//! unparseable the server falls back to the ephemeral loopback address
-//! `127.0.0.1:0`, which is also what tests use. No port number is
-//! hardcoded anywhere in this crate.
+//! blank, the troll lease is consulted once (`troll env
+//! hermes-agent-rs`) so bare terminal launches bind the permanent
+//! port; without troll the server falls back to the ephemeral
+//! loopback address `127.0.0.1:0`, which is also what tests use. No
+//! port number is hardcoded anywhere in this crate.
 
 use crate::dispatch::dispatch_raw;
 use crate::state::AppState;
@@ -35,7 +37,11 @@ pub fn bind_addr_from_env() -> SocketAddr {
     let fallback: SocketAddr = "127.0.0.1:0"
         .parse()
         .expect("loopback ephemeral fallback parses");
-    let Ok(raw) = std::env::var("PORT_TUI_WS") else {
+    let Some(raw) = std::env::var("PORT_TUI_WS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(troll_tui_ws_port)
+    else {
         return fallback;
     };
     let raw = raw.trim();
@@ -49,6 +55,34 @@ pub fn bind_addr_from_env() -> SocketAddr {
         return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     }
     fallback
+}
+
+/// `PORT_TUI_WS` value from the troll lease, consulted once per
+/// process; `None` when troll is absent or fails.
+fn troll_tui_ws_port() -> Option<String> {
+    use std::sync::OnceLock;
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| {
+            let output = std::process::Command::new("troll")
+                .args(["env", "hermes-agent-rs"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            parse_troll_tui_ws_port(&text)
+        })
+        .clone()
+}
+
+/// Extract `PORT_TUI_WS` from `troll env` output lines.
+fn parse_troll_tui_ws_port(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once('=')?;
+        (key == "PORT_TUI_WS").then(|| value.trim().to_owned())
+    })
 }
 
 /// HTTP router: the websocket endpoint lives at `/ws`. There is no

@@ -556,7 +556,8 @@ pub(crate) fn upstream_url_from_value(raw: Option<&str>) -> Option<String> {
 }
 
 fn upstream_url() -> Option<String> {
-    upstream_url_from_value(std::env::var(PORT_TUI_WS_ENV).ok().as_deref())
+    // Troll lease default when the shell did not export PORT_TUI_WS.
+    upstream_url_from_value(crate::config::env_or_troll(PORT_TUI_WS_ENV).as_deref())
 }
 
 fn ax_close_to_tungstenite(frame: AxCloseFrame) -> tungstenite::protocol::CloseFrame {

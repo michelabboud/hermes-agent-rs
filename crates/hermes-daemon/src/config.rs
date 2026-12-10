@@ -1,11 +1,14 @@
 //! Bind configuration for the two daemon listeners.
 //!
 //! Permanent ports are reserved externally (troll app `hermes-agent-rs`)
-//! and consumed ONLY as environment variables: `PORT_GATEWAY` for the
+//! and consumed as environment variables: `PORT_GATEWAY` for the
 //! gateway API listener and `PORT_DASHBOARD` for the dashboard listener.
 //! This module never contains a literal port number for either. When a
-//! variable is unset or blank the listener falls back to `127.0.0.1:0`
-//! (loopback, ephemeral port), which is also what every test uses.
+//! variable is unset or blank, the troll lease is consulted once
+//! (`troll env hermes-agent-rs`) so bare terminal launches bind the
+//! permanent ports with no shell setup; without troll the listener
+//! falls back to `127.0.0.1:0` (loopback, ephemeral port), which is
+//! also what every test uses.
 //!
 //! Accepted value shapes (after trimming whitespace):
 //! - unset / empty: `127.0.0.1:0`
@@ -14,7 +17,9 @@
 //!
 //! Anything else is a typed [`DaemonError::InvalidBind`], never a panic.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::OnceLock;
 
 use crate::error::{DaemonError, DaemonResult};
 
@@ -51,9 +56,10 @@ impl BindConfig {
     }
 
     /// Read `PORT_GATEWAY` / `PORT_DASHBOARD` from the process
-    /// environment. Unset or blank falls back to `127.0.0.1:0`.
+    /// environment, falling back to the troll lease for unset or blank
+    /// variables (see [`env_or_troll`]); still unset means `127.0.0.1:0`.
     pub fn from_env() -> DaemonResult<Self> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        Self::from_lookup(env_or_troll)
     }
 
     /// Read both variables through an injected lookup so tests never
@@ -64,6 +70,50 @@ impl BindConfig {
             dashboard: parse_bind(PORT_DASHBOARD_ENV, lookup(PORT_DASHBOARD_ENV))?,
         })
     }
+}
+
+/// Environment value for `key`, falling back to the troll lease
+/// (`troll env hermes-agent-rs`, consulted once per process) when the
+/// variable is unset or blank. This is the default-value layer that
+/// lets bare terminal launches bind the permanent troll ports with
+/// no shell setup; explicit environment always wins.
+pub(crate) fn env_or_troll(key: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(key)
+        && !value.trim().is_empty()
+    {
+        return Some(value);
+    }
+    troll_env_map().and_then(|map| map.get(key)).cloned()
+}
+
+fn troll_env_map() -> Option<&'static HashMap<String, String>> {
+    static MAP: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let output = std::process::Command::new("troll")
+            .args(["env", "hermes-agent-rs"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Some(parse_troll_env_text(&text))
+    })
+    .as_ref()
+}
+
+/// Parse `KEY=value` lines from `troll env` output.
+fn parse_troll_env_text(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.trim().split_once('=') {
+            let key = key.trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), value.trim().to_owned());
+            }
+        }
+    }
+    map
 }
 
 /// Parse one bind variable value. `None` and blank mean loopback:0.
@@ -101,6 +151,17 @@ mod tests {
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| (*v).to_owned())
         }
+    }
+
+    #[test]
+    fn troll_env_text_parses_key_value_lines() {
+        let map = parse_troll_env_text(
+            "PORT_GATEWAY=10001\nPORT_DASHBOARD=10002\n\n# comment\nBADLINE\n PORT_TUI_WS = 10003 \n",
+        );
+        assert_eq!(map.get("PORT_GATEWAY").map(String::as_str), Some("10001"));
+        assert_eq!(map.get("PORT_DASHBOARD").map(String::as_str), Some("10002"));
+        assert_eq!(map.get("PORT_TUI_WS").map(String::as_str), Some("10003"));
+        assert!(!map.contains_key("BADLINE"));
     }
 
     #[test]
