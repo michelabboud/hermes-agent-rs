@@ -7,9 +7,9 @@
 //! - a tick-based supervision loop over `Box<dyn PlatformAdapter>`
 //!   registries (the frozen F3a trait from `hermes-gateway`) with
 //!   bounded polls and graceful drain-before-close on shutdown;
-//! - two HTTP listeners: gateway placeholder routes on the gateway
-//!   listener and the dashboard surface (HTML shell, `/health`,
-//!   `/api/status`) on its own listener. Binds come from
+//! - two HTTP listeners: gateway routes on the gateway listener
+//!   and the dashboard operations console (embedded HTML/CSS/JS,
+//!   `/health`, `/api/status`) on its own listener. Binds come from
 //!   `PORT_GATEWAY` / `PORT_DASHBOARD` env vars (troll reservation),
 //!   falling back to `127.0.0.1:0`; no port number is hardcoded.
 //!
@@ -37,7 +37,10 @@ pub mod systemd;
 
 pub use config::{BindConfig, PORT_DASHBOARD_ENV, PORT_GATEWAY_ENV};
 pub use error::{DaemonError, DaemonResult};
-pub use http::{DASHBOARD_HTML, dashboard_router, gateway_router};
+pub use http::{
+    DASHBOARD_CSS, DASHBOARD_FAVICON_SVG, DASHBOARD_HTML, DASHBOARD_INDEX_HTML, DASHBOARD_JS,
+    dashboard_router, gateway_router,
+};
 pub use pid_lock::{PidLock, PidRecord};
 pub use state::RuntimeState;
 pub use supervisor::{

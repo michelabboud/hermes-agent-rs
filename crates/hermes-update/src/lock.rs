@@ -294,7 +294,20 @@ mod tests {
             assert!(pid_path.exists());
         }
         assert!(!pid_path.exists(), "clean release removes pid file");
-        assert!(!probe_lock(dir.path()).active);
+        // flock() locks live on the open file description: a child
+        // process forked by a parallel test transiently inherits this
+        // lock fd, so the probe can legitimately see the lock held for
+        // a few milliseconds after our fd closes (until the child
+        // execs/exits and its inherited dup drops). Poll briefly
+        // instead of asserting instant release.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while probe_lock(dir.path()).active {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lock still active 2s after release"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _second = UpdateLock::acquire(dir.path()).expect("reacquire");
     }
 

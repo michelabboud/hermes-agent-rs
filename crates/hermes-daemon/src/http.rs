@@ -1,4 +1,4 @@
-//! HTTP surfaces: gateway listener placeholders + dashboard.
+//! HTTP surfaces: gateway listener + dashboard operations console.
 //!
 //! Multiplex note: the dashboard owns its listener
 //! (`PORT_DASHBOARD`); gateway routes mount on the gateway listener
@@ -8,26 +8,25 @@
 //!
 //! Routes in this package:
 //! - Gateway listener: `GET /health`, `GET /health/detailed`,
-//!   `GET /api/status` (placeholder surface; the full gateway-core
-//!   API — sessions, runs, completions — lands in the gateway crate
-//!   and mounts here at integration). Unmatched paths return a JSON
-//!   404; wrong methods return axum's 405.
-//! - Dashboard listener: `GET /` (minimal HTML shell noting the
-//!   real SPA is served upstream), `GET /health`, `GET /api/health`,
-//!   `GET /api/status` (component rollup from [`RuntimeState`]).
+//!   and `GET /api/status` (the daemon component rollup). Unmatched
+//!   paths return a JSON 404; wrong methods return axum's 405.
+//! - Dashboard listener: the operations console at `GET /` with its
+//!   CSS/JS/favicon assets, plus `GET /health`, `GET /api/health`,
+//!   and `GET /api/status` (component rollup from [`RuntimeState`]).
+//!   The console polls `/api/status` and renders only data returned
+//!   by this daemon; it contains no placeholder content or controls.
 //!
 //! Auth note: the Python detailed-health/status endpoints carry
-//! auth/redaction gates. This daemon placeholder binds loopback by
-//! default (env fallback `127.0.0.1:0`) and returns only component
-//! counts/states — no bodies, paths, or secrets. Bearer auth lands
-//! with the gateway core at integration; tracked in unresolved.
+//! auth/redaction gates. This daemon binds loopback by default (env
+//! fallback `127.0.0.1:0`) and returns component counts/states plus
+//! the daemon's own profile home — no message bodies or secrets.
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use serde::Serialize;
 
@@ -83,7 +82,7 @@ async fn gateway_status(State(state): State<HttpState>) -> impl IntoResponse {
     axum::Json(state.status_payload())
 }
 
-/// Router for the gateway listener (placeholder API surface).
+/// Router for the gateway listener.
 pub fn gateway_router(state: HttpState) -> Router {
     Router::new()
         .route("/health", get(gateway_health))
@@ -95,30 +94,45 @@ pub fn gateway_router(state: HttpState) -> Router {
 
 // ---- Dashboard listener ----------------------------------------------
 
-/// Minimal static shell. The real dashboard SPA (`web/` Vite build)
-/// is served upstream at integration; this page only proves the
-/// listener is alive and says so honestly.
-pub const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Hermes Dashboard</title>
-</head>
-<body>
-<main>
-<h1>Hermes Dashboard</h1>
-<p>The dashboard listener is running. The full dashboard SPA is
-served upstream (the <code>web/</code> frontend build) once the
-integrator mounts it; this static shell is a placeholder.</p>
-<p>Machine-readable status: <a href="/api/status">/api/status</a></p>
-</main>
-</body>
-</html>
-"#;
+/// Dashboard operations console document, embedded at build time so
+/// the single `hermes-gateway` binary serves the complete UI without
+/// a filesystem asset layout. The console renders only live data
+/// from `GET /api/status` on this listener.
+pub const DASHBOARD_INDEX_HTML: &str = include_str!("../assets/index.html");
+/// Stylesheet for the dashboard operations console.
+pub const DASHBOARD_CSS: &str = include_str!("../assets/dashboard.css");
+/// Browser logic for the dashboard operations console.
+pub const DASHBOARD_JS: &str = include_str!("../assets/dashboard.js");
+/// Dashboard favicon.
+pub const DASHBOARD_FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
+/// Compatibility alias for the dashboard document.
+pub const DASHBOARD_HTML: &str = DASHBOARD_INDEX_HTML;
+
+fn asset_response(body: &'static str, content_type: &'static str) -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
 
 async fn dashboard_root() -> Html<&'static str> {
-    Html(DASHBOARD_HTML)
+    Html(DASHBOARD_INDEX_HTML)
+}
+
+async fn dashboard_css() -> Response {
+    asset_response(DASHBOARD_CSS, "text/css; charset=utf-8")
+}
+
+async fn dashboard_js() -> Response {
+    asset_response(DASHBOARD_JS, "text/javascript; charset=utf-8")
+}
+
+async fn dashboard_favicon() -> Response {
+    asset_response(DASHBOARD_FAVICON_SVG, "image/svg+xml")
 }
 
 async fn dashboard_health() -> impl IntoResponse {
@@ -133,6 +147,10 @@ async fn dashboard_status(State(state): State<HttpState>) -> impl IntoResponse {
 pub fn dashboard_router(state: HttpState) -> Router {
     Router::new()
         .route("/", get(dashboard_root))
+        .route("/assets/dashboard.css", get(dashboard_css))
+        .route("/assets/dashboard.js", get(dashboard_js))
+        .route("/favicon.svg", get(dashboard_favicon))
+        .route("/favicon.ico", get(dashboard_favicon))
         .route("/health", get(dashboard_health))
         .route("/api/health", get(dashboard_health))
         .route("/api/status", get(dashboard_status))
@@ -172,7 +190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dashboard_root_serves_html_shell_naming_upstream_spa() {
+    async fn dashboard_root_serves_operations_console() {
         let base = serve_on_ephemeral(dashboard_router(test_state())).await;
         let client = reqwest::Client::new();
         let resp = client
@@ -189,10 +207,73 @@ mod tests {
             .to_owned();
         assert!(ctype.contains("text/html"), "content-type: {ctype}");
         let body = resp.text().await.expect("body readable");
-        assert!(body.contains("Hermes Dashboard"));
+        assert!(body.contains("Hermes Gateway Dashboard"));
+        assert!(body.contains("Gateway operations"));
+        assert!(body.contains("/assets/dashboard.js"));
+        assert!(body.contains("/assets/dashboard.css"));
+        assert!(body.contains("id=\"platformsBody\""));
+        let lower = body.to_lowercase();
         assert!(
-            body.contains("served upstream"),
-            "shell must be honest: {body}"
+            !lower.contains("placeholder"),
+            "no placeholder copy: {body}"
+        );
+        assert!(
+            !lower.contains("served upstream"),
+            "no upstream note: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_assets_serve_with_content_types() {
+        let base = serve_on_ephemeral(dashboard_router(test_state())).await;
+        let client = reqwest::Client::new();
+
+        let css = client
+            .get(format!("{base}/assets/dashboard.css"))
+            .send()
+            .await
+            .expect("GET css succeeds");
+        assert_eq!(css.status(), reqwest::StatusCode::OK);
+        let css_type = css
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(
+            css_type.contains("text/css"),
+            "css content-type: {css_type}"
+        );
+        assert!(css.text().await.expect("css readable").contains(".cards"));
+
+        let js = client
+            .get(format!("{base}/assets/dashboard.js"))
+            .send()
+            .await
+            .expect("GET js succeeds");
+        assert_eq!(js.status(), reqwest::StatusCode::OK);
+        let js_type = js
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(js_type.contains("javascript"), "js content-type: {js_type}");
+        let js_body = js.text().await.expect("js readable");
+        assert!(js_body.contains("/api/status"));
+        assert!(js_body.contains("fetch("));
+
+        let icon = client
+            .get(format!("{base}/favicon.svg"))
+            .send()
+            .await
+            .expect("GET favicon succeeds");
+        assert_eq!(icon.status(), reqwest::StatusCode::OK);
+        assert!(
+            icon.text()
+                .await
+                .expect("favicon readable")
+                .contains("<svg")
         );
     }
 
@@ -243,6 +324,13 @@ mod tests {
         assert_eq!(status["components"]["platforms"]["connected"], 1);
         assert_eq!(status["components"]["platforms"]["configured"], 1);
         assert_eq!(status["platforms"]["telegram"], "running");
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status["home"], "/tmp/hermes-http-test");
+        assert_eq!(status["handler_failures"], 0);
+        assert!(
+            status["started_at_unix_s"].as_u64().is_some_and(|v| v > 0),
+            "started_at_unix_s present: {status}"
+        );
     }
 
     #[tokio::test]

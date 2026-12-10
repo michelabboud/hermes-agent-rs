@@ -188,10 +188,14 @@ impl RuntimeState {
             gateway_state,
             gateway_running,
             pid: self.pid,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            started_at_unix_s: self.started_at_unix_s,
+            home: self.home.display().to_string(),
             platforms,
             inflight: self.inflight(),
             received: self.received(),
             completed: self.completed(),
+            handler_failures: self.handler_failures(),
             uptime_s: self.uptime_s(),
         }
     }
@@ -262,6 +266,12 @@ pub struct StatusPayload {
     pub gateway_running: bool,
     /// Daemon PID.
     pub pid: u32,
+    /// Daemon crate version.
+    pub version: String,
+    /// Process start time, seconds since the Unix epoch.
+    pub started_at_unix_s: u64,
+    /// Profile home owned by this daemon process.
+    pub home: String,
     /// Platform id -> reported state.
     pub platforms: BTreeMap<String, String>,
     /// Handler invocations currently running.
@@ -270,6 +280,8 @@ pub struct StatusPayload {
     pub received: usize,
     /// Total handler invocations completed cleanly.
     pub completed: usize,
+    /// Total handler invocations that failed or panicked.
+    pub handler_failures: usize,
     /// Seconds since state creation.
     pub uptime_s: u64,
 }

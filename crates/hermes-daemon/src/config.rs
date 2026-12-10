@@ -26,7 +26,7 @@ pub const PORT_DASHBOARD_ENV: &str = "PORT_DASHBOARD";
 /// Resolved bind addresses for both listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindConfig {
-    /// Gateway API listener (gateway placeholder routes mount here).
+    /// Gateway API listener (gateway routes mount here).
     pub gateway: SocketAddr,
     /// Dashboard listener (dashboard owns its own listener; no extra
     /// ports are invented for multiplexing).

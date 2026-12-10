@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Hermes gateway operations dashboard" />
+  <title>Hermes Gateway Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/assets/dashboard.css" />
+  <script src="/assets/dashboard.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to dashboard content</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+        <rect x="1" y="1" width="30" height="30" rx="6"></rect>
+        <path d="M10 8v16M22 8v16M10 16h12"></path>
+      </svg>
+      <div>
+        <p class="brand-name">Hermes</p>
+        <p class="brand-subtitle">Gateway operations</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <p class="connection">
+        <span id="overallStatus" class="badge" data-state="loading">Loading</span>
+        <span id="lastUpdated" class="last-updated">Waiting for daemon status…</span>
+      </p>
+      <label class="live-toggle">
+        <input id="liveToggle" type="checkbox" checked />
+        <span>Live updates</span>
+      </label>
+      <button id="refreshButton" class="button" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <div id="errorBanner" class="alert" role="alert" hidden>
+    <p>
+      <strong>Status request failed.</strong>
+      <span id="errorMessage"></span>
+    </p>
+    <button id="retryButton" class="button button-quiet" type="button">Retry now</button>
+  </div>
+
+  <main id="main" class="layout">
+    <section aria-labelledby="overviewHeading">
+      <div class="section-heading">
+        <h2 id="overviewHeading">Overview</h2>
+        <p id="overviewSummary">Reading the daemon’s component rollup.</p>
+      </div>
+      <ul class="cards">
+        <li class="card">
+          <p class="card-label">Overall</p>
+          <p class="card-value"><span id="cardOverall" class="badge" data-state="loading">Loading</span></p>
+          <p id="cardOverallDetail" class="card-detail">Waiting for the first status response.</p>
+        </li>
+        <li class="card">
+          <p class="card-label">Gateway</p>
+          <p class="card-value" id="cardGatewayState">—</p>
+          <p class="card-detail">Lifecycle state reported by the supervisor.</p>
+        </li>
+        <li class="card">
+          <p class="card-label">Dashboard</p>
+          <p class="card-value"><span id="cardDashboard" class="badge" data-state="loading">Loading</span></p>
+          <p class="card-detail">This operations console and its API.</p>
+        </li>
+        <li class="card">
+          <p class="card-label">Platforms</p>
+          <p class="card-value" id="cardPlatformCounts">—</p>
+          <p id="cardPlatformDetail" class="card-detail">Connected adapter count.</p>
+        </li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="runtimeHeading">
+      <div class="section-heading">
+        <h2 id="runtimeHeading">Runtime</h2>
+        <p>Counters maintained by this daemon process since it started.</p>
+      </div>
+      <div class="panel runtime-grid">
+        <dl class="facts">
+          <div><dt>Process ID</dt><dd id="factPid">—</dd></div>
+          <div><dt>Started</dt><dd id="factStarted">—</dd></div>
+          <div><dt>Uptime</dt><dd id="factUptime">—</dd></div>
+          <div><dt>Daemon version</dt><dd id="factVersion">—</dd></div>
+          <div class="fact-wide"><dt>Hermes home</dt><dd id="factHome">—</dd></div>
+        </dl>
+        <dl class="counters" aria-label="Message counters">
+          <div><dt>In flight</dt><dd id="countInflight">—</dd></div>
+          <div><dt>Received</dt><dd id="countReceived">—</dd></div>
+          <div><dt>Completed</dt><dd id="countCompleted">—</dd></div>
+          <div><dt>Handler failures</dt><dd id="countFailures">—</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section aria-labelledby="platformsHeading">
+      <div class="section-heading">
+        <h2 id="platformsHeading">Platform adapters</h2>
+        <p id="platformSummary">Adapter states reported by this process.</p>
+      </div>
+      <div class="panel table-wrap">
+        <table>
+          <caption class="sr-only">Platform adapter states</caption>
+          <thead>
+            <tr><th scope="col">Platform</th><th scope="col">State</th></tr>
+          </thead>
+          <tbody id="platformsBody"></tbody>
+        </table>
+        <p id="platformsEmpty" class="empty-state" hidden>
+          No platform adapters are registered in this daemon process.
+        </p>
+      </div>
+    </section>
+
+    <section aria-labelledby="dataHeading">
+      <div class="section-heading">
+        <h2 id="dataHeading">Status data</h2>
+        <p>The exact JSON returned by <code>GET /api/status</code>.</p>
+      </div>
+      <div class="panel data-panel">
+        <div class="data-actions">
+          <button id="copyButton" class="button" type="button">Copy JSON</button>
+          <button id="downloadButton" class="button button-quiet" type="button">Download JSON</button>
+          <span id="dataActionStatus" class="action-status" role="status" aria-live="polite"></span>
+        </div>
+        <pre id="rawStatus" tabindex="0">Waiting for status…</pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>Source: <code>/api/status</code> on this dashboard listener. Live mode polls every 2 seconds.</p>
+  </footer>
+
+  <noscript>
+    <p class="noscript">This dashboard needs JavaScript for live status. The raw API is available at <a href="/api/status">/api/status</a>.</p>
+  </noscript>
+</body>
+</html>
