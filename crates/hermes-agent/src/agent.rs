@@ -269,11 +269,24 @@ impl Agent {
                 Ok(records) if !records.is_empty() => records.iter().map(record_to_json).collect(),
                 _ => vec![user_json(user_message)],
             };
+        // Transports consume OpenAI-shaped tool definitions
+        // (`{type: "function", function: {name, description,
+        // parameters}}`) — the same shape as
+        // `HermesToolRegistry::definitions` — not raw spec structs.
         let tools_for_api: Vec<serde_json::Value> = self
             .tools
             .list()
             .iter()
-            .map(|spec| serde_json::to_value(spec.clone()).unwrap_or(serde_json::Value::Null))
+            .map(|spec| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.parameters,
+                    },
+                })
+            })
             .collect();
 
         let mut api_calls = 0usize;

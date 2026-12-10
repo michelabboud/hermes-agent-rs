@@ -269,6 +269,74 @@ async fn text_turn_completes_and_persists_user_and_assistant() {
     assert_eq!(stored[1].content.as_deref(), Some("Hello"));
 }
 
+/// Records the tools array of the first request it receives.
+struct CapturingTransport {
+    tools: Mutex<Vec<serde_json::Value>>,
+}
+
+#[async_trait::async_trait]
+impl Transport for CapturingTransport {
+    async fn complete(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<NormalizedResponse, TransportError> {
+        *self.tools.lock().unwrap() = req.tools.clone();
+        Ok(NormalizedResponse {
+            text: "ok".to_owned(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".to_owned()),
+            usage: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        let response = self.complete(req).await?;
+        Ok(vec![
+            NormalizedEvent::TextDelta(response.text),
+            NormalizedEvent::Finish {
+                reason: response.finish_reason,
+            },
+        ])
+    }
+}
+
+#[tokio::test]
+async fn request_tools_use_openai_function_shape() {
+    // Regression: the agent serialized raw ToolSpecs, so OpenAI
+    // rejected every turn with `Missing required parameter:
+    // 'tools[0].type'`. Transports consume the OpenAI wrapper.
+    let transport = Arc::new(CapturingTransport {
+        tools: Mutex::new(Vec::new()),
+    });
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let agent = make_agent(
+        transport.clone(),
+        session,
+        registry,
+        AgentConfig::new("fake-model"),
+    );
+    agent
+        .run_conversation(&SessionId::new("s-tools"), "hi")
+        .await
+        .unwrap();
+    let tools = transport.tools.lock().unwrap().clone();
+    assert_eq!(
+        tools,
+        vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "echo",
+                "description": "echo arguments back",
+                "parameters": { "type": "object" },
+            },
+        })]
+    );
+}
+
 /// Python `test_tool_calls_then_stop` shape: tool round, then final text,
 /// `api_calls == 2`.
 #[tokio::test]
