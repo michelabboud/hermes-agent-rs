@@ -30,7 +30,7 @@ base64 = "0.23.1"
 futures = "0.3.34"
 hmac = "0.13.0"
 portable-pty = "0.9.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form"] }
 sha2 = "0.11.3"
 tokio-tungstenite = "0.30.0"
 hermes-context = { path = "../hermes-context" }

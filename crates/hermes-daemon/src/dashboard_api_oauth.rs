@@ -39,19 +39,40 @@
 //! `adopt_external_logins` gate, no root-profile inheritance check
 //! (`status.inherited` is never emitted), and Qwen/Desktop status
 //! is presence-only rather than refresh-validated.
+//!
+//! The login sub-routes (`oauth.py:754` disconnect, `:828` start,
+//! `:886` submit, `:926` poll, `:980` cancel) are implemented below:
+//! in-memory device-code sessions with background poller workers for
+//! the four `device_code` cards (Nous, OpenAI Codex, MiniMax, xAI),
+//! credential state saved to the profile's own `auth.json` in
+//! Python's shapes, and Python's error/status mapping (`pending` →
+//! `approved`/`error`/`expired`/`cancelled`). Divergences: no PKCE
+//! submit flow exists (no indexed provider carries one; submit
+//! answers Python's `submit not supported` 400), the Nous account
+//! state is built from the token response without Python's
+//! refresh/enrichment round-trip, free-tier guest handoff, and
+//! post-sign-in model settle; xAI discovery endpoints are not
+//! host-pinned beyond requiring https; provider-profile
+//! (`start_device_login`) plug-ins have no Rust registry entries to
+//! dispatch to (the registry is empty, as for the catalog).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::State;
-use axum::http::Uri;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get, post};
+use base64::Engine as _;
 use hermes_providers::{AuthType, ProviderRegistry};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 
 use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
 
@@ -270,6 +291,27 @@ fn state_str<'a>(state: &'a Value, names: &[&str]) -> Option<&'a str> {
         .find(|value| !value.trim().is_empty())
 }
 
+/// Access token from a provider state, top-level or nested under
+/// `tokens` (the shape `_save_codex_tokens` / `_save_xai_oauth_tokens`
+/// write; Python's status fns read the flattened runtime view).
+fn state_token(state: &Value) -> Option<&str> {
+    state_str(state, &["api_key", "access_token", "accessToken"]).or_else(|| {
+        state
+            .get("tokens")
+            .and_then(|tokens| state_str(tokens, &["access_token", "accessToken", "api_key"]))
+    })
+}
+
+/// Refresh token from a provider state, top-level or nested under
+/// `tokens` (see [`state_token`]).
+fn state_refresh_token(state: &Value) -> Option<&str> {
+    state_str(state, &["refresh_token", "refreshToken"]).or_else(|| {
+        state
+            .get("tokens")
+            .and_then(|tokens| state_str(tokens, &["refresh_token", "refreshToken"]))
+    })
+}
+
 /// Provider state object from the profile's own `auth.json`
 /// (`providers.<id>`; Python `get_provider_auth_state`).
 fn provider_state<'a>(auth_json: Option<&'a Value>, provider_id: &str) -> Option<&'a Value> {
@@ -399,7 +441,7 @@ fn codex_status(inputs: &StatusInputs<'_>) -> Value {
     let Some(state) = provider_state(inputs.auth_json, "openai-codex") else {
         return codex_logged_out(None);
     };
-    let token = state_str(state, &["api_key", "access_token", "accessToken"]);
+    let token = state_token(state);
     if token.is_none() {
         return codex_logged_out(Some(state));
     }
@@ -417,7 +459,7 @@ fn codex_status(inputs: &StatusInputs<'_>) -> Value {
         ),
         truncate_token(token),
         Value::Null,
-        false,
+        state_refresh_token(state).is_some(),
     );
     card["last_refresh"] = state.get("last_refresh").cloned().unwrap_or(Value::Null);
     card
@@ -444,7 +486,7 @@ fn codex_logged_out(state: Option<&Value>) -> Value {
 fn xai_status(inputs: &StatusInputs<'_>) -> Value {
     let mut card = match provider_state(inputs.auth_json, "xai-oauth") {
         Some(state) => {
-            let token = state_str(state, &["api_key", "access_token", "accessToken"]);
+            let token = state_token(state);
             match token {
                 Some(token) => status_card(
                     true,
@@ -773,8 +815,8 @@ fn user_home() -> Option<PathBuf> {
 
 /// `GET /api/providers/oauth` — SPA shape `{providers: [...]}`.
 /// Profile-scoped like every dashboard handler (`?profile=`, the
-/// daemon's own profile when absent). Read-only: mutating
-/// start/submit/poll/disconnect sub-routes are out of scope.
+/// daemon's own profile when absent). The mutating login
+/// sub-routes live below in this module.
 pub async fn list_oauth_providers(State(state): State<DashboardState>, uri: Uri) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     let home = match profile_home(&state, query.profile.as_deref()) {
@@ -794,9 +836,1949 @@ pub async fn list_oauth_providers(State(state): State<DashboardState>, uri: Uri)
     Json(json!({ "providers": build_providers(&inputs) })).into_response()
 }
 
+// ---- login sessions (Python `web_routers/oauth.py` device flows) -----------
+
+/// OpenAI Codex device-code constants (`auth_codex.py`, issuer from
+/// `web_routers/oauth.py:46`).
+const CODEX_ISSUER: &str = "https://auth.openai.com";
+const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+/// OpenAI's effective device-code lifetime (`_CODEX_EXPIRES_IN`).
+const CODEX_EXPIRES_IN_S: u64 = 15 * 60;
+
+/// MiniMax device-code constants (`auth_constants.py`).
+const MINIMAX_CLIENT_ID: &str = "78257093-7e40-4613-99e0-527b14b39113";
+const MINIMAX_SCOPE: &str = "group_id profile model.completion";
+const MINIMAX_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:user_code";
+const MINIMAX_GLOBAL_BASE: &str = "https://api.minimax.io";
+const MINIMAX_GLOBAL_INFERENCE: &str = "https://api.minimax.io/anthropic";
+
+/// xAI device-code constants (`auth_constants.py`).
+const XAI_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
+const XAI_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
+const XAI_ISSUER: &str = "https://auth.x.ai";
+
+/// RFC 8628 device-code grant type (shared by Nous and xAI).
+const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// Nous Portal constants (`auth_constants.py`; scope is
+/// `nous_install_scope`: inference invoke plus cloud agents).
+const NOUS_PORTAL_URL: &str = "https://portal.nousresearch.com";
+const NOUS_INFERENCE_URL: &str = "https://inference-api.nousresearch.com/v1";
+const NOUS_CLIENT_ID: &str = "hermes-cli";
+const NOUS_SCOPE: &str = "inference:invoke cloud_agents:manage";
+
+/// Pool-entry status fields reset on a fresh Codex sync
+/// (`auth.py` `_POOL_STATUS_FIELDS`, set to null by
+/// `_clear_pool_entry_status`).
+const POOL_STATUS_FIELDS: [&str; 7] = [
+    "last_status",
+    "last_status_at",
+    "last_error_code",
+    "last_error_reason",
+    "last_error_message",
+    "last_error_reset_at",
+    "status_cleared_at",
+];
+
+/// One in-browser OAuth login session (Python's `_oauth_sessions`
+/// dict): worker-updated status plus the profile home captured at
+/// start, so a save always lands in the profile the user picked.
+struct OauthSession {
+    provider: String,
+    /// Normalized profile name (`None` = the daemon's own profile).
+    profile_name: Option<String>,
+    home: PathBuf,
+    /// `pending` | `approved` | `error` | `expired` | `cancelled`.
+    status: String,
+    error_message: Option<String>,
+    /// Unix seconds (float) when the device code lapses.
+    expires_at: Option<f64>,
+    cancelled: Arc<AtomicBool>,
+    // Nous completion extras (poll response fields, `oauth.py:926`).
+    reason: Option<String>,
+    account_email: Option<String>,
+    model: Option<String>,
+    handoff: Option<Value>,
+    handoff_status: Option<Value>,
+    retryable: Option<Value>,
+    retry_after: Option<Value>,
+}
+
+type SessionRef = Arc<Mutex<OauthSession>>;
+
+fn oauth_sessions() -> &'static Mutex<HashMap<String, SessionRef>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, SessionRef>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_unix_f64() -> f64 {
+    now_unix_ms() as f64 / 1000.0
+}
+
+/// ISO-8601 `...Z` for an absolute unix time (seconds).
+fn iso_at(unix_s: f64) -> String {
+    iso_from_unix(unix_s.max(0.0) as u64)
+}
+
+/// Random lowercase hex string from `/dev/urandom` (session ids,
+/// PKCE material); falls back to time/pid mixing off-Unix.
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf).map(|()| bytes))
+        .unwrap_or(0);
+    if filled == 0 {
+        let seed =
+            (now_unix_ms() as u64) ^ ((std::process::id() as u64) << 32) ^ 0x9e37_79b9_7f4a_7c15;
+        let mut x = seed;
+        for b in &mut buf {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x & 0xff) as u8;
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// URL-safe base64 without padding (PKCE verifier/challenge/state).
+fn random_urlsafe(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_err()
+    {
+        let hex = random_hex(bytes);
+        return hex;
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// Drop sessions whose device code has lapsed (Python
+/// `_gc_oauth_sessions`, run on every start).
+fn gc_oauth_sessions() {
+    let now = now_unix_f64();
+    oauth_sessions()
+        .lock()
+        .expect("oauth sessions lock")
+        .retain(|_, sess| {
+            sess.lock()
+                .expect("oauth session lock")
+                .expires_at
+                .is_none_or(|exp| exp >= now)
+        });
+}
+
+/// Register a pending session and return its id + handle.
+fn register_session(
+    provider: &str,
+    profile_name: Option<String>,
+    home: PathBuf,
+    expires_at: Option<f64>,
+) -> (String, SessionRef) {
+    let session_id = random_hex(16);
+    let sess = Arc::new(Mutex::new(OauthSession {
+        provider: provider.to_owned(),
+        profile_name,
+        home,
+        status: "pending".to_owned(),
+        error_message: None,
+        expires_at,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        reason: None,
+        account_email: None,
+        model: None,
+        handoff: None,
+        handoff_status: None,
+        retryable: None,
+        retry_after: None,
+    }));
+    oauth_sessions()
+        .lock()
+        .expect("oauth sessions lock")
+        .insert(session_id.clone(), Arc::clone(&sess));
+    (session_id, sess)
+}
+
+fn find_session(session_id: &str) -> Option<SessionRef> {
+    oauth_sessions()
+        .lock()
+        .expect("oauth sessions lock")
+        .get(session_id)
+        .map(Arc::clone)
+}
+
+/// Normalize a `?profile=` value the way Python's
+/// `_oauth_profile_name` does for session comparison (default and
+/// absent collapse to `None`); validity itself is `profile_home`'s.
+fn normalized_profile_name(raw: Option<&str>) -> Option<String> {
+    let name = raw?.trim();
+    if name.is_empty() || name == "default" || name == "current" {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+/// House error body: `{"detail": …, "error": …, "ok": false}`.
+fn oauth_error(status: StatusCode, code: &str, detail: String) -> Response {
+    (
+        status,
+        Json(json!({ "detail": detail, "error": code, "ok": false })),
+    )
+        .into_response()
+}
+
+/// The full catalog (curated + registry) for provider lookups.
+fn full_catalog() -> Vec<CatalogCard> {
+    let mut cards = curated_catalog();
+    let mut seen: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
+    for extra in registry_catalog() {
+        if !seen.contains(&extra.id) {
+            seen.push(extra.id.clone());
+            cards.push(extra);
+        }
+    }
+    cards
+}
+
+// ---- auth store writes (the profile's own `auth.json`) -----------------------
+
+/// Mutable object section of the auth store (`providers`,
+/// `credential_pool`), created when absent.
+fn section_mut<'a>(store: &'a mut Value, name: &str) -> &'a mut serde_json::Map<String, Value> {
+    if !store.get(name).is_some_and(Value::is_object) {
+        store[name] = json!({});
+    }
+    store
+        .get_mut(name)
+        .and_then(Value::as_object_mut)
+        .expect("section object just ensured")
+}
+
+fn load_auth_store(home: &Path) -> Value {
+    match read_json_file(&home.join("auth.json")) {
+        Some(v) if v.is_object() => v,
+        _ => json!({ "version": 1, "providers": {}, "credential_pool": {} }),
+    }
+}
+
+fn save_auth_store(home: &Path, store: &Value) -> std::io::Result<()> {
+    std::fs::create_dir_all(home)?;
+    let tmp = home.join(format!(".auth.json.tmp.{}", std::process::id()));
+    let text = serde_json::to_string_pretty(store).unwrap_or_else(|_| "{}".to_owned());
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, home.join("auth.json"))
+}
+
+fn update_auth_store(home: &Path, mutate: impl FnOnce(&mut Value)) -> std::io::Result<()> {
+    let mut store = load_auth_store(home);
+    mutate(&mut store);
+    save_auth_store(home, &store)
+}
+
+/// Python `_store_provider_state`: write `providers.<id>`, optionally
+/// making the provider active.
+fn store_provider_state(store: &mut Value, id: &str, state: Value, set_active: bool) {
+    section_mut(store, "providers").insert(id.to_owned(), state);
+    if set_active {
+        store["active_provider"] = Value::String(id.to_owned());
+    }
+}
+
+/// Python `mark_provider_active_if_unset`.
+fn mark_provider_active_if_unset(store: &mut Value, id: &str) {
+    let unset = store
+        .get("active_provider")
+        .and_then(Value::as_str)
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true);
+    if unset {
+        store["active_provider"] = Value::String(id.to_owned());
+    }
+}
+
+/// Existing `providers.<id>` object, or an empty object.
+fn existing_provider_state(store: &Value, id: &str) -> Value {
+    store
+        .get("providers")
+        .and_then(|p| p.get(id))
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Python `_save_codex_tokens` (fresh-login leg): singleton state plus
+/// the credential-pool sync (`_sync_codex_pool_entries`): the
+/// `device_code` entry always follows; a `manual:device_code` entry
+/// follows only when it previously aliased the singleton token.
+fn save_codex_tokens(home: &Path, access_token: &str, refresh_token: &str) -> std::io::Result<()> {
+    let last_refresh = iso_at(now_unix_f64());
+    update_auth_store(home, |store| {
+        let mut state = existing_provider_state(store, "openai-codex");
+        let prev_access = state
+            .get("tokens")
+            .and_then(|t| t.get("access_token"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        state["tokens"] = json!({
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+        });
+        state["last_refresh"] = Value::String(last_refresh.clone());
+        state["auth_mode"] = Value::String("chatgpt".to_owned());
+        store_provider_state(store, "openai-codex", state, true);
+        let entries = store
+            .get_mut("credential_pool")
+            .and_then(Value::as_object_mut)
+            .and_then(|pool| pool.get_mut("openai-codex"))
+            .and_then(Value::as_array_mut);
+        if let Some(entries) = entries {
+            for entry in entries.iter_mut().filter(|e| e.is_object()) {
+                let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
+                let is_alias = source == "manual:device_code"
+                    && prev_access.is_some()
+                    && entry.get("access_token").and_then(Value::as_str) == prev_access.as_deref();
+                if source == "device_code" || is_alias {
+                    entry["access_token"] = Value::String(access_token.to_owned());
+                    if !refresh_token.is_empty() {
+                        entry["refresh_token"] = Value::String(refresh_token.to_owned());
+                    }
+                    entry["last_refresh"] = Value::String(last_refresh.clone());
+                    for field in POOL_STATUS_FIELDS {
+                        entry[field] = Value::Null;
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Persist a provider state built by a device-flow worker
+/// (`_store_provider_state` with the provider's active semantics).
+fn save_provider_state_file(
+    home: &Path,
+    provider_id: &str,
+    state: Value,
+    set_active: bool,
+) -> std::io::Result<()> {
+    update_auth_store(home, |store| {
+        store_provider_state(store, provider_id, state, set_active);
+    })
+}
+
+/// Python `_save_xai_oauth_tokens` dashboard leg (`set_active=False`,
+/// then first-credential activation).
+fn save_xai_tokens(home: &Path, tokens: Value, discovery: Value) -> std::io::Result<()> {
+    let last_refresh = iso_at(now_unix_f64());
+    update_auth_store(home, |store| {
+        let mut state = existing_provider_state(store, "xai-oauth");
+        state["tokens"] = tokens;
+        state["last_refresh"] = Value::String(last_refresh);
+        state["auth_mode"] = Value::String("oauth_device_code".to_owned());
+        state["discovery"] = discovery;
+        store_provider_state(store, "xai-oauth", state, false);
+        mark_provider_active_if_unset(store, "xai-oauth");
+    })
+}
+
+/// Python `clear_provider_auth` for one provider: drop its
+/// `providers` and `credential_pool` entries; reports whether
+/// anything was cleared.
+fn clear_provider_auth(home: &Path, provider_id: &str) -> Result<bool, String> {
+    // Python only writes the store when something was cleared.
+    let existing = load_auth_store(home);
+    let present = ["providers", "credential_pool"].iter().any(|section| {
+        existing
+            .get(*section)
+            .and_then(Value::as_object)
+            .is_some_and(|obj| obj.contains_key(provider_id))
+    }) || existing.get("active_provider").and_then(Value::as_str)
+        == Some(provider_id);
+    if !present {
+        return Ok(false);
+    }
+    let mut cleared = false;
+    update_auth_store(home, |store| {
+        for section in ["providers", "credential_pool"] {
+            if let Some(obj) = store.get_mut(section).and_then(Value::as_object_mut)
+                && obj.remove(provider_id).is_some()
+            {
+                cleared = true;
+            }
+        }
+        if store.get("active_provider").and_then(Value::as_str) == Some(provider_id) {
+            store["active_provider"] = Value::Null;
+            cleared = true;
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(cleared)
+}
+
+/// Python `_clear_anthropic_auth`: delete the profile's Hermes PKCE
+/// file and its Hermes-minted OAuth pool rows only (API-key,
+/// `claude_code`, and `env:` rows stay); when no pool rows remain,
+/// the whole auth-store entry goes.
+fn clear_anthropic_auth(home: &Path) -> Result<bool, String> {
+    let mut cleared = false;
+    let oauth_file = home.join(".anthropic_oauth.json");
+    if oauth_file.exists() {
+        std::fs::remove_file(&oauth_file).map_err(|e| e.to_string())?;
+        cleared = true;
+    }
+    let store = load_auth_store(home);
+    let rows: Vec<Value> = store
+        .get("credential_pool")
+        .and_then(|pool| pool.get("anthropic"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let minted: Vec<String> = rows
+        .iter()
+        .filter(|row| row.is_object())
+        .filter(|row| {
+            row.get("auth_type").and_then(Value::as_str) == Some("oauth") && {
+                let source = row.get("source").and_then(Value::as_str).unwrap_or("");
+                source != "claude_code" && !source.starts_with("env:")
+            }
+        })
+        .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let kept: Vec<Value> = rows
+        .iter()
+        .filter(|row| {
+            !(row.is_object()
+                && row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| minted.iter().any(|m| m == id)))
+        })
+        .cloned()
+        .collect();
+    if !kept.is_empty() {
+        if !minted.is_empty() {
+            let kept = kept.clone();
+            update_auth_store(home, |store| {
+                section_mut(store, "credential_pool")
+                    .insert("anthropic".to_owned(), Value::Array(kept));
+            })
+            .map_err(|e| e.to_string())?;
+            cleared = true;
+        }
+    } else {
+        cleared = clear_provider_auth(home, "anthropic")? || cleared;
+    }
+    Ok(cleared)
+}
+
+// ---- provider HTTP (device-code endpoints) -----------------------------------
+
+fn oauth_http_client(timeout_s: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_s))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Response body as lossy text, char-capped (Python's bounded error
+/// reads; 1 MiB for JSON bodies mirrors `_cap_codex_response_body`).
+async fn body_text_capped(resp: reqwest::Response, limit: usize) -> String {
+    match resp.bytes().await {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if text.chars().count() > limit {
+                let cut: String = text.chars().take(limit).collect();
+                format!("{cut}...[truncated]")
+            } else {
+                text
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+async fn resp_json_value(resp: reqwest::Response) -> Result<Value, String> {
+    let text = body_text_capped(resp, 1 << 20).await;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+fn json_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn json_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().map(|f| f as i64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Sleep in short ticks until `dur` elapses; cancel wins immediately
+/// (Python `_cancellable_sleep` / `poll_until`).
+async fn sleep_unless_cancelled(dur: Duration, cancelled: &AtomicBool) -> Result<(), PollError> {
+    let deadline = Instant::now() + dur;
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(PollError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
+    }
+}
+
+/// Device-token poll failure (Python `auth_device_flow` exceptions).
+enum PollError {
+    /// User cancelled the session.
+    Cancelled,
+    /// Device code lapsed; `unavailable` is the last edge/service
+    /// HTTP status when the endpoint itself was down (0 = clean lapse).
+    Expired {
+        /// HTTP status of the latest edge/service failure, or 0.
+        unavailable: u16,
+    },
+    /// Terminal OAuth/transport failure with a user-facing message.
+    Failed {
+        /// Machine-ish reason (usually the OAuth error code).
+        reason: String,
+        /// User-facing message.
+        message: String,
+    },
+}
+
+/// RFC 8628 polling loop shared by Nous and xAI
+/// (`auth_device_flow._poll_device_token_generic`): pending sleeps,
+/// slow_down grows the interval (cap 30s), spelling of the deadline
+/// and edge backoffs (Retry-After, capped 60s) mirror Python.
+#[allow(clippy::too_many_arguments)]
+async fn poll_device_token_generic(
+    client: &reqwest::Client,
+    url: &str,
+    form: &[(&str, &str)],
+    expires_in_s: u64,
+    interval_s: u64,
+    cancelled: &AtomicBool,
+    non_json_msg: &str,
+    error_prefix: &str,
+) -> Result<Value, PollError> {
+    let deadline = Instant::now() + Duration::from_secs(expires_in_s.max(1));
+    let mut current_interval = interval_s.max(1);
+    let mut edge_backoff: u64 = 0;
+    let mut unavailable: u16 = 0;
+    while Instant::now() < deadline {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(PollError::Cancelled);
+        }
+        let resp = client
+            .post(url)
+            .form(form)
+            .send()
+            .await
+            .map_err(|e| PollError::Failed {
+                reason: "transport".to_owned(),
+                message: e.to_string(),
+            })?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let vercel_mitigated = resp.headers().contains_key("x-vercel-mitigated");
+        let text = body_text_capped(resp, 1 << 20).await;
+        if status == 200 {
+            return serde_json::from_str(&text).map_err(|e| PollError::Failed {
+                reason: "invalid_response".to_owned(),
+                message: format!("token endpoint returned invalid JSON: {e}"),
+            });
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(&text) else {
+            if status == 408
+                || status == 429
+                || status >= 500
+                || (status == 403 && vercel_mitigated)
+            {
+                unavailable = status;
+                edge_backoff = match retry_after {
+                    Some(ra) => current_interval.max(ra).min(60),
+                    None => (edge_backoff * 2).max(current_interval * 2).clamp(5, 60),
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                sleep_unless_cancelled(Duration::from_secs(edge_backoff).min(remaining), cancelled)
+                    .await?;
+                continue;
+            }
+            return Err(PollError::Failed {
+                reason: "non_json_error".to_owned(),
+                message: non_json_msg.to_owned(),
+            });
+        };
+        edge_backoff = 0;
+        unavailable = 0;
+        let error_code = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        match error_code.as_str() {
+            "authorization_pending" => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                sleep_unless_cancelled(
+                    Duration::from_secs(current_interval).min(remaining),
+                    cancelled,
+                )
+                .await?;
+            }
+            "slow_down" => {
+                current_interval = (current_interval + 1).min(30);
+                sleep_unless_cancelled(Duration::from_secs(current_interval), cancelled).await?;
+            }
+            "expired_token" => return Err(PollError::Expired { unavailable: 0 }),
+            _ => {
+                let description = payload
+                    .get("error_description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if error_code.is_empty() {
+                            text.trim().to_owned()
+                        } else {
+                            error_code.clone()
+                        }
+                    });
+                let message = if error_prefix.is_empty() {
+                    format!("{error_code}: {description}")
+                } else {
+                    format!("{error_prefix}{description}")
+                };
+                return Err(PollError::Failed {
+                    reason: if error_code.is_empty() {
+                        "oauth_error".to_owned()
+                    } else {
+                        error_code
+                    },
+                    message,
+                });
+            }
+        }
+    }
+    Err(PollError::Expired { unavailable })
+}
+
+/// Short provider error detail from a JSON body (Python
+/// `_http_response_error_detail`).
+fn http_error_detail_from_value(payload: &Value) -> String {
+    if let Some(error) = payload.get("error")
+        && error.is_object()
+    {
+        let parts: Vec<&str> = ["message", "error_description", "code", "type"]
+            .iter()
+            .filter_map(|k| error.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return parts.join(": ");
+        }
+    }
+    for key in ["error", "detail", "message", "error_description"] {
+        if let Some(s) = payload.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+/// Dashboard-facing Codex start failure text
+/// (`_codex_device_code_start_error`).
+fn codex_start_error_text(status: u16, body_text: &str) -> String {
+    let detail = serde_json::from_str::<Value>(body_text)
+        .map(|v| http_error_detail_from_value(&v))
+        .unwrap_or_else(|_| body_text.trim().chars().take(500).collect());
+    let lower = detail.to_lowercase();
+    let message =
+        if lower.contains("device") && (lower.contains("authori") || lower.contains("enable")) {
+            "OpenAI rejected the device-code login request. Your OpenAI \
+         account may need device-code authorization enabled before Hermes \
+         can start this dashboard login. Enable device-code authorization \
+         in OpenAI, then return here and click Login again."
+        } else {
+            "OpenAI rejected the device-code login request. Please try Login \
+         again from the dashboard after checking your OpenAI account settings."
+        };
+    if detail.is_empty() {
+        format!("{message} (HTTP {status})")
+    } else {
+        format!("{message} (HTTP {status}: {detail})")
+    }
+}
+
+/// Codex step 1 (`_codex_request_user_code`): request a device code;
+/// transport blips retry twice with linear backoff (`_codex_post`).
+async fn codex_request_user_code(client: &reqwest::Client) -> Result<Value, String> {
+    let url = format!("{CODEX_ISSUER}/api/accounts/deviceauth/usercode");
+    let mut attempt: u64 = 1;
+    loop {
+        let sent = client
+            .post(&url)
+            .json(&json!({ "client_id": CODEX_CLIENT_ID }))
+            .send()
+            .await;
+        match sent {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status != 200 {
+                    let text = body_text_capped(resp, 16 * 1024).await;
+                    return Err(codex_start_error_text(status, &text));
+                }
+                let mut data = resp_json_value(resp).await?;
+                let interval = data.get("interval").and_then(json_i64).unwrap_or(5).max(3);
+                data["interval"] = json!(interval);
+                if json_str(&data, "user_code").is_none_or(|s| s.is_empty())
+                    || json_str(&data, "device_auth_id").is_none_or(|s| s.is_empty())
+                {
+                    return Err(
+                        "device-code response missing user_code or device_auth_id".to_owned()
+                    );
+                }
+                return Ok(data);
+            }
+            Err(err) => {
+                if attempt >= 3 {
+                    return Err(err.to_string());
+                }
+                tokio::time::sleep(Duration::from_secs(attempt)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Codex step 3 (`_codex_exchange_tokens`): authorization code →
+/// token pair at the OAuth token URL (form-encoded, blip-retried).
+async fn codex_exchange_tokens(
+    client: &reqwest::Client,
+    authorization_code: &str,
+    code_verifier: &str,
+) -> Result<(String, String), String> {
+    if authorization_code.is_empty() || code_verifier.is_empty() {
+        return Err("device-auth response missing authorization_code/code_verifier".to_owned());
+    }
+    let redirect_uri = format!("{CODEX_ISSUER}/deviceauth/callback");
+    let form: [(&str, &str); 5] = [
+        ("grant_type", "authorization_code"),
+        ("code", authorization_code),
+        ("redirect_uri", &redirect_uri),
+        ("client_id", CODEX_CLIENT_ID),
+        ("code_verifier", code_verifier),
+    ];
+    let mut attempt: u64 = 1;
+    loop {
+        let sent = client.post(CODEX_TOKEN_URL).form(&form).send().await;
+        match sent {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status != 200 {
+                    return Err(format!("token exchange returned {status}"));
+                }
+                let tokens = resp_json_value(resp).await?;
+                let access = json_str(&tokens, "access_token").unwrap_or("").to_owned();
+                if access.is_empty() {
+                    return Err("token exchange did not return access_token".to_owned());
+                }
+                let refresh = json_str(&tokens, "refresh_token").unwrap_or("").to_owned();
+                return Ok((access, refresh));
+            }
+            Err(err) => {
+                if attempt >= 3 {
+                    return Err(err.to_string());
+                }
+                tokio::time::sleep(Duration::from_secs(attempt)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// MiniMax PKCE pair (`_minimax_pkce_pair`): verifier, S256
+/// challenge, anti-CSRF state.
+fn minimax_pkce_pair() -> (String, String, String) {
+    let verifier: String = random_urlsafe(72).chars().take(96).collect();
+    let digest = sha2::Sha256::digest(verifier.as_bytes());
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    (verifier, challenge, random_urlsafe(16))
+}
+
+/// MiniMax expiry resolution (`_minimax_resolve_token_expiry_unix`):
+/// large values are unix-ms epochs, small ones are TTL seconds.
+fn minimax_expiry_unix(expired_in: i64, now_unix: f64) -> f64 {
+    let now_ms = (now_unix * 1000.0) as i64;
+    if expired_in > now_ms / 2 {
+        expired_in as f64 / 1000.0
+    } else {
+        now_unix + expired_in.max(1) as f64
+    }
+}
+
+/// MiniMax poll-error message (`_minimax_poll_token`): the body's
+/// `base_resp.status_msg` when present, else the raw body text.
+fn minimax_error_msg_from_text(text: &str) -> String {
+    if let Ok(payload) = serde_json::from_str::<Value>(text)
+        && let Some(msg) = payload
+            .get("base_resp")
+            .and_then(|b| b.get("status_msg"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    {
+        return msg.trim().to_owned();
+    }
+    text.trim().to_owned()
+}
+
+/// MiniMax step 1 (`_minimax_request_user_code`): form POST with a
+/// PKCE challenge; the echoed state must match.
+async fn minimax_request_user_code(
+    client: &reqwest::Client,
+    portal_base_url: &str,
+    code_challenge: &str,
+    state: &str,
+) -> Result<Value, String> {
+    let request_id = random_hex(16);
+    let form: [(&str, &str); 6] = [
+        ("response_type", "code"),
+        ("client_id", MINIMAX_CLIENT_ID),
+        ("scope", MINIMAX_SCOPE),
+        ("code_challenge", code_challenge),
+        ("code_challenge_method", "S256"),
+        ("state", state),
+    ];
+    let resp = client
+        .post(format!("{portal_base_url}/oauth/code"))
+        .header("x-request-id", request_id)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let reason = resp.status().canonical_reason().unwrap_or("").to_owned();
+    if status != 200 {
+        let body = body_text_capped(resp, 16 * 1024).await;
+        let shown = if body.trim().is_empty() {
+            &reason
+        } else {
+            &body
+        };
+        return Err(format!(
+            "MiniMax OAuth authorization failed: {}",
+            shown.trim()
+        ));
+    }
+    let payload = resp_json_value(resp).await?;
+    for field in ["user_code", "verification_uri", "expired_in"] {
+        if payload.get(field).is_none() {
+            return Err(format!("MiniMax OAuth response missing field: {field}"));
+        }
+    }
+    if json_str(&payload, "state") != Some(state) {
+        return Err("MiniMax OAuth state mismatch (possible CSRF).".to_owned());
+    }
+    Ok(payload)
+}
+
+/// xAI OIDC discovery (`_xai_oauth_discovery`): endpoints must be
+/// present https URLs (host pinning is a documented divergence).
+async fn xai_discovery(client: &reqwest::Client) -> Result<Value, String> {
+    let url = format!("{XAI_ISSUER}/.well-known/openid-configuration");
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("xAI OIDC discovery failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("xAI OIDC discovery returned status {status}."));
+    }
+    let payload = resp_json_value(resp).await?;
+    let authorization = json_str(&payload, "authorization_endpoint")
+        .unwrap_or("")
+        .trim();
+    let token = json_str(&payload, "token_endpoint").unwrap_or("").trim();
+    if authorization.is_empty()
+        || token.is_empty()
+        || !authorization.starts_with("https://")
+        || !token.starts_with("https://")
+    {
+        return Err("xAI OIDC discovery response was missing required endpoints.".to_owned());
+    }
+    Ok(json!({
+        "authorization_endpoint": authorization,
+        "token_endpoint": token,
+    }))
+}
+
+/// xAI step 1 (`_xai_oauth_request_device_code`).
+async fn xai_request_device_code(client: &reqwest::Client) -> Result<Value, String> {
+    let form: [(&str, &str); 2] = [("client_id", XAI_CLIENT_ID), ("scope", XAI_SCOPE)];
+    let resp = client
+        .post(format!("{XAI_ISSUER}/oauth2/device/code"))
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let text = body_text_capped(resp, 16 * 1024).await;
+        let mut msg = format!("xAI device-code request failed (HTTP {status}).");
+        if !text.trim().is_empty() {
+            msg.push_str(&format!(" Response: {}", text.trim()));
+        }
+        return Err(msg);
+    }
+    let payload = resp_json_value(resp).await?;
+    let missing: Vec<&str> = [
+        "device_code",
+        "user_code",
+        "verification_uri",
+        "verification_uri_complete",
+        "expires_in",
+        "interval",
+    ]
+    .into_iter()
+    .filter(|f| payload.get(*f).is_none())
+    .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "xAI device-code response missing fields: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(payload)
+}
+
+/// Nous Portal base URL (operator env override wins, like Python's
+/// `_start_nous_device_code`).
+fn nous_portal_base_url() -> String {
+    let raw = std::env::var("HERMES_PORTAL_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("NOUS_PORTAL_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| NOUS_PORTAL_URL.to_owned());
+    raw.trim().trim_end_matches('/').to_owned()
+}
+
+/// Nous step 1 (`auth_device_flow._request_device_code`).
+async fn nous_request_device_code(
+    client: &reqwest::Client,
+    portal_base_url: &str,
+) -> Result<Value, String> {
+    let form: [(&str, &str); 2] = [("client_id", NOUS_CLIENT_ID), ("scope", NOUS_SCOPE)];
+    let resp = client
+        .post(format!("{portal_base_url}/api/oauth/device/code"))
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let text = body_text_capped(resp, 16 * 1024).await;
+        let mut msg = format!("Nous device code request failed (HTTP {status})");
+        if !text.trim().is_empty() {
+            msg.push_str(&format!(": {}", text.trim()));
+        }
+        return Err(msg);
+    }
+    let payload = resp_json_value(resp).await?;
+    let missing: Vec<&str> = [
+        "device_code",
+        "user_code",
+        "verification_uri",
+        "verification_uri_complete",
+        "expires_in",
+        "interval",
+    ]
+    .into_iter()
+    .filter(|f| payload.get(*f).is_none())
+    .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Device code response missing fields: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(payload)
+}
+
+// ---- device-flow workers (Python `_oauth_poller` bodies) ---------------------
+
+fn finish_session_cancelled(sess: &SessionRef) {
+    sess.lock().expect("oauth session lock").status = "cancelled".to_owned();
+}
+
+fn finish_session_error(sess: &SessionRef, message: String) {
+    let mut s = sess.lock().expect("oauth session lock");
+    if s.cancelled.load(Ordering::SeqCst) {
+        s.status = "cancelled".to_owned();
+    } else {
+        s.status = "error".to_owned();
+        s.error_message = Some(message);
+    }
+}
+
+fn finish_session_expired(sess: &SessionRef, message: &str) {
+    let mut s = sess.lock().expect("oauth session lock");
+    if s.cancelled.load(Ordering::SeqCst) {
+        s.status = "cancelled".to_owned();
+    } else {
+        s.status = "expired".to_owned();
+        s.error_message = Some(message.to_owned());
+    }
+}
+
+/// Save credentials under the session lock so a cancel landing
+/// between check and save wins (Python's atomic saver sections).
+/// Returns false when the session was cancelled instead.
+fn save_unless_cancelled(
+    sess: &SessionRef,
+    home: &Path,
+    save: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> bool {
+    let mut s = sess.lock().expect("oauth session lock");
+    if s.cancelled.load(Ordering::SeqCst) {
+        s.status = "cancelled".to_owned();
+        return false;
+    }
+    match save(home) {
+        Ok(()) => {
+            s.status = "approved".to_owned();
+            true
+        }
+        Err(e) => {
+            s.status = "error".to_owned();
+            s.error_message = Some(e.to_string());
+            false
+        }
+    }
+}
+
+/// Codex worker (`_codex_full_login_worker`): poll deviceauth/token
+/// until authorized (403/404 = not yet), exchange, save.
+async fn codex_worker(
+    sess: SessionRef,
+    device_auth_id: String,
+    user_code: String,
+    interval_s: u64,
+) {
+    let client = match oauth_http_client(15) {
+        Ok(c) => c,
+        Err(e) => {
+            finish_session_error(&sess, e);
+            return;
+        }
+    };
+    let cancelled = sess.lock().expect("oauth session lock").cancelled.clone();
+    let deadline = Instant::now() + Duration::from_secs(CODEX_EXPIRES_IN_S);
+    let token_url = format!("{CODEX_ISSUER}/api/accounts/deviceauth/token");
+    let mut blips = 0u32;
+    let code_resp: Value = loop {
+        if cancelled.load(Ordering::SeqCst) {
+            finish_session_cancelled(&sess);
+            return;
+        }
+        if Instant::now() >= deadline {
+            finish_session_expired(&sess, "Device code expired before approval");
+            return;
+        }
+        if sleep_unless_cancelled(Duration::from_secs(interval_s), &cancelled)
+            .await
+            .is_err()
+        {
+            finish_session_cancelled(&sess);
+            return;
+        }
+        let sent = client
+            .post(&token_url)
+            .json(&json!({
+                "device_auth_id": device_auth_id,
+                "user_code": user_code,
+            }))
+            .send()
+            .await;
+        match sent {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status == 200 {
+                    match resp_json_value(resp).await {
+                        Ok(v) => break v,
+                        Err(e) => {
+                            finish_session_error(&sess, e);
+                            return;
+                        }
+                    }
+                } else if status == 403 || status == 404 {
+                    blips = 0;
+                    continue;
+                } else {
+                    finish_session_error(&sess, format!("deviceauth/token poll returned {status}"));
+                    return;
+                }
+            }
+            Err(e) => {
+                blips += 1;
+                if blips >= 6 {
+                    finish_session_error(
+                        &sess,
+                        format!(
+                            "deviceauth/token poll failed after {blips} consecutive transport errors: {e}"
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    let authorization_code = json_str(&code_resp, "authorization_code").unwrap_or("");
+    let code_verifier = json_str(&code_resp, "code_verifier").unwrap_or("");
+    match codex_exchange_tokens(&client, authorization_code, code_verifier).await {
+        Ok((access, refresh)) => {
+            let home = sess.lock().expect("oauth session lock").home.clone();
+            save_unless_cancelled(&sess, &home, |home| {
+                save_codex_tokens(home, &access, &refresh)
+            });
+        }
+        Err(e) => finish_session_error(&sess, e),
+    }
+}
+
+/// MiniMax worker (`_minimax_poller`): poll `/oauth/token` until the
+/// payload reports success, then persist the CLI-identical state.
+async fn minimax_worker(
+    sess: SessionRef,
+    home: PathBuf,
+    portal_base_url: String,
+    user_code: String,
+    code_verifier: String,
+    expired_in_raw: i64,
+    interval_ms: Option<i64>,
+) {
+    let client = match oauth_http_client(15) {
+        Ok(c) => c,
+        Err(e) => {
+            finish_session_error(&sess, e);
+            return;
+        }
+    };
+    let cancelled = sess.lock().expect("oauth session lock").cancelled.clone();
+    let deadline_unix = minimax_expiry_unix(expired_in_raw, now_unix_f64());
+    let interval =
+        Duration::from_secs_f64(((interval_ms.unwrap_or(2000) as f64) / 1000.0).max(2.0));
+    let form: [(&str, &str); 4] = [
+        ("grant_type", MINIMAX_GRANT_TYPE),
+        ("client_id", MINIMAX_CLIENT_ID),
+        ("user_code", &user_code),
+        ("code_verifier", &code_verifier),
+    ];
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            finish_session_cancelled(&sess);
+            return;
+        }
+        if now_unix_f64() >= deadline_unix {
+            finish_session_error(
+                &sess,
+                "MiniMax OAuth timed out before authorization completed.".to_owned(),
+            );
+            return;
+        }
+        let sent = client
+            .post(format!("{portal_base_url}/oauth/token"))
+            .form(&form)
+            .send()
+            .await;
+        let resp = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                finish_session_error(&sess, e.to_string());
+                return;
+            }
+        };
+        let status = resp.status().as_u16();
+        let text = body_text_capped(resp, 16 * 1024).await;
+        if status != 200 {
+            let msg = minimax_error_msg_from_text(&text);
+            finish_session_error(
+                &sess,
+                format!(
+                    "MiniMax OAuth error: {}",
+                    if msg.is_empty() { "unknown" } else { &msg }
+                ),
+            );
+            return;
+        }
+        let payload: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        match payload.get("status").and_then(Value::as_str) {
+            Some("error") => {
+                finish_session_error(
+                    &sess,
+                    "MiniMax OAuth reported an error. Please try again later.".to_owned(),
+                );
+                return;
+            }
+            Some("success") => {
+                let access = json_str(&payload, "access_token").unwrap_or("");
+                let refresh = json_str(&payload, "refresh_token").unwrap_or("");
+                let token_expired_in = payload.get("expired_in").and_then(json_i64);
+                if access.is_empty() || refresh.is_empty() || token_expired_in.is_none() {
+                    finish_session_error(
+                        &sess,
+                        "MiniMax OAuth success payload missing required token fields.".to_owned(),
+                    );
+                    return;
+                }
+                let now = now_unix_f64();
+                let expires_at_unix = minimax_expiry_unix(token_expired_in.unwrap(), now);
+                let state = json!({
+                    "provider": "minimax-oauth",
+                    "region": "global",
+                    "portal_base_url": portal_base_url,
+                    "inference_base_url": MINIMAX_GLOBAL_INFERENCE,
+                    "client_id": MINIMAX_CLIENT_ID,
+                    "scope": MINIMAX_SCOPE,
+                    "token_type": json_str(&payload, "token_type").unwrap_or("Bearer"),
+                    "access_token": access,
+                    "refresh_token": refresh,
+                    "resource_url": payload.get("resource_url").cloned().unwrap_or(Value::Null),
+                    "obtained_at": iso_at(now),
+                    "expires_at": iso_at(expires_at_unix),
+                    "expires_in": (expires_at_unix - now).max(0.0) as i64,
+                });
+                save_unless_cancelled(&sess, &home, |home| {
+                    save_provider_state_file(home, "minimax-oauth", state, true)
+                });
+                return;
+            }
+            _ => {
+                if sleep_unless_cancelled(interval, &cancelled).await.is_err() {
+                    finish_session_cancelled(&sess);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// xAI worker (`_xai_device_poller`): generic RFC 8628 poll against
+/// the discovered token endpoint, then persist the token set.
+#[allow(clippy::too_many_arguments)]
+async fn xai_worker(
+    sess: SessionRef,
+    home: PathBuf,
+    token_endpoint: String,
+    discovery: Value,
+    device_code: String,
+    expires_in_s: u64,
+    interval_s: u64,
+) {
+    let client = match oauth_http_client(20) {
+        Ok(c) => c,
+        Err(e) => {
+            finish_session_error(&sess, e);
+            return;
+        }
+    };
+    let cancelled = sess.lock().expect("oauth session lock").cancelled.clone();
+    let form: [(&str, &str); 3] = [
+        ("grant_type", DEVICE_CODE_GRANT_TYPE),
+        ("client_id", XAI_CLIENT_ID),
+        ("device_code", &device_code),
+    ];
+    let polled = poll_device_token_generic(
+        &client,
+        &token_endpoint,
+        &form,
+        expires_in_s,
+        interval_s,
+        &cancelled,
+        "xAI device-code token polling returned a non-JSON error response.",
+        "xAI device-code token polling failed: ",
+    )
+    .await;
+    match polled {
+        Ok(payload) => {
+            let access = json_str(&payload, "access_token")
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let refresh = json_str(&payload, "refresh_token")
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if access.is_empty() || refresh.is_empty() {
+                finish_session_error(
+                    &sess,
+                    "xAI device-code token response was missing required tokens.".to_owned(),
+                );
+                return;
+            }
+            let token_type = json_str(&payload, "token_type")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Bearer")
+                .to_owned();
+            let tokens = json!({
+                "access_token": access,
+                "refresh_token": refresh,
+                "id_token": json_str(&payload, "id_token").unwrap_or(""),
+                "expires_in": payload.get("expires_in").cloned().unwrap_or(Value::Null),
+                "token_type": token_type,
+            });
+            save_unless_cancelled(&sess, &home, |home| {
+                save_xai_tokens(home, tokens, discovery.clone())
+            });
+        }
+        Err(PollError::Cancelled) => finish_session_cancelled(&sess),
+        Err(PollError::Expired { .. }) => finish_session_error(
+            &sess,
+            "Timed out waiting for xAI device authorization.".to_owned(),
+        ),
+        Err(PollError::Failed { message, .. }) => finish_session_error(&sess, message),
+    }
+}
+
+/// Enriched Nous timeout copy (`_nous_device_auth_timeout_message`).
+fn nous_timeout_message(portal_base_url: &str) -> String {
+    format!(
+        "Timed out waiting for device authorization.\n  \
+         Portal sign-in is required before the device code can be approved.\n  \
+         If the browser showed a CAPTCHA / 'You did not pass CAPTCHA' error,\n  \
+         finish signing in at the Portal in a normal browser tab, then retry:\n    \
+         hermes portal\n  Portal login: {portal_base_url}/login"
+    )
+}
+
+/// Record a Nous failure onto the session (Python's `Failed`
+/// sign-in state: error status, reason, retryable fields).
+fn finish_nous_failed(sess: &SessionRef, reason: &str, message: String) {
+    let mut s = sess.lock().expect("oauth session lock");
+    if s.cancelled.load(Ordering::SeqCst) {
+        s.status = "cancelled".to_owned();
+        return;
+    }
+    s.status = "error".to_owned();
+    s.reason = Some(reason.to_owned());
+    s.error_message = Some(message);
+    s.retryable = Some(Value::Bool(false));
+    s.retry_after = Some(json!(0));
+}
+
+/// Nous worker (`anon_sign_in.run_sign_in` dashboard leg): generic
+/// poll, then persist the account state built from the token
+/// response. Python additionally refresh-enriches the state,
+/// drains any free-tier guest handoff, and settles the config's
+/// default model; those legs are documented divergences here.
+#[allow(clippy::too_many_arguments)]
+async fn nous_worker(
+    sess: SessionRef,
+    home: PathBuf,
+    portal_base_url: String,
+    device_code: String,
+    expires_in_s: u64,
+    interval_s: u64,
+) {
+    let client = match oauth_http_client(15) {
+        Ok(c) => c,
+        Err(e) => {
+            finish_session_error(&sess, e);
+            return;
+        }
+    };
+    let cancelled = sess.lock().expect("oauth session lock").cancelled.clone();
+    let form: [(&str, &str); 3] = [
+        ("grant_type", DEVICE_CODE_GRANT_TYPE),
+        ("client_id", NOUS_CLIENT_ID),
+        ("device_code", &device_code),
+    ];
+    // Python caps the Nous poll interval at 1s (`_poll_for_token`).
+    let polled = poll_device_token_generic(
+        &client,
+        &format!("{portal_base_url}/api/oauth/token"),
+        &form,
+        expires_in_s,
+        interval_s.min(1),
+        &cancelled,
+        "Token endpoint returned a non-JSON error response",
+        "",
+    )
+    .await;
+    let payload = match polled {
+        Ok(p) => p,
+        Err(PollError::Cancelled) => {
+            finish_session_cancelled(&sess);
+            return;
+        }
+        Err(PollError::Expired { unavailable }) => {
+            let mut s = sess.lock().expect("oauth session lock");
+            if s.cancelled.load(Ordering::SeqCst) {
+                s.status = "cancelled".to_owned();
+            } else if unavailable > 0 {
+                s.status = "error".to_owned();
+                s.reason = Some("failed".to_owned());
+                s.error_message = Some(format!("token endpoint answered HTTP {unavailable}"));
+                s.retryable = Some(Value::Bool(false));
+                s.retry_after = Some(json!(0));
+            } else {
+                s.status = "error".to_owned();
+                s.reason = Some("timeout".to_owned());
+                s.error_message = Some(nous_timeout_message(&portal_base_url));
+            }
+            return;
+        }
+        Err(PollError::Failed { reason, message }) => {
+            finish_nous_failed(&sess, &reason, message);
+            return;
+        }
+    };
+    let access = json_str(&payload, "access_token").unwrap_or("");
+    if access.is_empty() {
+        finish_nous_failed(
+            &sess,
+            "failed",
+            "Token response did not include access_token".to_owned(),
+        );
+        return;
+    }
+    let now = now_unix_f64();
+    let ttl = payload.get("expires_in").and_then(json_i64).unwrap_or(0);
+    // Simplified allowlist (Python validates against known Nous
+    // hosts): accept an https inference URL from the token response,
+    // else the registry default.
+    let inference_url = json_str(&payload, "inference_base_url")
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") && u.len() > "https://".len())
+        .map(|u| u.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| NOUS_INFERENCE_URL.to_owned());
+    let refresh_expires_at = payload
+        .get("refresh_token_expires_in")
+        .and_then(json_i64)
+        .filter(|ttl| *ttl > 0)
+        .map(|ttl| Value::String(iso_at(now + ttl as f64)))
+        .unwrap_or(Value::Null);
+    let state = json!({
+        "portal_base_url": portal_base_url,
+        "inference_base_url": inference_url,
+        "client_id": NOUS_CLIENT_ID,
+        "scope": json_str(&payload, "scope").unwrap_or(NOUS_SCOPE),
+        "token_type": json_str(&payload, "token_type").unwrap_or("Bearer"),
+        "access_token": access,
+        "refresh_token": payload.get("refresh_token").cloned().unwrap_or(Value::Null),
+        "obtained_at": iso_at(now),
+        "expires_at": iso_at(now + ttl as f64),
+        "expires_in": ttl,
+        "grant_obtained_at": iso_at(now),
+        "refresh_expires_at": refresh_expires_at,
+        "tls": { "insecure": false, "ca_bundle": null },
+        "agent_key": null,
+        "agent_key_id": null,
+        "agent_key_expires_at": null,
+        "agent_key_expires_in": null,
+        "agent_key_reused": null,
+        "agent_key_obtained_at": null,
+        "auth_method": "oauth_device_code",
+    });
+    if save_unless_cancelled(&sess, &home, |home| {
+        save_provider_state_file(home, "nous", state, true)
+    }) {
+        let mut s = sess.lock().expect("oauth session lock");
+        s.handoff = Some(json!([]));
+    }
+}
+
+// ---- login handlers (`web_routers/oauth.py:754-1005`) ------------------------
+
+fn profile_home_or_response(
+    state: &DashboardState,
+    raw_profile: Option<&str>,
+) -> Result<PathBuf, Response> {
+    profile_home(state, raw_profile)
+}
+
+/// `POST /api/providers/oauth/{provider_id}/start` — begin a
+/// device-code login; the worker polls and saves credentials.
+pub async fn start_oauth_login(
+    State(state): State<DashboardState>,
+    AxumPath(provider_id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home_or_response(&state, query.profile.as_deref()) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    gc_oauth_sessions();
+    let profile_name = normalized_profile_name(query.profile.as_deref());
+    let catalog = full_catalog();
+    let Some(card) = catalog.iter().find(|c| c.id == provider_id) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unknown_provider",
+            format!("Unknown provider {provider_id}"),
+        );
+    };
+    if card.flow == "external" {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "external_flow",
+            format!(
+                "{provider_id} uses an external CLI; run `{}` manually",
+                card.cli_command
+            ),
+        );
+    }
+    if card.flow != "device_code" {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_flow",
+            "Unsupported flow".to_owned(),
+        );
+    }
+    match provider_id.as_str() {
+        "openai-codex" => start_codex(profile_name, home).await,
+        "minimax-oauth" => start_minimax(profile_name, home).await,
+        "xai-oauth" => start_xai(profile_name, home).await,
+        "nous" => start_nous(profile_name, home).await,
+        other => oauth_error(
+            StatusCode::BAD_REQUEST,
+            "device_code_unsupported",
+            format!("Provider {other} does not support device-code flow"),
+        ),
+    }
+}
+
+async fn start_codex(profile_name: Option<String>, home: PathBuf) -> Response {
+    let client = match oauth_http_client(15) {
+        Ok(c) => c,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    let device = match codex_request_user_code(&client).await {
+        Ok(d) => d,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    let user_code = json_str(&device, "user_code").unwrap_or("").to_owned();
+    let device_auth_id = json_str(&device, "device_auth_id").unwrap_or("").to_owned();
+    let interval = device
+        .get("interval")
+        .and_then(json_i64)
+        .unwrap_or(5)
+        .max(3) as u64;
+    let expires_at = now_unix_f64() + CODEX_EXPIRES_IN_S as f64;
+    let (session_id, sess) = register_session("openai-codex", profile_name, home, Some(expires_at));
+    tokio::spawn(codex_worker(
+        sess,
+        device_auth_id,
+        user_code.clone(),
+        interval,
+    ));
+    Json(json!({
+        "session_id": session_id,
+        "flow": "device_code",
+        "user_code": user_code,
+        "verification_url": format!("{CODEX_ISSUER}/codex/device"),
+        "expires_in": CODEX_EXPIRES_IN_S,
+        "poll_interval": interval,
+    }))
+    .into_response()
+}
+
+async fn start_minimax(profile_name: Option<String>, home: PathBuf) -> Response {
+    let portal_base_url = std::env::var("MINIMAX_PORTAL_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| MINIMAX_GLOBAL_BASE.to_owned())
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    let (verifier, challenge, state_nonce) = minimax_pkce_pair();
+    let client = match oauth_http_client(15) {
+        Ok(c) => c,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    let device = match minimax_request_user_code(
+        &client,
+        &portal_base_url,
+        &challenge,
+        &state_nonce,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    let user_code = json_str(&device, "user_code").unwrap_or("").to_owned();
+    let verification_url = json_str(&device, "verification_uri")
+        .unwrap_or("")
+        .to_owned();
+    let expired_in_raw = device.get("expired_in").and_then(json_i64).unwrap_or(0);
+    let interval_ms = device.get("interval").and_then(json_i64);
+    let now = now_unix_f64();
+    // Router heuristic (`oauth.py:508`): >1e12 reads as unix-ms.
+    let (expires_at, expires_in_s) = if expired_in_raw > 1_000_000_000_000 {
+        let ts = expired_in_raw as f64 / 1000.0;
+        (ts, (ts - now).max(0.0) as u64)
+    } else {
+        (now + expired_in_raw as f64, expired_in_raw.max(0) as u64)
+    };
+    let poll_interval = (interval_ms.filter(|v| *v > 0).unwrap_or(2000) / 1000).max(2);
+    let (session_id, sess) = register_session(
+        "minimax-oauth",
+        profile_name,
+        home.clone(),
+        Some(expires_at),
+    );
+    tokio::spawn(minimax_worker(
+        sess,
+        home,
+        portal_base_url,
+        user_code.clone(),
+        verifier,
+        expired_in_raw,
+        interval_ms,
+    ));
+    Json(json!({
+        "session_id": session_id,
+        "flow": "device_code",
+        "user_code": user_code,
+        "verification_url": verification_url,
+        "expires_in": expires_in_s,
+        "poll_interval": poll_interval,
+    }))
+    .into_response()
+}
+
+async fn start_xai(profile_name: Option<String>, home: PathBuf) -> Response {
+    let client = match oauth_http_client(20) {
+        Ok(c) => c,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    let discovery = match xai_discovery(&client).await {
+        Ok(d) => d,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    let device = match xai_request_device_code(&client).await {
+        Ok(d) => d,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    let token_endpoint = json_str(&discovery, "token_endpoint")
+        .unwrap_or("")
+        .to_owned();
+    let device_code = json_str(&device, "device_code").unwrap_or("").to_owned();
+    let user_code = json_str(&device, "user_code").unwrap_or("").to_owned();
+    let verification_url = json_str(&device, "verification_uri_complete")
+        .filter(|s| !s.is_empty())
+        .or_else(|| json_str(&device, "verification_uri"))
+        .unwrap_or("")
+        .to_owned();
+    let expires_in_s = device
+        .get("expires_in")
+        .and_then(json_i64)
+        .unwrap_or(0)
+        .max(0) as u64;
+    let interval_s = device
+        .get("interval")
+        .and_then(json_i64)
+        .unwrap_or(5)
+        .max(1) as u64;
+    let expires_at = now_unix_f64() + expires_in_s as f64;
+    let (session_id, sess) =
+        register_session("xai-oauth", profile_name, home.clone(), Some(expires_at));
+    tokio::spawn(xai_worker(
+        sess,
+        home,
+        token_endpoint,
+        discovery,
+        device_code,
+        expires_in_s,
+        interval_s,
+    ));
+    Json(json!({
+        "session_id": session_id,
+        "flow": "device_code",
+        "user_code": user_code,
+        "verification_url": verification_url,
+        "expires_in": expires_in_s,
+        "poll_interval": interval_s,
+    }))
+    .into_response()
+}
+
+async fn start_nous(profile_name: Option<String>, home: PathBuf) -> Response {
+    let portal_base_url = nous_portal_base_url();
+    let client = match oauth_http_client(15) {
+        Ok(c) => c,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    let device = match nous_request_device_code(&client, &portal_base_url).await {
+        Ok(d) => d,
+        Err(e) => return oauth_error(StatusCode::BAD_REQUEST, "api_error", e),
+    };
+    let device_code = json_str(&device, "device_code").unwrap_or("").to_owned();
+    let user_code = json_str(&device, "user_code").unwrap_or("").to_owned();
+    let verification_url = json_str(&device, "verification_uri_complete")
+        .filter(|s| !s.is_empty())
+        .or_else(|| json_str(&device, "verification_uri"))
+        .unwrap_or("")
+        .to_owned();
+    let expires_in_s = device
+        .get("expires_in")
+        .and_then(json_i64)
+        .unwrap_or(0)
+        .max(0) as u64;
+    let interval_s = device
+        .get("interval")
+        .and_then(json_i64)
+        .unwrap_or(5)
+        .max(1) as u64;
+    let expires_at = now_unix_f64() + expires_in_s as f64;
+    let (session_id, sess) = register_session("nous", profile_name, home.clone(), Some(expires_at));
+    tokio::spawn(nous_worker(
+        sess,
+        home,
+        portal_base_url,
+        device_code,
+        expires_in_s,
+        interval_s,
+    ));
+    Json(json!({
+        "session_id": session_id,
+        "flow": "device_code",
+        "user_code": user_code,
+        "verification_url": verification_url,
+        "expires_in": expires_in_s,
+        "poll_interval": interval_s,
+    }))
+    .into_response()
+}
+
+/// `POST /api/providers/oauth/{provider_id}/submit` — PKCE code
+/// submission. No indexed provider carries a PKCE flow in this port,
+/// so this is Python's `submit not supported` rejection for every
+/// provider (after profile validation, as in Python).
+pub async fn submit_oauth_code(
+    State(state): State<DashboardState>,
+    AxumPath(provider_id): AxumPath<String>,
+    uri: Uri,
+    Json(_body): Json<Value>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    if let Err(e) = profile_home_or_response(&state, query.profile.as_deref()) {
+        return e;
+    }
+    oauth_error(
+        StatusCode::BAD_REQUEST,
+        "submit_not_supported",
+        format!("submit not supported for {provider_id}"),
+    )
+}
+
+/// `?wait=` long-poll seconds, capped at 25 like Python.
+fn parse_wait_seconds(query: Option<&str>) -> f64 {
+    let Some(q) = query else { return 0.0 };
+    for part in q.split('&') {
+        if let Some(v) = part.strip_prefix("wait=") {
+            return v.parse::<f64>().map(|w| w.clamp(0.0, 25.0)).unwrap_or(0.0);
+        }
+    }
+    0.0
+}
+
+/// `GET /api/providers/oauth/{provider_id}/poll/{session_id}` —
+/// session status; `?wait=` long-polls until the session settles.
+pub async fn poll_oauth_session(
+    State(_state): State<DashboardState>,
+    AxumPath((provider_id, session_id)): AxumPath<(String, String)>,
+    uri: Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let requested = normalized_profile_name(query.profile.as_deref());
+    let Some(sess) = find_session(&session_id) else {
+        return oauth_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Session not found or expired".to_owned(),
+        );
+    };
+    {
+        let s = sess.lock().expect("oauth session lock");
+        if s.provider != provider_id {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "provider_mismatch",
+                "Provider mismatch for session".to_owned(),
+            );
+        }
+        if s.profile_name != requested {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "profile_mismatch",
+                "OAuth session profile mismatch".to_owned(),
+            );
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(parse_wait_seconds(uri.query()));
+    loop {
+        let status = sess.lock().expect("oauth session lock").status.clone();
+        if status != "pending" || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let s = sess.lock().expect("oauth session lock");
+    Json(json!({
+        "session_id": session_id,
+        "status": s.status,
+        "error_message": s.error_message,
+        "expires_at": s.expires_at,
+        "reason": s.reason,
+        "account_email": s.account_email,
+        "model": s.model,
+        "handoff": s.handoff,
+        "handoff_status": s.handoff_status,
+        "retryable": s.retryable,
+        "retry_after": s.retry_after,
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/providers/oauth/sessions/{session_id}` — cancel a
+/// pending login; the worker observes the flag and stops.
+pub async fn cancel_oauth_session(
+    State(_state): State<DashboardState>,
+    AxumPath(session_id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let requested = normalized_profile_name(query.profile.as_deref());
+    let Some(sess) = find_session(&session_id) else {
+        return Json(json!({ "ok": false, "message": "session not found" })).into_response();
+    };
+    {
+        let s = sess.lock().expect("oauth session lock");
+        if s.profile_name != requested {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "profile_mismatch",
+                "OAuth session profile mismatch".to_owned(),
+            );
+        }
+        s.cancelled.store(true, Ordering::SeqCst);
+    }
+    oauth_sessions()
+        .lock()
+        .expect("oauth sessions lock")
+        .remove(&session_id);
+    Json(json!({ "ok": true, "session_id": session_id })).into_response()
+}
+
+/// `DELETE /api/providers/oauth/{provider_id}` — disconnect:
+/// refuse non-disconnectable cards (Python's hint guard), clear
+/// Anthropic's own files, else clear the auth-store entry.
+pub async fn disconnect_oauth_provider(
+    State(state): State<DashboardState>,
+    AxumPath(provider_id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home_or_response(&state, query.profile.as_deref()) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let catalog = full_catalog();
+    let Some(card) = catalog.iter().find(|c| c.id == provider_id) else {
+        let mut ids: Vec<&str> = catalog.iter().map(|c| c.id.as_str()).collect();
+        ids.sort_unstable();
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unknown_provider",
+            format!(
+                "Unknown provider: {provider_id}. Available: {}",
+                ids.join(", ")
+            ),
+        );
+    };
+    let env = merged_env(&home);
+    let auth_json = read_json_file(&home.join("auth.json"));
+    let home_dir = user_home();
+    let inputs = StatusInputs {
+        home: &home,
+        auth_json: auth_json.as_ref(),
+        env: &env,
+        user_home: home_dir.as_deref(),
+        now_ms: now_unix_ms(),
+    };
+    let status = provider_status(&inputs, card);
+    if let Some(hint) = disconnect_hint(card, &status) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "not_disconnectable",
+            format!(
+                "{} cannot be disconnected automatically. {}",
+                card.name, hint
+            ),
+        );
+    }
+    let cleared = if provider_id == "anthropic" {
+        clear_anthropic_auth(&home)
+    } else {
+        clear_provider_auth(&home, &provider_id)
+    };
+    match cleared {
+        Ok(true) => Json(json!({ "ok": true, "provider": provider_id })).into_response(),
+        Ok(false) => oauth_error(
+            StatusCode::CONFLICT,
+            "not_connected",
+            format!("No stored credentials were removed for {}.", card.name),
+        ),
+        Err(_) => oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "api_error",
+            format!("Failed to remove stored credentials for {}.", card.name),
+        ),
+    }
+}
+
 /// OAuth provider routes (`/api/providers/oauth`).
 pub fn routes() -> Router<DashboardState> {
-    Router::new().route("/api/providers/oauth", get(list_oauth_providers))
+    Router::new()
+        .route("/api/providers/oauth", get(list_oauth_providers))
+        .route(
+            "/api/providers/oauth/sessions/{session_id}",
+            delete(cancel_oauth_session),
+        )
+        .route(
+            "/api/providers/oauth/{provider_id}",
+            delete(disconnect_oauth_provider),
+        )
+        .route(
+            "/api/providers/oauth/{provider_id}/start",
+            post(start_oauth_login),
+        )
+        .route(
+            "/api/providers/oauth/{provider_id}/submit",
+            post(submit_oauth_code),
+        )
+        .route(
+            "/api/providers/oauth/{provider_id}/poll/{session_id}",
+            get(poll_oauth_session),
+        )
 }
 
 #[cfg(test)]
@@ -1165,5 +3147,326 @@ mod tests {
         for secret in ["pkce-fixture-secret-xyz789", "claude-fixture-secret-000111"] {
             assert!(!serialized.contains(secret), "secret leaked: {serialized}");
         }
+    }
+
+    #[tokio::test]
+    async fn start_unknown_and_external_providers_are_honest_400s() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let resp = start_oauth_login(
+            State(state.clone()),
+            AxumPath("bogus-provider".to_owned()),
+            uri("/api/providers/oauth/bogus-provider/start"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert_eq!(body["detail"], "Unknown provider bogus-provider");
+
+        let resp = start_oauth_login(
+            State(state),
+            AxumPath("anthropic".to_owned()),
+            uri("/api/providers/oauth/anthropic/start?profile=default"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["detail"],
+            "anthropic uses an external CLI; run `hermes auth add anthropic` manually"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_answers_not_supported_for_every_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let resp = submit_oauth_code(
+            State(state),
+            AxumPath("openai-codex".to_owned()),
+            uri("/api/providers/oauth/openai-codex/submit?profile=default"),
+            Json(json!({ "session_id": "x", "code": "y" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert_eq!(body["detail"], "submit not supported for openai-codex");
+    }
+
+    #[tokio::test]
+    async fn poll_and_cancel_session_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        // Missing session: poll 404s, cancel reports not found.
+        let resp = poll_oauth_session(
+            State(state.clone()),
+            AxumPath(("openai-codex".to_owned(), "missing".to_owned())),
+            uri("/api/providers/oauth/openai-codex/poll/missing"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let (sid, _sess) = register_session(
+            "openai-codex",
+            Some("worker".to_owned()),
+            dir.path().to_path_buf(),
+            None,
+        );
+        // Provider mismatch.
+        let resp = poll_oauth_session(
+            State(state.clone()),
+            AxumPath(("nous".to_owned(), sid.clone())),
+            uri(&format!(
+                "/api/providers/oauth/nous/poll/{sid}?profile=worker"
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // Profile mismatch (session is worker-scoped).
+        let resp = poll_oauth_session(
+            State(state.clone()),
+            AxumPath(("openai-codex".to_owned(), sid.clone())),
+            uri(&format!("/api/providers/oauth/openai-codex/poll/{sid}")),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // Matching poll: pending with the full field set.
+        let resp = poll_oauth_session(
+            State(state.clone()),
+            AxumPath(("openai-codex".to_owned(), sid.clone())),
+            uri(&format!(
+                "/api/providers/oauth/openai-codex/poll/{sid}?profile=worker"
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["status"], "pending");
+        assert_eq!(body["session_id"], sid);
+        assert!(body["error_message"].is_null());
+        assert!(body["expires_at"].is_null());
+
+        // Cancel: ok once, then the session is gone for poll.
+        let resp = cancel_oauth_session(
+            State(state.clone()),
+            AxumPath(sid.clone()),
+            uri(&format!(
+                "/api/providers/oauth/sessions/{sid}?profile=worker"
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["ok"], true);
+        let resp = poll_oauth_session(
+            State(state.clone()),
+            AxumPath(("openai-codex".to_owned(), sid.clone())),
+            uri(&format!(
+                "/api/providers/oauth/openai-codex/poll/{sid}?profile=worker"
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = cancel_oauth_session(
+            State(state),
+            AxumPath(sid.clone()),
+            uri(&format!(
+                "/api/providers/oauth/sessions/{sid}?profile=worker"
+            )),
+        )
+        .await;
+        let body = body_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["message"], "session not found");
+    }
+
+    fn write_auth_store(home: &Path, store: Value) {
+        std::fs::write(home.join("auth.json"), store.to_string()).expect("write auth.json");
+    }
+
+    #[tokio::test]
+    async fn disconnect_codex_clears_store_and_external_cards_refuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        write_auth_store(
+            dir.path(),
+            json!({
+                "version": 1,
+                "active_provider": "openai-codex",
+                "providers": {
+                    "openai-codex": {
+                        "tokens": { "access_token": "a", "refresh_token": "r" },
+                        "auth_mode": "chatgpt"
+                    }
+                },
+                "credential_pool": { "openai-codex": [{ "source": "device_code" }] }
+            }),
+        );
+        let resp = disconnect_oauth_provider(
+            State(state.clone()),
+            AxumPath("openai-codex".to_owned()),
+            uri("/api/providers/oauth/openai-codex?profile=default"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["provider"], "openai-codex");
+        let store = load_auth_store(dir.path());
+        assert!(store["providers"].get("openai-codex").is_none());
+        assert!(store["credential_pool"].get("openai-codex").is_none());
+        assert!(store["active_provider"].is_null());
+
+        // Nothing left to clear: honest 409.
+        let resp = disconnect_oauth_provider(
+            State(state.clone()),
+            AxumPath("openai-codex".to_owned()),
+            uri("/api/providers/oauth/openai-codex?profile=default"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Unknown provider lists the catalog.
+        let resp = disconnect_oauth_provider(
+            State(state.clone()),
+            AxumPath("bogus".to_owned()),
+            uri("/api/providers/oauth/bogus?profile=default"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("Available:") && d.contains("openai-codex")),
+            "{body}"
+        );
+
+        // External qwen card: hint guard refuses automatic disconnect.
+        let resp = disconnect_oauth_provider(
+            State(state),
+            AxumPath("qwen-oauth".to_owned()),
+            uri("/api/providers/oauth/qwen-oauth?profile=default"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("cannot be disconnected automatically")),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_anthropic_removes_only_hermes_minted_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        std::fs::write(
+            dir.path().join(".anthropic_oauth.json"),
+            json!({ "accessToken": "pkce-fixture", "refreshToken": "r" }).to_string(),
+        )
+        .expect("write pkce fixture");
+        write_auth_store(
+            dir.path(),
+            json!({
+                "version": 1,
+                "providers": { "anthropic": { "api_key": "k" } },
+                "credential_pool": { "anthropic": [
+                    { "id": "minted", "auth_type": "oauth", "source": "device_code" },
+                    { "id": "keyrow", "auth_type": "api_key", "source": "manual:api_key" }
+                ] }
+            }),
+        );
+        let resp = disconnect_oauth_provider(
+            State(state),
+            AxumPath("anthropic".to_owned()),
+            uri("/api/providers/oauth/anthropic?profile=default"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!dir.path().join(".anthropic_oauth.json").exists());
+        let store = load_auth_store(dir.path());
+        let pool = store["credential_pool"]["anthropic"]
+            .as_array()
+            .expect("pool kept");
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0]["id"], "keyrow");
+        // Pool rows remain, so the provider entry stays (Python rule).
+        assert!(store["providers"].get("anthropic").is_some());
+    }
+
+    #[test]
+    fn save_codex_tokens_syncs_pool_by_alias_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_auth_store(
+            dir.path(),
+            json!({
+                "version": 1,
+                "providers": { "openai-codex": {
+                    "tokens": { "access_token": "OLD", "refresh_token": "R0" }
+                } },
+                "credential_pool": { "openai-codex": [
+                    { "source": "device_code", "access_token": "OLD", "last_status": "dead" },
+                    { "source": "manual:device_code", "access_token": "OLD" },
+                    { "source": "manual:device_code", "access_token": "OTHER" },
+                    { "source": "manual:api_key", "access_token": "KEY" }
+                ] }
+            }),
+        );
+        save_codex_tokens(dir.path(), "NEW", "R1").expect("save codex tokens");
+        let store = load_auth_store(dir.path());
+        let state = &store["providers"]["openai-codex"];
+        assert_eq!(state["tokens"]["access_token"], "NEW");
+        assert_eq!(state["tokens"]["refresh_token"], "R1");
+        assert_eq!(state["auth_mode"], "chatgpt");
+        assert!(state.get("last_refresh").and_then(Value::as_str).is_some());
+        assert_eq!(store["active_provider"], "openai-codex");
+        let pool = store["credential_pool"]["openai-codex"]
+            .as_array()
+            .expect("pool");
+        assert_eq!(pool[0]["access_token"], "NEW");
+        assert!(pool[0]["last_status"].is_null(), "status fields reset");
+        assert_eq!(pool[1]["access_token"], "NEW", "legacy alias follows");
+        assert_eq!(pool[2]["access_token"], "OTHER", "independent account kept");
+        assert_eq!(pool[3]["access_token"], "KEY", "api-key row kept");
+    }
+
+    #[test]
+    fn codex_and_xai_status_read_nested_token_dicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth = json!({
+            "providers": {
+                "openai-codex": {
+                    "tokens": { "access_token": "codex-fixture-secret-111222", "refresh_token": "r" },
+                    "auth_mode": "chatgpt",
+                    "last_refresh": "2026-01-01T00:00:00Z"
+                },
+                "xai-oauth": {
+                    "tokens": { "access_token": "xai-fixture-secret-333444" },
+                    "last_refresh": "2026-01-02T00:00:00Z"
+                }
+            }
+        });
+        let mut inputs = empty_inputs(dir.path());
+        inputs.auth_json = Some(&auth);
+        let providers = build_providers(&inputs);
+        let codex = &find(&providers, "openai-codex")["status"];
+        assert_eq!(codex["logged_in"], true);
+        assert_eq!(codex["token_preview"], "…111222");
+        assert_eq!(codex["last_refresh"], "2026-01-01T00:00:00Z");
+        assert_eq!(codex["has_refresh_token"], true);
+        let xai = &find(&providers, "xai-oauth")["status"];
+        assert_eq!(xai["logged_in"], true);
+        assert_eq!(xai["token_preview"], "…333444");
+    }
+
+    #[test]
+    fn minimax_expiry_resolution_covers_ttl_and_epoch_ms() {
+        let now = 1_800_000_000.0;
+        assert_eq!(minimax_expiry_unix(3600, now), now + 3600.0);
+        let epoch_ms = ((now + 7200.0) * 1000.0) as i64;
+        assert_eq!(minimax_expiry_unix(epoch_ms, now), now + 7200.0);
+        assert_eq!(minimax_expiry_unix(0, now), now + 1.0);
     }
 }
