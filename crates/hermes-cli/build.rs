@@ -44,4 +44,6 @@ fn main() {
     println!("cargo:rustc-env=HERMES_GIT_SHA={sha}");
 
     println!("cargo:rerun-if-changed=../../VERSION");
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/packed-refs");
 }
