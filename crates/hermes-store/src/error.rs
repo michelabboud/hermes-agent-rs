@@ -45,6 +45,19 @@ pub enum StoreError {
         /// Seconds spent retrying before giving up.
         waited_s: f64,
     },
+
+    /// Another process holds the exclusive writer lock for this database
+    /// and did not release it within the patience budget. The lock file
+    /// records the holder's PID when the holder wrote one.
+    #[error("another hermes process{} holds the writer lock for {} (waited {waited_s:.1}s); close that session and retry, or use a different HERMES_HOME/profile for a concurrent session", holder_pid.map_or_else(String::new, |pid| format!(" (PID {pid})")), db_path)]
+    WriterLockHeld {
+        /// Display path of the database whose writer lock is held.
+        db_path: String,
+        /// PID recorded in the lock file by the holder, if any.
+        holder_pid: Option<u32>,
+        /// Seconds spent retrying before giving up.
+        waited_s: f64,
+    },
 }
 
 /// Result alias used across this crate.

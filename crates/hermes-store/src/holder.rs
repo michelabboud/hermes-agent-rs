@@ -23,6 +23,7 @@
 //! additions never need them (reconciliation is declarative).
 
 use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -150,6 +151,13 @@ impl StoreHolder {
     /// a Rust profile `state.db`, or a throwaway test path — never another
     /// component's or the Python live database.
     pub fn open_own_db(path: &Path) -> StoreResult<Self> {
+        Self::open_own_db_patience(path, WRITE_PATIENCE_S)
+    }
+
+    /// [`StoreHolder::open_own_db`] with an explicit writer-lock patience
+    /// budget in seconds. The public open uses [`WRITE_PATIENCE_S`]; tests
+    /// pass a short budget so contention fails fast instead of waiting.
+    fn open_own_db_patience(path: &Path, lock_patience_s: f64) -> StoreResult<Self> {
         if is_python_live_db_path(path) {
             return Err(StoreError::Contracts(
                 hermes_contracts::ContractsError::InvalidInput(format!(
@@ -171,9 +179,8 @@ impl StoreHolder {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        let lock: &'static mut fd_lock::RwLock<File> =
-            Box::leak(Box::new(fd_lock::RwLock::new(lock_file)));
-        let writer_guard: fd_lock::RwLockWriteGuard<'static, File> = lock.write()?;
+        let writer_guard: fd_lock::RwLockWriteGuard<'static, File> =
+            acquire_writer_lock(&lock_file, &lock_path, path, lock_patience_s)?;
 
         let mut conn = Connection::open(path)?;
         conn.execute_batch(
@@ -328,6 +335,74 @@ impl StoreHolder {
             )
         })
     }
+}
+
+/// Take the exclusive writer lock without ever blocking silently or
+/// forever: announce the holder once (its PID is recorded in the lock
+/// file), retry `try_write` until the patience budget expires, then fail
+/// with [`StoreError::WriterLockHeld`] naming the database and holder.
+fn acquire_writer_lock(
+    lock_file: &File,
+    lock_path: &Path,
+    db_path: &Path,
+    patience_s: f64,
+) -> StoreResult<fd_lock::RwLockWriteGuard<'static, File>> {
+    // Each attempt wraps a `try_clone` of the lock file (a dup shares the
+    // open file description, so flock semantics are unchanged) in a fresh
+    // leaked `RwLock`; a failed attempt leaks that small box and fd, which
+    // is bounded by the patience budget and only on the contended path.
+    let started = Instant::now();
+    let mut announced = false;
+    loop {
+        let lock: &'static mut fd_lock::RwLock<File> =
+            Box::leak(Box::new(fd_lock::RwLock::new(lock_file.try_clone()?)));
+        match lock.try_write() {
+            Ok(guard) => {
+                record_holder_pid(&guard);
+                return Ok(guard);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if !announced {
+                    announced = true;
+                    let holder = read_holder_pid(lock_path);
+                    eprintln!(
+                        "note: another hermes process{} holds the writer lock for {}; \
+                         waiting up to {:.0}s for it to exit (Ctrl-C to cancel)",
+                        holder.map_or_else(String::new, |pid| format!(" (PID {pid})")),
+                        db_path.display(),
+                        patience_s
+                    );
+                }
+                if started.elapsed().as_secs_f64() >= patience_s {
+                    return Err(StoreError::WriterLockHeld {
+                        db_path: db_path.display().to_string(),
+                        holder_pid: read_holder_pid(lock_path),
+                        waited_s: started.elapsed().as_secs_f64(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// Stamp this process's PID into the lock file so a contender can name
+/// the holder. Best-effort: the lock itself is already held.
+fn record_holder_pid(guard: &fd_lock::RwLockWriteGuard<'static, File>) {
+    let mut file: &File = guard;
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = file.set_len(0);
+        let _ = write!(file, "{}", std::process::id());
+    }
+}
+
+/// Read the holder PID recorded in the lock file, if present and parsable.
+fn read_holder_pid(lock_path: &Path) -> Option<u32> {
+    let mut file = File::open(lock_path).ok()?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).ok()?;
+    contents.split_whitespace().next()?.parse().ok()
 }
 
 /// `<db>.writer.lock` sidecar path next to the database file.
@@ -556,6 +631,44 @@ mod tests {
                 Ok(())
             })
             .expect("write after release");
+    }
+
+    #[test]
+    fn second_writer_fails_fast_naming_holder_after_short_patience() {
+        // A live holder records its PID in the lock file; a second open
+        // with a short patience budget fails with WriterLockHeld naming
+        // that PID instead of blocking forever, and an open after the
+        // holder drops succeeds.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let holder = StoreHolder::open_own_db(&path).expect("open holder");
+
+        let recorded = std::fs::read_to_string(writer_lock_path(&path)).expect("read lock file");
+        assert_eq!(
+            recorded.trim().parse::<u32>().ok(),
+            Some(std::process::id()),
+            "lock file must record the holder PID, got {recorded:?}"
+        );
+
+        let started = Instant::now();
+        let err = match StoreHolder::open_own_db_patience(&path, 0.3) {
+            Ok(_) => panic!("contended open must fail after the patience budget"),
+            Err(err) => err,
+        };
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "contended open took {:?}, want a fast fail",
+            started.elapsed()
+        );
+        match err {
+            StoreError::WriterLockHeld { holder_pid, .. } => {
+                assert_eq!(holder_pid, Some(std::process::id()));
+            }
+            other => panic!("expected WriterLockHeld, got {other:?}"),
+        }
+
+        drop(holder);
+        let _reopened = StoreHolder::open_own_db(&path).expect("open after holder drops");
     }
 
     #[test]

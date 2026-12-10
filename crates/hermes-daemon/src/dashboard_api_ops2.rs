@@ -820,6 +820,8 @@ trait PidControl: Send + Sync {
         None
     }
     fn terminate(&self, pid: u32) -> bool;
+    /// SIGKILL escalation for a verified pid that ignored SIGTERM.
+    fn kill(&self, pid: u32) -> bool;
 }
 
 /// Real `/proc` + `kill` backed control.
@@ -837,6 +839,9 @@ impl PidControl for LivePidControl {
     }
     fn terminate(&self, pid: u32) -> bool {
         send_sigterm(pid)
+    }
+    fn kill(&self, pid: u32) -> bool {
+        send_sigkill(pid)
     }
 }
 
@@ -881,6 +886,50 @@ async fn wait_for_pid_exit(
             return false;
         }
         tokio::time::sleep(poll).await;
+    }
+}
+
+/// Outcome of signalling a verified gateway pid and waiting for exit.
+enum TermOutcome {
+    /// Pid exited; `escalated` marks a SIGKILL-needed exit (not drained).
+    Exited {
+        /// True when SIGTERM was ignored and SIGKILL ended the process.
+        escalated: bool,
+    },
+    /// The initial SIGTERM could not be delivered.
+    SignalFailed,
+    /// Pid still alive after SIGTERM grace and SIGKILL escalation.
+    StillAlive,
+}
+
+/// SIGTERM the verified `pid`, wait up to `timeout`, then escalate to
+/// SIGKILL (re-verifying identity immediately before the kill so a pid
+/// reused during the grace window is never signalled) and wait again.
+/// A gateway wedged in shutdown must not strand the service dead with
+/// no replacement: escalation guarantees the exit the wait depends on.
+async fn terminate_and_wait(
+    home: &Path,
+    pid: u32,
+    control: &dyn PidControl,
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+) -> TermOutcome {
+    if !control.terminate(pid) {
+        return TermOutcome::SignalFailed;
+    }
+    if wait_for_pid_exit(pid, control, timeout, poll).await {
+        return TermOutcome::Exited { escalated: false };
+    }
+    if !matches!(current_stop_verdict(home, control), StopVerdict::Verified(p) if p == pid) {
+        return TermOutcome::StillAlive;
+    }
+    if !control.kill(pid) {
+        return TermOutcome::StillAlive;
+    }
+    if wait_for_pid_exit(pid, control, timeout, poll).await {
+        TermOutcome::Exited { escalated: true }
+    } else {
+        TermOutcome::StillAlive
     }
 }
 
@@ -1196,30 +1245,28 @@ async fn do_stop_gateway(
 ) -> CoreResult<Value> {
     match current_stop_verdict(home, control) {
         StopVerdict::Verified(pid) => {
-            if !control.terminate(pid) {
-                return Err(ActionError {
+            match terminate_and_wait(home, pid, control, timeout, poll).await {
+                TermOutcome::Exited { escalated } => Ok(json!({
+                    "ok": true, "pid": pid, "name": "gateway-stop",
+                    "stopped": true, "drained": !escalated, "escalated": escalated,
+                    "state": "stopped", "status": "stopped",
+                })),
+                TermOutcome::SignalFailed => Err(ActionError {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     value: json!({
                         "detail": format!("failed to signal gateway pid {pid}"),
                         "error": "api_error", "ok": false, "pid": pid, "name": "gateway-stop",
                     }),
-                });
-            }
-            if wait_for_pid_exit(pid, control, timeout, poll).await {
-                Ok(json!({
-                    "ok": true, "pid": pid, "name": "gateway-stop",
-                    "stopped": true, "drained": true, "state": "stopped", "status": "stopped",
-                }))
-            } else {
-                Err(ActionError {
+                }),
+                TermOutcome::StillAlive => Err(ActionError {
                     status: StatusCode::CONFLICT,
                     value: json!({
                         "ok": false, "pid": pid, "name": "gateway-stop", "stopped": false,
                         "error": "gateway_stop_timeout",
-                        "detail": format!("signalled gateway pid {pid} but it was still alive after {}s; not claiming stopped", timeout.as_secs()),
-                        "message": format!("signalled gateway pid {pid} but it was still alive after {}s; not claiming stopped", timeout.as_secs()),
+                        "detail": format!("signalled gateway pid {pid} with SIGTERM and SIGKILL escalation but it was still alive; not claiming stopped"),
+                        "message": format!("signalled gateway pid {pid} with SIGTERM and SIGKILL escalation but it was still alive; not claiming stopped"),
                     }),
-                })
+                }),
             }
         }
         StopVerdict::NoRecord => Err(ActionError {
@@ -1267,31 +1314,36 @@ async fn do_restart_gateway(
     grace: std::time::Duration,
 ) -> CoreResult<Value> {
     let mut previous_pid: Option<u32> = None;
+    let mut escalated = false;
     match current_stop_verdict(home, control) {
         StopVerdict::Verified(pid) => {
             previous_pid = Some(pid);
-            if !control.terminate(pid) {
-                return Err(ActionError {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    value: json!({
-                        "detail": format!("failed to signal gateway pid {pid}"),
-                        "error": "api_error", "ok": false, "pid": pid, "name": "gateway-restart",
-                    }),
-                });
-            }
-            if !wait_for_pid_exit(pid, control, timeout, poll).await {
-                return Err(ActionError {
-                    status: StatusCode::CONFLICT,
-                    value: conflict_value(
-                        "gateway-restart",
-                        Some(pid),
-                        "gateway_stop_timeout",
-                        format!(
-                            "signalled gateway pid {pid} but it was still alive after {}s; refusing to spawn a replacement",
-                            timeout.as_secs()
+            match terminate_and_wait(home, pid, control, timeout, poll).await {
+                TermOutcome::Exited { escalated: esc } => {
+                    escalated = esc;
+                }
+                TermOutcome::SignalFailed => {
+                    return Err(ActionError {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        value: json!({
+                            "detail": format!("failed to signal gateway pid {pid}"),
+                            "error": "api_error", "ok": false, "pid": pid, "name": "gateway-restart",
+                        }),
+                    });
+                }
+                TermOutcome::StillAlive => {
+                    return Err(ActionError {
+                        status: StatusCode::CONFLICT,
+                        value: conflict_value(
+                            "gateway-restart",
+                            Some(pid),
+                            "gateway_stop_timeout",
+                            format!(
+                                "signalled gateway pid {pid} with SIGTERM and SIGKILL escalation but it was still alive; refusing to spawn a replacement"
+                            ),
                         ),
-                    ),
-                });
+                    });
+                }
             }
         }
         StopVerdict::AliveUnverified(pid) => {
@@ -1314,6 +1366,7 @@ async fn do_restart_gateway(
     Ok(json!({
         "ok": true, "pid": pid, "name": "gateway-restart",
         "previous_pid": previous_pid, "restarted": previous_pid.is_some(),
+        "escalated": escalated,
         "state": "running", "status": "started",
     }))
 }
@@ -1330,8 +1383,22 @@ fn send_sigterm(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
 }
 
+/// Send SIGKILL to `pid` (Unix). Caller must hold a `Verified` verdict
+/// re-checked immediately before escalation.
+#[cfg(unix)]
+fn send_sigkill(pid: u32) -> bool {
+    // SAFETY: pid comes from the verified gateway.pid record, re-verified
+    // before escalation; signal 9 is SIGKILL.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) == 0 }
+}
+
 #[cfg(not(unix))]
 fn send_sigterm(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn send_sigkill(_pid: u32) -> bool {
     false
 }
 
@@ -3881,7 +3948,9 @@ mod tests {
         cmdline: Option<String>,
         live: Mutex<std::collections::BTreeSet<u32>>,
         terminated: Mutex<Vec<u32>>,
+        killed: Mutex<Vec<u32>>,
         die_after_terminate: bool,
+        die_after_kill: bool,
     }
 
     impl FakeControl {
@@ -3890,8 +3959,14 @@ mod tests {
                 cmdline: cmdline.map(ToOwned::to_owned),
                 live: Mutex::new(live.iter().copied().collect()),
                 terminated: Mutex::new(Vec::new()),
+                killed: Mutex::new(Vec::new()),
                 die_after_terminate,
+                die_after_kill: false,
             }
+        }
+        fn with_die_after_kill(mut self, die_after_kill: bool) -> Self {
+            self.die_after_kill = die_after_kill;
+            self
         }
         fn set_live(&self, pid: u32, alive: bool) {
             let mut guard = self.live.lock().expect("live lock");
@@ -3903,6 +3978,9 @@ mod tests {
         }
         fn terminated(&self) -> Vec<u32> {
             self.terminated.lock().expect("terminated lock").clone()
+        }
+        fn killed(&self) -> Vec<u32> {
+            self.killed.lock().expect("killed lock").clone()
         }
     }
 
@@ -3916,6 +3994,13 @@ mod tests {
         fn terminate(&self, pid: u32) -> bool {
             self.terminated.lock().expect("terminated lock").push(pid);
             if self.die_after_terminate {
+                self.set_live(pid, false);
+            }
+            true
+        }
+        fn kill(&self, pid: u32) -> bool {
+            self.killed.lock().expect("killed lock").push(pid);
+            if self.die_after_kill {
                 self.set_live(pid, false);
             }
             true
@@ -4081,6 +4166,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_escalates_to_sigkill_when_sigterm_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pid_record(dir.path(), 31337);
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[31337], false)
+            .with_die_after_kill(true);
+        let value = do_stop_gateway(
+            dir.path(),
+            &fake,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(5),
+        )
+        .await
+        .expect("SIGKILL escalation stops a SIGTERM-ignoring gateway");
+        assert_eq!(value["stopped"], true);
+        assert_eq!(value["escalated"], true);
+        assert_eq!(value["drained"], false);
+        assert_eq!(fake.terminated(), vec![31337]);
+        assert_eq!(fake.killed(), vec![31337]);
+    }
+
+    #[tokio::test]
     async fn start_refuses_live_fake_and_spawns_when_dead() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_pid_record(dir.path(), 31337);
@@ -4210,6 +4316,32 @@ mod tests {
         assert_eq!(err.value["error"], "gateway_stop_timeout");
         assert_eq!(stubborn.terminated(), vec![31337]);
         assert!(spawner3.plans().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_escalates_to_sigkill_then_spawns_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pid_record(dir.path(), 31337);
+        let spawner = FakeSpawner::new(888);
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[31337, 888], false)
+            .with_die_after_kill(true);
+        let value = do_restart_gateway(
+            dir.path(),
+            &fake_exe(),
+            &fake,
+            &spawner,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(5),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .expect("escalated restart must spawn the replacement");
+        assert_eq!(value["pid"], 888);
+        assert_eq!(value["previous_pid"], 31337);
+        assert_eq!(value["escalated"], true);
+        assert_eq!(fake.terminated(), vec![31337]);
+        assert_eq!(fake.killed(), vec![31337]);
+        assert_eq!(spawner.plans().len(), 1);
     }
 
     #[tokio::test]
