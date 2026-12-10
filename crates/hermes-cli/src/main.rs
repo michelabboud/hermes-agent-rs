@@ -18,10 +18,10 @@
 //! Persistence goes through `hermes-store`'s `SessionPort` on the
 //! profile's own `state.db` (created/opened by `StoreHolder`; the store
 //! refuses the Python live default DB path). The transport is the real
-//! OpenAI-chat wire when a provider key is configured
-//! (`OPENAI_API_KEY`/`HERMES_LLM_API_KEY`, optional
-//! `HERMES_LLM_BASE_URL`/`HERMES_LLM_MODEL`); without a key a local echo
-//! transport answers so the vertical slice runs offline. System-prompt
+//! OpenAI-chat wire; without a configured provider key
+//! (`OPENAI_API_KEY`/`HERMES_LLM_API_KEY` in the profile `.env`, the
+//! Python home's `.env` when diverted, or the shell environment) a
+//! turn fails with that instruction instead of faking a reply. System-prompt
 //! assembly (`hermes-context`) is not yet injected into turns; that
 //! lands with the Wave 2 context assembler.
 
@@ -37,10 +37,7 @@ use hermes_contracts::{
     AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort,
 };
 use hermes_home::{HomeResolver, ProcessEnv, validate_profile_name};
-use hermes_llm::{
-    NormalizedEvent, NormalizedRequest, NormalizedResponse, OpenAiChatConfig, OpenAiChatTransport,
-    Transport, TransportError,
-};
+use hermes_llm::{OpenAiChatConfig, OpenAiChatTransport, Transport};
 use hermes_store::StoreHolder;
 use hermes_tools::HermesToolRegistry;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -436,6 +433,9 @@ fn note_python_live_fallback(python_root: &Path, effective_root: &Path) {
 struct ChatContext {
     profile_name: String,
     profile_home: PathBuf,
+    /// Resolved chat model (env > profile config > Python-home
+    /// config when diverted > built-in default).
+    model: String,
     store: Arc<StoreHolder>,
 }
 
@@ -451,16 +451,23 @@ fn build_chat_context(
     if let Some(python_root) = &paths.python_root {
         std::fs::create_dir_all(&paths.profile_home).map_err(|e| e.to_string())?;
         note_python_live_fallback(python_root, &paths.root);
+        // Layered defaults: the Rust profile's own `.env` first,
+        // then the Python home's `.env` fills whatever is still
+        // unset (keys only; the Python DB is never touched).
+        load_profile_dotenv(&paths.profile_home);
+        load_profile_dotenv(python_root);
     } else {
         resolver
             .ensure_profile_home(profile)
             .map_err(|e| e.to_string())?;
+        load_profile_dotenv(&paths.profile_home);
     }
+    let model = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref());
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
-    load_profile_dotenv(&paths.profile_home);
     Ok(ChatContext {
         profile_name: profile.to_owned(),
         profile_home: paths.profile_home,
+        model,
         store: Arc::new(store),
     })
 }
@@ -487,6 +494,60 @@ fn load_profile_dotenv(profile_home: &std::path::Path) {
     }
 }
 
+/// `model.default` (or string-form `model`) from one home's
+/// `config.yaml`; `provider/model` kept whole unless the provider
+/// is OpenAI (the only wire this binary speaks).
+fn config_model_at(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    let model = value.get("model")?;
+    match model {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Object(map) => {
+            let default = map.get("default")?.as_str()?.trim();
+            if default.is_empty() {
+                return None;
+            }
+            match map
+                .get("provider")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+            {
+                Some(provider) if !provider.is_empty() && provider != "openai" => {
+                    Some(format!("{provider}/{default}"))
+                }
+                _ => Some(default.to_owned()),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Chat model resolution: `HERMES_LLM_MODEL` env, then the Rust
+/// profile's `config.yaml`, then (only when diverted from the
+/// Python-live home) that home's `config.yaml`, then the built-in
+/// default.
+fn resolve_chat_model(profile_home: &Path, python_root: Option<&Path>) -> String {
+    if let Ok(m) = std::env::var("HERMES_LLM_MODEL") {
+        let m = m.trim().to_owned();
+        if !m.is_empty() {
+            return m;
+        }
+    }
+    if let Some(m) = config_model_at(profile_home) {
+        return m;
+    }
+    if let Some(root) = python_root
+        && let Some(m) = config_model_at(root)
+    {
+        return m;
+    }
+    "gpt-4o-mini".to_owned()
+}
+
 /// Mirrors hermes-store's live-path guard shape: a `.hermes` path
 /// component immediately followed by `state.db`.
 fn is_python_live_shape(path: &std::path::Path) -> bool {
@@ -502,56 +563,33 @@ fn is_python_live_shape(path: &std::path::Path) -> bool {
     false
 }
 
-/// Offline echo transport used only when no provider key is configured.
-/// Real turns require `OPENAI_API_KEY` (or `HERMES_LLM_API_KEY`).
-struct EchoTransport;
-
-#[async_trait::async_trait]
-impl Transport for EchoTransport {
-    async fn complete(
-        &self,
-        req: &NormalizedRequest,
-    ) -> Result<NormalizedResponse, TransportError> {
-        let last = req
-            .messages
-            .last()
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or_default();
-        Ok(NormalizedResponse {
-            text: format!("echo: {last}"),
-            tool_calls: Vec::new(),
-            finish_reason: Some("stop".to_owned()),
-            usage: None,
-        })
-    }
-
-    async fn stream(
-        &self,
-        req: &NormalizedRequest,
-    ) -> Result<Vec<NormalizedEvent>, TransportError> {
-        let response = self.complete(req).await?;
-        Ok(vec![
-            NormalizedEvent::TextDelta(response.text),
-            NormalizedEvent::Finish {
-                reason: response.finish_reason,
-            },
-        ])
-    }
-}
-
-fn make_transport(model: &str) -> Arc<dyn Transport> {
-    match std::env::var("OPENAI_API_KEY").or_else(|_| std::env::var("HERMES_LLM_API_KEY")) {
-        Ok(key) if !key.is_empty() => {
+/// Real OpenAI-chat transport when a provider key is configured
+/// (`OPENAI_API_KEY` or `HERMES_LLM_API_KEY`, from the shell
+/// environment or the profile `.env` layering in
+/// `build_chat_context`). Without a key the turn fails loudly —
+/// no fake replies.
+fn make_transport(model: &str, profile_home: &Path) -> Result<Arc<dyn Transport>, String> {
+    let key = std::env::var("OPENAI_API_KEY")
+        .or_else(|_| std::env::var("HERMES_LLM_API_KEY"))
+        .ok()
+        .filter(|k| !k.trim().is_empty());
+    match key {
+        Some(key) => {
             let base_url = std::env::var("HERMES_LLM_BASE_URL")
-                .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
-            Arc::new(OpenAiChatTransport::new(OpenAiChatConfig::new(
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+            Ok(Arc::new(OpenAiChatTransport::new(OpenAiChatConfig::new(
                 base_url,
                 Some(key.into()),
                 Some(model.to_owned()),
-            )))
+            ))))
         }
-        _ => Arc::new(EchoTransport),
+        None => Err(format!(
+            "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
+             in {} or your shell environment to chat with model {model}",
+            profile_home.join(".env").display()
+        )),
     }
 }
 
@@ -603,15 +641,14 @@ async fn seed_system_once(ctx: &ChatContext, session_id: &SessionId) -> Result<(
 }
 
 async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, String> {
-    let model = std::env::var("HERMES_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned());
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
     run_turn_with(
         ctx,
         user_text,
-        make_transport(&model),
+        make_transport(&ctx.model, &ctx.profile_home)?,
         registry,
-        AgentConfig::new(model),
+        AgentConfig::new(ctx.model.clone()),
     )
     .await
 }
@@ -638,7 +675,7 @@ async fn run_turn_with(
 }
 
 fn is_exit_command(line: &str) -> bool {
-    matches!(line.trim(), "exit" | "quit")
+    matches!(line.trim(), "exit" | "quit" | "/exit" | "/quit")
 }
 
 /// Blocking producer: reedline on a TTY, plain stdin lines otherwise.
@@ -694,6 +731,16 @@ async fn run_repl(ctx: &ChatContext) -> Result<(), String> {
     while let Some(line) = rx.recv().await {
         let text = line.trim().to_owned();
         if text.is_empty() || is_exit_command(&text) {
+            continue;
+        }
+        if text == "/help" {
+            println!(
+                "commands:\n  /help   show this help\n  /exit   quit (or Ctrl-D)\n  anything else is sent to the model"
+            );
+            continue;
+        }
+        if text.starts_with('/') {
+            eprintln!("error: unknown command: {text} (try /help)");
             continue;
         }
         match run_one_turn(ctx, &text).await {
@@ -810,19 +857,25 @@ fn legacy_run_registry(selected: &[String]) -> Result<HermesToolRegistry, String
 /// Legacy transport: env config first, then the flag overrides
 /// (`--api-key`/`--base-url`/`--model`). A real OpenAI-chat
 /// transport is used when a key exists after overrides or a base
-/// URL was forced; otherwise the offline echo transport answers,
-/// matching the chat path.
+/// URL was forced; otherwise the run fails loudly (no fake echo).
 fn legacy_transport(
     opts: &LegacyRunOptions,
     providers: &hermes_providers::ProviderRegistry,
-) -> Arc<dyn Transport> {
+    fallback_model: &str,
+    profile_home: &Path,
+) -> Result<Arc<dyn Transport>, String> {
     let env_key = std::env::var("OPENAI_API_KEY")
         .or_else(|_| std::env::var("HERMES_LLM_API_KEY"))
         .ok()
-        .filter(|key| !key.is_empty());
+        .filter(|key| !key.trim().is_empty());
     let env_base = std::env::var("HERMES_LLM_BASE_URL")
-        .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
-    let env_model = std::env::var("HERMES_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned());
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+    let env_model = std::env::var("HERMES_LLM_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| fallback_model.to_owned());
     let mut cfg = OpenAiChatConfig::new(
         env_base,
         env_key.map(secrecy::SecretString::from),
@@ -830,9 +883,13 @@ fn legacy_transport(
     );
     opts.apply_to_transport_config(&mut cfg, providers);
     if cfg.api_key.is_some() || opts.base_url.is_some() {
-        Arc::new(OpenAiChatTransport::new(cfg))
+        Ok(Arc::new(OpenAiChatTransport::new(cfg)))
     } else {
-        Arc::new(EchoTransport)
+        Err(format!(
+            "no LLM API key configured: pass --api-key or set OPENAI_API_KEY \
+             (or HERMES_LLM_API_KEY) in {} or your shell environment",
+            profile_home.join(".env").display()
+        ))
     }
 }
 
@@ -930,10 +987,14 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let transport = legacy_transport(&opts, &providers);
-    let mut agent_cfg = AgentConfig::new(
-        std::env::var("HERMES_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned()),
-    );
+    let transport = match legacy_transport(&opts, &providers, &ctx.model, &ctx.profile_home) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut agent_cfg = AgentConfig::new(ctx.model.clone());
     opts.apply_to_agent_config(&mut agent_cfg, &providers);
     let model_name = agent_cfg.model.clone();
 
@@ -1940,5 +2001,43 @@ mod tests {
         let paths = effective_profile_paths(&resolver, "default").expect("paths");
         assert!(paths.python_root.is_some());
         assert_eq!(paths.root, PathBuf::from("/home/tester/.hermes-rs"));
+    }
+
+    #[test]
+    fn config_model_at_reads_string_and_map_shapes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Missing file: no model.
+        assert_eq!(config_model_at(dir.path()), None);
+        // String form.
+        std::fs::write(dir.path().join("config.yaml"), "model: openai/gpt-5-mini\n")
+            .expect("write config");
+        assert_eq!(
+            config_model_at(dir.path()).as_deref(),
+            Some("openai/gpt-5-mini")
+        );
+        // Map form with OpenAI provider: bare default.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-4o\n",
+        )
+        .expect("write config");
+        assert_eq!(config_model_at(dir.path()).as_deref(), Some("gpt-4o"));
+        // Map form with another provider: provider/default kept whole.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4\n",
+        )
+        .expect("write config");
+        assert_eq!(
+            config_model_at(dir.path()).as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+    }
+
+    #[test]
+    fn slash_exit_forms_are_exit_commands() {
+        assert!(is_exit_command("/exit"));
+        assert!(is_exit_command("/quit"));
+        assert!(!is_exit_command("/help"));
     }
 }

@@ -5,7 +5,8 @@
 //! real Hermes home or any database: the binary writes only its own
 //! profile `state.db` inside the temp home (opened through
 //! `hermes-store`, whose live-Python-DB guard also protects the dev
-//! machine). No provider key is set, so the offline echo transport runs.
+//! machine). No provider key is set, so turns fail loudly with the
+//! no-key instruction instead of faking a reply.
 
 use std::io::Write;
 use std::path::Path;
@@ -98,36 +99,52 @@ fn profile_prescan_selects_profile_home() {
         "doctor must print the pre-scanned profile home; got: {text}"
     );
 
-    // The same pre-scan re-homes chat persistence into the profile.
+    // The same pre-scan re-homes chat persistence into the profile:
+    // the store opens under coder/ even though the turn itself then
+    // fails for lack of a provider key.
     let out = run(home.path(), &["-p", "coder", "chat", "--oneshot", "hello"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("echo: hello"));
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
     assert!(coder_home.join("state.db").is_file());
 }
 
 #[test]
-fn oneshot_echo_turn_persists_state_db_under_temp_home() {
+fn oneshot_without_key_fails_loudly_and_persists_no_turn() {
     let home = tempfile::tempdir().unwrap();
     let out = run(home.path(), &["chat", "--oneshot", "hello hermes"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("echo: hello hermes"));
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("echo:"), "got: {}", stdout(&out));
 
     let db = home.path().join("state.db");
     assert!(db.is_file(), "own state.db must exist under temp home");
-    // system seeded once, then user, then assistant echo.
-    assert_eq!(stored_roles(&db), ["system", "user", "assistant"]);
+    // The turn never ran, so nothing was seeded or appended.
+    assert_eq!(stored_roles(&db), Vec::<String>::new());
 }
 
 #[test]
-fn message_alias_and_top_level_oneshot_both_echo() {
+fn message_alias_and_top_level_oneshot_both_require_a_key() {
     let home = tempfile::tempdir().unwrap();
-    let out = run(home.path(), &["chat", "--message", "alias hi"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("echo: alias hi"));
-
-    let out = run(home.path(), &["--oneshot", "top level"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("echo: top level"));
+    for args in [
+        &["chat", "--message", "alias hi"][..],
+        &["--oneshot", "top level"][..],
+    ] {
+        let out = run(home.path(), args);
+        assert!(!out.status.success(), "stderr: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("no LLM API key configured"),
+            "got: {}",
+            stderr(&out)
+        );
+    }
 }
 
 #[test]
@@ -210,16 +227,25 @@ fn legacy_list_tools_lists_registered_tools_without_home_work() {
 }
 
 #[test]
-fn legacy_positional_and_query_echo_and_conflict_errors() {
+fn legacy_positional_and_query_require_key_and_conflict_errors() {
     let home = tempfile::tempdir().unwrap();
-    // Positional prompt words join into one query.
+    // Positional prompt words join into one query; without a key the
+    // run fails loudly instead of echoing.
     let out = run(home.path(), &["hello", "wide", "world"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("echo: hello wide world"));
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
     // -q/--query runs the same single turn.
     let out = run(home.path(), &["-q", "via query"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("echo: via query"));
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
     // Both positional and --query is the Python hard error, exit 2.
     let out = run(home.path(), &["hello", "--query", "world"]);
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
@@ -258,11 +284,20 @@ fn chat_falls_back_to_rust_home_when_default_home_is_python_live() {
     let out = Command::new(env!("CARGO_BIN_EXE_hermes-agent"))
         .env("HOME", home.path())
         .env_remove("HERMES_HOME")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("HERMES_LLM_API_KEY")
         .args(["chat", "--oneshot", "hi"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("echo: hi"), "got: {}", stdout(&out));
+    // The turn fails for lack of a key, but only after the fallback
+    // diverted the store into the Rust home.
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("echo:"), "got: {}", stdout(&out));
     assert!(
         stderr(&out).contains(".hermes-rs"),
         "fallback notice expected, got: {}",
@@ -273,12 +308,19 @@ fn chat_falls_back_to_rust_home_when_default_home_is_python_live() {
 }
 
 #[test]
-fn chat_with_piped_stdin_echoes_lines_and_exits_at_eof() {
+fn chat_with_piped_stdin_reports_missing_key_and_exits_at_eof() {
     // Non-interactive REPL path: no TTY in CI, so stdin lines are read
     // through the same channel the reedline thread feeds on a TTY.
+    // The turn fails loudly (no key), the REPL survives it, and EOF
+    // still exits the process successfully.
     let home = tempfile::tempdir().unwrap();
     let out = run_with_stdin(home.path(), &["chat"], Some("hello piped\n"));
     assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("echo: hello piped"));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("echo:"), "got: {}", stdout(&out));
     assert!(home.path().join("state.db").is_file());
 }

@@ -476,6 +476,7 @@ fn clone_context(ctx: &ChatContext) -> ChatContext {
     ChatContext {
         profile_name: ctx.profile_name.clone(),
         profile_home: ctx.profile_home.clone(),
+        model: ctx.model.clone(),
         store: ctx.store.clone(),
     }
 }

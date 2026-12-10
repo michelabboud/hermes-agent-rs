@@ -16,6 +16,7 @@ reedline = "=0.53.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
 hermes-home = { path = "../hermes-home" }
 hermes-config = { path = "../hermes-config" }
+hermes-yaml = { path = "../hermes-yaml" }
 hermes-contracts = { path = "../hermes-contracts" }
 hermes-context = { path = "../hermes-context" }
 hermes-agent = { path = "../hermes-agent" }
