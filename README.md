@@ -1,28 +1,79 @@
-# hermes-agent-rs
+<p align="center">
+  <img src="assets/hero.jpg" alt="Hermes winged helmet and caduceus flowing into a mechanical Rust crab" width="100%">
+</p>
 
-Research and migration planning for a Rust version of Hermes Agent.
+<h1 align="center">hermes-agent-rs</h1>
 
-Source repo: `~/projects/hermes-agent` at commit `ecd19a0aa5d020d78a378e3e97d77bc98832fb47` (2026-12-10). This repository contains investigation documents only. No Rust code exists yet.
+<p align="center">
+  A Rust port of <a href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a>, built wave by wave from a fully researched migration plan.
+</p>
 
 ## Goal
 
-Migrate `~/projects/hermes-agent` (Python) to Rust, block by block. The research pins down the building blocks and every workflow they implement, so the port can be planned against evidence rather than guesses.
+Port Hermes Agent from Python to Rust without losing behavior. Every workflow, building block, and test owner in the
+Python codebase is catalogued first. Crates are then chosen per need from latest stable releases. The port proceeds in
+waves (foundations, vertical slice, core breadth, gateway and surfaces, extensions, productize), each wave executed by a
+swarm of agents against frozen contracts and gated by ported tests. Two hard constraints govern every package:
 
-## Read in this order
+- **Never use a database that is not yours.** Each component owns its own DB files in its own profile home. Migration from
+  Python means import into the Rust-owned DB. Tests use throwaway temp DBs. No component opens another component's live DB.
+- **Troll for all port mapping and leasing.** Permanent ports come from a `troll app reserve` reservation and are consumed
+  as `PORT_<COMPONENT>` env vars. Temporary dev and test stacks use `troll with` leases. Tests bind port 0. No hardcoded ports.
+
+## Credits
+
+This project is a port of [_Hermes Agent_](https://github.com/NousResearch/hermes-agent) by
+[Nous Research](https://github.com/NousResearch) (copyright 2025 Nous Research, MIT License). All credit for the original
+design, code, and product belongs to Nous Research and its contributors. This repository exists only as a Rust migration:
+the research, workflow catalogue, crate selections, and port plan were derived from the upstream codebase at commit
+`ecd19a0aa5d020d78a378e3e97d77bc98832fb47` (2026-12-10). If you want Hermes Agent itself, get it from upstream.
+
+## License
+
+Dual-licensed under MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+Upstream Hermes Agent remains under its own MIT License (copyright Nous Research).
+
+## Migration status
+
+| Phase | Status |
+|---|---|
+| Research: workflow catalogue, building blocks, 40 slice reports | Done |
+| Crate selection: latest-stable matrix, 13 selection reports | Done |
+| Wave 0: foundations (`hermes-home`, `hermes-config`, `hermes-secrets`, `hermes-store` contracts) | In progress |
+| Wave 1: vertical slice (store impl, OpenAI transport, agent loop, one tool, CLI REPL) | Planned |
+| Wave 2: core breadth (providers, recovery, tools, security, context, skills, cron, delegation) | Planned |
+| Wave 3: gateway and surfaces (platform adapters, tui-gateway, ACP, daemon/dashboard) | Planned |
+| Wave 4: extensions and media (browser, MCP/plugins, LSP, goals/loops, kanban, bots) | Planned |
+| Wave 5: productize (update pipeline, installer/packaging, live voice, evals, CI) | Planned |
+
+Known open items are tracked in [unresolved gaps](docs/04-unresolved-gaps.md). Highlights: the YAML engine pick is a
+Wave-0 coordinator decision (serde-saphyr behind an adapter is the plan recommendation), a few crate checks are marked
+UNVERIFIED-429 pending re-verification, and the troll app reservation lands at Wave 3 start per plan.
+
+## References
+
+- Upstream project: [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)
+- Upstream site and docs: [hermes-agent.nousresearch.com](https://hermes-agent.nousresearch.com/) and its
+  [documentation](https://hermes-agent.nousresearch.com/docs/)
+- Upstream community: [Nous Research Discord](https://discord.gg/NousResearch)
+- Port planning in this repo: [workflow catalogue](docs/01-workflow-catalogue.md) ·
+  [building blocks and Rust map](docs/02-building-blocks-and-rust-map.md) ·
+  [crate matrix](docs/05-crate-matrix.md) · [swarm port plan](docs/06-rust-swarm-port-plan.md)
+- Port tooling: [troll](https://crates.io/crates/troll) (`troll --llm-guide`) for port claims and leases;
+  [crates.io](https://crates.io/) for latest-stable crate versions
+
+## Repository guide
 
 1. [Method and coverage](docs/00-method-and-coverage.md) - how the research ran across three passes and what remains open.
-2. [Workflow catalogue](docs/01-workflow-catalogue.md) - every workflow: trigger, steps, state, outputs, error paths, owners, tests. Supplements at the end cover the gap families and remainder surfaces.
-3. [Workflow index](docs/workflows-index.md) - section map of the catalogue plus supplement slice links.
-4. [Building blocks and Rust map](docs/02-building-blocks-and-rust-map.md) - components, interfaces, proposed crates, corrections, canonical owners, migration order.
-5. [Slice reports](docs/slices/) - 40 full subsystem reports behind the synthesis. Start here for depth on any one area.
-6. [Crate matrix](docs/05-crate-matrix.md) - latest-stable crate per need, with runner-ups and risks.
-7. [Rust swarm port plan](docs/06-rust-swarm-port-plan.md) - phased work packages for a muse-ember-1.1 swarm.
-8. [Completeness critics](docs/03-completeness-critic.md) and [unresolved gaps](docs/04-unresolved-gaps.md) - what the critics falsified and what tails remain.
+2. [Workflow catalogue](docs/01-workflow-catalogue.md) - every upstream workflow with triggers, steps, state, owners, and tests.
+3. [Workflow index](docs/workflows-index.md) - section map of the catalogue plus supplement links.
+4. [Building blocks and Rust map](docs/02-building-blocks-and-rust-map.md) - components, interfaces, proposed crates, canonical owners.
+5. [Slice reports](docs/slices/) - 40 full subsystem reports behind the synthesis.
+6. [Completeness critics](docs/03-completeness-critic.md) and [unresolved gaps](docs/04-unresolved-gaps.md).
+7. [Crate matrix](docs/05-crate-matrix.md) and [crate reports](docs/crates/41-crates-foundation.md) - latest-stable picks per need.
+8. [Rust swarm port plan](docs/06-rust-swarm-port-plan.md) - waves, work packages, contracts, and swarm operating rules.
 
-## Status
+## Status note
 
-Three research passes cover the full top level: 16 first-pass slices, 9 gap families and 7 deep-body slices in pass two, and 8 remainder surfaces (discord/slack/telegram adapters, ACP, the pm package, tui_gateway, gateway core/api_server, desktop/shared) in pass three. Known remaining tails are listed in the gaps document; test bodies were sampled rather than line-read everywhere.
-
-## Next step
-
-Freeze the crate map into a phased port plan, starting with the components the syntheses mark as clean ports.
+Research and planning are complete. Rust implementation is underway wave by wave; each wave lands as a tagged
+checkpoint (`checkpoint/<VERSION>`) after its ported tests pass. See the git history for per-wave checkpoints.
