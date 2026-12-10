@@ -24,16 +24,25 @@
 //!   Spawn/validation failure sends the red ANSI failure line Python
 //!   writes (`Chat could not start: ...`) and closes 1011.
 //!
-//! The legacy 1:1 pump is implemented (socket death kills the child).
-//! Python's keep-alive `?attach=` registry, implicit active-session
-//! resume replay, `/api/pub`+`/api/events` sidecars, and gated-mode
-//! user identity are NOT implemented here; see the package report.
+//! Keep-alive attach + pub/events sidecars (Python
+//! `web_routers/chat_ws.py` + `pty_session.PtySessionRegistry`):
+//! `/api/ws?attach=<token>` (and plain connects) resume through an
+//! in-process registry keyed by ticket subject + upstream, replaying
+//! buffered outbound frames; the registry lives in a `OnceLock`
+//! singleton ([`bus`]) because `routes()` is stateless. `/api/pub`
+//! (WS publisher, as the PTY child drives it, and `POST` raw text)
+//! fans verbatim payloads out to `/api/events` subscribers (WS, as
+//! the SPA's `EventsFeedClient` dials it, and SSE `GET` with
+//! heartbeats + `Last-Event-ID` resume) on the same `?channel=`.
+//! The PTY pump stays legacy 1:1; `?resume=` is validated against
+//! the profile's own `state.db` before `HERMES_TUI_RESUME` is set.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
@@ -42,6 +51,7 @@ use axum::extract::ws::{
     CloseFrame as AxCloseFrame, Message as AxMessage, WebSocket, WebSocketUpgrade,
 };
 use axum::http::{StatusCode, Uri};
+use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
@@ -131,9 +141,20 @@ fn verify_ticket_with<C: Clock>(
     Ok(claims)
 }
 
-/// Production ticket check (single-use via the shared replay guard).
-fn verify_ticket(token: &str) -> bool {
-    verify_ticket_with(ticket_verifier(), token).is_ok()
+/// Authenticate a chat query credential and return the ticket subject
+/// (gated identity passthrough): a verified ticket yields its minted
+/// subject, the loopback `?token=` yields `loopback`. Pub/events and
+/// the attach registry key by this subject, so named subjects and
+/// loopback never cross-deliver. `None` = rejected.
+fn authenticate_subject(query: &HashMap<String, String>) -> Option<String> {
+    if let Some(ticket) = query.get("ticket") {
+        let claims = verify_ticket_with(ticket_verifier(), ticket).ok()?;
+        Some(claims.subject)
+    } else if query.contains_key("token") {
+        Some(LOOPBACK_SUBJECT.to_string())
+    } else {
+        None
+    }
 }
 
 /// `POST /api/auth/ws-ticket` — SPA shape `{ticket, ttl_seconds}`.
@@ -223,8 +244,8 @@ enum Credential {
 /// rejected: this daemon mints no internal credential (the PTY child
 /// attaches to the tui-gateway directly via `HERMES_TUI_GATEWAY_URL`).
 fn ws_credential(query: &HashMap<String, String>) -> Credential {
-    if let Some(ticket) = query.get("ticket") {
-        if verify_ticket(ticket) {
+    if query.contains_key("ticket") {
+        if authenticate_subject(query).is_some() {
             Credential::Ticket
         } else {
             Credential::Rejected
@@ -234,6 +255,275 @@ fn ws_credential(query: &HashMap<String, String>) -> Credential {
     } else {
         Credential::Rejected
     }
+}
+
+// ---- in-process bus: /api/pub + /api/events and the ?attach= registry ----
+//
+// `routes()` is stateless (merged by the integrator with only
+// `DashboardState`), so the pub/events fan-out and the keep-alive
+// attach registry live in one `OnceLock` process singleton. Keys are
+// `(subject, channel)` for the bus and `(subject, upstream, attach)`
+// for the registry: ticket subjects (loopback vs named) and distinct
+// gateways never cross-deliver. Python shapes mirrored here:
+// channel regex `^[A-Za-z0-9._-]{1,128}$`, verbatim text fan-out,
+// keep-alive TTL 30 min (`pty_session.PtySessionRegistry(ttl=30*60)`),
+// 1 MiB ring-buffer cap. Heartbeats, SSE framing, and event-id resume
+// are additive over Python's WS-only sidecars.
+
+const EVENT_HISTORY_CAP: usize = 256;
+const EVENT_SUBSCRIBER_CAP: usize = 256;
+const MAX_EVENT_PAYLOAD_BYTES: usize = 1024 * 1024;
+const ATTACH_TTL: Duration = Duration::from_secs(30 * 60);
+const ATTACH_FRAME_CAP: usize = 512;
+const ATTACH_BYTES_CAP: usize = 1024 * 1024;
+const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+fn valid_channel(channel: &str) -> bool {
+    !channel.is_empty()
+        && channel.len() <= 128
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn valid_attach_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 256 && !token.chars().any(|c| c == '\0' || c.is_control())
+}
+
+#[derive(Debug, Clone)]
+struct BusEvent {
+    id: u64,
+    payload: String,
+}
+
+#[derive(Debug)]
+struct AttachEntry {
+    gateway_session_id: Option<String>,
+    // Kept per the registry entry contract; expiry runs off last_seen.
+    #[allow(dead_code)]
+    created_at: Instant,
+    last_seen: Instant,
+    frames: VecDeque<String>,
+    bytes: usize,
+}
+
+type SubjectChannel = (String, String);
+type AttachKey = (String, String, String);
+
+#[derive(Debug, Default)]
+struct BusInner {
+    history: HashMap<SubjectChannel, VecDeque<BusEvent>>,
+    subscribers: HashMap<SubjectChannel, Vec<(u64, mpsc::Sender<BusEvent>)>>,
+    next_event_id: u64,
+    next_subscriber_token: u64,
+    attach: HashMap<AttachKey, AttachEntry>,
+    active_attach: HashMap<SubjectChannel, String>,
+}
+
+#[derive(Debug, Default)]
+struct Bus {
+    inner: Mutex<BusInner>,
+}
+
+fn bus() -> &'static Bus {
+    static BUS: OnceLock<Bus> = OnceLock::new();
+    BUS.get_or_init(Bus::default)
+}
+
+impl Bus {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BusInner> {
+        // Poisoned lock (a panicked holder) must not cascade: recover.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Publish one verbatim payload to `(subject, channel)`; returns its
+/// monotonic event id (SSE `Last-Event-ID` resume currency).
+fn bus_publish(subject: &str, channel: &str, payload: String) -> u64 {
+    let (id, targets) = {
+        let mut inner = bus().lock();
+        inner.next_event_id += 1;
+        let id = inner.next_event_id;
+        let ring = inner
+            .history
+            .entry((subject.to_owned(), channel.to_owned()))
+            .or_default();
+        ring.push_back(BusEvent {
+            id,
+            payload: payload.clone(),
+        });
+        while ring.len() > EVENT_HISTORY_CAP {
+            ring.pop_front();
+        }
+        let targets = inner
+            .subscribers
+            .get(&(subject.to_owned(), channel.to_owned()))
+            .map(|subs| subs.iter().map(|(_, tx)| tx.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        (id, targets)
+    };
+    for tx in targets {
+        // Lagging/closed subscribers drop the event; history keeps it
+        // for SSE resume.
+        let _ = tx.try_send(BusEvent {
+            id,
+            payload: payload.clone(),
+        });
+    }
+    id
+}
+
+/// Register a subscriber and snapshot history under the same lock, so
+/// no event falls between the replay snapshot and live delivery.
+fn bus_subscribe(subject: &str, channel: &str) -> (u64, mpsc::Receiver<BusEvent>, Vec<BusEvent>) {
+    let (tx, rx) = mpsc::channel(EVENT_SUBSCRIBER_CAP);
+    let mut inner = bus().lock();
+    inner.next_subscriber_token += 1;
+    let token = inner.next_subscriber_token;
+    inner
+        .subscribers
+        .entry((subject.to_owned(), channel.to_owned()))
+        .or_default()
+        .push((token, tx));
+    let history = inner
+        .history
+        .get(&(subject.to_owned(), channel.to_owned()))
+        .map(|ring| ring.iter().cloned().collect())
+        .unwrap_or_default();
+    (token, rx, history)
+}
+
+fn bus_unsubscribe(subject: &str, channel: &str, token: u64) {
+    let mut inner = bus().lock();
+    let key = (subject.to_owned(), channel.to_owned());
+    if let Some(subs) = inner.subscribers.get_mut(&key) {
+        subs.retain(|(t, _)| *t != token);
+        if subs.is_empty() {
+            inner.subscribers.remove(&key);
+        }
+    }
+}
+
+fn attach_prune_locked(inner: &mut BusInner, now: Instant) {
+    inner
+        .attach
+        .retain(|_, entry| now.duration_since(entry.last_seen) < ATTACH_TTL);
+    inner.active_attach.retain(|key, attach_id| {
+        inner
+            .attach
+            .contains_key(&(key.0.clone(), key.1.clone(), attach_id.clone()))
+    });
+}
+
+/// Resolve the attach entry for this connect: an explicit
+/// `?attach=` resumes its entry; a plain connect resumes the
+/// subject's live active entry (implicit active-session resume) or
+/// mints a fresh implicit entry. Returns the attach id and a replay
+/// snapshot of buffered outbound frames.
+fn attach_resolve(
+    subject: &str,
+    upstream: &str,
+    attach: Option<&str>,
+    now: Instant,
+) -> (String, Vec<String>) {
+    let mut inner = bus().lock();
+    attach_prune_locked(&mut inner, now);
+    let active_key = (subject.to_owned(), upstream.to_owned());
+    let attach_id = match attach {
+        Some(id) => id.to_owned(),
+        None => match inner.active_attach.get(&active_key) {
+            Some(existing)
+                if inner.attach.contains_key(&(
+                    subject.to_owned(),
+                    upstream.to_owned(),
+                    existing.clone(),
+                )) =>
+            {
+                existing.clone()
+            }
+            _ => {
+                let minted = format!("implicit-{}", hex_id());
+                inner
+                    .active_attach
+                    .insert(active_key.clone(), minted.clone());
+                minted
+            }
+        },
+    };
+    let key = (subject.to_owned(), upstream.to_owned(), attach_id.clone());
+    let entry = inner.attach.entry(key).or_insert_with(|| AttachEntry {
+        gateway_session_id: None,
+        created_at: now,
+        last_seen: now,
+        frames: VecDeque::new(),
+        bytes: 0,
+    });
+    entry.last_seen = now;
+    let replay: Vec<String> = entry.frames.iter().cloned().collect();
+    inner.active_attach.insert(active_key, attach_id.clone());
+    (attach_id, replay)
+}
+
+/// Passively observe one outbound (gateway -> browser) text frame:
+/// record the mapped gateway session from any `result.session_id`
+/// reply (the `session.create` response through the proxy) and ring
+/// the frame for replay on reattach.
+fn attach_observe_outbound(subject: &str, upstream: &str, attach_id: &str, frame: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(frame) else {
+        return;
+    };
+    if !value.is_object() {
+        return;
+    }
+    let session_id = value
+        .get("result")
+        .and_then(|r| r.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut inner = bus().lock();
+    if session_id.is_some() {
+        inner.active_attach.insert(
+            (subject.to_owned(), upstream.to_owned()),
+            attach_id.to_owned(),
+        );
+    }
+    let key = (
+        subject.to_owned(),
+        upstream.to_owned(),
+        attach_id.to_owned(),
+    );
+    let Some(entry) = inner.attach.get_mut(&key) else {
+        return;
+    };
+    entry.last_seen = Instant::now();
+    if let Some(session_id) = session_id {
+        entry.gateway_session_id = Some(session_id);
+    }
+    entry.bytes += frame.len();
+    entry.frames.push_back(frame.to_owned());
+    while entry.frames.len() > ATTACH_FRAME_CAP || entry.bytes > ATTACH_BYTES_CAP {
+        match entry.frames.pop_front() {
+            Some(evicted) => entry.bytes = entry.bytes.saturating_sub(evicted.len()),
+            None => break,
+        }
+    }
+}
+
+#[cfg(test)]
+fn attach_gateway_session(subject: &str, upstream: &str, attach_id: &str) -> Option<String> {
+    let inner = bus().lock();
+    inner
+        .attach
+        .get(&(
+            subject.to_owned(),
+            upstream.to_owned(),
+            attach_id.to_owned(),
+        ))
+        .and_then(|entry| entry.gateway_session_id.clone())
+}
+
+fn hex_id() -> String {
+    random_bytes(8).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ---- /api/ws proxy ---------------------------------------------------------
@@ -300,7 +590,16 @@ fn tungstenite_to_ax(msg: tungstenite::Message) -> Option<AxMessage> {
 
 /// Bidirectional frame pump between the browser socket and the
 /// tui-gateway upstream. First side to end closes the other.
-async fn proxy_socket(socket: WebSocket, upstream: String) {
+/// Outbound text frames are passively observed into the attach
+/// registry (session mapping + replay ring); a reattach's buffered
+/// frames are replayed to the client before live pumping starts.
+async fn proxy_socket(
+    socket: WebSocket,
+    upstream: String,
+    subject: String,
+    attach_id: String,
+    replay: Vec<String>,
+) {
     let (ws_stream, _resp) = match tokio_tungstenite::connect_async(&upstream).await {
         Ok(pair) => pair,
         Err(e) => {
@@ -322,6 +621,17 @@ async fn proxy_socket(socket: WebSocket, upstream: String) {
     let (mut client_tx, mut client_rx) = socket.split();
     let (mut upstream_tx, mut upstream_rx) = ws_stream.split();
 
+    // Reattach replay first, before any live upstream frame is pumped.
+    for frame in &replay {
+        if client_tx
+            .send(AxMessage::Text(frame.clone().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
     let client_to_upstream = async {
         while let Some(Ok(msg)) = client_rx.next().await {
             let is_close = matches!(msg, AxMessage::Close(_));
@@ -333,9 +643,22 @@ async fn proxy_socket(socket: WebSocket, upstream: String) {
             }
         }
     };
+    let observed_upstream = upstream.clone();
+    let observed_subject = subject.clone();
+    let observed_attach = attach_id.clone();
     let upstream_to_client = async {
         while let Some(Ok(msg)) = upstream_rx.next().await {
             let is_close = matches!(msg, tungstenite::Message::Close(_));
+            if let tungstenite::Message::Text(text) = &msg {
+                // Observe BEFORE forwarding: once the client sees the
+                // reply, the registry mapping is already recorded.
+                attach_observe_outbound(
+                    &observed_subject,
+                    &observed_upstream,
+                    &observed_attach,
+                    text,
+                );
+            }
             let Some(out) = tungstenite_to_ax(msg) else {
                 continue;
             };
@@ -354,19 +677,31 @@ async fn proxy_socket(socket: WebSocket, upstream: String) {
 
 async fn ws_with_upstream(uri: Uri, ws: WebSocketUpgrade, upstream: Option<String>) -> Response {
     let query = parse_query_map(uri.query().unwrap_or(""));
-    if ws_credential(&query) == Credential::Rejected {
+    let Some(subject) = authenticate_subject(&query) else {
         return err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
         );
-    }
+    };
     let Some(upstream) = upstream else {
         return err_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "tui gateway unavailable: PORT_TUI_WS is unset or invalid",
         );
     };
-    ws.on_upgrade(move |socket| proxy_socket(socket, upstream))
+    let attach = query.get("attach").filter(|v| !v.is_empty());
+    if let Some(token) = attach
+        && !valid_attach_token(token)
+    {
+        return err_response(StatusCode::BAD_REQUEST, "invalid attach token");
+    }
+    let (attach_id, replay) = attach_resolve(
+        &subject,
+        &upstream,
+        attach.map(String::as_str),
+        Instant::now(),
+    );
+    ws.on_upgrade(move |socket| proxy_socket(socket, upstream, subject, attach_id, replay))
         .into_response()
 }
 
@@ -681,12 +1016,34 @@ fn bad_value(query: &HashMap<String, String>, key: &str) -> bool {
         .is_some_and(|v| v.chars().any(|c| c == '\0' || c.is_control()))
 }
 
+/// Validate a `?resume=` session id against the owning profile's
+/// `state.db` (read-only door: never creates, never writes). Python
+/// resolves the newest descendant leaf; the read-only store exposes
+/// no continuation-edge lineage walk, so existence is validated here
+/// and the id passes through verbatim. Unknown/unreadable sessions
+/// are a typed failure detail (red line + close 1011 upstream).
+fn validate_resume_session(home: &Path, resume: &str) -> Result<String, String> {
+    let db_path = home.join("state.db");
+    let store = hermes_store::ReadOnlyStore::open_read_only(&db_path).map_err(|_| {
+        format!(
+            "chat session `{resume}` could not be validated against this profile's session store"
+        )
+    })?;
+    let session_id = hermes_contracts::SessionId::new(resume.to_owned());
+    match store.load_session(&session_id) {
+        Ok(Some(_record)) => Ok(resume.to_owned()),
+        Ok(None) => Err(format!("chat session `{resume}` not found in this profile")),
+        Err(_) => Err(format!(
+            "chat session `{resume}` could not be validated against this profile's session store"
+        )),
+    }
+}
+
 /// Resolve query params (`resume`, `profile`, `cwd`) to a spawn plan.
 /// `profile` is validated by the owning dashboard helper and scopes
 /// the child via `HERMES_HOME` (that profile's own home only).
-/// `resume` passes through as `HERMES_TUI_RESUME` verbatim (Python
-/// resolves the newest descendant against the profile session DB;
-/// this daemon does not open that DB — see package report).
+/// `resume` is validated against that profile's own session DB and
+/// only then passed as `HERMES_TUI_RESUME`.
 fn pty_plan(
     state: &DashboardState,
     query: &HashMap<String, String>,
@@ -702,16 +1059,25 @@ fn pty_plan(
         ("HERMES_TUI_INLINE".to_string(), "1".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
     ];
-    if let Some(resume) = query.get("resume").filter(|v| !v.is_empty()) {
-        envs.push(("HERMES_TUI_RESUME".to_string(), resume.clone()));
-    }
-    if let Some(profile) = query.get("profile").filter(|v| !v.is_empty()) {
-        match crate::dashboard_api::profile_home(state, Some(profile)) {
-            Ok(home) => envs.push(("HERMES_HOME".to_string(), home.display().to_string())),
-            Err(_resp) => {
-                return PtyPlan::Fail(format!("invalid profile `{profile}`"));
-            }
+    let profile_name = query.get("profile").filter(|v| !v.is_empty());
+    let home = match crate::dashboard_api::profile_home(state, profile_name.map(String::as_str)) {
+        Ok(home) => home,
+        Err(_resp) => {
+            return PtyPlan::Fail(format!(
+                "invalid profile `{}`",
+                profile_name.map_or("current", |v| v.as_str())
+            ));
         }
+    };
+    if let Some(resume) = query.get("resume").filter(|v| !v.trim().is_empty()) {
+        let resume = resume.trim();
+        match validate_resume_session(&home, resume) {
+            Ok(validated) => envs.push(("HERMES_TUI_RESUME".to_string(), validated)),
+            Err(detail) => return PtyPlan::Fail(detail),
+        }
+    }
+    if let Some(_profile) = profile_name {
+        envs.push(("HERMES_HOME".to_string(), home.display().to_string()));
     }
     let mut cwd: Option<PathBuf> = None;
     if let Some(raw) = query.get("cwd").filter(|v| !v.is_empty()) {
@@ -761,12 +1127,212 @@ pub async fn get_pty(
     get_pty_with_program(state, uri, ws, resolve_tui_command()).await
 }
 
-/// Chat transport routes (`/api/auth/ws-ticket`, `/api/ws`, `/api/pty`).
+// ---- /api/pub + /api/events ------------------------------------------------
+
+/// Resolve `(subject, channel)` for a pub/events request, or the
+/// pre-upgrade error response (401 bad credential, 400 bad channel).
+fn pub_events_key(query: &HashMap<String, String>) -> Result<(String, String), Response> {
+    let Some(subject) = authenticate_subject(query) else {
+        return Err(err_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing websocket ticket",
+        ));
+    };
+    let channel = query.get("channel").map(String::as_str).unwrap_or("");
+    if !valid_channel(channel) {
+        return Err(err_response(StatusCode::BAD_REQUEST, "invalid channel"));
+    }
+    Ok((subject, channel.to_owned()))
+}
+
+/// `POST /api/pub?channel=<id>` — publish one raw-text event into the
+/// `(subject, channel)` bus. Returns `202 {id, channel}`.
+pub async fn post_pub(State(_state): State<DashboardState>, uri: Uri, body: String) -> Response {
+    let query = parse_query_map(uri.query().unwrap_or(""));
+    let (subject, channel) = match pub_events_key(&query) {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    if body.is_empty() {
+        return err_response(StatusCode::BAD_REQUEST, "empty event payload");
+    }
+    if body.len() > MAX_EVENT_PAYLOAD_BYTES {
+        return err_response(StatusCode::PAYLOAD_TOO_LARGE, "event payload too large");
+    }
+    let id = bus_publish(&subject, &channel, body);
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "id": id, "channel": channel })),
+    )
+        .into_response()
+}
+
+/// `GET /api/pub?channel=<id>` (websocket) — the PTY-side publisher:
+/// every text frame is fanned out verbatim to `(subject, channel)`
+/// subscribers, mirroring Python `pub_ws`.
+pub async fn get_pub_ws(
+    State(_state): State<DashboardState>,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let query = parse_query_map(uri.query().unwrap_or(""));
+    let (subject, channel) = match pub_events_key(&query) {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    ws.on_upgrade(move |mut socket| async move {
+        while let Some(Ok(msg)) = socket.next().await {
+            match msg {
+                AxMessage::Text(text) => {
+                    let payload = text.to_string();
+                    if payload.len() <= MAX_EVENT_PAYLOAD_BYTES {
+                        bus_publish(&subject, &channel, payload);
+                    }
+                }
+                AxMessage::Binary(bytes) => {
+                    bus_publish(
+                        &subject,
+                        &channel,
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    );
+                }
+                AxMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    })
+    .into_response()
+}
+
+/// SSE stream state: replay backlog first, then live events, with a
+/// heartbeat comment whenever the bus is idle. Owns the subscriber
+/// registration; dropping the stream unsubscribes.
+struct EventsStreamState {
+    subject: String,
+    channel: String,
+    token: u64,
+    rx: mpsc::Receiver<BusEvent>,
+    replay: VecDeque<BusEvent>,
+}
+
+impl Drop for EventsStreamState {
+    fn drop(&mut self) {
+        bus_unsubscribe(&self.subject, &self.channel, self.token);
+    }
+}
+
+fn bus_event_to_sse(event: &BusEvent) -> Result<SseEvent, std::convert::Infallible> {
+    Ok(SseEvent::default()
+        .id(event.id.to_string())
+        .event("message")
+        .data(event.payload.clone()))
+}
+
+/// `GET /api/events?channel=<id>` — websocket subscribers (Python /
+/// SPA shape) when the request is a WS upgrade, otherwise an SSE
+/// stream: `id:`/`data:` per published event, `: heartbeat` comments
+/// while idle, and `Last-Event-ID` (header or `?last_event_id=`)
+/// resume replay from the bounded per-channel history.
+pub async fn get_events(
+    State(state): State<DashboardState>,
+    req: axum::extract::Request,
+) -> Response {
+    let headers = req.headers().clone();
+    let query = parse_query_map(req.uri().query().unwrap_or(""));
+    let (subject, channel) = match pub_events_key(&query) {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    let is_ws_upgrade = headers
+        .get("upgrade")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if is_ws_upgrade {
+        use axum::extract::FromRequestParts;
+        let (mut parts, _body) = req.into_parts();
+        let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+            Ok(ws) => ws,
+            Err(rejection) => return rejection.into_response(),
+        };
+        return ws
+            .on_upgrade(move |mut socket| async move {
+                let (token, mut rx, _history) = bus_subscribe(&subject, &channel);
+                loop {
+                    tokio::select! {
+                        event = rx.recv() => {
+                            match event {
+                                Some(event) => {
+                                    if socket.send(AxMessage::Text(event.payload.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        msg = socket.next() => {
+                            match msg {
+                                // Subscribers don't speak; drain until disconnect.
+                                Some(Ok(AxMessage::Close(_))) | None | Some(Err(_)) => break,
+                                Some(Ok(_)) => {}
+                            }
+                        }
+                    }
+                }
+                bus_unsubscribe(&subject, &channel, token);
+            })
+            .into_response();
+    }
+    let last_seen_id: u64 = headers
+        .get("Last-Event-ID")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .or_else(|| {
+            query
+                .get("last_event_id")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    let (token, rx, history) = bus_subscribe(&subject, &channel);
+    let replay: VecDeque<BusEvent> = history
+        .into_iter()
+        .filter(|event| event.id > last_seen_id)
+        .collect();
+    let state = EventsStreamState {
+        subject,
+        channel,
+        token,
+        rx,
+        replay,
+    };
+    let stream = futures::stream::unfold(state, |mut st| async move {
+        if let Some(event) = st.replay.pop_front() {
+            return Some((bus_event_to_sse(&event), st));
+        }
+        tokio::select! {
+            event = st.rx.recv() => event.map(|event| (bus_event_to_sse(&event), st)),
+            _ = tokio::time::sleep(SSE_HEARTBEAT_INTERVAL) => {
+                Some((Ok(SseEvent::default().comment("heartbeat")), st))
+            }
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(SSE_HEARTBEAT_INTERVAL)
+                .text("heartbeat"),
+        )
+        .into_response()
+}
+
+/// Chat transport routes (`/api/auth/ws-ticket`, `/api/ws`, `/api/pty`,
+/// `/api/pub`, `/api/events`).
 pub fn routes() -> Router<DashboardState> {
     Router::new()
         .route("/api/auth/ws-ticket", post(post_ws_ticket))
         .route("/api/ws", get(get_ws))
         .route("/api/pty", get(get_pty))
+        .route("/api/pub", get(get_pub_ws).post(post_pub))
+        .route("/api/events", get(get_events))
 }
 
 #[cfg(test)]
@@ -1145,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn routes_exposes_three_chat_endpoints() {
+    fn routes_exposes_chat_endpoints() {
         // routes() is typed Router<DashboardState>; merged by the
         // integrator. Here we only assert it builds with state.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1469,5 +2035,374 @@ mod tests {
         );
 
         let _ = client.send(tungstenite::Message::Close(None)).await;
+    }
+
+    // ---- pub/events bus + attach registry + PTY resume validation -------
+    //
+    // Isolation: every test below uses a unique channel / attach id /
+    // upstream URL, because the bus singleton is process-global and
+    // tests run in parallel.
+
+    #[test]
+    fn channel_and_attach_validation_rules() {
+        assert!(valid_channel("chat-tab-1"));
+        assert!(valid_channel("a.b_c-D9"));
+        assert!(!valid_channel(""));
+        assert!(!valid_channel("bad channel!"));
+        assert!(!valid_channel(&"x".repeat(129)));
+        assert!(valid_attach_token("attach-123"));
+        assert!(!valid_attach_token(""));
+        assert!(!valid_attach_token("bad\u{1}token"));
+        assert!(!valid_attach_token(&"y".repeat(257)));
+    }
+
+    #[test]
+    fn bus_publish_is_keyed_by_subject() {
+        let (_token, mut rx, _history) = bus_subscribe("subject-alice", "chan-iso-1");
+        // A different subject on the same channel never cross-delivers.
+        bus_publish("subject-bob", "chan-iso-1", "bob-only".to_string());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        bus_publish("subject-alice", "chan-iso-1", "alice-event".to_string());
+        let got = rx.try_recv().expect("alice event delivered");
+        assert_eq!(got.payload, "alice-event");
+    }
+
+    #[test]
+    fn attach_entries_expire_after_ttl() {
+        let subject = "subject-ttl";
+        let upstream = "ws://127.0.0.1:9/ws";
+        let t0 = Instant::now();
+        let (attach_id, replay) = attach_resolve(subject, upstream, Some("ttl-attach-1"), t0);
+        assert_eq!(attach_id, "ttl-attach-1");
+        assert!(replay.is_empty());
+        attach_observe_outbound(
+            subject,
+            upstream,
+            &attach_id,
+            &json!({"id":"x","result":{"session_id":"sess-ttl"}}).to_string(),
+        );
+        assert_eq!(
+            attach_gateway_session(subject, upstream, &attach_id).as_deref(),
+            Some("sess-ttl")
+        );
+        // After the Python keep-alive TTL the entry is pruned: a
+        // reattach mints a fresh, empty entry.
+        let later = t0 + ATTACH_TTL + Duration::from_secs(1);
+        let (_id2, replay2) = attach_resolve(subject, upstream, Some("ttl-attach-1"), later);
+        assert!(replay2.is_empty(), "expired entry must not replay");
+        assert_eq!(
+            attach_gateway_session(subject, upstream, "ttl-attach-1"),
+            None
+        );
+    }
+
+    async fn read_sse_until<S, B, E>(stream: &mut S, needle: &str) -> String
+    where
+        S: futures::Stream<Item = Result<B, E>> + Unpin,
+        B: AsRef<[u8]>,
+    {
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !collected.contains(needle) && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+                Ok(Some(Ok(bytes))) => collected.push_str(&String::from_utf8_lossy(bytes.as_ref())),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        collected
+    }
+
+    #[tokio::test]
+    async fn pub_post_to_sse_events_roundtrip_with_last_event_id_resume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = serve_on_ephemeral(routes().with_state(test_state(dir.path()))).await;
+        let channel = "sse-chan-01";
+        let client = reqwest::Client::new();
+
+        // Publish before subscribing; Last-Event-ID resume replays it.
+        let resp = client
+            .post(format!(
+                "http://{addr}/api/pub?channel={channel}&token=test"
+            ))
+            .body("first-event-payload")
+            .send()
+            .await
+            .expect("post pub");
+        assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+        let posted: Value = resp.json().await.expect("pub accepted json");
+        let first_id = posted["id"].as_u64().expect("event id");
+
+        let sse = client
+            .get(format!(
+                "http://{addr}/api/events?channel={channel}&token=test"
+            ))
+            .header("Last-Event-ID", "0")
+            .send()
+            .await
+            .expect("sse connect");
+        assert_eq!(sse.status(), reqwest::StatusCode::OK);
+        let mut stream = sse.bytes_stream();
+        let chunk = read_sse_until(&mut stream, "first-event-payload").await;
+        assert!(
+            chunk.contains("data: first-event-payload"),
+            "replayed event data: {chunk:?}"
+        );
+        assert!(
+            chunk.contains(&format!("id: {first_id}")),
+            "replayed event id: {chunk:?}"
+        );
+
+        // Live publish while subscribed arrives on the same stream.
+        let resp = client
+            .post(format!(
+                "http://{addr}/api/pub?channel={channel}&token=test"
+            ))
+            .body("second-event-payload")
+            .send()
+            .await
+            .expect("post live pub");
+        assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+        let chunk = read_sse_until(&mut stream, "second-event-payload").await;
+        assert!(
+            chunk.contains("data: second-event-payload"),
+            "live event data: {chunk:?}"
+        );
+
+        // Bad channel / missing credential are rejected, never panicked.
+        let bad_channel = client
+            .post(format!("http://{addr}/api/pub?channel=bad!chan&token=test"))
+            .body("x")
+            .send()
+            .await
+            .expect("bad channel request");
+        assert_eq!(bad_channel.status(), reqwest::StatusCode::BAD_REQUEST);
+        let no_cred = client
+            .post(format!("http://{addr}/api/pub?channel={channel}"))
+            .body("x")
+            .send()
+            .await
+            .expect("no credential request");
+        assert_eq!(no_cred.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn ws_pub_fans_out_to_ws_events_subscriber() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = serve_on_ephemeral(routes().with_state(test_state(dir.path()))).await;
+        let channel = "ws-chan-01";
+        let (mut publisher, _resp) = tokio_tungstenite::connect_async(&format!(
+            "ws://{addr}/api/pub?channel={channel}&token=test"
+        ))
+        .await
+        .expect("connect ws pub");
+        let (mut subscriber, _resp) = tokio_tungstenite::connect_async(&format!(
+            "ws://{addr}/api/events?channel={channel}&token=test"
+        ))
+        .await
+        .expect("connect ws events");
+
+        publisher
+            .send(tungstenite::Message::Text(
+                "{\"type\":\"tool-call\",\"marker\":\"ws-fanout-7\"}".into(),
+            ))
+            .await
+            .expect("publish frame");
+        let frame = tokio::time::timeout(Duration::from_secs(10), subscriber.next())
+            .await
+            .expect("fanout frame in time")
+            .expect("fanout frame present")
+            .expect("fanout frame ok");
+        match frame {
+            tungstenite::Message::Text(text) => {
+                assert!(text.contains("ws-fanout-7"), "fanned payload: {text:?}");
+            }
+            other => panic!("expected text fanout frame, got {other:?}"),
+        }
+
+        // Invalid channel is refused before upgrade.
+        assert!(
+            tokio_tungstenite::connect_async(&format!(
+                "ws://{addr}/api/events?channel=bad!chan&token=test"
+            ))
+            .await
+            .is_err(),
+            "invalid channel must be rejected"
+        );
+        let _ = publisher.send(tungstenite::Message::Close(None)).await;
+        let _ = subscriber.send(tungstenite::Message::Close(None)).await;
+    }
+
+    async fn attach_test_handler(
+        axum::extract::Extension(upstream): axum::extract::Extension<String>,
+        uri: Uri,
+        ws: WebSocketUpgrade,
+    ) -> Response {
+        ws_with_upstream(uri, ws, Some(upstream)).await
+    }
+
+    async fn recv_until_session_id(client: &mut TestWsClient, session_id: &str, what: &str) {
+        for _ in 0..64 {
+            let frame = recv_ws_json(client).await;
+            if frame["result"]["session_id"].as_str() == Some(session_id) {
+                return;
+            }
+        }
+        panic!("{what}: no frame carried session_id {session_id}");
+    }
+
+    #[tokio::test]
+    async fn ws_attach_reconnect_replays_frames_and_reuses_gateway_session() {
+        let (gw_addr, gw_handle) = hermes_tui_gateway::serve(
+            hermes_tui_gateway::AppState::with_echo(),
+            "127.0.0.1:0".parse().expect("loopback addr"),
+        )
+        .await
+        .expect("serve tui gateway");
+        let upstream = format!("ws://{gw_addr}/ws");
+        let addr = serve_on_ephemeral(
+            Router::new()
+                .route("/api/ws", get(attach_test_handler))
+                .layer(axum::extract::Extension(upstream.clone())),
+        )
+        .await;
+        let attach = "attach-resume-1";
+
+        let session_id = {
+            let (mut client, _resp) = tokio_tungstenite::connect_async(&format!(
+                "ws://{addr}/api/ws?token=test&attach={attach}"
+            ))
+            .await
+            .expect("first attach connect");
+            let ready = recv_ws_json(&mut client).await;
+            assert_eq!(ready["params"]["type"], "gateway.ready");
+            let created = rpc_call(
+                &mut client,
+                "a1",
+                "session.create",
+                json!({"title": "attach-test"}),
+            )
+            .await;
+            let session_id = created["result"]["session_id"]
+                .as_str()
+                .expect("session id")
+                .to_owned();
+            let submit = rpc_call(
+                &mut client,
+                "a2",
+                "prompt.submit",
+                json!({"session_id": session_id, "text": "attach ping"}),
+            )
+            .await;
+            assert_eq!(submit["result"]["status"], "streaming");
+            // Passive observation recorded the mapping before the
+            // client ever saw the replies.
+            assert_eq!(
+                attach_gateway_session("loopback", &upstream, attach).as_deref(),
+                Some(session_id.as_str())
+            );
+            let _ = client.send(tungstenite::Message::Close(None)).await;
+            session_id
+        };
+
+        // Reattach with the same token: buffered outbound frames
+        // replay first, then the same gateway session answers.
+        let (mut client, _resp) = tokio_tungstenite::connect_async(&format!(
+            "ws://{addr}/api/ws?token=test&attach={attach}"
+        ))
+        .await
+        .expect("reattach connect");
+        recv_until_session_id(&mut client, &session_id, "reattach replay").await;
+        let listed = rpc_call(&mut client, "b1", "session.list", json!({})).await;
+        let sessions = listed["result"]["sessions"].as_array().expect("sessions");
+        assert!(
+            sessions
+                .iter()
+                .any(|s| s["session_id"].as_str() == Some(&session_id)),
+            "reattach must reuse the same gateway session: {listed}"
+        );
+        let submit = rpc_call(
+            &mut client,
+            "b2",
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "after reattach"}),
+        )
+        .await;
+        assert!(
+            submit.get("error").is_none(),
+            "prompt after reattach: {submit}"
+        );
+        assert_eq!(submit["result"]["assistant_text"], "echo: after reattach");
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+
+        // Implicit resume: a plain connect (no attach) for the same
+        // subject/upstream also replays the active entry's frames.
+        let (mut plain, _resp) =
+            tokio_tungstenite::connect_async(&format!("ws://{addr}/api/ws?token=test"))
+                .await
+                .expect("plain reconnect");
+        recv_until_session_id(&mut plain, &session_id, "implicit resume replay").await;
+        let _ = plain.send(tungstenite::Message::Close(None)).await;
+
+        gw_handle.abort();
+    }
+
+    #[test]
+    fn pty_resume_validated_against_own_state_db() {
+        use hermes_store::SessionRepo;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let program = (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "true".to_string()],
+        );
+        let plan_with = |resume: &str| {
+            let mut query: HashMap<String, String> = HashMap::new();
+            query.insert("resume".to_string(), resume.to_string());
+            pty_plan(&state, &query, program.clone())
+        };
+
+        // No state.db at all: nothing can validate -> typed failure.
+        assert!(matches!(plan_with("sess-any"), PtyPlan::Fail(_)));
+
+        // Seed the profile's own state.db through hermes-store.
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&home.join("state.db"))
+                .expect("open own db");
+            holder
+                .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                    session_id: hermes_contracts::SessionId::new("sess-known"),
+                    source: "cli".to_string(),
+                    parent_session_id: None,
+                    model: None,
+                    user_id: None,
+                    session_key: None,
+                })
+                .expect("seed session");
+        }
+
+        // Known session passes and is handed to the child verbatim.
+        match plan_with("sess-known") {
+            PtyPlan::Spawn { envs, .. } => {
+                assert!(
+                    envs.iter()
+                        .any(|(k, v)| k == "HERMES_TUI_RESUME" && v == "sess-known"),
+                    "resume env present: {envs:?}"
+                );
+            }
+            PtyPlan::Fail(detail) => panic!("known session must pass, got fail: {detail}"),
+        }
+
+        // Unknown session is a typed failure, never passed through.
+        match plan_with("sess-missing") {
+            PtyPlan::Fail(detail) => {
+                assert!(detail.contains("not found"), "typed detail: {detail}");
+            }
+            PtyPlan::Spawn { .. } => panic!("unknown session must be rejected"),
+        }
     }
 }

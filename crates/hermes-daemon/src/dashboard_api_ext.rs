@@ -13,12 +13,16 @@
 //! summaries report `state: "configured"` (mirroring the never-connected
 //! `Disconnected` state of `hermes-extensions`' MCP registry) instead of a
 //! live connection state. Endpoints that would need a live probe, an OAuth
-//! worker, a git/catalog plugin install, or Python plugin loading answer
-//! with a structured 409 (or the Python 410 for the removed MCP catalog)
-//! rather than faking success; see the integrator handoff for the full
-//! list. Local plugin installs (a directory or `.zip` bundle under the
-//! profile home / `HERMES_HOME`) are real: staged, manifest-validated,
-//! hash-recorded in an install sidecar, and published atomically.
+//! worker, or Python plugin loading answer with a structured 409 (or the
+//! Python 410 for the removed MCP catalog) rather than faking success; see
+//! the integrator handoff for the full list. Plugin installs are real for
+//! every source shape: a local directory or `.zip` bundle under the profile
+//! home / `HERMES_HOME`, a git URL or local repository (shallow clone with
+//! fixed argv, optional ref pin verified by rev-parse), a remote `.zip`
+//! URL, or a curated-catalog name resolved against the published catalog
+//! index (`HERMES_PLUGIN_CATALOG_URL` overrides its source). All of them
+//! run the same manifest validation, tree hashing, install sidecar, and
+//! atomic publish; update/update-all re-stage from the recorded source.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -54,7 +58,7 @@ fn server_err(detail: impl Into<String>) -> Response {
 }
 
 /// Structured refusal for capabilities this daemon does not run (live MCP
-/// probes/OAuth, git plugin installs, Python plugin loading). Never a
+/// probes/OAuth, Python plugin loading). Never a
 /// fake success: the body says why and what backs the route instead.
 fn unavailable(detail: impl Into<String>) -> Response {
     (
@@ -2193,22 +2197,29 @@ pub async fn disable_agent_plugin(
     set_agent_plugin_enabled(&state, &uri, &name, false).await
 }
 
-// ---- Local agent-plugin install / update ------------------------------------
+// ---- Agent-plugin install / update ------------------------------------------
 //
 // Python installs clone a git source at a pinned revision and scan it
-// (`plugins_cmd_install._install_plugin_core`); this daemon runs no git and
-// no Python, so the supported source is a local one: a plugin directory or
-// a `.zip` bundle inside the profile home (or under `HERMES_HOME`). The
-// flow mirrors the Python core's shape without its clone/scan: stage the
-// tree under `<profile>/plugins/.install-<unique>`, validate the manifest
-// the scanners read (`plugin.yaml`/`plugin.yml`, else `plugin.json`, else
-// `dashboard/manifest.json` — a mapping with a safe single-segment name),
-// hash the staged tree, swap it into `<profile>/plugins/<name>` by rename
-// (old tree parked as a backup until the swap lands), and record the
-// source path + content hash in `<plugin>/.hermes-install.json`.
-// Update/update-all re-stage from that recorded source and publish only
-// when the content hash changed. Git, `owner/repo` shorthand, and
-// curated-catalog installs stay operator-CLI territory and say so.
+// (`plugins_cmd_install._install_plugin_core`); this daemon runs no Python
+// scan, but every install source shape runs the same core flow here: stage
+// the tree under `<profile>/plugins/.install-<unique>`, validate the
+// manifest the scanners read (`plugin.yaml`/`plugin.yml`, else
+// `plugin.json`, else `dashboard/manifest.json` — a mapping with a safe
+// single-segment name), hash the staged tree, swap it into
+// `<profile>/plugins/<name>` by rename (old tree parked as a backup until
+// the swap lands), and record the source + content hash in
+// `<plugin>/.hermes-install.json`. Sources: a local directory or `.zip`
+// bundle inside the profile home (or under `HERMES_HOME`), a git URL
+// (`https://`, `ssh://`, `git@host:path`, `file://`, a local repository
+// path under the profile home, or `owner/repo` shorthand) cloned with
+// fixed argv and an optional rev-parse-verified ref pin, a remote `.zip`
+// URL, or a `catalog_name` resolved against the published catalog index
+// (`hermes_cli.plugin_catalog.LIVE_CATALOG_URL`, overridable with
+// `HERMES_PLUGIN_CATALOG_URL`; index cached at
+// `<profile>/plugins/.catalog-cache.json`). Update/update-all re-stage
+// from the recorded source and publish only when it changed: content hash
+// for local/zip sources, resolved HEAD for git sources, the catalog pin
+// for catalog sources.
 
 const INSTALL_SIDECAR: &str = ".hermes-install.json";
 
@@ -2595,6 +2606,22 @@ fn resolve_local_source(state: &DashboardState, home: &Path, raw: &str) -> Resul
     Ok(canonical)
 }
 
+/// Provenance recorded in the install sidecar beyond the local source
+/// path/hash: the (credential-scrubbed) git or download URL, the ref the
+/// install was pinned to, the resolved commit, and the catalog entry it
+/// came from. `None` fields are omitted from the sidecar, so pre-git
+/// sidecars keep their exact shape.
+#[derive(Clone, Default)]
+struct InstallMeta {
+    git_url: Option<String>,
+    git_ref: Option<String>,
+    git_sha: Option<String>,
+    source_url: Option<String>,
+    catalog_name: Option<String>,
+    catalog_sha: Option<String>,
+    subdir: Option<String>,
+}
+
 struct StagedInstall {
     stage_root: PathBuf,
     manifest: Value,
@@ -2603,10 +2630,49 @@ struct StagedInstall {
     source_sha256: String,
     source_path: PathBuf,
     source_kind: &'static str,
+    meta: InstallMeta,
 }
 
 fn discard_staged(staged: &StagedInstall) {
     let _ = std::fs::remove_dir_all(&staged.stage_root);
+}
+
+fn plugins_dir_of(home: &Path) -> Result<PathBuf, String> {
+    let plugins_dir = home.join("plugins");
+    std::fs::create_dir_all(&plugins_dir)
+        .map_err(|e| format!("io: create {}: {e}", plugins_dir.display()))?;
+    Ok(plugins_dir)
+}
+
+fn new_stage_root(plugins_dir: &Path) -> PathBuf {
+    plugins_dir.join(format!(".install-{}", unique_suffix()))
+}
+
+/// Validate and hash an already-populated staging tree. `source_sha256`
+/// overrides the tree hash as the recorded source fingerprint (zip
+/// bundles hash the archive bytes, mirroring the local pipeline).
+fn finish_staged_tree(
+    stage_root: PathBuf,
+    fallback: &str,
+    source_path: PathBuf,
+    source_kind: &'static str,
+    source_sha256: Option<String>,
+    meta: InstallMeta,
+) -> Result<StagedInstall, String> {
+    let manifest = load_install_manifest(&stage_root)?;
+    let name = staged_plugin_name(&manifest, fallback)?;
+    let tree_sha256 = hash_tree(&stage_root)?;
+    let source_sha256 = source_sha256.unwrap_or_else(|| tree_sha256.clone());
+    Ok(StagedInstall {
+        stage_root,
+        manifest,
+        name,
+        tree_sha256,
+        source_sha256,
+        source_path,
+        source_kind,
+        meta,
+    })
 }
 
 /// Stage a validated source tree under `<home>/plugins/.install-<unique>`
@@ -2614,10 +2680,8 @@ fn discard_staged(staged: &StagedInstall) {
 /// is moved into its final place here, so a rejection leaves any prior
 /// install untouched.
 fn stage_install_source(home: &Path, source: &Path) -> Result<StagedInstall, String> {
-    let plugins_dir = home.join("plugins");
-    std::fs::create_dir_all(&plugins_dir)
-        .map_err(|e| format!("io: create {}: {e}", plugins_dir.display()))?;
-    let stage_root = plugins_dir.join(format!(".install-{}", unique_suffix()));
+    let plugins_dir = plugins_dir_of(home)?;
+    let stage_root = new_stage_root(&plugins_dir);
     let staged = (|| -> Result<StagedInstall, String> {
         let is_zip = !source.is_dir();
         if is_zip {
@@ -2625,7 +2689,6 @@ fn stage_install_source(home: &Path, source: &Path) -> Result<StagedInstall, Str
         } else {
             copy_source_tree(source, &stage_root, true)?;
         }
-        let manifest = load_install_manifest(&stage_root)?;
         let fallback = if is_zip {
             source
                 .file_stem()
@@ -2637,22 +2700,86 @@ fn stage_install_source(home: &Path, source: &Path) -> Result<StagedInstall, Str
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
         };
-        let name = staged_plugin_name(&manifest, &fallback)?;
-        let tree_sha256 = hash_tree(&stage_root)?;
         let source_sha256 = if is_zip {
-            hash_file_hex(source)?
+            Some(hash_file_hex(source)?)
         } else {
-            tree_sha256.clone()
+            None
         };
-        Ok(StagedInstall {
-            stage_root: stage_root.clone(),
-            manifest,
-            name,
-            tree_sha256,
+        finish_staged_tree(
+            stage_root.clone(),
+            &fallback,
+            source.to_path_buf(),
+            if is_zip { "zip" } else { "dir" },
             source_sha256,
-            source_path: source.to_path_buf(),
-            source_kind: if is_zip { "zip" } else { "dir" },
-        })
+            InstallMeta::default(),
+        )
+    })();
+    match staged {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            Err(e)
+        }
+    }
+}
+
+/// Stage a tree that already exists on disk (a fresh git clone root or
+/// its subdirectory) through the same copy/validate/hash pipeline.
+fn stage_copied_tree(
+    home: &Path,
+    tree: &Path,
+    fallback: &str,
+    source_path: PathBuf,
+    source_kind: &'static str,
+    meta: InstallMeta,
+) -> Result<StagedInstall, String> {
+    let plugins_dir = plugins_dir_of(home)?;
+    let stage_root = new_stage_root(&plugins_dir);
+    let staged = (|| -> Result<StagedInstall, String> {
+        copy_source_tree(tree, &stage_root, true)?;
+        finish_staged_tree(
+            stage_root.clone(),
+            fallback,
+            source_path,
+            source_kind,
+            None,
+            meta,
+        )
+    })();
+    match staged {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            Err(e)
+        }
+    }
+}
+
+/// Stage a `.zip` file already on disk (a downloaded bundle) through the
+/// same extraction/validation pipeline as a local bundle. `source_path`
+/// is what the sidecar records (the scrubbed download URL, never the
+/// temp file), so update can re-download it.
+fn stage_zip_file(
+    home: &Path,
+    zip_path: &Path,
+    fallback: &str,
+    source_path: PathBuf,
+    source_kind: &'static str,
+    meta: InstallMeta,
+) -> Result<StagedInstall, String> {
+    let plugins_dir = plugins_dir_of(home)?;
+    let stage_root = new_stage_root(&plugins_dir);
+    let staged = (|| -> Result<StagedInstall, String> {
+        extract_zip_bundle(zip_path, &stage_root)?;
+        let source_sha256 = hash_file_hex(zip_path)?;
+        finish_staged_tree(
+            stage_root.clone(),
+            fallback,
+            source_path,
+            source_kind,
+            Some(source_sha256),
+            meta,
+        )
     })();
     match staged {
         Ok(s) => Ok(s),
@@ -2728,7 +2855,7 @@ fn publish_staged_plugin(
         std::fs::rename(&staged.stage_root, target)
             .map_err(|e| format!("io: publish {}: {e}", target.display()))?;
     }
-    let sidecar = json!({
+    let mut sidecar = json!({
         "plugin_name": staged.name,
         "source_path": staged.source_path.display().to_string(),
         "source_kind": staged.source_kind,
@@ -2736,6 +2863,22 @@ fn publish_staged_plugin(
         "source_sha256": staged.source_sha256,
         "installed_at": iso_from_unix(now_unix_s()),
     });
+    if let Some(map) = sidecar.as_object_mut() {
+        let meta = &staged.meta;
+        for (key, value) in [
+            ("git_url", &meta.git_url),
+            ("git_ref", &meta.git_ref),
+            ("git_sha", &meta.git_sha),
+            ("source_url", &meta.source_url),
+            ("catalog_name", &meta.catalog_name),
+            ("catalog_sha", &meta.catalog_sha),
+            ("subdir", &meta.subdir),
+        ] {
+            if let Some(text) = value {
+                map.insert(key.to_owned(), json!(text));
+            }
+        }
+    }
     let sidecar_text = serde_json::to_string_pretty(&sidecar)
         .map_err(|e| format!("io: install sidecar encode: {e}"))?;
     atomic_write(&target.join(INSTALL_SIDECAR), sidecar_text.as_bytes())
@@ -2744,12 +2887,27 @@ fn publish_staged_plugin(
     Ok(target.to_path_buf())
 }
 
-/// Map a stage/publish error string to a response (`io:`prefix = 500).
+/// Map a stage/publish error string to a response (`io:` = 500,
+/// `badgw:` = 502 for upstream fetch/clone failures, plain = 400).
 fn install_error_response(message: String) -> Response {
-    match message.strip_prefix("io:") {
-        Some(msg) => server_err(msg.trim().to_owned()),
-        None => bad(message),
+    if let Some(msg) = message.strip_prefix("io:") {
+        server_err(msg.trim().to_owned())
+    } else if let Some(msg) = message.strip_prefix("badgw:") {
+        err(StatusCode::BAD_GATEWAY, msg.trim().to_owned())
+    } else {
+        bad(message)
     }
+}
+
+/// Drop the `io:`/`badgw:` transport prefixes for per-plugin update
+/// detail strings, which are shown verbatim in update-all results.
+fn plain_detail(message: &str) -> String {
+    message
+        .strip_prefix("badgw:")
+        .or_else(|| message.strip_prefix("io:"))
+        .unwrap_or(message)
+        .trim()
+        .to_owned()
 }
 
 fn read_install_sidecar(plugin_dir: &Path) -> Option<Value> {
@@ -2805,33 +2963,43 @@ fn set_plugin_enabled_in_config(home: &Path, name: &str, enable: bool) -> ApiRes
     Ok(())
 }
 
-/// Re-stage one installed plugin from its recorded source and publish
-/// when the content hash changed. `Ok(true)` = updated, `Ok(false)` =
-/// already current. Any failure leaves the installed tree untouched.
-fn refresh_installed_plugin(
-    state: &DashboardState,
-    home: &Path,
-    plugin_dir: &Path,
-    sidecar: &Value,
-) -> Result<bool, String> {
-    let source_raw = sidecar
-        .get("source_path")
+fn sidecar_str<'a>(sidecar: &'a Value, key: &str) -> Option<&'a str> {
+    sidecar
+        .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "recorded install source path is missing".to_owned())?;
-    let recorded_name = sidecar
-        .get("plugin_name")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let source = resolve_local_source(state, home, source_raw)?;
-    let staged = stage_install_source(home, &source)?;
+}
+
+/// Publish a re-staged tree over the installed one (force), refusing a
+/// manifest rename. The caller discards the staged tree on error.
+fn publish_refreshed_plugin(
+    home: &Path,
+    staged: &StagedInstall,
+    plugin_dir: &Path,
+    recorded_name: &str,
+) -> Result<(), String> {
     if !recorded_name.is_empty() && staged.name != recorded_name {
-        discard_staged(&staged);
         return Err(format!(
             "install source manifest name '{}' no longer matches installed plugin '{recorded_name}'",
             staged.name
         ));
     }
+    publish_staged_plugin(home, staged, plugin_dir, true).map(|_| ())
+}
+
+/// Re-stage one installed plugin from its recorded local source and
+/// publish when the content hash changed.
+fn refresh_local_plugin(
+    state: &DashboardState,
+    home: &Path,
+    plugin_dir: &Path,
+    sidecar: &Value,
+) -> Result<bool, String> {
+    let source_raw = sidecar_str(sidecar, "source_path")
+        .ok_or_else(|| "recorded install source path is missing".to_owned())?;
+    let recorded_name = sidecar_str(sidecar, "plugin_name").unwrap_or("");
+    let source = resolve_local_source(state, home, source_raw)?;
+    let staged = stage_install_source(home, &source)?;
     let recorded_tree = sidecar.get("sha256").and_then(Value::as_str).unwrap_or("");
     let recorded_source = sidecar
         .get("source_sha256")
@@ -2841,11 +3009,167 @@ fn refresh_installed_plugin(
         discard_staged(&staged);
         return Ok(false);
     }
-    if let Err(e) = publish_staged_plugin(home, &staged, plugin_dir, true) {
+    if let Err(e) = publish_refreshed_plugin(home, &staged, plugin_dir, recorded_name) {
         discard_staged(&staged);
         return Err(e);
     }
     Ok(true)
+}
+
+/// Git refresh: a full-SHA pin never moves; a branch/tag ref (or the
+/// default branch) is re-resolved (rev-parse locally, ls-remote for
+/// remotes) and re-cloned at the new commit only when it moved.
+async fn refresh_git_plugin(
+    state: &DashboardState,
+    home: &Path,
+    plugin_dir: &Path,
+    sidecar: &Value,
+) -> Result<bool, String> {
+    let recorded_name = sidecar_str(sidecar, "plugin_name").unwrap_or("");
+    let git_url = sidecar_str(sidecar, "git_url")
+        .or_else(|| sidecar_str(sidecar, "source_path"))
+        .ok_or_else(|| "recorded git source is missing".to_owned())?;
+    let recorded_sha = sidecar_str(sidecar, "git_sha")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if recorded_sha.is_empty() {
+        return Err(
+            "recorded git revision is missing; reinstall the plugin to record it".to_owned(),
+        );
+    }
+    let git_ref = sidecar_str(sidecar, "git_ref").map(str::to_owned);
+    if let Some(r) = &git_ref
+        && is_full_sha(r)
+    {
+        return Ok(false);
+    }
+    let parsed = parse_git_identifier(state, home, git_url)?;
+    let target_sha = git_resolve_remote_head(&parsed, git_ref.as_deref())?;
+    if target_sha == recorded_sha {
+        return Ok(false);
+    }
+    let meta = InstallMeta {
+        git_ref: git_ref.clone(),
+        subdir: parsed.subdir.clone(),
+        ..InstallMeta::default()
+    };
+    let staged = stage_git_blocking(
+        home.to_path_buf(),
+        parsed,
+        Some(target_sha),
+        git_ref,
+        "git",
+        meta,
+    )
+    .await?;
+    if let Err(e) = publish_refreshed_plugin(home, &staged, plugin_dir, recorded_name) {
+        discard_staged(&staged);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Catalog refresh: re-read the index and re-stage the entry when its
+/// pin (git SHA) or zip URL moved since install.
+async fn refresh_catalog_plugin(
+    state: &DashboardState,
+    home: &Path,
+    plugin_dir: &Path,
+    sidecar: &Value,
+) -> Result<bool, String> {
+    let recorded_name = sidecar_str(sidecar, "plugin_name").unwrap_or("");
+    let catalog_name = sidecar_str(sidecar, "catalog_name")
+        .ok_or_else(|| "recorded catalog name is missing".to_owned())?
+        .to_owned();
+    let index = load_catalog_index(home)
+        .await
+        .map_err(|e| plain_detail(&e))?;
+    let Some(entry) = index
+        .entries
+        .iter()
+        .find(|e| e.name == catalog_name)
+        .cloned()
+    else {
+        return Err(format!(
+            "Plugin '{catalog_name}' is no longer in the catalog; leaving the installed copy unchanged"
+        ));
+    };
+    if let Some(removed) = removed_match(&index, &[catalog_name.as_str()]) {
+        return Err(removed_install_message(removed));
+    }
+    let kind = sidecar_str(sidecar, "source_kind").unwrap_or("");
+    let recorded_sha = sidecar_str(sidecar, "catalog_sha")
+        .or_else(|| sidecar_str(sidecar, "git_sha"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let unchanged = if kind == "catalog-zip" {
+        entry.zip_url.is_some()
+            && entry.zip_url.as_deref() == sidecar_str(sidecar, "source_url")
+            && entry.sha.as_deref().unwrap_or("") == recorded_sha
+    } else if let Some(sha) = &entry.sha {
+        entry.zip_url.is_none() && *sha == recorded_sha
+    } else {
+        false
+    };
+    if unchanged {
+        return Ok(false);
+    }
+    let staged = stage_catalog_entry(state, home, &entry, None).await?;
+    if let Err(e) = publish_refreshed_plugin(home, &staged, plugin_dir, recorded_name) {
+        discard_staged(&staged);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Remote-zip refresh: re-download and publish only when the archive
+/// (and therefore the tree) actually changed.
+async fn refresh_url_zip_plugin(
+    home: &Path,
+    plugin_dir: &Path,
+    sidecar: &Value,
+) -> Result<bool, String> {
+    let recorded_name = sidecar_str(sidecar, "plugin_name").unwrap_or("");
+    let url = sidecar_str(sidecar, "source_url")
+        .or_else(|| sidecar_str(sidecar, "source_path"))
+        .ok_or_else(|| "recorded .zip URL is missing".to_owned())?;
+    let staged = stage_url_zip(home, url, "url-zip", InstallMeta::default()).await?;
+    let recorded_tree = sidecar.get("sha256").and_then(Value::as_str).unwrap_or("");
+    let recorded_source = sidecar
+        .get("source_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or(recorded_tree);
+    if staged.tree_sha256 == recorded_tree && staged.source_sha256 == recorded_source {
+        discard_staged(&staged);
+        return Ok(false);
+    }
+    if let Err(e) = publish_refreshed_plugin(home, &staged, plugin_dir, recorded_name) {
+        discard_staged(&staged);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Re-stage one installed plugin from its recorded source and publish
+/// when the source changed. `Ok(true)` = updated, `Ok(false)` = already
+/// current. Any failure leaves the installed tree untouched.
+async fn refresh_installed_plugin(
+    state: &DashboardState,
+    home: &Path,
+    plugin_dir: &Path,
+    sidecar: &Value,
+) -> Result<bool, String> {
+    match sidecar_str(sidecar, "source_kind").unwrap_or("") {
+        "dir" | "zip" => refresh_local_plugin(state, home, plugin_dir, sidecar),
+        "git" => refresh_git_plugin(state, home, plugin_dir, sidecar).await,
+        "catalog-git" | "catalog-zip" => {
+            refresh_catalog_plugin(state, home, plugin_dir, sidecar).await
+        }
+        "url-zip" => refresh_url_zip_plugin(home, plugin_dir, sidecar).await,
+        other => Err(format!(
+            "unsupported recorded source kind '{other}' for plugin update"
+        )),
+    }
 }
 
 /// Installed plugin dirs under the profile's own `plugins/` root (one
@@ -2874,6 +3198,1489 @@ fn installed_plugin_dirs(home: &Path) -> Vec<PathBuf> {
     out
 }
 
+// ---- Git install sources ----------------------------------------------------
+//
+// Mirrors Python `plugins_cmd._resolve_git_url` (scheme URLs, `#subdir`
+// fragments, `owner/repo` shorthand, GitHub browser URLs aside) and
+// `plugins_cmd_git._clone_plugin_repo` (shallow clone, exact-revision
+// fetch+detach, rev-parse verification), hardened for a daemon: fixed
+// argv templates only (never a shell), URL/ref validation that refuses
+// option injection and embedded credentials before any spawn, timeouts
+// on every git call, and captured output truncated + credential-scrubbed
+// in every message. Local repository paths are confined to the profile
+// home / `HERMES_HOME`, like local installs.
+
+const GIT_CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const GIT_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const GIT_OUTPUT_CAP: usize = 256 * 1024;
+
+fn is_full_sha(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Characters that must never reach an argv slot or an identifier: shell
+/// metacharacters and whitespace/control bytes. (Git is spawned without
+/// a shell, so this is defense in depth on top of fixed argv.)
+fn has_shell_metachars(text: &str) -> bool {
+    text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ' ' | '\t'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '$'
+                    | '`'
+                    | '\\'
+                    | '"'
+                    | '\''
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+            )
+    })
+}
+
+fn metachar_error(what: &str) -> String {
+    format!("Invalid {what}: shell metacharacters and whitespace are not allowed")
+}
+
+/// Validate a `ref` pin: a full 40-hex commit SHA (Python's `--ref`
+/// contract) or a branch/tag name in a conservative charset. Leading
+/// dashes, `..`, refspec/glob punctuation, and whitespace are refused
+/// before git ever sees the value; existence is proven later by
+/// rev-parse on the clone.
+fn validate_git_ref(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("Invalid ref: empty".to_owned());
+    }
+    if text.starts_with('-') {
+        return Err("Invalid ref: must not start with '-' (option-injection refusal)".to_owned());
+    }
+    if text.len() > 255
+        || !text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+'))
+    {
+        return Err("Invalid ref: only alphanumerics and -, _, ., /, + are allowed".to_owned());
+    }
+    if text.contains("..") || text.contains("//") || text.contains("@{") || text.ends_with('/') {
+        return Err("Invalid ref: '..', '//', '@{' and a trailing '/' are not allowed".into());
+    }
+    for segment in text.split('/') {
+        if segment.is_empty()
+            || segment.starts_with('.')
+            || segment.ends_with(".lock")
+            || segment.ends_with('.')
+        {
+            return Err("Invalid ref: malformed path segment".to_owned());
+        }
+    }
+    Ok(text.to_owned())
+}
+
+/// Validate a `#subdir` / catalog `subdir` fragment: a relative path of
+/// safe segments inside the cloned repository.
+fn validate_subdir(raw: &str) -> Result<Option<String>, String> {
+    let text = raw.trim().trim_matches('/');
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if has_shell_metachars(text) || text.contains('\\') {
+        return Err(metachar_error("plugin subdirectory"));
+    }
+    for segment in text.split('/') {
+        let ok = !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.starts_with('.')
+            && !segment.contains("..")
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@'));
+        if !ok {
+            return Err(format!(
+                "Invalid plugin subdirectory '{text}': unsafe path segment"
+            ));
+        }
+    }
+    Ok(Some(text.to_owned()))
+}
+
+/// Credential-free rendering of a git/HTTP URL for messages and sidecars:
+/// scheme + host[:port] + path, no userinfo, query, or fragment (Python
+/// `_scrub_git_url`).
+fn scrub_git_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let hostport = match authority.rfind('@') {
+            Some(idx) => &authority[idx + 1..],
+            None => authority,
+        };
+        let clean_path = path.split(['?', '#']).next().unwrap_or(path);
+        if scheme == "file" {
+            return format!("file://{clean_path}");
+        }
+        return format!("{scheme}://{hostport}{clean_path}");
+    }
+    trimmed.to_owned()
+}
+
+/// Remove any `scheme://userinfo@` spans left in free text (git error
+/// output can echo the remote it was given).
+fn strip_userinfo_scan(text: &str) -> String {
+    let mut out = text.to_owned();
+    for _ in 0..8 {
+        let Some(scheme_end) = out.find("://") else {
+            break;
+        };
+        let auth_start = scheme_end + 3;
+        let auth_end = out[auth_start..]
+            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .map(|i| auth_start + i)
+            .unwrap_or(out.len());
+        let Some(at_rel) = out[auth_start..auth_end].rfind('@') else {
+            break;
+        };
+        let at = auth_start + at_rel;
+        out.replace_range(auth_start..=at, "");
+    }
+    out
+}
+
+fn scrub_text_for_message(text: &str, raw_url: &str) -> String {
+    let scrubbed = scrub_git_url(raw_url);
+    let replaced = if !raw_url.is_empty() && raw_url != scrubbed {
+        text.replace(raw_url, &scrubbed)
+    } else {
+        text.to_owned()
+    };
+    strip_userinfo_scan(&replaced)
+}
+
+fn split_scheme_url(raw: &str) -> Option<(String, String, String)> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let (authority, remainder) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    Some((
+        scheme.to_ascii_lowercase(),
+        authority.to_owned(),
+        remainder.to_owned(),
+    ))
+}
+
+fn expand_install_candidate(home: &Path, raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        match std::env::var("HOME") {
+            Ok(home_dir) if !home_dir.is_empty() => return PathBuf::from(home_dir).join(rest),
+            _ => {}
+        }
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        home.join(path)
+    }
+}
+
+fn install_roots(state: &DashboardState, home: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut candidates = vec![home.to_path_buf(), root_of(state)];
+    if let Ok(env_home) = std::env::var("HERMES_HOME")
+        && !env_home.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(env_home));
+    }
+    for candidate in candidates {
+        if let Ok(real) = candidate.canonicalize()
+            && !roots.contains(&real)
+        {
+            roots.push(real);
+        }
+    }
+    roots
+}
+
+fn is_git_repo(path: &Path) -> bool {
+    path.join(".git").exists() || (path.join("HEAD").is_file() && path.join("objects").is_dir())
+}
+
+fn looks_like_scp(raw: &str) -> bool {
+    let Some(at) = raw.find('@') else {
+        return false;
+    };
+    if raw[..at].contains('/') {
+        return false;
+    }
+    let Some(colon_rel) = raw[at + 1..].find(':') else {
+        return false;
+    };
+    let host = &raw[at + 1..at + 1 + colon_rel];
+    let path = &raw[at + 1 + colon_rel + 1..];
+    !host.is_empty()
+        && !path.is_empty()
+        && !path.starts_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn shorthand_parts(id: &str) -> Option<(String, String, Option<String>)> {
+    let segments: Vec<&str> = id.split('/').collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let safe = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.starts_with('.')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !safe(segments[0]) || !safe(segments[1]) {
+        return None;
+    }
+    let repo = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
+    if repo.is_empty() || !safe(repo) {
+        return None;
+    }
+    if segments[2..].iter().any(|s| !safe(s)) {
+        return None;
+    }
+    let subdir = if segments.len() > 2 {
+        Some(segments[2..].join("/"))
+    } else {
+        None
+    };
+    Some((segments[0].to_owned(), repo.to_owned(), subdir))
+}
+
+#[derive(Clone)]
+struct ParsedGitId {
+    /// Exact argv token handed to git (original URL for remotes,
+    /// `file://` URL for local repositories).
+    url_arg: String,
+    /// Credential-free rendering recorded in sidecars and messages.
+    scrubbed: String,
+    local_path: Option<PathBuf>,
+    subdir: Option<String>,
+    scheme: String,
+}
+
+fn credential_error(scrubbed: &str) -> String {
+    format!(
+        "Refusing git URL with embedded credentials: {scrubbed}. Pass a credential-free URL and let git authenticate via your credential/SSH setup."
+    )
+}
+
+fn parse_git_identifier(
+    state: &DashboardState,
+    home: &Path,
+    raw: &str,
+) -> Result<ParsedGitId, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty git identifier".to_owned());
+    }
+    if trimmed.starts_with('-') {
+        return Err(
+            "Install identifier must not start with '-' (option-injection refusal)".to_owned(),
+        );
+    }
+    if has_shell_metachars(trimmed) {
+        return Err(metachar_error("git identifier"));
+    }
+    let (url_part, fragment) = match trimmed.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (trimmed, None),
+    };
+    let frag_subdir = match fragment {
+        Some(frag) => validate_subdir(frag)?,
+        None => None,
+    };
+    if url_part.contains("://") {
+        let (scheme, authority, remainder) =
+            split_scheme_url(url_part).ok_or_else(|| "Malformed git URL".to_owned())?;
+        let scrubbed = scrub_git_url(url_part);
+        if remainder.contains('?') {
+            return Err(format!(
+                "Query strings are not allowed in a git URL: {scrubbed}"
+            ));
+        }
+        let userinfo = authority.rfind('@').map(|idx| &authority[..idx]);
+        match scheme.as_str() {
+            "https" => {
+                if userinfo.is_some() {
+                    return Err(credential_error(&scrubbed));
+                }
+                if authority.is_empty() {
+                    return Err(format!("Malformed git URL: {scrubbed}"));
+                }
+                Ok(ParsedGitId {
+                    url_arg: url_part.to_owned(),
+                    scrubbed,
+                    local_path: None,
+                    subdir: frag_subdir,
+                    scheme,
+                })
+            }
+            "ssh" | "git+ssh" | "ssh+git" => {
+                if let Some(user) = userinfo {
+                    if user.contains(':') {
+                        return Err(credential_error(&scrubbed));
+                    }
+                    if user.is_empty()
+                        || !user
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    {
+                        return Err(format!("Malformed git URL: {scrubbed}"));
+                    }
+                }
+                if authority.rsplit('@').next().unwrap_or("").is_empty() {
+                    return Err(format!("Malformed git URL: {scrubbed}"));
+                }
+                Ok(ParsedGitId {
+                    url_arg: url_part.to_owned(),
+                    scrubbed,
+                    local_path: None,
+                    subdir: frag_subdir,
+                    scheme,
+                })
+            }
+            "file" => {
+                if userinfo.is_some() {
+                    return Err(credential_error(&scrubbed));
+                }
+                if remainder.is_empty() {
+                    return Err(format!("Malformed file:// git URL: {scrubbed}"));
+                }
+                let candidate = expand_install_candidate(home, &remainder);
+                let canonical = candidate.canonicalize().map_err(|_| {
+                    format!("Git source not found: '{scrubbed}' is not a local git repository under the profile home.")
+                })?;
+                if !install_roots(state, home)
+                    .iter()
+                    .any(|r| canonical.starts_with(r))
+                {
+                    return Err(format!(
+                        "Git source '{scrubbed}' is outside the profile home and HERMES_HOME; refusing to read it."
+                    ));
+                }
+                if !is_git_repo(&canonical) {
+                    return Err(format!("'{scrubbed}' is not a git repository."));
+                }
+                let display = canonical.display().to_string();
+                Ok(ParsedGitId {
+                    url_arg: format!("file://{display}"),
+                    scrubbed: display,
+                    local_path: Some(canonical),
+                    subdir: frag_subdir,
+                    scheme,
+                })
+            }
+            "http" => Err(format!(
+                "Refusing insecure http:// git URL: {scrubbed}. Use https://, an ssh URL (git@host:path), file://, or a local repository path."
+            )),
+            other => Err(format!(
+                "Unsupported git URL scheme '{other}': {scrubbed}. Use https://, ssh://, git@host:path, file://, or a local repository path."
+            )),
+        }
+    } else if looks_like_scp(url_part) {
+        let at = url_part.find('@').unwrap_or(0);
+        let user = &url_part[..at];
+        if user.is_empty()
+            || !user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(format!(
+                "Malformed ssh git URL: {}",
+                scrub_git_url(url_part)
+            ));
+        }
+        Ok(ParsedGitId {
+            url_arg: url_part.to_owned(),
+            scrubbed: scrub_git_url(url_part),
+            local_path: None,
+            subdir: frag_subdir,
+            scheme: "ssh".to_owned(),
+        })
+    } else {
+        // Local repository path (must exist under the install roots) or
+        // `owner/repo[/subdir]` shorthand.
+        let candidate = expand_install_candidate(home, url_part);
+        if let Ok(canonical) = candidate.canonicalize() {
+            if !install_roots(state, home)
+                .iter()
+                .any(|r| canonical.starts_with(r))
+            {
+                return Err(format!(
+                    "Git source '{}' is outside the profile home and HERMES_HOME; refusing to read it.",
+                    canonical.display()
+                ));
+            }
+            if !is_git_repo(&canonical) {
+                return Err(format!(
+                    "'{}' is not a git repository. For a plain plugin directory install, omit any git ref and pass the directory itself (handled as a local install).",
+                    canonical.display()
+                ));
+            }
+            let display = canonical.display().to_string();
+            return Ok(ParsedGitId {
+                url_arg: format!("file://{display}"),
+                scrubbed: display,
+                local_path: Some(canonical),
+                subdir: frag_subdir,
+                scheme: "local".to_owned(),
+            });
+        }
+        if let Some((owner, repo, short_subdir)) = shorthand_parts(url_part) {
+            let subdir = frag_subdir.or(short_subdir
+                .and_then(|s| validate_subdir(&s).ok())
+                .flatten());
+            let url_arg = format!("https://github.com/{owner}/{repo}.git");
+            return Ok(ParsedGitId {
+                scrubbed: url_arg.clone(),
+                url_arg,
+                local_path: None,
+                subdir,
+                scheme: "https".to_owned(),
+            });
+        }
+        Err(format!(
+            "Git source not found: '{url_part}'. Use a git URL, a local repository path under the profile home, or owner/repo shorthand."
+        ))
+    }
+}
+
+fn repo_fallback_name(parsed: &ParsedGitId) -> String {
+    if let Some(path) = &parsed.local_path {
+        return path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+    let url = parsed
+        .url_arg
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&parsed.url_arg);
+    let trimmed = url.trim_end_matches('/');
+    let last = trimmed
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .strip_suffix(".git")
+        .unwrap_or(trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed));
+    last.to_owned()
+}
+
+fn validate_zip_url(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty .zip URL".to_owned());
+    }
+    if trimmed.starts_with('-') {
+        return Err(
+            "Install identifier must not start with '-' (option-injection refusal)".to_owned(),
+        );
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, ';' | '|' | '$' | '`' | '\\' | '"' | '\'' | '<' | '>')
+    }) {
+        return Err(metachar_error(".zip URL"));
+    }
+    let (scheme, authority, _) =
+        split_scheme_url(trimmed).ok_or_else(|| "Malformed .zip URL".to_owned())?;
+    if scheme != "https" && scheme != "http" {
+        return Err(format!(
+            "Unsupported .zip URL scheme '{scheme}': {}",
+            scrub_git_url(trimmed)
+        ));
+    }
+    if authority.contains('@') {
+        return Err(credential_error(&scrub_git_url(trimmed)));
+    }
+    if authority.is_empty() {
+        return Err(format!("Malformed .zip URL: {}", scrub_git_url(trimmed)));
+    }
+    Ok((trimmed.to_owned(), scrub_git_url(trimmed)))
+}
+
+enum InstallSource {
+    /// Raw identifier resolved by the existing local resolver (keeps its
+    /// exact refusal messages for plain directories/backwards compat).
+    Local(String),
+    Git(ParsedGitId),
+    UrlZip {
+        url: String,
+    },
+}
+
+fn classify_install_identifier(
+    state: &DashboardState,
+    home: &Path,
+    raw: &str,
+) -> Result<InstallSource, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('-') {
+        return Err(
+            "Install identifier must not start with '-' (option-injection refusal)".to_owned(),
+        );
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let lower_head = no_frag
+        .split('?')
+        .next()
+        .unwrap_or(no_frag)
+        .to_ascii_lowercase();
+    if (lower_head.starts_with("https://") || lower_head.starts_with("http://"))
+        && lower_head.ends_with(".zip")
+    {
+        let (url, _scrubbed) = validate_zip_url(no_frag)?;
+        return Ok(InstallSource::UrlZip { url });
+    }
+    if trimmed.contains("://") {
+        let scheme = trimmed
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        return match scheme.as_str() {
+            "file" => {
+                // A file:// URL to a git repository clones; anything else
+                // (plain dir/.zip) keeps the existing local pipeline.
+                let (_, authority, remainder) =
+                    split_scheme_url(no_frag).ok_or_else(|| "Malformed file:// URL".to_owned())?;
+                if authority.contains('@') {
+                    return Err(credential_error(&scrub_git_url(no_frag)));
+                }
+                let candidate = expand_install_candidate(home, &remainder);
+                match candidate.canonicalize() {
+                    Ok(canonical)
+                        if install_roots(state, home)
+                            .iter()
+                            .any(|r| canonical.starts_with(r))
+                            && is_git_repo(&canonical) =>
+                    {
+                        Ok(InstallSource::Git(parse_git_identifier(
+                            state, home, trimmed,
+                        )?))
+                    }
+                    _ => Ok(InstallSource::Local(trimmed.to_owned())),
+                }
+            }
+            "https" | "ssh" | "git+ssh" | "ssh+git" | "http" => Ok(InstallSource::Git(
+                parse_git_identifier(state, home, trimmed)?,
+            )),
+            other => Err(format!(
+                "Unsupported install URL scheme '{other}': {}. Use https://, ssh://, git@host:path, file://, a local path under the profile home, or owner/repo shorthand.",
+                scrub_git_url(trimmed)
+            )),
+        };
+    }
+    if looks_like_scp(no_frag) {
+        return Ok(InstallSource::Git(parse_git_identifier(
+            state, home, trimmed,
+        )?));
+    }
+    let candidate = expand_install_candidate(home, no_frag);
+    if let Ok(canonical) = candidate.canonicalize() {
+        if install_roots(state, home)
+            .iter()
+            .any(|r| canonical.starts_with(r))
+            && is_git_repo(&canonical)
+        {
+            return Ok(InstallSource::Git(parse_git_identifier(
+                state, home, trimmed,
+            )?));
+        }
+        return Ok(InstallSource::Local(trimmed.to_owned()));
+    }
+    if shorthand_parts(no_frag).is_some() {
+        return Ok(InstallSource::Git(parse_git_identifier(
+            state, home, trimmed,
+        )?));
+    }
+    Ok(InstallSource::Local(trimmed.to_owned()))
+}
+
+struct GitRunOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Drain a pipe keeping only the last `cap` bytes (diagnostics need the
+/// tail; memory stays bounded no matter what git prints).
+fn read_capped_tail(mut reader: impl std::io::Read, cap: usize) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() + n > cap {
+                    let excess = buf.len() + n - cap;
+                    let drop_n = excess.min(buf.len());
+                    buf.drain(..drop_n);
+                }
+                if n > cap {
+                    buf.extend_from_slice(&chunk[n - cap..n]);
+                } else {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+    }
+    buf
+}
+
+/// Run git with fixed argv (never a shell), non-interactive env, piped
+/// output, and a hard deadline: on expiry the child is killed and a
+/// `badgw:`-prefixed timeout error returns.
+fn run_git(
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<GitRunOutput, String> {
+    use std::process::Stdio;
+    let mut command = std::process::Command::new("git");
+    command
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "false")
+        .env("SSH_ASKPASS", "false")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("io: could not run git ({e}); git must be installed and on PATH"))?;
+    let out_thread = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_capped_tail(pipe, GIT_OUTPUT_CAP)));
+    let err_thread = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_capped_tail(pipe, GIT_OUTPUT_CAP)));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!(
+                        "badgw: git {} timed out after {}s",
+                        args.first().map(String::as_str).unwrap_or("command"),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => break Err(format!("io: git wait failed: {e}")),
+        }
+    };
+    let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let status = status?;
+    Ok(GitRunOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+fn git_failure_text(output: &GitRunOutput, raw_url: &str) -> String {
+    let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
+    if text.trim().is_empty() {
+        text = String::from_utf8_lossy(&output.stdout).into_owned();
+    }
+    let text = scrub_text_for_message(text.trim(), raw_url);
+    const MAX_CHARS: usize = 2000;
+    if text.chars().count() > MAX_CHARS {
+        let tail: Vec<char> = text.chars().rev().take(MAX_CHARS).collect();
+        format!(
+            "...[truncated]\n{}",
+            tail.into_iter().rev().collect::<String>()
+        )
+    } else {
+        text
+    }
+}
+
+fn run_git_checked(
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: std::time::Duration,
+    raw_url: &str,
+    verb: &str,
+) -> Result<GitRunOutput, String> {
+    let output = run_git(args, cwd, timeout)?;
+    if !output.success {
+        return Err(format!(
+            "badgw: git {verb} failed for {}: {}",
+            scrub_git_url(raw_url),
+            git_failure_text(&output, raw_url)
+        ));
+    }
+    Ok(output)
+}
+
+fn git_rev_parse_commit(repo: &Path, rev: &str) -> Result<String, String> {
+    let args = vec![
+        "-C".to_owned(),
+        repo.display().to_string(),
+        "rev-parse".to_owned(),
+        "--verify".to_owned(),
+        "--quiet".to_owned(),
+        rev.to_owned(),
+    ];
+    let output = run_git_checked(
+        &args,
+        None,
+        GIT_IO_TIMEOUT,
+        &repo.display().to_string(),
+        "rev-parse",
+    )?;
+    let text = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if is_full_sha(&text) {
+        Ok(text)
+    } else {
+        Err(format!(
+            "badgw: could not resolve '{rev}' in {}",
+            repo.display()
+        ))
+    }
+}
+
+/// Shallow-clone `parsed` into a fresh dir under `parent` with the fixed
+/// argv template `git clone --depth 1 [--branch <ref> | --no-checkout]
+/// -- <url> <dest>`. A full-SHA ref is then fetched and detached
+/// (Python `_checkout_exact_revision`); HEAD is rev-parse-verified
+/// against the requested ref. Returns (clone dir, resolved HEAD SHA);
+/// the caller owns cleanup of the clone dir.
+fn clone_git_source(
+    parsed: &ParsedGitId,
+    git_ref: Option<&str>,
+    parent: &Path,
+) -> Result<(PathBuf, String), String> {
+    let dest = parent.join(format!(".install-{}.clone", unique_suffix()));
+    let cleanup = |dir: &Path| {
+        let _ = std::fs::remove_dir_all(dir);
+    };
+    let mut args: Vec<String> = vec!["clone".into(), "--depth".into(), "1".into()];
+    match git_ref {
+        Some(r) if is_full_sha(r) => args.push("--no-checkout".into()),
+        Some(r) => {
+            args.push("--branch".into());
+            args.push(r.to_owned());
+        }
+        None => {}
+    }
+    args.push("--".into());
+    args.push(parsed.url_arg.clone());
+    args.push(dest.display().to_string());
+    let cloned = run_git(&args, Some(parent), GIT_CLONE_TIMEOUT);
+    match cloned {
+        Err(e) => {
+            cleanup(&dest);
+            return Err(e);
+        }
+        Ok(output) if !output.success => {
+            let detail = git_failure_text(&output, &parsed.url_arg);
+            cleanup(&dest);
+            return Err(format!(
+                "badgw: git clone failed for {}: {detail}",
+                parsed.scrubbed
+            ));
+        }
+        Ok(_) => {}
+    }
+    if let Some(sha) = git_ref.filter(|r| is_full_sha(r)) {
+        for (verb, extra) in [
+            ("fetch", vec!["fetch", "--depth", "1", "origin", sha]),
+            ("checkout", vec!["checkout", "--detach", sha]),
+        ] {
+            let mut git_args: Vec<String> = vec!["-C".into(), dest.display().to_string()];
+            git_args.extend(extra.iter().map(|s| (*s).to_owned()));
+            if let Err(e) =
+                run_git_checked(&git_args, None, GIT_CLONE_TIMEOUT, &parsed.url_arg, verb)
+            {
+                cleanup(&dest);
+                return Err(e);
+            }
+        }
+    }
+    let head = match git_rev_parse_commit(&dest, "HEAD^{commit}") {
+        Ok(h) => h,
+        Err(e) => {
+            cleanup(&dest);
+            return Err(e);
+        }
+    };
+    if let Some(r) = git_ref {
+        let want = if is_full_sha(r) {
+            r.to_ascii_lowercase()
+        } else {
+            match git_rev_parse_commit(&dest, &format!("{r}^{{commit}}")) {
+                Ok(w) => w,
+                Err(e) => {
+                    cleanup(&dest);
+                    return Err(e);
+                }
+            }
+        };
+        if head != want {
+            cleanup(&dest);
+            return Err(format!(
+                "Checked-out revision '{head}' does not match requested ref '{r}' for {}",
+                parsed.scrubbed
+            ));
+        }
+    }
+    Ok((dest, head))
+}
+
+/// Resolve the current commit a git source's ref (default HEAD) names:
+/// rev-parse inside a local repository, `git ls-remote` with fixed argv
+/// for remotes. Used by update to compare against the recorded SHA
+/// before re-cloning anything.
+fn git_resolve_remote_head(parsed: &ParsedGitId, git_ref: Option<&str>) -> Result<String, String> {
+    let target = git_ref.unwrap_or("HEAD");
+    if let Some(local) = &parsed.local_path {
+        return git_rev_parse_commit(local, &format!("{target}^{{commit}}"));
+    }
+    let args = vec![
+        "ls-remote".to_owned(),
+        parsed.url_arg.clone(),
+        target.to_owned(),
+    ];
+    let output = run_git_checked(&args, None, GIT_IO_TIMEOUT, &parsed.url_arg, "ls-remote")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fallback: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !is_full_sha(sha) {
+            continue;
+        }
+        fallback.get_or_insert_with(|| sha.to_ascii_lowercase());
+        let exact = name == target
+            || name == format!("refs/heads/{target}")
+            || name == format!("refs/tags/{target}")
+            || name == format!("refs/tags/{target}^{{}}");
+        let peeled_tag = name == format!("refs/tags/{target}^{{}}");
+        if peeled_tag {
+            return Ok(sha.to_ascii_lowercase());
+        }
+        if exact {
+            // Keep scanning: a peeled annotated-tag line may follow.
+            fallback = Some(sha.to_ascii_lowercase());
+        }
+    }
+    fallback.ok_or_else(|| {
+        format!(
+            "badgw: could not resolve ref '{target}' for {}: not found",
+            parsed.scrubbed
+        )
+    })
+}
+
+/// Clone a git source and stage it through the shared pipeline. The
+/// clone work dir is always removed; only the staged copy survives.
+/// `checkout_ref` is what git checks out; `recorded_ref` is what the
+/// sidecar stores as the pin (they differ when an update re-clones at a
+/// freshly resolved SHA for a branch ref).
+fn stage_git_clone(
+    home: &Path,
+    parsed: &ParsedGitId,
+    checkout_ref: Option<&str>,
+    recorded_ref: Option<&str>,
+    source_kind: &'static str,
+    mut meta: InstallMeta,
+) -> Result<StagedInstall, String> {
+    let plugins_dir = plugins_dir_of(home)?;
+    let (clone_dir, head) = clone_git_source(parsed, checkout_ref, &plugins_dir)?;
+    let staged = (|| -> Result<StagedInstall, String> {
+        let tree = match &parsed.subdir {
+            Some(sub) => {
+                let real_clone = clone_dir
+                    .canonicalize()
+                    .map_err(|e| format!("io: resolve clone dir: {e}"))?;
+                let candidate = clone_dir.join(sub);
+                let real = candidate.canonicalize().map_err(|_| {
+                    format!("plugin subdirectory '{sub}' does not exist in the cloned repository")
+                })?;
+                if !real.starts_with(&real_clone) {
+                    return Err(format!(
+                        "plugin subdirectory '{sub}' escapes the repository"
+                    ));
+                }
+                if !real.is_dir() {
+                    return Err(format!("plugin subdirectory '{sub}' is not a directory"));
+                }
+                real
+            }
+            None => clone_dir.clone(),
+        };
+        let fallback = match &parsed.subdir {
+            Some(sub) => sub.rsplit('/').next().unwrap_or(sub.as_str()).to_owned(),
+            None => repo_fallback_name(parsed),
+        };
+        let source_path = parsed
+            .local_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&parsed.scrubbed));
+        meta.git_url = Some(parsed.scrubbed.clone());
+        meta.git_ref = recorded_ref.map(str::to_owned);
+        meta.git_sha = Some(head.clone());
+        meta.subdir = parsed.subdir.clone();
+        stage_copied_tree(home, &tree, &fallback, source_path, source_kind, meta)
+    })();
+    let _ = std::fs::remove_dir_all(&clone_dir);
+    staged
+}
+
+/// Stage a git clone on a blocking thread (clones are bounded but slow;
+/// the async runtime must stay responsive).
+async fn stage_git_blocking(
+    home: PathBuf,
+    parsed: ParsedGitId,
+    checkout_ref: Option<String>,
+    recorded_ref: Option<String>,
+    source_kind: &'static str,
+    meta: InstallMeta,
+) -> Result<StagedInstall, String> {
+    tokio::task::spawn_blocking(move || {
+        stage_git_clone(
+            &home,
+            &parsed,
+            checkout_ref.as_deref(),
+            recorded_ref.as_deref(),
+            source_kind,
+            meta,
+        )
+    })
+    .await
+    .map_err(|e| format!("io: git install worker failed: {e}"))?
+}
+
+// ---- Plugin catalog ---------------------------------------------------------
+//
+// Mirrors Python `hermes_cli.plugin_catalog`: the published index at
+// `LIVE_CATALOG_URL` (`{"entries": [...], "removed": [...]}`; each entry
+// pins a `repo` git URL to a full 40-hex `sha`, optionally with a
+// `subdir`), fetched with a 5s timeout and a 16 MiB cap, cached under
+// the profile's own `plugins/.catalog-cache.json`. `HERMES_PLUGIN_CATALOG_URL`
+// overrides the source (the seam local/stub installs and tests use); the
+// default host's redirects stay on the Nous-published HTTPS hosts, like
+// Python. Entries may additionally carry a `zip_url` (also spelled `url`
+// or `download_url`), installed through the same zip pipeline with a
+// 100 MiB download cap. A failed fetch falls back to the cached index
+// with a warning; with no usable cache it is a typed 502 carrying the
+// (scrubbed) fetch detail.
+
+const DEFAULT_PLUGIN_CATALOG_URL: &str =
+    "https://hermes-agent.nousresearch.com/docs/api/plugin-catalog.json";
+const PLUGIN_CATALOG_CACHE: &str = ".catalog-cache.json";
+const CATALOG_MAX_BYTES: usize = 16 * 1024 * 1024;
+const CATALOG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ZIP_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_ZIP_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+const ZIP_DOWNLOAD_TIMEOUT_SECS: u64 = 30;
+
+fn plugin_catalog_url() -> String {
+    match std::env::var("HERMES_PLUGIN_CATALOG_URL") {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_owned(),
+        _ => DEFAULT_PLUGIN_CATALOG_URL.to_owned(),
+    }
+}
+
+fn plugin_catalog_url_is_override() -> bool {
+    std::env::var("HERMES_PLUGIN_CATALOG_URL")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[derive(Clone)]
+struct CatalogEntry {
+    name: String,
+    repo: Option<String>,
+    sha: Option<String>,
+    zip_url: Option<String>,
+    subdir: Option<String>,
+    #[allow(dead_code)]
+    tier: String,
+}
+
+#[derive(Clone)]
+struct RemovedCatalogEntry {
+    name: String,
+    repo: String,
+    reason: String,
+    date: String,
+}
+
+struct CatalogIndex {
+    entries: Vec<CatalogEntry>,
+    removed: Vec<RemovedCatalogEntry>,
+    fetch_warning: Option<String>,
+}
+
+fn valid_catalog_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn catalog_entry_from_value(value: &Value) -> Option<CatalogEntry> {
+    let obj = value.as_object()?;
+    let name = obj.get("name")?.as_str()?.trim().to_owned();
+    if !valid_catalog_name(&name) {
+        return None;
+    }
+    let text_field = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let repo = text_field(&["repo"]);
+    let zip_url = text_field(&["zip_url", "url", "download_url"]);
+    if repo.is_none() && zip_url.is_none() {
+        return None;
+    }
+    let sha = match text_field(&["sha"]) {
+        Some(raw) => {
+            let lowered = raw.to_ascii_lowercase();
+            if !is_full_sha(&lowered) {
+                return None;
+            }
+            Some(lowered)
+        }
+        None => None,
+    };
+    let subdir = text_field(&["subdir"])
+        .and_then(|s| validate_subdir(&s).ok())
+        .flatten();
+    Some(CatalogEntry {
+        name,
+        repo,
+        sha,
+        zip_url,
+        subdir,
+        tier: text_field(&["tier"]).unwrap_or_else(|| "community".to_owned()),
+    })
+}
+
+fn parse_catalog_index(
+    value: &Value,
+) -> Result<(Vec<CatalogEntry>, Vec<RemovedCatalogEntry>), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "badgw: unexpected catalog payload (not a JSON object)".to_owned())?;
+    let raw_entries = obj
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "badgw: unexpected catalog payload (no entries list)".to_owned())?;
+    let entries: Vec<CatalogEntry> = raw_entries
+        .iter()
+        .filter_map(catalog_entry_from_value)
+        .collect();
+    let mut removed = Vec::new();
+    if let Some(items) = obj.get("removed").and_then(Value::as_array) {
+        for item in items {
+            let Some(map) = item.as_object() else {
+                continue;
+            };
+            let Some(name) = map
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            removed.push(RemovedCatalogEntry {
+                name: name.to_owned(),
+                repo: map
+                    .get("repo")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+                reason: map
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+                date: map
+                    .get("date")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+            });
+        }
+    }
+    Ok((entries, removed))
+}
+
+fn normalize_repo_key(raw: &str) -> String {
+    scrub_git_url(raw.trim())
+        .trim_end_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(scrub_git_url(raw.trim()).trim_end_matches('/'))
+        .to_ascii_lowercase()
+}
+
+fn removed_match<'a>(
+    index: &'a CatalogIndex,
+    candidates: &[&str],
+) -> Option<&'a RemovedCatalogEntry> {
+    for candidate in candidates {
+        let key = normalize_repo_key(candidate);
+        for entry in &index.removed {
+            if *candidate == entry.name
+                || (!entry.repo.is_empty() && key == normalize_repo_key(&entry.repo))
+            {
+                return Some(entry);
+            }
+        }
+    }
+    None
+}
+
+fn removed_install_message(removed: &RemovedCatalogEntry) -> String {
+    let reason = if removed.reason.is_empty() {
+        "no reason recorded"
+    } else {
+        removed.reason.as_str()
+    };
+    let when = if removed.date.is_empty() {
+        String::new()
+    } else {
+        format!(" (removed {})", removed.date)
+    };
+    format!(
+        "Plugin '{}' was removed from the Hermes plugin catalog and is blocked from installation: {reason}{when}",
+        removed.name
+    )
+}
+
+fn catalog_cache_path(home: &Path) -> PathBuf {
+    home.join("plugins").join(PLUGIN_CATALOG_CACHE)
+}
+
+fn catalog_client() -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().timeout(CATALOG_FETCH_TIMEOUT);
+    if plugin_catalog_url_is_override() {
+        builder = builder.redirect(reqwest::redirect::Policy::limited(5));
+    } else {
+        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            let host = url.host_str().unwrap_or("").to_owned();
+            let scheme = url.scheme().to_owned();
+            if attempt.previous().len() >= 5 {
+                attempt.stop()
+            } else if scheme == "https"
+                && (host == "hermes-agent.nousresearch.com" || host == "nousresearch.github.io")
+            {
+                attempt.follow()
+            } else {
+                attempt.error(format!(
+                    "live catalog redirected off the catalog hosts: {scheme}://{host}"
+                ))
+            }
+        }));
+    }
+    builder
+        .build()
+        .map_err(|e| format!("io: catalog client: {e}"))
+}
+
+async fn read_capped_body(
+    mut response: reqwest::Response,
+    cap: usize,
+    scrubbed_url: &str,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(format!(
+            "badgw: {what} from {scrubbed_url} exceeds the {} byte cap",
+            cap
+        ));
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > cap {
+                    return Err(format!(
+                        "badgw: {what} from {scrubbed_url} exceeds the {cap} byte cap"
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return Err(format!(
+                    "badgw: {what} download from {scrubbed_url} failed: {}",
+                    scrub_text_for_message(&e.to_string(), scrubbed_url)
+                ));
+            }
+        }
+    }
+    Ok(body)
+}
+
+async fn fetch_catalog_value(home: &Path) -> Result<Value, String> {
+    let url = plugin_catalog_url();
+    let scrubbed = scrub_git_url(&url);
+    let (scheme, authority, _) = split_scheme_url(&url)
+        .ok_or_else(|| format!("badgw: catalog URL is malformed: {scrubbed}"))?;
+    if scheme != "https" && scheme != "http" {
+        return Err(format!(
+            "badgw: catalog URL scheme '{scheme}' is not http/https: {scrubbed}"
+        ));
+    }
+    if authority.contains('@') {
+        return Err(format!(
+            "badgw: refusing catalog URL with embedded credentials: {scrubbed}"
+        ));
+    }
+    if authority.is_empty() {
+        return Err(format!("badgw: catalog URL has no host: {scrubbed}"));
+    }
+    let client = catalog_client()?;
+    let response = client.get(&url).send().await.map_err(|e| {
+        format!(
+            "badgw: catalog fetch failed for {scrubbed} ({}s timeout): {}",
+            CATALOG_FETCH_TIMEOUT.as_secs(),
+            scrub_text_for_message(&e.to_string(), &url)
+        )
+    })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "badgw: catalog fetch failed for {scrubbed}: HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let body = read_capped_body(response, CATALOG_MAX_BYTES, &scrubbed, "catalog index").await?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("badgw: catalog index from {scrubbed} is not valid JSON: {e}"))?;
+    // Validate before caching: only a well-formed index replaces the cache.
+    parse_catalog_index(&value)?;
+    let _ = atomic_write(&catalog_cache_path(home), &body);
+    Ok(value)
+}
+
+async fn load_catalog_index(home: &Path) -> Result<CatalogIndex, String> {
+    match fetch_catalog_value(home).await {
+        Ok(value) => {
+            let (entries, removed) = parse_catalog_index(&value)?;
+            Ok(CatalogIndex {
+                entries,
+                removed,
+                fetch_warning: None,
+            })
+        }
+        Err(fetch_error) => match std::fs::read(catalog_cache_path(home)) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => match parse_catalog_index(&value) {
+                    Ok((entries, removed)) => Ok(CatalogIndex {
+                        entries,
+                        removed,
+                        fetch_warning: Some(plain_detail(&fetch_error)),
+                    }),
+                    Err(_) => Err(fetch_error),
+                },
+                Err(_) => Err(fetch_error),
+            },
+            Err(_) => Err(fetch_error),
+        },
+    }
+}
+
+async fn download_url_zip(url: &str, dest: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    let (url_arg, scrubbed) = validate_zip_url(url)?;
+    let client = reqwest::Client::builder()
+        .timeout(ZIP_DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| format!("io: zip download client: {e}"))?;
+    let mut response = client.get(&url_arg).send().await.map_err(|e| {
+        format!(
+            "badgw: zip download from {scrubbed} failed ({}s timeout): {}",
+            ZIP_DOWNLOAD_TIMEOUT_SECS,
+            scrub_text_for_message(&e.to_string(), &url_arg)
+        )
+    })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "badgw: zip download from {scrubbed} failed: HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_ZIP_DOWNLOAD_BYTES)
+    {
+        return Err(format!(
+            "badgw: zip download from {scrubbed} exceeds the 100 MiB cap"
+        ));
+    }
+    let mut file =
+        std::fs::File::create(dest).map_err(|e| format!("io: create {}: {e}", dest.display()))?;
+    let mut total: u64 = 0;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                total = total.saturating_add(chunk.len() as u64);
+                if total > MAX_ZIP_DOWNLOAD_BYTES {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest);
+                    return Err(format!(
+                        "badgw: zip download from {scrubbed} exceeds the 100 MiB cap"
+                    ));
+                }
+                file.write_all(&chunk)
+                    .map_err(|e| format!("io: write {}: {e}", dest.display()))?;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                return Err(format!(
+                    "badgw: zip download from {scrubbed} failed: {}",
+                    scrub_text_for_message(&e.to_string(), &url_arg)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn zip_fallback_name(scrubbed_url: &str) -> String {
+    let url = scrubbed_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(scrubbed_url);
+    let last = url.trim_end_matches('/').rsplit('/').next().unwrap_or(url);
+    last.strip_suffix(".zip").unwrap_or(last).to_owned()
+}
+
+/// Download a remote `.zip` to a temp file under the profile's plugins
+/// dir, stage it through the shared zip pipeline, and remove the temp
+/// file. The sidecar records the scrubbed URL (never the temp path).
+async fn stage_url_zip(
+    home: &Path,
+    url: &str,
+    source_kind: &'static str,
+    mut meta: InstallMeta,
+) -> Result<StagedInstall, String> {
+    let (_url_arg, scrubbed) = validate_zip_url(url)?;
+    let plugins_dir = plugins_dir_of(home)?;
+    let temp_zip = plugins_dir.join(format!(".install-{}.zip", unique_suffix()));
+    if let Err(e) = download_url_zip(url, &temp_zip).await {
+        let _ = std::fs::remove_file(&temp_zip);
+        return Err(e);
+    }
+    let fallback = zip_fallback_name(&scrubbed);
+    meta.source_url = Some(scrubbed.clone());
+    let staged = stage_zip_file(
+        home,
+        &temp_zip,
+        &fallback,
+        PathBuf::from(&scrubbed),
+        source_kind,
+        meta,
+    );
+    let _ = std::fs::remove_file(&temp_zip);
+    staged
+}
+
+/// Stage one catalog entry: its `zip_url` through the download pipeline,
+/// else its `repo` through the git pipeline at the pinned SHA (a body
+/// `ref` overrides the pin, for git entries only).
+async fn stage_catalog_entry(
+    state: &DashboardState,
+    home: &Path,
+    entry: &CatalogEntry,
+    git_ref_override: Option<&str>,
+) -> Result<StagedInstall, String> {
+    let meta = InstallMeta {
+        catalog_name: Some(entry.name.clone()),
+        catalog_sha: entry.sha.clone(),
+        ..InstallMeta::default()
+    };
+    if let Some(zip_url) = &entry.zip_url {
+        if git_ref_override.is_some() {
+            return Err(
+                "ref pinning applies to git sources; omit ref for a catalog zip install."
+                    .to_owned(),
+            );
+        }
+        return stage_url_zip(home, zip_url, "catalog-zip", meta).await;
+    }
+    let Some(repo) = &entry.repo else {
+        return Err(format!(
+            "catalog entry '{}' has neither a repo nor a zip_url",
+            entry.name
+        ));
+    };
+    let mut parsed = parse_git_identifier(state, home, repo)?;
+    if parsed.subdir.is_none() {
+        parsed.subdir = entry.subdir.clone();
+    }
+    let effective_ref = git_ref_override
+        .map(str::to_owned)
+        .or_else(|| entry.sha.clone());
+    stage_git_blocking(
+        home.to_path_buf(),
+        parsed,
+        effective_ref.clone(),
+        effective_ref,
+        "catalog-git",
+        meta,
+    )
+    .await
+}
+
+const INSECURE_SCHEME_WARNING: &str =
+    "Insecure URL scheme; prefer https:// or git@ for production installs.";
+
 pub async fn install_agent_plugin(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
@@ -2893,33 +4700,113 @@ pub async fn install_agent_plugin(
         .get("catalog_name")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim();
-    if !catalog_name.is_empty() {
-        return bad(format!(
-            "'{catalog_name}' is not in the available catalog in this daemon. Install from a local directory or .zip path under the profile home instead."
-        ));
-    }
-    if identifier.is_empty() {
-        return bad("Provide an identifier or a catalog_name.");
-    }
-    if body
-        .get("ref")
-        .and_then(Value::as_str)
-        .is_some_and(|r| !r.trim().is_empty())
-    {
-        return bad(
-            "ref pinning applies to git sources, which this daemon does not install; omit ref for a local install.",
-        );
-    }
+        .trim()
+        .to_owned();
     let force = truthy(body.get("force"));
     let enable = body.get("enable").map(|v| truthy(Some(v))).unwrap_or(true);
-    let source = match resolve_local_source(&state, &home, &identifier) {
-        Ok(s) => s,
-        Err(e) => return bad(e),
+    // A `ref` pin is validated before anything is fetched or spawned:
+    // malformed refs never reach git.
+    let validated_ref = match body
+        .get("ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(raw) => match validate_git_ref(raw) {
+            Ok(v) => Some(v),
+            Err(e) => return bad(e),
+        },
+        None => None,
     };
-    let staged = match stage_install_source(&home, &source) {
-        Ok(s) => s,
-        Err(e) => return install_error_response(e),
+    let mut warnings: Vec<String> = Vec::new();
+    let staged = if !catalog_name.is_empty() {
+        // Catalog install (Python `dashboard_install_plugin` with a
+        // catalog name): resolve the entry, honor the removed kill
+        // list, then install at its pin through the git/zip pipeline.
+        let index = match load_catalog_index(&home).await {
+            Ok(i) => i,
+            Err(e) => return install_error_response(e),
+        };
+        if let Some(fetch_warning) = &index.fetch_warning {
+            warnings.push(format!(
+                "Catalog fetch failed; using the cached catalog index ({fetch_warning})."
+            ));
+        }
+        let Some(entry) = index
+            .entries
+            .iter()
+            .find(|e| e.name == catalog_name)
+            .cloned()
+        else {
+            return bad(format!(
+                "'{catalog_name}' is not in the Hermes plugin catalog."
+            ));
+        };
+        if let Some(removed) = removed_match(&index, &[catalog_name.as_str()]) {
+            return bad(removed_install_message(removed));
+        }
+        match stage_catalog_entry(&state, &home, &entry, validated_ref.as_deref()).await {
+            Ok(s) => s,
+            Err(e) => return install_error_response(e),
+        }
+    } else if identifier.is_empty() {
+        return bad("Provide an identifier or a catalog_name.");
+    } else {
+        warnings.push("Custom (unreviewed) source — not from the Hermes catalog.".to_owned());
+        let plan = match classify_install_identifier(&state, &home, &identifier) {
+            Ok(p) => p,
+            Err(e) => return bad(e),
+        };
+        match plan {
+            InstallSource::Local(raw) => {
+                if validated_ref.is_some() {
+                    return bad(
+                        "ref pinning applies to git sources; omit ref for a local install.",
+                    );
+                }
+                let source = match resolve_local_source(&state, &home, &raw) {
+                    Ok(s) => s,
+                    Err(e) => return bad(e),
+                };
+                match stage_install_source(&home, &source) {
+                    Ok(s) => s,
+                    Err(e) => return install_error_response(e),
+                }
+            }
+            InstallSource::Git(parsed) => {
+                if parsed.scheme == "file" {
+                    warnings.push(INSECURE_SCHEME_WARNING.to_owned());
+                }
+                let git_ref = validated_ref.clone();
+                match stage_git_blocking(
+                    home.clone(),
+                    parsed,
+                    git_ref.clone(),
+                    git_ref,
+                    "git",
+                    InstallMeta::default(),
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => return install_error_response(e),
+                }
+            }
+            InstallSource::UrlZip { url, .. } => {
+                if validated_ref.is_some() {
+                    return bad(
+                        "ref pinning applies to git sources; omit ref for a .zip URL install.",
+                    );
+                }
+                if url.to_ascii_lowercase().starts_with("http://") {
+                    warnings.push(INSECURE_SCHEME_WARNING.to_owned());
+                }
+                match stage_url_zip(&home, &url, "url-zip", InstallMeta::default()).await {
+                    Ok(s) => s,
+                    Err(e) => return install_error_response(e),
+                }
+            }
+        }
     };
     let target = home.join("plugins").join(&staged.name);
     if let Err(e) = publish_staged_plugin(&home, &staged, &target, force) {
@@ -2930,10 +4817,10 @@ pub async fn install_agent_plugin(
         return e;
     }
     let after_install = target.join("after-install.md");
-    Json(json!({
+    let mut payload = json!({
         "ok": true,
         "plugin_name": staged.name,
-        "warnings": ["Custom (unreviewed) source — not from the Hermes catalog."],
+        "warnings": warnings,
         "python_dependencies": [],
         "missing_env": missing_env_names(&home, &staged.manifest),
         "after_install_path": if after_install.is_file() {
@@ -2945,8 +4832,16 @@ pub async fn install_agent_plugin(
         "restart_required": enable,
         "source_kind": staged.source_kind,
         "sha256": staged.tree_sha256,
-    }))
-    .into_response()
+    });
+    if let Some(map) = payload.as_object_mut() {
+        if let Some(sha) = &staged.meta.git_sha {
+            map.insert("git_sha".to_owned(), json!(sha));
+        }
+        if let Some(name) = &staged.meta.catalog_name {
+            map.insert("catalog_name".to_owned(), json!(name));
+        }
+    }
+    Json(payload).into_response()
 }
 
 pub async fn update_agent_plugin(
@@ -2981,7 +4876,7 @@ pub async fn update_agent_plugin(
     };
     let Some(sidecar) = read_install_sidecar(&plugin_dir) else {
         return bad(format!(
-            "Plugin '{name}' has no recorded local source; it was not installed from a local path by this daemon and cannot be updated here."
+            "Plugin '{name}' has no recorded install source; it was not installed by this daemon and cannot be updated here."
         ));
     };
     let canonical = sidecar
@@ -2989,14 +4884,14 @@ pub async fn update_agent_plugin(
         .and_then(Value::as_str)
         .unwrap_or(name.as_str())
         .to_owned();
-    match refresh_installed_plugin(&state, &home, &plugin_dir, &sidecar) {
+    match refresh_installed_plugin(&state, &home, &plugin_dir, &sidecar).await {
         Ok(updated) => Json(json!({
             "ok": true,
             "name": canonical,
             "unchanged": !updated,
         }))
         .into_response(),
-        Err(e) => bad(e),
+        Err(e) => bad(plain_detail(&e)),
     }
 }
 
@@ -3025,7 +4920,7 @@ pub async fn update_all_agent_plugins(
                 .unwrap_or(leaf);
             skipped.push(json!({
                 "name": display_name,
-                "reason": "no recorded local source (not installed from a local path by this daemon)",
+                "reason": "no recorded install source (not installed by this daemon)",
             }));
             continue;
         };
@@ -3035,7 +4930,7 @@ pub async fn update_all_agent_plugins(
             .filter(|n| !n.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or(leaf);
-        match refresh_installed_plugin(&state, &home, &plugin_dir, &sidecar) {
+        match refresh_installed_plugin(&state, &home, &plugin_dir, &sidecar).await {
             Ok(true) => results.push(json!({
                 "name": display_name, "status": "updated", "detail": "",
             })),
@@ -3046,7 +4941,7 @@ pub async fn update_all_agent_plugins(
                 }));
             }
             Err(e) => results.push(json!({
-                "name": display_name, "status": "failed", "detail": e,
+                "name": display_name, "status": "failed", "detail": plain_detail(&e),
             })),
         }
     }
@@ -4630,5 +6525,627 @@ mod tests {
         .await;
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         assert!(!dir.path().join("plugins/demo").exists());
+    }
+
+    // ---- Git + catalog install tests (offline) ------------------------------
+    //
+    // Git fixtures are real repositories created with the git CLI inside
+    // the temp profile home; the catalog fixture is a stub HTTP server on
+    // 127.0.0.1:0 reached through HERMES_PLUGIN_CATALOG_URL. Env-mutating
+    // tests serialize on CATALOG_ENV_LOCK (process env is shared).
+
+    fn git_cli_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git fixture command");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Create a git plugin repo at `home/<rel>` (dashboard manifest for
+    /// `name` plus a `hello.txt` payload) and commit it. Returns (repo, HEAD).
+    fn write_git_repo(home: &Path, rel: &str, name: &str, hello: &str) -> (PathBuf, String) {
+        let repo = home.join(rel);
+        std::fs::create_dir_all(repo.join("dashboard")).expect("repo dashboard dir");
+        std::fs::write(
+            repo.join("dashboard/manifest.json"),
+            format!(r#"{{"name":"{name}","version":"1.0","description":"git fixture"}}"#),
+        )
+        .expect("fixture manifest");
+        std::fs::write(repo.join("hello.txt"), hello).expect("fixture payload");
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        git_ok(&repo, &["config", "user.email", "fixture@example.com"]);
+        git_ok(&repo, &["config", "user.name", "Fixture"]);
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-q", "-m", "fixture"]);
+        let head = git_ok(&repo, &["rev-parse", "HEAD"]);
+        (repo, head)
+    }
+
+    fn commit_hello(repo: &Path, hello: &str) -> String {
+        std::fs::write(repo.join("hello.txt"), hello).expect("mutate hello");
+        git_ok(repo, &["commit", "-q", "-am", "update hello"]);
+        git_ok(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn sidecar_of(home: &Path, name: &str) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(home.join("plugins").join(name).join(".hermes-install.json"))
+                .expect("sidecar"),
+        )
+        .expect("sidecar json")
+    }
+
+    async fn update_all_summary(state: &DashboardState) -> Value {
+        body_json(
+            update_all_agent_plugins(
+                State(state.clone()),
+                uri("/api/dashboard/agent-plugins/update-all"),
+            )
+            .await,
+        )
+        .await
+    }
+
+    fn result_status<'a>(outcome: &'a Value, name: &str) -> &'a str {
+        outcome["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .find(|r| r["name"] == name)
+            .and_then(|r| r["status"].as_str())
+            .unwrap_or_else(|| panic!("no result for {name}: {outcome}"))
+    }
+
+    async fn install_call(state: &DashboardState, body: Value) -> (StatusCode, Value) {
+        let response = install_agent_plugin(
+            State(state.clone()),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(body),
+        )
+        .await;
+        let status = response.status();
+        (status, body_json(response).await)
+    }
+
+    struct StubCatalog {
+        catalog: std::sync::Mutex<Value>,
+        zip: std::sync::Mutex<Vec<u8>>,
+    }
+
+    async fn start_stub_catalog(stub: std::sync::Arc<StubCatalog>) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let stub = stub.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut request = Vec::new();
+                    loop {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                request.extend_from_slice(&buf[..n]);
+                                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&request);
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                        "/catalog.json" => {
+                            let value = stub.catalog.lock().expect("catalog lock").clone();
+                            (
+                                "200 OK",
+                                "application/json",
+                                serde_json::to_vec(&value).expect("catalog json"),
+                            )
+                        }
+                        "/plugin.zip" => (
+                            "200 OK",
+                            "application/zip",
+                            stub.zip.lock().expect("zip lock").clone(),
+                        ),
+                        _ => ("404 Not Found", "text/plain", b"nope".to_vec()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    static CATALOG_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    struct CatalogEnvGuard {
+        previous: Option<String>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl CatalogEnvGuard {
+        async fn set(url: &str) -> Self {
+            let lock = CATALOG_ENV_LOCK
+                .get_or_init(|| tokio::sync::Mutex::new(()))
+                .lock()
+                .await;
+            let previous = std::env::var("HERMES_PLUGIN_CATALOG_URL").ok();
+            // SAFETY: every env-mutating catalog test holds this lock for
+            // the whole mutation window; no other test reads this variable.
+            unsafe { std::env::set_var("HERMES_PLUGIN_CATALOG_URL", url) };
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for CatalogEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: still under the guard's lock until drop completes.
+            match &self.previous {
+                Some(v) => unsafe { std::env::set_var("HERMES_PLUGIN_CATALOG_URL", v) },
+                None => unsafe { std::env::remove_var("HERMES_PLUGIN_CATALOG_URL") },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn git_local_install_ref_pins_and_update_all() {
+        if !git_cli_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let (repo, s1) = write_git_repo(home, "src/demo-repo", "demo", "v1\n");
+
+        // Local repository path installs as a git source at HEAD.
+        let (status, installed) = install_call(
+            &state,
+            json!({ "identifier": repo.display().to_string(), "enable": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        assert_eq!(installed["plugin_name"], "demo");
+        assert_eq!(installed["source_kind"], "git");
+        assert_eq!(installed["git_sha"], s1);
+        let target = home.join("plugins/demo");
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).expect("hello"),
+            "v1\n"
+        );
+        assert!(
+            !target.join(".git").exists(),
+            "clone .git must not be installed"
+        );
+        let sidecar = sidecar_of(home, "demo");
+        assert_eq!(sidecar["source_kind"], "git");
+        assert_eq!(sidecar["git_sha"], s1);
+        assert!(
+            sidecar["git_url"]
+                .as_str()
+                .is_some_and(|u| u.contains("demo-repo")),
+            "{sidecar}"
+        );
+
+        // A full-SHA ref pins the older commit even after the branch moves.
+        let s2 = commit_hello(&repo, "v2\n");
+        let (status, pinned) = install_call(
+            &state,
+            json!({ "identifier": repo.display().to_string(), "ref": s1, "force": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pinned}");
+        assert_eq!(pinned["git_sha"], s1);
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).expect("hello"),
+            "v1\n"
+        );
+        let outcome = update_all_summary(&state).await;
+        assert_eq!(result_status(&outcome, "demo"), "current", "{outcome}");
+
+        // A branch ref tracks the branch: install at s2, then update-all
+        // follows the branch when it moves.
+        git_ok(&repo, &["branch", "feature", &s2]);
+        let (status, branched) = install_call(
+            &state,
+            json!({ "identifier": repo.display().to_string(), "ref": "feature", "force": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{branched}");
+        assert_eq!(branched["git_sha"], s2);
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).expect("hello"),
+            "v2\n"
+        );
+        assert_eq!(sidecar_of(home, "demo")["git_ref"], "feature");
+
+        let outcome = update_all_summary(&state).await;
+        assert_eq!(result_status(&outcome, "demo"), "current", "{outcome}");
+
+        let s3 = commit_hello(&repo, "v3\n");
+        git_ok(&repo, &["update-ref", "refs/heads/feature", &s3]);
+        let outcome = update_all_summary(&state).await;
+        assert_eq!(result_status(&outcome, "demo"), "updated", "{outcome}");
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).expect("hello"),
+            "v3\n"
+        );
+        let sidecar = sidecar_of(home, "demo");
+        assert_eq!(sidecar["git_sha"], s3);
+        assert_eq!(sidecar["git_ref"], "feature");
+
+        let outcome = update_all_summary(&state).await;
+        assert_eq!(result_status(&outcome, "demo"), "current", "{outcome}");
+
+        // Single-plugin update follows the same path.
+        let s4 = commit_hello(&repo, "v4\n");
+        git_ok(&repo, &["update-ref", "refs/heads/feature", &s4]);
+        let updated = body_json(
+            update_agent_plugin(
+                State(state.clone()),
+                uri("/api/dashboard/agent-plugins/demo/update"),
+                AxPath("demo".into()),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(updated["unchanged"], false, "{updated}");
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).expect("hello"),
+            "v4\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_file_url_and_rejection_cases() {
+        if !git_cli_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let (repo, _s1) = write_git_repo(home, "src/demo-repo", "demo", "v1\n");
+
+        // file:// identifiers clone like any other git source.
+        let (status, installed) = install_call(
+            &state,
+            json!({ "identifier": format!("file://{}", repo.display()) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        assert_eq!(installed["source_kind"], "git");
+        assert!(
+            installed["warnings"].as_array().is_some_and(|w| w
+                .iter()
+                .any(|x| x.as_str() == Some(INSECURE_SCHEME_WARNING))),
+            "{installed}"
+        );
+
+        // Leading-dash option injection is refused before any spawn and
+        // the value is never echoed back.
+        let (status, body) = install_call(
+            &state,
+            json!({ "identifier": "--upload-pack=touch /tmp/pwned", "force": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(detail.contains("must not start with '-'"), "{detail}");
+        assert!(!detail.contains("upload-pack"), "{detail}");
+        assert!(!std::path::Path::new("/tmp/pwned").exists());
+
+        // Embedded credentials are refused; the scrubbed URL (no secret)
+        // is what the message carries.
+        let (status, body) = install_call(
+            &state,
+            json!({ "identifier": "https://user:secretpass@github.com/owner/repo.git" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(!detail.contains("secretpass"), "{detail}");
+        assert!(
+            detail.contains("https://github.com/owner/repo.git"),
+            "{detail}"
+        );
+
+        // Shell metacharacters in the identifier are refused.
+        let (status, body) = install_call(
+            &state,
+            json!({ "identifier": "https://github.com/owner/repo.git; rm -rf /" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // Malformed refs never reach git.
+        for bad_ref in ["main; rm -rf", "--help", "bad ref", "../escape"] {
+            let (status, body) = install_call(
+                &state,
+                json!({ "identifier": repo.display().to_string(), "ref": bad_ref, "force": true }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "ref {bad_ref}: {body}");
+        }
+
+        // A well-formed but nonexistent ref fails the clone honestly and
+        // leaves the prior install untouched.
+        let (status, body) = install_call(
+            &state,
+            json!({ "identifier": repo.display().to_string(), "ref": "no-such-branch", "force": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("plugins/demo/hello.txt")).expect("prior hello"),
+            "v1\n"
+        );
+
+        // A git repository outside the profile home is refused like any
+        // other outside install source.
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let (outside_repo, _) = write_git_repo(outside.path(), "src/evil-repo", "evil", "x\n");
+        let (status, body) = install_call(
+            &state,
+            json!({ "identifier": outside_repo.display().to_string() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("outside the profile home")),
+            "{body}"
+        );
+        assert!(!home.join("plugins/evil").exists());
+    }
+
+    #[tokio::test]
+    async fn catalog_git_and_zip_install_via_stub_and_update_all() {
+        if !git_cli_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let (repo, s1) = write_git_repo(home, "src/gitcat-repo", "gitcat", "v1\n");
+        let zip_bytes = build_zip(&[
+            ("plugin.json", r#"{"name":"zipcat","version":"2.0"}"#),
+            ("data.txt", "zip-v1\n"),
+        ]);
+        let stub = std::sync::Arc::new(StubCatalog {
+            catalog: std::sync::Mutex::new(json!(null)),
+            zip: std::sync::Mutex::new(zip_bytes),
+        });
+        let base = start_stub_catalog(stub.clone()).await;
+        let catalog_value = json!({
+            "entries": [
+                {
+                    "name": "gitcat",
+                    "repo": format!("file://{}", repo.display()),
+                    "sha": s1,
+                    "tier": "community",
+                    "description": "stub git catalog entry"
+                },
+                {
+                    "name": "zipcat",
+                    "zip_url": format!("{base}/plugin.zip"),
+                    "tier": "community"
+                }
+            ],
+            "removed": []
+        });
+        *stub.catalog.lock().expect("catalog lock") = catalog_value.clone();
+        let _env = CatalogEnvGuard::set(&format!("{base}/catalog.json")).await;
+
+        // Catalog git entry installs at its pin through the git pipeline,
+        // with no unreviewed-source warning, and caches the index.
+        let (status, installed) = install_call(
+            &state,
+            json!({ "identifier": "", "catalog_name": "gitcat" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        assert_eq!(installed["plugin_name"], "gitcat");
+        assert_eq!(installed["source_kind"], "catalog-git");
+        assert_eq!(installed["catalog_name"], "gitcat");
+        assert_eq!(installed["git_sha"], s1);
+        assert_eq!(installed["warnings"], json!([]));
+        assert_eq!(
+            std::fs::read_to_string(home.join("plugins/gitcat/hello.txt")).expect("hello"),
+            "v1\n"
+        );
+        assert!(home.join("plugins/.catalog-cache.json").is_file());
+        let sidecar = sidecar_of(home, "gitcat");
+        assert_eq!(sidecar["catalog_name"], "gitcat");
+        assert_eq!(sidecar["catalog_sha"], s1);
+
+        // Catalog zip entry installs through the download + zip pipeline.
+        let (status, installed) = install_call(
+            &state,
+            json!({ "identifier": "", "catalog_name": "zipcat" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        assert_eq!(installed["source_kind"], "catalog-zip");
+        assert_eq!(
+            std::fs::read_to_string(home.join("plugins/zipcat/data.txt")).expect("zip data"),
+            "zip-v1\n"
+        );
+
+        // Unknown catalog names are refused by name.
+        let (status, body) =
+            install_call(&state, json!({ "identifier": "", "catalog_name": "nope" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("not in the Hermes plugin catalog")),
+            "{body}"
+        );
+
+        // When the catalog pin moves, update-all re-clones at the new pin
+        // and leaves the unchanged zip entry current.
+        let s2 = commit_hello(&repo, "v2\n");
+        let mut moved = catalog_value.clone();
+        moved["entries"][0]["sha"] = json!(s2);
+        *stub.catalog.lock().expect("catalog lock") = moved;
+        let outcome = update_all_summary(&state).await;
+        assert_eq!(result_status(&outcome, "gitcat"), "updated", "{outcome}");
+        assert_eq!(result_status(&outcome, "zipcat"), "current", "{outcome}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("plugins/gitcat/hello.txt")).expect("hello"),
+            "v2\n"
+        );
+        assert_eq!(sidecar_of(home, "gitcat")["catalog_sha"], s2);
+
+        // A zip-slip bundle behind a catalog zip URL is refused by the
+        // shared extraction pipeline and lands nothing.
+        let evil_zip = build_zip(&[
+            ("plugin.json", r#"{"name":"evilcat"}"#),
+            ("../evil.txt", "pwned\n"),
+        ]);
+        *stub.zip.lock().expect("zip lock") = evil_zip;
+        let mut with_evil = stub.catalog.lock().expect("catalog lock").clone();
+        with_evil["entries"]
+            .as_array_mut()
+            .expect("entries")
+            .push(json!({
+                "name": "evilcat",
+                "zip_url": format!("{base}/plugin.zip")
+            }));
+        *stub.catalog.lock().expect("catalog lock") = with_evil;
+        let (status, body) = install_call(
+            &state,
+            json!({ "identifier": "", "catalog_name": "evilcat" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!home.join("evil.txt").exists());
+        assert!(!home.join("plugins/evil.txt").exists());
+        assert!(!home.join("plugins/evilcat").exists());
+    }
+
+    #[tokio::test]
+    async fn catalog_fetch_failure_is_typed_error_and_cache_fallback_works() {
+        if !git_cli_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let (repo, s1) = write_git_repo(home, "src/gitcat-repo", "gitcat", "v1\n");
+
+        // A port with nothing listening: bind then drop to learn a closed
+        // port on loopback.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe");
+        let closed_port = listener.local_addr().expect("probe addr").port();
+        drop(listener);
+        let closed_url = format!("http://127.0.0.1:{closed_port}/catalog.json");
+        let _env = CatalogEnvGuard::set(&closed_url).await;
+
+        // No cache + unreachable index = typed 502 with the fetch detail.
+        let (status, body) = install_call(
+            &state,
+            json!({ "identifier": "", "catalog_name": "gitcat" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(detail.contains("catalog fetch failed"), "{detail}");
+        assert!(detail.contains(&closed_port.to_string()), "{detail}");
+
+        // Credentials in the override URL are refused before any fetch,
+        // and the secret never appears in the message.
+        // SAFETY: the env guard above holds the catalog env lock.
+        unsafe {
+            std::env::set_var(
+                "HERMES_PLUGIN_CATALOG_URL",
+                "https://user:passw0rd@127.0.0.1:9/catalog.json",
+            )
+        };
+        let (status, body) = install_call(
+            &state,
+            json!({ "identifier": "", "catalog_name": "gitcat" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(!detail.contains("passw0rd"), "{detail}");
+        assert!(detail.contains("embedded credentials"), "{detail}");
+        // SAFETY: the env guard above holds the catalog env lock.
+        unsafe { std::env::set_var("HERMES_PLUGIN_CATALOG_URL", &closed_url) };
+
+        // With a cached index on disk the same outage falls back to the
+        // cache and says so in warnings.
+        let plugins_dir = home.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).expect("plugins dir");
+        std::fs::write(
+            plugins_dir.join(".catalog-cache.json"),
+            json!({
+                "entries": [{
+                    "name": "gitcat",
+                    "repo": format!("file://{}", repo.display()),
+                    "sha": s1
+                }],
+                "removed": []
+            })
+            .to_string(),
+        )
+        .expect("seed catalog cache");
+        let (status, installed) = install_call(
+            &state,
+            json!({ "identifier": "", "catalog_name": "gitcat" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        assert_eq!(installed["plugin_name"], "gitcat");
+        let warnings = installed["warnings"].as_array().expect("warnings");
+        assert!(
+            warnings.iter().any(|w| w
+                .as_str()
+                .is_some_and(|t| t.contains("using the cached catalog index")
+                    && t.contains("catalog fetch failed"))),
+            "{installed}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("plugins/gitcat/hello.txt")).expect("hello"),
+            "v1\n"
+        );
     }
 }

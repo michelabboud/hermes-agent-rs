@@ -16,12 +16,14 @@
 //! own (default) profile; names are validated with `hermes-home`.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::{Path as AxPath, State};
+use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
+use axum::extract::{Path as AxPath, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
@@ -1185,10 +1187,55 @@ pub async fn reveal_env(
     }
 }
 
-pub async fn auth_me() -> Response {
-    // Loopback dashboard: no auth gate is engaged (SPA treats 401 as
-    // "not gated" and hides the auth widget).
-    err(StatusCode::UNAUTHORIZED, "not authenticated")
+/// `GET /api/auth/me` response for a given peer address.
+///
+/// Mirrors Python `api_auth_me` (`hermes_cli/dashboard_auth/routes.py`):
+/// in gated mode (`auth_required`) a request without a verified
+/// session is 401; in loopback mode the synthetic loopback identity
+/// `{user_id: "local", email: "", display_name: "Local", org_id: "",
+/// provider: "loopback", expires_at: 0}` is returned instead. This
+/// daemon never engages the gate (`/api/status` reports
+/// `auth_required: false` and no session credential exists to verify),
+/// so the only 401 left is a non-loopback peer: no gated session could
+/// be presented to it here. The SPA's `AuthWidget` hides itself for
+/// `provider == "loopback"` (`auth-widget-visibility.ts`) and on 401,
+/// so neither branch renders a logout affordance on this host.
+fn auth_me_response(peer: Option<SocketAddr>) -> Response {
+    match peer {
+        Some(addr) if !addr.ip().is_loopback() => err(StatusCode::UNAUTHORIZED, "Unauthorized"),
+        _ => Json(json!({
+            "user_id": "local",
+            "email": "",
+            "display_name": "Local",
+            "org_id": "",
+            "provider": "loopback",
+            "expires_at": 0,
+        }))
+        .into_response(),
+    }
+}
+
+/// `GET /api/auth/me` — loopback identity probe for the SPA auth gate.
+///
+/// The peer address is read from the `ConnectInfo` request extension
+/// when the server is run with `into_make_service_with_connect_info`
+/// (or `MockConnectInfo` in tests). Plain `axum::serve` installs no
+/// extension; the lookup then yields `None` and the loopback default
+/// applies, matching this daemon's loopback binds. Reading extensions
+/// directly (instead of the `ConnectInfo` extractor) keeps the
+/// handler reject-free under either serving setup.
+pub async fn auth_me(request: Request) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0)
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<MockConnectInfo<SocketAddr>>()
+                .map(|info| info.0)
+        });
+    auth_me_response(peer)
 }
 
 // ---- sessions (own store, read-only except explicit delete) ----------------
