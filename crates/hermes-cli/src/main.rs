@@ -436,6 +436,9 @@ struct ChatContext {
     /// Resolved chat model (env > profile config > Python-home
     /// config when diverted > built-in default).
     model: String,
+    /// Session this context converses in (the TUI's `/new` and
+    /// `/resume` rotate a per-submit clone, never this base).
+    session_id: String,
     store: Arc<StoreHolder>,
 }
 
@@ -468,6 +471,7 @@ fn build_chat_context(
         profile_name: profile.to_owned(),
         profile_home: paths.profile_home,
         model,
+        session_id: DEMO_SESSION_ID.to_owned(),
         store: Arc::new(store),
     })
 }
@@ -662,7 +666,7 @@ async fn run_turn_with(
     registry: Arc<HermesToolRegistry>,
     agent_cfg: AgentConfig,
 ) -> Result<String, String> {
-    let session_id = SessionId::new(DEMO_SESSION_ID);
+    let session_id = SessionId::new(ctx.session_id.clone());
     seed_system_once(ctx, &session_id).await?;
     let agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
     let result = agent

@@ -47,6 +47,6 @@ pub use portability::{
     ExportReport, ForeignImportOutcome, ForeignParseReport, ForeignSession, ForeignTurn,
     ImportReport, PortabilityError, PortabilityResult, WriterLease,
 };
-pub use read_only::ReadOnlyStore;
+pub use read_only::{ReadOnlyStore, SessionSummary};
 pub use repo::{LineageRepo, MessageRepo, SessionRepo};
 pub use search::{MAX_SEARCH_QUERY_CHARS, MessageSearchFilter, MessageSearchHit, SearchSort};

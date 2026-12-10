@@ -25,6 +25,18 @@ use crate::{StoreError, StoreResult};
 /// readers wait out writer checkpoints instead of racing them.
 const READ_BUSY_TIMEOUT_S: f64 = 5.0;
 
+/// One session row for listings (`/list` in the TUI, pickers):
+/// id, source, and the maintained live message count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// Session id.
+    pub id: String,
+    /// Session source column.
+    pub source: String,
+    /// Live message count (`sessions.message_count`).
+    pub messages: u64,
+}
+
 /// Read-only view of one owned `state.db` file.
 ///
 /// Holds a single `mode=ro` connection. Never creates the file, never
@@ -105,6 +117,28 @@ impl ReadOnlyStore {
         load_messages_on_conn(&self.conn, session_id)
     }
 
+    /// List every session (id order) with its message count.
+    pub fn list_sessions(&self) -> StoreResult<Vec<SessionSummary>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, COALESCE(source, ''), COALESCE(message_count, 0) \
+                 FROM sessions ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(SessionSummary {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    messages: row.get::<_, i64>(2)?.max(0) as u64,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     /// Count empty, ended, non-archived, unpinned sessions (Python
     /// `count_empty_sessions`; the dashboard "Delete empty (N)" count).
     pub fn count_empty(&self) -> StoreResult<u64> {
@@ -166,6 +200,57 @@ mod tests {
         assert_eq!(encoded, "/tmp/a%3Fb%23c%20d/state.db");
         assert!(!encoded.contains('?'));
         assert!(!encoded.contains('#'));
+    }
+
+    #[test]
+    fn list_sessions_returns_ids_with_message_counts() {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("listed-session");
+        let _ = holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        let _ = holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![
+                    MessageRecord {
+                        role: "user".to_owned(),
+                        content: Some("hi".to_owned()),
+                        tool_name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        timestamp: 1.0,
+                        message_uid: None,
+                    },
+                    MessageRecord {
+                        role: "assistant".to_owned(),
+                        content: Some("hello".to_owned()),
+                        tool_name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        timestamp: 2.0,
+                        message_uid: None,
+                    },
+                ],
+            })
+            .expect("append");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let sessions = reader.list_sessions().expect("list sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "listed-session");
+        assert_eq!(sessions[0].messages, 2);
     }
 
     #[test]

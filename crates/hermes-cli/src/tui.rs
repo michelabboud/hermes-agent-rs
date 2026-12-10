@@ -287,6 +287,19 @@ impl App {
         self.clamp_scroll();
     }
 
+    /// Append local slash-command output rows (system style).
+    pub fn push_system(&mut self, lines: &[String]) {
+        let mut iter = lines.iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        self.transcript.push(format!("System: {first}"));
+        for line in iter {
+            self.transcript.push(line.clone());
+        }
+        self.clamp_scroll();
+    }
+
     /// The transcript slice visible in a window `height` lines tall,
     /// honouring the bottom-relative scroll offset. Retained as
     /// the pure stored-line windowing API (reducer tests); the
@@ -374,9 +387,14 @@ impl App {
                     return Action::None;
                 }
                 let text = self.input.clone();
-                self.transcript.push(format!("You: {text}"));
                 self.input.clear();
                 self.cursor = 0;
+                if text.trim_start().starts_with('/') {
+                    // Local slash commands dispatch in the runner;
+                    // they never become model turns and never set busy.
+                    return Action::Submit(text);
+                }
+                self.transcript.push(format!("You: {text}"));
                 self.busy = true;
                 self.busy_since = Some(Instant::now());
                 self.scroll_offset = 0;
@@ -477,6 +495,7 @@ fn clone_context(ctx: &ChatContext) -> ChatContext {
         profile_name: ctx.profile_name.clone(),
         profile_home: ctx.profile_home.clone(),
         model: ctx.model.clone(),
+        session_id: ctx.session_id.clone(),
         store: ctx.store.clone(),
     }
 }
@@ -1134,6 +1153,20 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             );
             continue;
         }
+        if let Some(text) = stored.strip_prefix("System: ") {
+            mode = Mode::System;
+            fence = None;
+            push_wrapped(
+                &mut lines,
+                "· ",
+                Style::default().fg(MUTED),
+                "   ",
+                styled_text(text, Style::default()),
+                width,
+                false,
+            );
+            continue;
+        }
         let assistant_text = stored
             .strip_prefix("Assistant: ")
             .or_else(|| stored.strip_prefix("Assistant:"));
@@ -1353,11 +1386,158 @@ pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
     run_loop(&mut terminal, ctx).await
 }
 
+/// Outcome of one local slash command in the runner.
+enum SlashOutcome {
+    /// Leave the TUI.
+    Quit,
+    /// Handled locally; no model turn.
+    Handled,
+}
+
+/// Fresh session id for `/new` (time-derived, no registry needed).
+fn fresh_session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("chat-{nanos:x}")
+}
+
+/// Dispatch one `/…` line locally. Slash lines never reach the
+/// model: known commands act here, unknown ones say so.
+fn handle_tui_command(
+    app: &mut App,
+    ctx: &ChatContext,
+    text: &str,
+    session_override: &mut Option<String>,
+    model_override: &mut Option<String>,
+) -> SlashOutcome {
+    let mut parts = text.splitn(2, char::is_whitespace);
+    let name = parts
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_lowercase();
+    let arg = parts.next().map(str::trim).unwrap_or("");
+    let effective_session = session_override
+        .clone()
+        .unwrap_or_else(|| ctx.session_id.clone());
+    let effective_model = model_override.clone().unwrap_or_else(|| ctx.model.clone());
+    match name.as_str() {
+        "help" => {
+            app.push_system(&[
+                "Commands:".to_owned(),
+                "/help — this list".to_owned(),
+                "/status — profile, model, session, working directory".to_owned(),
+                "/model <name> — switch model for this TUI session".to_owned(),
+                "/new — start a new session".to_owned(),
+                "/list — list sessions in this profile".to_owned(),
+                "/resume <session-id> — switch to an existing session".to_owned(),
+                "/clear — clear the transcript".to_owned(),
+                "/exit, /quit — leave the TUI".to_owned(),
+                "Anything else is sent to the model.".to_owned(),
+            ]);
+        }
+        "exit" | "quit" => return SlashOutcome::Quit,
+        "clear" => {
+            app.transcript.clear();
+            app.scroll_offset = 0;
+            app.push_system(&["Transcript cleared.".to_owned()]);
+        }
+        "status" => {
+            let cwd = std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "?".to_owned());
+            app.push_system(&[
+                format!("Profile: {}", ctx.profile_name),
+                format!("Model: {effective_model}"),
+                format!("Session: {effective_session}"),
+                format!("Working directory: {cwd}"),
+            ]);
+        }
+        "model" => {
+            if arg.is_empty() {
+                app.push_system(&[
+                    format!("Model: {effective_model}"),
+                    "Usage: /model <name> switches the model for this TUI session.".to_owned(),
+                ]);
+            } else {
+                *model_override = Some(arg.to_owned());
+                app.model_name = arg.to_owned();
+                app.push_system(&[format!("Model switched to {arg} for this session.")]);
+            }
+        }
+        "new" => {
+            let id = fresh_session_id();
+            *session_override = Some(id.clone());
+            app.transcript.clear();
+            app.scroll_offset = 0;
+            app.push_system(&[format!("New session: {id}")]);
+        }
+        "list" => {
+            match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+                Ok(store) => match store.list_sessions() {
+                    Ok(sessions) if sessions.is_empty() => {
+                        app.push_system(&["No sessions yet.".to_owned()]);
+                    }
+                    Ok(sessions) => {
+                        let mut lines = vec!["Sessions:".to_owned()];
+                        for s in &sessions {
+                            let marker = if s.id == effective_session {
+                                "  <- current"
+                            } else {
+                                ""
+                            };
+                            lines.push(format!("{} ({} messages){marker}", s.id, s.messages));
+                        }
+                        app.push_system(&lines);
+                    }
+                    Err(e) => app.push_system(&[format!("Cannot list sessions: {e}")]),
+                },
+                Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+            }
+        }
+        "resume" => {
+            if arg.is_empty() {
+                app.push_system(&["Usage: /resume <session-id> (see /list).".to_owned()]);
+            } else {
+                match hermes_store::ReadOnlyStore::open_read_only(
+                    &ctx.profile_home.join("state.db"),
+                ) {
+                    Ok(store) => match store.list_sessions() {
+                        Ok(sessions) => match sessions.iter().find(|s| s.id == arg) {
+                            Some(found) => {
+                                let n = found.messages;
+                                *session_override = Some(arg.to_owned());
+                                app.transcript.clear();
+                                app.scroll_offset = 0;
+                                app.push_system(&[format!(
+                                    "Resumed session {arg} ({n} messages)."
+                                )]);
+                            }
+                            None => {
+                                app.push_system(&[format!("No such session: {arg} (try /list).")]);
+                            }
+                        },
+                        Err(e) => app.push_system(&[format!("Cannot list sessions: {e}")]),
+                    },
+                    Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+                }
+            }
+        }
+        _ => {
+            app.push_system(&[format!("Unknown command: /{name} (try /help)")]);
+        }
+    }
+    SlashOutcome::Handled
+}
+
 async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
+    app.model_name = ctx.model.clone();
     // First transcript block: expanded by the renderer into the
     // width-tiered banner plus session panel (research empty
     // state). It scrolls away naturally as turns append below it.
@@ -1369,6 +1549,10 @@ async fn run_loop<W: Write>(
     let key_handle = tokio::task::spawn_blocking(move || produce_keys(key_tx, reader_shutdown));
 
     let (turn_tx, mut turn_rx) = mpsc::channel::<Result<String, String>>(4);
+    // `/new`/`/resume`/`/model` rotate per-submit clones of the
+    // base context; the base itself never changes.
+    let mut session_override: Option<String> = None;
+    let mut model_override: Option<String> = None;
 
     let mut outcome: Result<(), RunError> = Ok(());
     // Redraw only on events: keys, turn results, resizes, and --
@@ -1392,12 +1576,35 @@ async fn run_loop<W: Write>(
                             Action::Quit => break 'outer,
                             Action::None => {}
                             Action::Submit(text) => {
-                                let tx = turn_tx.clone();
-                                let turn_ctx = clone_context(ctx);
-                                tokio::spawn(async move {
-                                    let result = super::run_one_turn(&turn_ctx, &text).await;
-                                    let _ = tx.send(result).await;
-                                });
+                                let trimmed = text.trim();
+                                let mut send_turn = true;
+                                if trimmed.starts_with('/') {
+                                    match handle_tui_command(
+                                        &mut app,
+                                        ctx,
+                                        trimmed,
+                                        &mut session_override,
+                                        &mut model_override,
+                                    ) {
+                                        SlashOutcome::Quit => break 'outer,
+                                        SlashOutcome::Handled => send_turn = false,
+                                    }
+                                }
+                                if send_turn {
+                                    let tx = turn_tx.clone();
+                                    let mut turn_ctx = clone_context(ctx);
+                                    turn_ctx.session_id = session_override
+                                        .clone()
+                                        .unwrap_or_else(|| ctx.session_id.clone());
+                                    if let Some(m) = &model_override {
+                                        turn_ctx.model = m.clone();
+                                    }
+                                    tokio::spawn(async move {
+                                        let result =
+                                            super::run_one_turn(&turn_ctx, &text).await;
+                                        let _ = tx.send(result).await;
+                                    });
+                                }
                             }
                         }
                     }
@@ -1504,6 +1711,23 @@ mod tests {
         assert_eq!(app.cursor_chars(), 0);
         app.handle_key(key(KeyCode::Right));
         assert_eq!(app.cursor_chars(), 1);
+    }
+
+    #[test]
+    fn slash_submit_defers_to_runner_without_busy_or_user_row() {
+        // Slash lines dispatch locally in the runner: the App must
+        // not record a user turn or enter the busy state for them.
+        let mut app = App::new("default");
+        type_str(&mut app, "/help");
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(action, Action::Submit("/help".to_owned()));
+        assert!(!app.is_busy());
+        assert_eq!(app.input(), "");
+        assert!(
+            app.transcript().iter().all(|l| !l.starts_with("You:")),
+            "slash lines never become user rows: {:?}",
+            app.transcript()
+        );
     }
 
     #[test]
