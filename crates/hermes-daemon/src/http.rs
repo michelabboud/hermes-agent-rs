@@ -250,6 +250,11 @@ pub fn dashboard_router(state: HttpState) -> Router {
         .merge(crate::dashboard_api_ext::routes())
         .merge(crate::dashboard_api_models::routes())
         .merge(crate::dashboard_api_ops2::routes())
+        .merge(crate::dashboard_api_consent::routes())
+        .merge(crate::dashboard_api_config_raw::routes())
+        .merge(crate::dashboard_api_migrate::routes())
+        .merge(crate::dashboard_api_oauth::routes())
+        .merge(crate::dashboard_api_targets::routes())
         .fallback(dashboard_spa)
         .with_state(state)
 }

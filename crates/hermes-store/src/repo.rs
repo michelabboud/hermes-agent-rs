@@ -46,6 +46,13 @@ pub trait SessionRepo: Send + Sync {
 
     /// Load one session record by id, if present.
     fn load_session(&self, session_id: &SessionId) -> StoreResult<Option<SessionRecord>>;
+
+    /// Count of empty, ended, non-archived, unpinned sessions (Python
+    /// `SessionRepository.count_empty` /
+    /// `count_empty_sessions`): `message_count = 0`, `ended_at` set,
+    /// not archived, no `messages` rows at all, and neither pinned
+    /// nor an unpinned compression continuation of a pinned segment.
+    fn count_empty(&self) -> StoreResult<u64>;
 }
 
 /// Message append/load operations.
@@ -227,6 +234,43 @@ pub(crate) fn load_session_on_conn(
     }))
 }
 
+/// Empty-sweep count SQL (Python `_EMPTY_SWEEP_WHERE` in
+/// `persistence/sqlite/conversation/_store/sessions.py`, built from
+/// `_EMPTY_SESSION_WHERE` + `_not_pinned_sql` in `sql_common.py`):
+/// a session is empty only when BOTH the counter reads zero AND no
+/// `messages` row exists (a rewound/compacted chat reads
+/// `message_count = 0` while soft-archived rows remain the only
+/// transcript copy), it has ended, is not archived, and is neither
+/// pinned nor inside the compression-continuation tail of a pinned
+/// segment (branch/delegate/reset forks and tool sessions are not
+/// continuations). `ended_at` guards a fresh session's first message.
+const COUNT_EMPTY_SQL: &str = r#"WITH RECURSIVE tail(id) AS (
+    SELECT c.id FROM sessions c JOIN sessions p ON p.id = c.parent_session_id
+     WHERE COALESCE(p.pinned, 0) = 1 AND p.end_reason = 'compression'
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._branched_from'), '') != p.id
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._delegate_from'), '') != p.id
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._reset_from'), '') != p.id
+       AND COALESCE(c.source, '') != 'tool'
+    UNION
+    SELECT c.id FROM tail t JOIN sessions p ON p.id = t.id JOIN sessions c ON c.parent_session_id = p.id
+     WHERE p.end_reason = 'compression'
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._branched_from'), '') != p.id
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._delegate_from'), '') != p.id
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._reset_from'), '') != p.id
+       AND COALESCE(c.source, '') != 'tool'
+) SELECT COUNT(*) FROM sessions WHERE
+    message_count = 0 AND ended_at IS NOT NULL AND archived = 0
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.session_id = sessions.id)
+    AND COALESCE(sessions.pinned, 0) = 0
+    AND sessions.id NOT IN (SELECT id FROM tail)"#;
+
+/// Count empty, ended, non-archived, unpinned sessions on an
+/// already-open connection (shared by writer and read-only doors).
+pub(crate) fn count_empty_on_conn(conn: &Connection) -> StoreResult<u64> {
+    let count: i64 = conn.query_row(COUNT_EMPTY_SQL, [], |row| row.get(0))?;
+    Ok(count.max(0) as u64)
+}
+
 /// Load a session's live messages in transcript (id) order on an
 /// already-open connection (shared by writer and read-only doors).
 pub(crate) fn load_messages_on_conn(
@@ -316,6 +360,10 @@ impl SessionRepo for StoreHolder {
 
     fn load_session(&self, session_id: &SessionId) -> StoreResult<Option<SessionRecord>> {
         self.with_connection(|conn| load_session_on_conn(conn, session_id))
+    }
+
+    fn count_empty(&self) -> StoreResult<u64> {
+        self.with_connection(count_empty_on_conn)
     }
 }
 

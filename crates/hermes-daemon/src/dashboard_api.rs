@@ -1377,9 +1377,14 @@ pub async fn get_session_stats(
         Err(e) => return e,
     };
     let db = state_db_of(&home);
+    // Python shape (web_routers/sessions.py get_session_stats + SPA
+    // SessionStoreStats): {total, active_store, archived, messages,
+    // by_source}. Counts exclude compression-continuation children,
+    // like Python SessionCountQuery(exclude_children=True).
     if !db.exists() {
         return Json(json!({
-            "total_sessions": 0, "total_messages": 0, "sessions": 0, "messages": 0,
+            "total": 0, "active_store": 0, "archived": 0, "messages": 0,
+            "by_source": {},
         }))
         .into_response();
     }
@@ -1387,19 +1392,63 @@ pub async fn get_session_stats(
         Ok(s) => s,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
+    const CONT: &str = "SELECT c.id FROM sessions c JOIN sessions p \
+        ON p.id = c.parent_session_id WHERE p.end_reason = 'compression' \
+        AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) \
+        THEN c.model_config ELSE json_object() END), '$._branched_from'), '') != p.id \
+        AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) \
+        THEN c.model_config ELSE json_object() END), '$._delegate_from'), '') != p.id \
+        AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) \
+        THEN c.model_config ELSE json_object() END), '$._reset_from'), '') != p.id \
+        AND COALESCE(c.source, '') != 'tool'";
     let counts = store.with_connection(|conn| {
-        let sessions: i64 =
-            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
+        let not_cont = format!("id NOT IN ({CONT})");
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM sessions WHERE {not_cont}"),
+            [],
+            |row| row.get(0),
+        )?;
+        let active: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sessions WHERE COALESCE(archived, 0) = 0 AND {not_cont}"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        let archived: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sessions WHERE COALESCE(archived, 0) != 0 AND {not_cont}"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
         let messages: i64 =
             conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?;
-        Ok((sessions, messages))
+        let mut stmt = conn.prepare(&format!(
+            "SELECT COALESCE(source, ''), COUNT(*) FROM sessions \
+             WHERE {not_cont} GROUP BY source"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut by_source: Vec<(String, i64)> = Vec::new();
+        for row in rows {
+            by_source.push(row?);
+        }
+        Ok((total, active, archived, messages, by_source))
     });
     match counts {
-        Ok((sessions, messages)) => Json(json!({
-            "total_sessions": sessions, "total_messages": messages,
-            "sessions": sessions, "messages": messages,
-        }))
-        .into_response(),
+        Ok((total, active, archived, messages, by_source)) => {
+            let by_source: serde_json::Map<String, Value> = by_source
+                .into_iter()
+                .map(|(source, count)| (source, json!(count)))
+                .collect();
+            Json(json!({
+                "total": total, "active_store": active, "archived": archived,
+                "messages": messages, "by_source": by_source,
+            }))
+            .into_response()
+        }
         Err(e) => server_err(format!("session stats: {e}")),
     }
 }
@@ -1596,7 +1645,8 @@ pub async fn list_cron_jobs(State(state): State<DashboardState>, uri: axum::http
             jobs.extend(listed.iter().map(|job| job_json(job, &name)));
         }
     }
-    Json(json!({ "jobs": jobs })).into_response()
+    // SPA getCronJobs expects a bare CronJob[] array (see list_skills).
+    Json(json!(jobs)).into_response()
 }
 
 fn find_job_profile(
@@ -1802,7 +1852,10 @@ pub async fn list_skills(State(state): State<DashboardState>, uri: axum::http::U
             })
         })
         .collect();
-    Json(json!({ "skills": skills })).into_response()
+    // SPA contract (web/src/lib/api.ts getSkills) is a bare SkillInfo[]
+    // array; wrapping in an object made the Skills page iterate a
+    // non-iterable and render blank (2026-12-10 audit).
+    Json(json!(skills)).into_response()
 }
 
 pub async fn get_skill_content(
@@ -2279,7 +2332,7 @@ mod tests {
         assert_eq!(created["prompt"], "say hi");
         let listed =
             body_json(list_cron_jobs(State(state.clone()), uri("/api/cron/jobs")).await).await;
-        assert_eq!(listed["jobs"].as_array().expect("jobs").len(), 1);
+        assert_eq!(listed.as_array().expect("jobs").len(), 1);
         let paused = body_json(
             pause_job_handler(
                 State(state.clone()),
@@ -2313,5 +2366,20 @@ mod tests {
             .filter_map(|p| p["name"].as_str())
             .collect();
         assert_eq!(names, vec!["default"]);
+    }
+
+    #[tokio::test]
+    async fn session_stats_shape_matches_spa_contract() {
+        // SPA SessionStoreStats requires by_source (Object.keys in
+        // SessionsPage crashed the page when it was absent).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let stats =
+            body_json(get_session_stats(State(state), uri("/api/sessions/stats")).await).await;
+        assert_eq!(stats["total"], 0);
+        assert_eq!(stats["active_store"], 0);
+        assert_eq!(stats["archived"], 0);
+        assert_eq!(stats["messages"], 0);
+        assert_eq!(stats["by_source"], json!({}));
     }
 }

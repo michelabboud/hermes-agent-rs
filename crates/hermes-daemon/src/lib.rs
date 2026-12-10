@@ -28,12 +28,17 @@
 pub mod config;
 pub mod dashboard_api;
 pub mod dashboard_api_chat;
+pub mod dashboard_api_config_raw;
+pub mod dashboard_api_consent;
 pub mod dashboard_api_ext;
 pub mod dashboard_api_files;
 pub mod dashboard_api_messaging;
+pub mod dashboard_api_migrate;
 pub mod dashboard_api_models;
+pub mod dashboard_api_oauth;
 pub mod dashboard_api_ops;
 pub mod dashboard_api_ops2;
+pub mod dashboard_api_targets;
 pub mod error;
 pub mod http;
 pub mod pid_lock;

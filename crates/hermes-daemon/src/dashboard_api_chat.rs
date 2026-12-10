@@ -24,6 +24,11 @@
 //!   Spawn/validation failure sends the red ANSI failure line Python
 //!   writes (`Chat could not start: ...`) and closes 1011.
 //!
+//! - `GET /api/chat/workspaces` returns the honest empty workspace
+//!   state (`projects`/`repos` empty, `scan_enabled: false`, real
+//!   `default_cwd`/`home`): this port has no projects DB or repo
+//!   discovery yet (Python `web_routers/chat_workspaces.py:76`).
+//!
 //! Keep-alive attach + pub/events sidecars (Python
 //! `web_routers/chat_ws.py` + `pty_session.PtySessionRegistry`):
 //! `/api/ws?attach=<token>` (and plain connects) resume through an
@@ -528,10 +533,15 @@ fn hex_id() -> String {
 
 // ---- /api/ws proxy ---------------------------------------------------------
 
+/// Env var naming the tui-gateway upstream (`PORT_TUI_WS`; bare port
+/// or `host:port`). Shared with `serve.rs`'s startup warning so the
+/// warning and the proxy can never drift apart.
+pub const PORT_TUI_WS_ENV: &str = "PORT_TUI_WS";
+
 /// Upstream tui-gateway URL from a `PORT_TUI_WS` value: bare port or
 /// `host:port`, endpoint `/ws` (the hermes-tui-gateway router path).
 /// `None` when unset/empty/unparseable.
-fn upstream_url_from_value(raw: Option<&str>) -> Option<String> {
+pub(crate) fn upstream_url_from_value(raw: Option<&str>) -> Option<String> {
     let raw = raw?.trim();
     if raw.is_empty() {
         return None;
@@ -546,7 +556,7 @@ fn upstream_url_from_value(raw: Option<&str>) -> Option<String> {
 }
 
 fn upstream_url() -> Option<String> {
-    upstream_url_from_value(std::env::var("PORT_TUI_WS").ok().as_deref())
+    upstream_url_from_value(std::env::var(PORT_TUI_WS_ENV).ok().as_deref())
 }
 
 fn ax_close_to_tungstenite(frame: AxCloseFrame) -> tungstenite::protocol::CloseFrame {
@@ -1324,11 +1334,51 @@ pub async fn get_events(
         .into_response()
 }
 
+/// Account (OS user) home directory, mirroring Python `Path.home()`
+/// in `chat_workspaces.py:73` — NOT the hermes profile home. Via
+/// `hermes-home`'s process env source (the `dirs` lookup), so this
+/// crate needs no extra home-dir dependency.
+fn account_home() -> Option<PathBuf> {
+    hermes_home::EnvSource::home_dir(&hermes_home::ProcessEnv)
+}
+
+/// `GET /api/chat/workspaces` — SPA shape `ChatWorkspacesResponse`
+/// (`web/src/lib/api.ts:1865`): `{projects, repos, default_cwd, home,
+/// scan_enabled}`, mirroring Python `chat_workspaces.py:76`. This port
+/// has no projects DB or repo discovery yet, so this returns the
+/// honest empty state: no projects/repos, `scan_enabled: false` (a
+/// `?scan=1` request is accepted and ignored — there is nothing to
+/// rescan), `default_cwd` = the daemon's current working directory,
+/// and `home` = the account home. The `?profile=` parameter is parsed
+/// and validated exactly like the `dashboard_api.rs` siblings (an
+/// invalid name is a 400); it does not change the empty payload yet.
+pub async fn get_chat_workspaces(State(state): State<DashboardState>, uri: Uri) -> Response {
+    let query = crate::dashboard_api::parse_query(uri.query().unwrap_or(""));
+    if let Err(err) = crate::dashboard_api::profile_home(&state, query.profile.as_deref()) {
+        return err;
+    }
+    let default_cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let home = account_home()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| state.home().display().to_string());
+    Json(json!({
+        "projects": [],
+        "repos": [],
+        "default_cwd": default_cwd,
+        "home": home,
+        "scan_enabled": false,
+    }))
+    .into_response()
+}
+
 /// Chat transport routes (`/api/auth/ws-ticket`, `/api/ws`, `/api/pty`,
-/// `/api/pub`, `/api/events`).
+/// `/api/pub`, `/api/events`, `/api/chat/workspaces`).
 pub fn routes() -> Router<DashboardState> {
     Router::new()
         .route("/api/auth/ws-ticket", post(post_ws_ticket))
+        .route("/api/chat/workspaces", get(get_chat_workspaces))
         .route("/api/ws", get(get_ws))
         .route("/api/pty", get(get_pty))
         .route("/api/pub", get(get_pub_ws).post(post_pub))
@@ -1463,6 +1513,45 @@ mod tests {
             upstream_url_from_value(Some("[::1]:0")),
             Some("ws://[::1]:0/ws".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn chat_workspaces_handler_shape_is_honest_empty_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        // SPA call shape: ?profile= + ?scan=1 (web/src/lib/api.ts
+        // getChatWorkspaces). scan is accepted, nothing to rescan.
+        let uri: Uri = "/api/chat/workspaces?profile=default&scan=1"
+            .parse()
+            .expect("uri");
+        let resp = get_chat_workspaces(State(state.clone()), uri).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["projects"], json!([]));
+        assert_eq!(body["repos"], json!([]));
+        assert_eq!(body["scan_enabled"], json!(false));
+        let expected_cwd = std::env::current_dir().expect("cwd").display().to_string();
+        assert_eq!(body["default_cwd"], json!(expected_cwd));
+        // home is the ACCOUNT home (Python Path.home()), never the
+        // temp hermes profile home backing this test state.
+        #[cfg(unix)]
+        {
+            if let Some(home_env) = std::env::var("HOME").ok().filter(|v| !v.is_empty()) {
+                let home = body["home"].as_str().expect("home string");
+                assert_eq!(home, home_env);
+                assert_ne!(home, dir.path().display().to_string());
+            }
+        }
+        // No query at all takes the same honest empty state.
+        let uri: Uri = "/api/chat/workspaces".parse().expect("uri");
+        let resp = get_chat_workspaces(State(state.clone()), uri).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["scan_enabled"], json!(false));
+        // Profile parsing mirrors dashboard_api.rs siblings: an
+        // invalid profile name is a 400, never a silent default.
+        let uri: Uri = "/api/chat/workspaces?profile=NOPE".parse().expect("uri");
+        let resp = get_chat_workspaces(State(state), uri).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

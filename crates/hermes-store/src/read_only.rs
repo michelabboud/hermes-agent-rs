@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags};
 use hermes_contracts::{ContractsError, MessageRecord, SessionId, SessionRecord};
 
 use crate::holder::is_python_live_db_path;
-use crate::repo::{load_messages_on_conn, load_session_on_conn};
+use crate::repo::{count_empty_on_conn, load_messages_on_conn, load_session_on_conn};
 use crate::search::{MessageSearchFilter, MessageSearchHit, SearchSort, search_on_conn};
 use crate::{StoreError, StoreResult};
 
@@ -103,6 +103,12 @@ impl ReadOnlyStore {
     /// Load a session's live messages in transcript (id) order.
     pub fn load_messages(&self, session_id: &SessionId) -> StoreResult<Vec<MessageRecord>> {
         load_messages_on_conn(&self.conn, session_id)
+    }
+
+    /// Count empty, ended, non-archived, unpinned sessions (Python
+    /// `count_empty_sessions`; the dashboard "Delete empty (N)" count).
+    pub fn count_empty(&self) -> StoreResult<u64> {
+        count_empty_on_conn(&self.conn)
     }
 
     /// Search message text over the word index (see `crate::search`).

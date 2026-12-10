@@ -58,6 +58,22 @@ pub fn exit_code_for(err: &DaemonError) -> ExitCode {
     }
 }
 
+/// Startup warning for a missing tui upstream: `Some(line)` when the
+/// `PORT_TUI_WS` value is unset/empty/unparseable (the exact predicate
+/// the `/api/ws` proxy applies via
+/// [`crate::dashboard_api_chat::upstream_url_from_value`]), `None`
+/// when the value resolves. Pure over the raw env value so tests need
+/// no process-env mutation and no stderr capture.
+fn tui_ws_startup_warning(raw: Option<&str>) -> Option<String> {
+    if crate::dashboard_api_chat::upstream_url_from_value(raw).is_some() {
+        return None;
+    }
+    Some(format!(
+        "hermes-agent gateway: warning: {} is unset or invalid; dashboard chat socket (/api/ws) will return 503 until the tui-gateway upstream is configured",
+        crate::dashboard_api_chat::PORT_TUI_WS_ENV
+    ))
+}
+
 /// CLI entry for `hermes-agent gateway`: serve until SIGINT/SIGTERM,
 /// printing the drain report like the former standalone binary did.
 pub async fn run_gateway() -> ExitCode {
@@ -93,6 +109,15 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     let _pid_lock = PidLock::acquire(&home)?;
 
     let binds = BindConfig::from_env()?;
+    // Loud at startup, not on first chat connect: without a valid
+    // tui upstream the dashboard chat socket can only 503.
+    if let Some(warning) = tui_ws_startup_warning(
+        std::env::var(crate::dashboard_api_chat::PORT_TUI_WS_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        eprintln!("{warning}");
+    }
     let state = Arc::new(RuntimeState::new(std::process::id(), home.clone()));
     let (shutdown_tx, shutdown_rx) = crate::shutdown_pair();
 
@@ -189,4 +214,26 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     state.set_gateway_state(crate::state::STATE_STOPPED);
     // _pid_lock drops here: pid file removed, flock released last.
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_ws_warning_names_env_and_503_consequence() {
+        // Unset, empty, and unparseable all warn (same predicate the
+        // /api/ws proxy applies), on exactly one line.
+        for raw in [None, Some(""), Some("  "), Some("not a port")] {
+            let warning = tui_ws_startup_warning(raw).expect("warning for unset/invalid upstream");
+            assert!(warning.contains("PORT_TUI_WS"), "{warning}");
+            assert!(warning.contains("/api/ws"), "{warning}");
+            assert!(warning.contains("503"), "{warning}");
+            assert!(!warning.contains('\n'), "one line: {warning}");
+        }
+        // Resolvable values (bare port and host:port) stay silent.
+        for raw in [Some("10002"), Some("127.0.0.1:10002"), Some("[::1]:0")] {
+            assert_eq!(tui_ws_startup_warning(raw), None, "{raw:?}");
+        }
+    }
 }

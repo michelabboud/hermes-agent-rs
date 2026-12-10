@@ -98,3 +98,34 @@ suppressed:
 
 - `GET /css2` (external font CSS) — all 19 pages.
 - `GET /docs/` (external docs embed) — `/docs` only.
+
+## Resolution — fixed in 0.16.0, re-audit clean
+
+All findings above are fixed and were re-verified with the same
+non-destructive Playwright audit against the redeployed daemon:
+
+- Zero page errors on all 19 routes. `/cron`, `/sessions`, and
+  `/skills` render their headings again.
+- Zero HTTP >= 400 responses (same-origin). The only console error
+  left on each page is the S2 external-fonts block, an artifact of
+  the audit's no-external-hosts policy.
+- `/api/shared-metrics/consent` implemented (GET+PUT, Python shape).
+- `/api/cron/delivery-targets` and `/api/sessions/empty/count`
+  implemented; `/api/sessions/stats` now returns the Python shape
+  including `by_source` (its absence crashed Sessions via
+  `Object.keys(undefined)`).
+- Bare-array contracts restored where the SPA iterates directly:
+  `/api/skills` and `/api/cron/jobs` no longer wrap results in an
+  object.
+- `/api/chat/workspaces` implemented as the honest empty state
+  (no projects DB in this port yet); chat WS 503 was an operations
+  issue (gateway started without `PORT_TUI_WS`) — the gateway now
+  also warns at startup when that env is unset.
+- `/api/config/raw` (GET+PUT), `/api/providers/oauth` (GET list),
+  and `/api/gateway/migrate/backends/plan` (dry-run nothing-to-do
+  plan) implemented in Python/SPA shapes.
+
+Documented remaining divergences: chat workspaces returns empty
+projects/repos; migrate plan always reports nothing to move; oauth
+status omits credential-pool and macOS Keychain legs; config/raw PUT
+writes the editor's exact bytes instead of Python's re-emission.
