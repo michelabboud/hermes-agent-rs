@@ -440,6 +440,12 @@ struct ChatContext {
     /// `/resume` rotate a per-submit clone, never this base).
     session_id: String,
     store: Arc<StoreHolder>,
+    /// Model context window in tokens when known (config pin or
+    /// the built-in OpenAI table); `None` renders as unknown (`--`).
+    context_length: Option<usize>,
+    /// Directories scanned for the skills catalog (profile home,
+    /// effective root, and the Python home when diverted).
+    skills_roots: Vec<PathBuf>,
 }
 
 fn build_chat_context(
@@ -466,6 +472,13 @@ fn build_chat_context(
         load_profile_dotenv(&paths.profile_home);
     }
     let model = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref());
+    let context_length =
+        resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
+    let mut skills_roots = vec![paths.profile_home.join("skills"), paths.root.join("skills")];
+    if let Some(python_root) = &paths.python_root {
+        skills_roots.push(python_root.join("skills"));
+    }
+    skills_roots.dedup();
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
     Ok(ChatContext {
         profile_name: profile.to_owned(),
@@ -473,6 +486,8 @@ fn build_chat_context(
         model,
         session_id: DEMO_SESSION_ID.to_owned(),
         store: Arc::new(store),
+        context_length,
+        skills_roots,
     })
 }
 
@@ -550,6 +565,51 @@ fn resolve_chat_model(profile_home: &Path, python_root: Option<&Path>) -> String
         return m;
     }
     "gpt-4o-mini".to_owned()
+}
+
+/// `model.context_length` pin from one home's `config.yaml`.
+fn config_context_length_at(home: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    value
+        .get("model")?
+        .get("context_length")?
+        .as_u64()
+        .map(|n| n as usize)
+        .filter(|n| *n > 0)
+}
+
+/// Context window for the resolved model: config pin (Rust profile,
+/// then Python home when diverted), else the built-in table for the
+/// OpenAI models this binary speaks, else unknown.
+fn resolve_context_length(
+    profile_home: &Path,
+    python_root: Option<&Path>,
+    model: &str,
+) -> Option<usize> {
+    if let Some(n) = config_context_length_at(profile_home) {
+        return Some(n);
+    }
+    if let Some(root) = python_root
+        && let Some(n) = config_context_length_at(root)
+    {
+        return Some(n);
+    }
+    known_context_length(model)
+}
+
+/// Published context windows for common OpenAI chat models (the only
+/// wire this binary speaks). Unknown models stay unknown (`None`).
+fn known_context_length(model: &str) -> Option<usize> {
+    let base = model.rsplit('/').next().unwrap_or(model);
+    let base = base.strip_suffix(".gguf").unwrap_or(base);
+    Some(match base {
+        "gpt-4o-mini" | "gpt-4o" | "gpt-4-turbo" | "gpt-4.1-mini" | "gpt-4.1" => 128_000,
+        "gpt-4.1-nano" => 1_048_576,
+        "o1-preview" | "o1-mini" => 128_000,
+        "o1" | "o3-mini" | "o3" | "o4-mini" => 200_000,
+        _ => return None,
+    })
 }
 
 /// Mirrors hermes-store's live-path guard shape: a `.hermes` path
@@ -644,17 +704,74 @@ async fn seed_system_once(ctx: &ChatContext, session_id: &SessionId) -> Result<(
     Ok(())
 }
 
-async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, String> {
+/// The CLI turn registry: the real file tools plus the terminal
+/// tool (Python's default toolsets include both; set
+/// `HERMES_NO_TERMINAL_TOOL=1` to omit the terminal).
+fn cli_tool_registry() -> Result<Arc<HermesToolRegistry>, String> {
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
+    registry.register_file_tools().map_err(|e| e.to_string())?;
+    registry
+        .register_search_files()
+        .map_err(|e| e.to_string())?;
+    if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() != Ok("1") {
+        registry.register_terminal().map_err(|e| e.to_string())?;
+    }
+    Ok(registry)
+}
+
+/// Group registered tool definitions by Python toolset name for the
+/// TUI banner (`file`/`terminal`; anything else lands in `other`).
+/// Toolsets and tools are sorted, matching Python's banner order.
+fn cli_tool_groups(definitions: &[serde_json::Value]) -> Vec<(String, Vec<String>)> {
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for definition in definitions {
+        let Some(name) = definition["function"]["name"].as_str() else {
+            continue;
+        };
+        let toolset = match name {
+            "read_file" | "write_file" | "patch" | "search_files" => "file",
+            "terminal" => "terminal",
+            _ => "other",
+        };
+        groups
+            .entry(toolset.to_owned())
+            .or_default()
+            .push(name.to_owned());
+    }
+    for tools in groups.values_mut() {
+        tools.sort();
+    }
+    groups.into_iter().collect()
+}
+
+async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, String> {
     run_turn_with(
         ctx,
         user_text,
         make_transport(&ctx.model, &ctx.profile_home)?,
-        registry,
+        cli_tool_registry()?,
         AgentConfig::new(ctx.model.clone()),
     )
     .await
+}
+
+/// One turn plus the rough token estimate of the stored session
+/// transcript afterwards (the TUI status bar's `ctx` segment).
+async fn run_one_turn_with_usage(
+    ctx: &ChatContext,
+    user_text: &str,
+) -> Result<(String, Option<usize>), String> {
+    let reply = run_one_turn(ctx, user_text).await?;
+    let session_id = SessionId::new(ctx.session_id.clone());
+    let used = ctx
+        .store
+        .load_messages(&session_id)
+        .await
+        .ok()
+        .map(|messages| hermes_context::estimate_messages_tokens_rough(&messages));
+    Ok((reply, used))
 }
 
 /// One turn with caller-built transport/registry/config (chat path

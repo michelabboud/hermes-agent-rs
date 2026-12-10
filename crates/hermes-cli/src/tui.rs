@@ -13,14 +13,15 @@
 //! a failed turn appends an error line. Nothing here panics on IO or
 //! turn errors.
 //!
-//! Rendering mirrors the Python Ink TUI (ui-tui) visually: dark
-//! palette, width-tiered banner as the first transcript block,
-//! role-gutter transcript with markdown-lite assistant text, a
-//! borderless composer with placeholder rotation, a status rule
-//! above the composer, and a braille working spinner ticked while
-//! a turn is busy. Storage and key handling are unchanged: the
-//! renderer interprets the stored `You:`/`Assistant:`/`Error:`
-//! lines (plus the banner sentinel) into styled, wrapped rows.
+//! Rendering mirrors the Python classic TUI startup screen
+//! (`hermes_cli/banner.py` + status-bar mixin): logo block, the
+//! bordered session panel with caduceus hero and real tool/skills
+//! groups, welcome/tip lines, then a role-gutter transcript with
+//! markdown-lite assistant text, a borderless composer bracketed
+//! by rules, and the `☤ model · ctx … · ⏲ …` status bar. The
+//! renderer interprets the stored `You:`/`Assistant:`/`Error:`/
+//! `System:`/`Plain:` lines (plus the banner sentinel) into
+//! styled, wrapped rows.
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -32,7 +33,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -79,6 +80,10 @@ mod theme {
     pub const DIFF_REMOVED: Color = Color::Rgb(0xFF, 0xDC, 0xDC);
     pub const DIFF_ADDED_WORD: Color = Color::Rgb(0x24, 0x8A, 0x3D);
     pub const DIFF_REMOVED_WORD: Color = Color::Rgb(0xCF, 0x22, 0x2E);
+    /// Classic banner dim (`banner.py` default `#B8860B`).
+    pub const BANNER_DIM: Color = Color::Rgb(0xB8, 0x86, 0x0B);
+    /// Classic banner session line (`banner.py` `session_border`).
+    pub const SESSION_TEXT: Color = Color::Rgb(0x8B, 0x86, 0x82);
 }
 
 use theme::*;
@@ -100,8 +105,36 @@ const LOGO_ART: [&str; 6] = [
     "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝   ",
 ];
 const LOGO_ROW_COLORS: [Color; 6] = [PRIMARY, PRIMARY, ACCENT, ACCENT, BORDER, BORDER];
-const TAGLINE_FULL: &str = "Nous Research · Messenger of the Digital Gods";
-const TAGLINE_MID: &str = "Messenger of the Digital Gods";
+
+/// Exact Python caduceus hero art (15 rows; `banner.py`
+/// `HERMES_CADUCEUS`), left column of the startup panel.
+const CADUCEUS_ART: [&str; 15] = [
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⡀⠀⣀⣀⠀⢀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⢀⣠⣴⣾⣿⣿⣇⠸⣿⣿⠇⣸⣿⣿⣷⣦⣄⡀⠀⠀⠀⠀⠀⠀",
+    "⠀⢀⣠⣴⣶⠿⠋⣩⡿⣿⡿⠻⣿⡇⢠⡄⢸⣿⠟⢿⣿⢿⣍⠙⠿⣶⣦⣄⡀⠀",
+    "⠀⠀⠉⠉⠁⠶⠟⠋⠀⠉⠀⢀⣈⣁⡈⢁⣈⣁⡀⠀⠉⠀⠙⠻⠶⠈⠉⠉⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣴⣿⡿⠛⢁⡈⠛⢿⣿⣦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠿⣿⣦⣤⣈⠁⢠⣴⣿⠿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠉⠻⢿⣿⣦⡉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⢷⣦⣈⠛⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣴⠦⠈⠙⠿⣦⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⣿⣤⡈⠁⢤⣿⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠛⠷⠄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⠑⢶⣄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠁⢰⡆⠈⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠳⠈⣡⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+];
+const CADUCEUS_ROW_COLORS: [Color; 15] = [
+    BORDER, BORDER, ACCENT, ACCENT, PRIMARY, PRIMARY, ACCENT, ACCENT, BORDER, BORDER, BANNER_DIM,
+    BANNER_DIM, BANNER_DIM, BANNER_DIM, BANNER_DIM,
+];
+const CADUCEUS_WIDTH: usize = 30;
+
+/// Startup lines under the panel (classic CLI welcome + tip).
+const WELCOME_LINE: &str = "Welcome to Hermes Agent! Type your message or /help for commands.";
+const TIP_LINE: &str =
+    "✦ Tip: SOUL.md is the agent's primary identity file — customize it to shape behavior.";
 
 /// Python FaceTicker default style: kaomoji faces rotating every
 /// 2500ms (25 ticks at the 100ms cadence), verb rotating in step.
@@ -140,8 +173,10 @@ const VERBS: [&str; 15] = [
     "formulating",
     "brainstorming",
 ];
-/// Composer placeholders picked once per launch (research set).
-const PLACEHOLDERS: [&str; 7] = [
+/// Composer placeholders, rotating one step per submitted prompt;
+/// the first (fresh-launch) entry matches the Python TUI.
+const PLACEHOLDERS: [&str; 8] = [
+    "Set a reminder or schedule a recurring task",
     "Ask me anything…",
     "Try \"explain this codebase\"",
     "Try \"write a test for…\"",
@@ -182,15 +217,28 @@ pub struct App {
     busy_since: Option<Instant>,
     created_at: Instant,
     model_name: String,
-    placeholder: String,
+    /// Effective session id (`/new` and `/resume` rotate it); shown
+    /// in the startup panel's Session line.
+    session_id: String,
+    /// Real registered tools grouped by toolset (banner panel).
+    tools_by_toolset: Vec<(String, Vec<String>)>,
+    /// Real skills on disk grouped by category (banner panel).
+    skills_by_category: Vec<(String, Vec<String>)>,
+    /// Model context window in tokens, when known.
+    context_length: Option<usize>,
+    /// Rough token estimate of the stored transcript after the
+    /// last completed turn; `None` before the first turn.
+    ctx_used: Option<usize>,
+    /// Frozen duration of the last completed turn (`⏲` segment).
+    last_turn_elapsed: Option<Duration>,
+    /// When the last turn finished (idle-since `✓` segment).
+    last_finished_at: Option<Instant>,
+    /// Submitted prompts so far; drives placeholder rotation.
+    prompt_count: usize,
 }
 
 impl App {
     pub fn new(profile_name: impl Into<String>) -> Self {
-        use std::hash::{BuildHasher, Hasher};
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u8(0x5A);
-        let placeholder_idx = (hasher.finish() % PLACEHOLDERS.len() as u64) as usize;
         Self {
             profile_name: profile_name.into(),
             transcript: Vec::new(),
@@ -203,8 +251,30 @@ impl App {
             created_at: Instant::now(),
             model_name: std::env::var("HERMES_LLM_MODEL")
                 .unwrap_or_else(|_| DEFAULT_MODEL.to_owned()),
-            placeholder: PLACEHOLDERS[placeholder_idx].to_owned(),
+            session_id: String::new(),
+            tools_by_toolset: Vec::new(),
+            skills_by_category: Vec::new(),
+            context_length: None,
+            ctx_used: None,
+            last_turn_elapsed: None,
+            last_finished_at: None,
+            prompt_count: 0,
         }
+    }
+
+    /// Install the real banner data (tools, skills, session,
+    /// context window) resolved at startup by the runner.
+    pub fn set_banner_data(
+        &mut self,
+        tools_by_toolset: Vec<(String, Vec<String>)>,
+        skills_by_category: Vec<(String, Vec<String>)>,
+        session_id: String,
+        context_length: Option<usize>,
+    ) {
+        self.tools_by_toolset = tools_by_toolset;
+        self.skills_by_category = skills_by_category;
+        self.session_id = session_id;
+        self.context_length = context_length;
     }
 
     /// Advance the working-spinner animation by one tick (100ms
@@ -221,8 +291,9 @@ impl App {
         &self.model_name
     }
 
+    /// Current composer placeholder (rotates per submitted prompt).
     pub fn placeholder(&self) -> &str {
-        &self.placeholder
+        PLACEHOLDERS[self.prompt_count % PLACEHOLDERS.len()]
     }
 
     pub fn busy_elapsed(&self) -> Option<Duration> {
@@ -264,6 +335,13 @@ impl App {
         self.clamp_scroll();
     }
 
+    fn finish_turn(&mut self) {
+        self.last_turn_elapsed = self.busy_since.map(|started| started.elapsed());
+        self.last_finished_at = Some(Instant::now());
+        self.busy = false;
+        self.busy_since = None;
+    }
+
     /// Append a finished assistant reply and mark the turn done.
     pub fn append_reply(&mut self, text: &str) {
         let mut lines = text.lines();
@@ -274,16 +352,14 @@ impl App {
         for line in lines {
             self.transcript.push(line.to_owned());
         }
-        self.busy = false;
-        self.busy_since = None;
+        self.finish_turn();
         self.clamp_scroll();
     }
 
     /// Append a turn error line and mark the turn done.
     pub fn append_error(&mut self, error: &str) {
         self.transcript.push(format!("Error: {error}"));
-        self.busy = false;
-        self.busy_since = None;
+        self.finish_turn();
         self.clamp_scroll();
     }
 
@@ -398,6 +474,7 @@ impl App {
                 self.busy = true;
                 self.busy_since = Some(Instant::now());
                 self.scroll_offset = 0;
+                self.prompt_count += 1;
                 Action::Submit(text)
             }
             KeyCode::Backspace => {
@@ -497,6 +574,8 @@ fn clone_context(ctx: &ChatContext) -> ChatContext {
         model: ctx.model.clone(),
         session_id: ctx.session_id.clone(),
         store: ctx.store.clone(),
+        context_length: ctx.context_length,
+        skills_roots: ctx.skills_roots.clone(),
     }
 }
 
@@ -526,17 +605,92 @@ fn produce_keys(tx: mpsc::Sender<InputEvent>, shutdown: Arc<AtomicBool>) {
     }
 }
 
-/// Research `shortModel`: basename, provider prefixes stripped,
-/// separators to spaces, `4 5` collapsed to `4.5`.
-fn short_model(model: &str) -> String {
+/// Model basename with the `.gguf` suffix removed (Python banner
+/// and status-bar display form; separators preserved).
+fn model_basename(model: &str) -> &str {
     let tail = model.rsplit('/').next().unwrap_or(model);
-    let tail = tail
-        .strip_prefix("claude-")
-        .or_else(|| tail.strip_prefix("claude_"))
-        .or_else(|| tail.strip_prefix("anthropic-"))
-        .or_else(|| tail.strip_prefix("anthropic_"))
-        .unwrap_or(tail);
-    tail.replace(['-', '_'], " ").replace("4 5", "4.5")
+    tail.strip_suffix(".gguf").unwrap_or(tail)
+}
+
+/// Banner `_short_label`: truncate to 25 chars + `...` past 28.
+fn banner_model_label(model: &str) -> String {
+    let base = model_basename(model);
+    if base.chars().count() > 28 {
+        let head: String = base.chars().take(25).collect();
+        format!("{head}...")
+    } else {
+        base.to_owned()
+    }
+}
+
+/// Status-bar model label: basename (opaque RID prefix stripped),
+/// truncated to 23 chars + `...` past 26.
+fn status_model_label(model: &str) -> String {
+    let base = model_basename(model);
+    let base = base
+        .strip_prefix("ri.language-model-service..language-model.")
+        .unwrap_or(base);
+    if base.chars().count() > 26 {
+        let head: String = base.chars().take(23).collect();
+        format!("{head}...")
+    } else {
+        base.to_owned()
+    }
+}
+
+/// Python `_format_context_length`: `128000` → `128K`, `1048576` → `1M`.
+fn format_context_length(tokens: usize) -> String {
+    for (unit, div) in [("M", 1_000_000usize), ("K", 1_000usize)] {
+        if tokens >= div {
+            let val = tokens as f64 / div as f64;
+            let rounded = val.round();
+            return if (val - rounded).abs() < 0.05 {
+                format!("{rounded:.0}{unit}")
+            } else {
+                format!("{val:.1}{unit}")
+            };
+        }
+    }
+    tokens.to_string()
+}
+
+/// Compact token counts (`999`, `1.2k`, `3M`) for status segments.
+fn compact_number(n: usize) -> String {
+    if n >= 1_000_000 {
+        let val = n as f64 / 1_000_000.0;
+        let text = format!("{val:.1}");
+        format!("{}M", text.trim_end_matches(".0"))
+    } else if n >= 1_000 {
+        let val = n as f64 / 1_000.0;
+        let text = format!("{val:.1}");
+        format!("{}k", text.trim_end_matches(".0"))
+    } else {
+        n.to_string()
+    }
+}
+
+/// 10-cell context fill bar; unknown percent renders empty.
+fn ctx_bar(pct: Option<usize>) -> String {
+    let filled = pct.map(|p| (p.min(100) * 10 + 50) / 100).unwrap_or(0);
+    format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled))
+}
+
+/// Home-relative cwd label (`~` for the home directory itself).
+fn cwd_label() -> String {
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        if cwd == home {
+            return "~".to_owned();
+        }
+        if let Some(rest) = cwd.strip_prefix(&format!("{home}/")) {
+            return format!("~/{rest}");
+        }
+    }
+    cwd
 }
 
 /// Research `fmtDuration`: `12s`, `3m 4s`, or `2h 5m`.
@@ -793,131 +947,305 @@ fn user_styled(text: &str) -> StyledChars {
     out
 }
 
-/// Width-tiered banner (research tiers by terminal columns):
-/// hidden below 34, text 34-57, compact rule 58-102, full logo
-/// art at 103+. A blank row follows (marginBottom 1).
-fn banner_lines(width: usize) -> Vec<Line<'static>> {
-    if width < 34 {
+/// Python logo block above the panel: at 95+ columns, with a
+/// blank row after (`banner.py` prints it at `columns >= 95`).
+fn logo_lines(width: usize) -> Vec<Line<'static>> {
+    if width < 95 {
         return Vec::new();
     }
-    if width >= 103 {
-        let mut lines: Vec<Line<'static>> = LOGO_ART
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                Line::from(Span::styled(
-                    (*row).to_owned(),
-                    Style::default().fg(LOGO_ROW_COLORS[index]),
-                ))
-            })
-            .collect();
-        lines.push(Line::from(Span::styled(
-            TAGLINE_FULL.to_owned(),
-            Style::default().fg(MUTED),
-        )));
-        lines.push(Line::raw(String::new()));
-        return lines;
-    }
-    if width >= 58 {
-        let rule_width = width.saturating_sub(4).max(28);
-        let title = " Hermes Agent ";
-        let title_len = title.chars().count();
-        let left = rule_width.saturating_sub(title_len) / 2;
-        let right = rule_width.saturating_sub(left + title_len);
-        let first = format!("{}{}{}", "─".repeat(left), title, "─".repeat(right));
-        let tag_len = TAGLINE_FULL.chars().count();
-        let pad = rule_width.saturating_sub(tag_len) / 2;
-        let second = format!("{}{}", " ".repeat(pad), TAGLINE_FULL);
-        return vec![
-            Line::from(Span::styled(first, Style::default().fg(PRIMARY))),
-            Line::from(Span::styled(second, Style::default().fg(MUTED))),
-            Line::from(Span::styled(
-                "─".repeat(rule_width),
-                Style::default().fg(PRIMARY),
-            )),
-            Line::raw(String::new()),
-        ];
-    }
-    let name = if width >= 52 {
-        "Hermes Agent"
-    } else {
-        "Hermes"
-    };
-    let tag = if width >= 46 {
-        TAGLINE_MID
-    } else {
-        "Nous Research"
-    };
-    vec![
-        Line::from(Span::styled(
-            format!("☤ {name}"),
-            Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(format!("☤ {tag}"), Style::default().fg(MUTED))),
-        Line::raw(String::new()),
-    ]
+    let mut lines: Vec<Line<'static>> = LOGO_ART
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let mut style = Style::default().fg(LOGO_ROW_COLORS[index]);
+            if index < 2 {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            Line::from(Span::styled((*row).to_owned(), style))
+        })
+        .collect();
+    lines.push(Line::raw(String::new()));
+    lines
 }
 
-fn fit_chars(text: &str, width: usize) -> String {
-    let mut out: String = text.chars().take(width).collect();
-    while out.chars().count() < width {
-        out.push(' ');
+/// Border title: `Hermes Agent v{VERSION} ({DATE}) · stable ·
+/// local {sha12}`, degrading to the base label when the full form
+/// does not fit the panel width.
+fn banner_title(width: usize) -> String {
+    let base = format!(
+        "Hermes Agent v{} ({})",
+        env!("HERMES_VERSION"),
+        env!("HERMES_BUILD_DATE")
+    );
+    let sha: String = env!("HERMES_GIT_SHA").chars().take(12).collect();
+    let full = if sha.is_empty() {
+        format!("{base} · stable")
+    } else {
+        format!("{base} · stable · local {sha}")
+    };
+    let room = width.saturating_sub(2);
+    if full.chars().count() + 2 <= room {
+        full
+    } else if base.chars().count() + 2 <= room {
+        base
+    } else {
+        String::new()
+    }
+}
+
+/// Python `_truncate_tool_names`: cut a toolset's list to ~42
+/// columns; `None` marks the elided tail (rendered `...`).
+fn truncate_tool_names(tool_names: &[String]) -> Vec<Option<String>> {
+    if tool_names.join(", ").len() <= 45 {
+        return tool_names.iter().cloned().map(Some).collect();
+    }
+    let mut short_names: Vec<Option<String>> = Vec::new();
+    let mut length = 0usize;
+    for name in tool_names {
+        if length + name.len() + 2 > 42 {
+            short_names.push(None);
+            break;
+        }
+        short_names.push(Some(name.clone()));
+        length += name.len() + 2;
+    }
+    short_names
+}
+
+/// Python `_pack_skill_names`: join into `avail` columns, ending
+/// with `+N more` when they do not all fit.
+fn pack_skill_names(skill_names: &[String], avail: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut length = 0usize;
+    for (index, name) in skill_names.iter().enumerate() {
+        let needed = (if parts.is_empty() { 0 } else { 2 }) + name.len();
+        let after = skill_names.len() - (index + 1);
+        let ind_len = if after > 0 {
+            format!(", +{after} more").len()
+        } else {
+            0
+        };
+        if !parts.is_empty() && length + needed + ind_len > avail {
+            parts.push(format!("+{} more", skill_names.len() - parts.len()));
+            break;
+        }
+        length += needed;
+        parts.push(name.clone());
+    }
+    parts.join(", ")
+}
+
+fn styled_join(parts: &[(&str, Style)]) -> StyledChars {
+    let mut out: StyledChars = Vec::new();
+    for (text, style) in parts {
+        out.extend(styled_text(text, *style));
     }
     out
 }
 
-/// Session panel under the banner: round border, centered bold
-/// title, `key.padEnd(20)` rows (research narrow single-column
-/// form; no session id exists in this engine).
+/// Truncate or space-pad styled chars to exactly `width` columns.
+fn fit_styled(chars: &StyledChars, width: usize) -> StyledChars {
+    let mut out: StyledChars = chars.iter().take(width).copied().collect();
+    while out.len() < width {
+        out.push((' ', Style::default()));
+    }
+    out
+}
+
+/// Left panel column under the caduceus: model line, cwd, session.
+fn panel_info_lines(app: &App) -> Vec<StyledChars> {
+    let dim = Style::default().fg(BANNER_DIM);
+    let mut lines: Vec<StyledChars> = Vec::new();
+    let model = app.model_name();
+    if model.trim().is_empty() || model.eq_ignore_ascii_case("unknown") {
+        lines.push(styled_join(&[
+            (
+                "no model configured",
+                Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
+            ),
+            (" ", dim),
+            ("— run /model or hermes setup", dim),
+        ]));
+    } else {
+        let label = banner_model_label(model);
+        let mut parts: Vec<(String, Style)> = vec![(label, Style::default().fg(ACCENT))];
+        if let Some(context_length) = app.context_length {
+            parts.push((
+                format!(" · {} context", format_context_length(context_length)),
+                dim,
+            ));
+        }
+        parts.push((" · Nous Research".to_owned(), dim));
+        let refs: Vec<(&str, Style)> = parts.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+        lines.push(styled_join(&refs));
+    }
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    lines.push(styled_text(&cwd, dim));
+    if !app.session_id.is_empty() {
+        lines.push(styled_text(
+            &format!("Session: {}", app.session_id),
+            Style::default().fg(SESSION_TEXT),
+        ));
+    }
+    lines
+}
+
+/// Left panel column: blank, caduceus art, blank, info lines.
+fn panel_left_lines(info: &[StyledChars]) -> Vec<StyledChars> {
+    let mut lines: Vec<StyledChars> = vec![Vec::new()];
+    for (row, color) in CADUCEUS_ART.iter().zip(CADUCEUS_ROW_COLORS.iter()) {
+        lines.push(styled_text(row, Style::default().fg(*color)));
+    }
+    lines.push(Vec::new());
+    lines.extend(info.iter().cloned());
+    lines
+}
+
+/// Right panel column: Available Tools (8 toolsets max), blank,
+/// Available Skills (all categories), blank, profile, summary.
+fn panel_right_lines(app: &App, right_width: usize) -> Vec<StyledChars> {
+    let dim = Style::default().fg(BANNER_DIM);
+    let text = Style::default().fg(TEXT);
+    let heading = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let mut lines: Vec<StyledChars> = Vec::new();
+    lines.push(styled_text("Available Tools", heading));
+    let total_tools: usize = app
+        .tools_by_toolset
+        .iter()
+        .map(|(_, tools)| tools.len())
+        .sum();
+    for (toolset, tools) in app.tools_by_toolset.iter().take(8) {
+        let mut row: StyledChars = styled_text(&format!("{toolset}: "), dim);
+        for (index, name) in truncate_tool_names(tools).into_iter().enumerate() {
+            if index > 0 {
+                row.extend(styled_text(", ", text));
+            }
+            match name {
+                Some(name) => row.extend(styled_text(&name, text)),
+                None => row.extend(styled_text("...", dim)),
+            }
+        }
+        lines.push(row);
+    }
+    if app.tools_by_toolset.len() > 8 {
+        lines.push(styled_text(
+            &format!("(and {} more toolsets...)", app.tools_by_toolset.len() - 8),
+            dim,
+        ));
+    }
+    lines.push(Vec::new());
+    lines.push(styled_text("Available Skills", heading));
+    let total_skills: usize = app
+        .skills_by_category
+        .iter()
+        .map(|(_, skills)| skills.len())
+        .sum();
+    if app.skills_by_category.is_empty() {
+        lines.push(styled_text("No skills installed", dim));
+    } else {
+        for (category, skills) in &app.skills_by_category {
+            let avail = right_width
+                .saturating_sub(category.chars().count() + 2)
+                .max(20);
+            let mut row: StyledChars = styled_text(&format!("{category}: "), dim);
+            row.extend(styled_text(&pack_skill_names(skills, avail), text));
+            lines.push(row);
+        }
+    }
+    lines.push(Vec::new());
+    if !app.profile_name().is_empty() && app.profile_name() != "default" {
+        lines.push(styled_join(&[
+            ("Profile:", heading),
+            (" ", text),
+            (app.profile_name(), text),
+        ]));
+    }
+    lines.push(styled_text(
+        &format!("{total_tools} tools · {total_skills} skills · /help for commands"),
+        dim,
+    ));
+    lines
+}
+
+/// Session panel (Python `banner.py`): round border, version title
+/// in the top border, caduceus left column, tools/skills right
+/// column; stacks to one column when the pair cannot fit.
 fn panel_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     if width < 20 {
         return Vec::new();
     }
-    let panel_width = width.min(64);
-    let inner = panel_width.saturating_sub(2);
-    let bar = Style::default().fg(SESSION_BORDER);
-    let mut lines = vec![Line::from(Span::styled(
-        format!("╭{}╮", "─".repeat(inner)),
-        bar,
-    ))];
-    let title = "Hermes Agent";
-    let title_pad = inner.saturating_sub(title.chars().count()) / 2;
-    let title_text = fit_chars(&format!("{}{}", " ".repeat(title_pad), title), inner);
-    lines.push(Line::from(vec![
-        Span::styled("│".to_owned(), bar),
-        Span::styled(
-            title_text,
-            Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("│".to_owned(), bar),
-    ]));
-    let cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
-    let rows = [
-        ("Profile", app.profile_name().to_owned()),
-        ("Model", short_model(app.model_name())),
-        ("Working directory", cwd),
-    ];
-    for (key, value) in rows {
-        let key_text = fit_chars(key, 20);
-        let value_room = inner.saturating_sub(2 + 20);
-        let value_text: String = value.chars().take(value_room).collect();
-        let used = 2 + key_text.chars().count() + value_text.chars().count();
-        let trailing = " ".repeat(inner.saturating_sub(used));
+    let inner = width.saturating_sub(2);
+    let bar = Style::default().fg(BORDER);
+    let title = banner_title(width);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if title.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("╭{}╮", "─".repeat(inner)),
+            bar,
+        )));
+    } else {
+        let title_len = title.chars().count() + 2;
+        let left = inner.saturating_sub(title_len) / 2;
+        let right = inner.saturating_sub(left + title_len);
         lines.push(Line::from(vec![
-            Span::styled("│".to_owned(), bar),
-            Span::styled(format!("  {key_text}"), Style::default().fg(SESSION_LABEL)),
-            Span::styled(value_text, Style::default().fg(TEXT)),
-            Span::styled(trailing, Style::default()),
-            Span::styled("│".to_owned(), bar),
+            Span::styled(format!("╭{} ", "─".repeat(left)), bar),
+            Span::styled(
+                title,
+                Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {}╮", "─".repeat(right)), bar),
         ]));
     }
+    let content = width.saturating_sub(6);
+    let info = panel_info_lines(app);
+    // The left column widens past the art for long info lines
+    // (model name, cwd), exactly as Python's table does.
+    let left_width = info
+        .iter()
+        .map(StyledChars::len)
+        .max()
+        .unwrap_or(0)
+        .max(CADUCEUS_WIDTH);
+    let wide = content >= left_width + 2 + 40;
+    let mut body: Vec<StyledChars> = Vec::new();
+    if wide {
+        let right_width = content - left_width - 2;
+        let left = panel_left_lines(&info);
+        let right = panel_right_lines(app, right_width);
+        let empty: StyledChars = Vec::new();
+        for index in 0..left.len().max(right.len()) {
+            let mut row: StyledChars = styled_text("│", bar);
+            row.extend(styled_text("  ", Style::default()));
+            row.extend(fit_styled(left.get(index).unwrap_or(&empty), left_width));
+            row.extend(styled_text("  ", Style::default()));
+            row.extend(fit_styled(right.get(index).unwrap_or(&empty), right_width));
+            row.extend(styled_text("  ", Style::default()));
+            row.extend(styled_text("│", bar));
+            body.push(row);
+        }
+    } else {
+        let mut stacked = info;
+        stacked.push(Vec::new());
+        stacked.extend(panel_right_lines(app, content));
+        for row in &stacked {
+            let mut line: StyledChars = styled_text("│", bar);
+            line.extend(styled_text("  ", Style::default()));
+            line.extend(fit_styled(row, content));
+            line.extend(styled_text("  ", Style::default()));
+            line.extend(styled_text("│", bar));
+            body.push(line);
+        }
+    }
+    lines.extend(
+        body.into_iter()
+            .map(|row| Line::from(spans_from_styled(&row))),
+    );
     lines.push(Line::from(Span::styled(
         format!("╰{}╯", "─".repeat(inner)),
         bar,
     )));
-    lines.push(Line::raw(String::new()));
     lines
 }
 
@@ -1111,10 +1439,25 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut user_seen = 0usize;
     for stored in app.transcript() {
         if stored == BANNER_LINE {
-            lines.extend(banner_lines(width));
+            lines.extend(logo_lines(width));
             lines.extend(panel_lines(app, width));
             mode = Mode::System;
             fence = None;
+            continue;
+        }
+        if let Some(text) = stored.strip_prefix("Plain: ") {
+            // Flush-left welcome/tip lines (no gutter, no dot).
+            mode = Mode::System;
+            fence = None;
+            push_wrapped(
+                &mut lines,
+                "",
+                Style::default(),
+                "",
+                styled_text(text, Style::default().fg(TEXT)),
+                width,
+                false,
+            );
             continue;
         }
         if let Some(text) = stored.strip_prefix("You: ") {
@@ -1212,37 +1555,88 @@ fn has_turns(app: &App) -> bool {
         .any(|line| line.starts_with("You: ") || line.starts_with("Assistant:"))
 }
 
-/// Status rule (research default position: top of the composer
-/// stack). Segments joined by exactly ` │ ` in muted; the lead
-/// `─ ` is in border color. The busy slot carries the spinner,
-/// padded verb, and elapsed time; idle shows `ready` in ok green.
-fn status_line(app: &App) -> Line<'static> {
-    let mut spans = vec![Span::styled("─ ".to_owned(), Style::default().fg(BORDER))];
-    if app.is_busy() {
-        spans.push(Span::styled(
-            busy_status_text(app),
-            Style::default().fg(MUTED),
-        ));
+/// Bottom status bar (classic CLI shape): ` ☤ {model} · ctx {used}
+/// · [{bar}] {pct} · {session duration} · ⏲ {last prompt} · ~`.
+/// The busy slot carries the rotating face/verb/elapsed instead of
+/// `☤`. Tail segments (bar, idle-since) shed first on narrow rows.
+fn status_line(app: &App, width: usize) -> Line<'static> {
+    let muted = Style::default().fg(MUTED);
+    let slot = if app.is_busy() {
+        busy_status_text(app)
     } else {
-        spans.push(Span::styled("ready".to_owned(), Style::default().fg(OK)));
-    }
-    let segments = [
-        format!("profile: {}", app.profile_name()),
-        short_model(app.model_name()),
-        fmt_duration(app.session_elapsed()),
-        "Enter send · Ctrl+C quit".to_owned(),
+        "☤".to_owned()
+    };
+    let pct = match (app.ctx_used, app.context_length) {
+        (Some(used), Some(max)) if max > 0 => Some((used * 100) / max),
+        _ => None,
+    };
+    let ctx_seg = match (app.ctx_used, app.context_length) {
+        (Some(used), Some(max)) => {
+            format!("ctx {}/{}", compact_number(used), compact_number(max))
+        }
+        (Some(used), None) => format!("ctx {} tok", compact_number(used)),
+        (None, _) => "ctx --".to_owned(),
+    };
+    let bar_text = format!(
+        "[{}] {}",
+        ctx_bar(pct),
+        pct.map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "--".to_owned())
+    );
+    let prompt_seg = if app.is_busy() {
+        format!("⏱ {}", fmt_duration(app.busy_elapsed().unwrap_or_default()))
+    } else if let Some(elapsed) = app.last_turn_elapsed {
+        format!("⏲ {}", fmt_duration(elapsed))
+    } else {
+        "⏲ 0s".to_owned()
+    };
+    let idle_seg = if app.is_busy() {
+        None
+    } else {
+        app.last_finished_at
+            .map(|finished| format!("✓ {}", fmt_duration(finished.elapsed())))
+    };
+    // Slot and model sit together (`☤ {model}`), no separator.
+    let mut ordered: Vec<String> = vec![
+        format!("{slot} {}", status_model_label(app.model_name())),
+        ctx_seg,
     ];
-    for segment in segments {
-        spans.push(Span::styled(" │ ".to_owned(), Style::default().fg(MUTED)));
-        spans.push(Span::styled(segment, Style::default().fg(MUTED)));
+    if width >= 72 {
+        ordered.push(bar_text);
     }
-    Line::from(spans)
+    ordered.push(fmt_duration(app.session_elapsed()));
+    ordered.push(prompt_seg);
+    if width >= 76
+        && let Some(idle) = idle_seg
+    {
+        ordered.push(idle);
+    }
+    let cwd = cwd_label();
+    if !cwd.is_empty() {
+        ordered.push(cwd);
+    }
+    // Shed trailing segments (cwd last-kept before idle) until fit.
+    let sep = " · ";
+    let mut chars: StyledChars = styled_text(" ", muted);
+    let mut used = chars.len();
+    for (index, segment) in ordered.iter().enumerate() {
+        let seg_len = segment.chars().count() + if index == 0 { 0 } else { sep.len() };
+        if index > 0 && used + seg_len > width && width > 0 {
+            break;
+        }
+        if index > 0 {
+            chars.extend(styled_text(sep, muted));
+        }
+        chars.extend(styled_text(segment, muted));
+        used += seg_len;
+    }
+    chars.truncate(width.max(1));
+    Line::from(spans_from_styled(&chars))
 }
 
 fn render(app: &App, frame: &mut ratatui::Frame) {
-    // Research zone order: transcript (flex) taking the rest,
-    // one blank margin row, the 1-row hint row, the status rule,
-    // then the borderless composer input row.
+    // Classic zone order (screenshot): transcript (flex), rule,
+    // composer input row, rule, status bar.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1254,15 +1648,8 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         ])
         .split(frame.area());
 
-    // Transcript: borderless flex area with paddingX 1 (plus a
-    // right reserve column), bottom-pinned by rendered rows.
-    let transcript_area = chunks[0];
-    let inner = Rect {
-        x: transcript_area.x + 1,
-        y: transcript_area.y,
-        width: transcript_area.width.saturating_sub(2),
-        height: transcript_area.height,
-    };
+    // Transcript: flush-left flex area, bottom-pinned by rows.
+    let inner = chunks[0];
     let all_lines = transcript_lines(app, inner.width as usize);
     let visible: Vec<Line<'static>> = if all_lines.is_empty() || inner.height == 0 {
         Vec::new()
@@ -1274,30 +1661,25 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     };
     frame.render_widget(Paragraph::new(visible), inner);
 
-    let hint = Line::from(vec![
-        Span::styled("↳ ".to_owned(), Style::default().fg(LABEL)),
-        Span::styled(
-            "Enter send · Ctrl+C/Esc quit · PgUp/PgDn scroll · Ctrl+U clear input · Ctrl+L clear"
-                .to_owned(),
-            Style::default().fg(MUTED),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(hint), chunks[2]);
-    frame.render_widget(Paragraph::new(status_line(app)), chunks[3]);
+    let rule = Line::from(Span::styled(
+        "─".repeat(chunks[1].width as usize),
+        Style::default().fg(BORDER),
+    ));
+    frame.render_widget(Paragraph::new(rule.clone()), chunks[1]);
+    frame.render_widget(Paragraph::new(rule), chunks[3]);
+    frame.render_widget(
+        Paragraph::new(status_line(app, chunks[4].width as usize)),
+        chunks[4],
+    );
 
-    // Composer: borderless single row with paddingX 1. Prompt
-    // glyph ❯ in prompt color (profile-prefixed when non-default;
-    // $ in shell color when the draft starts with `!`). Empty
-    // drafts show the placeholder rotation, or the busy interrupt
-    // hint once the first turn has happened; the placeholder's
-    // first char is drawn as a reverse chip under the cursor.
-    let input_area = chunks[4];
-    let composer_inner = Rect {
-        x: input_area.x + 1,
-        y: input_area.y,
-        width: input_area.width.saturating_sub(2),
-        height: input_area.height,
-    };
+    // Composer: borderless single row, flush left. Prompt glyph
+    // ❯ in prompt color (profile-prefixed when non-default; $ in
+    // shell color when the draft starts with `!`). Empty drafts
+    // show the placeholder rotation, or the busy interrupt hint
+    // once the first turn has happened; the placeholder's first
+    // char is drawn as a reverse chip under the cursor.
+    let input_area = chunks[2];
+    let composer_inner = input_area;
     let shell = app.input().starts_with('!');
     let prompt_text = if shell {
         "$".to_owned()
@@ -1470,6 +1852,7 @@ fn handle_tui_command(
         "new" => {
             let id = fresh_session_id();
             *session_override = Some(id.clone());
+            app.session_id = id.clone();
             app.transcript.clear();
             app.scroll_offset = 0;
             app.push_system(&[format!("New session: {id}")]);
@@ -1509,6 +1892,7 @@ fn handle_tui_command(
                             Some(found) => {
                                 let n = found.messages;
                                 *session_override = Some(arg.to_owned());
+                                app.session_id = arg.to_owned();
                                 app.transcript.clear();
                                 app.scroll_offset = 0;
                                 app.push_system(&[format!(
@@ -1532,23 +1916,85 @@ fn handle_tui_command(
     SlashOutcome::Handled
 }
 
+/// Scan skills roots for `SKILL.md` entries grouped by category
+/// (category directories, or flat skills under `general`), sorted.
+/// Missing roots scan as empty — the panel then says so honestly.
+fn scan_skills(roots: &[std::path::PathBuf]) -> Vec<(String, Vec<String>)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut by_category: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let mut found = false;
+            if let Ok(subs) = std::fs::read_dir(&path) {
+                for sub in subs.flatten() {
+                    let sub_name = sub.file_name().to_string_lossy().into_owned();
+                    if sub_name.starts_with('.') {
+                        continue;
+                    }
+                    if sub.path().join("SKILL.md").is_file() {
+                        by_category
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(sub_name);
+                        found = true;
+                    }
+                }
+            }
+            if !found && path.join("SKILL.md").is_file() {
+                by_category
+                    .entry("general".to_owned())
+                    .or_default()
+                    .insert(name);
+            }
+        }
+    }
+    by_category
+        .into_iter()
+        .map(|(category, skills)| (category, skills.into_iter().collect()))
+        .collect()
+}
+
 async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
     app.model_name = ctx.model.clone();
+    let tools_by_toolset = super::cli_tool_registry()
+        .map(|registry| super::cli_tool_groups(&registry.definitions()))
+        .unwrap_or_default();
+    app.set_banner_data(
+        tools_by_toolset,
+        scan_skills(&ctx.skills_roots),
+        ctx.session_id.clone(),
+        ctx.context_length,
+    );
     // First transcript block: expanded by the renderer into the
-    // width-tiered banner plus session panel (research empty
-    // state). It scrolls away naturally as turns append below it.
+    // logo plus startup panel. It scrolls away naturally as turns
+    // append below it; welcome/tip lines sit under the panel.
     app.append_line(BANNER_LINE);
+    app.append_line(format!("Plain: {WELCOME_LINE}"));
+    app.append_line(format!("Plain: {TIP_LINE}"));
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let (key_tx, mut key_rx) = mpsc::channel::<InputEvent>(32);
     let reader_shutdown = shutdown.clone();
     let key_handle = tokio::task::spawn_blocking(move || produce_keys(key_tx, reader_shutdown));
 
-    let (turn_tx, mut turn_rx) = mpsc::channel::<Result<String, String>>(4);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<Result<(String, Option<usize>), String>>(4);
     // `/new`/`/resume`/`/model` rotate per-submit clones of the
     // base context; the base itself never changes.
     let mut session_override: Option<String> = None;
@@ -1561,6 +2007,7 @@ async fn run_loop<W: Write>(
         outcome = Err(RunError::Failed(e.to_string()));
     }
     let mut tick_interval = tokio::time::interval(Duration::from_millis(TICK_MS));
+    let mut last_idle_secs = 0u64;
     'outer: loop {
         if outcome.is_err() {
             break;
@@ -1601,7 +2048,7 @@ async fn run_loop<W: Write>(
                                     }
                                     tokio::spawn(async move {
                                         let result =
-                                            super::run_one_turn(&turn_ctx, &text).await;
+                                            super::run_one_turn_with_usage(&turn_ctx, &text).await;
                                         let _ = tx.send(result).await;
                                     });
                                 }
@@ -1612,7 +2059,12 @@ async fn run_loop<W: Write>(
             }
             maybe_turn = turn_rx.recv() => {
                 match maybe_turn {
-                    Some(Ok(reply)) => app.append_reply(&reply),
+                    Some(Ok((reply, used))) => {
+                        app.append_reply(&reply);
+                        if used.is_some() {
+                            app.ctx_used = used;
+                        }
+                    }
                     Some(Err(error)) => app.append_error(&error),
                     // The sender half is held for the whole loop, so
                     // a closed channel means the loop cannot go on.
@@ -1623,8 +2075,13 @@ async fn run_loop<W: Write>(
                 if app.is_busy() {
                     app.tick();
                 } else {
-                    // Idle tick: no state changed, skip the redraw.
-                    continue 'outer;
+                    // Idle: redraw only when the whole-second clock
+                    // (session duration, idle-since) rolls over.
+                    let secs = app.session_elapsed().as_secs();
+                    if secs == last_idle_secs {
+                        continue 'outer;
+                    }
+                    last_idle_secs = secs;
                 }
             }
         }
@@ -1955,35 +2412,72 @@ mod tests {
     }
 
     #[test]
-    fn banner_full_tier_renders_exact_logo_at_wide_width() {
-        let app = app_with_banner();
-        let terminal = render_terminal(&app, 120, 30);
+    fn banner_renders_logo_panel_and_real_groups_at_wide_width() {
+        let mut app = app_with_banner();
+        app.set_banner_data(
+            vec![
+                (
+                    "file".to_owned(),
+                    vec![
+                        "patch".to_owned(),
+                        "read_file".to_owned(),
+                        "search_files".to_owned(),
+                        "write_file".to_owned(),
+                    ],
+                ),
+                ("terminal".to_owned(), vec!["terminal".to_owned()]),
+            ],
+            vec![(
+                "general".to_owned(),
+                vec!["browser-visualization".to_owned()],
+            )],
+            "chat-demo".to_owned(),
+            Some(128_000),
+        );
+        let terminal = render_terminal(&app, 170, 40);
         let text = buffer_text(&terminal);
         for row in LOGO_ART {
-            // Lines carry the transcript's 1-column left padding.
             assert!(
                 text.lines().any(|line| line.trim() == row.trim()),
                 "missing exact logo row: {row:?}\n{text}"
             );
         }
-        assert!(text.contains(TAGLINE_FULL), "{text}");
-        // Session panel below the banner.
-        assert!(text.contains("╭") && text.contains("╰"), "{text}");
-        assert!(text.contains("Profile"), "{text}");
-        assert!(text.contains("Model"), "{text}");
+        // Border title carries version, date, stable channel, sha.
+        assert!(text.contains("Hermes Agent v"), "{text}");
+        assert!(text.contains("· stable · local "), "{text}");
+        // Caduceus hero + left info lines.
+        assert!(text.contains(CADUCEUS_ART[2]), "{text}");
+        assert!(text.contains("128K context"), "{text}");
+        assert!(text.contains("Session: chat-demo"), "{text}");
+        // Right column: tools then skills, footer summary.
+        assert!(text.contains("Available Tools"), "{text}");
+        assert!(
+            text.contains("file: patch, read_file, search_files, write_file"),
+            "{text}"
+        );
+        assert!(text.contains("terminal: terminal"), "{text}");
+        assert!(text.contains("Available Skills"), "{text}");
+        assert!(text.contains("general: browser-visualization"), "{text}");
+        assert!(
+            text.contains("5 tools · 1 skills · /help for commands"),
+            "{text}"
+        );
     }
 
     #[test]
-    fn banner_compact_tier_and_empty_state_at_80_cols() {
+    fn banner_without_logo_at_80_cols_still_renders_panel() {
         let app = app_with_banner();
-        let terminal = render_terminal(&app, 80, 24);
+        let terminal = render_terminal(&app, 80, 30);
         let text = buffer_text(&terminal);
         assert!(text.contains("Hermes Agent"), "{text}");
-        assert!(text.contains(TAGLINE_FULL), "{text}");
-        // Full logo art does not fit the compact tier.
+        assert!(text.contains("Available Tools"), "{text}");
+        assert!(text.contains("No skills installed"), "{text}");
+        assert!(
+            text.contains("0 tools · 0 skills · /help for commands"),
+            "{text}"
+        );
+        // Logo art needs 95+ columns (Python gate).
         assert!(!text.contains(LOGO_ART[0].trim_end()), "{text}");
-        // Research empty state: banner + panel only, no
-        // "no messages" placeholder anywhere.
         assert!(
             !app.transcript()
                 .iter()
@@ -1997,13 +2491,14 @@ mod tests {
         let app = app_with_banner();
         let terminal = render_terminal(&app, 80, 24);
         let text = buffer_text(&terminal);
-        assert!(
-            PLACEHOLDERS.contains(&app.placeholder()),
-            "{}",
-            app.placeholder()
+        // Fresh launch shows the Python first placeholder exactly;
+        // it rotates after the first submitted prompt.
+        assert_eq!(
+            app.placeholder(),
+            "Set a reminder or schedule a recurring task"
         );
         assert!(text.contains(app.placeholder()), "{text}");
-        let composer_row = row_text(&terminal, 23);
+        let composer_row = row_text(&terminal, 21);
         assert!(composer_row.contains('❯'), "{composer_row}");
         // With no user turn yet, the only ❯ is the composer prompt.
         assert_eq!(first_fg(&terminal, "❯"), Some(PROMPT));
@@ -2022,23 +2517,35 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_joins_profile_model_and_ready_with_muted_separators() {
+    fn status_bar_matches_classic_shape_idle_and_after_turn() {
         let mut app = app_with_banner();
-        app.model_name = "anthropic/claude-4-5".to_owned();
-        let terminal = render_terminal(&app, 100, 24);
-        let status_row = row_text(&terminal, 22);
-        assert!(status_row.contains('─'), "{status_row}");
-        assert!(status_row.contains("profile: default"), "{status_row}");
-        assert!(status_row.contains("4.5"), "{status_row}");
-        assert!(status_row.contains(" │ "), "{status_row}");
+        app.model_name = "openai/gpt-4o-mini".to_owned();
+        let terminal = render_terminal(&app, 170, 30);
+        let status_row = row_text(&terminal, 29);
+        assert!(status_row.contains('☤'), "{status_row}");
+        assert!(status_row.contains("gpt-4o-mini"), "{status_row}");
+        assert!(status_row.contains("ctx --"), "{status_row}");
+        assert!(status_row.contains("[░░░░░░░░░░] --"), "{status_row}");
+        assert!(status_row.contains("⏲ 0s"), "{status_row}");
+        assert!(status_row.contains(" · "), "{status_row}");
+        assert!(!status_row.contains("profile:"), "{status_row}");
+        // Rules bracket the composer directly above the bar.
+        assert!(row_text(&terminal, 26).contains('─'));
+        assert!(row_text(&terminal, 28).contains('─'));
+        // After a turn: ctx estimate + frozen prompt timer appear.
+        submit(&mut app, "hi");
+        app.append_reply("hello");
+        app.ctx_used = Some(2_500);
+        app.context_length = Some(128_000);
+        let status_row = row_text(&render_terminal(&app, 170, 30), 29);
+        assert!(status_row.contains("ctx 2.5k/128k"), "{status_row}");
         assert!(
-            status_row.contains("Enter send · Ctrl+C quit"),
+            status_row.contains("[░░░░░░░░░░] 1%") || status_row.contains("1%"),
             "{status_row}"
         );
-        let ready_byte = status_row.find("ready").expect("ready in status row");
-        let ready_x = status_row[..ready_byte].chars().count() as u16;
-        let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(ready_x, 22)].fg, OK);
+        // Turn finished: idle-since segment appears (the frozen
+        // prompt timer is near zero for an instant test reply).
+        assert!(status_row.contains("✓ 0s"), "{status_row}");
     }
 
     #[test]
@@ -2097,14 +2604,50 @@ mod tests {
     }
 
     #[test]
-    fn short_model_and_duration_formatting_match_research() {
-        assert_eq!(short_model("openai/gpt-4o-mini"), "gpt 4o mini");
-        assert_eq!(short_model("anthropic/claude-4-5"), "4.5");
-        assert_eq!(short_model("claude-sonnet-4-5"), "sonnet 4.5");
+    fn model_labels_and_duration_formatting_match_python() {
+        assert_eq!(status_model_label("openai/gpt-4o-mini"), "gpt-4o-mini");
+        assert_eq!(
+            status_model_label("deepseek/DeepSeek-V4.1-Flash-1017"),
+            "DeepSeek-V4.1-Flash-1017"
+        );
+        assert_eq!(banner_model_label("x/model.gguf"), "model");
+        assert_eq!(format_context_length(128_000), "128K");
+        assert_eq!(format_context_length(1_048_576), "1M");
+        assert_eq!(format_context_length(999), "999");
+        assert_eq!(compact_number(2_500), "2.5k");
+        assert_eq!(compact_number(128_000), "128k");
+        assert_eq!(ctx_bar(None), "░░░░░░░░░░");
+        assert_eq!(ctx_bar(Some(50)), "█████░░░░░");
         assert_eq!(fmt_duration(Duration::from_secs(9)), "9s");
         assert_eq!(fmt_duration(Duration::from_secs(65)), "1m 5s");
         assert_eq!(fmt_duration(Duration::from_secs(3661)), "1h 1m");
         assert_eq!(pad_verb("musing").chars().count(), 14);
         assert!(pad_verb("musing").starts_with("musing…"));
+    }
+
+    #[test]
+    fn banner_pack_and_truncate_match_python_helpers() {
+        let names: Vec<String> = ["alpha", "beta", "gamma", "delta"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(pack_skill_names(&names, 100), "alpha, beta, gamma, delta");
+        assert_eq!(pack_skill_names(&names, 12), "alpha, +3 more");
+        let tools: Vec<String> = [
+            "mobile_alarm_cancel",
+            "mobile_alarm_create",
+            "mobile_alarm_list",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let truncated = truncate_tool_names(&tools);
+        assert_eq!(truncated.len(), 3);
+        assert_eq!(truncated[2], None);
+        let few = vec!["read_file".to_owned()];
+        assert_eq!(
+            truncate_tool_names(&few),
+            vec![Some("read_file".to_owned())]
+        );
     }
 }
