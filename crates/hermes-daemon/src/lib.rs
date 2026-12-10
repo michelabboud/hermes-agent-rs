@@ -26,6 +26,7 @@
 //! is inert.
 
 pub mod config;
+pub mod dashboard_api;
 pub mod error;
 pub mod http;
 pub mod pid_lock;

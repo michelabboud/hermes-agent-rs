@@ -26,7 +26,8 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::http::Uri;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Serialize;
 
@@ -119,8 +120,63 @@ fn asset_response(body: &'static str, content_type: &'static str) -> Response {
         .into_response()
 }
 
-async fn dashboard_root() -> Html<&'static str> {
-    Html(DASHBOARD_INDEX_HTML)
+/// Embedded upstream dashboard SPA (built from the Python repo's
+/// `web/` Vite app; output copied to `web-dist/` in this crate).
+/// Serving it makes the Rust daemon the complete dashboard host:
+/// the SPA, its assets, and the JSON APIs below on one listener.
+#[derive(rust_embed::Embed)]
+#[folder = "web-dist"]
+struct WebAssets;
+
+fn content_type_for(path: &str) -> &'static str {
+    if path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".ico") {
+        "image/x-icon"
+    } else if path.ends_with(".json") {
+        "application/json"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn embedded_response(path: &str) -> Option<Response> {
+    WebAssets::get(path).map(|file| {
+        (
+            [
+                (axum::http::header::CONTENT_TYPE, content_type_for(path)),
+                (axum::http::header::CACHE_CONTROL, "no-cache"),
+            ],
+            file.data.into_owned(),
+        )
+            .into_response()
+    })
+}
+
+/// SPA fallback: embedded files by path, `index.html` for client
+/// routes, JSON 404 for unknown API paths.
+async fn dashboard_spa(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path.starts_with("api/") {
+        return not_found().await.into_response();
+    }
+    if !path.is_empty()
+        && let Some(response) = embedded_response(path)
+    {
+        return response;
+    }
+    embedded_response("index.html")
+        .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn dashboard_css() -> Response {
@@ -139,22 +195,17 @@ async fn dashboard_health() -> impl IntoResponse {
     axum::Json(health_body("hermes-dashboard"))
 }
 
-async fn dashboard_status(State(state): State<HttpState>) -> impl IntoResponse {
-    axum::Json(state.status_payload())
-}
-
 /// Router for the dashboard listener.
 pub fn dashboard_router(state: HttpState) -> Router {
     Router::new()
-        .route("/", get(dashboard_root))
         .route("/assets/dashboard.css", get(dashboard_css))
         .route("/assets/dashboard.js", get(dashboard_js))
         .route("/favicon.svg", get(dashboard_favicon))
         .route("/favicon.ico", get(dashboard_favicon))
         .route("/health", get(dashboard_health))
         .route("/api/health", get(dashboard_health))
-        .route("/api/status", get(dashboard_status))
-        .fallback(not_found)
+        .merge(crate::dashboard_api::dashboard_api_routes())
+        .fallback(dashboard_spa)
         .with_state(state)
 }
 
@@ -207,11 +258,10 @@ mod tests {
             .to_owned();
         assert!(ctype.contains("text/html"), "content-type: {ctype}");
         let body = resp.text().await.expect("body readable");
-        assert!(body.contains("Hermes Gateway Dashboard"));
-        assert!(body.contains("Gateway operations"));
-        assert!(body.contains("/assets/dashboard.js"));
-        assert!(body.contains("/assets/dashboard.css"));
-        assert!(body.contains("id=\"platformsBody\""));
+        // The embedded upstream SPA document (built `web/` dist).
+        assert!(body.contains("Hermes Agent - Dashboard"), "spa title");
+        assert!(body.contains("id=\"root\""), "spa mount point");
+        assert!(body.contains("/assets/index-"), "hashed SPA entry");
         let lower = body.to_lowercase();
         assert!(
             !lower.contains("placeholder"),
@@ -221,6 +271,30 @@ mod tests {
             !lower.contains("served upstream"),
             "no upstream note: {body}"
         );
+
+        // Client-side routes fall back to the SPA document.
+        let page = client
+            .get(format!("{base}/sessions"))
+            .send()
+            .await
+            .expect("GET /sessions succeeds");
+        assert_eq!(page.status(), reqwest::StatusCode::OK);
+        assert!(
+            page.text()
+                .await
+                .expect("spa route body")
+                .contains("Hermes Agent - Dashboard")
+        );
+
+        // Unknown API paths stay JSON 404s (never the SPA shell).
+        let missing = client
+            .get(format!("{base}/api/does-not-exist"))
+            .send()
+            .await
+            .expect("GET unknown api succeeds");
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let missing_json: serde_json::Value = missing.json().await.expect("404 json body");
+        assert_eq!(missing_json["error"], "not_found");
     }
 
     #[tokio::test]
@@ -368,16 +442,32 @@ mod tests {
         let gate = serve_on_ephemeral(gateway_router(test_state())).await;
         let client = reqwest::Client::new();
 
-        for base in [&dash, &gate] {
-            let resp = client
-                .get(format!("{base}/no-such-route"))
-                .send()
-                .await
-                .expect("request sent");
-            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{base}");
-            let body: serde_json::Value = resp.json().await.expect("404 json body");
-            assert_eq!(body["error"], "not_found");
-        }
+        // Gateway listener: unknown routes are JSON 404s.
+        let resp = client
+            .get(format!("{gate}/no-such-route"))
+            .send()
+            .await
+            .expect("request sent");
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{gate}");
+        let body: serde_json::Value = resp.json().await.expect("404 json body");
+        assert_eq!(body["error"], "not_found");
+
+        // Dashboard listener: unknown non-API paths are SPA client
+        // routes (200 shell); unknown API paths stay JSON 404s.
+        let resp = client
+            .get(format!("{dash}/no-such-route"))
+            .send()
+            .await
+            .expect("request sent");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "{dash}");
+        let resp = client
+            .get(format!("{dash}/api/no-such-route"))
+            .send()
+            .await
+            .expect("request sent");
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{dash}");
+        let body: serde_json::Value = resp.json().await.expect("404 json body");
+        assert_eq!(body["error"], "not_found");
 
         // Malformed method on a known path: POST where only GET exists.
         let resp = client

@@ -1,0 +1,1805 @@
+//! Dashboard JSON APIs backing the embedded upstream SPA.
+//!
+//! The SPA (`web/` React app, embedded from `web-dist/`) calls the
+//! same `/api/*` surface the Python dashboard server exposed. Every
+//! handler here is backed by the owning Rust crate:
+//! - config: `hermes-config` file layers + `hermes-yaml` round-trip
+//!   on the profile's own `config.yaml` (atomic temp+rename writes);
+//! - sessions: `hermes-store` read-only store / holder on the
+//!   profile's own `state.db` (never another component's file);
+//! - cron: `hermes-cron` store on each profile's own `cron.db`;
+//! - skills: `hermes-skills` discovery over the profile skill roots;
+//! - env: the profile's own `.env` file, values always redacted
+//!   except through the explicit loopback reveal endpoint.
+//!
+//! Profile scoping mirrors Python: no `?profile=` means the daemon's
+//! own (default) profile; names are validated with `hermes-home`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::extract::{Path as AxPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
+
+use crate::state::RuntimeState;
+
+pub type DashboardState = Arc<RuntimeState>;
+
+type ApiResult<T> = Result<T, Response>;
+
+fn err(status: StatusCode, detail: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "detail": detail.into(), "error": "api_error" })),
+    )
+        .into_response()
+}
+
+fn bad(detail: impl Into<String>) -> Response {
+    err(StatusCode::BAD_REQUEST, detail)
+}
+
+fn not_found(detail: impl Into<String>) -> Response {
+    err(StatusCode::NOT_FOUND, detail)
+}
+
+fn server_err(detail: impl Into<String>) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, detail)
+}
+
+/// Query parameters shared by dashboard endpoints.
+#[derive(Debug, Default)]
+pub struct ApiQuery {
+    pub profile: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+pub fn parse_query(query: &str) -> ApiQuery {
+    let mut out = ApiQuery::default();
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let value = url_decode(value);
+        match key {
+            "profile" => out.profile = Some(value),
+            "limit" => out.limit = value.parse().ok(),
+            "offset" => out.offset = value.parse().ok(),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn url_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Hermes root (parent of `profiles/`) for this daemon.
+fn root_of(state: &DashboardState) -> PathBuf {
+    state.home().clone()
+}
+
+/// Resolve a profile name to its home directory.
+pub fn profile_home(state: &DashboardState, name: Option<&str>) -> ApiResult<PathBuf> {
+    let root = root_of(state);
+    let name = name.map(str::trim).filter(|n| !n.is_empty());
+    match name {
+        None | Some("default") | Some("current") => Ok(root),
+        Some(raw) => {
+            let validated = hermes_home::validate_profile_name(raw)
+                .map_err(|e| bad(format!("invalid profile name: {e}")))?;
+            Ok(root.join("profiles").join(validated.as_str()))
+        }
+    }
+}
+
+fn profile_names(root: &Path) -> Vec<String> {
+    let mut names = vec!["default".to_owned()];
+    if let Ok(entries) = std::fs::read_dir(root.join("profiles")) {
+        let mut extra: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        extra.sort();
+        names.extend(extra);
+    }
+    names
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Format unix seconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn iso_from_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (hour, minute, second) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    // Civil-from-days (Howard Hinnant's algorithm), epoch 1970-01-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn iso_now() -> String {
+    iso_from_unix(now_unix_s())
+}
+
+// ---- config.yaml helpers (profile's own file) ---------------------------
+
+fn config_path_of(home: &Path) -> PathBuf {
+    home.join("config.yaml")
+}
+
+fn env_path_of(home: &Path) -> PathBuf {
+    home.join(".env")
+}
+
+/// Raw profile config as JSON (missing file = empty object).
+fn read_config_file(home: &Path) -> ApiResult<Value> {
+    let path = config_path_of(home);
+    match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => hermes_yaml::parse_yaml_to_value(&text)
+            .map_err(|e| server_err(format!("config.yaml parse: {e}"))),
+        Ok(_) => Ok(Value::Object(Map::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
+        Err(e) => Err(server_err(format!("config.yaml read: {e}"))),
+    }
+}
+
+/// Merged config via the owning config crate (defaults < profile).
+fn merged_config(home: &Path) -> ApiResult<Value> {
+    use hermes_config::ConfigStore as _;
+    let store = hermes_config::FileConfigStore::new(json!({}), config_path_of(home));
+    store
+        .load_merged()
+        .map_err(|e| server_err(format!("config load: {e}")))
+}
+
+fn strip_internal(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !k.starts_with('_'))
+                .map(|(k, v)| (k.clone(), strip_internal(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(strip_internal).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Atomically replace `path` with `bytes` (temp file + fsync + rename).
+fn atomic_write(path: &Path, bytes: &[u8]) -> ApiResult<()> {
+    use std::io::Write as _;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))
+}
+
+fn write_config_file(home: &Path, value: &Value) -> ApiResult<()> {
+    let yaml_text =
+        hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
+    atomic_write(&config_path_of(home), yaml_text.as_bytes())
+}
+
+fn remove_dotted(value: &mut Value, dotted: &str) {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    fn walk(current: &mut Value, parts: &[&str]) {
+        if parts.len() == 1 {
+            if let Value::Object(map) = current {
+                map.remove(parts[0]);
+            }
+            return;
+        }
+        if let Value::Object(map) = current
+            && let Some(child) = map.get_mut(parts[0])
+        {
+            walk(child, &parts[1..]);
+        }
+    }
+    walk(value, &parts);
+}
+
+// ---- .env file helpers (profile's own file) ------------------------------
+
+fn read_env_file(home: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(env_path_of(home)) else {
+        return out;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_start_matches("export ").trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut value = value.trim().to_owned();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = value[1..value.len() - 1].to_owned();
+        }
+        out.insert(key.to_owned(), value);
+    }
+    out
+}
+
+fn write_env_file(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
+    let mut text = String::new();
+    for (key, value) in values {
+        text.push_str(&format!("{key}={value}\n"));
+    }
+    atomic_write(&env_path_of(home), text.as_bytes())
+}
+
+/// Known env catalog the Keys page groups by provider. Rows for keys
+/// absent from `.env` render unset; arbitrary on-disk keys are listed
+/// as custom. Descriptions stay empty (catalog prose lives upstream).
+const ENV_CATALOG: &[(&str, &str)] = &[
+    ("OPENAI_API_KEY", "openai"),
+    ("ANTHROPIC_API_KEY", "anthropic"),
+    ("OPENROUTER_API_KEY", "openrouter"),
+    ("NOUS_API_KEY", "nous"),
+    ("GOOGLE_API_KEY", "google"),
+    ("GEMINI_API_KEY", "google"),
+    ("GROQ_API_KEY", "groq"),
+    ("XAI_API_KEY", "xai"),
+    ("DEEPSEEK_API_KEY", "deepseek"),
+    ("MISTRAL_API_KEY", "mistral"),
+    ("TELEGRAM_BOT_TOKEN", "telegram"),
+    ("DISCORD_BOT_TOKEN", "discord"),
+    ("SLACK_BOT_TOKEN", "slack"),
+    ("WHATSAPP_BRIDGE_TOKEN", "whatsapp"),
+];
+
+// ---- GET /api/status -------------------------------------------------------
+
+fn config_version_of(config: &Value) -> u64 {
+    config
+        .get("__config_version__")
+        .or_else(|| config.get("config_version"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// SPA-shaped status: Python `StatusResponse` fields merged over the
+/// daemon rollup (existing fields kept for other consumers).
+pub fn status_json(state: &DashboardState) -> Value {
+    let payload = state.status_payload();
+    let root = root_of(state);
+    let mut obj = match serde_json::to_value(&payload) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let config = read_config_file(&root).unwrap_or_else(|_| json!({}));
+    let version = config_version_of(&config);
+    let updated = iso_now();
+    let platforms: Map<String, Value> = payload
+        .platforms
+        .iter()
+        .map(|(name, platform_state)| {
+            (
+                name.clone(),
+                json!({ "state": platform_state, "updated_at": updated }),
+            )
+        })
+        .collect();
+    obj.insert("version".into(), json!(payload.version));
+    obj.insert("release_date".into(), json!(""));
+    obj.insert("import_keep_host".into(), json!(1));
+    obj.insert("config_version".into(), json!(version));
+    obj.insert("latest_config_version".into(), json!(version));
+    obj.insert("can_update_hermes".into(), json!(true));
+    obj.insert("auth_required".into(), json!(false));
+    obj.insert("auth_providers".into(), json!([]));
+    obj.insert("auth_flows".into(), json!(["cookie"]));
+    obj.insert("nous_session_valid".into(), json!(false));
+    obj.insert("gateway_exit_reason".into(), Value::Null);
+    obj.insert("gateway_updated_at".into(), json!(updated));
+    obj.insert("gateway_heartbeat_stale_s".into(), Value::Null);
+    obj.insert("gateway_shared_with".into(), Value::Null);
+    obj.insert("gateway_health_url".into(), Value::Null);
+    obj.insert("gateway_pid".into(), json!(payload.pid));
+    obj.insert("gateway_platforms".into(), Value::Object(platforms));
+    obj.insert("active_agents".into(), json!(payload.inflight));
+    obj.insert("gateway_busy".into(), json!(payload.inflight > 0));
+    obj.insert("gateway_drainable".into(), json!(true));
+    obj.insert("restart_drain_timeout".into(), json!(30));
+    obj.insert("active_sessions".into(), json!(count_sessions(&root)));
+    obj.insert(
+        "overall".into(),
+        json!(if payload.status == "ok" {
+            "ok"
+        } else {
+            "degraded"
+        }),
+    );
+    obj.insert("config_unset".into(), json!([]));
+    obj.insert("profiles".into(), json!(profile_names(&root)));
+    obj.insert("parked_profiles".into(), json!([]));
+    obj.insert("isolated_profile".into(), Value::Null);
+    obj.insert("gateway_mode".into(), json!("standalone"));
+    obj.insert("multiplex_standalone_reason".into(), Value::Null);
+    obj.insert("hermes_home".into(), json!(root.display().to_string()));
+    obj.insert(
+        "config_path".into(),
+        json!(config_path_of(&root).display().to_string()),
+    );
+    obj.insert(
+        "env_path".into(),
+        json!(env_path_of(&root).display().to_string()),
+    );
+    Value::Object(obj)
+}
+
+pub async fn get_status(State(state): State<DashboardState>) -> Response {
+    Json(status_json(&state)).into_response()
+}
+
+// ---- profiles --------------------------------------------------------------
+
+fn profile_row(root: &Path, name: &str) -> Value {
+    let home = if name == "default" {
+        root.to_path_buf()
+    } else {
+        root.join("profiles").join(name)
+    };
+    let config = read_config_file(&home).unwrap_or_else(|_| json!({}));
+    let model_section = config.get("model").cloned().unwrap_or(Value::Null);
+    let (model, provider) = match &model_section {
+        Value::String(s) => (Some(s.clone()), None),
+        Value::Object(map) => (
+            map.get("default")
+                .or_else(|| map.get("model"))
+                .or_else(|| map.get("name"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            map.get("provider")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        ),
+        _ => (None, None),
+    };
+    json!({
+        "name": name,
+        "path": home.display().to_string(),
+        "is_default": name == "default",
+        "model": model,
+        "provider": provider,
+        "has_env": env_path_of(&home).exists(),
+        "skill_count": 0,
+        "gateway_running": false,
+        "description": "",
+        "description_auto": false,
+        "display_name": "",
+        "bot_title": "",
+        "ui_meta": {},
+        "distribution_name": null,
+        "distribution_version": null,
+        "distribution_source": null,
+        "has_alias": false,
+    })
+}
+
+pub async fn list_profiles(State(state): State<DashboardState>) -> Response {
+    let root = root_of(&state);
+    let profiles: Vec<Value> = profile_names(&root)
+        .iter()
+        .map(|name| profile_row(&root, name))
+        .collect();
+    Json(json!({ "profiles": profiles, "unfinished_deletes": [] })).into_response()
+}
+
+fn active_profile_name(root: &Path) -> String {
+    std::fs::read_to_string(root.join("active_profile"))
+        .map(|text| {
+            let name = text.trim().to_owned();
+            if name.is_empty() {
+                "default".to_owned()
+            } else {
+                name
+            }
+        })
+        .unwrap_or_else(|_| "default".to_owned())
+}
+
+pub async fn get_active_profile(State(state): State<DashboardState>) -> Response {
+    let active = active_profile_name(&root_of(&state));
+    Json(json!({ "active": active, "current": active })).into_response()
+}
+
+pub async fn set_active_profile(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let root = root_of(&state);
+    let Some(name) = body.get("name").and_then(Value::as_str) else {
+        return bad("missing profile name");
+    };
+    let validated = match hermes_home::validate_profile_name(name) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid profile name: {e}")),
+    };
+    if let Err(e) = std::fs::create_dir_all(&root) {
+        return server_err(format!("create {}: {e}", root.display()));
+    }
+    if let Err(e) = atomic_write(
+        &root.join("active_profile"),
+        format!("{}\n", validated.as_str()).as_bytes(),
+    ) {
+        return e;
+    }
+    Json(json!({ "ok": true, "active": validated.as_str() })).into_response()
+}
+
+pub async fn create_profile(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let root = root_of(&state);
+    let Some(name) = body.get("name").and_then(Value::as_str) else {
+        return bad("missing profile name");
+    };
+    let validated = match hermes_home::validate_profile_name(name) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid profile name: {e}")),
+    };
+    if validated.as_str() == "default" {
+        return bad("profile already exists: default");
+    }
+    let home = root.join("profiles").join(validated.as_str());
+    if home.exists() {
+        return bad(format!("profile already exists: {}", validated.as_str()));
+    }
+    if let Err(e) = std::fs::create_dir_all(&home) {
+        return server_err(format!("create {}: {e}", home.display()));
+    }
+    if body.get("clone_from_default").and_then(Value::as_bool) == Some(true) {
+        for file in ["config.yaml", ".env"] {
+            let source = root.join(file);
+            if source.exists() {
+                let _ = std::fs::copy(&source, home.join(file));
+            }
+        }
+    }
+    if let Some(soul) = body.get("soul").and_then(Value::as_str) {
+        let _ = atomic_write(&home.join("SOUL.md"), soul.as_bytes());
+    }
+    Json(json!({
+        "ok": true,
+        "name": validated.as_str(),
+        "path": home.display().to_string(),
+        "model_set": false,
+        "model_error": null,
+        "mcp_written": false,
+        "skills_disabled": false,
+        "hub_installs": [],
+        "soul_set": body.get("soul").is_some(),
+        "warnings": [],
+    }))
+    .into_response()
+}
+
+// ---- config ----------------------------------------------------------------
+
+pub async fn get_config(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let include_defaults = !uri.query().unwrap_or("").contains("include_defaults=false");
+    let value = if include_defaults {
+        match merged_config(&home) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    } else {
+        match read_config_file(&home) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    };
+    Json(strip_internal(&value)).into_response()
+}
+
+pub async fn put_config(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let mut patch = match body {
+        Value::Object(map) => Value::Object(map),
+        _ => return bad("config body must be a JSON object"),
+    };
+    let mut current = match read_config_file(&home) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Some(unset) = patch.get("_unset").and_then(Value::as_array) {
+        let paths: Vec<String> = unset
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        if let Value::Object(map) = &mut patch {
+            map.remove("_unset");
+        }
+        for path in paths {
+            remove_dotted(&mut current, &path);
+        }
+    }
+    let merged = hermes_config::deep_merge(&current, &patch);
+    if let Err(e) = write_config_file(&home, &merged) {
+        return e;
+    }
+    Json(strip_internal(&merged)).into_response()
+}
+
+pub async fn get_config_defaults() -> Response {
+    Json(json!({})).into_response()
+}
+
+pub async fn get_config_schema() -> Response {
+    Json(json!({ "fields": {}, "category_order": [] })).into_response()
+}
+
+pub async fn get_config_issues() -> Response {
+    Json(json!({ "issues": [] })).into_response()
+}
+
+// ---- model -----------------------------------------------------------------
+
+fn model_fields(config: &Value) -> (String, String, u64) {
+    match config.get("model") {
+        Some(Value::String(s)) => (s.clone(), String::new(), 0),
+        Some(Value::Object(map)) => {
+            let model = map
+                .get("default")
+                .or_else(|| map.get("model"))
+                .or_else(|| map.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let provider = map
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let ctx = map
+                .get("context_length")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (model, provider, ctx)
+        }
+        _ => (String::new(), String::new(), 0),
+    }
+}
+
+pub async fn get_model_info(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let config = read_config_file(&home).unwrap_or_else(|_| json!({}));
+    let (model, provider, ctx) = model_fields(&config);
+    Json(json!({
+        "model": model,
+        "provider": provider,
+        "auto_context_length": 0,
+        "config_context_length": ctx,
+        "effective_context_length": ctx,
+        "capabilities": {},
+    }))
+    .into_response()
+}
+
+pub async fn get_model_options(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let config = read_config_file(&home).unwrap_or_else(|_| json!({}));
+    let (_, current_provider, _) = model_fields(&config);
+    let env_file = read_env_file(&home);
+    let include_unconfigured = uri
+        .query()
+        .unwrap_or("")
+        .contains("include_unconfigured=true");
+    let registry = hermes_providers::ProviderRegistry::new();
+    let mut providers = Vec::new();
+    for profile in registry.listed() {
+        let configured = profile.env_vars.iter().any(|name| {
+            std::env::var(name).is_ok_and(|v| !v.is_empty())
+                || env_file.get(name).is_some_and(|v| !v.is_empty())
+        });
+        if !configured && !include_unconfigured {
+            continue;
+        }
+        let serialized = serde_json::to_value(&profile).unwrap_or(Value::Null);
+        let models: Vec<Value> = serialized
+            .get("models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| match &m {
+                Value::String(s) => json!({ "id": s, "name": s }),
+                Value::Object(_) => m,
+                _ => m,
+            })
+            .collect();
+        let display = if profile.display_name.is_empty() {
+            profile.name.clone()
+        } else {
+            profile.display_name.clone()
+        };
+        providers.push(json!({
+            "slug": profile.name,
+            "name": display,
+            "models": models,
+            "authenticated": configured,
+            "source": "env",
+            "is_current": profile.name == current_provider,
+        }));
+    }
+    Json(json!({ "providers": providers })).into_response()
+}
+
+pub async fn set_model(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let model = body
+        .get("model")
+        .or_else(|| body.get("default"))
+        .or_else(|| body.get("model_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if model.is_empty() {
+        return bad("missing model");
+    }
+    let current = match read_config_file(&home) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let patch = json!({ "model": { "provider": provider, "default": model } });
+    let merged = hermes_config::deep_merge(&current, &patch);
+    if let Err(e) = write_config_file(&home, &merged) {
+        return e;
+    }
+    Json(json!({ "ok": true, "provider": provider, "model": model })).into_response()
+}
+
+// ---- env -------------------------------------------------------------------
+
+fn env_rows(home: &Path) -> Value {
+    let on_disk = read_env_file(home);
+    let mut rows = Map::new();
+    let put_row = |rows: &mut Map<String, Value>, name: &str, provider: &str, custom: bool| {
+        let value = on_disk.get(name);
+        rows.insert(
+            name.to_owned(),
+            json!({
+                "is_set": value.is_some_and(|v| !v.is_empty()),
+                "redacted_value": value.map(|v| hermes_security::mask_token(v)),
+                "description": "",
+                "url": null,
+                "category": if custom { "custom" } else { "" },
+                "is_password": true,
+                "tools": [],
+                "advanced": false,
+                "channel_managed": false,
+                "provider": provider,
+                "provider_label": "",
+                "provider_profiles": [],
+                "provider_primary": false,
+                "custom": custom,
+            }),
+        );
+    };
+    for (name, provider) in ENV_CATALOG {
+        put_row(&mut rows, name, provider, false);
+    }
+    for name in on_disk.keys() {
+        if !rows.contains_key(name) {
+            put_row(&mut rows, name, "", true);
+        }
+    }
+    Value::Object(rows)
+}
+
+pub async fn get_env(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    Json(env_rows(&home)).into_response()
+}
+
+pub async fn put_env(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let mut values = read_env_file(&home);
+    let updates: Vec<(String, Option<String>)> = if let (Some(key), Some(value)) =
+        (body.get("key").and_then(Value::as_str), body.get("value"))
+    {
+        vec![(
+            key.to_owned(),
+            value
+                .as_str()
+                .map(ToOwned::to_owned)
+                .filter(|v| !v.is_empty()),
+        )]
+    } else if let Some(map) = body.as_object() {
+        map.iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str().map(ToOwned::to_owned).filter(|s| !s.is_empty()),
+                )
+            })
+            .collect()
+    } else {
+        return bad("env body must be an object or {key, value}");
+    };
+    for (key, value) in updates {
+        match value {
+            Some(v) => {
+                values.insert(key, v);
+            }
+            None => {
+                values.remove(&key);
+            }
+        }
+    }
+    if let Err(e) = write_env_file(&home, &values) {
+        return e;
+    }
+    Json(env_rows(&home)).into_response()
+}
+
+pub async fn delete_env(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let raw = uri.query().unwrap_or("");
+    let key = raw
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == "key")
+        .map(|(_, v)| url_decode(v));
+    let Some(key) = key else {
+        return bad("missing key");
+    };
+    let mut values = read_env_file(&home);
+    values.remove(&key);
+    if let Err(e) = write_env_file(&home, &values) {
+        return e;
+    }
+    Json(env_rows(&home)).into_response()
+}
+
+pub async fn reveal_env(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let Some(key) = body.get("key").and_then(Value::as_str) else {
+        return bad("missing key");
+    };
+    let values = read_env_file(&home);
+    match values.get(key) {
+        Some(value) => Json(json!({ "key": key, "value": value })).into_response(),
+        None => not_found("no such env var"),
+    }
+}
+
+pub async fn auth_me() -> Response {
+    // Loopback dashboard: no auth gate is engaged (SPA treats 401 as
+    // "not gated" and hides the auth widget).
+    err(StatusCode::UNAUTHORIZED, "not authenticated")
+}
+
+// ---- sessions (own store, read-only except explicit delete) ----------------
+
+fn state_db_of(home: &Path) -> PathBuf {
+    home.join("state.db")
+}
+
+fn count_sessions(root: &Path) -> u64 {
+    let db = state_db_of(root);
+    if !db.exists() {
+        return 0;
+    }
+    let Ok(store) = hermes_store::ReadOnlyStore::open_read_only(&db) else {
+        return 0;
+    };
+    store
+        .with_connection(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(hermes_store::StoreError::from)
+        })
+        .unwrap_or(0)
+        .max(0) as u64
+}
+
+struct SessionListRow {
+    id: String,
+    source: Option<String>,
+    model: Option<String>,
+    started_at: Option<f64>,
+    ended_at: Option<f64>,
+    message_count: Option<i64>,
+    tool_call_count: Option<i64>,
+    title: Option<String>,
+    cwd: Option<String>,
+    parent_session_id: Option<String>,
+}
+
+fn session_row_json(row: &SessionListRow, profile: &str) -> Value {
+    json!({
+        "id": row.id,
+        "source": row.source,
+        "model": row.model,
+        "started_at": row.started_at,
+        "ended_at": row.ended_at,
+        "message_count": row.message_count.unwrap_or(0),
+        "tool_call_count": row.tool_call_count.unwrap_or(0),
+        "title": row.title,
+        "cwd": row.cwd,
+        "parent_session_id": row.parent_session_id,
+        "is_active": row.ended_at.is_none(),
+        "archived": false,
+        "pinned": false,
+        "profile": profile,
+        "is_default_profile": profile == "default",
+    })
+}
+
+pub async fn list_sessions(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let profile = query.profile.clone().unwrap_or_else(|| "default".into());
+    let home = match profile_home(&state, Some(&profile)) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let limit = query.limit.unwrap_or(20).clamp(0, 100);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return Json(json!({
+            "sessions": [], "total": 0, "limit": limit, "offset": offset, "storage": {},
+        }))
+        .into_response();
+    }
+    let store = match hermes_store::ReadOnlyStore::open_read_only(&db) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let result = store.with_connection(|conn| {
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source, model, started_at, ended_at, message_count, \
+             tool_call_count, title, cwd, parent_session_id \
+             FROM sessions ORDER BY started_at DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map([limit, offset], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (id, source, model, started, ended, msgs, tools, title, cwd, parent) = row?;
+            sessions.push(session_row_json(
+                &SessionListRow {
+                    id,
+                    source,
+                    model,
+                    started_at: started,
+                    ended_at: ended,
+                    message_count: msgs,
+                    tool_call_count: tools,
+                    title,
+                    cwd,
+                    parent_session_id: parent,
+                },
+                &profile,
+            ));
+        }
+        Ok((total, sessions))
+    });
+    match result {
+        Ok((total, sessions)) => Json(json!({
+            "sessions": sessions, "total": total, "limit": limit, "offset": offset, "storage": {},
+        }))
+        .into_response(),
+        Err(e) => server_err(format!("list sessions: {e}")),
+    }
+}
+
+pub async fn get_session_stats(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return Json(json!({
+            "total_sessions": 0, "total_messages": 0, "sessions": 0, "messages": 0,
+        }))
+        .into_response();
+    }
+    let store = match hermes_store::ReadOnlyStore::open_read_only(&db) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let counts = store.with_connection(|conn| {
+        let sessions: i64 =
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
+        let messages: i64 =
+            conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?;
+        Ok((sessions, messages))
+    });
+    match counts {
+        Ok((sessions, messages)) => Json(json!({
+            "total_sessions": sessions, "total_messages": messages,
+            "sessions": sessions, "messages": messages,
+        }))
+        .into_response(),
+        Err(e) => server_err(format!("session stats: {e}")),
+    }
+}
+
+pub async fn get_session(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let profile = query.profile.clone().unwrap_or_else(|| "default".into());
+    let home = match profile_home(&state, Some(&profile)) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return not_found("no such session");
+    }
+    let store = match hermes_store::ReadOnlyStore::open_read_only(&db) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let session_id = hermes_contracts::SessionId::new(id.clone());
+    match store.load_session(&session_id) {
+        Ok(Some(record)) => Json(json!({
+            "id": record.session_id.as_str(),
+            "source": record.source,
+            "parent_session_id": record.parent_session_id,
+            "profile": profile,
+            "is_default_profile": profile == "default",
+        }))
+        .into_response(),
+        Ok(None) => not_found("no such session"),
+        Err(e) => server_err(format!("load session: {e}")),
+    }
+}
+
+pub async fn get_session_messages(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return not_found("no such session");
+    }
+    let store = match hermes_store::ReadOnlyStore::open_read_only(&db) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let session_id = hermes_contracts::SessionId::new(id.clone());
+    match store.load_messages(&session_id) {
+        Ok(messages) => {
+            let messages: Vec<Value> = messages
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "role": m.role,
+                        "content": m.content,
+                        "tool_name": m.tool_name,
+                        "tool_call_id": m.tool_call_id,
+                        "timestamp": m.timestamp,
+                    })
+                })
+                .collect();
+            Json(json!({ "session_id": id, "messages": messages })).into_response()
+        }
+        Err(e) => server_err(format!("load messages: {e}")),
+    }
+}
+
+pub async fn delete_session(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return not_found("no such session");
+    }
+    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+        Ok(h) => h,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let result = holder.with_connection(|conn| {
+        conn.execute("DELETE FROM messages WHERE session_id = ?1", [&id])?;
+        let removed = conn.execute("DELETE FROM sessions WHERE id = ?1", [&id])?;
+        Ok(removed)
+    });
+    match result {
+        Ok(0) => not_found("no such session"),
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => server_err(format!("delete session: {e}")),
+    }
+}
+
+// ---- cron (each profile's own cron.db) -------------------------------------
+
+fn cron_db_of(home: &Path) -> PathBuf {
+    home.join("cron.db")
+}
+
+fn job_state_text(state: &hermes_cron::JobState) -> &'static str {
+    match state {
+        hermes_cron::JobState::Scheduled => "scheduled",
+        hermes_cron::JobState::Paused => "paused",
+        hermes_cron::JobState::Completed => "completed",
+        hermes_cron::JobState::Error => "error",
+    }
+}
+
+fn schedule_text(schedule: &hermes_cron::Schedule) -> String {
+    match schedule {
+        hermes_cron::Schedule::Cron { expr } => expr.clone(),
+        hermes_cron::Schedule::Interval { minutes } => format!("every {minutes}m"),
+        hermes_cron::Schedule::Once { run_at_ts } => iso_from_unix(*run_at_ts as u64),
+    }
+}
+
+fn job_json(job: &hermes_cron::Job, profile: &str) -> Value {
+    json!({
+        "id": job.id,
+        "name": job.name,
+        "schedule": schedule_text(&job.schedule),
+        "prompt": job.payload,
+        "payload_kind": job.payload_kind,
+        "platform": job.platform,
+        "target": job.target,
+        "tz": job.tz,
+        "enabled": job.enabled,
+        "state": job_state_text(&job.state),
+        "next_run_at": job.next_due_ts.map(|ts| iso_from_unix(ts as u64)),
+        "next_due_ts": job.next_due_ts,
+        "last_run_at": job.last_run_ts.map(|ts| iso_from_unix(ts as u64)),
+        "last_run_ts": job.last_run_ts,
+        "last_status": job.last_status,
+        "repeat_times": job.repeat_times,
+        "repeat_completed": job.repeat_completed,
+        "profile": profile,
+        "is_default_profile": profile == "default",
+    })
+}
+
+fn cron_profiles(
+    state: &DashboardState,
+    requested: Option<&str>,
+) -> ApiResult<Vec<(String, PathBuf)>> {
+    let root = root_of(state);
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("all") | None => Ok(profile_names(&root)
+            .into_iter()
+            .map(|name| {
+                let home = if name == "default" {
+                    root.clone()
+                } else {
+                    root.join("profiles").join(&name)
+                };
+                (name, home)
+            })
+            .collect()),
+        Some(name) => {
+            let home = profile_home(state, Some(name))?;
+            Ok(vec![(name.to_owned(), home)])
+        }
+    }
+}
+
+pub async fn list_cron_jobs(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let profiles = match cron_profiles(&state, query.profile.as_deref().or(Some("all"))) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let mut jobs = Vec::new();
+    for (name, home) in profiles {
+        let db = cron_db_of(&home);
+        if !db.exists() {
+            continue;
+        }
+        if let Ok(store) = hermes_cron::CronStore::open(&db)
+            && let Ok(listed) = store.list_jobs()
+        {
+            jobs.extend(listed.iter().map(|job| job_json(job, &name)));
+        }
+    }
+    Json(json!({ "jobs": jobs })).into_response()
+}
+
+fn find_job_profile(
+    state: &DashboardState,
+    job_id: &str,
+    requested: Option<&str>,
+) -> ApiResult<(String, PathBuf, hermes_cron::CronStore)> {
+    let profiles = cron_profiles(state, requested.or(Some("all")))?;
+    for (name, home) in profiles {
+        let db = cron_db_of(&home);
+        if !db.exists() {
+            continue;
+        }
+        let store = hermes_cron::CronStore::open(&db)
+            .map_err(|e| server_err(format!("open cron.db: {e}")))?;
+        if let Ok(Some(_)) = store.get_job(job_id) {
+            return Ok((name, home, store));
+        }
+    }
+    Err(not_found("no such cron job"))
+}
+
+pub async fn get_cron_job(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    match find_job_profile(&state, &id, query.profile.as_deref()) {
+        Ok((name, _, store)) => match store.get_job(&id) {
+            Ok(Some(job)) => Json(job_json(&job, &name)).into_response(),
+            Ok(None) => not_found("no such cron job"),
+            Err(e) => server_err(format!("get cron job: {e}")),
+        },
+        Err(e) => e,
+    }
+}
+
+pub async fn create_cron_job(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let profile = query.profile.clone().unwrap_or_else(|| "default".into());
+    let home = match profile_home(&state, Some(&profile)) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let _ = std::fs::create_dir_all(&home);
+    let db = cron_db_of(&home);
+    let store = match hermes_cron::CronStore::open(&db) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open cron.db: {e}")),
+    };
+    let schedule_raw = body.get("schedule").cloned().unwrap_or(Value::Null);
+    let schedule = match &schedule_raw {
+        Value::String(expr) => match hermes_cron::Schedule::cron(expr.clone()) {
+            Ok(s) => s,
+            Err(e) => return bad(format!("invalid schedule: {e}")),
+        },
+        Value::Object(map) => {
+            if let Some(minutes) = map.get("minutes").and_then(Value::as_i64) {
+                hermes_cron::Schedule::Interval { minutes }
+            } else if let Some(run_at) = map.get("run_at_ts").and_then(Value::as_i64) {
+                hermes_cron::Schedule::Once { run_at_ts: run_at }
+            } else if let Some(expr) = map.get("expr").and_then(Value::as_str) {
+                match hermes_cron::Schedule::cron(expr.to_owned()) {
+                    Ok(s) => s,
+                    Err(e) => return bad(format!("invalid schedule: {e}")),
+                }
+            } else {
+                return bad("schedule object needs expr, minutes, or run_at_ts");
+            }
+        }
+        _ => return bad("missing schedule"),
+    };
+    let prompt = body
+        .get("prompt")
+        .or_else(|| body.get("payload"))
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if prompt.is_empty() {
+        return bad("missing prompt");
+    }
+    let mut input = hermes_cron::NewJob::prompt(schedule, prompt);
+    input.name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    if let Some(tz) = body.get("tz").and_then(Value::as_str) {
+        input.tz = tz.to_owned();
+    }
+    let now = jiff::ZonedDateTime::now();
+    match store.create_job(&input, &now) {
+        Ok(job) => Json(job_json(&job, &profile)).into_response(),
+        Err(e) => server_err(format!("create cron job: {e}")),
+    }
+}
+
+pub async fn pause_cron_job(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+    pause: bool,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let (name, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+        Ok(found) => found,
+        Err(e) => return e,
+    };
+    let now = jiff::ZonedDateTime::now();
+    let result = if pause {
+        store.pause_job(&id, &now)
+    } else {
+        store.resume_job(&id, &now)
+    };
+    match result {
+        Ok(job) => Json(job_json(&job, &name)).into_response(),
+        Err(e) => server_err(format!("update cron job: {e}")),
+    }
+}
+
+pub async fn delete_cron_job(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let (_, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+        Ok(found) => found,
+        Err(e) => return e,
+    };
+    match store.delete_job(&id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => not_found("no such cron job"),
+        Err(e) => server_err(format!("delete cron job: {e}")),
+    }
+}
+
+// ---- skills ----------------------------------------------------------------
+
+fn skill_roots(state: &DashboardState, home: &Path) -> Vec<hermes_skills::SkillRoot> {
+    use hermes_skills::RootTier;
+    let mut roots = vec![hermes_skills::SkillRoot::new(
+        home.join("skills"),
+        RootTier::Profile,
+    )];
+    let root = root_of(state);
+    if root != home {
+        roots.push(hermes_skills::SkillRoot::new(
+            root.join("skills"),
+            RootTier::Bundled,
+        ));
+    }
+    roots
+}
+
+pub async fn list_skills(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let config = read_config_file(&home).unwrap_or_else(|_| json!({}));
+    let disabled: Vec<String> = config
+        .get("skills")
+        .and_then(|s| s.get("disabled"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let report = match hermes_skills::discover_skills(&skill_roots(&state, &home)) {
+        Ok(r) => r,
+        Err(e) => return server_err(format!("discover skills: {e}")),
+    };
+    let skills: Vec<Value> = report
+        .entries
+        .iter()
+        .map(|entry| {
+            let provenance = match entry.tier {
+                hermes_skills::RootTier::Bundled => "bundled",
+                hermes_skills::RootTier::External => "external",
+                hermes_skills::RootTier::Profile => "agent",
+            };
+            json!({
+                "name": entry.name,
+                "load_name": entry.name,
+                "description": entry.description,
+                "category": entry.category,
+                "path": entry.path.display().to_string(),
+                "enabled": !disabled.contains(&entry.name),
+                "locked": false,
+                "usage": 0,
+                "provenance": provenance,
+            })
+        })
+        .collect();
+    Json(json!({ "skills": skills })).into_response()
+}
+
+pub async fn get_skill_content(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let raw = uri.query().unwrap_or("");
+    let requested = raw
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == "path")
+        .map(|(_, v)| url_decode(v));
+    let Some(requested) = requested else {
+        return bad("missing path");
+    };
+    let candidate = PathBuf::from(&requested);
+    let canonical = match candidate.canonicalize() {
+        Ok(c) => c,
+        Err(_) => return not_found("no such skill file"),
+    };
+    let allowed = skill_roots(&state, &home).iter().any(|root| {
+        root.path
+            .canonicalize()
+            .is_ok_and(|r| canonical.starts_with(r))
+    });
+    if !allowed {
+        return not_found("skill path outside profile skill roots");
+    }
+    match std::fs::read_to_string(&canonical) {
+        Ok(content) => Json(json!({
+            "path": canonical.display().to_string(),
+            "content": content,
+        }))
+        .into_response(),
+        Err(e) => server_err(format!("read skill file: {e}")),
+    }
+}
+
+// ---- system stats ------------------------------------------------------------
+
+fn read_trim(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn parse_kb(lines: &str, key: &str) -> Option<u64> {
+    lines.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?;
+        rest.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+    })
+}
+
+pub async fn get_system_stats(State(state): State<DashboardState>) -> Response {
+    let payload = state.status_payload();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let total_kb = parse_kb(&meminfo, "MemTotal:").unwrap_or(0);
+    let avail_kb = parse_kb(&meminfo, "MemAvailable:").unwrap_or(0);
+    let loadavg: Vec<f64> = read_trim("/proc/loadavg")
+        .split_whitespace()
+        .take(3)
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    let uptime_s: u64 = read_trim("/proc/uptime")
+        .split_whitespace()
+        .next()
+        .and_then(|part| part.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .unwrap_or(payload.uptime_s);
+    let status_text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let rss_bytes = parse_kb(&status_text, "VmRSS:").unwrap_or(0) * 1024;
+    let threads: u64 = status_text
+        .lines()
+        .find_map(|l| l.strip_prefix("Threads:")?.trim().parse().ok())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (disk_total, disk_free) = {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = root_of(&state);
+        let c_path = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap_or_default();
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+        if rc == 0 {
+            let stat = unsafe { stat.assume_init() };
+            (stat.f_blocks * stat.f_frsize, stat.f_bfree * stat.f_frsize)
+        } else {
+            (0, 0)
+        }
+    };
+    #[cfg(not(unix))]
+    let (disk_total, disk_free) = (0u64, 0u64);
+    let disk_used = disk_total.saturating_sub(disk_free);
+    let mem_used = (total_kb * 1024).saturating_sub(avail_kb * 1024);
+    Json(json!({
+        "system": std::env::consts::OS,
+        "release": read_trim("/proc/sys/kernel/osrelease"),
+        "version": "",
+        "platform_label": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        "arch": std::env::consts::ARCH,
+        "hostname": read_trim("/proc/sys/kernel/hostname"),
+        "python_version": "",
+        "python_impl": "Rust",
+        "hermes_version": payload.version,
+        "cpu_count": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+        "load_avg": loadavg,
+        "memory": {
+            "total": total_kb * 1024,
+            "available": avail_kb * 1024,
+            "used": mem_used,
+            "percent": if total_kb > 0 {
+                (mem_used as f64) / ((total_kb * 1024) as f64) * 100.0
+            } else { 0.0 },
+        },
+        "disk": {
+            "total": disk_total,
+            "used": disk_used,
+            "free": disk_free,
+            "percent": if disk_total > 0 {
+                (disk_used as f64) / (disk_total as f64) * 100.0
+            } else { 0.0 },
+        },
+        "uptime_seconds": uptime_s,
+        "process": {
+            "pid": payload.pid,
+            "rss": rss_bytes,
+            "create_time": payload.started_at_unix_s,
+            "num_threads": threads,
+        },
+        "psutil": false,
+    }))
+    .into_response()
+}
+
+// ---- route registration ------------------------------------------------------
+
+async fn pause_job_handler(
+    state: State<DashboardState>,
+    uri: axum::http::Uri,
+    path: AxPath<String>,
+) -> Response {
+    pause_cron_job(state, uri, path, true).await
+}
+
+async fn resume_job_handler(
+    state: State<DashboardState>,
+    uri: axum::http::Uri,
+    path: AxPath<String>,
+) -> Response {
+    pause_cron_job(state, uri, path, false).await
+}
+
+/// All dashboard JSON APIs (merged into the dashboard router; the
+/// SPA fallback handles everything else on that listener).
+pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/api/status", get(get_status))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/profiles", get(list_profiles).post(create_profile))
+        .route(
+            "/api/profiles/active",
+            get(get_active_profile).post(set_active_profile),
+        )
+        .route("/api/config", get(get_config).put(put_config))
+        .route("/api/config/defaults", get(get_config_defaults))
+        .route("/api/config/schema", get(get_config_schema))
+        .route("/api/config/issues", get(get_config_issues))
+        .route("/api/model/info", get(get_model_info))
+        .route("/api/model/options", get(get_model_options))
+        .route("/api/model/set", post(set_model))
+        .route("/api/env", get(get_env).put(put_env).delete(delete_env))
+        .route("/api/env/reveal", post(reveal_env))
+        .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/stats", get(get_session_stats))
+        .route(
+            "/api/sessions/{id}",
+            get(get_session).delete(delete_session),
+        )
+        .route("/api/sessions/{id}/messages", get(get_session_messages))
+        .route("/api/cron/jobs", get(list_cron_jobs).post(create_cron_job))
+        .route(
+            "/api/cron/jobs/{id}",
+            get(get_cron_job).delete(delete_cron_job),
+        )
+        .route("/api/cron/jobs/{id}/pause", post(pause_job_handler))
+        .route("/api/cron/jobs/{id}/resume", post(resume_job_handler))
+        .route("/api/skills", get(list_skills))
+        .route("/api/skills/content", get(get_skill_content))
+        .route("/api/system/stats", get(get_system_stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(home: &Path) -> DashboardState {
+        Arc::new(RuntimeState::new(4242, home.to_path_buf()))
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    fn uri(path: &str) -> axum::http::Uri {
+        path.parse().expect("uri")
+    }
+
+    #[tokio::test]
+    async fn status_has_spa_shape_and_daemon_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let body = body_json(get_status(State(state)).await).await;
+        assert_eq!(body["gateway_running"], true);
+        assert_eq!(body["gateway_pid"], 4242);
+        assert_eq!(body["auth_required"], false);
+        assert!(body["gateway_platforms"].is_object());
+        assert!(body["profiles"].is_array());
+        assert_eq!(body["hermes_home"], dir.path().display().to_string());
+        assert_eq!(body["active_sessions"], 0);
+    }
+
+    #[tokio::test]
+    async fn config_put_then_get_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let put = put_config(
+            State(state.clone()),
+            uri("/api/config"),
+            Json(json!({ "model": { "provider": "openai", "default": "gpt-x" } })),
+        )
+        .await;
+        let put_body = body_json(put).await;
+        assert_eq!(put_body["model"]["default"], "gpt-x");
+        let got = body_json(get_config(State(state.clone()), uri("/api/config")).await).await;
+        assert_eq!(got["model"]["provider"], "openai");
+        let info =
+            body_json(get_model_info(State(state.clone()), uri("/api/model/info")).await).await;
+        assert_eq!(info["model"], "gpt-x");
+        assert_eq!(info["provider"], "openai");
+    }
+
+    #[tokio::test]
+    async fn env_rows_redact_values_and_reveal_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let put = put_env(
+            State(state.clone()),
+            uri("/api/env"),
+            Json(json!({ "key": "OPENAI_API_KEY", "value": "sk-secret-value-123456" })),
+        )
+        .await;
+        let rows = body_json(put).await;
+        assert_eq!(rows["OPENAI_API_KEY"]["is_set"], true);
+        let rendered = rows.to_string();
+        assert!(
+            !rendered.contains("sk-secret-value-123456"),
+            "rows must redact: {rendered}"
+        );
+        let revealed = body_json(
+            reveal_env(
+                State(state.clone()),
+                uri("/api/env/reveal"),
+                Json(json!({ "key": "OPENAI_API_KEY" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(revealed["value"], "sk-secret-value-123456");
+    }
+
+    #[tokio::test]
+    async fn cron_create_list_pause_delete_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let created = body_json(
+            create_cron_job(
+                State(state.clone()),
+                uri("/api/cron/jobs"),
+                Json(json!({
+                    "name": "daily",
+                    "schedule": "0 9 * * *",
+                    "prompt": "say hi",
+                })),
+            )
+            .await,
+        )
+        .await;
+        let id = created["id"].as_str().expect("job id").to_owned();
+        assert_eq!(created["prompt"], "say hi");
+        let listed =
+            body_json(list_cron_jobs(State(state.clone()), uri("/api/cron/jobs")).await).await;
+        assert_eq!(listed["jobs"].as_array().expect("jobs").len(), 1);
+        let paused = body_json(
+            pause_job_handler(
+                State(state.clone()),
+                uri("/api/cron/jobs/x/pause"),
+                AxPath(id.clone()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(paused["state"], "paused");
+        let deleted = body_json(
+            delete_cron_job(State(state.clone()), uri("/api/cron/jobs/x"), AxPath(id)).await,
+        )
+        .await;
+        assert_eq!(deleted["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn sessions_empty_without_db_and_profiles_list_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let sessions =
+            body_json(list_sessions(State(state.clone()), uri("/api/sessions")).await).await;
+        assert_eq!(sessions["total"], 0);
+        assert_eq!(sessions["sessions"].as_array().expect("sessions").len(), 0);
+        let profiles = body_json(list_profiles(State(state.clone())).await).await;
+        let names: Vec<&str> = profiles["profiles"]
+            .as_array()
+            .expect("profiles")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["default"]);
+    }
+}
