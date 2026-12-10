@@ -66,7 +66,11 @@ fn version_exits_zero_before_any_home_or_config_work() {
     let home = tempfile::tempdir().unwrap();
     let out = run(home.path(), &["--version"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).starts_with("hermes "), "got: {}", stdout(&out));
+    assert!(
+        stdout(&out).starts_with("Hermes Agent v"),
+        "got: {}",
+        stdout(&out)
+    );
     // Pre-config: the temp home must still be completely empty.
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 
@@ -74,7 +78,7 @@ fn version_exits_zero_before_any_home_or_config_work() {
     // version scan runs before profile validation/resolution.
     let out = run(home.path(), &["-p", "BAD PROFILE!", "--version"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).starts_with("hermes "));
+    assert!(stdout(&out).starts_with("Hermes Agent v"));
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 
     let out = run(home.path(), &["-V"]);
@@ -191,6 +195,57 @@ fn invalid_profile_is_rejected_before_parse() {
         "got: {}",
         stderr(&out)
     );
+}
+
+#[test]
+fn legacy_list_tools_lists_registered_tools_without_home_work() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["--list-tools"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("read_file"), "got: {text}");
+    assert!(text.contains("terminal"), "got: {text}");
+    // Listing never opens a database or creates the profile home.
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn legacy_positional_and_query_echo_and_conflict_errors() {
+    let home = tempfile::tempdir().unwrap();
+    // Positional prompt words join into one query.
+    let out = run(home.path(), &["hello", "wide", "world"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("echo: hello wide world"));
+    // -q/--query runs the same single turn.
+    let out = run(home.path(), &["-q", "via query"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("echo: via query"));
+    // Both positional and --query is the Python hard error, exit 2.
+    let out = run(home.path(), &["hello", "--query", "world"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("pass the query either positionally or via --query, not both"),
+        "got: {}",
+        stderr(&out)
+    );
+    // Unknown toolsets error before any turn runs.
+    let out = run(
+        home.path(),
+        &["--query", "x", "--enabled-toolsets", "nosuchset"],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("Unknown toolset: nosuchset"));
+}
+
+#[test]
+fn legacy_no_query_prints_help_and_exits_zero() {
+    // A legacy flag without a query mirrors legacy_cli.py:72-75:
+    // help plus the "No query given" line, exit 0, no home work.
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["--verbose"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("No query given"));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 #[test]

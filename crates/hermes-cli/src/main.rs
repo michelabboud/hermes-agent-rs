@@ -46,8 +46,24 @@ use hermes_tools::HermesToolRegistry;
 use reedline::{DefaultPrompt, Reedline, Signal};
 use tokio::sync::mpsc;
 
+#[allow(dead_code)]
+mod legacy_query;
+#[allow(dead_code)]
+mod legacy_tools;
+#[allow(dead_code)]
+mod legacy_trajectories;
+
+use legacy_query::{LegacyClapFields, LegacyRunOptions};
+use legacy_tools::ToolsetFilters;
+use legacy_trajectories::{TrajectoryRecordInput, inputs_from_records};
+
 /// Stable demo session id used by the Wave 1 chat skeleton.
 const DEMO_SESSION_ID: &str = "chat-demo";
+
+/// Repo checkpoint version (`VERSION` at the workspace root), shown
+/// by `--version` in Python's `Hermes Agent v…` format
+/// (`agent/legacy_cli.py:36`).
+const REPO_VERSION: &str = include_str!("../../../VERSION");
 
 /// True when any raw argument is `-V` or `--version` (checked before
 /// profile validation, home resolution, and clap parse).
@@ -83,7 +99,7 @@ fn extract_profile(args: &[String]) -> Option<String> {
 #[command(
     name = "hermes-agent",
     disable_version_flag = true,
-    about = "Hermes Agent (Rust port, Wave 1 skeleton)"
+    about = "Hermes Agent (Rust port)"
 )]
 struct Cli {
     /// Hermes profile to run under. Pre-scanned from raw argv before
@@ -104,6 +120,101 @@ struct Cli {
         help = "Run a single chat turn with PROMPT and exit (alias: --message)"
     )]
     oneshot: Option<String>,
+    /// Query to run (same as --query). Legacy `hermes-agent` runner
+    /// parity (`agent/legacy_cli.py:37`); a leading token matching a
+    /// subcommand name still selects that subcommand in this merged
+    /// binary.
+    #[arg(value_name = "PROMPT", num_args = 0.., help = "query to run (same as --query)")]
+    prompt: Vec<String>,
+    /// Natural-language query to run (legacy runner, `legacy_cli.py:38`).
+    #[arg(
+        short = 'q',
+        long = "query",
+        value_name = "QUERY",
+        help = "natural-language query to run"
+    )]
+    query: Option<String>,
+    /// Model id, provider/model form (legacy runner, `legacy_cli.py:39`).
+    #[arg(
+        long = "model",
+        value_name = "MODEL",
+        help = "model id (provider/model)"
+    )]
+    model: Option<String>,
+    /// API key for the model endpoint (legacy runner, `legacy_cli.py:40`).
+    #[arg(
+        long = "api-key",
+        alias = "api_key",
+        value_name = "API_KEY",
+        help = "API key for the model endpoint"
+    )]
+    api_key: Option<String>,
+    /// Model API base URL (legacy runner, `legacy_cli.py:41`).
+    #[arg(
+        long = "base-url",
+        alias = "base_url",
+        value_name = "BASE_URL",
+        help = "model API base URL"
+    )]
+    base_url: Option<String>,
+    /// Maximum API call iterations (legacy runner, `legacy_cli.py:42-43`).
+    #[arg(
+        long = "max-turns",
+        alias = "max_turns",
+        value_name = "MAX_TURNS",
+        default_value_t = 10,
+        help = "maximum API call iterations (default: 10)"
+    )]
+    max_turns: u64,
+    /// Comma-separated toolsets to enable (legacy runner, `legacy_cli.py:44-45`).
+    #[arg(
+        long = "enabled-toolsets",
+        alias = "enabled_toolsets",
+        value_name = "ENABLED_TOOLSETS",
+        help = "comma-separated toolsets to enable"
+    )]
+    enabled_toolsets: Option<String>,
+    /// Comma-separated toolsets to disable (legacy runner, `legacy_cli.py:46-47`).
+    #[arg(
+        long = "disabled-toolsets",
+        alias = "disabled_toolsets",
+        value_name = "DISABLED_TOOLSETS",
+        help = "comma-separated toolsets to disable"
+    )]
+    disabled_toolsets: Option<String>,
+    /// List available tools and exit (legacy runner, `legacy_cli.py:48-49`).
+    #[arg(
+        long = "list-tools",
+        alias = "list_tools",
+        help = "list available tools and exit"
+    )]
+    list_tools: bool,
+    /// Append the conversation to trajectory JSONL files (legacy runner, `legacy_cli.py:50-51`).
+    #[arg(
+        long = "save-trajectories",
+        alias = "save_trajectories",
+        help = "append the conversation to trajectory JSONL files"
+    )]
+    save_trajectories: bool,
+    /// Save one trajectory sample to a UUID-named file (legacy runner, `legacy_cli.py:52-53`).
+    #[arg(
+        long = "save-sample",
+        alias = "save_sample",
+        help = "save one trajectory sample to a UUID-named file"
+    )]
+    save_sample: bool,
+    /// Verbose logging (legacy runner, `legacy_cli.py:54`).
+    #[arg(long = "verbose", help = "verbose logging")]
+    verbose: bool,
+    /// Characters shown in tool-call log previews (legacy runner, `legacy_cli.py:55-56`).
+    #[arg(
+        long = "log-prefix-chars",
+        alias = "log_prefix_chars",
+        value_name = "LOG_PREFIX_CHARS",
+        default_value_t = 20,
+        help = "characters shown in tool-call log previews (default: 20)"
+    )]
+    log_prefix_chars: usize,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -339,17 +450,31 @@ async fn seed_system_once(ctx: &ChatContext, session_id: &SessionId) -> Result<(
 }
 
 async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, String> {
-    let session_id = SessionId::new(DEMO_SESSION_ID);
-    seed_system_once(ctx, &session_id).await?;
     let model = std::env::var("HERMES_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned());
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
-    let agent = Agent::new(
+    run_turn_with(
+        ctx,
+        user_text,
         make_transport(&model),
-        ctx.store.clone(),
         registry,
         AgentConfig::new(model),
-    );
+    )
+    .await
+}
+
+/// One turn with caller-built transport/registry/config (chat path
+/// defaults above; the legacy runner path applies flag overrides).
+async fn run_turn_with(
+    ctx: &ChatContext,
+    user_text: &str,
+    transport: Arc<dyn Transport>,
+    registry: Arc<HermesToolRegistry>,
+    agent_cfg: AgentConfig,
+) -> Result<String, String> {
+    let session_id = SessionId::new(DEMO_SESSION_ID);
+    seed_system_once(ctx, &session_id).await?;
+    let agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
     let result = agent
         .run_conversation(&session_id, user_text)
         .await
@@ -455,6 +580,274 @@ fn dashboard_url_hint() -> String {
     }
 }
 
+/// Legacy-runner request extracted from the top-level clap fields
+/// (only built when no subcommand and no `--oneshot` were given).
+struct LegacyRequest {
+    fields: LegacyClapFields,
+    enabled_toolsets: Option<String>,
+    disabled_toolsets: Option<String>,
+    list_tools: bool,
+    save_trajectories: bool,
+    save_sample: bool,
+}
+
+/// Probe registry with every tool group the CLI can register, used
+/// for `--list-tools` and toolset selection (each `register_*` adds
+/// exactly one tool: read_file, write_file, patch, search_files,
+/// terminal).
+fn legacy_probe_registry() -> Result<HermesToolRegistry, String> {
+    let registry = HermesToolRegistry::new();
+    registry.register_file_read().map_err(|e| e.to_string())?;
+    registry.register_file_write().map_err(|e| e.to_string())?;
+    registry.register_file_patch().map_err(|e| e.to_string())?;
+    registry
+        .register_search_files()
+        .map_err(|e| e.to_string())?;
+    registry.register_terminal().map_err(|e| e.to_string())?;
+    Ok(registry)
+}
+
+/// Run registry gated by toolset selection: a group registers only
+/// when its tool survived `--enabled-toolsets`/`--disabled-toolsets`.
+fn legacy_run_registry(selected: &[String]) -> Result<HermesToolRegistry, String> {
+    let has = |name: &str| selected.iter().any(|tool| tool == name);
+    let registry = HermesToolRegistry::new();
+    if has("read_file") {
+        registry.register_file_read().map_err(|e| e.to_string())?;
+    }
+    if has("write_file") {
+        registry.register_file_write().map_err(|e| e.to_string())?;
+    }
+    if has("patch") {
+        registry.register_file_patch().map_err(|e| e.to_string())?;
+    }
+    if has("search_files") {
+        registry
+            .register_search_files()
+            .map_err(|e| e.to_string())?;
+    }
+    if has("terminal") {
+        registry.register_terminal().map_err(|e| e.to_string())?;
+    }
+    Ok(registry)
+}
+
+/// Legacy transport: env config first, then the flag overrides
+/// (`--api-key`/`--base-url`/`--model`). A real OpenAI-chat
+/// transport is used when a key exists after overrides or a base
+/// URL was forced; otherwise the offline echo transport answers,
+/// matching the chat path.
+fn legacy_transport(
+    opts: &LegacyRunOptions,
+    providers: &hermes_providers::ProviderRegistry,
+) -> Arc<dyn Transport> {
+    let env_key = std::env::var("OPENAI_API_KEY")
+        .or_else(|_| std::env::var("HERMES_LLM_API_KEY"))
+        .ok()
+        .filter(|key| !key.is_empty());
+    let env_base = std::env::var("HERMES_LLM_BASE_URL")
+        .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
+    let env_model = std::env::var("HERMES_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned());
+    let mut cfg = OpenAiChatConfig::new(
+        env_base,
+        env_key.map(secrecy::SecretString::from),
+        Some(env_model),
+    );
+    opts.apply_to_transport_config(&mut cfg, providers);
+    if cfg.api_key.is_some() || opts.base_url.is_some() {
+        Arc::new(OpenAiChatTransport::new(cfg))
+    } else {
+        Arc::new(EchoTransport)
+    }
+}
+
+/// Legacy single-query runner (`agent/legacy_cli.py` parity): no
+/// subcommand, optional positional prompt or `--query`, one turn,
+/// exit. `--list-tools` prints the listing and exits 0; no query
+/// prints help and exits 0 without touching any database.
+async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
+    use clap::CommandFactory;
+
+    let opts = match LegacyRunOptions::from_clap_fields(request.fields) {
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let filters = ToolsetFilters::from_raw(
+        request.enabled_toolsets.as_deref(),
+        request.disabled_toolsets.as_deref(),
+    );
+    if request.list_tools {
+        let probe = match legacy_probe_registry() {
+            Ok(registry) => registry,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match legacy_tools::list_tools_text(
+            &probe,
+            filters.enabled.as_deref(),
+            filters.disabled.as_deref(),
+        )
+        .await
+        {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let Some(prompt) = opts.effective_prompt() else {
+        let _ = Cli::command().print_help();
+        println!(
+            "\nNo query given: pass one with --query (or run `hermes` for the interactive CLI)."
+        );
+        return ExitCode::SUCCESS;
+    };
+
+    let resolver = HomeResolver::<ProcessEnv>::process();
+    let ctx = match build_chat_context(&resolver, profile) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Ok(logs_dir) = resolver.logs_dir(profile)
+        && let Err(e) = opts.init_tracing_for(&logs_dir, profile)
+    {
+        eprintln!("warning: logging setup failed: {e}");
+    }
+    // No bundled provider profiles are loaded by this binary yet, so
+    // the registry is empty: known `provider/model` prefixes are kept
+    // whole instead of stripped (safe fallback, module contract step 6).
+    let providers = hermes_providers::ProviderRegistry::new();
+
+    let probe = match legacy_probe_registry() {
+        Ok(registry) => registry,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let selected = match legacy_tools::selected_tool_names(
+        &probe,
+        filters.enabled.as_deref(),
+        filters.disabled.as_deref(),
+    ) {
+        Ok(names) => names,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let registry = match legacy_run_registry(&selected) {
+        Ok(registry) => Arc::new(registry),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let transport = legacy_transport(&opts, &providers);
+    let mut agent_cfg = AgentConfig::new(
+        std::env::var("HERMES_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned()),
+    );
+    opts.apply_to_agent_config(&mut agent_cfg, &providers);
+    let model_name = agent_cfg.model.clone();
+
+    let outcome = run_turn_with(&ctx, &prompt, transport, registry.clone(), agent_cfg).await;
+    let (completed, exit) = match &outcome {
+        Ok(text) => {
+            println!("{text}");
+            (true, ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            (false, ExitCode::FAILURE)
+        }
+    };
+
+    if request.save_trajectories || request.save_sample {
+        save_legacy_trajectories(
+            &ctx,
+            &model_name,
+            &prompt,
+            completed,
+            &registry,
+            request.save_trajectories,
+            request.save_sample,
+        )
+        .await;
+    }
+    exit
+}
+
+/// Trajectory persistence after a legacy turn (Python writers write
+/// bare filenames in the current directory; failures warn and never
+/// fail the run). Append records carry no `query` field; sample
+/// records do. NOTE: Python redacts entries via
+/// `redact_trajectory_value` before writing; no equivalent redactor
+/// exists in this binary's dependency graph yet, so records are
+/// written unredacted (tracked gap, samples stay in the CWD).
+async fn save_legacy_trajectories(
+    ctx: &ChatContext,
+    model: &str,
+    prompt: &str,
+    completed: bool,
+    registry: &Arc<HermesToolRegistry>,
+    append: bool,
+    sample: bool,
+) {
+    let session_id = SessionId::new(DEMO_SESSION_ID);
+    let records = match ctx.store.load_messages(&session_id).await {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!("warning: trajectory save skipped: {e}");
+            return;
+        }
+    };
+    let messages = inputs_from_records(&records);
+    let tools_blob = serde_json::to_string(&registry.definitions()).unwrap_or_default();
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if append {
+        let input = TrajectoryRecordInput {
+            model: model.to_owned(),
+            completed,
+            user_query: prompt.to_owned(),
+            timestamp_iso: None,
+            tools_blob: tools_blob.clone(),
+            include_query: false,
+            messages: messages.clone(),
+        };
+        let record = legacy_trajectories::trajectory_record_json(&input);
+        if let Err(e) = legacy_trajectories::append_trajectories(&dir, &[record]) {
+            eprintln!("warning: trajectory append failed: {e}");
+        }
+    }
+    if sample && completed {
+        let input = TrajectoryRecordInput {
+            model: model.to_owned(),
+            completed,
+            user_query: prompt.to_owned(),
+            timestamp_iso: None,
+            tools_blob,
+            include_query: true,
+            messages,
+        };
+        let record = legacy_trajectories::trajectory_record_json(&input);
+        if let Err(e) = legacy_trajectories::save_sample(&dir, &record) {
+            eprintln!("warning: trajectory sample failed: {e}");
+        }
+    }
+}
+
 fn run_stub(name: &str, wave: &str) -> ExitCode {
     println!("hermes {name}: not implemented yet ({wave})");
     ExitCode::SUCCESS
@@ -468,7 +861,7 @@ async fn main() -> ExitCode {
     // 1. Version first: exits 0 before profile validation, home
     //    resolution, or any config load.
     if wants_version(raw) {
-        println!("hermes {}", env!("CARGO_PKG_VERSION"));
+        println!("Hermes Agent v{}", REPO_VERSION.trim());
         return ExitCode::SUCCESS;
     }
 
@@ -492,6 +885,43 @@ async fn main() -> ExitCode {
     if let Err(e) = validate_profile_name(&profile) {
         eprintln!("error: {e}");
         return ExitCode::from(2);
+    }
+
+    // Legacy single-query runner: no subcommand, no --oneshot, and at
+    // least one legacy flag or positional prompt word (`agent/legacy_cli.py`).
+    // Bare invocation keeps the chat default below (full-CLI parity).
+    let legacy_requested = cli.command.is_none()
+        && cli.oneshot.is_none()
+        && (!cli.prompt.is_empty()
+            || cli.query.is_some()
+            || cli.list_tools
+            || cli.model.is_some()
+            || cli.api_key.is_some()
+            || cli.base_url.is_some()
+            || cli.enabled_toolsets.is_some()
+            || cli.disabled_toolsets.is_some()
+            || cli.save_trajectories
+            || cli.save_sample
+            || cli.verbose);
+    if legacy_requested {
+        let request = LegacyRequest {
+            fields: LegacyClapFields {
+                prompt: cli.prompt.clone(),
+                query: cli.query.clone(),
+                model: cli.model.clone(),
+                api_key: cli.api_key.clone(),
+                base_url: cli.base_url.clone(),
+                max_turns: cli.max_turns,
+                verbose: cli.verbose,
+                log_prefix_chars: cli.log_prefix_chars,
+            },
+            enabled_toolsets: cli.enabled_toolsets.clone(),
+            disabled_toolsets: cli.disabled_toolsets.clone(),
+            list_tools: cli.list_tools,
+            save_trajectories: cli.save_trajectories,
+            save_sample: cli.save_sample,
+        };
+        return run_legacy(&profile, request).await;
     }
 
     // No subcommand means chat; a top-level --oneshot implies chat too.

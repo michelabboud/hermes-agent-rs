@@ -24,6 +24,9 @@ hermes-tools = { path = "../hermes-tools" }
 hermes-daemon = { path = "../hermes-daemon" }
 hermes-tui-gateway = { path = "../hermes-tui-gateway" }
 hermes-acp = { path = "../hermes-acp" }
+hermes-providers = { path = "../hermes-providers" }
+hermes-observe = { path = "../hermes-observe" }
+secrecy = "=0.10.3"
 serde_json = "1.0.157"
 async-trait = "0.1.92"
 
