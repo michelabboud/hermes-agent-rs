@@ -57,3 +57,13 @@ perf guards (see docs/13). Host disk pressure forced two
 `cargo clean` cycles; worktree targets were deleted per package.
 
 Version: **0.7.0** (`checkpoint/0.7.0`).
+
+## Post-0.7.0 flake fix (0.7.1)
+
+Two lock-release tests (hermes-pm `lock`, hermes-daemon `pid_lock`)
+flaked under parallel load: `flock` locks live on the open file
+description, and a child forked by a parallel test transiently
+inherits the lock fd, so the probe legitimately sees the lock held
+for milliseconds after the holder closes its fd. Both tests now poll
+with a 2s bounded deadline. Verified: hermes-pm lib suite 6/6 green,
+full workspace (`--no-fail-fast`) 1532 green twice on this tree.
