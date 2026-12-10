@@ -1,0 +1,8 @@
+[package]
+name = "hermes-home"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+thiserror = "2.0.21"

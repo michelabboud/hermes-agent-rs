@@ -1,0 +1,15 @@
+[package]
+name = "hermes-secrets"
+version = "0.1.0"
+edition = "2024"
+description = "Fail-closed profile-scoped secret resolution for the Hermes Rust port (Wave 0)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# NOTE: secrecy 0.10.3 has no `zeroize` feature (zeroize is a mandatory
+# dep there, always on); the explicit zeroize dep below scrubs our own
+# intermediate Strings.
+secrecy = "0.10.3"
+zeroize = "1.9.2"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "macros"] }

@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hermes-yaml",
+    "crates/hermes-home",
+    "crates/hermes-session-rules",
+    "crates/hermes-secrets",
+    "crates/hermes-config",
+    "crates/hermes-contracts",
+    "crates/hermes-store",
+]

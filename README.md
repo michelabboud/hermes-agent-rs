@@ -39,7 +39,7 @@ Upstream Hermes Agent remains under its own MIT License (copyright Nous Research
 |---|---|
 | Research: workflow catalogue, building blocks, 40 slice reports | Done |
 | Crate selection: latest-stable matrix, 13 selection reports | Done |
-| Wave 0: foundations (`hermes-home`, `hermes-config`, `hermes-secrets`, `hermes-store` contracts) | In progress |
+| Wave 0: foundations (`hermes-home`, `hermes-config`, `hermes-secrets`, `hermes-store` contracts) | Done (`checkpoint/0.2.0`, 86 tests green) |
 | Wave 1: vertical slice (store impl, OpenAI transport, agent loop, one tool, CLI REPL) | Planned |
 | Wave 2: core breadth (providers, recovery, tools, security, context, skills, cron, delegation) | Planned |
 | Wave 3: gateway and surfaces (platform adapters, tui-gateway, ACP, daemon/dashboard) | Planned |
