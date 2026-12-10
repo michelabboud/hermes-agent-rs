@@ -52,6 +52,7 @@ mod legacy_query;
 mod legacy_tools;
 #[allow(dead_code)]
 mod legacy_trajectories;
+mod tui;
 
 use legacy_query::{LegacyClapFields, LegacyRunOptions};
 use legacy_tools::ToolsetFilters;
@@ -230,6 +231,8 @@ enum Command {
     Dashboard,
     /// TUI gateway websocket server (PORT_TUI_WS)
     TuiGateway,
+    /// Full-screen terminal chat TUI
+    Tui,
     /// Agent Client Protocol stdio server
     Acp(AcpArgs),
     /// Cron job management
@@ -973,6 +976,24 @@ async fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("hermes-agent tui-gateway failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Tui => {
+            let resolver = HomeResolver::<ProcessEnv>::process();
+            let ctx = match build_chat_context(&resolver, &profile) {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match tui::run(&ctx).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(tui::RunError::NotTty) => ExitCode::from(2),
+                Err(tui::RunError::Failed(e)) => {
+                    eprintln!("error: {e}");
                     ExitCode::FAILURE
                 }
             }
