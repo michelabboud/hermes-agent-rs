@@ -86,13 +86,32 @@ pub(crate) fn env_or_troll(key: &str) -> Option<String> {
     troll_env_map().and_then(|map| map.get(key)).cloned()
 }
 
+/// Run `troll env hermes-agent-rs`: via `PATH` first, then the
+/// standard Cargo install location, so a bare launch with a minimal
+/// `PATH` (no `~/.cargo/bin`) still finds the lease.
+fn troll_env_output() -> Option<std::process::Output> {
+    let args = ["env", "hermes-agent-rs"];
+    match std::process::Command::new("troll").args(args).output() {
+        Ok(output) => Some(output),
+        Err(_) => {
+            let home = std::env::var_os("HOME")?;
+            std::process::Command::new(
+                std::path::Path::new(&home)
+                    .join(".cargo")
+                    .join("bin")
+                    .join("troll"),
+            )
+            .args(args)
+            .output()
+            .ok()
+        }
+    }
+}
+
 fn troll_env_map() -> Option<&'static HashMap<String, String>> {
     static MAP: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let output = std::process::Command::new("troll")
-            .args(["env", "hermes-agent-rs"])
-            .output()
-            .ok()?;
+        let output = troll_env_output()?;
         if !output.status.success() {
             return None;
         }

@@ -110,12 +110,10 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
 
     let binds = BindConfig::from_env()?;
     // Loud at startup, not on first chat connect: without a valid
-    // tui upstream the dashboard chat socket can only 503.
-    if let Some(warning) = tui_ws_startup_warning(
-        std::env::var(crate::dashboard_api_chat::PORT_TUI_WS_ENV)
-            .ok()
-            .as_deref(),
-    ) {
+    // tui upstream the dashboard chat socket can only 503. The
+    // lease default counts (same resolution as the chat socket).
+    let tui_ws_raw = crate::config::env_or_troll(crate::dashboard_api_chat::PORT_TUI_WS_ENV);
+    if let Some(warning) = tui_ws_startup_warning(tui_ws_raw.as_deref()) {
         eprintln!("{warning}");
     }
     let state = Arc::new(RuntimeState::new(std::process::id(), home.clone()));

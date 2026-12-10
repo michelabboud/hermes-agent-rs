@@ -64,10 +64,26 @@ fn troll_tui_ws_port() -> Option<String> {
     static VALUE: OnceLock<Option<String>> = OnceLock::new();
     VALUE
         .get_or_init(|| {
-            let output = std::process::Command::new("troll")
+            // PATH first, then the standard Cargo install location,
+            // so a bare launch with a minimal PATH still finds it.
+            let output = match std::process::Command::new("troll")
                 .args(["env", "hermes-agent-rs"])
                 .output()
-                .ok()?;
+            {
+                Ok(output) => output,
+                Err(_) => {
+                    let home = std::env::var_os("HOME")?;
+                    std::process::Command::new(
+                        std::path::Path::new(&home)
+                            .join(".cargo")
+                            .join("bin")
+                            .join("troll"),
+                    )
+                    .args(["env", "hermes-agent-rs"])
+                    .output()
+                    .ok()?
+                }
+            };
             if !output.status.success() {
                 return None;
             }

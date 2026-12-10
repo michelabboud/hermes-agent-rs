@@ -26,7 +26,7 @@
 //! lands with the Wave 2 context assembler.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -364,29 +364,32 @@ fn format_date_string(days: i64) -> String {
     )
 }
 
-/// Everything one chat turn needs, resolved once per invocation.
-struct ChatContext {
-    profile_name: String,
+/// Effective Rust-owned paths for one profile under the defaults
+/// rule: an explicitly chosen or Rust-owned root is used as-is,
+/// while the default resolution onto `~/.hermes` (the Python live
+/// home, whose `state.db` this port must never open) falls back to
+/// the sibling `~/.hermes-rs` root — the same degradation on every
+/// command (chat, doctor, gateway, dashboard, update), so bare
+/// `hermes …` with no environment set just works on a Python
+/// machine. `python_root` is set exactly when the fallback applied.
+struct EffectivePaths {
+    root: PathBuf,
     profile_home: PathBuf,
-    store: Arc<StoreHolder>,
+    config: PathBuf,
+    state_db: PathBuf,
+    python_root: Option<PathBuf>,
 }
 
-fn build_chat_context(
-    resolver: &HomeResolver<ProcessEnv>,
+fn effective_profile_paths<E: hermes_home::EnvSource>(
+    resolver: &HomeResolver<E>,
     profile: &str,
-) -> Result<ChatContext, String> {
-    let profile_home = resolver
-        .ensure_profile_home(profile)
-        .map_err(|e| e.to_string())?;
+) -> Result<EffectivePaths, String> {
+    let root = resolver.hermes_root().map_err(|e| e.to_string())?;
+    let profile_home = resolver.profile_home(profile).map_err(|e| e.to_string())?;
     let db_path = resolver
         .profile_state_db(profile)
         .map_err(|e| e.to_string())?;
-    // Default-profile home resolution lands on ~/.hermes, the Python
-    // install home, whose state.db the store rightly refuses to open.
-    // Degrade gracefully: keep Rust data in the sibling ~/.hermes-rs
-    // root instead of failing bare `hermes` on a Python machine.
     if is_python_live_shape(&db_path) {
-        let root = resolver.hermes_root().map_err(|e| e.to_string())?;
         let Some(account_home) = root.parent() else {
             return Err(format!(
                 "refusing to open Python live database at {} \
@@ -400,27 +403,64 @@ fn build_chat_context(
         } else {
             fallback_root.join("profiles").join(profile)
         };
-        std::fs::create_dir_all(&fallback_home).map_err(|e| e.to_string())?;
-        let fallback_db = fallback_home.join("state.db");
-        eprintln!(
-            "note: {} is the Python live home; using {} for Rust data \
-             (set HERMES_HOME to choose a different root)",
-            root.display(),
-            fallback_root.display()
-        );
-        let store = StoreHolder::open_own_db(&fallback_db).map_err(|e| e.to_string())?;
-        load_profile_dotenv(&fallback_home);
-        return Ok(ChatContext {
-            profile_name: profile.to_owned(),
+        return Ok(EffectivePaths {
+            config: fallback_home.join("config.yaml"),
+            state_db: fallback_home.join("state.db"),
+            root: fallback_root,
             profile_home: fallback_home,
-            store: Arc::new(store),
+            python_root: Some(root),
         });
     }
-    let store = StoreHolder::open_own_db(&db_path).map_err(|e| e.to_string())?;
-    load_profile_dotenv(&profile_home);
+    let config = resolver.config_path(profile).map_err(|e| e.to_string())?;
+    Ok(EffectivePaths {
+        root,
+        profile_home,
+        config,
+        state_db: db_path,
+        python_root: None,
+    })
+}
+
+/// The one fallback notice every bare command prints when the
+/// Python-live default home is diverted to `~/.hermes-rs`.
+fn note_python_live_fallback(python_root: &Path, effective_root: &Path) {
+    eprintln!(
+        "note: {} is the Python live home; using {} for Rust data \
+         (set HERMES_HOME to choose a different root)",
+        python_root.display(),
+        effective_root.display()
+    );
+}
+
+/// Everything one chat turn needs, resolved once per invocation.
+struct ChatContext {
+    profile_name: String,
+    profile_home: PathBuf,
+    store: Arc<StoreHolder>,
+}
+
+fn build_chat_context(
+    resolver: &HomeResolver<ProcessEnv>,
+    profile: &str,
+) -> Result<ChatContext, String> {
+    // Default-profile home resolution lands on ~/.hermes, the Python
+    // install home, whose state.db the store rightly refuses to open.
+    // Degrade gracefully: keep Rust data in the sibling ~/.hermes-rs
+    // root instead of failing bare `hermes` on a Python machine.
+    let paths = effective_profile_paths(resolver, profile)?;
+    if let Some(python_root) = &paths.python_root {
+        std::fs::create_dir_all(&paths.profile_home).map_err(|e| e.to_string())?;
+        note_python_live_fallback(python_root, &paths.root);
+    } else {
+        resolver
+            .ensure_profile_home(profile)
+            .map_err(|e| e.to_string())?;
+    }
+    let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
+    load_profile_dotenv(&paths.profile_home);
     Ok(ChatContext {
         profile_name: profile.to_owned(),
-        profile_home,
+        profile_home: paths.profile_home,
         store: Arc::new(store),
     })
 }
@@ -643,6 +683,12 @@ fn produce_lines(tx: mpsc::Sender<String>) {
 }
 
 async fn run_repl(ctx: &ChatContext) -> Result<(), String> {
+    if std::io::stdin().is_terminal() {
+        println!(
+            "hermes-agent — profile {} ready; type a message, /exit or Ctrl-D to quit",
+            ctx.profile_name
+        );
+    }
     let (tx, mut rx) = mpsc::channel::<String>(32);
     let producer = tokio::task::spawn_blocking(move || produce_lines(tx));
     while let Some(line) = rx.recv().await {
@@ -659,21 +705,21 @@ async fn run_repl(ctx: &ChatContext) -> Result<(), String> {
     Ok(())
 }
 
-/// Read-only doctor: resolve and print the selected profile's paths.
-/// Creates nothing and opens no database (paths are printed, not used).
+/// Read-only doctor: resolve and print the selected profile's
+/// effective Rust paths (the same defaults every other command
+/// uses, Python-live fallback included). Creates nothing and opens
+/// no database (paths are printed, not used).
 fn run_doctor(profile: &str) -> Result<(), String> {
     let resolver = HomeResolver::<ProcessEnv>::process();
-    let root = resolver.hermes_root().map_err(|e| e.to_string())?;
-    let home = resolver.profile_home(profile).map_err(|e| e.to_string())?;
-    let config = resolver.config_path(profile).map_err(|e| e.to_string())?;
-    let state_db = resolver
-        .profile_state_db(profile)
-        .map_err(|e| e.to_string())?;
+    let paths = effective_profile_paths(&resolver, profile)?;
+    if let Some(python_root) = &paths.python_root {
+        note_python_live_fallback(python_root, &paths.root);
+    }
     println!("profile: {profile}");
-    println!("hermes_root: {}", root.display());
-    println!("profile_home: {}", home.display());
-    println!("config: {}", config.display());
-    println!("state_db: {}", state_db.display());
+    println!("hermes_root: {}", paths.root.display());
+    println!("profile_home: {}", paths.profile_home.display());
+    println!("config: {}", paths.config.display());
+    println!("state_db: {}", paths.state_db.display());
     Ok(())
 }
 
@@ -682,6 +728,27 @@ fn run_doctor(profile: &str) -> Result<(), String> {
 /// hardcoded). Without it the daemon binds an ephemeral loopback
 /// port unknown until bind time, so no hint is printed here; the
 /// serve startup line reports the actual bound URL instead.
+/// Point the daemon's own home resolution at the effective Rust
+/// root before serving: when the bare default resolution lands on
+/// the Python-live `~/.hermes`, divert to the sibling `~/.hermes-rs`
+/// (same note as chat) via `HERMES_HOME` for this process. An
+/// explicitly chosen Rust-owned root is left untouched.
+fn apply_rust_home_defaults(profile: &str) {
+    let resolver = HomeResolver::<ProcessEnv>::process();
+    match effective_profile_paths(&resolver, profile) {
+        Ok(paths) if paths.python_root.is_some() => {
+            if let Some(python_root) = &paths.python_root {
+                note_python_live_fallback(python_root, &paths.root);
+            }
+            // SAFETY: runs once on the dispatch thread before the
+            // gateway spawns any task that reads the environment.
+            unsafe { std::env::set_var("HERMES_HOME", &paths.root) };
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("warning: home resolution failed: {e}"),
+    }
+}
+
 fn dashboard_url_hint() -> Option<String> {
     let raw = std::env::var("PORT_DASHBOARD").ok()?;
     let port: u16 = raw.trim().parse().ok()?;
@@ -1074,11 +1141,15 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Gateway => hermes_daemon::run_gateway().await,
+        Command::Gateway => {
+            apply_rust_home_defaults(&profile);
+            hermes_daemon::run_gateway().await
+        }
         Command::Dashboard => {
             if let Some(url) = dashboard_url_hint() {
                 println!("Hermes dashboard: {url}");
             }
+            apply_rust_home_defaults(&profile);
             hermes_daemon::run_gateway().await
         }
         Command::TuiGateway => {
@@ -1333,35 +1404,14 @@ fn run_update_apply(profile: &str, force: bool, background: bool) -> ExitCode {
     use hermes_update::selfupdate::{self, ApplyPlan, LiveCommandRunner};
 
     let resolver = HomeResolver::<ProcessEnv>::process();
-    let home = match resolver.profile_home(profile) {
-        Ok(home) => home,
+    // Keep update state out of the Python-live root (same effective
+    // paths as every other command): ~/.hermes -> ~/.hermes-rs.
+    let home = match effective_profile_paths(&resolver, profile) {
+        Ok(paths) => paths.profile_home,
         Err(e) => {
             eprintln!("hermes-agent update: {e}");
             return ExitCode::FAILURE;
         }
-    };
-    // Keep update state out of the Python-live root (same fallback
-    // as build_chat_context): ~/.hermes -> sibling ~/.hermes-rs.
-    let home = match resolver.hermes_root() {
-        Ok(root)
-            if root
-                .file_name()
-                .map(|name| name == ".hermes")
-                .unwrap_or(false) =>
-        {
-            match root.parent() {
-                Some(account_home) => {
-                    let fallback_root = account_home.join(".hermes-rs");
-                    if profile == "default" {
-                        fallback_root
-                    } else {
-                        fallback_root.join("profiles").join(profile)
-                    }
-                }
-                None => home,
-            }
-        }
-        _ => home,
     };
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -1821,5 +1871,74 @@ mod tests {
     fn format_date_string_matches_python_shape() {
         assert_eq!(format_date_string(0), "Thursday, January 01, 1970");
         assert_eq!(format_date_string(19_782), "Thursday, February 29, 2024");
+    }
+
+    struct FakeEnv {
+        home: PathBuf,
+        hermes_home: Option<String>,
+    }
+
+    impl hermes_home::EnvSource for FakeEnv {
+        fn var(&self, key: &str) -> Option<String> {
+            (key == "HERMES_HOME")
+                .then(|| self.hermes_home.clone())
+                .flatten()
+        }
+        fn home_dir(&self) -> Option<PathBuf> {
+            Some(self.home.clone())
+        }
+    }
+
+    #[test]
+    fn effective_paths_fall_back_from_python_live_default_home() {
+        // Bare defaults: no HERMES_HOME, account home /home/tester —
+        // resolution lands on the Python-live home and diverts to
+        // the sibling Rust root.
+        let resolver = HomeResolver::new(FakeEnv {
+            home: PathBuf::from("/home/tester"),
+            hermes_home: None,
+        });
+        let paths = effective_profile_paths(&resolver, "default").expect("paths");
+        assert_eq!(
+            paths.python_root.as_deref(),
+            Some(Path::new("/home/tester/.hermes"))
+        );
+        assert_eq!(paths.root, PathBuf::from("/home/tester/.hermes-rs"));
+        assert_eq!(
+            paths.state_db,
+            PathBuf::from("/home/tester/.hermes-rs/state.db")
+        );
+        assert_eq!(
+            paths.config,
+            PathBuf::from("/home/tester/.hermes-rs/config.yaml")
+        );
+    }
+
+    #[test]
+    fn effective_paths_respect_explicit_rust_home_and_named_profiles() {
+        // An explicit Rust-owned HERMES_HOME is used as-is.
+        let resolver = HomeResolver::new(FakeEnv {
+            home: PathBuf::from("/home/tester"),
+            hermes_home: Some("/srv/rust-hermes".to_owned()),
+        });
+        let paths = effective_profile_paths(&resolver, "default").expect("paths");
+        assert!(paths.python_root.is_none());
+        assert_eq!(paths.root, PathBuf::from("/srv/rust-hermes"));
+        let worker = effective_profile_paths(&resolver, "worker").expect("worker paths");
+        assert!(worker.python_root.is_none());
+        assert_eq!(
+            worker.profile_home,
+            PathBuf::from("/srv/rust-hermes/profiles/worker")
+        );
+
+        // Explicitly pointing HERMES_HOME at the Python-live home
+        // still diverts (the store must never open that DB).
+        let resolver = HomeResolver::new(FakeEnv {
+            home: PathBuf::from("/home/tester"),
+            hermes_home: Some("/home/tester/.hermes".to_owned()),
+        });
+        let paths = effective_profile_paths(&resolver, "default").expect("paths");
+        assert!(paths.python_root.is_some());
+        assert_eq!(paths.root, PathBuf::from("/home/tester/.hermes-rs"));
     }
 }
