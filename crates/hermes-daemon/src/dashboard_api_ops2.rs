@@ -1008,6 +1008,54 @@ fn dashboard_restart_plan(
     }
 }
 
+/// Environment for the spawned updater: gateway pairs (HERMES_HOME +
+/// PORT_GATEWAY/PORT_DASHBOARD passthrough) plus PORT_TUI_WS
+/// passthrough and the action id the receipt pipeline records.
+fn update_env_pairs(home: &Path, action_id: &str) -> Vec<(String, String)> {
+    let mut pairs = gateway_env_pairs(home);
+    if let Ok(value) = std::env::var("PORT_TUI_WS")
+        && !value.trim().is_empty()
+    {
+        pairs.push(("PORT_TUI_WS".to_owned(), value));
+    }
+    pairs.push((
+        hermes_update::selfupdate::ACTION_ID_ENV.to_owned(),
+        action_id.to_owned(),
+    ));
+    pairs
+}
+
+/// Detached updater plan: `setsid sh -c 'exec "$@"'` running the
+/// hidden `update --background` mode, output appended to the own
+/// `<home>/logs/hermes-update.log` (the same file action status
+/// tails). Detached so a dashboard restart cannot kill the run.
+fn hermes_update_spawn_plan(exe: &Path, home: &Path, env: Vec<(String, String)>) -> SpawnPlan {
+    #[cfg(unix)]
+    let (program, args) = (
+        "setsid".to_owned(),
+        vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "exec \"$@\"".to_owned(),
+            "hermes-agent".to_owned(),
+            exe.to_string_lossy().into_owned(),
+            "update".to_owned(),
+            "--background".to_owned(),
+        ],
+    );
+    #[cfg(not(unix))]
+    let (program, args) = (
+        exe.to_string_lossy().into_owned(),
+        vec!["update".to_owned(), "--background".to_owned()],
+    );
+    SpawnPlan {
+        program,
+        args,
+        env,
+        log_path: home.join("logs").join("hermes-update.log"),
+    }
+}
+
 /// Spawn effect behind [`SpawnPlan`]; production is
 /// [`LiveGatewaySpawner`], tests use a recording fake.
 trait GatewaySpawner: Send + Sync {
@@ -1486,15 +1534,145 @@ fn git_head_sha(start: &Path) -> Option<String> {
     None
 }
 
-/// Update check. The Rust daemon wires no remote release check, so this
-/// reports the running build honestly: version from the cargo package,
-/// HEAD sha when the tree is a git checkout, and no update claimed.
+/// Update directory under the profile home (`<home>/update`).
+fn update_home_dir(home: &Path) -> PathBuf {
+    home.join("update")
+}
+
+/// Lock probe for the update lock without taking it (never creates
+/// the lock file: a missing file probes inactive).
+fn probe_update_lock(home: &Path) -> hermes_update::lock::LockProbe {
+    hermes_update::lock::probe_lock(&update_home_dir(home))
+}
+
+/// Latest hermes-update receipt from the own receipt store
+/// (`latest.json` first, then the newest finished history entry).
+fn read_latest_update_receipt(home: &Path) -> Option<hermes_update::receipt::Receipt> {
+    let store = hermes_update::receipt::ReceiptStore::new(update_home_dir(home));
+    match store.read_latest() {
+        Ok(Some(receipt)) => Some(receipt),
+        _ => store.latest_finished().ok().flatten(),
+    }
+}
+
+/// Dashboard receipt summary (Python `update_receipt.py` summary
+/// shape): outcome derived from the receipt phases, shas unknown in
+/// the Rust pipeline (versions are tracked, commits are not).
+fn receipt_summary_value(receipt: &hermes_update::receipt::Receipt) -> Value {
+    json!({
+        "outcome": hermes_update::selfupdate::receipt_outcome(receipt),
+        "started_at": receipt.started_at,
+        "finished_at": receipt.finished_at,
+        "action_id": receipt.action_id,
+        "pre_sha": Value::Null,
+        "post_sha": Value::Null,
+        "post_version": if receipt.is_finished() {
+            json!(receipt.to_version)
+        } else {
+            Value::Null
+        },
+        "fleet_states": [],
+        "followups": [],
+        "user_action": Value::Null,
+    })
+}
+
+/// Python `UpdateCheckResponse` shape (plus the Rust extras
+/// `latest_version`/`head_sha`/`checked_at`/`held`/`commits` the SPA
+/// already tolerates). Built from one remote-check result so tests
+/// drive it with fixture tags and no network.
+fn check_update_value(
+    current_version: &str,
+    result: &hermes_update::UpdateResult<hermes_update::selfupdate::UpdateCheck>,
+    held: bool,
+    can_apply: bool,
+    head_sha: Option<String>,
+) -> Value {
+    let update_command = if can_apply { "hermes-agent update" } else { "" };
+    let mut obj = Map::new();
+    obj.insert("install_method".to_owned(), json!("git"));
+    obj.insert("current_version".to_owned(), json!(current_version));
+    obj.insert("can_apply".to_owned(), json!(can_apply));
+    obj.insert("update_command".to_owned(), json!(update_command));
+    obj.insert("channel".to_owned(), Value::Null);
+    obj.insert("branch".to_owned(), Value::Null);
+    obj.insert("held".to_owned(), json!(held));
+    obj.insert(
+        "head_sha".to_owned(),
+        head_sha.map(Value::String).unwrap_or(Value::Null),
+    );
+    obj.insert("checked_at".to_owned(), json!(iso_now()));
+    obj.insert("commits".to_owned(), json!([]));
+    match result {
+        Ok(check) => {
+            let latest_version = check.latest.as_ref().map(|t| t.version_str());
+            obj.insert(
+                "latest_version".to_owned(),
+                latest_version
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "source_version".to_owned(),
+                latest_version
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert("behind".to_owned(), json!(check.behind));
+            obj.insert("update_available".to_owned(), json!(check.update_available));
+            obj.insert("ahead_of_release".to_owned(), json!(check.ahead_of_release));
+            let message = if check.update_available {
+                if let Some(rollback) = &latest_version {
+                    obj.insert("rollback_to".to_owned(), json!(rollback));
+                }
+                format!(
+                    "Update available: checkpoint/{} ({} newer checkpoint tag(s)).",
+                    latest_version.as_deref().unwrap_or_default(),
+                    check.behind
+                )
+            } else if check.ahead_of_release {
+                "This build is ahead of the latest checkpoint tag.".to_owned()
+            } else if check.latest.is_some() {
+                "You're on the latest version.".to_owned()
+            } else {
+                "No checkpoint tags found on the update remote.".to_owned()
+            };
+            obj.insert("message".to_owned(), json!(message));
+        }
+        Err(_) => {
+            obj.insert("latest_version".to_owned(), Value::Null);
+            obj.insert("source_version".to_owned(), Value::Null);
+            obj.insert("behind".to_owned(), Value::Null);
+            obj.insert("update_available".to_owned(), json!(false));
+            obj.insert("ahead_of_release".to_owned(), Value::Null);
+            obj.insert(
+                "message".to_owned(),
+                json!("Couldn't reach the update source."),
+            );
+        }
+    }
+    Value::Object(obj)
+}
+
+/// Update check: real remote listing (`git ls-remote` of checkpoint
+/// tags through the `hermes-update` seam) on a blocking thread.
+/// Always HTTP 200 with the Python shape; unreachable sources report
+/// `behind: null` plus the couldn't-reach message, never a fake.
 pub async fn check_hermes_update(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
 ) -> Response {
-    let _ = uri;
-    let payload = state.status_payload();
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let current_version = hermes_update::selfupdate::workspace_version();
+    let remote = hermes_update::selfupdate::remote_url();
+    let exe = std::env::current_exe().unwrap_or_default();
+    let can_apply = hermes_update::selfupdate::can_apply(&remote, &exe);
+    let held = probe_update_lock(&home).active;
     let mut head_sha: Option<String> = None;
     if let Ok(cwd) = std::env::current_dir() {
         head_sha = git_head_sha(&cwd);
@@ -1502,52 +1680,198 @@ pub async fn check_hermes_update(
     if head_sha.is_none() {
         head_sha = git_head_sha(Path::new(env!("CARGO_MANIFEST_DIR")));
     }
-    let install_method = if head_sha.is_some() { "git" } else { "unknown" };
-    Json(json!({
-        "install_method": install_method,
-        "current_version": payload.version,
-        "latest_version": null,
-        "head_sha": head_sha,
-        "behind": null,
-        "update_available": false,
-        "can_apply": false,
-        "update_command": "",
-        "message": "No remote update check is wired in the Rust daemon; this build reports itself only.",
-        "channel": null,
-        "branch": null,
-        "source_version": null,
-        "ahead_of_release": null,
-        "checked_at": iso_now(),
-    }))
+    let current_for_thread = current_version.clone();
+    let remote_for_thread = remote.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        hermes_update::selfupdate::check_for_update(
+            &current_for_thread,
+            &remote_for_thread,
+            &hermes_update::gitcustody::CommandGitRunner,
+        )
+    })
+    .await;
+    let check_result = match joined {
+        Ok(result) => result,
+        Err(e) => Err(hermes_update::UpdateError::GitFailed {
+            detail: format!("update check task failed: {e}"),
+        }),
+    };
+    Json(check_update_value(
+        &current_version,
+        &check_result,
+        held,
+        can_apply,
+        head_sha,
+    ))
     .into_response()
 }
 
-/// Applying an update is not wired in the Rust daemon: structured 409
-/// (the SPA renders the refusal as a notice; success is never faked).
-pub async fn update_hermes() -> Response {
-    action_conflict(
+/// Start the tracked `hermes-update` background action (the same
+/// dispatch machinery as `gateway-start`): spawns the new binary's
+/// hidden `update --background` mode detached, logging to
+/// `<home>/logs/hermes-update.log`. Lock contention and an honest
+/// not-configured source return the structured 409.
+pub async fn update_hermes(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let exe = match current_exe_or_500() {
+        Ok(exe) => exe,
+        Err(e) => return e,
+    };
+    let probe = probe_update_lock(&home);
+    if probe.active {
+        let detail = match probe.holder_pid {
+            Some(pid) => format!("hermes-update is already running (pid {pid})"),
+            None => "hermes-update is already running".to_owned(),
+        };
+        return action_conflict("hermes-update", probe.holder_pid, "already_running", detail);
+    }
+    let remote = hermes_update::selfupdate::remote_url();
+    if !hermes_update::selfupdate::can_apply(&remote, &exe) {
+        return action_conflict(
+            "hermes-update",
+            None,
+            "update_not_available",
+            "Hermes update is not available: no update source or replaceable binary is configured"
+                .to_owned(),
+        );
+    }
+    let version = hermes_update::selfupdate::workspace_version();
+    dispatch_action_with(
         "hermes-update",
-        None,
-        "update_not_available_in_rust_daemon",
-        "Hermes update is not available in the Rust daemon".to_owned(),
+        &home,
+        &exe,
+        &version,
+        std::process::id(),
+        &LivePidControl,
+        &LiveGatewaySpawner,
     )
+    .await
 }
 
-pub async fn cancel_hermes_update() -> Response {
-    action_conflict(
-        "hermes-update",
-        None,
-        "update_not_available_in_rust_daemon",
-        "Hermes update is not available in the Rust daemon".to_owned(),
-    )
+/// Cancel core: SIGTERM the verified lock-holder child (identity
+/// proven by cmdline before any signal). Refuses honestly when no
+/// run holds the lock, when the holder cannot be verified, and once
+/// the binary was already replaced (receipt `replace` phase done).
+fn cancel_update_core(home: &Path, control: &dyn PidControl) -> CoreResult<Value> {
+    let probe = probe_update_lock(home);
+    let conflict = |error: &str, detail: String| ActionError {
+        status: StatusCode::CONFLICT,
+        value: conflict_value("hermes-update", probe.holder_pid, error, detail),
+    };
+    let Some(pid) = probe.holder_pid.filter(|_| probe.active) else {
+        return Err(conflict(
+            "no_update_running",
+            "no hermes-update run is holding the update lock".to_owned(),
+        ));
+    };
+    if let Some(receipt) = read_latest_update_receipt(home)
+        && receipt.phase_results.iter().any(|p| {
+            p.name == "replace" && p.status == hermes_update::receipt::PhaseStatus::Succeeded
+        })
+    {
+        return Err(conflict(
+            "already_committed",
+            "hermes-update already replaced the binary; it cannot be cancelled".to_owned(),
+        ));
+    }
+    let verified = control.cmdline(pid).is_some_and(|cmdline| {
+        cmdline.contains("hermes-agent")
+            && cmdline.split_whitespace().any(|token| token == "update")
+    });
+    if !verified {
+        return Err(conflict(
+            "update_pid_unverified",
+            format!(
+                "update lock holder pid {pid} is not verified as a hermes-agent update process; refusing to signal it"
+            ),
+        ));
+    }
+    if !control.terminate(pid) {
+        let detail = format!("failed to signal hermes-update pid {pid}");
+        return Err(ActionError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            value: json!({ "detail": detail.clone(), "error": "api_error", "ok": false, "pid": pid, "name": "hermes-update", "message": detail }),
+        });
+    }
+    let pending_exit = control.is_live(pid);
+    Ok(json!({
+        "ok": true, "cancelled": true, "pending_exit": pending_exit,
+        "pid": pid, "name": "hermes-update",
+    }))
 }
 
-pub async fn update_active_work() -> Response {
-    not_found("update active-work is not available in the Rust daemon")
+pub async fn cancel_hermes_update(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    core_response(cancel_update_core(&home, &LivePidControl))
 }
 
-pub async fn update_receipt() -> Response {
-    not_found("No update receipt found (no `hermes update` run recorded).")
+/// Active-work value (Python shape): the lock holder as the single
+/// in-flight item while an update runs, empty otherwise. There is no
+/// gateway control-socket work registry in the Rust daemon; the
+/// updater is the only work this surface can honestly report.
+fn active_work_value(home: &Path, probe: &hermes_update::lock::LockProbe, now: u64) -> Value {
+    let Some(pid) = probe.holder_pid.filter(|_| probe.active) else {
+        return json!({ "active_work": [], "count": 0 });
+    };
+    let elapsed_s = probe
+        .acquired_at_unix
+        .map(|started| now.saturating_sub(started));
+    let work_id = tracked_action(home, "hermes-update")
+        .map(|tracked| tracked.action_id)
+        .or_else(|| read_action_sidecar(home, "hermes-update"));
+    json!({
+        "active_work": [{
+            "kind": "hermes-update",
+            "session_key": Value::Null,
+            "session_id": Value::Null,
+            "profile": Value::Null,
+            "title": "Hermes update",
+            "model": Value::Null,
+            "current_tool": Value::Null,
+            "elapsed_s": elapsed_s,
+            "waiting_for_user": false,
+            "pid": pid,
+            "job_id": Value::Null,
+            "work_id": work_id,
+        }],
+        "count": 1,
+    })
+}
+
+pub async fn update_active_work(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let probe = probe_update_lock(&home);
+    Json(active_work_value(&home, &probe, now_unix_s())).into_response()
+}
+
+pub async fn update_receipt(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let home = match resolve_home(&state, &uri) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    match read_latest_update_receipt(&home) {
+        Some(receipt) => {
+            let full = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+            let summary = receipt_summary_value(&receipt);
+            Json(json!({ "receipt": full, "summary": summary })).into_response()
+        }
+        None => not_found("No update receipt found (no `hermes update` run recorded)."),
+    }
 }
 
 // ---- background actions --------------------------------------------------------
@@ -1757,8 +2081,27 @@ fn action_status_value(
             && !control.is_live(target)
         {
             running = false;
-            status = "succeeded".to_owned();
-            exit_code = Some(0);
+            if name == "hermes-update" {
+                // The updater's own receipt is the exit evidence:
+                // replaced binary -> succeeded/0, anything else
+                // (failed phase, cancelled/killed child) -> failed/1.
+                let outcome = read_latest_update_receipt(home)
+                    .as_ref()
+                    .map(hermes_update::selfupdate::receipt_outcome);
+                match outcome {
+                    Some("success" | "partial") => {
+                        status = "succeeded".to_owned();
+                        exit_code = Some(0);
+                    }
+                    _ => {
+                        status = "failed".to_owned();
+                        exit_code = Some(1);
+                    }
+                }
+            } else {
+                status = "succeeded".to_owned();
+                exit_code = Some(0);
+            }
             record_tracked(
                 home,
                 name,
@@ -1769,7 +2112,7 @@ fn action_status_value(
                 },
             );
         }
-        return json!({
+        let mut value = json!({
             "name": name,
             "running": running,
             "exit_code": exit_code,
@@ -1778,6 +2121,8 @@ fn action_status_value(
             "action_id": tracked.action_id,
             "status": status,
         });
+        enrich_update_status(home, name, &mut value, running);
+        return value;
     }
     if name == "dashboard-restart"
         && let Some(handoff) = read_restart_handoff(home)
@@ -1799,7 +2144,7 @@ fn action_status_value(
             "status": if target_alive { "running" } else { "succeeded" },
         });
     }
-    json!({
+    let mut value = json!({
         "name": name,
         "running": false,
         "exit_code": Value::Null,
@@ -1807,7 +2152,30 @@ fn action_status_value(
         "lines": lines,
         "action_id": read_action_sidecar(home, name),
         "status": "idle",
-    })
+    });
+    enrich_update_status(home, name, &mut value, false);
+    value
+}
+
+/// Python hermes-update status extras (`waiting_for_idle`,
+/// `can_cancel`, receipt summary). No-ops for every other action.
+/// `can_cancel` is honest: true only while the updater child runs
+/// (the cancel endpoint additionally refuses after the replace).
+fn enrich_update_status(home: &Path, name: &str, value: &mut Value, running: bool) {
+    if name != "hermes-update" {
+        return;
+    }
+    let summary = read_latest_update_receipt(home)
+        .as_ref()
+        .map(receipt_summary_value);
+    if let Value::Object(map) = value {
+        map.insert("waiting_for_idle".to_owned(), json!(false));
+        map.insert("can_cancel".to_owned(), json!(running));
+        map.insert("cancelling".to_owned(), json!(false));
+        map.insert("cancelled".to_owned(), json!(false));
+        map.insert("wait_remaining_s".to_owned(), Value::Null);
+        map.insert("receipt".to_owned(), summary.unwrap_or(Value::Null));
+    }
 }
 
 /// `GET /api/actions/{name}/status` — Python shape plus
@@ -1863,7 +2231,7 @@ fn finish_dispatch(
                     exit_code: Some(0),
                 },
             );
-            append_action_log(home, name, &format!("=== {name} completed ==="));
+            append_action_log(home, name, &format!("=== {name} completed {action_id} ==="));
             if let Value::Object(map) = &mut value {
                 map.insert("action_id".to_owned(), json!(action_id));
                 map.insert("status".to_owned(), json!("succeeded"));
@@ -1889,7 +2257,7 @@ fn finish_dispatch(
                     exit_code: Some(1),
                 },
             );
-            append_action_log(home, name, &format!("=== {name} completed ==="));
+            append_action_log(home, name, &format!("=== {name} completed {action_id} ==="));
             if !detail.is_empty() {
                 append_action_log(home, name, &detail);
             }
@@ -2013,6 +2381,64 @@ async fn dispatch_action_with(
                     Json(json!({
                         "ok": true, "pid": helper_pid, "name": name,
                         "action_id": action_id, "status": "running", "target_pid": self_pid,
+                    }))
+                    .into_response()
+                }
+            }
+        }
+        "hermes-update" => {
+            // Long-running detached child (dashboard-restart shape):
+            // spawn `update --background`, confirm it survives the
+            // grace window, track it running with the child as its
+            // own target so status polling finalizes from the
+            // receipt outcome once the child exits.
+            let plan = hermes_update_spawn_plan(exe, home, update_env_pairs(home, &action_id));
+            match spawner.spawn(&plan) {
+                Err(detail) => finish_dispatch(
+                    home,
+                    name,
+                    &action_id,
+                    Err(ActionError {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        value: json!({ "detail": detail.clone(), "error": "api_error", "ok": false, "pid": null, "name": name, "message": detail }),
+                    }),
+                ),
+                Ok(child_pid) => {
+                    tokio::time::sleep(SPAWN_CONFIRM_GRACE).await;
+                    if !control.is_live(child_pid) {
+                        let tail = last_log_line(&plan.log_path)
+                            .unwrap_or_else(|| "no output captured".to_owned());
+                        return finish_dispatch(
+                            home,
+                            name,
+                            &action_id,
+                            Err(ActionError {
+                                status: StatusCode::CONFLICT,
+                                value: conflict_value(
+                                    name,
+                                    Some(child_pid),
+                                    "update_start_failed",
+                                    format!(
+                                        "spawned hermes-update pid {child_pid} exited immediately: {tail}"
+                                    ),
+                                ),
+                            }),
+                        );
+                    }
+                    record_tracked(
+                        home,
+                        name,
+                        TrackedAction {
+                            action_id: action_id.clone(),
+                            pid: Some(child_pid),
+                            target_pid: Some(child_pid),
+                            status: "running".to_owned(),
+                            exit_code: None,
+                        },
+                    );
+                    Json(json!({
+                        "ok": true, "pid": child_pid, "name": name,
+                        "action_id": action_id, "status": "running",
                     }))
                     .into_response()
                 }
@@ -3044,38 +3470,154 @@ mod tests {
         assert_eq!(body["pid"], own);
     }
 
+    /// Seed a finished successful update receipt in `home/update`.
+    fn seed_success_receipt(home: &Path, action_id: &str) {
+        let store = hermes_update::receipt::ReceiptStore::new(home.join("update"));
+        std::fs::create_dir_all(home.join("update")).expect("update dir");
+        let mut receipt =
+            hermes_update::receipt::Receipt::begun("0.16.1", "0.17.0", "2026-12-10T01:00:00Z");
+        receipt.action_id = Some(action_id.to_owned());
+        receipt
+            .phase_results
+            .push(hermes_update::receipt::PhaseResult::new(
+                "fetch",
+                hermes_update::receipt::PhaseStatus::Succeeded,
+            ));
+        receipt
+            .phase_results
+            .push(hermes_update::receipt::PhaseResult::new(
+                "replace",
+                hermes_update::receipt::PhaseStatus::Succeeded,
+            ));
+        receipt.finished_at = Some("2026-12-10T01:05:00Z".to_owned());
+        store.record(&receipt).expect("seed receipt");
+    }
+
     #[tokio::test]
-    async fn update_check_is_honest_and_apply_is_409() {
+    async fn update_check_unreachable_shape_and_apply_409s() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
+        // Point the remote at a nonexistent local path: `ls-remote`
+        // fails immediately, offline, exercising the real handler.
+        let remote_env = hermes_update::selfupdate::REMOTE_URL_ENV;
+        let saved_remote = std::env::var(remote_env).ok();
+        unsafe {
+            std::env::set_var(remote_env, "/nonexistent/hermes-update-test-remote.git");
+        }
         let (status, body) = body_json(
             check_hermes_update(State(state.clone()), uri("/api/hermes/update/check")).await,
         )
         .await;
+        unsafe {
+            match &saved_remote {
+                Some(value) => std::env::set_var(remote_env, value),
+                None => std::env::remove_var(remote_env),
+            }
+        }
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            body["current_version"]
-                .as_str()
-                .is_some_and(|v| !v.is_empty())
+        assert_eq!(body["install_method"], "git");
+        assert_eq!(
+            body["current_version"],
+            hermes_update::selfupdate::workspace_version()
         );
+        assert_eq!(body["behind"], Value::Null);
         assert_eq!(body["latest_version"], Value::Null);
         assert_eq!(body["update_available"], false);
-        assert_eq!(body["can_apply"], false);
+        assert!(body["can_apply"].as_bool().unwrap_or(false));
+        assert_eq!(body["update_command"], "hermes-agent update");
+        assert_eq!(body["message"], "Couldn't reach the update source.");
+        assert_eq!(body["held"], false);
         assert!(
             body["checked_at"]
                 .as_str()
                 .is_some_and(|v| v.ends_with('Z'))
         );
-        let (status, body) = body_json(update_hermes().await).await;
+
+        // Apply while the update lock is held: structured 409, no spawn.
+        let holder = hermes_update::UpdateDir::new(dir.path().join("update"))
+            .expect("update dir")
+            .lock()
+            .expect("hold update lock");
+        let (status, body) =
+            body_json(update_hermes(State(state.clone()), uri("/api/hermes/update")).await).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["ok"], false);
         assert_eq!(body["name"], "hermes-update");
-        let (status, _) = body_json(cancel_hermes_update().await).await;
+        assert_eq!(body["error"], "already_running");
+        assert_eq!(body["pid"], std::process::id());
+        drop(holder);
+
+        // Cancel with nothing running: structured 409.
+        let (status, body) = body_json(
+            cancel_hermes_update(State(state.clone()), uri("/api/hermes/update/cancel")).await,
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let (status, _) = body_json(update_receipt().await).await;
+        assert_eq!(body["error"], "no_update_running");
+
+        // Receipt missing: Python 404 detail.
+        let (status, body) = body_json(
+            update_receipt(State(state.clone()), uri("/api/hermes/update/receipt")).await,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = body_json(update_active_work().await).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body["detail"],
+            "No update receipt found (no `hermes update` run recorded)."
+        );
+
+        // Active-work with no holder: empty Python shape, HTTP 200.
+        let (status, body) = body_json(
+            update_active_work(State(state.clone()), uri("/api/hermes/update/active-work")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 0);
+        assert_eq!(body["active_work"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn update_receipt_and_active_work_handlers_read_seeded_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_success_receipt(dir.path(), "0123456789abcdef0123456789abcdef");
+
+        let (status, body) = body_json(
+            update_receipt(State(state.clone()), uri("/api/hermes/update/receipt")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["receipt"]["to_version"], "0.17.0");
+        assert_eq!(
+            body["receipt"]["action_id"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(body["summary"]["outcome"], "success");
+        assert_eq!(body["summary"]["started_at"], "2026-12-10T01:00:00Z");
+        assert_eq!(body["summary"]["finished_at"], "2026-12-10T01:05:00Z");
+        assert_eq!(
+            body["summary"]["action_id"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(body["summary"]["post_version"], "0.17.0");
+        assert_eq!(body["summary"]["pre_sha"], Value::Null);
+
+        // Active-work while this process holds the update lock.
+        let holder = hermes_update::UpdateDir::new(dir.path().join("update"))
+            .expect("update dir")
+            .lock()
+            .expect("hold update lock");
+        let (status, body) = body_json(
+            update_active_work(State(state.clone()), uri("/api/hermes/update/active-work")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["active_work"][0]["kind"], "hermes-update");
+        assert_eq!(body["active_work"][0]["pid"], std::process::id());
+        assert_eq!(body["active_work"][0]["waiting_for_user"], false);
+        assert!(body["active_work"][0]["elapsed_s"].is_number());
+        drop(holder);
     }
 
     #[tokio::test]
@@ -3113,33 +3655,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, body) = body_json(
-            dispatch_action(
-                State(state.clone()),
-                uri("/api/actions/hermes-update/dispatch"),
-                AxPath("hermes-update".to_owned()),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["ok"], false);
-        assert_eq!(body["status"], "failed");
-        assert_eq!(body["action_id"].as_str().expect("action id").len(), 32);
-        // The refused dispatch is recorded: status polls to terminal.
-        let (status, body) = body_json(
-            get_action_status(
-                State(state.clone()),
-                uri("/api/actions/hermes-update/status"),
-                AxPath("hermes-update".to_owned()),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["status"], "failed");
-        assert_eq!(body["exit_code"], 1);
-        assert_eq!(body["running"], false);
+        // hermes-update status carries the Python extras even idle.
+        assert_eq!(body["waiting_for_idle"], false);
+        assert_eq!(body["can_cancel"], false);
+        assert_eq!(body["receipt"], Value::Null);
     }
 
     #[tokio::test]
@@ -3838,5 +4357,169 @@ mod tests {
         assert_eq!(polled["status"], "failed");
         assert_eq!(polled["exit_code"], 1);
         assert_eq!(polled["running"], false);
+    }
+
+    /// Fixture `GitRunner`: `ls-remote` returns canned output.
+    struct FixtureGitRunner {
+        output: String,
+    }
+
+    impl hermes_update::gitcustody::GitRunner for FixtureGitRunner {
+        fn ls_remote(&self, _target: &str, _pattern: &str) -> hermes_update::UpdateResult<String> {
+            Ok(self.output.clone())
+        }
+        fn fetch(&self, _repo: &Path, _remote: &str) -> hermes_update::UpdateResult<String> {
+            Ok(String::new())
+        }
+        fn checkout(&self, _repo: &Path, _target: &str) -> hermes_update::UpdateResult<String> {
+            Ok(String::new())
+        }
+        fn describe(&self, _repo: &Path) -> hermes_update::UpdateResult<String> {
+            Ok(String::new())
+        }
+        fn status(&self, _repo: &Path) -> hermes_update::UpdateResult<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn update_check_value_shape_with_fixture_tags() {
+        let fixture = "\
+a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\trefs/tags/checkpoint/0.15.0\n\
+b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\trefs/tags/checkpoint/0.16.1\n\
+c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\trefs/tags/checkpoint/0.17.0\n\
+d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\trefs/tags/checkpoint/0.17.1\n";
+        let runner = FixtureGitRunner {
+            output: fixture.to_owned(),
+        };
+        let result = hermes_update::selfupdate::check_for_update(
+            "0.16.1",
+            hermes_update::selfupdate::DEFAULT_REMOTE_URL,
+            &runner,
+        );
+        let body = check_update_value("0.16.1", &result, false, true, None);
+        assert_eq!(body["install_method"], "git");
+        assert_eq!(body["current_version"], "0.16.1");
+        assert_eq!(body["latest_version"], "0.17.1");
+        assert_eq!(body["source_version"], "0.17.1");
+        assert_eq!(body["behind"], 2);
+        assert_eq!(body["update_available"], true);
+        assert_eq!(body["ahead_of_release"], false);
+        assert_eq!(body["rollback_to"], "0.17.1");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Update available"))
+        );
+        assert_eq!(body["can_apply"], true);
+        assert_eq!(body["update_command"], "hermes-agent update");
+        assert_eq!(body["held"], false);
+
+        // Up-to-date verdict: Python message, no rollback field.
+        let runner = FixtureGitRunner {
+            output: fixture.to_owned(),
+        };
+        let result = hermes_update::selfupdate::check_for_update(
+            "0.17.1",
+            hermes_update::selfupdate::DEFAULT_REMOTE_URL,
+            &runner,
+        );
+        let body = check_update_value("0.17.1", &result, true, true, None);
+        assert_eq!(body["behind"], 0);
+        assert_eq!(body["update_available"], false);
+        assert_eq!(body["message"], "You're on the latest version.");
+        assert_eq!(body["held"], true);
+        assert!(body.get("rollback_to").is_none());
+    }
+
+    #[tokio::test]
+    async fn dispatch_hermes_update_fake_spawns_background_and_polls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = FakeControl::new(None, &[888], false);
+        let spawner = FakeSpawner::new(888);
+        let (status, body) = body_json(
+            dispatch_action_with(
+                "hermes-update",
+                dir.path(),
+                &fake_exe(),
+                "0.16.1",
+                424242,
+                &fake,
+                &spawner,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["pid"], 888);
+        assert_eq!(body["status"], "running");
+        let action_id = body["action_id"].as_str().expect("id").to_owned();
+        assert_eq!(action_id.len(), 32);
+        let plans = spawner.plans();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].log_path,
+            dir.path().join("logs").join("hermes-update.log")
+        );
+        assert!(plans[0].args.iter().any(|a| a == "update"));
+        assert!(plans[0].args.iter().any(|a| a == "--background"));
+        assert!(
+            plans[0]
+                .env
+                .iter()
+                .any(|(k, v)| k == hermes_update::selfupdate::ACTION_ID_ENV && v == &action_id)
+        );
+
+        // Poll while the child lives: running, cancellable, no receipt.
+        let polled = action_status_value(dir.path(), "hermes-update", 50, &fake);
+        assert_eq!(polled["running"], true);
+        assert_eq!(polled["can_cancel"], true);
+        assert_eq!(polled["receipt"], Value::Null);
+
+        // Child exits after a successful run: receipt finalizes status.
+        seed_success_receipt(dir.path(), &action_id);
+        fake.set_live(888, false);
+        let polled = action_status_value(dir.path(), "hermes-update", 50, &fake);
+        assert_eq!(polled["running"], false);
+        assert_eq!(polled["status"], "succeeded");
+        assert_eq!(polled["exit_code"], 0);
+        assert_eq!(polled["can_cancel"], false);
+        assert_eq!(polled["receipt"]["outcome"], "success");
+        assert_eq!(polled["receipt"]["action_id"], action_id.as_str());
+    }
+
+    #[test]
+    fn cancel_core_refuses_unverified_and_signals_verified_holder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let own = std::process::id();
+
+        // No lock held: honest refusal, nothing signalled.
+        let fake = FakeControl::new(None, &[], false);
+        let err = cancel_update_core(dir.path(), &fake).expect_err("no holder must refuse");
+        assert_eq!(err.value["error"], "no_update_running");
+        assert!(fake.terminated().is_empty());
+
+        // Lock held by this process, cmdline not an updater: refuse
+        // to signal (the fake would only record, never signal real).
+        let holder = hermes_update::UpdateDir::new(dir.path().join("update"))
+            .expect("update dir")
+            .lock()
+            .expect("hold update lock");
+        let fake = FakeControl::new(Some("hermes-agent chat"), &[own], false);
+        let err = cancel_update_core(dir.path(), &fake).expect_err("unverified must refuse");
+        assert_eq!(err.value["error"], "update_pid_unverified");
+        assert!(fake.terminated().is_empty(), "never signal unverified pid");
+
+        // Verified updater cmdline: SIGTERM recorded via the fake,
+        // pending_exit false once the fake reports the pid dead.
+        let fake = FakeControl::new(Some("hermes-agent update --background"), &[own], true);
+        let body = cancel_update_core(dir.path(), &fake).expect("verified cancel succeeds");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(body["pending_exit"], false);
+        assert_eq!(body["pid"], own);
+        assert_eq!(fake.terminated(), vec![own]);
+        drop(holder);
     }
 }

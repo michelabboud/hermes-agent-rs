@@ -123,6 +123,10 @@ pub struct Receipt {
     pub phase_results: Vec<PhaseResult>,
     #[serde(default)]
     pub rollback: Option<RollbackInfo>,
+    /// Dashboard action id (`HERMES_ACTION_ID`) when the run was
+    /// spawned by the dashboard; `None` for terminal runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
 }
 
 impl Receipt {
@@ -139,6 +143,7 @@ impl Receipt {
             finished_at: None,
             phase_results: Vec::new(),
             rollback: None,
+            action_id: None,
         }
     }
 
@@ -339,6 +344,7 @@ mod tests {
                 target_ref: Some("v1.2.3".into()),
                 detail: None,
             }),
+            action_id: None,
         }
     }
 

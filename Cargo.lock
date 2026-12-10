@@ -3152,6 +3152,7 @@ dependencies = [
  "hermes-store",
  "hermes-tools",
  "hermes-tui-gateway",
+ "hermes-update",
  "ratatui",
  "reedline",
  "secrecy",

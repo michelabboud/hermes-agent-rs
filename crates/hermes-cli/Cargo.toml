@@ -22,6 +22,7 @@ hermes-llm = { path = "../hermes-llm" }
 hermes-store = { path = "../hermes-store" }
 hermes-tools = { path = "../hermes-tools" }
 hermes-daemon = { path = "../hermes-daemon" }
+hermes-update = { path = "../hermes-update" }
 hermes-tui-gateway = { path = "../hermes-tui-gateway" }
 hermes-acp = { path = "../hermes-acp" }
 hermes-providers = { path = "../hermes-providers" }

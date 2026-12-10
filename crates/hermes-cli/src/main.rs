@@ -243,6 +243,43 @@ enum Command {
     Model,
     /// First-run setup
     Setup,
+    /// Self-update from remote checkpoint tags (`--check` reports
+    /// without applying; default applies in the foreground)
+    Update(UpdateArgs),
+    /// Internal: post-update service restarter (spawned detached by
+    /// `update` after a successful binary replace; not a user command)
+    #[command(hide = true)]
+    RestartServices(RestartServicesArgs),
+}
+
+#[derive(Args, Debug, Default)]
+struct UpdateArgs {
+    /// Report current vs latest without applying (Python parity:
+    /// exits 0 whether or not an update is available, 1 when the
+    /// update source cannot be reached)
+    #[arg(long = "check", help = "report current vs latest version and exit")]
+    check: bool,
+    /// Reinstall even when already current (downgrades still refused)
+    #[arg(long = "force", help = "reinstall even when already current")]
+    force: bool,
+    /// Hidden background mode: the dashboard spawns this detached
+    /// with stdout/stderr redirected to `<home>/logs/hermes-update.log`
+    #[arg(
+        long = "background",
+        hide = true,
+        help = "dashboard-spawned background update"
+    )]
+    background: bool,
+}
+
+#[derive(Args, Debug, Default)]
+struct RestartServicesArgs {
+    /// Old gateway pid to wait for before starting the new gateway
+    #[arg(long = "gateway-pid", value_name = "PID", hide = true)]
+    gateway_pid: Option<u32>,
+    /// Old tui-gateway pids (comma-separated) to wait for
+    #[arg(long = "tui-pids", value_name = "PID,PID", hide = true)]
+    tui_pids: Option<String>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -1048,9 +1085,457 @@ async fn main() -> ExitCode {
             }
         }
         Command::Acp(args) => run_acp(&args).await,
+        Command::Update(args) => run_update(&args, &profile),
+        Command::RestartServices(args) => run_restart_services(&args),
         Command::Cron => run_stub("cron", "Wave 2"),
         Command::Model => run_stub("model", "Wave 2"),
         Command::Setup => run_stub("setup", "Wave 2"),
+    }
+}
+
+// ---- self-update -----------------------------------------------------------
+//
+// Python `cmd_update` exit-code parity: success and `--check`
+// verdicts (up-to-date OR update-available) exit 0; lock contention
+// and admission refusals (downgrade/equal without --force) exit 2;
+// fetch/build/replace errors exit 1. The apply pipeline itself
+// lives in `hermes-update::selfupdate`; this section resolves the
+// profile home / running binary, maps outcomes to exit codes, and
+// offers the post-replace service restart.
+
+/// Python-compatible exit code for one update failure.
+fn update_exit_code(err: &hermes_update::UpdateError) -> u8 {
+    match err {
+        hermes_update::UpdateError::Locked { .. }
+        | hermes_update::UpdateError::DowngradeRefused { .. } => 2,
+        _ => 1,
+    }
+}
+
+/// Inherited `PORT_*` snapshot handed to restarted services (never
+/// invented here: unset variables stay unset and the child falls
+/// back to its own defaults, exactly like the daemon's spawn env).
+fn port_env_snapshot() -> Vec<(String, String)> {
+    ["PORT_GATEWAY", "PORT_DASHBOARD", "PORT_TUI_WS"]
+        .iter()
+        .filter_map(|key| match std::env::var(key) {
+            Ok(value) if !value.trim().is_empty() => Some(((*key).to_owned(), value)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `/proc/<pid>/cmdline` with NULs flattened; `None` when unreadable.
+fn read_cmdline_flat(pid: u32) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).replace('\0', " "))
+}
+
+/// Identity predicate (pure): a flattened cmdline naming a gateway.
+fn cmdline_is_gateway(cmdline: &str) -> bool {
+    cmdline.contains("hermes-agent") && cmdline.split_whitespace().any(|token| token == "gateway")
+}
+
+/// Identity predicate (pure): a flattened cmdline naming tui-gateway.
+fn cmdline_is_tui_gateway(cmdline: &str) -> bool {
+    cmdline.contains("hermes-agent")
+        && cmdline
+            .split_whitespace()
+            .any(|token| token == "tui-gateway")
+}
+
+/// Live tui-gateway pids by `/proc` scan (the tui-gateway owns no pid
+/// file). Linux only; elsewhere no service identity is discoverable.
+fn find_tui_gateway_pids() -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let own = std::process::id();
+        let mut pids = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if pid == own {
+                    continue;
+                }
+                if let Some(cmdline) = read_cmdline_flat(pid)
+                    && cmdline_is_tui_gateway(&cmdline)
+                {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids.sort_unstable();
+        pids
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Live gateway pid from the profile's own `gateway.pid` record,
+/// verified live with a matching cmdline (PID-reuse guard).
+fn live_gateway_pid(home: &std::path::Path) -> Option<u32> {
+    let record = hermes_daemon::pid_lock::read_pid_record(
+        &home.join(hermes_daemon::pid_lock::PID_FILENAME),
+    )?;
+    if !hermes_daemon::pid_lock::record_pid_is_live(&record) {
+        return None;
+    }
+    let cmdline = read_cmdline_flat(record.pid)?;
+    cmdline_is_gateway(&cmdline).then_some(record.pid)
+}
+
+fn parse_pid_list(raw: &str) -> Vec<u32> {
+    raw.split(',')
+        .filter_map(|part| part.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .collect()
+}
+
+/// Spawn `exe` detached (`setsid sh -c 'exec "$@"'` on Unix, direct
+/// otherwise), stdout+stderr appended to `log_path` (dashboard
+/// spawn-plan parity). Returns the child pid.
+fn spawn_detached(
+    exe: &std::path::Path,
+    args: &[String],
+    env: &[(String, String)],
+    log_path: &std::path::Path,
+) -> Result<u32, String> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|e| format!("open {}: {e}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("dup log handle {e}"))?;
+    let mut command;
+    #[cfg(unix)]
+    {
+        command = std::process::Command::new("setsid");
+        command.args([
+            "sh",
+            "-c",
+            "exec \"$@\"",
+            "hermes-agent",
+            &exe.to_string_lossy(),
+        ]);
+        command.args(args);
+    }
+    #[cfg(not(unix))]
+    {
+        command = std::process::Command::new(exe);
+        command.args(args);
+    }
+    let child = command
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err))
+        .spawn()
+        .map_err(|e| format!("spawn: {e}"))?;
+    Ok(child.id())
+}
+
+fn wait_pid_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if !hermes_update::lock::pid_is_live(pid) {
+            return true;
+        }
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn run_update(args: &UpdateArgs, profile: &str) -> ExitCode {
+    if args.check {
+        return run_update_check();
+    }
+    run_update_apply(profile, args.force, args.background)
+}
+
+fn run_update_check() -> ExitCode {
+    use hermes_update::gitcustody::CommandGitRunner;
+    use hermes_update::selfupdate;
+    let current = selfupdate::workspace_version();
+    let remote = selfupdate::remote_url();
+    match selfupdate::check_for_update(&current, &remote, &CommandGitRunner) {
+        Ok(check) => {
+            match &check.latest {
+                Some(tag) => {
+                    println!("current version: {}", check.current_version);
+                    println!("latest version: {} ({})", tag.version_str(), tag.tag);
+                    println!("behind: {}", check.behind);
+                }
+                None => {
+                    println!("current version: {}", check.current_version);
+                    println!("latest version: none (no checkpoint tags on {remote})");
+                }
+            }
+            if check.update_available {
+                println!(
+                    "update available: {} (run `hermes-agent update` to apply)",
+                    check
+                        .latest
+                        .as_ref()
+                        .map(|t| t.version_str())
+                        .unwrap_or_default()
+                );
+            } else if check.ahead_of_release {
+                println!("this build is ahead of the latest checkpoint tag");
+            } else {
+                println!("you're on the latest version");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("hermes-agent update --check: could not reach update source {remote}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_update_apply(profile: &str, force: bool, background: bool) -> ExitCode {
+    use hermes_update::gitcustody::CommandGitRunner;
+    use hermes_update::selfupdate::{self, ApplyPlan, LiveCommandRunner};
+
+    let resolver = HomeResolver::<ProcessEnv>::process();
+    let home = match resolver.profile_home(profile) {
+        Ok(home) => home,
+        Err(e) => {
+            eprintln!("hermes-agent update: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Keep update state out of the Python-live root (same fallback
+    // as build_chat_context): ~/.hermes -> sibling ~/.hermes-rs.
+    let home = match resolver.hermes_root() {
+        Ok(root)
+            if root
+                .file_name()
+                .map(|name| name == ".hermes")
+                .unwrap_or(false) =>
+        {
+            match root.parent() {
+                Some(account_home) => {
+                    let fallback_root = account_home.join(".hermes-rs");
+                    if profile == "default" {
+                        fallback_root
+                    } else {
+                        fallback_root.join("profiles").join(profile)
+                    }
+                }
+                None => home,
+            }
+        }
+        _ => home,
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("hermes-agent update: current exe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let current_version = selfupdate::workspace_version();
+    let remote = selfupdate::remote_url();
+
+    // Resolve the target tag first (a fetch failure exits 1 before
+    // the lock or any receipt, mirroring Python's preflight).
+    let check = match selfupdate::check_for_update(&current_version, &remote, &CommandGitRunner) {
+        Ok(check) => check,
+        Err(e) => {
+            eprintln!("hermes-agent update: could not reach update source {remote}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(latest) = check.latest.clone() else {
+        eprintln!("hermes-agent update: no checkpoint tags found on {remote}");
+        return ExitCode::FAILURE;
+    };
+    if background {
+        println!("hermes-agent update: background run starting");
+    }
+    if !check.update_available {
+        let reinstall = force && !check.ahead_of_release;
+        if !reinstall {
+            if check.ahead_of_release {
+                println!("this build is ahead of the latest checkpoint tag; nothing to do");
+            } else {
+                println!("you're on the latest version ({current_version})");
+            }
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    // Snapshot running services BEFORE the replace; the restarter
+    // (re-exec of the new binary) waits for these pids to exit.
+    let gateway_pid = live_gateway_pid(&home);
+    let tui_pids = find_tui_gateway_pids();
+    let env_snapshot = port_env_snapshot();
+
+    let action_id = std::env::var(selfupdate::ACTION_ID_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let plan = ApplyPlan {
+        current_version: current_version.clone(),
+        target_tag: latest.tag.clone(),
+        remote_url: remote.clone(),
+        target_binary: exe.clone(),
+        update_dir: home.join("update"),
+        force,
+        action_id,
+    };
+    println!(
+        "updating: {current_version} -> {} ({} into {})",
+        latest.version_str(),
+        latest.tag,
+        home.join("update").display()
+    );
+    let outcome = match selfupdate::apply_update(&plan, &CommandGitRunner, &LiveCommandRunner) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            eprintln!("hermes-agent update failed: {e}");
+            return ExitCode::from(update_exit_code(&e));
+        }
+    };
+    println!(
+        "updated: {} -> {}",
+        outcome.from_version, outcome.to_version
+    );
+
+    if gateway_pid.is_none() && tui_pids.is_empty() {
+        println!("no running hermes services detected; nothing to restart");
+        return ExitCode::SUCCESS;
+    }
+    let mut restarter_args: Vec<String> = vec!["restart-services".to_owned()];
+    if let Some(pid) = gateway_pid {
+        restarter_args.push("--gateway-pid".to_owned());
+        restarter_args.push(pid.to_string());
+    }
+    if !tui_pids.is_empty() {
+        let joined = tui_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        restarter_args.push("--tui-pids".to_owned());
+        restarter_args.push(joined);
+    }
+    let mut restarter_env = vec![(
+        "HERMES_HOME".to_owned(),
+        home.to_string_lossy().into_owned(),
+    )];
+    restarter_env.extend(env_snapshot);
+    let log_path = home.join("logs").join("hermes-update.log");
+    match spawn_detached(
+        &outcome.target_binary,
+        &restarter_args,
+        &restarter_env,
+        &log_path,
+    ) {
+        Ok(helper_pid) => {
+            println!(
+                "restart helper started (pid {helper_pid}); it will start the new services once the old ones exit (log: {})",
+                log_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!(
+                "hermes-agent update: binary replaced but restart helper failed to spawn ({e}); restart services manually"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Internal post-update restarter: wait for the old service pids to
+/// exit, then start `gateway` (and `tui-gateway` when it was running)
+/// detached from the NEW binary with the snapshotted `PORT_*` env.
+fn run_restart_services(args: &RestartServicesArgs) -> ExitCode {
+    let home = match std::env::var("HERMES_HOME") {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+        _ => {
+            eprintln!("hermes-agent restart-services: HERMES_HOME is not set");
+            return ExitCode::FAILURE;
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("hermes-agent restart-services: current exe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let env_snapshot = port_env_snapshot();
+    let tui_pids: Vec<u32> = args
+        .tui_pids
+        .as_deref()
+        .map(parse_pid_list)
+        .unwrap_or_default();
+    let timeout = std::time::Duration::from_secs(30);
+    let mut failures = 0;
+
+    if let Some(pid) = args.gateway_pid {
+        if wait_pid_exit(pid, timeout) {
+            let mut env = vec![(
+                "HERMES_HOME".to_owned(),
+                home.to_string_lossy().into_owned(),
+            )];
+            env.extend(env_snapshot.clone());
+            let log = home.join("logs").join("gateway.out");
+            match spawn_detached(&exe, &["gateway".to_owned()], &env, &log) {
+                Ok(new_pid) => println!("gateway restarted as pid {new_pid}"),
+                Err(e) => {
+                    eprintln!("hermes-agent restart-services: gateway spawn failed: {e}");
+                    failures += 1;
+                }
+            }
+        } else {
+            eprintln!(
+                "hermes-agent restart-services: old gateway pid {pid} still running after {}s; leaving it alone",
+                timeout.as_secs()
+            );
+            failures += 1;
+        }
+    }
+    if !tui_pids.is_empty() {
+        let all_exited = tui_pids.iter().all(|pid| wait_pid_exit(*pid, timeout));
+        if all_exited {
+            let mut env = vec![(
+                "HERMES_HOME".to_owned(),
+                home.to_string_lossy().into_owned(),
+            )];
+            env.extend(env_snapshot);
+            let log = home.join("logs").join("tui-gateway.out");
+            match spawn_detached(&exe, &["tui-gateway".to_owned()], &env, &log) {
+                Ok(new_pid) => println!("tui-gateway restarted as pid {new_pid}"),
+                Err(e) => {
+                    eprintln!("hermes-agent restart-services: tui-gateway spawn failed: {e}");
+                    failures += 1;
+                }
+            }
+        } else {
+            eprintln!(
+                "hermes-agent restart-services: an old tui-gateway pid is still running; leaving it alone"
+            );
+            failures += 1;
+        }
+    }
+    if failures == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -1160,6 +1645,96 @@ mod tests {
         // 2024-02-29 00:00 UTC = epoch 1709164800 = day 19782.
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn update_subcommand_parses_check_background_and_restart() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["hermes-agent", "update", "--check"]).expect("parse");
+        match cli.command {
+            Some(Command::Update(args)) => {
+                assert!(args.check);
+                assert!(!args.force);
+                assert!(!args.background);
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["hermes-agent", "update", "--background", "--force"])
+            .expect("parse");
+        match cli.command {
+            Some(Command::Update(args)) => {
+                assert!(args.background);
+                assert!(args.force);
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "restart-services",
+            "--gateway-pid",
+            "4242",
+            "--tui-pids",
+            "7,8",
+        ])
+        .expect("parse");
+        match cli.command {
+            Some(Command::RestartServices(args)) => {
+                assert_eq!(args.gateway_pid, Some(4242));
+                assert_eq!(args.tui_pids.as_deref(), Some("7,8"));
+            }
+            other => panic!("expected RestartServices, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_exit_codes_match_python_parity() {
+        use hermes_update::UpdateError;
+        assert_eq!(
+            update_exit_code(&UpdateError::Locked {
+                pid: Some(1),
+                stale_suspected: false,
+                lock_path: PathBuf::from("/tmp/lock"),
+            }),
+            2
+        );
+        assert_eq!(
+            update_exit_code(&UpdateError::DowngradeRefused {
+                current: "0.17.0".into(),
+                target: "0.16.1".into(),
+            }),
+            2
+        );
+        assert_eq!(
+            update_exit_code(&UpdateError::GitFailed {
+                detail: "fetch failed".into(),
+            }),
+            1
+        );
+        assert_eq!(
+            update_exit_code(&UpdateError::InvalidVersion {
+                input: "x".into(),
+                reason: "bad".into(),
+            }),
+            1
+        );
+    }
+
+    #[test]
+    fn service_cmdline_predicates_require_hermes_agent_token() {
+        assert!(cmdline_is_gateway("/home/u/hermes-agent gateway"));
+        assert!(cmdline_is_gateway("hermes-agent gateway --flag"));
+        assert!(!cmdline_is_gateway("hermes-agent tui-gateway"));
+        assert!(!cmdline_is_gateway("/usr/bin/gateway"));
+        assert!(cmdline_is_tui_gateway("hermes-agent tui-gateway"));
+        assert!(!cmdline_is_tui_gateway("hermes-agent gateway"));
+        assert!(!cmdline_is_tui_gateway("vim tui-gateway-notes"));
+    }
+
+    #[test]
+    fn pid_list_parses_and_drops_junk() {
+        assert_eq!(parse_pid_list("7, 8,9"), vec![7, 8, 9]);
+        assert_eq!(parse_pid_list(""), Vec::<u32>::new());
+        assert_eq!(parse_pid_list("0,abc,3"), vec![3]);
     }
 
     #[test]

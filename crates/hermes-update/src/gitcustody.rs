@@ -22,6 +22,9 @@ use crate::error::{UpdateError, UpdateResult};
 
 /// The operations the updater may perform through custody.
 pub trait GitRunner {
+    /// `git ls-remote <target> <pattern>`; returns stdout. Used to
+    /// list remote checkpoint tags without a local checkout.
+    fn ls_remote(&self, target: &str, pattern: &str) -> UpdateResult<String>;
     /// `git -C <repo> fetch --quiet <remote>`; returns stdout.
     fn fetch(&self, repo: &Path, remote: &str) -> UpdateResult<String>;
     /// `git -C <repo> checkout --quiet <target>`; returns stdout.
@@ -116,6 +119,75 @@ fn repo_arg(repo: &Path) -> String {
     repo.as_os_str().to_string_lossy().into_owned()
 }
 
+/// Validate an `ls-remote` target (remote name or URL/path). Rejects
+/// flag injection and whitespace/control characters; the value is
+/// passed as a single argv element (never a shell), so URL
+/// punctuation (`@`, `:`, `/`) is safe here.
+pub fn validate_remote_target(value: &str) -> UpdateResult<()> {
+    if value.is_empty() {
+        return Err(invalid_arg(value, "remote target must not be empty"));
+    }
+    if value.len() > 512 {
+        return Err(invalid_arg(value, "remote target exceeds 512 characters"));
+    }
+    if value.starts_with('-') {
+        return Err(invalid_arg(
+            value,
+            "remote target must not start with '-' (flag injection)",
+        ));
+    }
+    for ch in value.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            return Err(invalid_arg(
+                value,
+                "remote target contains whitespace or control characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an `ls-remote` ref pattern. Charset: alphanumerics plus
+/// `.`, `_`, `-`, `/`, `*` (the single glob axis `ls-remote` needs).
+pub fn validate_ls_remote_pattern(value: &str) -> UpdateResult<()> {
+    if value.is_empty() {
+        return Err(invalid_arg(value, "ls-remote pattern must not be empty"));
+    }
+    if value.len() > 255 {
+        return Err(invalid_arg(
+            value,
+            "ls-remote pattern exceeds 255 characters",
+        ));
+    }
+    if value.starts_with('-') {
+        return Err(invalid_arg(
+            value,
+            "ls-remote pattern must not start with '-' (flag injection)",
+        ));
+    }
+    for ch in value.chars() {
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/' | '*')) {
+            return Err(invalid_arg(
+                value,
+                "ls-remote pattern contains a character outside [A-Za-z0-9._-/*]",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pure argv template: `git ls-remote <target> <pattern>`.
+pub fn ls_remote_argv(target: &str, pattern: &str) -> UpdateResult<Vec<String>> {
+    validate_remote_target(target)?;
+    validate_ls_remote_pattern(pattern)?;
+    Ok(vec![
+        "git".into(),
+        "ls-remote".into(),
+        target.to_owned(),
+        pattern.to_owned(),
+    ])
+}
+
 /// Pure argv template: fetch.
 pub fn fetch_argv(repo: &Path, remote: &str) -> UpdateResult<Vec<String>> {
     validate_remote(remote)?;
@@ -198,6 +270,9 @@ impl CommandGitRunner {
 }
 
 impl GitRunner for CommandGitRunner {
+    fn ls_remote(&self, target: &str, pattern: &str) -> UpdateResult<String> {
+        self.run(&ls_remote_argv(target, pattern)?)
+    }
     fn fetch(&self, repo: &Path, remote: &str) -> UpdateResult<String> {
         self.run(&fetch_argv(repo, remote)?)
     }
@@ -234,6 +309,9 @@ mod tests {
     }
 
     impl GitRunner for FakeGitRunner {
+        fn ls_remote(&self, target: &str, pattern: &str) -> UpdateResult<String> {
+            self.record(ls_remote_argv(target, pattern)?)
+        }
         fn fetch(&self, repo: &Path, remote: &str) -> UpdateResult<String> {
             self.record(fetch_argv(repo, remote)?)
         }

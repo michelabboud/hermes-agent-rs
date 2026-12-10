@@ -356,7 +356,15 @@ pub fn status_json(state: &DashboardState) -> Value {
     obj.insert("import_keep_host".into(), json!(1));
     obj.insert("config_version".into(), json!(version));
     obj.insert("latest_config_version".into(), json!(version));
-    obj.insert("can_update_hermes".into(), json!(true));
+    // Honest: true only when an update source is configured and the
+    // running binary exists to be atomically replaced.
+    obj.insert(
+        "can_update_hermes".into(),
+        json!(hermes_update::selfupdate::can_apply(
+            &hermes_update::selfupdate::remote_url(),
+            &std::env::current_exe().unwrap_or_default(),
+        )),
+    );
     obj.insert("auth_required".into(), json!(false));
     obj.insert("auth_providers".into(), json!([]));
     obj.insert("auth_flows".into(), json!(["cookie"]));

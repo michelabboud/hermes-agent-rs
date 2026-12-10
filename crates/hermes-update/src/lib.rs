@@ -48,6 +48,7 @@ pub mod lock;
 pub mod maintenance;
 pub mod receipt;
 pub mod recovery;
+pub mod selfupdate;
 pub mod version;
 
 pub use error::{FORBIDDEN_DB_NAMES, UpdateError, UpdateResult};
