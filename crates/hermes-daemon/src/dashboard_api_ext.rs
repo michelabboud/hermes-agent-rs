@@ -13,9 +13,12 @@
 //! summaries report `state: "configured"` (mirroring the never-connected
 //! `Disconnected` state of `hermes-extensions`' MCP registry) instead of a
 //! live connection state. Endpoints that would need a live probe, an OAuth
-//! worker, a git clone, or Python plugin loading answer with a structured
-//! 409 (or the Python 410 for the removed MCP catalog) rather than faking
-//! success; see the integrator handoff for the full list.
+//! worker, a git/catalog plugin install, or Python plugin loading answer
+//! with a structured 409 (or the Python 410 for the removed MCP catalog)
+//! rather than faking success; see the integrator handoff for the full
+//! list. Local plugin installs (a directory or `.zip` bundle under the
+//! profile home / `HERMES_HOME`) are real: staged, manifest-validated,
+//! hash-recorded in an install sidecar, and published atomically.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -2190,20 +2193,869 @@ pub async fn disable_agent_plugin(
     set_agent_plugin_enabled(&state, &uri, &name, false).await
 }
 
-pub async fn install_agent_plugin(Json(_body): Json<Value>) -> Response {
-    unavailable(
-        "plugin installs clone and scan third-party code (git + security scan + consent), which the Rust daemon does not run",
-    )
+// ---- Local agent-plugin install / update ------------------------------------
+//
+// Python installs clone a git source at a pinned revision and scan it
+// (`plugins_cmd_install._install_plugin_core`); this daemon runs no git and
+// no Python, so the supported source is a local one: a plugin directory or
+// a `.zip` bundle inside the profile home (or under `HERMES_HOME`). The
+// flow mirrors the Python core's shape without its clone/scan: stage the
+// tree under `<profile>/plugins/.install-<unique>`, validate the manifest
+// the scanners read (`plugin.yaml`/`plugin.yml`, else `plugin.json`, else
+// `dashboard/manifest.json` — a mapping with a safe single-segment name),
+// hash the staged tree, swap it into `<profile>/plugins/<name>` by rename
+// (old tree parked as a backup until the swap lands), and record the
+// source path + content hash in `<plugin>/.hermes-install.json`.
+// Update/update-all re-stage from that recorded source and publish only
+// when the content hash changed. Git, `owner/repo` shorthand, and
+// curated-catalog installs stay operator-CLI territory and say so.
+
+const INSTALL_SIDECAR: &str = ".hermes-install.json";
+
+fn unique_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{}-{n}-{nanos}", std::process::id())
 }
 
-pub async fn update_agent_plugin(AxPath(name): AxPath<String>) -> Response {
-    unavailable(format!(
-        "plugin updates pull and scan new code, which the Rust daemon does not run (plugin '{name}')"
-    ))
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub async fn update_all_agent_plugins() -> Response {
-    unavailable("bulk plugin updates pull and scan new code, which the Rust daemon does not run")
+fn hash_file_hex(path: &Path) -> Result<String, String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex_bytes(&hasher.finalize()))
+}
+
+/// A plugin install name is one safe path segment (`plugins/<name>`).
+fn valid_plugin_segment(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn has_plugin_manifest(dir: &Path) -> bool {
+    ["plugin.yaml", "plugin.yml", "plugin.json"]
+        .iter()
+        .any(|m| dir.join(m).is_file())
+        || dir.join("dashboard").join("manifest.json").is_file()
+}
+
+/// SHA-256 over the sorted `relpath + content` entries of a tree, so a
+/// source change anywhere moves the hash. The install sidecar and a root
+/// `.git` directory are excluded (provenance, not plugin content).
+fn hash_tree(root: &Path) -> Result<String, String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
+            entries.push(entry.path());
+        }
+        entries.sort();
+        for path in entries {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| "hash path outside its tree".to_owned())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                out.push((rel, path, true));
+            } else if meta.is_dir() {
+                if rel == ".git" {
+                    continue;
+                }
+                walk(root, &path, out)?;
+            } else if meta.is_file() {
+                if rel == INSTALL_SIDECAR {
+                    continue;
+                }
+                out.push((rel, path, false));
+            }
+        }
+        Ok(())
+    }
+    let mut items: Vec<(String, PathBuf, bool)> = Vec::new();
+    walk(root, root, &mut items)?;
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = sha2::Sha256::new();
+    for (rel, path, is_link) in &items {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\n");
+        if *is_link {
+            let target = std::fs::read_link(path)
+                .map_err(|e| format!("read link {}: {e}", path.display()))?;
+            hasher.update(b"link:");
+            hasher.update(target.to_string_lossy().as_bytes());
+        } else {
+            let mut file =
+                std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let mut buf = [0u8; 8192];
+            loop {
+                let read = file
+                    .read(&mut buf)
+                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buf[..read]);
+            }
+        }
+        hasher.update(b"\n");
+    }
+    Ok(hex_bytes(&hasher.finalize()))
+}
+
+/// Copy a source directory tree into staging, refusing symlinks (they
+/// could point outside the staged tree) and skipping a root `.git` and
+/// any pre-existing install sidecar (provenance is never copied in).
+fn copy_source_tree(src: &Path, dst: &Path, is_root: bool) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("read {}: {e}", src.display()))?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+    for path in entries {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "install source contains a symlink, which local installs refuse: {}",
+                path.display()
+            ));
+        }
+        if is_root && name == ".git" && meta.is_dir() {
+            continue;
+        }
+        if is_root && name == INSTALL_SIDECAR && meta.is_file() {
+            continue;
+        }
+        let dest = dst.join(&name);
+        if meta.is_dir() {
+            copy_source_tree(&path, &dest, false)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, &dest).map_err(|e| format!("copy {}: {e}", path.display()))?;
+        } else {
+            return Err(format!(
+                "install source contains an unsupported file type: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Extract a `.zip` bundle into staging with zip-slip rejection: every
+/// entry name must be enclosed (the `zip` crate's check plus a raw
+/// traversal/`..` sweep), backslash separators and symlink entries are
+/// refused, and extracted size is capped. Mirrors
+/// `hermes-installer`'s `extract_zip_safely`.
+fn extract_zip_bundle(zip_path: &Path, stage: &Path) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    const MAX_TOTAL: u64 = 1_000_000_000;
+    let file =
+        std::fs::File::open(zip_path).map_err(|e| format!("open {}: {e}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("{} is not a readable .zip bundle: {e}", zip_path.display()))?;
+    std::fs::create_dir_all(stage).map_err(|e| format!("create {}: {e}", stage.display()))?;
+    let mut total: u64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry {i}: {e}"))?;
+        let raw = entry
+            .name()
+            .map_err(|e| format!("zip entry {i}: {e}"))?
+            .into_owned();
+        let looks_traversal = raw.split(['/', '\\']).any(|part| part == "..");
+        if raw.contains('\\') || looks_traversal {
+            return Err(format!("zip entry '{raw}' escapes the install directory"));
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(format!("zip entry '{raw}' escapes the install directory"));
+        };
+        let mode_is_symlink = entry
+            .unix_mode()
+            .map(|mode| mode & 0o170000 == 0o120000)
+            .unwrap_or(false);
+        if entry.is_symlink() || mode_is_symlink {
+            return Err(format!(
+                "zip entry '{raw}' is a symlink, which local installs refuse"
+            ));
+        }
+        let dest = stage.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest)
+                .map_err(|e| format!("create {}: {e}", dest.display()))?;
+            continue;
+        }
+        total = total.saturating_add(entry.size());
+        if total > MAX_TOTAL {
+            return Err("zip bundle extracts to more than 1 GiB; refusing to install it".into());
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let mut out =
+            std::fs::File::create(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+        let mut buf = [0u8; 8192];
+        loop {
+            let read = entry
+                .read(&mut buf)
+                .map_err(|e| format!("zip entry '{raw}': {e}"))?;
+            if read == 0 {
+                break;
+            }
+            out.write_all(&buf[..read])
+                .map_err(|e| format!("write {}: {e}", dest.display()))?;
+        }
+    }
+    // A bundle wrapped in one top-level directory installs its contents.
+    if !has_plugin_manifest(stage) {
+        let children: Vec<PathBuf> = sorted_child_dirs(stage);
+        let total_entries = std::fs::read_dir(stage).map(|r| r.count()).unwrap_or(0);
+        if total_entries == 1
+            && let [inner] = children.as_slice()
+            && has_plugin_manifest(inner)
+        {
+            for entry in
+                std::fs::read_dir(inner).map_err(|e| format!("read {}: {e}", inner.display()))?
+            {
+                let entry = entry.map_err(|e| format!("read {}: {e}", inner.display()))?;
+                let name = entry.file_name();
+                std::fs::rename(entry.path(), stage.join(name))
+                    .map_err(|e| format!("unwrap zip root: {e}"))?;
+            }
+            let _ = std::fs::remove_dir(inner);
+        }
+    }
+    Ok(())
+}
+
+/// The install manifest from a staged tree: native YAML first, then
+/// portable JSON, then the dashboard manifest — the same precedence the
+/// scanners use. It must parse to a mapping.
+fn load_install_manifest(tree: &Path) -> Result<Value, String> {
+    for candidate in ["plugin.yaml", "plugin.yml"] {
+        let path = tree.join(candidate);
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let value = hermes_yaml::parse_yaml_to_value(&text)
+                .map_err(|e| format!("Could not read plugin manifest {}: {e}", path.display()))?;
+            return match value {
+                Value::Object(_) => Ok(value),
+                _ => Err(format!(
+                    "Plugin manifest must be a mapping: {}",
+                    path.display()
+                )),
+            };
+        }
+    }
+    for candidate in [
+        PathBuf::from("plugin.json"),
+        PathBuf::from("dashboard/manifest.json"),
+    ] {
+        let path = tree.join(&candidate);
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let value: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("Could not read plugin manifest {}: {e}", path.display()))?;
+            return match value {
+                Value::Object(_) => Ok(value),
+                _ => Err(format!(
+                    "Plugin manifest must be a mapping: {}",
+                    path.display()
+                )),
+            };
+        }
+    }
+    Err("install source has no plugin manifest (plugin.yaml, plugin.yml, plugin.json, or dashboard/manifest.json)".into())
+}
+
+fn staged_plugin_name(manifest: &Value, fallback: &str) -> Result<String, String> {
+    let name = manifest
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| fallback.to_owned());
+    if !valid_plugin_segment(&name) {
+        return Err(format!(
+            "Invalid plugin name '{name}' in install manifest (a single directory-name segment is required)"
+        ));
+    }
+    Ok(name)
+}
+
+/// Resolve an install identifier to a canonical local source path: a
+/// directory or `.zip` inside the profile home or under `HERMES_HOME`
+/// (relative paths resolve against the profile home). Anything else —
+/// git URLs, `owner/repo` shorthand, paths outside those roots — is
+/// refused with the reason.
+fn resolve_local_source(state: &DashboardState, home: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("file://")
+        .map(|rest| {
+            if rest.starts_with('/') {
+                // `file:///abs/path` (also covers `file:////abs/path`).
+                rest.to_owned()
+            } else {
+                // `file://host/path` keeps only the path part.
+                match rest.find('/') {
+                    Some(idx) => rest[idx..].to_owned(),
+                    None => rest.to_owned(),
+                }
+            }
+        })
+        .unwrap_or_else(|| trimmed.to_owned());
+    let expanded = if let Some(rest) = stripped.strip_prefix("~/") {
+        match std::env::var("HOME") {
+            Ok(home_dir) => PathBuf::from(home_dir).join(rest),
+            Err(_) => PathBuf::from(&stripped),
+        }
+    } else {
+        PathBuf::from(&stripped)
+    };
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        home.join(expanded)
+    };
+    let canonical = candidate.canonicalize().map_err(|_| {
+        format!(
+            "Install source not found: '{raw}'. This daemon installs from a local directory or .zip path under the profile home; git and catalog installs remain operator CLI territory."
+        )
+    })?;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut root_candidates: Vec<PathBuf> = vec![home.to_path_buf(), root_of(state)];
+    if let Ok(env_home) = std::env::var("HERMES_HOME")
+        && !env_home.trim().is_empty()
+    {
+        root_candidates.push(PathBuf::from(env_home));
+    }
+    for root in root_candidates {
+        if let Ok(real) = root.canonicalize()
+            && !roots.contains(&real)
+        {
+            roots.push(real);
+        }
+    }
+    if !roots.iter().any(|r| canonical.starts_with(r)) {
+        return Err(format!(
+            "Install source '{raw}' is outside the profile home and HERMES_HOME; refusing to read it."
+        ));
+    }
+    let is_zip = canonical
+        .extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("zip"))
+        .unwrap_or(false);
+    if !canonical.is_dir() && !(canonical.is_file() && is_zip) {
+        return Err(format!(
+            "Install source '{raw}' is neither a plugin directory nor a .zip bundle."
+        ));
+    }
+    Ok(canonical)
+}
+
+struct StagedInstall {
+    stage_root: PathBuf,
+    manifest: Value,
+    name: String,
+    tree_sha256: String,
+    source_sha256: String,
+    source_path: PathBuf,
+    source_kind: &'static str,
+}
+
+fn discard_staged(staged: &StagedInstall) {
+    let _ = std::fs::remove_dir_all(&staged.stage_root);
+}
+
+/// Stage a validated source tree under `<home>/plugins/.install-<unique>`
+/// (the staging dir itself becomes the plugin dir on publish). Nothing
+/// is moved into its final place here, so a rejection leaves any prior
+/// install untouched.
+fn stage_install_source(home: &Path, source: &Path) -> Result<StagedInstall, String> {
+    let plugins_dir = home.join("plugins");
+    std::fs::create_dir_all(&plugins_dir)
+        .map_err(|e| format!("io: create {}: {e}", plugins_dir.display()))?;
+    let stage_root = plugins_dir.join(format!(".install-{}", unique_suffix()));
+    let staged = (|| -> Result<StagedInstall, String> {
+        let is_zip = !source.is_dir();
+        if is_zip {
+            extract_zip_bundle(source, &stage_root)?;
+        } else {
+            copy_source_tree(source, &stage_root, true)?;
+        }
+        let manifest = load_install_manifest(&stage_root)?;
+        let fallback = if is_zip {
+            source
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let name = staged_plugin_name(&manifest, &fallback)?;
+        let tree_sha256 = hash_tree(&stage_root)?;
+        let source_sha256 = if is_zip {
+            hash_file_hex(source)?
+        } else {
+            tree_sha256.clone()
+        };
+        Ok(StagedInstall {
+            stage_root: stage_root.clone(),
+            manifest,
+            name,
+            tree_sha256,
+            source_sha256,
+            source_path: source.to_path_buf(),
+            source_kind: if is_zip { "zip" } else { "dir" },
+        })
+    })();
+    match staged {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            Err(e)
+        }
+    }
+}
+
+/// Python `_copy_example_files`: `*.example` files seed their real name
+/// once, never overwriting user config on reinstall.
+fn copy_example_files(plugin_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(plugin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".example") else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        let dest = plugin_dir.join(stem);
+        if !dest.exists() {
+            let _ = std::fs::copy(entry.path(), dest);
+        }
+    }
+}
+
+/// Swap a staged tree into `target` by rename. With `force`, the old
+/// tree is parked beside it until the new one lands (restored on
+/// failure); without it, an existing target is a hard refusal. Errors
+/// are plain messages; `io:`-prefixed ones are filesystem failures.
+fn publish_staged_plugin(
+    home: &Path,
+    staged: &StagedInstall,
+    target: &Path,
+    force: bool,
+) -> Result<PathBuf, String> {
+    if staged.source_path.starts_with(target) || target.starts_with(&staged.source_path) {
+        return Err(format!(
+            "Install source overlaps the installed plugin path '{}'; refusing to install it onto itself.",
+            target.display()
+        ));
+    }
+    let plugins_dir = home.join("plugins");
+    let exists = target.symlink_metadata().is_ok();
+    if exists && target.is_symlink() {
+        return Err(format!(
+            "Plugin '{}' is already installed outside the catalog: {} is a link; delete that link to install the local version.",
+            staged.name,
+            target.display()
+        ));
+    }
+    if exists && !force {
+        return Err(format!(
+            "Plugin '{}' already exists. Use force reinstall or run update.",
+            staged.name
+        ));
+    }
+    if exists {
+        let backup = plugins_dir.join(format!(".install-backup-{}", unique_suffix()));
+        std::fs::rename(target, &backup)
+            .map_err(|e| format!("io: park {}: {e}", target.display()))?;
+        if let Err(e) = std::fs::rename(&staged.stage_root, target) {
+            let _ = std::fs::rename(&backup, target);
+            return Err(format!("io: publish {}: {e}", target.display()));
+        }
+        let _ = std::fs::remove_dir_all(&backup);
+    } else {
+        std::fs::rename(&staged.stage_root, target)
+            .map_err(|e| format!("io: publish {}: {e}", target.display()))?;
+    }
+    let sidecar = json!({
+        "plugin_name": staged.name,
+        "source_path": staged.source_path.display().to_string(),
+        "source_kind": staged.source_kind,
+        "sha256": staged.tree_sha256,
+        "source_sha256": staged.source_sha256,
+        "installed_at": iso_from_unix(now_unix_s()),
+    });
+    let sidecar_text = serde_json::to_string_pretty(&sidecar)
+        .map_err(|e| format!("io: install sidecar encode: {e}"))?;
+    atomic_write(&target.join(INSTALL_SIDECAR), sidecar_text.as_bytes())
+        .map_err(|_| "io: write install sidecar".to_owned())?;
+    copy_example_files(target);
+    Ok(target.to_path_buf())
+}
+
+/// Map a stage/publish error string to a response (`io:`prefix = 500).
+fn install_error_response(message: String) -> Response {
+    match message.strip_prefix("io:") {
+        Some(msg) => server_err(msg.trim().to_owned()),
+        None => bad(message),
+    }
+}
+
+fn read_install_sidecar(plugin_dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(plugin_dir.join(INSTALL_SIDECAR)).ok()?;
+    serde_json::from_str::<Value>(&text).ok()
+}
+
+/// Python `_missing_env_specs`: `requires_env` names (plain strings or
+/// `{name, …}` maps) unset in the profile's own `.env`.
+fn missing_env_names(home: &Path, manifest: &Value) -> Vec<String> {
+    let env = read_env_map(home);
+    let mut out = Vec::new();
+    if let Some(items) = manifest.get("requires_env").and_then(Value::as_array) {
+        for item in items {
+            let name = match item {
+                Value::String(s) => Some(s.clone()),
+                _ => item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            };
+            if let Some(name) = name
+                && !name.is_empty()
+                && env.get(&name).is_none_or(|v| v.is_empty())
+            {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+fn set_plugin_enabled_in_config(home: &Path, name: &str, enable: bool) -> ApiResult<()> {
+    mutate_config(home, |config| {
+        let plugins = section_mut(config, "plugins");
+        for (key, add) in [("enabled", enable), ("disabled", !enable)] {
+            let list = plugins
+                .entry(key.to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if !list.is_array() {
+                *list = Value::Array(Vec::new());
+            }
+            if let Value::Array(items) = list {
+                let present = items.iter().any(|i| i.as_str() == Some(name));
+                if add && !present {
+                    items.push(json!(name));
+                } else if !add && present {
+                    items.retain(|i| i.as_str() != Some(name));
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Re-stage one installed plugin from its recorded source and publish
+/// when the content hash changed. `Ok(true)` = updated, `Ok(false)` =
+/// already current. Any failure leaves the installed tree untouched.
+fn refresh_installed_plugin(
+    state: &DashboardState,
+    home: &Path,
+    plugin_dir: &Path,
+    sidecar: &Value,
+) -> Result<bool, String> {
+    let source_raw = sidecar
+        .get("source_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "recorded install source path is missing".to_owned())?;
+    let recorded_name = sidecar
+        .get("plugin_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let source = resolve_local_source(state, home, source_raw)?;
+    let staged = stage_install_source(home, &source)?;
+    if !recorded_name.is_empty() && staged.name != recorded_name {
+        discard_staged(&staged);
+        return Err(format!(
+            "install source manifest name '{}' no longer matches installed plugin '{recorded_name}'",
+            staged.name
+        ));
+    }
+    let recorded_tree = sidecar.get("sha256").and_then(Value::as_str).unwrap_or("");
+    let recorded_source = sidecar
+        .get("source_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or(recorded_tree);
+    if staged.tree_sha256 == recorded_tree && staged.source_sha256 == recorded_source {
+        discard_staged(&staged);
+        return Ok(false);
+    }
+    if let Err(e) = publish_staged_plugin(home, &staged, plugin_dir, true) {
+        discard_staged(&staged);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Installed plugin dirs under the profile's own `plugins/` root (one
+/// category level deep, mirroring the scanners), dot-dirs skipped.
+fn installed_plugin_dirs(home: &Path) -> Vec<PathBuf> {
+    let plugins_dir = home.join("plugins");
+    let mut out = Vec::new();
+    for child in sorted_child_dirs(&plugins_dir) {
+        let leaf = child
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if leaf.starts_with('.') {
+            continue;
+        }
+        if child.join(INSTALL_SIDECAR).is_file() || has_plugin_manifest(&child) {
+            out.push(child);
+        } else {
+            for grand in sorted_child_dirs(&child) {
+                if grand.join(INSTALL_SIDECAR).is_file() || has_plugin_manifest(&grand) {
+                    out.push(grand);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub async fn install_agent_plugin(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let home = match resolve_home(&state, &uri, Some(&body)) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let identifier = body
+        .get("identifier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let catalog_name = body
+        .get("catalog_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !catalog_name.is_empty() {
+        return bad(format!(
+            "'{catalog_name}' is not in the available catalog in this daemon. Install from a local directory or .zip path under the profile home instead."
+        ));
+    }
+    if identifier.is_empty() {
+        return bad("Provide an identifier or a catalog_name.");
+    }
+    if body
+        .get("ref")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.trim().is_empty())
+    {
+        return bad(
+            "ref pinning applies to git sources, which this daemon does not install; omit ref for a local install.",
+        );
+    }
+    let force = truthy(body.get("force"));
+    let enable = body.get("enable").map(|v| truthy(Some(v))).unwrap_or(true);
+    let source = match resolve_local_source(&state, &home, &identifier) {
+        Ok(s) => s,
+        Err(e) => return bad(e),
+    };
+    let staged = match stage_install_source(&home, &source) {
+        Ok(s) => s,
+        Err(e) => return install_error_response(e),
+    };
+    let target = home.join("plugins").join(&staged.name);
+    if let Err(e) = publish_staged_plugin(&home, &staged, &target, force) {
+        discard_staged(&staged);
+        return install_error_response(e);
+    }
+    if enable && let Err(e) = set_plugin_enabled_in_config(&home, &staged.name, true) {
+        return e;
+    }
+    let after_install = target.join("after-install.md");
+    Json(json!({
+        "ok": true,
+        "plugin_name": staged.name,
+        "warnings": ["Custom (unreviewed) source — not from the Hermes catalog."],
+        "python_dependencies": [],
+        "missing_env": missing_env_names(&home, &staged.manifest),
+        "after_install_path": if after_install.is_file() {
+            Value::String(after_install.display().to_string())
+        } else {
+            Value::Null
+        },
+        "enabled": enable,
+        "restart_required": enable,
+        "source_kind": staged.source_kind,
+        "sha256": staged.tree_sha256,
+    }))
+    .into_response()
+}
+
+pub async fn update_agent_plugin(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(name): AxPath<String>,
+    _body: Option<Json<Value>>,
+) -> Response {
+    let name = match validate_plugin_name(&name) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let found = installed_plugin_dirs(&home).into_iter().find(|dir| {
+        let leaf = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+        leaf.as_deref() == Some(name.as_str())
+            || read_install_sidecar(dir)
+                .and_then(|s| {
+                    s.get("plugin_name")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .as_deref()
+                == Some(name.as_str())
+            || read_agent_manifest(dir).get("name").and_then(Value::as_str) == Some(name.as_str())
+    });
+    let Some(plugin_dir) = found else {
+        return not_found(format!("plugin not found: {name}"));
+    };
+    let Some(sidecar) = read_install_sidecar(&plugin_dir) else {
+        return bad(format!(
+            "Plugin '{name}' has no recorded local source; it was not installed from a local path by this daemon and cannot be updated here."
+        ));
+    };
+    let canonical = sidecar
+        .get("plugin_name")
+        .and_then(Value::as_str)
+        .unwrap_or(name.as_str())
+        .to_owned();
+    match refresh_installed_plugin(&state, &home, &plugin_dir, &sidecar) {
+        Ok(updated) => Json(json!({
+            "ok": true,
+            "name": canonical,
+            "unchanged": !updated,
+        }))
+        .into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn update_all_agent_plugins(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let mut results: Vec<Value> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut current: usize = 0;
+    for plugin_dir in installed_plugin_dirs(&home) {
+        let leaf = plugin_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(sidecar) = read_install_sidecar(&plugin_dir) else {
+            let display_name = read_agent_manifest(&plugin_dir)
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or(leaf);
+            skipped.push(json!({
+                "name": display_name,
+                "reason": "no recorded local source (not installed from a local path by this daemon)",
+            }));
+            continue;
+        };
+        let display_name = sidecar
+            .get("plugin_name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(leaf);
+        match refresh_installed_plugin(&state, &home, &plugin_dir, &sidecar) {
+            Ok(true) => results.push(json!({
+                "name": display_name, "status": "updated", "detail": "",
+            })),
+            Ok(false) => {
+                current += 1;
+                results.push(json!({
+                    "name": display_name, "status": "current", "detail": "",
+                }));
+            }
+            Err(e) => results.push(json!({
+                "name": display_name, "status": "failed", "detail": e,
+            })),
+        }
+    }
+    Json(json!({
+        "results": results,
+        "skipped": skipped,
+        "current": current,
+    }))
+    .into_response()
 }
 
 pub async fn remove_agent_plugin(AxPath(name): AxPath<String>) -> Response {
@@ -3405,12 +4257,29 @@ mod tests {
             "hidden plugin must not list: {listed}"
         );
 
-        // Install/update are structured 409s, never fake successes.
-        let install = install_agent_plugin(Json(json!({ "identifier": "demo" }))).await;
-        assert_eq!(install.status(), StatusCode::CONFLICT);
-        let install_body =
-            body_json(install_agent_plugin(Json(json!({ "identifier": "demo" }))).await).await;
-        assert_eq!(install_body["reason"], "not_available_in_rust_daemon");
+        // A bare name is not a local source: refused honestly, never faked.
+        let install = install_agent_plugin(
+            State(state.clone()),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(json!({ "identifier": "demo" })),
+        )
+        .await;
+        assert_eq!(install.status(), StatusCode::BAD_REQUEST);
+        let install_body = body_json(
+            install_agent_plugin(
+                State(state.clone()),
+                uri("/api/dashboard/agent-plugins/install"),
+                Json(json!({ "identifier": "demo" })),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            install_body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("Install source not found")),
+            "{install_body}"
+        );
     }
 
     #[tokio::test]
@@ -3517,5 +4386,249 @@ mod tests {
         // Removed catalog stays removed with Python's 410.
         let catalog_install = install_mcp_catalog().await;
         assert_eq!(catalog_install.status(), StatusCode::GONE);
+    }
+
+    fn write_plugin_source(dir: &Path, name: &str, version: &str, body: &str) -> PathBuf {
+        let src = dir.join("incoming").join(name);
+        std::fs::create_dir_all(&src).expect("source dir");
+        std::fs::write(
+            src.join("plugin.yaml"),
+            format!(
+                "name: {name}\nversion: \"{version}\"\ndescription: demo plugin\nrequires_env:\n  - DEMO_KEY\n"
+            ),
+        )
+        .expect("manifest");
+        std::fs::write(src.join("hello.txt"), body).expect("payload");
+        src
+    }
+
+    fn build_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in entries {
+            writer.start_file(*name, options).expect("zip entry");
+            writer.write_all(content.as_bytes()).expect("zip content");
+        }
+        writer.finish().expect("zip finish").into_inner()
+    }
+
+    #[tokio::test]
+    async fn local_dir_install_update_and_update_all() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let src = write_plugin_source(home, "demo", "1.0", "v1\n");
+
+        // Install from the local source directory (SPA body shape).
+        let installed = body_json(
+            install_agent_plugin(
+                State(state.clone()),
+                uri("/api/dashboard/agent-plugins/install"),
+                Json(json!({ "identifier": src.display().to_string(), "enable": true })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(installed["ok"], true);
+        assert_eq!(installed["plugin_name"], "demo");
+        assert_eq!(installed["enabled"], true);
+        assert_eq!(installed["missing_env"], json!(["DEMO_KEY"]));
+        // Reinstall without force refuses and leaves the tree untouched.
+        let refused = install_agent_plugin(
+            State(state.clone()),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(json!({ "identifier": src.display().to_string(), "enable": true })),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let target = home.join("plugins/demo");
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).expect("installed file"),
+            "v1\n"
+        );
+        let sidecar: Value = serde_json::from_str(
+            &std::fs::read_to_string(target.join(".hermes-install.json")).expect("sidecar"),
+        )
+        .expect("sidecar json");
+        assert_eq!(sidecar["plugin_name"], "demo");
+        assert_eq!(sidecar["source_kind"], "dir");
+        assert!(
+            sidecar["sha256"].as_str().is_some_and(|s| s.len() == 64),
+            "{sidecar}"
+        );
+        let config = read_config(home).expect("config");
+        assert_eq!(config["plugins"]["enabled"], json!(["demo"]));
+
+        // Manual plugin without a sidecar is skipped by update-all.
+        let manual = home.join("plugins/manual");
+        std::fs::create_dir_all(&manual).expect("manual dir");
+        std::fs::write(manual.join("plugin.yaml"), "name: manual\nversion: \"1\"\n")
+            .expect("manual manifest");
+
+        // Unchanged source: update-all reports current, single update unchanged.
+        let outcome = body_json(
+            update_all_agent_plugins(
+                State(state.clone()),
+                uri("/api/dashboard/agent-plugins/update-all"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(outcome["current"], 1);
+        let results = outcome["results"].as_array().expect("results");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["status"], "current");
+        assert_eq!(outcome["skipped"][0]["name"], "manual");
+
+        // Change the source: update refreshes the installed tree.
+        std::fs::write(src.join("hello.txt"), "v2\n").expect("mutate source");
+        let updated = body_json(
+            update_agent_plugin(
+                State(state.clone()),
+                uri("/api/dashboard/agent-plugins/demo/update"),
+                AxPath("demo".into()),
+                Some(Json(json!({}))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(updated["ok"], true);
+        assert_eq!(updated["unchanged"], false);
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).expect("refreshed file"),
+            "v2\n"
+        );
+        let again = body_json(
+            update_agent_plugin(
+                State(state.clone()),
+                uri("/api/dashboard/agent-plugins/demo/update"),
+                AxPath("demo".into()),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(again["unchanged"], true);
+
+        // Force reinstall after another source change also refreshes.
+        std::fs::write(src.join("hello.txt"), "v3\n").expect("mutate source");
+        let forced = install_agent_plugin(
+            State(state.clone()),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(json!({ "identifier": src.display().to_string(), "force": true })),
+        )
+        .await;
+        assert_eq!(forced.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(target.join("hello.txt")).expect("forced file"),
+            "v3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn zip_install_zip_slip_and_invalid_manifest_rejections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let bundles = home.join("bundles");
+        std::fs::create_dir_all(&bundles).expect("bundles dir");
+
+        // A wrapped single-root bundle installs its contents.
+        let good = bundles.join("zipdemo.zip");
+        std::fs::write(
+            &good,
+            build_zip(&[
+                (
+                    "zipdemo/plugin.json",
+                    "{\"name\":\"zipdemo\",\"version\":\"2.0\"}",
+                ),
+                ("zipdemo/data.txt", "zip-v1\n"),
+            ]),
+        )
+        .expect("bundle");
+        let installed = install_agent_plugin(
+            State(state.clone()),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(json!({ "identifier": good.display().to_string() })),
+        )
+        .await;
+        assert_eq!(installed.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(home.join("plugins/zipdemo/data.txt")).expect("zip file"),
+            "zip-v1\n"
+        );
+
+        // Zip-slip entries are rejected and nothing lands outside staging.
+        let evil = bundles.join("evil.zip");
+        std::fs::write(
+            &evil,
+            build_zip(&[
+                ("plugin.json", "{\"name\":\"evil\"}"),
+                ("../evil.txt", "pwned\n"),
+            ]),
+        )
+        .expect("evil bundle");
+        let slipped = install_agent_plugin(
+            State(state.clone()),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(json!({ "identifier": evil.display().to_string(), "force": true })),
+        )
+        .await;
+        assert_eq!(slipped.status(), StatusCode::BAD_REQUEST);
+        assert!(!home.join("plugins/evil.txt").exists());
+        assert!(!home.join("evil.txt").exists());
+        assert!(!home.join("plugins/evil").exists());
+
+        // An invalid manifest (non-mapping) is rejected; prior install untouched.
+        let bad_src = home.join("incoming/broken");
+        std::fs::create_dir_all(&bad_src).expect("broken dir");
+        std::fs::write(bad_src.join("plugin.yaml"), "- just\n- a\n- list\n")
+            .expect("broken manifest");
+        let rejected = install_agent_plugin(
+            State(state.clone()),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(json!({ "identifier": bad_src.display().to_string(), "force": true })),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            std::fs::read_to_string(home.join("plugins/zipdemo/data.txt")).expect("prior file"),
+            "zip-v1\n"
+        );
+
+        // A traversal plugin name in the manifest is rejected too.
+        let traversal_src = home.join("incoming/traversal");
+        std::fs::create_dir_all(&traversal_src).expect("traversal dir");
+        std::fs::write(
+            traversal_src.join("plugin.yaml"),
+            "name: ../escape\nversion: \"1\"\n",
+        )
+        .expect("traversal manifest");
+        let refused = install_agent_plugin(
+            State(state.clone()),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(json!({ "identifier": traversal_src.display().to_string() })),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(!home.join("escape").exists());
+    }
+
+    #[tokio::test]
+    async fn install_source_outside_profile_home_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let state = test_state(dir.path());
+        let src = write_plugin_source(outside.path(), "demo", "1.0", "v1\n");
+        let refused = install_agent_plugin(
+            State(state),
+            uri("/api/dashboard/agent-plugins/install"),
+            Json(json!({ "identifier": src.display().to_string() })),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(!dir.path().join("plugins/demo").exists());
     }
 }

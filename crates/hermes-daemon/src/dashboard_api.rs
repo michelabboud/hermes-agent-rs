@@ -610,8 +610,296 @@ pub async fn get_config_defaults() -> Response {
     Json(json!({})).into_response()
 }
 
-pub async fn get_config_schema() -> Response {
-    Json(json!({ "fields": {}, "category_order": [] })).into_response()
+/// Static schema asset: upstream Python `CONFIG_SCHEMA`
+/// (`hermes_cli/web_server_config.py`, auto-built from `DEFAULT_CONFIG`
+/// with `_SCHEMA_OVERRIDES` + category merges) dumped verbatim together
+/// with `_CATEGORY_ORDER` (`hermes_cli/web_routers/config_env.py`).
+/// Regenerate by importing `CONFIG_SCHEMA` in the upstream checkout and
+/// dumping `{"fields": ..., "category_order": ...}` as JSON. Per-request
+/// dynamic provider options are merged over it below, mirroring Python's
+/// `_schema_with_dynamic_provider_options`.
+const CONFIG_SCHEMA_ASSET: &str = include_str!("../assets/config-schema.json");
+
+fn config_schema_asset() -> Value {
+    static CACHE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            serde_json::from_str(CONFIG_SCHEMA_ASSET)
+                .unwrap_or_else(|_| json!({ "fields": {}, "category_order": [] }))
+        })
+        .clone()
+}
+
+/// Runtime built-in voice providers (Python `BUILTIN_TTS_PROVIDERS` in
+/// `speech/command_provider.py` / `BUILTIN_STT_PROVIDERS` in
+/// `speech/transcription/settings.py`): a config-declared command provider
+/// may not shadow these names, because the runtime resolves built-ins
+/// before config lookup.
+const BUILTIN_TTS_PROVIDERS: &[&str] = &[
+    "edge",
+    "elevenlabs",
+    "openai",
+    "minimax",
+    "xai",
+    "mistral",
+    "gemini",
+    "neutts",
+    "kittentts",
+    "piper",
+    "deepinfra",
+];
+const BUILTIN_STT_PROVIDERS: &[&str] = &[
+    "local",
+    "local_command",
+    "groq",
+    "openai",
+    "mistral",
+    "xai",
+    "elevenlabs",
+    "deepinfra",
+];
+
+/// True when `value` declares a command-type voice provider: `type` absent
+/// or normalizing to `"command"`, and `command` a non-empty string
+/// (mirrors Python `_is_command_provider_block`).
+fn is_command_provider_block(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    match map.get("type") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(ptype)) => {
+            let normalized = ptype.trim().to_lowercase();
+            if !normalized.is_empty() && normalized != "command" {
+                return false;
+            }
+        }
+        Some(_) => return false,
+    }
+    map.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| !command.trim().is_empty())
+}
+
+fn push_provider_option(
+    names: &mut Vec<String>,
+    seen: &mut std::collections::BTreeSet<String>,
+    raw: &str,
+) {
+    let name = raw.trim();
+    if !name.is_empty() && seen.insert(name.to_lowercase()) {
+        names.push(name.to_owned());
+    }
+}
+
+fn add_command_providers(
+    block: &Map<String, Value>,
+    builtins: &[&str],
+    names: &mut Vec<String>,
+    seen: &mut std::collections::BTreeSet<String>,
+) {
+    for (name, value) in block {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || builtins
+                .iter()
+                .any(|builtin| builtin.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        if is_command_provider_block(value) {
+            push_provider_option(names, seen, name);
+        }
+    }
+}
+
+/// `<kind>.provider` options as Python `_custom_provider_options` computes
+/// them from config: built-in display list first, then command-type
+/// providers declared under `<kind>.providers.<name>` and the legacy
+/// `<kind>.<name>` blocks (excluding runtime built-ins), then the
+/// currently configured provider so a custom active name stays selectable.
+/// Python also appends names from its in-process TTS/STT plugin registries;
+/// no Rust equivalent registry exists, so those names are not merged.
+fn custom_provider_options(kind: &str, base: &[String], cfg: &Value) -> Vec<String> {
+    let builtins: &[&str] = if kind == "tts" {
+        BUILTIN_TTS_PROVIDERS
+    } else {
+        BUILTIN_STT_PROVIDERS
+    };
+    let mut names: Vec<String> = base.to_vec();
+    let mut seen: std::collections::BTreeSet<String> =
+        names.iter().map(|n| n.trim().to_lowercase()).collect();
+    let empty = json!({});
+    let section = cfg.get(kind).unwrap_or(&empty);
+    if let Some(providers) = section.get("providers").and_then(Value::as_object) {
+        add_command_providers(providers, builtins, &mut names, &mut seen);
+    }
+    if let Some(map) = section.as_object() {
+        let legacy: Map<String, Value> = map
+            .iter()
+            .filter(|(key, _)| key.as_str() != "providers")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        add_command_providers(&legacy, builtins, &mut names, &mut seen);
+    }
+    if let Some(current) = section.get("provider").and_then(Value::as_str) {
+        push_provider_option(&mut names, &mut seen, current);
+    }
+    names
+}
+
+/// Core memory sentinels (Python `CORE_MEMORY_PROVIDER_SENTINELS`): these
+/// select the built-in store and normalize to `""`.
+const CORE_MEMORY_PROVIDER_SENTINELS: &[&str] = &["", "default", "builtin", "built-in", "none"];
+
+fn normalize_memory_provider_name(value: Option<&Value>) -> String {
+    let trimmed = value.and_then(Value::as_str).unwrap_or("").trim();
+    if CORE_MEMORY_PROVIDER_SENTINELS
+        .iter()
+        .any(|sentinel| sentinel.eq_ignore_ascii_case(trimmed))
+    {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Cheap directory heuristic mirroring Python `_is_memory_provider_dir`:
+/// `__init__.py` whose first 8 KB mention the registration entry point or
+/// the provider contract, with a whole-package text scan (standing in for
+/// Python's AST fallback `_defines_memory_provider`) when they do not.
+fn is_memory_provider_dir(path: &Path) -> bool {
+    let Ok(source) = std::fs::read_to_string(path.join("__init__.py")) else {
+        return false;
+    };
+    let text = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    let head_end = text
+        .char_indices()
+        .nth(8192)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    let head = &text[..head_end];
+    if head.contains("register_memory_provider") || head.contains("MemoryProvider") {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.path().extension().is_some_and(|ext| ext == "py")
+            && std::fs::read_to_string(entry.path()).is_ok_and(|source| {
+                source.contains("register_memory_provider") || source.contains("(MemoryProvider")
+            })
+    })
+}
+
+/// User-installed memory provider names under the profile home's
+/// `plugins/` directory (Python's `$HERMES_HOME/plugins/` scan).
+fn scan_memory_provider_names(home: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(home.join("plugins")) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.iter()
+        .filter(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            !name.is_empty()
+                && !name.starts_with('_')
+                && !name.starts_with('.')
+                && is_memory_provider_dir(path)
+        })
+        .filter_map(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect()
+}
+
+/// `memory.provider` options: `""` (built-in only) first, then every
+/// discovered provider name sorted (asset-bundled names merged with the
+/// profile scan), then the currently configured provider when it is no
+/// longer discoverable (mirrors Python `_memory_provider_schema_options`).
+fn memory_provider_options(base: &[String], home: &Path, cfg: &Value) -> Vec<String> {
+    let mut discovered: Vec<String> = base
+        .iter()
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .collect();
+    for name in scan_memory_provider_names(home) {
+        if !discovered.contains(&name) {
+            discovered.push(name);
+        }
+    }
+    discovered.sort();
+    discovered.dedup();
+    let mut options = vec![String::new()];
+    options.extend(discovered);
+    let current =
+        normalize_memory_provider_name(cfg.get("memory").and_then(|memory| memory.get("provider")));
+    if !current.is_empty() && !options.contains(&current) {
+        options.push(current);
+    }
+    options
+}
+
+fn schema_select_options(fields: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
+    fields.get(key)?.get("options")?.as_array().map(|options| {
+        options
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+}
+
+/// Embedded schema with the discovery-driven `*.provider` options merged
+/// from the profile's config and plugin dirs, mirroring Python
+/// `_schema_with_dynamic_provider_options`. Fields without select options
+/// (including `stt.provider`, absent from `DEFAULT_CONFIG`) are left as-is.
+fn schema_with_dynamic_provider_options(home: &Path, cfg: &Value) -> Value {
+    let mut body = config_schema_asset();
+    if let Some(fields) = body.get_mut("fields").and_then(Value::as_object_mut) {
+        for kind in ["tts", "stt"] {
+            let key = format!("{kind}.provider");
+            if let Some(base) = schema_select_options(fields, &key) {
+                let merged = custom_provider_options(kind, &base, cfg);
+                if let Some(entry) = fields.get_mut(&key) {
+                    entry["options"] = json!(merged);
+                }
+            }
+        }
+        if let Some(base) = schema_select_options(fields, "memory.provider") {
+            let merged = memory_provider_options(&base, home, cfg);
+            if let Some(entry) = fields.get_mut("memory.provider") {
+                entry["options"] = json!(merged);
+            }
+        }
+    }
+    body
+}
+
+pub async fn get_config_schema(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    // Python serves the static schema when the profile config fails to
+    // load (`load_config` error -> `CONFIG_SCHEMA`), so a broken
+    // config.yaml degrades to unmerged options instead of a 500.
+    match read_config_file(&home) {
+        Ok(cfg) => Json(schema_with_dynamic_provider_options(&home, &cfg)).into_response(),
+        Err(_) => Json(config_schema_asset()).into_response(),
+    }
 }
 
 pub async fn get_config_issues() -> Response {
@@ -1715,6 +2003,183 @@ mod tests {
             body_json(get_model_info(State(state.clone()), uri("/api/model/info")).await).await;
         assert_eq!(info["model"], "gpt-x");
         assert_eq!(info["provider"], "openai");
+    }
+
+    fn schema_options(body: &Value, field: &str) -> Vec<String> {
+        body["fields"][field]["options"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{field} options array"))
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn config_schema_serves_python_fields_and_category_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let body =
+            body_json(get_config_schema(State(state), uri("/api/config/schema")).await).await;
+        assert_eq!(
+            body["category_order"],
+            json!([
+                "general",
+                "agent",
+                "terminal",
+                "display",
+                "delegation",
+                "memory",
+                "compression",
+                "security",
+                "browser",
+                "voice",
+                "tts",
+                "stt",
+                "logging",
+                "discord",
+                "auxiliary"
+            ])
+        );
+        let fields = body["fields"].as_object().expect("fields object");
+        assert!(
+            fields.len() > 900,
+            "expected the full Python schema, got {} fields",
+            fields.len()
+        );
+        let model = fields.get("model").expect("model field");
+        assert_eq!(model["type"], "string");
+        assert_eq!(model["category"], "general");
+        assert_eq!(
+            model["description"],
+            "Default model (e.g. anthropic/claude-sonnet-4.6)"
+        );
+        let context_length = fields
+            .get("model_context_length")
+            .expect("model_context_length field");
+        assert_eq!(context_length["type"], "number");
+        assert_eq!(context_length["category"], "general");
+        // Auto-generated description: Python title() over the dotted path.
+        let max_turns = fields
+            .get("agent.max_turns")
+            .expect("agent.max_turns field");
+        assert_eq!(max_turns["description"], "Agent \u{2192} Max Turns");
+        assert_eq!(max_turns["category"], "agent");
+        // Category merge: approvals folds into the security tab.
+        assert_eq!(fields["approvals.mode"]["category"], "security");
+        assert_eq!(fields["approvals.mode"]["type"], "select");
+        let timezone = fields.get("timezone").expect("timezone field");
+        assert_eq!(timezone["type"], "select");
+        assert_eq!(timezone["searchable"], true);
+        assert_eq!(timezone["clearable"], true);
+        let tts_options = schema_options(&body, "tts.provider");
+        assert_eq!(tts_options.first().map(String::as_str), Some("edge"));
+        assert!(tts_options.iter().any(|option| option == "piper"));
+        // Python quirk preserved: DEFAULT_CONFIG has no `stt.provider`
+        // leaf, so the static schema has no such field to merge into.
+        assert!(!fields.contains_key("stt.provider"));
+        let memory_options = schema_options(&body, "memory.provider");
+        assert_eq!(memory_options.first().map(String::as_str), Some(""));
+    }
+
+    #[tokio::test]
+    async fn config_schema_merges_config_declared_command_providers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "tts:\n  provider: edge\n  providers:\n    myvoice:\n      type: command\n      command: say hello\n    OpenAI:\n      command: hijack\n    badtype:\n      type: plugin\n      command: nope\n    nocmd:\n      type: command\n  legacyvoice:\n    command: say legacy\nstt:\n  provider: customstt\nmemory:\n  provider: removedmem\n",
+        )
+        .expect("write config");
+        let state = test_state(dir.path());
+        let body =
+            body_json(get_config_schema(State(state), uri("/api/config/schema")).await).await;
+        let tts_options = schema_options(&body, "tts.provider");
+        assert_eq!(tts_options.first().map(String::as_str), Some("edge"));
+        let myvoice = tts_options
+            .iter()
+            .position(|option| option == "myvoice")
+            .expect("canonical command provider merged");
+        let legacyvoice = tts_options
+            .iter()
+            .position(|option| option == "legacyvoice")
+            .expect("legacy command provider merged");
+        assert!(
+            myvoice < legacyvoice,
+            "canonical block precedes legacy block"
+        );
+        assert_eq!(
+            tts_options
+                .iter()
+                .filter(|option| option.eq_ignore_ascii_case("openai"))
+                .count(),
+            1,
+            "runtime built-in names cannot be shadowed by a config command provider"
+        );
+        assert!(!tts_options.iter().any(|option| option == "badtype"));
+        assert!(!tts_options.iter().any(|option| option == "nocmd"));
+        let memory_options = schema_options(&body, "memory.provider");
+        assert_eq!(memory_options.first().map(String::as_str), Some(""));
+        assert_eq!(
+            memory_options.last().map(String::as_str),
+            Some("removedmem"),
+            "configured-but-undiscoverable provider stays selectable"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_schema_scans_profile_memory_plugins_and_scopes_by_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        for (name, marker) in [
+            (
+                "custommem",
+                "def register_memory_provider(ctx):\n    pass\n",
+            ),
+            ("notaprovider", "# just a comment\n"),
+            ("_hidden", "def register_memory_provider(ctx):\n    pass\n"),
+        ] {
+            let plugin_dir = home.join("plugins").join(name);
+            std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+            std::fs::write(plugin_dir.join("__init__.py"), marker).expect("write plugin");
+        }
+        let work_home = home.join("profiles").join("work");
+        std::fs::create_dir_all(&work_home).expect("mkdir work profile");
+        std::fs::write(
+            work_home.join("config.yaml"),
+            "tts:\n  providers:\n    workvoice:\n      command: say work\n",
+        )
+        .expect("write work config");
+        let state = test_state(home);
+        let default_body =
+            body_json(get_config_schema(State(state.clone()), uri("/api/config/schema")).await)
+                .await;
+        let memory_options = schema_options(&default_body, "memory.provider");
+        assert!(memory_options.iter().any(|option| option == "custommem"));
+        assert!(!memory_options.iter().any(|option| option == "notaprovider"));
+        assert!(!memory_options.iter().any(|option| option == "_hidden"));
+        let tts_options = schema_options(&default_body, "tts.provider");
+        assert!(!tts_options.iter().any(|option| option == "workvoice"));
+
+        let work_body = body_json(
+            get_config_schema(State(state), uri("/api/config/schema?profile=work")).await,
+        )
+        .await;
+        let work_tts = schema_options(&work_body, "tts.provider");
+        assert!(work_tts.iter().any(|option| option == "workvoice"));
+        let work_memory = schema_options(&work_body, "memory.provider");
+        assert!(!work_memory.iter().any(|option| option == "custommem"));
+    }
+
+    #[tokio::test]
+    async fn config_schema_falls_back_to_static_on_unreadable_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("config.yaml")).expect("mkdir config.yaml");
+        let state = test_state(dir.path());
+        let body =
+            body_json(get_config_schema(State(state), uri("/api/config/schema")).await).await;
+        let fields = body["fields"].as_object().expect("fields object");
+        assert!(fields.len() > 900);
+        assert_eq!(fields["model"]["type"], "string");
     }
 
     #[tokio::test]

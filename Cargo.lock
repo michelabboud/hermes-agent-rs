@@ -3111,6 +3111,8 @@ dependencies = [
  "hermes-skills",
  "hermes-store",
  "hermes-tools",
+ "hermes-tui-gateway",
+ "hermes-update",
  "hermes-yaml",
  "hmac",
  "jiff",
@@ -3126,6 +3128,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "zip",
 ]
 
 [[package]]

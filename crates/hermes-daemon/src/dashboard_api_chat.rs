@@ -1151,4 +1151,323 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let _router: Router = routes().with_state(test_state(dir.path()));
     }
+
+    // ---- real tui-gateway end-to-end through routes() ----------------------
+    //
+    // The tests below spin the actual `hermes-tui-gateway` (`serve` on
+    // 127.0.0.1:0 with the echo responder its own live tests use), mount
+    // this module's `routes()` on an ephemeral port, point the proxy at
+    // the gateway via `PORT_TUI_WS` (bare-port shape, as production
+    // does), mint a ticket through the real `POST /api/auth/ws-ticket`
+    // handler over HTTP, and run the JSON-RPC conversation the SPA's
+    // `GatewayClient` performs (`gateway.ready` event, `initialize`
+    // alias of `client.hello`, `session.create`/`session.list`,
+    // `prompt.submit`, replay fetch) through the `/api/ws` proxy.
+
+    type TestWsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn recv_ws_json(client: &mut TestWsClient) -> Value {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
+            .await
+            .expect("ws frame within timeout")
+            .expect("ws frame present")
+            .expect("ws frame ok");
+        match frame {
+            tungstenite::Message::Text(text) => {
+                serde_json::from_str(&text).expect("gateway frame is json")
+            }
+            other => panic!("expected text json frame, got {other:?}"),
+        }
+    }
+
+    /// Send one JSON-RPC request (string ids, as the SPA's
+    /// `JsonRpcGatewayClient` uses its `w` prefix) and await the reply
+    /// carrying the same id, skipping any interleaved event frames.
+    async fn rpc_call(client: &mut TestWsClient, id: &str, method: &str, params: Value) -> Value {
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        client
+            .send(tungstenite::Message::Text(req.to_string().into()))
+            .await
+            .expect("send rpc request");
+        loop {
+            let frame = recv_ws_json(client).await;
+            if frame.get("id") == Some(&json!(id)) {
+                return frame;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_routes_real_gateway_jsonrpc_conversation_and_ticket_gate() {
+        // Real gateway on an ephemeral loopback port, echo responder.
+        let (gw_addr, gw_handle) = hermes_tui_gateway::serve(
+            hermes_tui_gateway::AppState::with_echo(),
+            "127.0.0.1:0".parse().expect("loopback addr"),
+        )
+        .await
+        .expect("serve tui gateway");
+
+        // routes() resolves its upstream from PORT_TUI_WS at request
+        // time (bare port -> ws://127.0.0.1:<port>/ws). This is the only
+        // test that mutates the variable; the prior value is restored
+        // before the server/gateway handles are torn down.
+        // SAFETY: edition 2024 makes env mutation unsafe because other
+        // threads may read the environment concurrently. No other test
+        // in this module connects upstream via the env value (the proxy
+        // echo test injects its upstream; PTY tests only forward it
+        // as a child env string), so the race window is benign here.
+        let prev_port_tui_ws = std::env::var("PORT_TUI_WS").ok();
+        unsafe { std::env::set_var("PORT_TUI_WS", gw_addr.port().to_string()) };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = serve_on_ephemeral(routes().with_state(test_state(dir.path()))).await;
+
+        // Wrong ticket and missing credential are rejected before the
+        // websocket upgrade (handshake error, no socket).
+        for bad_url in [
+            format!("ws://{addr}/api/ws?ticket=bogus.ticket"),
+            format!("ws://{addr}/api/ws"),
+            format!("ws://{addr}/api/ws?internal=whatever"),
+        ] {
+            assert!(
+                tokio_tungstenite::connect_async(&bad_url).await.is_err(),
+                "must reject before upgrade: {bad_url}"
+            );
+        }
+
+        // Mint a ticket through the real HTTP handler route.
+        let minted: Value = reqwest::Client::new()
+            .post(format!("http://{addr}/api/auth/ws-ticket"))
+            .send()
+            .await
+            .expect("mint ticket request")
+            .error_for_status()
+            .expect("mint ticket status ok")
+            .json()
+            .await
+            .expect("mint ticket json");
+        assert_eq!(minted["ttl_seconds"], TICKET_TTL_SECONDS);
+        let ticket = minted["ticket"].as_str().expect("ticket string").to_owned();
+        assert!(!ticket.is_empty());
+
+        // Connect through the proxy exactly as the SPA does:
+        // /api/ws?ticket=<minted> (base64url ticket is query-safe).
+        let url = format!("ws://{addr}/api/ws?ticket={ticket}");
+        let (mut client, _resp) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("connect proxied ws with minted ticket");
+
+        // The gateway's unsolicited ready event arrives first.
+        let ready = recv_ws_json(&mut client).await;
+        assert_eq!(ready["method"], "event");
+        assert_eq!(ready["params"]["type"], "gateway.ready");
+        let epoch = ready["params"]["replay_epoch"]
+            .as_str()
+            .expect("replay epoch")
+            .to_owned();
+        assert!(!epoch.is_empty());
+
+        // initialize (alias of client.hello) negotiates the protocol.
+        let hello = rpc_call(&mut client, "w1", "initialize", json!({})).await;
+        assert!(hello.get("error").is_none(), "initialize reply: {hello}");
+        assert_eq!(hello["result"]["protocol"], "hermes-gateway-v1");
+        assert_eq!(hello["result"]["replay_epoch"].as_str().unwrap(), epoch);
+
+        // Session create + list, as ChatSidebar's sidecar flow does.
+        let created = rpc_call(
+            &mut client,
+            "w2",
+            "session.create",
+            json!({"title": "p4-proxy-test"}),
+        )
+        .await;
+        let session_id = created["result"]["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_owned();
+        assert!(!session_id.is_empty());
+
+        let listed = rpc_call(&mut client, "w3", "session.list", json!({})).await;
+        let sessions = listed["result"]["sessions"].as_array().expect("sessions");
+        assert!(
+            sessions
+                .iter()
+                .any(|s| s["session_id"].as_str() == Some(&session_id)),
+            "session.list must contain the created session: {listed}"
+        );
+
+        // Prompt submit against the gateway's echo responder.
+        let submit = rpc_call(
+            &mut client,
+            "w4",
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "ping over ws"}),
+        )
+        .await;
+        assert!(
+            submit.get("error").is_none(),
+            "prompt.submit reply: {submit}"
+        );
+        assert_eq!(submit["result"]["status"], "streaming");
+        assert_eq!(submit["result"]["assistant_text"], "echo: ping over ws");
+        assert!(
+            submit["result"]["admission_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "admission id present: {submit}"
+        );
+
+        // Replay fetch proves the turn events were produced upstream
+        // and streamed back through the proxy intact.
+        let replay = rpc_call(
+            &mut client,
+            "w5",
+            "session.events.since",
+            json!({"session_id": session_id, "last_seen": 0}),
+        )
+        .await;
+        let events = replay["result"]["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 3, "replay events: {replay}");
+        assert_eq!(events[0]["type"], "message.start");
+        assert_eq!(events[1]["type"], "message.delta");
+        assert_eq!(events[1]["payload"]["text"], "echo: ping over ws");
+        assert_eq!(events[2]["type"], "message.complete");
+
+        // gateway.ping is answered by the gateway transport.
+        let ping = rpc_call(&mut client, "w6", "gateway.ping", json!({})).await;
+        assert_eq!(ping["result"]["ok"], true);
+
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+
+        // SAFETY: same rationale as the set above; restoring the prior
+        // value before the (env-independent) replay-rejection check.
+        unsafe {
+            match &prev_port_tui_ws {
+                Some(v) => std::env::set_var("PORT_TUI_WS", v),
+                None => std::env::remove_var("PORT_TUI_WS"),
+            }
+        }
+
+        // The minted ticket was single-use: presenting it again is
+        // rejected at the dashboard gate before any upgrade.
+        assert!(
+            tokio_tungstenite::connect_async(&url).await.is_err(),
+            "replayed ticket must be rejected"
+        );
+
+        gw_handle.abort();
+    }
+
+    /// Accumulate PTY output frames until `needle` appears in the
+    /// collected bytes (or the deadline passes / the socket ends).
+    /// Returns the full collected text for assertion.
+    async fn pty_collect_until(
+        client: &mut TestWsClient,
+        collected: &mut Vec<u8>,
+        needle: &str,
+    ) -> String {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !String::from_utf8_lossy(collected).contains(needle) {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await {
+                Ok(Some(Ok(tungstenite::Message::Binary(b)))) => {
+                    collected.extend_from_slice(&b);
+                }
+                Ok(Some(Ok(tungstenite::Message::Text(t)))) => {
+                    collected.extend_from_slice(t.as_bytes());
+                }
+                Ok(Some(Ok(tungstenite::Message::Close(_)))) | Ok(None) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(collected).into_owned()
+    }
+
+    #[tokio::test]
+    async fn pty_interactive_echo_resize_echo_via_ticket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Test command seam: an interactive /bin/sh behind the PTY.
+        let program = ("/bin/sh".to_string(), Vec::<String>::new());
+        let addr = serve_on_ephemeral(pty_test_router(dir.path(), program)).await;
+
+        // PTY connects carry the same single-use ticket credential
+        // (scope `pty`) the SPA mints via buildWsUrl in gated mode.
+        let ticket = issue_ticket_with(ticket_issuer(), &random_jti()).expect("mint ticket");
+        let url = format!("ws://{addr}/api/pty?ticket={ticket}");
+        let (mut client, _resp) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("connect pty with ticket");
+
+        let mut collected: Vec<u8> = Vec::new();
+
+        // Literal task input: typed line executes and its output
+        // (plus the tty's own echo of the input line) is streamed
+        // back as binary frames.
+        client
+            .send(tungstenite::Message::Text("echo hello-pty\n".into()))
+            .await
+            .expect("send echo line");
+        let out = pty_collect_until(&mut client, &mut collected, "hello-pty").await;
+        assert!(out.contains("hello-pty"), "first echo output: {out:?}");
+
+        // Arithmetic marker proves real execution, not just tty echo
+        // of the input line (the input echo contains the literal
+        // `$((40+2))` text, never `computed-42`).
+        client
+            .send(tungstenite::Message::Text(
+                "echo computed-$((40+2))\n".into(),
+            ))
+            .await
+            .expect("send computed echo");
+        let out = pty_collect_until(&mut client, &mut collected, "computed-42").await;
+        assert!(out.contains("computed-42"), "computed echo output: {out:?}");
+
+        // Resize escape (cols;rows, as ChatPage sends) is consumed
+        // locally: no crash, and the shell still answers afterwards.
+        client
+            .send(tungstenite::Message::Text("\x1b[RESIZE:24;80]".into()))
+            .await
+            .expect("send resize escape");
+        client
+            .send(tungstenite::Message::Text(
+                "echo after-resize-$((60+6))\n".into(),
+            ))
+            .await
+            .expect("send after-resize echo");
+        let out = pty_collect_until(&mut client, &mut collected, "after-resize-66").await;
+        assert!(
+            out.contains("after-resize-66"),
+            "echo after resize escape: {out:?}"
+        );
+
+        // JSON resize control frame likewise, then one more echo.
+        client
+            .send(tungstenite::Message::Text(
+                "{\"type\":\"resize\",\"cols\":80,\"rows\":24}".into(),
+            ))
+            .await
+            .expect("send json resize");
+        client
+            .send(tungstenite::Message::Text(
+                "echo json-resize-ok-$((1+1))\n".into(),
+            ))
+            .await
+            .expect("send after json resize echo");
+        let out = pty_collect_until(&mut client, &mut collected, "json-resize-ok-2").await;
+        assert!(
+            out.contains("json-resize-ok-2"),
+            "echo after json resize: {out:?}"
+        );
+
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+    }
 }

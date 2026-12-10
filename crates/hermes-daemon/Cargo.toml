@@ -45,16 +45,19 @@ hermes-providers = { path = "../hermes-providers" }
 hermes-security = { path = "../hermes-security" }
 hermes-skills = { path = "../hermes-skills" }
 hermes-store = { path = "../hermes-store" }
+hermes-update = { path = "../hermes-update" }
 hermes-yaml = { path = "../hermes-yaml" }
 libc = "0.2.191"
 serde = { version = "1.0.230", features = ["derive"] }
 jiff = "=1.1.1"
 rust-embed = "8"
 serde_json = "1.0.157"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 
 [dev-dependencies]
+hermes-tui-gateway = { path = "../hermes-tui-gateway" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 secrecy = "0.10.3"
 tempfile = "3.27.0"
