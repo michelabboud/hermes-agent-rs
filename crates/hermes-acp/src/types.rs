@@ -1,0 +1,313 @@
+//! JSON-RPC envelope and ACP DTO shapes carried over the wire.
+//!
+//! Field names use ACP's camelCase wire convention (`protocolVersion`,
+//! `sessionId`, `stopReason`, …), matching the Python `acp` SDK (0.9.0)
+//! serialisation.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// ACP protocol version answered by `initialize`.
+pub const PROTOCOL_VERSION: u64 = 1;
+
+/// JSON-RPC 2.0 error codes used by this crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCode {
+    /// `-32700`: the frame body was not valid JSON (or framing was bad).
+    ParseError,
+    /// `-32600`: the value is not a well-formed JSON-RPC request.
+    InvalidRequest,
+    /// `-32601`: unknown method.
+    MethodNotFound,
+    /// `-32602`: params failed validation (missing/wrong-typed field,
+    /// unknown session, …).
+    InvalidParams,
+    /// `-32603`: backing store / responder failure.
+    InternalError,
+}
+
+impl ErrorCode {
+    /// Numeric JSON-RPC code.
+    pub fn code(self) -> i64 {
+        match self {
+            ErrorCode::ParseError => -32700,
+            ErrorCode::InvalidRequest => -32600,
+            ErrorCode::MethodNotFound => -32601,
+            ErrorCode::InvalidParams => -32602,
+            ErrorCode::InternalError => -32603,
+        }
+    }
+
+    /// Standard JSON-RPC message for the code.
+    pub fn message(self) -> &'static str {
+        match self {
+            ErrorCode::ParseError => "Parse error",
+            ErrorCode::InvalidRequest => "Invalid Request",
+            ErrorCode::MethodNotFound => "Method not found",
+            ErrorCode::InvalidParams => "Invalid params",
+            ErrorCode::InternalError => "Internal error",
+        }
+    }
+}
+
+/// One JSON-RPC error object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonRpcError {
+    /// One of the standard codes.
+    pub code: ErrorCode,
+    /// Human-readable detail (defaults to the standard message).
+    pub message: String,
+    /// Optional structured detail (`data` member).
+    pub data: Option<Value>,
+}
+
+impl JsonRpcError {
+    /// Error with the standard message for `code`.
+    pub fn new(code: ErrorCode) -> Self {
+        Self {
+            code,
+            message: code.message().to_string(),
+            data: None,
+        }
+    }
+
+    /// Error with a specific message.
+    pub fn with_message(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// Serialise as a JSON-RPC `error` object.
+    pub fn to_value(&self) -> Value {
+        let mut obj = json!({
+            "code": self.code.code(),
+            "message": self.message,
+        });
+        if let Some(data) = &self.data {
+            obj["data"] = data.clone();
+        }
+        obj
+    }
+}
+
+/// Why a prompt turn stopped; serialises as ACP `stopReason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The turn completed normally.
+    EndTurn,
+    /// The turn was cancelled via `session/cancel`.
+    Cancelled,
+    /// The responder refused the prompt (Python in-process refusal path).
+    Refusal,
+    /// Output token budget exhausted (responder-reported).
+    MaxTokens,
+    /// Turn-request budget exhausted (responder-reported).
+    MaxTurnRequests,
+}
+
+impl StopReason {
+    /// Wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopReason::EndTurn => "end_turn",
+            StopReason::Cancelled => "cancelled",
+            StopReason::Refusal => "refusal",
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::MaxTurnRequests => "max_turn_requests",
+        }
+    }
+}
+
+/// One content block of a `session/prompt` request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptBlock {
+    /// Block kind (`"text"`, `"image"`, …). Missing on the wire is
+    /// tolerated and treated as `"text"` when a `text` field is present.
+    #[serde(rename = "type", default = "default_block_type")]
+    pub kind: String,
+    /// Text payload for text blocks.
+    #[serde(default)]
+    pub text: String,
+}
+
+fn default_block_type() -> String {
+    "text".to_string()
+}
+
+/// Params of `session/new`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSessionParams {
+    /// Working directory for the session; defaults to `"."`.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Editor MCP servers offered by the client. Accepted and ignored in
+    /// this subset (no MCP registration here).
+    #[serde(default)]
+    pub mcp_servers: Option<Value>,
+}
+
+/// Result of `session/new`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSessionResult {
+    /// Fresh ACP session id handed to the client.
+    pub session_id: String,
+}
+
+/// Params of `session/prompt`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptParams {
+    /// ACP session the prompt belongs to.
+    pub session_id: String,
+    /// Prompt content blocks in order.
+    pub prompt: Vec<PromptBlock>,
+}
+
+/// Result of `session/prompt`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptResult {
+    /// How the turn stopped.
+    pub stop_reason: StopReason,
+}
+
+/// Params of `session/cancel`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelParams {
+    /// ACP session whose current turn should be cancelled.
+    pub session_id: String,
+}
+
+/// `session/update` params carrying one streamed text delta.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUpdateParams {
+    /// Owning ACP session.
+    pub session_id: String,
+    /// The update object itself.
+    pub update: AgentMessageChunk,
+}
+
+/// One `agent_message_chunk` update: a text delta of the assistant reply.
+///
+/// All deltas of one turn share one `message_id` (the Python adapter's
+/// per-session allocator closes and reopens the id at message boundaries).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessageChunk {
+    /// Discriminator, always `"agent_message_chunk"` here.
+    pub session_update: &'static str,
+    /// Delta content block.
+    pub content: TextContent,
+    /// Stable id shared by every delta of the same assistant message.
+    pub message_id: String,
+}
+
+/// A text content block on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TextContent {
+    /// Always `"text"`.
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// The text itself.
+    pub text: String,
+}
+
+/// Result of `initialize` (capability negotiation).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeResult {
+    /// Protocol version this agent speaks.
+    pub protocol_version: u64,
+    /// Agent identity.
+    pub agent_info: AgentInfo,
+    /// Advertised capabilities. This subset speaks plain text prompts and
+    /// creates new sessions; `loadSession`/fork/list/resume are *not*
+    /// implemented here and therefore not advertised.
+    pub agent_capabilities: AgentCapabilities,
+    /// Authentication methods. Empty: this subset performs no auth
+    /// negotiation (Python advertises provider + terminal setup methods).
+    pub auth_methods: Vec<Value>,
+}
+
+/// `agentInfo` object.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    /// Agent name.
+    pub name: String,
+    /// Agent version (crate version).
+    pub version: String,
+}
+
+/// `agentCapabilities` object (subset; unimplemented features are `false`
+/// or omitted, never advertised).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCapabilities {
+    /// Loading an existing session is not implemented in this subset.
+    pub load_session: bool,
+    /// Prompt capabilities (text-only in this subset).
+    pub prompt_capabilities: PromptCapabilities,
+    /// Session capabilities (none in this subset).
+    pub session_capabilities: SessionCapabilities,
+}
+
+/// `promptCapabilities` object.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCapabilities {
+    /// Image blocks are not handled in this subset.
+    pub image: bool,
+    /// Audio blocks are not handled in this subset.
+    pub audio: bool,
+    /// Embedded resource blocks are not handled in this subset.
+    pub embedded_context: bool,
+}
+
+/// `sessionCapabilities` object (subset).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCapabilities {
+    /// Forking is not implemented in this subset.
+    #[serde(skip)]
+    pub _private: (),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_codes_match_jsonrpc() {
+        assert_eq!(ErrorCode::ParseError.code(), -32700);
+        assert_eq!(ErrorCode::InvalidRequest.code(), -32600);
+        assert_eq!(ErrorCode::MethodNotFound.code(), -32601);
+        assert_eq!(ErrorCode::InvalidParams.code(), -32602);
+        assert_eq!(ErrorCode::InternalError.code(), -32603);
+    }
+
+    #[test]
+    fn stop_reason_wire_spellings() {
+        assert_eq!(StopReason::EndTurn.as_str(), "end_turn");
+        assert_eq!(StopReason::Cancelled.as_str(), "cancelled");
+        assert_eq!(
+            serde_json::to_string(&StopReason::EndTurn).unwrap(),
+            "\"end_turn\""
+        );
+    }
+
+    #[test]
+    fn prompt_block_type_defaults_to_text() {
+        let block: PromptBlock = serde_json::from_str(r#"{"text":"hi"}"#).unwrap();
+        assert_eq!(block.kind, "text");
+        assert_eq!(block.text, "hi");
+    }
+}

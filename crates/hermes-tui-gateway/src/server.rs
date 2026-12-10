@@ -1,0 +1,169 @@
+//! Axum websocket transport.
+//!
+//! Bind address comes from the `PORT_TUI_WS` environment variable (the
+//! troll-reserved `tui-ws` component port): a bare port number or a
+//! full `host:port` value is accepted. When the variable is unset or
+//! unparseable the server falls back to the ephemeral loopback address
+//! `127.0.0.1:0`, which is also what tests use. No port number is
+//! hardcoded anywhere in this crate.
+
+use crate::dispatch::dispatch_raw;
+use crate::state::AppState;
+use axum::Router;
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::response::Response;
+use axum::routing::get;
+use futures::{SinkExt, StreamExt};
+use serde_json::json;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("failed to bind {addr}: {source}")]
+    Bind {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Resolve the listen address from `PORT_TUI_WS`, falling back to
+/// `127.0.0.1:0` (loopback, ephemeral port) when unset or invalid.
+pub fn bind_addr_from_env() -> SocketAddr {
+    let fallback: SocketAddr = "127.0.0.1:0"
+        .parse()
+        .expect("loopback ephemeral fallback parses");
+    let Ok(raw) = std::env::var("PORT_TUI_WS") else {
+        return fallback;
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return fallback;
+    }
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        return addr;
+    }
+    if let Ok(port) = raw.parse::<u16>() {
+        return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    }
+    fallback
+}
+
+/// HTTP router: the websocket endpoint lives at `/ws`. There is no
+/// other surface in this crate.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .with_state(Arc::new(state))
+}
+
+type SharedState = Arc<AppState>;
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<SharedState>) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(state, socket))
+}
+
+async fn handle_socket(state: SharedState, socket: WebSocket) {
+    let (mut sender, mut receiver) = socket.split();
+    let ready = json!({
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+            "type": "gateway.ready",
+            "replay_epoch": state.replay_epoch(),
+            "change_events": true,
+        },
+    });
+    if sender
+        .send(Message::Text(ready.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    while let Some(Ok(message)) = receiver.next().await {
+        match message {
+            Message::Text(text) => {
+                let text = text.to_string();
+                if is_gateway_ping(&text) {
+                    let id = serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v.get("id").cloned())
+                        .unwrap_or(serde_json::Value::Null);
+                    let pong = json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}});
+                    if sender
+                        .send(Message::Text(pong.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                if let Some(reply) = dispatch_raw(&state, &text)
+                    && sender.send(Message::Text(reply.into())).await.is_err()
+                {
+                    return;
+                }
+            }
+            Message::Ping(payload) => {
+                if sender.send(Message::Pong(payload)).await.is_err() {
+                    return;
+                }
+            }
+            Message::Close(_) => break,
+            Message::Binary(_) | Message::Pong(_) => {}
+        }
+    }
+}
+
+fn is_gateway_ping(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.get("method")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .is_some_and(|method| method == "gateway.ping")
+}
+
+/// Bind `addr` and serve in the background. Returns the actual local
+/// address (resolving an ephemeral port) and the server task handle.
+pub async fn serve(
+    state: AppState,
+    addr: SocketAddr,
+) -> Result<
+    (
+        SocketAddr,
+        tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    ),
+    ServeError,
+> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|source| ServeError::Bind { addr, source })?;
+    let local_addr = listener.local_addr().expect("listener has a local addr");
+    let handle = tokio::spawn(async move {
+        match axum::serve(listener, router(state)).await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(error),
+        }
+    });
+    Ok((local_addr, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_addr_always_parses_to_loopback_or_env_value() {
+        let addr = bind_addr_from_env();
+        // Whatever PORT_TUI_WS holds in the test environment, the helper
+        // must yield a usable socket address without hardcoding a port.
+        assert!(addr.ip().is_loopback() || addr.ip().is_unspecified());
+    }
+}

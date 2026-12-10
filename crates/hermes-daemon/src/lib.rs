@@ -1,0 +1,46 @@
+//! Hermes gateway daemon crate (`hermes-gateway` binary + dashboard
+//! HTTP surface).
+//!
+//! Owns process supervision only:
+//! - per-profile-home PID lock (`gateway.lock` flock + `gateway.pid`
+//!   record) so a second instance fails fast;
+//! - a tick-based supervision loop over `Box<dyn PlatformAdapter>`
+//!   registries (the frozen F3a trait from `hermes-gateway`) with
+//!   bounded polls and graceful drain-before-close on shutdown;
+//! - two HTTP listeners: gateway placeholder routes on the gateway
+//!   listener and the dashboard surface (HTML shell, `/health`,
+//!   `/api/status`) on its own listener. Binds come from
+//!   `PORT_GATEWAY` / `PORT_DASHBOARD` env vars (troll reservation),
+//!   falling back to `127.0.0.1:0`; no port number is hardcoded.
+//!
+//! Database ownership: this crate opens NO database file. Its only
+//! persistent writes are the PID/lock identity files in the profile
+//! home. Turn persistence is the integrator-wired
+//! [`InboundHandler`]'s job via the `hermes-contracts` `SessionPort`
+//! trait (hard constraint 1) — the binary ships a logging
+//! placeholder handler and an empty adapter registry as explicit
+//! seams, labelled as such in `src/main.rs`.
+//!
+//! Optional systemd notification (`sd_notify` datagrams, feature
+//! `systemd`) lives in [`systemd`]; without the feature the module
+//! is inert.
+
+pub mod config;
+pub mod error;
+pub mod http;
+pub mod pid_lock;
+pub mod state;
+pub mod supervisor;
+
+#[cfg(feature = "systemd")]
+pub mod systemd;
+
+pub use config::{BindConfig, PORT_DASHBOARD_ENV, PORT_GATEWAY_ENV};
+pub use error::{DaemonError, DaemonResult};
+pub use http::{DASHBOARD_HTML, dashboard_router, gateway_router};
+pub use pid_lock::{PidLock, PidRecord};
+pub use state::RuntimeState;
+pub use supervisor::{
+    DrainReport, InboundHandler, ShutdownReceiver, ShutdownSender, Supervisor, SupervisorConfig,
+    shutdown_pair,
+};

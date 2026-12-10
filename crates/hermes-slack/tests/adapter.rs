@@ -1,0 +1,358 @@
+//! Integration tests for the Slack adapter over the in-memory fake
+//! transport. No network, no bound ports, dummy tokens only.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hermes_gateway::{InboundMessage, OutboundMessage, PlatformAdapter};
+use hermes_slack::block_kit::{actions_block, button_block, section_block};
+use hermes_slack::transport::{FakeTransport, TransportError};
+use hermes_slack::{STALE_AFTER, SlackAdapter, SlackConfig};
+
+fn fake_adapter() -> (SlackAdapter, Arc<FakeTransport>) {
+    let fake = Arc::new(FakeTransport::new());
+    let adapter = SlackAdapter::new(SlackConfig::for_test(), fake.clone());
+    (adapter, fake)
+}
+
+fn outbound(chat_id: &str, text: &str, reply_to: Option<&str>) -> OutboundMessage {
+    OutboundMessage {
+        chat_id: chat_id.to_owned(),
+        text: text.to_owned(),
+        reply_to: reply_to.map(ToOwned::to_owned),
+    }
+}
+
+fn message_frame(envelope_id: &str, ts: &str, thread_ts: Option<&str>, text: &str) -> String {
+    let mut event = serde_json::json!({
+        "type": "message", "user": "U1", "channel": "C1",
+        "text": text, "ts": ts, "channel_type": "channel",
+    });
+    if let Some(thread) = thread_ts {
+        event["thread_ts"] = serde_json::json!(thread);
+    }
+    serde_json::json!({
+        "envelope_id": envelope_id,
+        "type": "events_api",
+        "accepts_response_payload": false,
+        "payload": {"type": "event_callback", "event": event},
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn send_returns_ts_receipt_and_posts_chat_payload() {
+    let (adapter, fake) = fake_adapter();
+    assert_eq!(adapter.platform(), "slack");
+    let receipt = adapter
+        .send(&outbound("C1", "hello slack", Some("1700000000.000100")))
+        .await
+        .expect("send ok");
+    assert_eq!(receipt, "1700000000.000000"); // first fake ts
+    let posted = fake.posted_payloads();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0]["channel"], "C1");
+    assert_eq!(posted[0]["text"], "hello slack");
+    assert_eq!(posted[0]["thread_ts"], "1700000000.000100");
+    assert_eq!(posted[0]["mrkdwn"], true);
+}
+
+#[tokio::test]
+async fn send_chunks_long_text_and_returns_last_ts() {
+    let (adapter, fake) = fake_adapter();
+    let long = "a".repeat(40_000);
+    let receipt = adapter
+        .send(&outbound("C1", &long, None))
+        .await
+        .expect("send ok");
+    // Two chunks (39000 + 1000); receipt is the final chunk's ts.
+    assert_eq!(receipt, "1700000000.000001");
+    let posted = fake.posted_payloads();
+    assert_eq!(posted.len(), 2);
+    assert_eq!(posted[0]["text"].as_str().unwrap().chars().count(), 39000);
+    assert_eq!(posted[1]["text"].as_str().unwrap().chars().count(), 1000);
+}
+
+#[tokio::test]
+async fn send_rejects_empty_and_maps_api_errors() {
+    let (adapter, fake) = fake_adapter();
+    let err = adapter
+        .send(&outbound("C1", "   ", None))
+        .await
+        .expect_err("empty must fail");
+    assert!(matches!(err, hermes_gateway::AdapterError::Platform { .. }));
+    assert!(fake.posted_payloads().is_empty());
+
+    fake.queue_post_result(Err(TransportError::Api("channel_not_found".into())));
+    let err = adapter
+        .send(&outbound("Cnope", "hi", None))
+        .await
+        .expect_err("api error must fail");
+    match err {
+        hermes_gateway::AdapterError::Platform { platform, message } => {
+            assert_eq!(platform, "slack");
+            assert_eq!(message, "channel_not_found");
+        }
+        other => panic!("expected Platform error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn send_blocks_falls_back_without_blocks_on_rejection() {
+    let (adapter, fake) = fake_adapter();
+    fake.queue_post_result(Err(TransportError::Api("invalid_blocks".into())));
+    fake.queue_post_result(Ok("1700000009.000009".into()));
+    let blocks = vec![
+        section_block("pick one"),
+        actions_block(vec![button_block("Yes", "act_yes", "1", Some("primary"))]),
+    ];
+    let receipt = adapter
+        .send_blocks("C1", "pick one", &blocks, None)
+        .await
+        .expect("fallback send ok");
+    assert_eq!(receipt, "1700000009.000009");
+    let posted = fake.posted_payloads();
+    assert_eq!(posted.len(), 2);
+    assert_eq!(posted[0]["blocks"][0]["type"], "section");
+    assert!(posted[1].get("blocks").is_none(), "retry must drop blocks");
+    assert_eq!(posted[1]["text"], "pick one"); // text fallback preserved
+}
+
+#[tokio::test]
+async fn inbound_loop_acks_normalizes_and_tracks_watermark() {
+    let (adapter, fake) = fake_adapter();
+    adapter.start().await.expect("start ok");
+    fake.push_socket_frame(message_frame(
+        "env-42",
+        "1700000005.000005",
+        Some("1700000000.000100"),
+        "in thread",
+    ));
+
+    let msg: InboundMessage = tokio::time::timeout(Duration::from_secs(5), adapter.next_inbound())
+        .await
+        .expect("inbound within timeout")
+        .expect("one inbound");
+    assert_eq!(msg.platform, "slack");
+    assert_eq!(msg.chat_id, "C1");
+    assert_eq!(msg.user_id, "U1");
+    assert_eq!(msg.text, "in thread");
+    assert_eq!(msg.message_id.as_deref(), Some("1700000005.000005"));
+
+    // Envelope was acked on the socket.
+    let sent = fake.sent_frames();
+    assert_eq!(sent, vec!["{\"envelope_id\":\"env-42\"}".to_owned()]);
+
+    // Watermark advanced to the threaded reply ts.
+    assert_eq!(
+        adapter
+            .watermarks()
+            .watermark("C1", "1700000000.000100")
+            .as_deref(),
+        Some("1700000005.000005")
+    );
+
+    // An older replay does not rewind the watermark.
+    fake.push_socket_frame(message_frame(
+        "env-43",
+        "1700000001.000001",
+        Some("1700000000.000100"),
+        "replay",
+    ));
+    let replay = tokio::time::timeout(Duration::from_secs(5), adapter.next_inbound())
+        .await
+        .expect("replay within timeout")
+        .expect("replay inbound");
+    assert_eq!(replay.text, "replay");
+    assert_eq!(
+        adapter
+            .watermarks()
+            .watermark("C1", "1700000000.000100")
+            .as_deref(),
+        Some("1700000005.000005")
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_frames_are_dropped_and_counted_not_fatal() {
+    let (adapter, fake) = fake_adapter();
+    adapter.start().await.expect("start ok");
+    fake.push_socket_frame("{not json at all");
+    fake.push_socket_frame(
+        r#"{"envelope_id":"bad-1","type":"events_api","payload":{"type":"event_callback","event":{"type":"message","user":"U1","text":"no channel","ts":"1700000000.1"}}}"#,
+    );
+    fake.push_socket_frame(message_frame(
+        "env-good",
+        "1700000010.000010",
+        None,
+        "still alive",
+    ));
+
+    let msg = tokio::time::timeout(Duration::from_secs(5), adapter.next_inbound())
+        .await
+        .expect("valid frame within timeout")
+        .expect("valid inbound");
+    assert_eq!(msg.text, "still alive");
+
+    // Both bad frames were counted; the bad envelope was still acked.
+    assert_eq!(adapter.malformed_count(), 2);
+    assert!(fake.sent_frames().iter().any(|f| f.contains("bad-1")));
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_is_cancel_before_close_and_idempotent() {
+    let (adapter, fake) = fake_adapter();
+    adapter.start().await.expect("start ok");
+    fake.push_socket_frame(message_frame(
+        "env-1",
+        "1700000001.000001",
+        None,
+        "before shutdown",
+    ));
+    let _ = tokio::time::timeout(Duration::from_secs(5), adapter.next_inbound())
+        .await
+        .expect("inbound within timeout")
+        .expect("one inbound");
+
+    adapter.shutdown().await;
+    // Ordered proof: ack loop cancelled (and awaited) BEFORE socket close.
+    assert_eq!(
+        adapter.shutdown_events(),
+        vec!["ack-loop-cancelled".to_owned(), "socket-closed".to_owned()]
+    );
+    assert!(fake.socket_closed());
+
+    // Channel closed: next_inbound yields None promptly.
+    let after = tokio::time::timeout(Duration::from_secs(5), adapter.next_inbound())
+        .await
+        .expect("next_inbound must not hang after shutdown");
+    assert!(after.is_none());
+
+    // Sends fail closed after shutdown.
+    let err = adapter
+        .send(&outbound("C1", "too late", None))
+        .await
+        .expect_err("send after shutdown must fail");
+    assert!(matches!(err, hermes_gateway::AdapterError::Unavailable(_)));
+
+    // Idempotent: second shutdown changes nothing.
+    adapter.shutdown().await;
+    assert_eq!(adapter.shutdown_events().len(), 2);
+}
+
+#[tokio::test]
+async fn watchdog_detects_stale_socket_and_redials() {
+    let (adapter, fake) = fake_adapter();
+    adapter.start().await.expect("start ok");
+    let now = Instant::now();
+    assert!(!adapter.watchdog_stale(now), "fresh socket is not stale");
+    let stale_now = now + STALE_AFTER + Duration::from_secs(1);
+    assert!(adapter.watchdog_stale(stale_now));
+
+    let redialed = adapter.tick_watchdog(stale_now).await;
+    assert!(redialed, "stale tick must redial");
+
+    // Loop is live again on the new socket.
+    fake.push_socket_frame(message_frame(
+        "env-wd",
+        "1700000020.000020",
+        None,
+        "after redial",
+    ));
+    let msg = tokio::time::timeout(Duration::from_secs(5), adapter.next_inbound())
+        .await
+        .expect("inbound after redial within timeout")
+        .expect("inbound after redial");
+    assert_eq!(msg.text, "after redial");
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn ssrf_guard_blocks_fetch_before_transport() {
+    let (adapter, fake) = fake_adapter();
+    fake.set_fetch_result(Ok(b"png-bytes".to_vec()));
+
+    for bad in [
+        "https://user:pass@example.com/x.png",
+        "ftp://example.com/x.png",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1/internal",
+        "https://metadata.google.internal/x",
+    ] {
+        let err = adapter
+            .fetch_media(bad)
+            .await
+            .expect_err("unsafe url must be rejected");
+        assert!(
+            matches!(err, hermes_gateway::AdapterError::Platform { .. }),
+            "expected Platform error for {bad}: {err:?}"
+        );
+    }
+    assert!(
+        fake.fetch_calls().is_empty(),
+        "rejected URLs must never fetch"
+    );
+
+    // Slack-CDN-only fetch: non-Slack host rejected even though generic-safe.
+    let err = adapter
+        .fetch_slack_file("https://example.com/files-pri/T-F/x.png")
+        .await
+        .expect_err("non-CDN slack file must be rejected");
+    assert!(matches!(err, hermes_gateway::AdapterError::Platform { .. }));
+    assert!(fake.fetch_calls().is_empty());
+
+    // Allowed URLs reach the transport exactly once each.
+    let bytes = adapter
+        .fetch_media("https://example.com/x.png")
+        .await
+        .expect("safe fetch ok");
+    assert_eq!(bytes, b"png-bytes");
+    let bytes = adapter
+        .fetch_slack_file("https://files.slack.com/files-pri/T123-F456/img.png")
+        .await
+        .expect("slack file fetch ok");
+    assert_eq!(bytes, b"png-bytes");
+    assert_eq!(fake.fetch_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn adapter_is_object_safe() {
+    let (adapter, _fake) = fake_adapter();
+    let boxed: Box<dyn PlatformAdapter> = Box::new(adapter);
+    assert_eq!(boxed.platform(), "slack");
+    let receipt = boxed
+        .send(&outbound("C1", "via trait object", None))
+        .await
+        .expect("send via dyn");
+    assert_eq!(receipt, "1700000000.000000");
+    boxed.shutdown().await;
+}
+
+#[test]
+fn config_requires_both_tokens() {
+    // from_vars is the from_env core; exercise every missing-token branch
+    // without mutating process env (unsafe set_var in edition 2024).
+    let err = SlackConfig::from_vars(None, None).expect_err("missing tokens must fail");
+    match &err {
+        hermes_gateway::AdapterError::Unavailable(msg) => {
+            assert!(msg.contains("SLACK_BOT_TOKEN"), "got: {msg}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    let err =
+        SlackConfig::from_vars(Some("xoxb-dummy".into()), None).expect_err("missing app token");
+    match &err {
+        hermes_gateway::AdapterError::Unavailable(msg) => {
+            assert!(msg.contains("SLACK_APP_TOKEN"), "got: {msg}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    // Blank counts as missing.
+    assert!(SlackConfig::from_vars(Some("  ".into()), Some("xapp-dummy".into())).is_err());
+    let cfg = SlackConfig::from_vars(Some("xoxb-dummy".into()), Some("xapp-dummy".into()))
+        .expect("both tokens ok");
+    assert_eq!(cfg.bot_token, "xoxb-dummy");
+    assert_eq!(cfg.app_token, "xapp-dummy");
+}

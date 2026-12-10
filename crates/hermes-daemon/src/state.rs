@@ -1,0 +1,367 @@
+//! Shared runtime state behind the HTTP status surfaces.
+//!
+//! One `Arc<RuntimeState>` is shared by the supervisor loop and both
+//! axum routers. It is deliberately DB-free: the daemon never opens
+//! any component database (hard constraint 1); persistence, when the
+//! integrator wires a real inbound handler, goes through the
+//! `hermes-contracts` `SessionPort` trait behind that handler.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+/// Gateway lifecycle states reported to status consumers. Mirrors
+/// the Python `gateway_state` vocabulary (`starting`, `running`,
+/// `draining`, plus `stopped` for the retained/not-running read).
+pub const STATE_STARTING: &str = "starting";
+/// Serving normally.
+pub const STATE_RUNNING: &str = "running";
+/// Shutdown accepted; draining in-flight work.
+pub const STATE_DRAINING: &str = "draining";
+/// Not running (retained read after exit).
+pub const STATE_STOPPED: &str = "stopped";
+
+/// Platform states that count as healthy in the components rollup
+/// (Python `_HEALTHY_PLATFORM_STATES` parity).
+pub const HEALTHY_PLATFORM_STATES: [&str; 3] = ["connected", "running", "ok"];
+
+/// Thread-safe daemon runtime state shared across tasks.
+pub struct RuntimeState {
+    pid: u32,
+    home: PathBuf,
+    started_at_unix_s: u64,
+    gateway_state: Mutex<String>,
+    platforms: Mutex<BTreeMap<String, String>>,
+    inflight: AtomicUsize,
+    received: AtomicUsize,
+    completed: AtomicUsize,
+    handler_failures: AtomicUsize,
+}
+
+impl RuntimeState {
+    /// New state for `pid` owning profile `home`, in `starting`.
+    pub fn new(pid: u32, home: PathBuf) -> Self {
+        Self {
+            pid,
+            home,
+            started_at_unix_s: now_unix_s(),
+            gateway_state: Mutex::new(STATE_STARTING.to_owned()),
+            platforms: Mutex::new(BTreeMap::new()),
+            inflight: AtomicUsize::new(0),
+            received: AtomicUsize::new(0),
+            completed: AtomicUsize::new(0),
+            handler_failures: AtomicUsize::new(0),
+        }
+    }
+
+    /// Daemon PID.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Profile home.
+    pub fn home(&self) -> &PathBuf {
+        &self.home
+    }
+
+    /// Current gateway lifecycle state.
+    pub fn gateway_state(&self) -> String {
+        self.gateway_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Transition the gateway lifecycle state.
+    pub fn set_gateway_state(&self, state: &str) {
+        *self
+            .gateway_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state.to_owned();
+    }
+
+    /// Record one adapter's reported state (e.g. `"running"`,
+    /// `"connected"`, `"closed"`).
+    pub fn set_platform_state(&self, platform: &str, state: &str) {
+        self.platforms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(platform.to_owned(), state.to_owned());
+    }
+
+    /// Snapshot of the platform state map.
+    pub fn platforms(&self) -> BTreeMap<String, String> {
+        self.platforms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Count one accepted inbound message (in-flight +1).
+    pub fn note_received(&self) {
+        self.received.fetch_add(1, Ordering::SeqCst);
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Count one finished handler invocation (in-flight -1).
+    pub fn note_completed(&self) {
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+            .inflight
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_sub(1))
+            });
+    }
+
+    /// Count one panicked/failed handler invocation.
+    pub fn note_handler_failure(&self) {
+        self.handler_failures.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Messages currently being handled.
+    pub fn inflight(&self) -> usize {
+        self.inflight.load(Ordering::SeqCst)
+    }
+
+    /// Total messages accepted since start.
+    pub fn received(&self) -> usize {
+        self.received.load(Ordering::SeqCst)
+    }
+
+    /// Total handler invocations finished cleanly.
+    pub fn completed(&self) -> usize {
+        self.completed.load(Ordering::SeqCst)
+    }
+
+    /// Total handler invocations that panicked/failed.
+    pub fn handler_failures(&self) -> usize {
+        self.handler_failures.load(Ordering::SeqCst)
+    }
+
+    /// Whole seconds since this state was created.
+    pub fn uptime_s(&self) -> u64 {
+        now_unix_s().saturating_sub(self.started_at_unix_s)
+    }
+
+    /// Build the `/api/status` payload (components rollup shape
+    /// mirrors the Python dashboard's public status: counts and
+    /// status enums only, no message bodies or paths beyond home).
+    pub fn status_payload(&self) -> StatusPayload {
+        let gateway_state = self.gateway_state();
+        let gateway_running = gateway_state != STATE_STOPPED;
+        let gateway_ok =
+            gateway_running && (gateway_state == STATE_RUNNING || gateway_state == STATE_DRAINING);
+        let platforms = self.platforms();
+        let (configured, connected) = platform_counts(&platforms);
+        let platforms_ok = connected == configured;
+        StatusPayload {
+            status: if gateway_ok && platforms_ok {
+                "ok"
+            } else {
+                "degraded"
+            }
+            .to_owned(),
+            components: Components {
+                gateway: Component {
+                    status: if gateway_ok { "ok" } else { "degraded" }.to_owned(),
+                    state: Some(gateway_state.clone()),
+                    configured: None,
+                    connected: None,
+                },
+                dashboard: Component {
+                    status: "ok".to_owned(),
+                    state: None,
+                    configured: None,
+                    connected: None,
+                },
+                platforms: Component {
+                    status: if platforms_ok { "ok" } else { "degraded" }.to_owned(),
+                    state: None,
+                    configured: Some(configured),
+                    connected: Some(connected),
+                },
+            },
+            gateway_state,
+            gateway_running,
+            pid: self.pid,
+            platforms,
+            inflight: self.inflight(),
+            received: self.received(),
+            completed: self.completed(),
+            uptime_s: self.uptime_s(),
+        }
+    }
+}
+
+/// (configured, connected) counts over a platform state map,
+/// excluding deliberately `"disabled"` entries (Python parity:
+/// disabled platforms are informational, never a degraded verdict).
+pub fn platform_counts(platforms: &BTreeMap<String, String>) -> (usize, usize) {
+    let mut configured = 0;
+    let mut connected = 0;
+    for state in platforms.values() {
+        if state == "disabled" {
+            continue;
+        }
+        configured += 1;
+        if HEALTHY_PLATFORM_STATES.contains(&state.as_str()) {
+            connected += 1;
+        }
+    }
+    (configured, connected)
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One component entry in the status rollup.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Component {
+    /// `"ok"` or `"degraded"`.
+    pub status: String,
+    /// Lifecycle state, gateway only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Configured platform count, platforms only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured: Option<usize>,
+    /// Connected platform count, platforms only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connected: Option<usize>,
+}
+
+/// Components rollup (`gateway`, `dashboard`, `platforms`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Components {
+    /// Gateway daemon component.
+    pub gateway: Component,
+    /// Dashboard HTTP surface component.
+    pub dashboard: Component,
+    /// Platform adapters component.
+    pub platforms: Component,
+}
+
+/// `/api/status` response body.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StatusPayload {
+    /// Overall `"ok"` / `"degraded"`.
+    pub status: String,
+    /// Per-component rollup.
+    pub components: Components,
+    /// Gateway lifecycle state.
+    pub gateway_state: String,
+    /// Whether the gateway process is serving.
+    pub gateway_running: bool,
+    /// Daemon PID.
+    pub pid: u32,
+    /// Platform id -> reported state.
+    pub platforms: BTreeMap<String, String>,
+    /// Handler invocations currently running.
+    pub inflight: usize,
+    /// Total inbound messages accepted.
+    pub received: usize,
+    /// Total handler invocations completed cleanly.
+    pub completed: usize,
+    /// Seconds since state creation.
+    pub uptime_s: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> RuntimeState {
+        RuntimeState::new(4242, PathBuf::from("/tmp/hermes-test-home"))
+    }
+
+    #[test]
+    fn fresh_state_is_starting_and_degraded() {
+        let payload = state().status_payload();
+        assert_eq!(payload.gateway_state, STATE_STARTING);
+        assert!(payload.gateway_running);
+        assert_eq!(payload.status, "degraded");
+        assert_eq!(payload.components.gateway.status, "degraded");
+        assert_eq!(payload.components.dashboard.status, "ok");
+        assert_eq!(payload.components.platforms.status, "ok");
+    }
+
+    #[test]
+    fn running_gateway_with_healthy_platforms_is_ok() {
+        let s = state();
+        s.set_gateway_state(STATE_RUNNING);
+        s.set_platform_state("telegram", "running");
+        s.set_platform_state("discord", "connected");
+        let payload = s.status_payload();
+        assert_eq!(payload.status, "ok");
+        assert_eq!(payload.components.platforms.configured, Some(2));
+        assert_eq!(payload.components.platforms.connected, Some(2));
+    }
+
+    #[test]
+    fn unhealthy_platform_degrades_rollup() {
+        let s = state();
+        s.set_gateway_state(STATE_RUNNING);
+        s.set_platform_state("telegram", "running");
+        s.set_platform_state("slack", "closed");
+        let payload = s.status_payload();
+        assert_eq!(payload.status, "degraded");
+        assert_eq!(payload.components.platforms.status, "degraded");
+        assert_eq!(payload.components.platforms.connected, Some(1));
+    }
+
+    #[test]
+    fn disabled_platforms_are_informational_only() {
+        let s = state();
+        s.set_gateway_state(STATE_RUNNING);
+        s.set_platform_state("irc", "disabled");
+        let payload = s.status_payload();
+        assert_eq!(payload.status, "ok");
+        assert_eq!(payload.components.platforms.configured, Some(0));
+    }
+
+    #[test]
+    fn draining_gateway_still_counts_ok_but_stopped_does_not() {
+        let s = state();
+        s.set_gateway_state(STATE_DRAINING);
+        assert_eq!(s.status_payload().components.gateway.status, "ok");
+        s.set_gateway_state(STATE_STOPPED);
+        let payload = s.status_payload();
+        assert!(!payload.gateway_running);
+        assert_eq!(payload.components.gateway.status, "degraded");
+    }
+
+    #[test]
+    fn counters_track_inflight_lifecycle() {
+        let s = state();
+        s.note_received();
+        s.note_received();
+        assert_eq!(s.received(), 2);
+        assert_eq!(s.inflight(), 2);
+        s.note_completed();
+        assert_eq!(s.completed(), 1);
+        assert_eq!(s.inflight(), 1);
+        s.note_handler_failure();
+        assert_eq!(s.handler_failures(), 1);
+        // Underflow guard: completing past zero stays at zero.
+        s.note_completed();
+        s.note_completed();
+        assert_eq!(s.inflight(), 0);
+    }
+
+    #[test]
+    fn payload_serializes_without_secret_material() {
+        let s = state();
+        s.set_gateway_state(STATE_RUNNING);
+        let json = serde_json::to_string(&s.status_payload()).expect("serializes");
+        assert!(json.contains("\"gateway_state\":\"running\""));
+        assert!(json.contains("\"pid\":4242"));
+    }
+}

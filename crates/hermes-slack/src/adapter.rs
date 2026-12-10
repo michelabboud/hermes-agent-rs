@@ -1,0 +1,475 @@
+//! `SlackAdapter`: Socket Mode receive loop + `chat.postMessage` send,
+//! implementing the frozen F3a `hermes_gateway::PlatformAdapter` trait.
+//!
+//! Shutdown is cancel-before-close, mirroring Python's
+//! `_stop_socket_mode_handler`: the receive/ack loop is cancelled and
+//! awaited first (bounded by the 15 s [`SHUTDOWN_WATCHDOG`]), and only
+//! then is the socket closed — closing first would let a dead client's
+//! reconnect loop respawn underneath us. `next_inbound` yields `None`
+//! once the inbound channel closes at shutdown.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::block_kit::{MAX_MESSAGE_LENGTH, chunk_text, post_message_payload};
+use crate::normalize::{ack_payload, extract_envelope_id, normalize_envelope, thread_ts_of};
+use crate::ssrf;
+use crate::transport::{SlackTransport, SocketStream, TransportError};
+use crate::watermark::ThreadWatermarks;
+
+pub const PLATFORM: &str = "slack";
+
+/// Watchdog poll interval (Python polls every 15 s).
+pub const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+/// Silence after which the socket is considered stale (Python grace:
+/// `max(60 s, 2 * ping_interval)`).
+pub const STALE_AFTER: Duration = Duration::from_secs(60);
+/// Bound on awaiting loop cancellation during shutdown before aborting.
+pub const SHUTDOWN_WATCHDOG: Duration = Duration::from_secs(15);
+
+const INBOUND_CAPACITY: usize = 256;
+
+/// Adapter configuration. Tokens come from the environment
+/// (`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`) via [`SlackConfig::from_env`].
+#[derive(Debug, Clone)]
+pub struct SlackConfig {
+    pub bot_token: String,
+    pub app_token: String,
+}
+
+impl SlackConfig {
+    /// Read tokens from `SLACK_BOT_TOKEN` / `SLACK_APP_TOKEN`.
+    /// Missing either is an `Unavailable` error, never a panic, and the
+    /// message names the variable without echoing any value.
+    pub fn from_env() -> Result<Self, AdapterError> {
+        Self::from_vars(
+            std::env::var("SLACK_BOT_TOKEN").ok(),
+            std::env::var("SLACK_APP_TOKEN").ok(),
+        )
+    }
+
+    /// Build from already-read token values (the `from_env` core, split
+    /// out so tests exercise every missing-token branch without mutating
+    /// process env). Missing or blank either token is `Unavailable`;
+    /// the error names the variable and never echoes a value.
+    pub fn from_vars(
+        bot_token: Option<String>,
+        app_token: Option<String>,
+    ) -> Result<Self, AdapterError> {
+        let bot_token = bot_token
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| AdapterError::Unavailable("SLACK_BOT_TOKEN is not set".to_owned()))?;
+        let app_token = app_token
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| AdapterError::Unavailable("SLACK_APP_TOKEN is not set".to_owned()))?;
+        Ok(Self {
+            bot_token,
+            app_token,
+        })
+    }
+
+    /// Dummy-token config for tests and simulations.
+    pub fn for_test() -> Self {
+        Self {
+            bot_token: "xoxb-test-dummy".to_owned(),
+            app_token: "xapp-test-dummy".to_owned(),
+        }
+    }
+}
+
+struct Inner {
+    config: SlackConfig,
+    transport: Arc<dyn SlackTransport>,
+    inbound_rx: tokio::sync::Mutex<Option<mpsc::Receiver<InboundMessage>>>,
+    /// Taken (`None`) at shutdown so `next_inbound` observes channel close.
+    inbound_tx: Mutex<Option<mpsc::Sender<InboundMessage>>>,
+    socket: Mutex<Option<Arc<dyn SocketStream>>>,
+    loop_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Persistent cancel flag (`watch` state survives missed wakeups,
+    /// unlike a bare `Notify`): `true` asks the receive loop to exit.
+    cancel: watch::Sender<bool>,
+    /// Keepalive receiver: `watch::send` fails (dropping the value) with
+    /// zero receivers, which would lose a cancel sent before the loop
+    /// task first subscribes. Holding one forever makes sends stick.
+    _cancel_keepalive: watch::Receiver<bool>,
+    closed: AtomicBool,
+    shutting_down: AtomicBool,
+    last_activity: Mutex<Instant>,
+    malformed_count: AtomicUsize,
+    shutdown_events: Mutex<Vec<String>>,
+    watermarks: Arc<ThreadWatermarks>,
+}
+
+/// Slack platform adapter (Socket Mode only; no webhook listener).
+pub struct SlackAdapter {
+    inner: Arc<Inner>,
+}
+
+impl SlackAdapter {
+    pub fn new(config: SlackConfig, transport: Arc<dyn SlackTransport>) -> Self {
+        let (tx, rx) = mpsc::channel::<InboundMessage>(INBOUND_CAPACITY);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                transport,
+                inbound_rx: tokio::sync::Mutex::new(Some(rx)),
+                inbound_tx: Mutex::new(Some(tx)),
+                socket: Mutex::new(None),
+                loop_handle: Mutex::new(None),
+                cancel: cancel_tx,
+                _cancel_keepalive: cancel_rx,
+                closed: AtomicBool::new(false),
+                shutting_down: AtomicBool::new(false),
+                last_activity: Mutex::new(Instant::now()),
+                malformed_count: AtomicUsize::new(0),
+                shutdown_events: Mutex::new(Vec::new()),
+                watermarks: Arc::new(ThreadWatermarks::new()),
+            }),
+        }
+    }
+
+    /// Production adapter over [`crate::transport::HttpTransport`].
+    pub fn from_env() -> Result<Self, AdapterError> {
+        let config = SlackConfig::from_env()?;
+        let transport: Arc<dyn SlackTransport> = Arc::new(crate::transport::HttpTransport::new(
+            config.bot_token.clone(),
+            config.app_token.clone(),
+        ));
+        Ok(Self::new(config, transport))
+    }
+
+    pub fn config(&self) -> &SlackConfig {
+        &self.inner.config
+    }
+
+    /// Per-thread watermark tracker (gateway persists snapshots via
+    /// `SessionPort`; this crate opens no database).
+    pub fn watermarks(&self) -> &Arc<ThreadWatermarks> {
+        &self.inner.watermarks
+    }
+
+    /// Malformed frames dropped by the receive loop so far.
+    pub fn malformed_count(&self) -> usize {
+        self.inner.malformed_count.load(Ordering::SeqCst)
+    }
+
+    /// Ordered shutdown steps recorded by [`PlatformAdapter::shutdown`]
+    /// (empty until shutdown). Tests assert cancel precedes close here.
+    pub fn shutdown_events(&self) -> Vec<String> {
+        self.inner
+            .shutdown_events
+            .lock()
+            .expect("shutdown events lock")
+            .clone()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// Open the Socket Mode connection and spawn the receive/ack loop.
+    /// Idempotent while running.
+    pub async fn start(&self) -> Result<(), AdapterError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AdapterError::Unavailable("adapter shut down".to_owned()));
+        }
+        if self.inner.socket.lock().expect("socket lock").is_some() {
+            return Ok(());
+        }
+        let url = self
+            .inner
+            .transport
+            .open_socket_url()
+            .await
+            .map_err(to_adapter_error)?;
+        let socket = self
+            .inner
+            .transport
+            .dial_socket(&url)
+            .await
+            .map_err(to_adapter_error)?;
+        self.spawn_loop(socket);
+        Ok(())
+    }
+
+    fn spawn_loop(&self, socket: Arc<dyn SocketStream>) {
+        let _ = self.inner.cancel.send(false);
+        *self.inner.socket.lock().expect("socket lock") = Some(Arc::clone(&socket));
+        *self.inner.last_activity.lock().expect("activity lock") = Instant::now();
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            receive_loop(inner, socket).await;
+        });
+        *self.inner.loop_handle.lock().expect("loop handle lock") = Some(handle);
+    }
+
+    /// Watchdog evaluation: stale when no frame arrived within
+    /// [`STALE_AFTER`]. Pure with respect to `now` so tests drive it
+    /// directly instead of sleeping through the 15 s poll.
+    pub fn watchdog_stale(&self, now: Instant) -> bool {
+        let last = *self.inner.last_activity.lock().expect("activity lock");
+        now.duration_since(last) > STALE_AFTER
+    }
+
+    /// One watchdog tick. Returns `true` when the socket was stale and a
+    /// redial was performed. Cancel-before-close applies to the old loop.
+    pub async fn tick_watchdog(&self, now: Instant) -> bool {
+        if self.inner.closed.load(Ordering::SeqCst) || !self.watchdog_stale(now) {
+            return false;
+        }
+        self.stop_loop().await;
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        match self.start().await {
+            Ok(()) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Cancel the receive loop and await it (bounded by
+    /// [`SHUTDOWN_WATCHDOG`]), then close the socket. Shared by
+    /// `shutdown` and watchdog restart. Records each step.
+    async fn stop_loop(&self) {
+        let _ = self.inner.cancel.send(true);
+        let handle = self
+            .inner
+            .loop_handle
+            .lock()
+            .expect("loop handle lock")
+            .take();
+        if let Some(mut handle) = handle
+            && tokio::time::timeout(SHUTDOWN_WATCHDOG, &mut handle)
+                .await
+                .is_err()
+        {
+            // Watchdog fired: abort the stuck loop, then still close.
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.record_event("ack-loop-cancelled");
+        let socket = self.socket_take();
+        if let Some(socket) = socket {
+            let _ = socket.close().await;
+        }
+        self.record_event("socket-closed");
+    }
+
+    fn socket_take(&self) -> Option<Arc<dyn SocketStream>> {
+        self.inner.socket.lock().expect("socket lock").take()
+    }
+
+    fn record_event(&self, event: &str) {
+        self.inner
+            .shutdown_events
+            .lock()
+            .expect("shutdown events lock")
+            .push(event.to_owned());
+    }
+
+    /// Send a pre-built Block Kit payload with text fallback. On a
+    /// block-payload rejection the send retries once without blocks
+    /// (Python `_call_with_block_fallback`), so layout never loses the
+    /// message. Returns the provider `ts` of the (last) post.
+    pub async fn send_blocks(
+        &self,
+        chat_id: &str,
+        text_fallback: &str,
+        blocks: &[Value],
+        reply_to: Option<&str>,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        if text_fallback.trim().is_empty() && blocks.is_empty() {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "empty message text".to_owned(),
+            });
+        }
+        let payload = post_message_payload(chat_id, text_fallback, reply_to, Some(blocks));
+        match self.inner.transport.post_message(&payload).await {
+            Ok(ts) => Ok(ts),
+            Err(e) if e.is_block_payload_rejection() => {
+                let plain = post_message_payload(chat_id, text_fallback, reply_to, None);
+                self.inner
+                    .transport
+                    .post_message(&plain)
+                    .await
+                    .map_err(to_adapter_error)
+            }
+            Err(e) => Err(to_adapter_error(e)),
+        }
+    }
+
+    /// Fetch media bytes after the SSRF guard. Rejected URLs never reach
+    /// the transport. Slack-CDN-only variant for token-bearing downloads.
+    pub async fn fetch_media(&self, raw_url: &str) -> Result<Vec<u8>, AdapterError> {
+        let url = ssrf::assert_safe_media_url(raw_url).map_err(|e| AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message: format!("unsafe media url: {e}"),
+        })?;
+        self.inner
+            .transport
+            .fetch_bytes(&url)
+            .await
+            .map_err(to_adapter_error)
+    }
+
+    /// Fetch a Slack CDN file (generic SSRF guard + CDN allowlist).
+    pub async fn fetch_slack_file(&self, raw_url: &str) -> Result<Vec<u8>, AdapterError> {
+        let url =
+            ssrf::assert_safe_slack_file_url(raw_url).map_err(|e| AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: format!("unsafe slack file url: {e}"),
+            })?;
+        self.inner
+            .transport
+            .fetch_bytes(&url)
+            .await
+            .map_err(to_adapter_error)
+    }
+
+    fn ensure_open(&self) -> Result<(), AdapterError> {
+        if self.inner.closed.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(AdapterError::Unavailable("adapter shut down".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+fn to_adapter_error(error: TransportError) -> AdapterError {
+    match error {
+        TransportError::Closed => AdapterError::Unavailable("socket closed".to_owned()),
+        TransportError::Io(message) => AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message,
+        },
+        TransportError::Api(message) => AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message,
+        },
+        TransportError::Malformed(message) => AdapterError::Malformed {
+            platform: PLATFORM.to_owned(),
+            detail: message,
+        },
+    }
+}
+
+/// Receive loop: ack every envelope first, then normalize and forward.
+/// Cancellation (shutdown/watchdog) wins over a pending receive via the
+/// biased select, which is what makes cancel-before-close prompt.
+async fn receive_loop(inner: Arc<Inner>, socket: Arc<dyn SocketStream>) {
+    let Some(inbound_tx) = inner.inbound_tx.lock().expect("inbound tx lock").clone() else {
+        return;
+    };
+    let mut cancel_rx = inner.cancel.subscribe();
+    loop {
+        // Check the persistent flag directly, not only via wait_for: a
+        // cancel sent before this task first polls (startup race) must
+        // not be missed.
+        if *cancel_rx.borrow() {
+            break;
+        }
+        let frame = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|flag| *flag) => break,
+            frame = socket.recv_text() => frame,
+        };
+        let Some(frame) = frame else { break };
+        *inner.last_activity.lock().expect("activity lock") = Instant::now();
+        if let Some(envelope_id) = extract_envelope_id(&frame) {
+            // Ack before any slow processing; Slack auto-disables apps
+            // that leave too many envelopes unacked.
+            let _ = socket.send_text(&ack_payload(&envelope_id)).await;
+        }
+        match normalize_envelope(&frame) {
+            Ok(Some(msg)) => {
+                if let (Some(ts), Some(thread)) = (msg.message_id.as_deref(), thread_ts_of(&frame))
+                {
+                    inner.watermarks.observe(&msg.chat_id, &thread, ts);
+                }
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|flag| *flag) => break,
+                    sent = inbound_tx.send(msg) => {
+                        if sent.is_err() {
+                            break; // receiver gone (shutdown dropped it)
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                inner.malformed_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl PlatformAdapter for SlackAdapter {
+    fn platform(&self) -> &str {
+        PLATFORM
+    }
+
+    /// Deliver text via `chat.postMessage`-shaped payloads, chunked at
+    /// [`MAX_MESSAGE_LENGTH`]; every chunk threads under `reply_to` when
+    /// set. Returns the final chunk's `ts` as the receipt id.
+    async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        if msg.text.trim().is_empty() {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "empty message text".to_owned(),
+            });
+        }
+        let chunks = chunk_text(&msg.text, MAX_MESSAGE_LENGTH);
+        let mut last_ts: Option<String> = None;
+        for chunk in &chunks {
+            let payload = post_message_payload(&msg.chat_id, chunk, msg.reply_to.as_deref(), None);
+            let ts = self
+                .inner
+                .transport
+                .post_message(&payload)
+                .await
+                .map_err(to_adapter_error)?;
+            last_ts = Some(ts);
+        }
+        last_ts.ok_or_else(|| AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message: "empty message text".to_owned(),
+        })
+    }
+
+    async fn next_inbound(&self) -> Option<InboundMessage> {
+        let mut guard = self.inner.inbound_rx.lock().await;
+        let rx = guard.as_mut()?;
+        rx.recv().await
+    }
+
+    /// Cancel-before-close: signal the ack loop, await it under the
+    /// 15 s watchdog, then close the socket, then close the inbound
+    /// channel. Idempotent.
+    async fn shutdown(&self) {
+        if self.inner.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.stop_loop().await;
+        // Loop task has exited and dropped its sender clone; dropping
+        // ours closes the channel so next_inbound yields None.
+        *self.inner.inbound_tx.lock().expect("inbound tx lock") = None;
+    }
+}

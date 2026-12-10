@@ -1,0 +1,146 @@
+//! The injected Matrix client seam.
+//!
+//! [`MatrixAdapter`](crate::MatrixAdapter) talks only to this trait. The
+//! live implementation is in the `live` module behind the `live` feature;
+//! tests use a fake client. Everything the adapter
+//! needs from a homeserver client for sending is one operation: deliver a
+//! room text message and return its event id (the F3a receipt).
+
+use async_trait::async_trait;
+#[cfg(any(test, feature = "testing"))]
+use std::sync::Mutex;
+
+/// One room text message handed to a [`MatrixClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendRequest {
+    /// Validated Matrix room id (`!opaque:server`).
+    pub room_id: String,
+    /// Plain-text body (`m.room.message` `body`).
+    pub body: String,
+    /// Sanitized/escaped `formatted_body`, when the client should send one.
+    pub formatted_html: Option<String>,
+    /// Event id this message replies to, when applicable.
+    pub reply_to_event_id: Option<String>,
+    /// Mentioned user ids (for `m.mentions`), in first-seen order.
+    pub mentions: Vec<String>,
+}
+
+/// Client-layer send failure. The adapter maps these onto
+/// `hermes_gateway::AdapterError`; messages must never contain credentials.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MatrixClientError {
+    /// The client has not joined the target room.
+    #[error("not joined to room {0}")]
+    RoomNotJoined(String),
+    /// The target room was not in the client's room list at all.
+    #[error("unknown room {0}")]
+    UnknownRoom(String),
+    /// Homeserver/transport failure (already secret-redacted by the client).
+    #[error("transport error: {0}")]
+    Transport(String),
+    /// Client is shutting down or was never connected.
+    #[error("client unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// Minimal sending surface the adapter depends on. Object-safe so the
+/// adapter can hold the live client or a fake behind a trait object.
+#[async_trait]
+pub trait MatrixClient: Send + Sync {
+    /// Deliver one room text message; returns the homeserver event id.
+    async fn send_room_message(&self, request: &SendRequest) -> Result<String, MatrixClientError>;
+}
+
+/// In-memory [`MatrixClient`] double for tests: records every request,
+/// returns synthetic event ids, and can be told to fail. Available under
+/// `cfg(test)` and the `testing` feature.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Default)]
+pub struct FakeMatrixClient {
+    sent: Mutex<Vec<SendRequest>>,
+    fail_next: Mutex<Vec<MatrixClientError>>,
+    counter: Mutex<u64>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl FakeMatrixClient {
+    /// A fake that succeeds, minting `$fake-event-1`, `$fake-event-2`, …
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue one failure to return on the next send (consumed once).
+    pub fn fail_next(&self, error: MatrixClientError) {
+        self.fail_next.lock().expect("fake client lock").push(error);
+    }
+
+    /// Every request received so far, in order.
+    pub fn sent(&self) -> Vec<SendRequest> {
+        self.sent.lock().expect("fake client lock").clone()
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[async_trait]
+impl MatrixClient for FakeMatrixClient {
+    async fn send_room_message(&self, request: &SendRequest) -> Result<String, MatrixClientError> {
+        self.sent
+            .lock()
+            .expect("fake client lock")
+            .push(request.clone());
+        if let Some(error) = {
+            let mut failures = self.fail_next.lock().expect("fake client lock");
+            if failures.is_empty() {
+                None
+            } else {
+                Some(failures.remove(0))
+            }
+        } {
+            return Err(error);
+        }
+        let mut counter = self.counter.lock().expect("fake client lock");
+        *counter += 1;
+        Ok(format!("$fake-event-{}:example.invalid", *counter))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_records_and_mints_event_ids() {
+        let fake = FakeMatrixClient::new();
+        let req = SendRequest {
+            room_id: "!r:example.org".to_owned(),
+            body: "hi".to_owned(),
+            formatted_html: Some("hi".to_owned()),
+            reply_to_event_id: None,
+            mentions: vec![],
+        };
+        assert_eq!(
+            fake.send_room_message(&req).await.unwrap(),
+            "$fake-event-1:example.invalid"
+        );
+        assert_eq!(
+            fake.send_room_message(&req).await.unwrap(),
+            "$fake-event-2:example.invalid"
+        );
+        assert_eq!(fake.sent(), vec![req.clone(), req]);
+    }
+
+    #[tokio::test]
+    async fn fake_fail_next_is_consumed_once() {
+        let fake = FakeMatrixClient::new();
+        fake.fail_next(MatrixClientError::Transport("hs down".to_owned()));
+        let req = SendRequest {
+            room_id: "!r:x".to_owned(),
+            body: "b".to_owned(),
+            formatted_html: None,
+            reply_to_event_id: None,
+            mentions: vec![],
+        };
+        assert!(fake.send_room_message(&req).await.is_err());
+        assert!(fake.send_room_message(&req).await.is_ok());
+    }
+}

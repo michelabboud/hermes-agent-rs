@@ -1,0 +1,759 @@
+//! [`MatrixAdapter`]: the F3a [`PlatformAdapter`] implementation.
+//!
+//! Sending validates the room id, chunks the body to the configured
+//! UTF-8-byte cap, builds a sanitized `formatted_body`, extracts mentions,
+//! and maps the client's returned event id onto the F3a receipt.
+//! Receiving is fed by the caller (the live sync loop, or tests) through
+//! [`MatrixAdapter::enqueue_inbound`], which applies the Python intake
+//! gates that belong to the adapter: id validation, self-sender drop,
+//! msgtype gate, DM admission ([`crate::dm`]) and event-id dedup
+//! (bounded, newest kept, like Python's `deque(maxlen=1000)`).
+
+use crate::client::{MatrixClient, MatrixClientError, SendRequest};
+use crate::config::MatrixConfig;
+use crate::dm::classify_room;
+use crate::ids::{EventId, RoomId, UserId};
+use crate::sanitize::text_to_formatted_html;
+use async_trait::async_trait;
+use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{Mutex as TokioMutex, mpsc};
+
+/// Platform id reported to the gateway.
+pub const PLATFORM_ID: &str = "matrix";
+/// Inbound dedup bound (Python: `deque(maxlen=1000)`).
+const DEDUP_CAPACITY: usize = 1000;
+
+/// One raw inbound room event, as delivered by the sync layer to
+/// [`MatrixAdapter::enqueue_inbound`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawInboundMessage {
+    /// Matrix room id the event arrived in.
+    pub room_id: String,
+    /// Matrix user id of the sender.
+    pub sender: String,
+    /// Plain-text body (`m.room.message` `body`).
+    pub body: String,
+    /// Provider event id, when known (used for dedup and `message_id`).
+    pub event_id: Option<String>,
+    /// `origin_server_ts` in milliseconds since the Unix epoch.
+    pub origin_server_ts_ms: u64,
+    /// Joined-member count of the room, when the sync layer knows it.
+    /// `None` is treated as unknown (fail-closed DM rule).
+    pub joined_member_count: Option<usize>,
+    /// Matrix `msgtype` (`m.text`, `m.notice`, …).
+    pub msgtype: String,
+}
+
+impl RawInboundMessage {
+    /// A plain `m.text` event with unknown member count and timestamp 0.
+    pub fn text(
+        room_id: impl Into<String>,
+        sender: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            room_id: room_id.into(),
+            sender: sender.into(),
+            body: body.into(),
+            event_id: None,
+            origin_server_ts_ms: 0,
+            joined_member_count: None,
+            msgtype: "m.text".to_owned(),
+        }
+    }
+}
+
+/// Why an inbound event was dropped by the adapter intake gates. Drops are
+/// normal operation (self-echoes, duplicates, group rooms), not errors:
+/// the sync-layer caller logs and continues.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InboundDrop {
+    /// Adapter has been shut down.
+    #[error("adapter is shut down")]
+    Closed,
+    /// Room or sender id failed validation.
+    #[error("invalid matrix identifier: {0}")]
+    InvalidId(String),
+    /// Sender is the bot itself (fail-closed when own id is configured).
+    #[error("dropped self-sent message from {0}")]
+    SelfSender(String),
+    /// Msgtype is not accepted (`m.text`, plus `m.notice` when configured).
+    #[error("unsupported msgtype {0:?}")]
+    UnsupportedMsgType(String),
+    /// Group room not explicitly allowed by config (DM-only rule).
+    #[error("group room {room_id} rejected by DM-only rule")]
+    GroupRoomNotAllowed {
+        /// The rejected room id.
+        room_id: String,
+    },
+    /// Event id already processed within the dedup window.
+    #[error("duplicate event {event_id}")]
+    Duplicate {
+        /// The duplicate event id.
+        event_id: String,
+    },
+}
+
+/// Bounded newest-kept event-id dedup (Python `_processed_events`).
+#[derive(Debug)]
+struct Dedup {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+    capacity: usize,
+}
+
+impl Dedup {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+            capacity,
+        }
+    }
+
+    /// Returns `true` if `event_id` was already seen; otherwise records it.
+    fn check_and_insert(&mut self, event_id: &str) -> bool {
+        if self.set.contains(event_id) {
+            return true;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.order.push_back(event_id.to_owned());
+        self.set.insert(event_id.to_owned());
+        false
+    }
+}
+
+/// Split `text` into chunks of at most `max_bytes` UTF-8 bytes each,
+/// splitting only on char boundaries. Concatenating the chunks reproduces
+/// the input exactly. `max_bytes == 0` is treated as 1.
+pub fn chunk_text(text: &str, max_bytes: usize) -> Vec<String> {
+    let max = max_bytes.max(1);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_bytes = 0usize;
+    for ch in text.chars() {
+        let len = ch.len_utf8();
+        if current_bytes + len > max && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(ch);
+        current_bytes += len;
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Extract mentioned Matrix user ids (`@local:server`) from plain text,
+/// outside backtick code spans/fences, in first-seen order, deduplicated.
+/// Invalid candidates (e.g. the `@host` in an email address) are skipped.
+pub fn extract_user_mentions(text: &str) -> Vec<String> {
+    let mut mentions: Vec<String> = Vec::new();
+    let mut chars = text.chars().peekable();
+    let mut in_code = false;
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            // A run of backticks toggles code state once (``` fences count
+            // as one toggle, not three).
+            let mut run = 1;
+            while matches!(chars.peek(), Some('`')) {
+                chars.next();
+                run += 1;
+            }
+            let _ = run;
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || ch != '@' {
+            continue;
+        }
+        let mut token = String::from("@");
+        for next in chars.by_ref() {
+            if next.is_ascii_alphanumeric()
+                || matches!(next, '.' | '_' | '-' | '/' | '+' | '=' | ':')
+            {
+                token.push(next);
+            } else {
+                // Reprocess the terminator by pushing it back conceptually:
+                // simplest correct approach is to stop here; a terminator
+                // that is itself '@' or '`' would be missed. Handle those.
+                if next == '@' {
+                    if let Some(id) = validated_mention(&token) {
+                        push_unique(&mut mentions, id);
+                    }
+                    token = String::from("@");
+                    continue;
+                }
+                if next == '`' {
+                    in_code = true;
+                }
+                break;
+            }
+        }
+        if let Some(id) = validated_mention(&token) {
+            push_unique(&mut mentions, id);
+        }
+    }
+    mentions
+}
+
+fn push_unique(mentions: &mut Vec<String>, id: String) {
+    if !mentions.contains(&id) {
+        mentions.push(id);
+    }
+}
+
+fn validated_mention(token: &str) -> Option<String> {
+    // Trim trailing sentence punctuation that clings to the token, then
+    // validate strictly as a user id.
+    let mut candidate = token;
+    while let Some(trimmed) = candidate.strip_suffix(['.', ':', '-']) {
+        candidate = trimmed;
+    }
+    UserId::parse_user_id(candidate)
+        .ok()
+        .map(|id| id.to_string())
+}
+
+fn malformed(detail: String) -> AdapterError {
+    AdapterError::Malformed {
+        platform: PLATFORM_ID.to_owned(),
+        detail,
+    }
+}
+
+fn platform_error(error: &MatrixClientError) -> AdapterError {
+    match error {
+        MatrixClientError::Unavailable(message) => AdapterError::Unavailable(message.clone()),
+        other => AdapterError::Platform {
+            platform: PLATFORM_ID.to_owned(),
+            message: truncate(&other.to_string(), 500),
+        },
+    }
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Matrix adapter over an injected [`MatrixClient`].
+pub struct MatrixAdapter<C: MatrixClient> {
+    config: MatrixConfig,
+    client: Arc<C>,
+    sender: StdMutex<Option<mpsc::UnboundedSender<InboundMessage>>>,
+    receiver: TokioMutex<Option<mpsc::UnboundedReceiver<InboundMessage>>>,
+    closed: AtomicBool,
+    seen: StdMutex<Dedup>,
+}
+
+impl<C: MatrixClient> MatrixAdapter<C> {
+    /// Create an adapter with an owned client.
+    pub fn new(config: MatrixConfig, client: C) -> Self {
+        Self::with_client(config, Arc::new(client))
+    }
+
+    /// Create an adapter over an already-shared client.
+    pub fn with_client(config: MatrixConfig, client: Arc<C>) -> Self {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        Self {
+            config,
+            client,
+            sender: StdMutex::new(Some(sender)),
+            receiver: TokioMutex::new(Some(receiver)),
+            closed: AtomicBool::new(false),
+            seen: StdMutex::new(Dedup::new(DEDUP_CAPACITY)),
+        }
+    }
+
+    /// The configuration this adapter runs with.
+    pub fn config(&self) -> &MatrixConfig {
+        &self.config
+    }
+
+    /// Whether [`PlatformAdapter::shutdown`] has been called.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Feed one raw sync event through the intake gates. On admission the
+    /// normalized message is queued for [`PlatformAdapter::next_inbound`]
+    /// and returned; on rejection the drop reason is returned and nothing
+    /// is queued.
+    pub fn enqueue_inbound(&self, raw: RawInboundMessage) -> Result<InboundMessage, InboundDrop> {
+        if self.is_closed() {
+            return Err(InboundDrop::Closed);
+        }
+        let room_id = RoomId::parse_room_id(&raw.room_id)
+            .map_err(|e| InboundDrop::InvalidId(format!("room_id: {e}")))?;
+        let sender = UserId::parse_user_id(&raw.sender)
+            .map_err(|e| InboundDrop::InvalidId(format!("sender: {e}")))?;
+
+        if let Some(own) = &self.config.own_user_id
+            && own.eq_ignore_ascii_case(sender.as_str())
+        {
+            return Err(InboundDrop::SelfSender(sender.to_string()));
+        }
+
+        let msgtype_ok =
+            raw.msgtype == "m.text" || (raw.msgtype == "m.notice" && self.config.process_notices);
+        if !msgtype_ok {
+            return Err(InboundDrop::UnsupportedMsgType(raw.msgtype.clone()));
+        }
+
+        match classify_room(room_id.as_str(), raw.joined_member_count, &self.config).is_admitted() {
+            true => {}
+            false => {
+                return Err(InboundDrop::GroupRoomNotAllowed {
+                    room_id: room_id.to_string(),
+                });
+            }
+        }
+
+        if let Some(event_id) = &raw.event_id
+            && !event_id.is_empty()
+        {
+            let mut seen = self.seen.lock().expect("dedup lock");
+            if seen.check_and_insert(event_id) {
+                return Err(InboundDrop::Duplicate {
+                    event_id: event_id.clone(),
+                });
+            }
+        }
+
+        let message = InboundMessage {
+            platform: PLATFORM_ID.to_owned(),
+            chat_id: room_id.to_string(),
+            user_id: sender.to_string(),
+            text: raw.body.clone(),
+            message_id: raw.event_id.clone().filter(|e| !e.is_empty()),
+            timestamp: raw.origin_server_ts_ms as f64 / 1000.0,
+        };
+        let sender_slot = self.sender.lock().expect("sender lock");
+        match sender_slot.as_ref() {
+            Some(tx) => tx
+                .send(message.clone())
+                .map_err(|_| InboundDrop::Closed)
+                .map(|()| message),
+            None => Err(InboundDrop::Closed),
+        }
+    }
+}
+
+#[async_trait]
+impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
+    fn platform(&self) -> &str {
+        PLATFORM_ID
+    }
+
+    async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+        if self.is_closed() {
+            return Err(AdapterError::Unavailable(
+                "matrix adapter is shut down".to_owned(),
+            ));
+        }
+        let room_id = RoomId::parse_room_id(&msg.chat_id)
+            .map_err(|e| malformed(format!("invalid chat_id {:?}: {e}", msg.chat_id)))?;
+        if msg.text.is_empty() {
+            return Err(malformed("empty outbound text".to_owned()));
+        }
+        if let Some(reply_to) = &msg.reply_to {
+            EventId::parse(reply_to)
+                .map_err(|e| malformed(format!("invalid reply_to {reply_to:?}: {e}")))?;
+        }
+
+        let chunks = chunk_text(&msg.text, self.config.max_message_length);
+        let mut last_receipt: Option<ReceiptId> = None;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let request = SendRequest {
+                room_id: room_id.to_string(),
+                body: chunk.clone(),
+                formatted_html: Some(text_to_formatted_html(chunk)),
+                reply_to_event_id: if index == 0 {
+                    msg.reply_to.clone()
+                } else {
+                    None
+                },
+                mentions: extract_user_mentions(chunk),
+            };
+            let receipt = self
+                .client
+                .send_room_message(&request)
+                .await
+                .map_err(|e| platform_error(&e))?;
+            last_receipt = Some(receipt);
+        }
+        match last_receipt {
+            Some(receipt) => Ok(receipt),
+            None => Err(AdapterError::Unavailable(
+                "no message chunks were sent".to_owned(),
+            )),
+        }
+    }
+
+    async fn next_inbound(&self) -> Option<InboundMessage> {
+        let mut receiver = self.receiver.lock().await;
+        match receiver.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => None,
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.sender.lock() {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::FakeMatrixClient;
+
+    fn test_config() -> MatrixConfig {
+        let mut cfg = MatrixConfig::new("https://hs.example.invalid").unwrap();
+        cfg.own_user_id = Some("@bot:hs.example.invalid".to_owned());
+        cfg
+    }
+
+    fn outbound(chat_id: &str, text: &str) -> OutboundMessage {
+        OutboundMessage {
+            chat_id: chat_id.to_owned(),
+            text: text.to_owned(),
+            reply_to: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn send_returns_event_id_as_receipt_via_trait_object() {
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let adapter: Box<dyn PlatformAdapter> = Box::new(adapter);
+        assert_eq!(adapter.platform(), "matrix");
+        let receipt = adapter
+            .send(&outbound("!room:hs.example.invalid", "hello"))
+            .await
+            .unwrap();
+        assert_eq!(receipt, "$fake-event-1:example.invalid");
+    }
+
+    #[tokio::test]
+    async fn send_records_formatted_body_and_mentions() {
+        let fake = FakeMatrixClient::new();
+        let adapter = MatrixAdapter::new(test_config(), fake);
+        let mut msg = outbound("!room:hs.example.invalid", "hi @alice:example.org <script>");
+        msg.reply_to = Some("$orig:event".to_owned());
+        let receipt = adapter.send(&msg).await.unwrap();
+        assert_eq!(receipt, "$fake-event-1:example.invalid");
+        let sent = adapter.client.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].room_id, "!room:hs.example.invalid");
+        assert_eq!(sent[0].body, "hi @alice:example.org <script>");
+        assert_eq!(
+            sent[0].formatted_html.as_deref(),
+            Some("hi @alice:example.org &lt;script&gt;")
+        );
+        assert_eq!(sent[0].reply_to_event_id.as_deref(), Some("$orig:event"));
+        assert_eq!(sent[0].mentions, vec!["@alice:example.org".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn send_chunks_long_text_reply_only_first_receipt_last() {
+        let mut cfg = test_config();
+        cfg.max_message_length = 500;
+        let adapter = MatrixAdapter::new(cfg, FakeMatrixClient::new());
+        let text = "é".repeat(300); // 600 UTF-8 bytes -> 2 chunks of 250 chars
+        let mut msg = outbound("!room:hs.example.invalid", &text);
+        msg.reply_to = Some("$orig:event".to_owned());
+        let receipt = adapter.send(&msg).await.unwrap();
+        assert_eq!(receipt, "$fake-event-2:example.invalid");
+        let sent = adapter.client.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body.len(), 500);
+        assert_eq!(sent[1].body.len(), 100);
+        assert_eq!(sent[0].reply_to_event_id.as_deref(), Some("$orig:event"));
+        assert_eq!(sent[1].reply_to_event_id, None);
+        assert_eq!(format!("{}{}", sent[0].body, sent[1].body), text);
+    }
+
+    #[tokio::test]
+    async fn send_rejects_malformed_targets_without_client_call() {
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        for bad_chat in ["", "room", "@user:hs.example", "!bad room:hs", "!room"] {
+            match adapter.send(&outbound(bad_chat, "hi")).await {
+                Err(AdapterError::Malformed { platform, .. }) => {
+                    assert_eq!(platform, "matrix");
+                }
+                other => panic!("chat_id {bad_chat:?} should be Malformed, got {other:?}"),
+            }
+        }
+        match adapter.send(&outbound("!room:hs.example", "")).await {
+            Err(AdapterError::Malformed { .. }) => {}
+            other => panic!("empty text should be Malformed, got {other:?}"),
+        }
+        let mut msg = outbound("!room:hs.example", "hi");
+        msg.reply_to = Some("not-an-event".to_owned());
+        match adapter.send(&msg).await {
+            Err(AdapterError::Malformed { .. }) => {}
+            other => panic!("bad reply_to should be Malformed, got {other:?}"),
+        }
+        assert!(adapter.client.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_maps_client_errors() {
+        let fake = FakeMatrixClient::new();
+        fake.fail_next(MatrixClientError::RoomNotJoined("!r:x".to_owned()));
+        fake.fail_next(MatrixClientError::Transport("hs 503".to_owned()));
+        fake.fail_next(MatrixClientError::Unavailable("never connected".to_owned()));
+        let adapter = MatrixAdapter::new(test_config(), fake);
+        let msg = outbound("!room:hs.example", "hi");
+        match adapter.send(&msg).await {
+            Err(AdapterError::Platform { platform, message }) => {
+                assert_eq!(platform, "matrix");
+                assert!(message.contains("not joined"), "{message}");
+            }
+            other => panic!("expected Platform, got {other:?}"),
+        }
+        assert!(matches!(
+            adapter.send(&msg).await,
+            Err(AdapterError::Platform { .. })
+        ));
+        match adapter.send(&msg).await {
+            Err(AdapterError::Unavailable(m)) => assert!(m.contains("never connected")),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_roundtrip_and_shutdown_drains_then_none() {
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let mut raw =
+            RawInboundMessage::text("!dm:hs.example.invalid", "@alice:example.org", "hello");
+        raw.event_id = Some("$e1".to_owned());
+        raw.origin_server_ts_ms = 1_700_000_000_123;
+        raw.joined_member_count = Some(2);
+        let queued = adapter.enqueue_inbound(raw).unwrap();
+        assert_eq!(queued.platform, "matrix");
+        assert_eq!(queued.chat_id, "!dm:hs.example.invalid");
+        assert_eq!(queued.user_id, "@alice:example.org");
+        assert_eq!(queued.text, "hello");
+        assert_eq!(queued.message_id.as_deref(), Some("$e1"));
+        assert!((queued.timestamp - 1_700_000_000.123).abs() < 1e-9);
+
+        let adapter: Box<dyn PlatformAdapter> = Box::new(adapter);
+        let got = adapter.next_inbound().await.unwrap();
+        assert_eq!(got.text, "hello");
+        adapter.shutdown().await;
+        assert!(adapter.next_inbound().await.is_none());
+        match adapter
+            .send(&outbound("!dm:hs.example.invalid", "hi"))
+            .await
+        {
+            Err(AdapterError::Unavailable(_)) => {}
+            other => panic!("expected Unavailable after shutdown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inbound_dm_matrix() {
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let mk = |count: Option<usize>| {
+            let mut raw = RawInboundMessage::text("!r:hs.example.invalid", "@a:example.org", "x");
+            raw.joined_member_count = count;
+            raw
+        };
+        assert!(adapter.enqueue_inbound(mk(Some(1))).is_ok());
+        assert!(adapter.enqueue_inbound(mk(Some(2))).is_ok());
+        assert_eq!(
+            adapter.enqueue_inbound(mk(Some(3))),
+            Err(InboundDrop::GroupRoomNotAllowed {
+                room_id: "!r:hs.example.invalid".to_owned()
+            })
+        );
+        assert_eq!(
+            adapter.enqueue_inbound(mk(None)),
+            Err(InboundDrop::GroupRoomNotAllowed {
+                room_id: "!r:hs.example.invalid".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn inbound_group_allowed_by_config_and_whitelist() {
+        let mut cfg = test_config();
+        cfg.allow_group_rooms = true;
+        let adapter = MatrixAdapter::new(cfg, FakeMatrixClient::new());
+        let mut raw = RawInboundMessage::text("!r:hs.example.invalid", "@a:example.org", "x");
+        raw.joined_member_count = Some(30);
+        assert!(adapter.enqueue_inbound(raw).is_ok());
+
+        let mut cfg = test_config();
+        cfg.allowed_rooms.insert("!r:hs.example.invalid".to_owned());
+        let adapter = MatrixAdapter::new(cfg, FakeMatrixClient::new());
+        let mut raw = RawInboundMessage::text("!r:hs.example.invalid", "@a:example.org", "x");
+        raw.joined_member_count = Some(30);
+        assert!(adapter.enqueue_inbound(raw).is_ok());
+        let mut raw = RawInboundMessage::text("!other:hs.example.invalid", "@a:example.org", "x");
+        raw.joined_member_count = Some(30);
+        assert!(adapter.enqueue_inbound(raw).is_err());
+    }
+
+    #[test]
+    fn inbound_gates_self_msgtype_ids_and_dedup() {
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+
+        // Self-sender (case-insensitive).
+        let raw =
+            RawInboundMessage::text("!dm:hs.example.invalid", "@BOT:hs.example.invalid", "echo");
+        let mut raw = raw;
+        raw.joined_member_count = Some(2);
+        assert!(matches!(
+            adapter.enqueue_inbound(raw),
+            Err(InboundDrop::SelfSender(_))
+        ));
+
+        // Notices skipped by default, accepted when configured.
+        let mut raw = RawInboundMessage::text("!dm:hs.example.invalid", "@a:example.org", "notice");
+        raw.msgtype = "m.notice".to_owned();
+        raw.joined_member_count = Some(2);
+        assert!(matches!(
+            adapter.enqueue_inbound(raw.clone()),
+            Err(InboundDrop::UnsupportedMsgType(_))
+        ));
+        let mut cfg = test_config();
+        cfg.process_notices = true;
+        let adapter2 = MatrixAdapter::new(cfg, FakeMatrixClient::new());
+        assert!(adapter2.enqueue_inbound(raw).is_ok());
+
+        // Other msgtypes never accepted.
+        let mut raw =
+            RawInboundMessage::text("!dm:hs.example.invalid", "@a:example.org", "redacted");
+        raw.msgtype = "m.room.redaction".to_owned();
+        raw.joined_member_count = Some(2);
+        assert!(adapter.enqueue_inbound(raw).is_err());
+
+        // Malformed ids.
+        let bad_room = RawInboundMessage::text("not-a-room", "@a:example.org", "x");
+        assert!(matches!(
+            adapter.enqueue_inbound(bad_room),
+            Err(InboundDrop::InvalidId(_))
+        ));
+        let bad_sender = RawInboundMessage::text("!dm:hs.example.invalid", "alice", "x");
+        assert!(matches!(
+            adapter.enqueue_inbound(bad_sender),
+            Err(InboundDrop::InvalidId(_))
+        ));
+
+        // Dedup on event id.
+        let mk = || {
+            let mut raw = RawInboundMessage::text("!dm:hs.example.invalid", "@a:example.org", "x");
+            raw.event_id = Some("$dup".to_owned());
+            raw.joined_member_count = Some(2);
+            raw
+        };
+        assert!(adapter.enqueue_inbound(mk()).is_ok());
+        assert_eq!(
+            adapter.enqueue_inbound(mk()),
+            Err(InboundDrop::Duplicate {
+                event_id: "$dup".to_owned()
+            })
+        );
+        // Events without ids are never deduped.
+        let mut raw = RawInboundMessage::text("!dm:hs.example.invalid", "@a:example.org", "x");
+        raw.joined_member_count = Some(2);
+        assert!(adapter.enqueue_inbound(raw.clone()).is_ok());
+        assert!(adapter.enqueue_inbound(raw).is_ok());
+    }
+
+    #[test]
+    fn dedup_window_evicts_oldest() {
+        let mut dedup = Dedup::new(3);
+        assert!(!dedup.check_and_insert("a"));
+        assert!(!dedup.check_and_insert("b"));
+        assert!(!dedup.check_and_insert("c"));
+        assert!(dedup.check_and_insert("a"));
+        assert!(!dedup.check_and_insert("d")); // evicts a
+        assert!(!dedup.check_and_insert("a")); // seen as new again
+    }
+
+    #[test]
+    fn chunk_text_respects_utf8_cap_and_roundtrips() {
+        assert_eq!(chunk_text("", 10), vec!["".to_owned()]);
+        assert_eq!(chunk_text("hello", 10), vec!["hello".to_owned()]);
+        assert_eq!(chunk_text("hello", 5), vec!["hello".to_owned()]);
+        assert_eq!(chunk_text("abcdef", 2), vec!["ab", "cd", "ef"]);
+        // Multibyte: 'é' = 2 bytes, '€' = 3 bytes, emoji = 4 bytes.
+        let text = "é€😀é€😀".repeat(20);
+        for cap in [1usize, 2, 3, 4, 5, 7, 15000] {
+            let chunks = chunk_text(&text, cap);
+            assert_eq!(chunks.concat(), text, "cap {cap} must roundtrip");
+            for c in &chunks {
+                assert!(
+                    c.len() <= cap.max(4) || c.chars().count() == 1,
+                    "cap {cap}: chunk {:?} too long",
+                    c.len()
+                );
+            }
+        }
+        let chunks = chunk_text(&"é".repeat(300), 500);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| c.len() <= 500));
+    }
+
+    #[test]
+    fn mention_extraction_matrix() {
+        assert_eq!(extract_user_mentions("hello"), Vec::<String>::new());
+        assert_eq!(
+            extract_user_mentions("hi @alice:example.org!"),
+            vec!["@alice:example.org".to_owned()]
+        );
+        assert_eq!(
+            extract_user_mentions("@alice:example.org and @bob:hs.test:8448."),
+            vec![
+                "@alice:example.org".to_owned(),
+                "@bob:hs.test:8448".to_owned()
+            ]
+        );
+        // Duplicates collapsed, order preserved.
+        assert_eq!(
+            extract_user_mentions("@a:b.org @a:b.org @c:d.org"),
+            vec!["@a:b.org".to_owned(), "@c:d.org".to_owned()]
+        );
+        // Inside inline code: skipped.
+        assert_eq!(
+            extract_user_mentions("`@alice:example.org` but @bob:example.org"),
+            vec!["@bob:example.org".to_owned()]
+        );
+        // Inside fenced block: skipped.
+        assert_eq!(
+            extract_user_mentions("```\n@alice:example.org\n```\n@bob:example.org"),
+            vec!["@bob:example.org".to_owned()]
+        );
+        // Email addresses and bare handles are not mentions.
+        assert_eq!(
+            extract_user_mentions("mail me at a@b.org or @"),
+            Vec::<String>::new()
+        );
+        // Adjacent mentions.
+        assert_eq!(
+            extract_user_mentions("@a:b.org,@c:d.org"),
+            vec!["@a:b.org".to_owned(), "@c:d.org".to_owned()]
+        );
+    }
+}

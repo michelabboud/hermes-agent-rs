@@ -1,0 +1,903 @@
+//! [`DiscordAdapter`]: the frozen F3a [`PlatformAdapter`] over
+//! Discord's REST API (reqwest) and an injected inbound channel.
+//!
+//! Outbound sends honour Discord's 2000-character limit by chunking,
+//! attach the reply reference to the first chunk only (Python
+//! `reply_to_mode` default), retry once without a rejected reference
+//! (error 50035/10008), and pace every request through the shared
+//! 429/bucket policy. Inbound payloads are normalised defensively:
+//! malformed provider JSON is an [`AdapterError::Malformed`] value,
+//! never a panic, and replayed message ids are dropped by the
+//! bounded dedup claim in [`PlatformAdapter::next_inbound`].
+
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
+use serde_json::Value;
+use tokio::sync::{Mutex, mpsc};
+use twilight_model::channel::message::Message as TwilightMessage;
+
+use crate::dedup::{DEFAULT_DEDUP_CAPACITY, DedupSet};
+use crate::pacing::BucketPacer;
+use crate::payload::{
+    MAX_MESSAGE_LENGTH, SlashCommandSpec, application_command_payload, create_message_payload,
+    create_thread_payload, parse_snowflake, split_message_text, strip_self_mentions,
+};
+use crate::transport::{ReqwestTransport, RestTransport, request_paced};
+
+/// Maximum application commands accepted in one bulk registration.
+pub const MAX_APPLICATION_COMMANDS: usize = 100;
+/// Bounded inbound queue between producers (live gateway / feeders)
+/// and [`PlatformAdapter::next_inbound`].
+pub const INBOUND_QUEUE_CAPACITY: usize = 1024;
+
+fn malformed(detail: impl Into<String>) -> AdapterError {
+    AdapterError::Malformed {
+        platform: "discord".to_owned(),
+        detail: detail.into(),
+    }
+}
+
+fn platform_err(message: impl Into<String>) -> AdapterError {
+    AdapterError::Platform {
+        platform: "discord".to_owned(),
+        message: message.into(),
+    }
+}
+
+/// Adapter construction knobs (no token: credentials live in the
+/// transport, so nothing here can leak them into logs).
+#[derive(Debug, Clone)]
+pub struct DiscordConfig {
+    /// This bot's own user id, when known. Self-authored messages and
+    /// self-mention tokens are dropped/stripped (Python admission).
+    pub bot_user_id: Option<String>,
+    /// Bound on remembered inbound message ids for dedup.
+    pub dedup_capacity: usize,
+}
+
+impl Default for DiscordConfig {
+    fn default() -> Self {
+        Self {
+            bot_user_id: None,
+            dedup_capacity: DEFAULT_DEDUP_CAPACITY,
+        }
+    }
+}
+
+/// Discord implementation of the F3a contract.
+pub struct DiscordAdapter {
+    config: DiscordConfig,
+    transport: Arc<dyn RestTransport>,
+    // std mutex: only ever held for synchronous bucket bookkeeping,
+    // never across an await (see transport::request_paced).
+    pacer: StdMutex<BucketPacer>,
+    dedup: Mutex<DedupSet>,
+    closed: AtomicBool,
+    inbox_tx: Mutex<Option<mpsc::Sender<InboundMessage>>>,
+    inbox_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
+}
+
+impl DiscordAdapter {
+    /// Build an adapter over an arbitrary transport (tests, proxies).
+    pub fn new(config: DiscordConfig, transport: Arc<dyn RestTransport>) -> Self {
+        let (tx, rx) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
+        let dedup = DedupSet::new(config.dedup_capacity);
+        Self {
+            config,
+            transport,
+            pacer: StdMutex::new(BucketPacer::new()),
+            dedup: Mutex::new(dedup),
+            closed: AtomicBool::new(false),
+            inbox_tx: Mutex::new(Some(tx)),
+            inbox_rx: Mutex::new(Some(rx)),
+        }
+    }
+
+    /// Build an adapter with the production reqwest transport for
+    /// `token`. An empty token is a construction error, not a panic.
+    pub fn with_reqwest_token(
+        token: impl Into<String>,
+        config: DiscordConfig,
+    ) -> Result<Self, AdapterError> {
+        let token = token.into();
+        if token.trim().is_empty() {
+            return Err(AdapterError::Unavailable(
+                "Discord bot token is empty (set DISCORD_BOT_TOKEN)".to_owned(),
+            ));
+        }
+        Ok(Self::new(config, Arc::new(ReqwestTransport::new(token))))
+    }
+
+    /// Build from the environment: `DISCORD_BOT_TOKEN` is required.
+    pub fn from_env() -> Result<Self, AdapterError> {
+        let token = std::env::var("DISCORD_BOT_TOKEN").unwrap_or_default();
+        Self::with_reqwest_token(token, DiscordConfig::default())
+    }
+
+    /// Sender half for live producers (gateway websocket task, tests).
+    /// Returns `None` after shutdown.
+    pub async fn inbound_sender(&self) -> Option<mpsc::Sender<InboundMessage>> {
+        let guard = self.inbox_tx.lock().await;
+        guard.clone()
+    }
+
+    /// Enqueue an already-normalised inbound message. Returns `false`
+    /// when the adapter is shut down or the queue is full (the Python
+    /// adapter drops under backpressure rather than blocking reads).
+    pub async fn feed_inbound(&self, msg: InboundMessage) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let guard = self.inbox_tx.lock().await;
+        match guard.as_ref() {
+            Some(tx) => tx.try_send(msg).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Parse one raw gateway `MESSAGE_CREATE` payload and enqueue it.
+    ///
+    /// Returns `Ok(Some(msg))` when admitted to the queue, `Ok(None)`
+    /// when the payload is a kind the adapter ignores (non-default
+    /// message type), and `Err(Malformed)` for unparseable payloads.
+    /// Dedup and self-author filtering happen in `next_inbound`.
+    pub async fn feed_gateway_message_json(
+        &self,
+        raw: &str,
+    ) -> Result<Option<InboundMessage>, AdapterError> {
+        let value: Value = serde_json::from_str(raw)
+            .map_err(|e| malformed(format!("invalid JSON payload: {e}")))?;
+        if let Some(kind) = value.get("type").and_then(Value::as_u64)
+            && kind != 0
+            && kind != 19
+        {
+            // Python admission only accepts default/reply message types.
+            return Ok(None);
+        }
+        let msg = normalize_inbound_value(&value, self.config.bot_user_id.as_deref())?;
+        if self.feed_inbound(msg.clone()).await {
+            Ok(Some(msg))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Create a thread in `channel_id`. With `from_message_id` the
+    /// thread is seeded from that message
+    /// (`POST /channels/{id}/messages/{id}/threads`); otherwise it is
+    /// a standalone channel thread. Returns the new thread id.
+    pub async fn create_thread(
+        &self,
+        channel_id: &str,
+        name: &str,
+        auto_archive_minutes: u64,
+        from_message_id: Option<&str>,
+    ) -> Result<String, AdapterError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AdapterError::Unavailable(
+                "discord adapter is shut down".to_owned(),
+            ));
+        }
+        let channel_id = resolve_channel_id(channel_id)?;
+        let payload = create_thread_payload(name, auto_archive_minutes)?;
+        let path = match from_message_id {
+            Some(message_id) => {
+                let message_id = parse_snowflake(message_id, "from_message_id")?;
+                format!("channels/{channel_id}/messages/{message_id}/threads")
+            }
+            None => format!("channels/{channel_id}/threads"),
+        };
+        let outcome = request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "POST",
+            &path,
+            &payload,
+        )
+        .await?;
+        outcome_id(&outcome, "thread creation")
+    }
+
+    /// Bulk-register application (slash) commands for the bot's
+    /// application id (`PUT /applications/{id}/commands`). Discord
+    /// caps one bulk registration at 100 commands; beyond that the
+    /// whole sync fails, so the cap is enforced up front.
+    pub async fn register_application_commands(
+        &self,
+        application_id: &str,
+        commands: &[SlashCommandSpec],
+    ) -> Result<(), AdapterError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AdapterError::Unavailable(
+                "discord adapter is shut down".to_owned(),
+            ));
+        }
+        let application_id = parse_snowflake(application_id, "application_id")?;
+        if commands.len() > MAX_APPLICATION_COMMANDS {
+            return Err(malformed(format!(
+                "bulk registration with {} commands exceeds Discord's {MAX_APPLICATION_COMMANDS} cap",
+                commands.len()
+            )));
+        }
+        let mut payloads = Vec::with_capacity(commands.len());
+        for spec in commands {
+            payloads.push(application_command_payload(spec)?);
+        }
+        let body = Value::Array(payloads);
+        let path = format!("applications/{application_id}/commands");
+        let outcome =
+            request_paced(self.transport.as_ref(), &self.pacer, "PUT", &path, &body).await?;
+        if (200..300).contains(&outcome.status) {
+            Ok(())
+        } else {
+            Err(outcome_error(&outcome, "command registration"))
+        }
+    }
+}
+
+#[async_trait]
+impl PlatformAdapter for DiscordAdapter {
+    fn platform(&self) -> &str {
+        "discord"
+    }
+
+    async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AdapterError::Unavailable(
+                "discord adapter is shut down".to_owned(),
+            ));
+        }
+        if msg.text.is_empty() {
+            return Err(malformed("outbound message text must not be empty"));
+        }
+        let channel_id = resolve_channel_id(&msg.chat_id)?;
+        let chunks = split_message_text(&msg.text, MAX_MESSAGE_LENGTH);
+        let path = format!("channels/{channel_id}/messages");
+        let mut last_receipt: Option<String> = None;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let reply_to = if index == 0 {
+                msg.reply_to.as_deref()
+            } else {
+                None
+            };
+            let payload = create_message_payload(chunk, reply_to)?;
+            let outcome = request_paced(
+                self.transport.as_ref(),
+                &self.pacer,
+                "POST",
+                &path,
+                &payload,
+            )
+            .await?;
+            let outcome = if reply_to.is_some() && is_rejected_reference(&outcome) {
+                // Python retries once without the reply reference when
+                // Discord rejects it (50035 invalid form / 10008 gone).
+                let bare = create_message_payload(chunk, None)?;
+                request_paced(self.transport.as_ref(), &self.pacer, "POST", &path, &bare).await?
+            } else {
+                outcome
+            };
+            last_receipt = Some(outcome_id(&outcome, "message send")?);
+        }
+        match last_receipt {
+            Some(receipt) => Ok(receipt),
+            // split_message_text yields nothing only for empty text,
+            // already rejected above; stay panic-free regardless.
+            None => Err(malformed("outbound message text must not be empty")),
+        }
+    }
+
+    async fn next_inbound(&self) -> Option<InboundMessage> {
+        let mut rx_guard = self.inbox_rx.lock().await;
+        let rx = rx_guard.as_mut()?;
+        loop {
+            let msg = rx.recv().await?;
+            if let Some(bot_id) = self.config.bot_user_id.as_deref()
+                && msg.user_id == bot_id
+            {
+                continue; // self-authored: Python admission drops these
+            }
+            if let Some(message_id) = msg.message_id.as_deref() {
+                let mut dedup = self.dedup.lock().await;
+                if dedup.claim(message_id) {
+                    continue; // replay/echo of an already-seen id
+                }
+            }
+            return Some(msg);
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        // Dropping the stored sender lets next_inbound drain queued
+        // messages and then observe channel closure as None.
+        let mut guard = self.inbox_tx.lock().await;
+        *guard = None;
+    }
+}
+
+/// Resolve an outbound `chat_id` to the channel snowflake to post to.
+/// Accepts `<channel>` and `<channel>:<thread>` (Python send-target
+/// syntax); with a thread suffix, sends go to the thread.
+fn resolve_channel_id(chat_id: &str) -> Result<String, AdapterError> {
+    let target = chat_id.rsplit(':').next().unwrap_or(chat_id);
+    let numeric = parse_snowflake(target, "chat_id")?;
+    Ok(numeric.to_string())
+}
+
+/// Extract the created object's `id` from a 2xx outcome, or map the
+/// outcome to a platform error.
+fn outcome_id(
+    outcome: &crate::transport::RestOutcome,
+    action: &str,
+) -> Result<String, AdapterError> {
+    if (200..300).contains(&outcome.status) {
+        let value: Value = serde_json::from_slice(&outcome.body)
+            .map_err(|e| platform_err(format!("{action}: unreadable success body: {e}")))?;
+        value
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| platform_err(format!("{action}: success body has no id")))
+    } else {
+        Err(outcome_error(outcome, action))
+    }
+}
+
+/// Map a non-2xx outcome to a platform error carrying Discord's own
+/// message (capped) and, for exhausted 429s, the rate-limit fact.
+fn outcome_error(outcome: &crate::transport::RestOutcome, action: &str) -> AdapterError {
+    let detail = discord_error_detail(&outcome.body);
+    if outcome.status == 429 {
+        platform_err(format!(
+            "{action}: rate limited (HTTP 429) after retries: {detail}"
+        ))
+    } else {
+        platform_err(format!("{action}: HTTP {}: {detail}", outcome.status))
+    }
+}
+
+/// Pull a human-readable `message` out of a Discord error body,
+/// capped so a hostile/oversized body cannot flood logs. Falls back
+/// to a truncated lossy rendering of the raw body.
+fn discord_error_detail(body: &[u8]) -> String {
+    const CAP: usize = 512;
+    let rendered = match serde_json::from_slice::<Value>(body) {
+        Ok(value) => value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("no error message")
+            .to_owned(),
+        Err(_) => String::from_utf8_lossy(body).into_owned(),
+    };
+    if rendered.chars().count() > CAP {
+        rendered.chars().take(CAP).collect()
+    } else {
+        rendered
+    }
+}
+
+/// Whether the outcome is Discord rejecting the reply reference:
+/// error code 50035 (invalid form body — bad reference) or 10008
+/// (unknown message — the referenced message is gone).
+fn is_rejected_reference(outcome: &crate::transport::RestOutcome) -> bool {
+    if outcome.status != 400 {
+        return false;
+    }
+    match serde_json::from_slice::<Value>(&outcome.body) {
+        Ok(value) => matches!(
+            value.get("code").and_then(Value::as_i64),
+            Some(50035 | 10008)
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Parse a complete gateway message payload into twilight's typed
+/// [`TwilightMessage`]. Used by the live-gateway path; partial/test
+/// payloads go through [`normalize_inbound_value`] instead.
+pub fn parse_twilight_message(raw: &str) -> Result<TwilightMessage, AdapterError> {
+    serde_json::from_str::<TwilightMessage>(raw)
+        .map_err(|e| malformed(format!("twilight message parse failed: {e}")))
+}
+
+/// Normalise a parsed gateway payload object into [`InboundMessage`].
+/// Required: `id`, `channel_id`, `author.id`, and a parseable RFC3339
+/// `timestamp`. `content` defaults to empty when absent (non-text
+/// payloads). Any shape violation is [`AdapterError::Malformed`].
+pub fn normalize_inbound_value(
+    value: &Value,
+    bot_user_id: Option<&str>,
+) -> Result<InboundMessage, AdapterError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| malformed("inbound payload is not a JSON object"))?;
+    let message_id = required_id(object, "id")?;
+    let chat_id = required_id(object, "channel_id")?;
+    let author = object
+        .get("author")
+        .and_then(Value::as_object)
+        .ok_or_else(|| malformed("inbound payload author is missing or not an object"))?;
+    let user_id = required_id(author, "id")?;
+    let content = match object.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err(malformed("inbound payload content is not a string")),
+        None => String::new(),
+    };
+    let timestamp_raw = object
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .ok_or_else(|| malformed("inbound payload timestamp is missing or not a string"))?;
+    let timestamp = parse_rfc3339_to_epoch(timestamp_raw)
+        .ok_or_else(|| malformed(format!("unparseable message timestamp {timestamp_raw:?}")))?;
+    let text = match bot_user_id {
+        Some(bot_id) => strip_self_mentions(&content, bot_id),
+        None => content,
+    };
+    Ok(InboundMessage {
+        platform: "discord".to_owned(),
+        chat_id,
+        user_id,
+        text,
+        message_id: Some(message_id),
+        timestamp,
+    })
+}
+
+fn required_id(
+    object: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<String, AdapterError> {
+    let raw = match object.get(field) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => {
+            return Err(malformed(format!(
+                "inbound payload field {field} is missing or not an id"
+            )));
+        }
+    };
+    let numeric = parse_snowflake(&raw, field)?;
+    Ok(numeric.to_string())
+}
+
+/// Parse an RFC3339 timestamp (`2024-01-01T00:00:00.123+02:00` or
+/// trailing `Z`) into epoch seconds. Returns `None` on any malformed
+/// input; never panics. Kept dependency-free: Discord timestamps are
+/// always UTC `Z` in practice, offsets are handled for robustness.
+pub fn parse_rfc3339_to_epoch(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    // Split date / time.
+    let (date, time) = raw.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Split time / zone.
+    let (clock, offset_seconds): (&str, i64) = if let Some(stripped) = time.strip_suffix('Z') {
+        (stripped, 0)
+    } else {
+        let pos = time.rfind(['+', '-'])?;
+        let sign: i64 = if time.as_bytes()[pos] == b'-' { -1 } else { 1 };
+        let zone = &time[pos + 1..];
+        let (zh, zm) = zone.split_once(':')?;
+        let zh: i64 = zh.parse().ok()?;
+        let zm: i64 = zm.parse().ok()?;
+        (&time[..pos], sign * (zh * 3600 + zm * 60))
+    };
+    let (hms, fraction) = match clock.split_once('.') {
+        Some((h, f)) => (h, f),
+        None => (clock, ""),
+    };
+    let mut time_parts = hms.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some()
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..61).contains(&second)
+    {
+        return None;
+    }
+    let fraction_seconds: f64 = if fraction.is_empty() {
+        0.0
+    } else {
+        if !fraction.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        format!("0.{fraction}").parse().ok()?
+    };
+    let days = days_from_civil(year, month, day);
+    let epoch = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_seconds;
+    Some(epoch as f64 + fraction_seconds)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date
+/// (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{RateLimitHeaders, RestOutcome};
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as StdMutex;
+
+    struct FakeTransport {
+        scripted: StdMutex<VecDeque<RestOutcome>>,
+        calls: StdMutex<Vec<(String, String, Value)>>,
+    }
+
+    impl FakeTransport {
+        fn new(outcomes: Vec<RestOutcome>) -> Self {
+            Self {
+                scripted: StdMutex::new(outcomes.into()),
+                calls: StdMutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<(String, String, Value)> {
+            self.calls.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl RestTransport for FakeTransport {
+        async fn request(
+            &self,
+            method: &str,
+            path: &str,
+            body: &Value,
+        ) -> Result<RestOutcome, AdapterError> {
+            self.calls.lock().expect("lock").push((
+                method.to_owned(),
+                path.to_owned(),
+                body.clone(),
+            ));
+            self.scripted
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .ok_or_else(|| AdapterError::Unavailable("script exhausted".to_owned()))
+        }
+    }
+
+    fn outcome(status: u16, body: &str) -> RestOutcome {
+        RestOutcome {
+            status,
+            headers: RateLimitHeaders::default(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn adapter_with(outcomes: Vec<RestOutcome>) -> (DiscordAdapter, Arc<FakeTransport>) {
+        let fake = Arc::new(FakeTransport::new(outcomes));
+        let config = DiscordConfig {
+            bot_user_id: Some("999".to_owned()),
+            dedup_capacity: 100,
+        };
+        (DiscordAdapter::new(config, fake.clone()), fake)
+    }
+
+    fn message_json(id: &str, channel: &str, author: &str, content: &str) -> String {
+        json!({
+            "id": id,
+            "channel_id": channel,
+            "author": {"id": author, "username": "someone", "bot": false},
+            "content": content,
+            "timestamp": "2024-01-01T00:00:00+00:00",
+            "type": 0,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn send_returns_receipt_and_posts_payload() {
+        let (adapter, fake) = adapter_with(vec![outcome(200, r#"{"id":"555"}"#)]);
+        let receipt = adapter
+            .send(&OutboundMessage {
+                chat_id: "111".to_owned(),
+                text: "hello".to_owned(),
+                reply_to: Some("222".to_owned()),
+            })
+            .await
+            .expect("send ok");
+        assert_eq!(receipt, "555");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "channels/111/messages");
+        assert_eq!(calls[0].2["content"], "hello");
+        assert_eq!(calls[0].2["message_reference"]["message_id"], "222");
+    }
+
+    #[tokio::test]
+    async fn send_chunks_long_text_reply_only_on_first() {
+        let text = "x".repeat(2500);
+        let (adapter, fake) = adapter_with(vec![
+            outcome(200, r#"{"id":"a1"}"#),
+            outcome(200, r#"{"id":"a2"}"#),
+        ]);
+        let receipt = adapter
+            .send(&OutboundMessage {
+                chat_id: "111".to_owned(),
+                text,
+                reply_to: Some("222".to_owned()),
+            })
+            .await
+            .expect("send ok");
+        assert_eq!(receipt, "a2");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].2.get("message_reference").is_some());
+        assert!(calls[1].2.get("message_reference").is_none());
+        assert_eq!(
+            calls[1].2["content"].as_str().expect("str").chars().count(),
+            500
+        );
+    }
+
+    #[tokio::test]
+    async fn send_rejects_empty_text_and_bad_channel_without_request() {
+        let (adapter, fake) = adapter_with(vec![]);
+        let empty = adapter
+            .send(&OutboundMessage {
+                chat_id: "111".to_owned(),
+                text: String::new(),
+                reply_to: None,
+            })
+            .await;
+        assert!(matches!(empty, Err(AdapterError::Malformed { .. })));
+        let bad = adapter
+            .send(&OutboundMessage {
+                chat_id: "not-a-channel".to_owned(),
+                text: "hi".to_owned(),
+                reply_to: None,
+            })
+            .await;
+        assert!(matches!(bad, Err(AdapterError::Malformed { .. })));
+        assert!(fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_maps_platform_error_body() {
+        let (adapter, _fake) = adapter_with(vec![outcome(
+            403,
+            r#"{"message":"Missing Access","code":50001}"#,
+        )]);
+        let err = adapter
+            .send(&OutboundMessage {
+                chat_id: "111".to_owned(),
+                text: "hi".to_owned(),
+                reply_to: None,
+            })
+            .await
+            .expect_err("must fail");
+        match err {
+            AdapterError::Platform { platform, message } => {
+                assert_eq!(platform, "discord");
+                assert!(message.contains("403"), "{message}");
+                assert!(message.contains("Missing Access"), "{message}");
+            }
+            other => panic!("expected Platform error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_retries_once_without_rejected_reference() {
+        let (adapter, fake) = adapter_with(vec![
+            outcome(400, r#"{"message":"Invalid Form Body","code":50035}"#),
+            outcome(200, r#"{"id":"777"}"#),
+        ]);
+        let receipt = adapter
+            .send(&OutboundMessage {
+                chat_id: "111".to_owned(),
+                text: "hi".to_owned(),
+                reply_to: Some("222".to_owned()),
+            })
+            .await
+            .expect("retry ok");
+        assert_eq!(receipt, "777");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].2.get("message_reference").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_after_shutdown_is_unavailable() {
+        let (adapter, _fake) = adapter_with(vec![]);
+        adapter.shutdown().await;
+        let err = adapter
+            .send(&OutboundMessage {
+                chat_id: "111".to_owned(),
+                text: "hi".to_owned(),
+                reply_to: None,
+            })
+            .await
+            .expect_err("must fail");
+        assert!(matches!(err, AdapterError::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn inbound_normalizes_and_strips_self_mentions() {
+        let (adapter, _fake) = adapter_with(vec![]);
+        let admitted = adapter
+            .feed_gateway_message_json(&message_json("1001", "111", "42", "<@999> hello <@43>"))
+            .await
+            .expect("feed ok")
+            .expect("admitted");
+        assert_eq!(admitted.platform, "discord");
+        assert_eq!(admitted.chat_id, "111");
+        assert_eq!(admitted.user_id, "42");
+        assert_eq!(admitted.text, " hello <@43>");
+        assert_eq!(admitted.message_id.as_deref(), Some("1001"));
+        assert_eq!(admitted.timestamp, 1_704_067_200.0);
+        let next = adapter.next_inbound().await.expect("one inbound");
+        assert_eq!(next.text, " hello <@43>");
+    }
+
+    #[tokio::test]
+    async fn inbound_dedup_drops_replays() {
+        let (adapter, _fake) = adapter_with(vec![]);
+        let raw = message_json("1001", "111", "42", "hi");
+        adapter
+            .feed_gateway_message_json(&raw)
+            .await
+            .expect("feed 1");
+        adapter
+            .feed_gateway_message_json(&raw)
+            .await
+            .expect("feed 2");
+        adapter.shutdown().await;
+        let first = adapter.next_inbound().await.expect("first");
+        assert_eq!(first.message_id.as_deref(), Some("1001"));
+        assert!(
+            adapter.next_inbound().await.is_none(),
+            "replay dropped, then closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_self_authored_is_dropped() {
+        let (adapter, _fake) = adapter_with(vec![]);
+        adapter
+            .feed_gateway_message_json(&message_json("1002", "111", "999", "own echo"))
+            .await
+            .expect("feed");
+        adapter.shutdown().await;
+        assert!(adapter.next_inbound().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn inbound_non_default_type_is_ignored() {
+        let (adapter, _fake) = adapter_with(vec![]);
+        let raw = json!({
+            "id": "1003", "channel_id": "111",
+            "author": {"id": "42"},
+            "content": "pinned", "timestamp": "2024-01-01T00:00:00Z",
+            "type": 6,
+        })
+        .to_string();
+        let admitted = adapter
+            .feed_gateway_message_json(&raw)
+            .await
+            .expect("feed ok");
+        assert!(admitted.is_none());
+    }
+
+    #[tokio::test]
+    async fn inbound_malformed_payloads_are_errors_not_panics() {
+        let (adapter, _fake) = adapter_with(vec![]);
+        for raw in [
+            "not json",
+            r#"{"channel_id":"111"}"#, // missing id/author/timestamp
+            r#"{"id":"1","channel_id":"111","author":{"id":"42"},"content":42,"timestamp":"2024-01-01T00:00:00Z"}"#,
+            r#"{"id":"1","channel_id":"111","author":{"id":"42"},"content":"x","timestamp":"yesterday"}"#,
+            r#"{"id":"abc","channel_id":"111","author":{"id":"42"},"content":"x","timestamp":"2024-01-01T00:00:00Z"}"#,
+            r#"["array", "payload"]"#,
+        ] {
+            let err = adapter
+                .feed_gateway_message_json(raw)
+                .await
+                .expect_err("must be malformed");
+            assert!(
+                matches!(err, AdapterError::Malformed { .. }),
+                "{raw} -> {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_creation_uses_message_route_when_seeded() {
+        let (adapter, fake) = adapter_with(vec![outcome(201, r#"{"id":"31337"}"#)]);
+        let thread_id = adapter
+            .create_thread("111", "topic", 1440, Some("222"))
+            .await
+            .expect("thread ok");
+        assert_eq!(thread_id, "31337");
+        let calls = fake.calls();
+        assert_eq!(calls[0].1, "channels/111/messages/222/threads");
+        assert_eq!(calls[0].2["auto_archive_duration"], 1440);
+    }
+
+    #[tokio::test]
+    async fn register_commands_bulk_puts_and_enforces_cap() {
+        let (adapter, fake) = adapter_with(vec![outcome(200, "[]")]);
+        let spec = SlashCommandSpec {
+            name: "status".to_owned(),
+            description: "Show status".to_owned(),
+            options: vec![],
+        };
+        adapter
+            .register_application_commands("4242", std::slice::from_ref(&spec))
+            .await
+            .expect("register ok");
+        let calls = fake.calls();
+        assert_eq!(calls[0].0, "PUT");
+        assert_eq!(calls[0].1, "applications/4242/commands");
+
+        let many = vec![spec; MAX_APPLICATION_COMMANDS + 1];
+        let err = adapter
+            .register_application_commands("4242", &many)
+            .await
+            .expect_err("cap enforced");
+        assert!(matches!(err, AdapterError::Malformed { .. }));
+    }
+
+    #[test]
+    fn rfc3339_parser_handles_z_offsets_and_fraction() {
+        assert_eq!(parse_rfc3339_to_epoch("1970-01-01T00:00:00Z"), Some(0.0));
+        assert_eq!(
+            parse_rfc3339_to_epoch("2024-01-01T00:00:00+00:00"),
+            Some(1_704_067_200.0)
+        );
+        assert_eq!(
+            parse_rfc3339_to_epoch("2024-01-01T02:00:00+02:00"),
+            Some(1_704_067_200.0)
+        );
+        assert_eq!(
+            parse_rfc3339_to_epoch("2024-01-01T00:00:00.5Z"),
+            Some(1_704_067_200.5)
+        );
+        assert_eq!(
+            parse_rfc3339_to_epoch("2023-12-31T19:00:00-05:00"),
+            Some(1_704_067_200.0)
+        );
+        assert_eq!(parse_rfc3339_to_epoch("garbage"), None);
+        assert_eq!(parse_rfc3339_to_epoch("2024-13-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch("2024-01-01 00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch("2024-01-01T25:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch(""), None);
+    }
+
+    #[test]
+    fn empty_token_is_construction_error() {
+        let err = DiscordAdapter::with_reqwest_token("", DiscordConfig::default())
+            .err()
+            .expect("must fail");
+        assert!(matches!(err, AdapterError::Unavailable(_)));
+    }
+
+    #[test]
+    fn channel_resolution_supports_thread_suffix() {
+        assert_eq!(resolve_channel_id("111").expect("ok"), "111");
+        assert_eq!(resolve_channel_id("111:222").expect("ok"), "222");
+        assert!(resolve_channel_id("111:").is_err());
+        assert!(resolve_channel_id("").is_err());
+    }
+}

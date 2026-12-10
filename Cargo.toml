@@ -19,4 +19,12 @@ members = [
     "crates/hermes-skills",
     "crates/hermes-cron",
     "crates/hermes-gateway",
+    "crates/hermes-telegram",
+    "crates/hermes-discord",
+    "crates/hermes-slack",
+    "crates/hermes-matrix",
+    "crates/hermes-platforms",
+    "crates/hermes-tui-gateway",
+    "crates/hermes-acp",
+    "crates/hermes-daemon",
 ]

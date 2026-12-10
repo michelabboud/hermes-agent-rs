@@ -1,0 +1,19 @@
+
+[package]
+name = "hermes-tui-gateway"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Hermes TUI gateway server: JSON-RPC websocket surface (canonical + legacy methods), sessions, SRQ modals, replay rings"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = { version = "1.29.3", features = ["v4"] }
+futures = "0.3.34"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tokio-tungstenite = "0.30.0"
