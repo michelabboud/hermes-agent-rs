@@ -112,7 +112,7 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
             source,
         })?;
     eprintln!(
-        "hermes-agent gateway: home={} gateway={} dashboard={}",
+        "hermes-agent gateway: home={} gateway={} dashboard=http://{}/",
         home.display(),
         gateway_listener
             .local_addr()
