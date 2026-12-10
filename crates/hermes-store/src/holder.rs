@@ -364,19 +364,26 @@ fn acquire_writer_lock(
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if !announced {
                     announced = true;
-                    let holder = read_holder_pid(lock_path);
+                    let (holder_pid, detail) = holder_detail(lock_path, db_path);
                     eprintln!(
-                        "note: another hermes process{} holds the writer lock for {}; \
+                        "note: another hermes process{detail} holds the writer lock for {}; \
                          waiting up to {:.0}s for it to exit (Ctrl-C to cancel)",
-                        holder.map_or_else(String::new, |pid| format!(" (PID {pid})")),
                         db_path.display(),
                         patience_s
                     );
+                    if let Some(pid) = holder_pid {
+                        eprintln!(
+                            "note: free the lock now by closing that session or its terminal, \
+                             or gracefully with: kill {pid} (kill -9 {pid} only as a last resort)"
+                        );
+                    }
                 }
                 if started.elapsed().as_secs_f64() >= patience_s {
+                    let (holder_pid, detail) = holder_detail(lock_path, db_path);
                     return Err(StoreError::WriterLockHeld {
                         db_path: db_path.display().to_string(),
-                        holder_pid: read_holder_pid(lock_path),
+                        holder_pid,
+                        holder_detail: detail,
                         waited_s: started.elapsed().as_secs_f64(),
                     });
                 }
@@ -403,6 +410,143 @@ fn read_holder_pid(lock_path: &Path) -> Option<u32> {
     let mut contents = String::new();
     file.read_to_string(&mut contents).ok()?;
     contents.split_whitespace().next()?.parse().ok()
+}
+
+/// Identified lock-holding process: PID plus best-effort terminal and
+/// command line, used to tell the user exactly what to close or signal.
+struct HolderInfo {
+    pid: u32,
+    tty: Option<String>,
+    cmdline: Option<String>,
+}
+
+/// Identify the process holding the writer lock: first the PID recorded
+/// in the lock file, then (Linux) a `/proc` scan for another process
+/// with the lock file or database open — which also catches holders
+/// from builds that never wrote their PID. Self is always excluded.
+fn describe_holder(lock_path: &Path, db_path: &Path) -> Option<HolderInfo> {
+    let self_pid = std::process::id();
+    let mut candidates: Vec<u32> = Vec::new();
+    if let Some(pid) = read_holder_pid(lock_path)
+        && pid != self_pid
+        && pid_looks_alive(pid)
+    {
+        candidates.push(pid);
+    }
+    for pid in scan_lock_holders(lock_path, db_path) {
+        if pid != self_pid && !candidates.contains(&pid) {
+            candidates.push(pid);
+        }
+    }
+    let chosen = candidates
+        .iter()
+        .copied()
+        .find(|&pid| read_cmdline_lossy(pid).is_some_and(|cmd| cmd.contains("hermes")))
+        .or_else(|| candidates.first().copied())?;
+    Some(HolderInfo {
+        pid: chosen,
+        tty: read_tty(chosen),
+        cmdline: read_cmdline_lossy(chosen),
+    })
+}
+
+/// `(pid, detail)` for messages: the identified holder when known, else
+/// the raw lock-file PID, else `(None, "")`.
+fn holder_detail(lock_path: &Path, db_path: &Path) -> (Option<u32>, String) {
+    if let Some(info) = describe_holder(lock_path, db_path) {
+        return (Some(info.pid), format_holder(&info));
+    }
+    match read_holder_pid(lock_path) {
+        Some(pid) => (Some(pid), format!(" (PID {pid})")),
+        None => (None, String::new()),
+    }
+}
+
+/// Format ` (PID 1234, terminal /dev/pts/3, hermes …)` for messages.
+fn format_holder(info: &HolderInfo) -> String {
+    let mut text = format!(" (PID {}", info.pid);
+    if let Some(tty) = &info.tty {
+        text.push_str(&format!(", terminal {tty}"));
+    }
+    if let Some(cmdline) = &info.cmdline {
+        text.push_str(&format!(", {cmdline}"));
+    }
+    text.push(')');
+    text
+}
+
+/// Whether `pid` looks alive: `/proc/<pid>` exists (Linux); elsewhere
+/// the recorded PID is trusted.
+fn pid_looks_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// `/proc/<pid>/cmdline` flattened to one line, truncated; `None` when
+/// unreadable (process gone, or no `/proc`).
+fn read_cmdline_lossy(pid: u32) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let text: String = String::from_utf8_lossy(&bytes)
+        .replace('\0', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let truncated: String = text.chars().take(80).collect();
+    (!truncated.is_empty()).then_some(truncated)
+}
+
+/// The process's stdin terminal (`/dev/pts/N`) via `/proc/<pid>/fd/0`.
+fn read_tty(pid: u32) -> Option<String> {
+    let target = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
+    let text = target.to_string_lossy().into_owned();
+    text.starts_with("/dev/").then_some(text)
+}
+
+/// PIDs (excluding self) with an open fd to the lock file or the
+/// database, found by scanning `/proc` (Linux; empty elsewhere).
+#[cfg(target_os = "linux")]
+fn scan_lock_holders(lock_path: &Path, db_path: &Path) -> Vec<u32> {
+    let lock_canon = std::fs::canonicalize(lock_path).unwrap_or_else(|_| lock_path.to_path_buf());
+    let db_canon = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let mut holders = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return holders;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        let holds = fds.flatten().any(|fd| {
+            fd.path()
+                .symlink_metadata()
+                .ok()
+                .and_then(|_| std::fs::read_link(fd.path()).ok())
+                .is_some_and(|target| target == lock_canon || target == db_canon)
+        });
+        if holds {
+            holders.push(pid);
+        }
+    }
+    holders
+}
+
+#[cfg(not(target_os = "linux"))]
+fn scan_lock_holders(_lock_path: &Path, _db_path: &Path) -> Vec<u32> {
+    Vec::new()
 }
 
 /// `<db>.writer.lock` sidecar path next to the database file.
@@ -669,6 +813,42 @@ mod tests {
 
         drop(holder);
         let _reopened = StoreHolder::open_own_db(&path).expect("open after holder drops");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn describe_holder_finds_external_process_via_proc_scan() {
+        // An external process holding the lock file (no PID written into
+        // it) is still identified by the /proc scan, with its PID named.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("state.db");
+        let lock_path = writer_lock_path(&db_path);
+        let mut child = std::process::Command::new("flock")
+            .arg(&lock_path)
+            .arg("sleep")
+            .arg("10")
+            .spawn()
+            .expect("flock available");
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let found = loop {
+            if let Some(info) = describe_holder(&lock_path, &db_path) {
+                break info;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "holder scan never found flock pid {pid}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found.pid, pid);
+        assert!(
+            format_holder(&found).contains(&pid.to_string()),
+            "detail must name the holder pid: {}",
+            format_holder(&found)
+        );
     }
 
     #[test]
