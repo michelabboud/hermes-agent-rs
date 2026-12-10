@@ -163,20 +163,58 @@ fn embedded_response(path: &str) -> Option<Response> {
     })
 }
 
-/// SPA fallback: embedded files by path, `index.html` for client
-/// routes, JSON 404 for unknown API paths.
-async fn dashboard_spa(uri: Uri) -> Response {
+/// SPA bootstrap document: the embedded `index.html` with Python's
+/// `_serve_index` bootstrap script injected before `</head>` — the
+/// per-process session token, the auth-required flag (`false` on this
+/// loopback daemon), the base path, the embedded-chat flag, and the
+/// serving profile. Without the token the SPA's `adoptLaunchSession`
+/// gate renders the "Open Hermes from your terminal" page instead of
+/// the app, which is exactly what a direct visit to the dashboard
+/// used to show here.
+fn dashboard_index_response(state: &RuntimeState) -> Response {
+    let Some(file) = WebAssets::get("index.html") else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let html = String::from_utf8_lossy(&file.data).into_owned();
+    let bootstrap = format!(
+        "<script>window.__HERMES_SESSION_TOKEN__={};\
+         window.__HERMES_DASHBOARD_EMBEDDED_CHAT__=true;\
+         window.__HERMES_BASE_PATH__=\"\";\
+         window.__HERMES_AUTH_REQUIRED__=false;\
+         window.__HERMES_INITIAL_PROFILE__=\"\";\
+         window.__HERMES_DASHBOARD_PROFILE__=\"default\";</script>",
+        serde_json::to_string(state.dashboard_session_token())
+            .unwrap_or_else(|_| "\"\"".to_owned())
+    );
+    let body = if html.contains("</head>") {
+        html.replacen("</head>", &format!("{bootstrap}</head>"), 1)
+    } else {
+        format!("{bootstrap}{html}")
+    };
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// SPA fallback: embedded files by path, the bootstrap-injected
+/// `index.html` for client routes, JSON 404 for unknown API paths.
+async fn dashboard_spa(State(state): State<HttpState>, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with("api/") {
         return not_found().await.into_response();
     }
     if !path.is_empty()
+        && path != "index.html"
         && let Some(response) = embedded_response(path)
     {
         return response;
     }
-    embedded_response("index.html")
-        .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    dashboard_index_response(&state)
 }
 
 async fn dashboard_css() -> Response {
@@ -249,7 +287,8 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_root_serves_operations_console() {
-        let base = serve_on_ephemeral(dashboard_router(test_state())).await;
+        let state = test_state();
+        let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
         let client = reqwest::Client::new();
         let resp = client
             .get(format!("{base}/"))
@@ -269,6 +308,18 @@ mod tests {
         assert!(body.contains("Hermes Agent - Dashboard"), "spa title");
         assert!(body.contains("id=\"root\""), "spa mount point");
         assert!(body.contains("/assets/index-"), "hashed SPA entry");
+        // Python `_serve_index` bootstrap: the session token opens the
+        // SPA's launch-link gate on a direct loopback visit.
+        assert!(
+            body.contains("__HERMES_SESSION_TOKEN__"),
+            "bootstrap token injected: {body}"
+        );
+        assert!(
+            body.contains(state.dashboard_session_token()),
+            "bootstrap carries this process's token"
+        );
+        assert!(body.contains("__HERMES_AUTH_REQUIRED__=false"));
+        assert!(body.contains("__HERMES_DASHBOARD_PROFILE__=\"default\""));
         let lower = body.to_lowercase();
         assert!(
             !lower.contains("placeholder"),

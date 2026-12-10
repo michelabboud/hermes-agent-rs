@@ -7,9 +7,10 @@
 //! `hermes-contracts` `SessionPort` trait behind that handler.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -34,6 +35,12 @@ pub struct RuntimeState {
     pid: u32,
     home: PathBuf,
     started_at_unix_s: u64,
+    /// Per-process dashboard session token. The dashboard listener
+    /// injects it into the SPA bootstrap (`__HERMES_SESSION_TOKEN__`)
+    /// exactly like Python's `_serve_index`, so the SPA's launch-link
+    /// gate (`adoptLaunchSession`) opens on a direct loopback visit.
+    /// Rotates on every daemon start, like Python's `_SESSION_TOKEN`.
+    dashboard_session_token: String,
     gateway_state: Mutex<String>,
     platforms: Mutex<BTreeMap<String, String>>,
     inflight: AtomicUsize,
@@ -49,6 +56,7 @@ impl RuntimeState {
             pid,
             home,
             started_at_unix_s: now_unix_s(),
+            dashboard_session_token: generate_dashboard_token(),
             gateway_state: Mutex::new(STATE_STARTING.to_owned()),
             platforms: Mutex::new(BTreeMap::new()),
             inflight: AtomicUsize::new(0),
@@ -66,6 +74,12 @@ impl RuntimeState {
     /// Profile home.
     pub fn home(&self) -> &PathBuf {
         &self.home
+    }
+
+    /// Per-process dashboard session token injected into the SPA
+    /// bootstrap page served by the dashboard listener.
+    pub fn dashboard_session_token(&self) -> &str {
+        &self.dashboard_session_token
     }
 
     /// Current gateway lifecycle state.
@@ -199,6 +213,32 @@ impl RuntimeState {
             uptime_s: self.uptime_s(),
         }
     }
+}
+
+/// Per-process dashboard session token: 32 bytes from `/dev/urandom`,
+/// hex-encoded. Degenerate fallback (urandom unreadable): mix
+/// time/pid/counter so the token is never empty or constant. Never
+/// panics; mirrors Python's per-boot `_SESSION_TOKEN` rotation.
+fn generate_dashboard_token() -> String {
+    let mut buf = vec![0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    }
+    if buf.iter().all(|b| *b == 0) {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seed = now ^ (u128::from(std::process::id()) << 64) ^ (u128::from(n) << 96);
+        for (i, byte) in buf.iter_mut().enumerate() {
+            let mut x = seed ^ (i as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            x ^= x >> 29;
+            *byte = x as u8;
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// (configured, connected) counts over a platform state map,

@@ -114,6 +114,9 @@ enum Command {
     Chat(ChatArgs),
     /// Gateway daemon (gateway HTTP API + dashboard on PORT_GATEWAY/PORT_DASHBOARD)
     Gateway,
+    /// Dashboard web server (Python `hermes dashboard` parity: serves
+    /// the dashboard on PORT_DASHBOARD and prints its URL)
+    Dashboard,
     /// TUI gateway websocket server (PORT_TUI_WS)
     TuiGateway,
     /// Agent Client Protocol stdio server
@@ -436,6 +439,22 @@ fn run_doctor(profile: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// URL printed by `dashboard` before serving. The port comes from
+/// the troll-leased `PORT_DASHBOARD` environment (never hardcoded);
+/// without it the daemon binds an ephemeral loopback port, so the
+/// hint says so instead of inventing an address.
+fn dashboard_url_hint() -> String {
+    match std::env::var("PORT_DASHBOARD") {
+        Ok(raw) => match raw.trim().parse::<u16>() {
+            Ok(port) => format!("http://127.0.0.1:{port}/"),
+            Err(_) => "listening on loopback (PORT_DASHBOARD is not a port number)".to_owned(),
+        },
+        Err(_) => {
+            "listening on loopback (set PORT_DASHBOARD via troll for a stable URL)".to_owned()
+        }
+    }
+}
+
 fn run_stub(name: &str, wave: &str) -> ExitCode {
     println!("hermes {name}: not implemented yet ({wave})");
     ExitCode::SUCCESS
@@ -518,6 +537,10 @@ async fn main() -> ExitCode {
             }
         },
         Command::Gateway => hermes_daemon::run_gateway().await,
+        Command::Dashboard => {
+            println!("Hermes dashboard: {}", dashboard_url_hint());
+            hermes_daemon::run_gateway().await
+        }
         Command::TuiGateway => {
             match hermes_tui_gateway::run(hermes_tui_gateway::state::AppState::with_echo()).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -600,6 +623,27 @@ mod tests {
         );
         assert_eq!(extract_profile(&argv(&["--profile"])), None);
         assert_eq!(extract_profile(&argv(&["chat"])), None);
+    }
+
+    #[test]
+    fn dashboard_hint_uses_troll_port_env() {
+        // The hint must never invent a hardcoded port: with the compat
+        // env var set it formats that port; without it, it says the
+        // daemon is on an ephemeral loopback port.
+        let saved = std::env::var("PORT_DASHBOARD").ok();
+        unsafe {
+            std::env::set_var("PORT_DASHBOARD", "10002");
+        }
+        assert_eq!(dashboard_url_hint(), "http://127.0.0.1:10002/");
+        unsafe {
+            std::env::remove_var("PORT_DASHBOARD");
+        }
+        assert!(dashboard_url_hint().contains("loopback"));
+        if let Some(value) = saved {
+            unsafe {
+                std::env::set_var("PORT_DASHBOARD", value);
+            }
+        }
     }
 
     #[test]
