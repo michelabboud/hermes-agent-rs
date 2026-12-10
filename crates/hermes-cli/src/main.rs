@@ -598,18 +598,31 @@ fn resolve_context_length(
     known_context_length(model)
 }
 
-/// Published context windows for common OpenAI chat models (the only
-/// wire this binary speaks). Unknown models stay unknown (`None`).
+/// Published context windows for common OpenAI chat models (the
+/// only wire this binary speaks), also the TUI `/model` listing.
+/// Unknown models stay unknown (`None`).
+const KNOWN_MODELS: &[(&str, usize)] = &[
+    ("gpt-4o-mini", 128_000),
+    ("gpt-4o", 128_000),
+    ("gpt-4-turbo", 128_000),
+    ("gpt-4.1-mini", 128_000),
+    ("gpt-4.1", 128_000),
+    ("gpt-4.1-nano", 1_048_576),
+    ("o1-preview", 128_000),
+    ("o1-mini", 128_000),
+    ("o1", 200_000),
+    ("o3-mini", 200_000),
+    ("o3", 200_000),
+    ("o4-mini", 200_000),
+];
+
 fn known_context_length(model: &str) -> Option<usize> {
     let base = model.rsplit('/').next().unwrap_or(model);
     let base = base.strip_suffix(".gguf").unwrap_or(base);
-    Some(match base {
-        "gpt-4o-mini" | "gpt-4o" | "gpt-4-turbo" | "gpt-4.1-mini" | "gpt-4.1" => 128_000,
-        "gpt-4.1-nano" => 1_048_576,
-        "o1-preview" | "o1-mini" => 128_000,
-        "o1" | "o3-mini" | "o3" | "o4-mini" => 200_000,
-        _ => return None,
-    })
+    KNOWN_MODELS
+        .iter()
+        .find(|(name, _)| *name == base)
+        .map(|(_, window)| *window)
 }
 
 /// Mirrors hermes-store's live-path guard shape: a `.hermes` path

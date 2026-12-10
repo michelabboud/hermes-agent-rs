@@ -29,6 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hermes_contracts::{ContractsError, SessionId};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::schema::{
@@ -323,6 +324,28 @@ impl StoreHolder {
                 }
             }
         }
+    }
+
+    /// Set one session's display title (`sessions.title`, the TUI
+    /// `/title` verb). Errors `NotFound` when the session row does
+    /// not exist; the unique-title index may also refuse a title
+    /// another session already carries.
+    pub fn set_session_title(&self, session_id: &SessionId, title: &str) -> StoreResult<()> {
+        let id = session_id.as_str().to_owned();
+        let title = title.to_owned();
+        self.run_write::<()>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+            let updated = conn.execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2",
+                rusqlite::params![title, id],
+            )?;
+            if updated == 0 {
+                return Err(StoreError::Contracts(ContractsError::NotFound {
+                    kind: "session",
+                    id: id.clone(),
+                }));
+            }
+            Ok(())
+        })
     }
 
     /// Current `schema_version` row value.

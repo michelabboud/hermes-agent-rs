@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use hermes_contracts::{ContractsError, MessageRecord, SessionId, SessionRecord};
 
@@ -139,6 +139,20 @@ impl ReadOnlyStore {
         })
     }
 
+    /// One session's display title, when set and non-empty.
+    pub fn session_title(&self, session_id: &str) -> StoreResult<Option<String>> {
+        self.with_connection(|conn| {
+            let title: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT NULLIF(title, '') FROM sessions WHERE id = ?1",
+                    rusqlite::params![session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(title.flatten())
+        })
+    }
+
     /// Count empty, ended, non-archived, unpinned sessions (Python
     /// `count_empty_sessions`; the dashboard "Delete empty (N)" count).
     pub fn count_empty(&self) -> StoreResult<u64> {
@@ -251,6 +265,39 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "listed-session");
         assert_eq!(sessions[0].messages, 2);
+    }
+
+    #[test]
+    fn session_title_round_trips_and_unknown_session_errors() {
+        use crate::repo::SessionRepo;
+        use hermes_contracts::EnsureSessionRequest;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("titled-session");
+        let _ = holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        // Unknown session refuses instead of silently writing nothing.
+        let missing = holder.set_session_title(&SessionId::new("nope"), "x");
+        assert!(missing.is_err(), "unknown session must error");
+        holder
+            .set_session_title(&sid, "My Title")
+            .expect("set title");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        assert_eq!(
+            reader.session_title("titled-session").expect("title"),
+            Some("My Title".to_owned())
+        );
+        assert_eq!(reader.session_title("nope").expect("missing title"), None);
     }
 
     #[test]

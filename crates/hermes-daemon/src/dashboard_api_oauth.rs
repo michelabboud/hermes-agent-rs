@@ -2755,6 +2755,186 @@ pub async fn disconnect_oauth_provider(
     }
 }
 
+// ---- in-process API for the CLI/TUI (`/providers`, `/connect`) -----------
+
+/// One provider row for CLI/TUI listings. Carries no credential
+/// material: `detail` is a source label or a token-preview tail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderInfo {
+    pub id: String,
+    pub name: String,
+    /// `device_code` | `external`.
+    pub flow: String,
+    pub cli_command: String,
+    pub logged_in: bool,
+    pub detail: String,
+}
+
+/// List catalog providers with own-profile login presence, using
+/// the same status resolution as `GET /api/providers/oauth`.
+pub fn list_providers(home: &Path) -> Vec<ProviderInfo> {
+    let auth_json = read_json_file(&home.join("auth.json"));
+    let env = merged_env(home);
+    let home_dir = user_home();
+    let inputs = StatusInputs {
+        home,
+        auth_json: auth_json.as_ref(),
+        env: &env,
+        user_home: home_dir.as_deref(),
+        now_ms: now_unix_ms(),
+    };
+    build_providers(&inputs)
+        .iter()
+        .map(|row| {
+            let status = &row["status"];
+            let detail = status
+                .get("token_preview")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    status
+                        .get("source_label")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            ProviderInfo {
+                id: row["id"].as_str().unwrap_or_default().to_owned(),
+                name: row["name"].as_str().unwrap_or_default().to_owned(),
+                flow: row["flow"].as_str().unwrap_or_default().to_owned(),
+                cli_command: row["cli_command"].as_str().unwrap_or_default().to_owned(),
+                logged_in: status["logged_in"].as_bool().unwrap_or(false),
+                detail,
+            }
+        })
+        .collect()
+}
+
+/// A started device-code login (same fields as the HTTP start
+/// response, minus the wire).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLoginStart {
+    pub session_id: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
+    pub poll_interval: u64,
+}
+
+/// A refused/failed login start (`code` mirrors the HTTP error
+/// body's `error`, `message` its `detail`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLoginError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Poll snapshot for one login session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLoginStatus {
+    /// `pending` | `approved` | `error` | `expired` | `cancelled`.
+    pub status: String,
+    pub message: Option<String>,
+}
+
+async fn response_json(resp: Response) -> Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+/// Start a device-code login in-process (dispatches to the same
+/// per-provider starters and polling workers as the HTTP route).
+/// `profile_name` follows the HTTP normalization (`None` = the
+/// caller's own/default profile).
+pub async fn start_device_login(
+    provider_id: &str,
+    profile_name: Option<String>,
+    home: PathBuf,
+) -> Result<DeviceLoginStart, DeviceLoginError> {
+    gc_oauth_sessions();
+    let catalog = full_catalog();
+    let Some(card) = catalog.iter().find(|c| c.id == provider_id) else {
+        return Err(DeviceLoginError {
+            code: "unknown_provider".to_owned(),
+            message: format!("Unknown provider {provider_id}"),
+        });
+    };
+    if card.flow == "external" {
+        return Err(DeviceLoginError {
+            code: "external_flow".to_owned(),
+            message: format!(
+                "{provider_id} uses an external CLI; run `{}` manually",
+                card.cli_command
+            ),
+        });
+    }
+    if card.flow != "device_code" {
+        return Err(DeviceLoginError {
+            code: "unsupported_flow".to_owned(),
+            message: "Unsupported flow".to_owned(),
+        });
+    }
+    let resp = match provider_id {
+        "openai-codex" => start_codex(profile_name, home).await,
+        "minimax-oauth" => start_minimax(profile_name, home).await,
+        "xai-oauth" => start_xai(profile_name, home).await,
+        "nous" => start_nous(profile_name, home).await,
+        other => {
+            return Err(DeviceLoginError {
+                code: "device_code_unsupported".to_owned(),
+                message: format!("Provider {other} does not support device-code flow"),
+            });
+        }
+    };
+    let body = response_json(resp).await;
+    if let Some(code) = body.get("error").and_then(Value::as_str) {
+        return Err(DeviceLoginError {
+            code: code.to_owned(),
+            message: body["detail"].as_str().unwrap_or(code).to_owned(),
+        });
+    }
+    Ok(DeviceLoginStart {
+        session_id: body["session_id"].as_str().unwrap_or_default().to_owned(),
+        user_code: body["user_code"].as_str().unwrap_or_default().to_owned(),
+        verification_url: body["verification_url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        expires_in: body["expires_in"].as_u64().unwrap_or(900),
+        poll_interval: body["poll_interval"].as_u64().unwrap_or(5),
+    })
+}
+
+/// Snapshot one login session; `None` when unknown or collected.
+pub fn poll_device_login(session_id: &str) -> Option<DeviceLoginStatus> {
+    let sess = find_session(session_id)?;
+    let s = sess.lock().expect("oauth session lock");
+    Some(DeviceLoginStatus {
+        status: s.status.clone(),
+        message: s.error_message.clone(),
+    })
+}
+
+/// Cancel one login session (worker observes and stops). Returns
+/// false when the session was unknown.
+pub fn cancel_device_login(session_id: &str) -> bool {
+    let Some(sess) = find_session(session_id) else {
+        return false;
+    };
+    sess.lock()
+        .expect("oauth session lock")
+        .cancelled
+        .store(true, Ordering::SeqCst);
+    oauth_sessions()
+        .lock()
+        .expect("oauth sessions lock")
+        .remove(session_id);
+    true
+}
+
 /// OAuth provider routes (`/api/providers/oauth`).
 pub fn routes() -> Router<DashboardState> {
     Router::new()
@@ -2839,6 +3019,37 @@ mod tests {
             truncate_token(Some("sk-fixture-secret-abcdef")),
             Some("…abcdef".to_owned())
         );
+    }
+
+    #[test]
+    fn list_providers_reads_own_profile_auth_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Empty profile: the seven curated cards; Nous (auth.json
+        // presence only) starts logged out. Other cards may read
+        // the real process env/home, like the HTTP handler does.
+        let providers = list_providers(dir.path());
+        assert_eq!(providers.len(), 7);
+        let nous = providers
+            .iter()
+            .find(|p| p.id == "nous")
+            .expect("nous card");
+        assert!(!nous.logged_in);
+        // A Nous token in auth.json flips exactly that card; the
+        // detail is only the truncated preview tail, never the token.
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"providers":{"nous":{"access_token":"tok-abcdef123456"}}}"#,
+        )
+        .expect("auth.json");
+        let providers = list_providers(dir.path());
+        let nous = providers
+            .iter()
+            .find(|p| p.id == "nous")
+            .expect("nous card");
+        assert!(nous.logged_in);
+        assert_eq!(nous.flow, "device_code");
+        assert!(!nous.detail.is_empty(), "preview tail present");
+        assert!(!nous.detail.contains("tok-abcdef123456"), "no raw token");
     }
 
     #[test]

@@ -235,6 +235,8 @@ pub struct App {
     last_finished_at: Option<Instant>,
     /// Submitted prompts so far; drives placeholder rotation.
     prompt_count: usize,
+    /// Last submitted user prompt (the `/retry` target).
+    last_user_text: String,
 }
 
 impl App {
@@ -259,6 +261,7 @@ impl App {
             last_turn_elapsed: None,
             last_finished_at: None,
             prompt_count: 0,
+            last_user_text: String::new(),
         }
     }
 
@@ -470,6 +473,7 @@ impl App {
                     // they never become model turns and never set busy.
                     return Action::Submit(text);
                 }
+                self.last_user_text = text.clone();
                 self.transcript.push(format!("You: {text}"));
                 self.busy = true;
                 self.busy_since = Some(Instant::now());
@@ -567,6 +571,30 @@ impl Drop for RestoreOnDrop {
 /// Owned copy of the chat context, so a turn task can run
 /// `run_one_turn` (env transport, own-profile store) without
 /// borrowing the caller's context.
+/// Spawn one chat turn on a cloned context (session/model
+/// overrides applied), reporting `(reply, ctx estimate)`.
+fn spawn_turn(
+    turn_tx: &mpsc::Sender<Result<(String, Option<usize>), String>>,
+    ctx: &ChatContext,
+    session_override: &Option<String>,
+    model_override: &Option<String>,
+    text: &str,
+) {
+    let tx = turn_tx.clone();
+    let mut turn_ctx = clone_context(ctx);
+    turn_ctx.session_id = session_override
+        .clone()
+        .unwrap_or_else(|| ctx.session_id.clone());
+    if let Some(m) = model_override {
+        turn_ctx.model = m.clone();
+    }
+    let text = text.to_owned();
+    tokio::spawn(async move {
+        let result = super::run_one_turn_with_usage(&turn_ctx, &text).await;
+        let _ = tx.send(result).await;
+    });
+}
+
 fn clone_context(ctx: &ChatContext) -> ChatContext {
     ChatContext {
         profile_name: ctx.profile_name.clone(),
@@ -1774,6 +1802,14 @@ enum SlashOutcome {
     Quit,
     /// Handled locally; no model turn.
     Handled,
+    /// Resend this prompt as a fresh turn (`/retry`).
+    Retry(String),
+    /// Force a full terminal redraw (`/redraw`).
+    Redraw,
+    /// Start a device-code login for this provider (`/connect`).
+    Connect(String),
+    /// Run `hermes update` (`/update`).
+    Update,
 }
 
 /// Fresh session id for `/new` (time-derived, no registry needed).
@@ -1783,6 +1819,194 @@ fn fresh_session_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("chat-{nanos:x}")
+}
+
+/// `/providers` rows from the daemon catalog (no secret material:
+/// detail is a source label or preview tail only).
+fn provider_lines(providers: &[hermes_daemon::dashboard_api_oauth::ProviderInfo]) -> Vec<String> {
+    let mut lines = vec!["Providers:".to_owned()];
+    for provider in providers {
+        let state = if provider.logged_in {
+            if provider.detail.is_empty() {
+                "logged in".to_owned()
+            } else {
+                format!("logged in · {}", provider.detail)
+            }
+        } else {
+            "not logged in".to_owned()
+        };
+        lines.push(format!(
+            "{} — {} [{}] — {}",
+            provider.id, provider.name, provider.flow, state
+        ));
+    }
+    lines.push("Sign in with /connect <provider-id> (device flow).".to_owned());
+    lines
+}
+
+/// `/history` rows: user+assistant messages numbered, bodies
+/// clipped to `preview` chars (Python core.ts shape).
+fn format_history(messages: &[hermes_contracts::MessageRecord], preview: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    for message in messages {
+        if message.role != "user" && message.role != "assistant" {
+            continue;
+        }
+        index += 1;
+        let tag = if message.role == "user" {
+            "you"
+        } else {
+            "hermes"
+        };
+        lines.push(format!("[{index} {tag}]"));
+        let body = message.content.as_deref().unwrap_or("").trim();
+        let tool_calls = message
+            .tool_calls
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let body = if !body.is_empty() {
+            body.to_owned()
+        } else if tool_calls == 1 {
+            "(1 tool call)".to_owned()
+        } else if tool_calls > 1 {
+            format!("({tool_calls} tool calls)")
+        } else {
+            "(empty)".to_owned()
+        };
+        let clipped = if body.chars().count() > preview {
+            let head: String = body.chars().take(preview).collect();
+            format!("{}…", head.trim_end())
+        } else {
+            body
+        };
+        lines.extend(clipped.lines().map(str::to_owned));
+    }
+    lines
+}
+
+/// Last `n` lines of `text` (log tails).
+fn tail_lines_text(text: &str, n: usize) -> Vec<String> {
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(n);
+    all[start..].iter().map(|line| (*line).to_owned()).collect()
+}
+
+/// Basic secret scrub for `/save … redact`: drops configured key
+/// values and `sk-…` token runs wherever they appear.
+fn redact_text(text: &str) -> String {
+    let mut out = text.to_owned();
+    for name in ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"] {
+        if let Ok(value) = std::env::var(name)
+            && value.len() >= 8
+        {
+            out = out.replace(&value, "***");
+        }
+    }
+    let mut scrubbed = String::with_capacity(out.len());
+    let mut chars = out.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == 's' && chars.peek() == Some(&'k') && {
+            let mut peek = chars.clone();
+            peek.next();
+            peek.peek() == Some(&'-')
+        } {
+            scrubbed.push_str("***");
+            // Swallow the rest of the token run.
+            for skipped in chars.by_ref() {
+                if !(skipped.is_ascii_alphanumeric() || matches!(skipped, '-' | '_')) {
+                    scrubbed.push(skipped);
+                    break;
+                }
+            }
+            continue;
+        }
+        scrubbed.push(ch);
+    }
+    scrubbed
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// `/save` argument parse: `[json|md|html] [filename] [redact]`.
+fn parse_save_args(arg: &str) -> (String, Option<String>, bool) {
+    let mut format = "md".to_owned();
+    let mut filename: Option<String> = None;
+    let mut redact = false;
+    for token in arg.split_whitespace() {
+        match token {
+            "json" | "md" | "html" => format = token.to_owned(),
+            "redact" => redact = true,
+            other => filename = Some(other.to_owned()),
+        }
+    }
+    (format, filename, redact)
+}
+
+/// `/save` export bodies per format (system rows excluded).
+fn render_save(
+    format: &str,
+    session_id: &str,
+    messages: &[hermes_contracts::MessageRecord],
+) -> String {
+    let rows: Vec<&hermes_contracts::MessageRecord> =
+        messages.iter().filter(|m| m.role != "system").collect();
+    match format {
+        "json" => {
+            let items: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "role": m.role,
+                        "content": m.content,
+                        "tool_name": m.tool_name,
+                        "tool_calls": m.tool_calls,
+                    })
+                })
+                .collect();
+            serde_json::json!({"session_id": session_id, "messages": items}).to_string()
+        }
+        "html" => {
+            let mut body = format!(
+                "<!doctype html>\n<title>Hermes session {}</title>\n<pre>\n",
+                html_escape(session_id)
+            );
+            for m in rows {
+                let tag = match m.role.as_str() {
+                    "user" => "you",
+                    "assistant" => "hermes",
+                    other => other,
+                };
+                body.push_str(&format!(
+                    "[{tag}]\n{}\n\n",
+                    html_escape(m.content.as_deref().unwrap_or(""))
+                ));
+            }
+            body.push_str("</pre>\n");
+            body
+        }
+        _ => {
+            let mut body = format!("# Hermes session {session_id}\n");
+            for m in rows {
+                let tag = match m.role.as_str() {
+                    "user" => "you",
+                    "assistant" => "hermes",
+                    other => other,
+                };
+                body.push_str(&format!(
+                    "\n## {tag}\n\n{}\n",
+                    m.content.as_deref().unwrap_or("")
+                ));
+            }
+            body
+        }
+    }
 }
 
 /// Dispatch one `/…` line locally. Slash lines never reach the
@@ -1811,10 +2035,22 @@ fn handle_tui_command(
                 "Commands:".to_owned(),
                 "/help — this list".to_owned(),
                 "/status — profile, model, session, working directory".to_owned(),
-                "/model <name> — switch model for this TUI session".to_owned(),
+                "/model — list models; /model <name> switches model".to_owned(),
+                "/providers — list providers and login state".to_owned(),
+                "/connect <id> — device-code sign-in for a provider".to_owned(),
                 "/new — start a new session".to_owned(),
                 "/list — list sessions in this profile".to_owned(),
                 "/resume <session-id> — switch to an existing session".to_owned(),
+                "/title [name] — show or set the session title".to_owned(),
+                "/history — this session's messages".to_owned(),
+                "/tools — registered tools by toolset".to_owned(),
+                "/skills — installed skills by category".to_owned(),
+                "/config — resolved profile configuration".to_owned(),
+                "/logs [n] — recent log lines".to_owned(),
+                "/save [json|md|html] [file] [redact] — export conversation".to_owned(),
+                "/retry — resend the last prompt".to_owned(),
+                "/update — run hermes update".to_owned(),
+                "/redraw — force a full redraw".to_owned(),
                 "/clear — clear the transcript".to_owned(),
                 "/exit, /quit — leave the TUI".to_owned(),
                 "Anything else is sent to the model.".to_owned(),
@@ -1830,19 +2066,40 @@ fn handle_tui_command(
             let cwd = std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "?".to_owned());
-            app.push_system(&[
+            let mut lines = vec![
                 format!("Profile: {}", ctx.profile_name),
                 format!("Model: {effective_model}"),
                 format!("Session: {effective_session}"),
-                format!("Working directory: {cwd}"),
-            ]);
+            ];
+            if let Ok(store) =
+                hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+                && let Ok(Some(title)) = store.session_title(&effective_session)
+            {
+                lines.push(format!("Title: {title}"));
+            }
+            lines.push(format!("Working directory: {cwd}"));
+            app.push_system(&lines);
         }
         "model" => {
             if arg.is_empty() {
-                app.push_system(&[
-                    format!("Model: {effective_model}"),
-                    "Usage: /model <name> switches the model for this TUI session.".to_owned(),
-                ]);
+                let current_base = model_basename(&effective_model);
+                let mut lines = vec![format!("Current model: {effective_model}")];
+                for (name, window) in super::KNOWN_MODELS {
+                    let marker = if *name == current_base {
+                        "  <- current"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "  {name} ({} context){marker}",
+                        format_context_length(*window)
+                    ));
+                }
+                lines.push(
+                    "Switch with /model <name> (any provider/model id this binary can reach)."
+                        .to_owned(),
+                );
+                app.push_system(&lines);
             } else {
                 *model_override = Some(arg.to_owned());
                 app.model_name = arg.to_owned();
@@ -1909,6 +2166,254 @@ fn handle_tui_command(
                 }
             }
         }
+        "providers" | "connectors" => {
+            let providers = hermes_daemon::dashboard_api_oauth::list_providers(&ctx.profile_home);
+            app.push_system(&provider_lines(&providers));
+        }
+        "connect" => {
+            let id = arg.split_whitespace().next().unwrap_or("");
+            if id.is_empty() {
+                let providers =
+                    hermes_daemon::dashboard_api_oauth::list_providers(&ctx.profile_home);
+                app.push_system(&provider_lines(&providers));
+            } else {
+                let providers =
+                    hermes_daemon::dashboard_api_oauth::list_providers(&ctx.profile_home);
+                match providers.iter().find(|p| p.id == id) {
+                    Some(provider) if provider.flow == "device_code" => {
+                        return SlashOutcome::Connect(id.to_owned());
+                    }
+                    Some(provider) => {
+                        app.push_system(&[format!(
+                            "{} uses an external CLI; run `{}` manually.",
+                            provider.id, provider.cli_command
+                        )]);
+                    }
+                    None => {
+                        let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+                        app.push_system(&[format!(
+                            "Unknown provider {id}. Available: {}",
+                            ids.join(", ")
+                        )]);
+                    }
+                }
+            }
+        }
+        "tools" => {
+            let total: usize = app
+                .tools_by_toolset
+                .iter()
+                .map(|(_, tools)| tools.len())
+                .sum();
+            let mut lines = vec![format!("Tools ({total}):")];
+            for (toolset, tools) in &app.tools_by_toolset {
+                lines.push(format!("{toolset}: {}", tools.join(", ")));
+            }
+            app.push_system(&lines);
+        }
+        "skills" => {
+            let skills = scan_skills(&ctx.skills_roots);
+            if skills.is_empty() {
+                app.push_system(&["No skills installed.".to_owned()]);
+            } else {
+                let total: usize = skills.iter().map(|(_, names)| names.len()).sum();
+                let mut lines = vec![format!("Skills ({total}):")];
+                for (category, names) in &skills {
+                    lines.push(format!("{category}: {}", names.join(", ")));
+                }
+                app.push_system(&lines);
+            }
+        }
+        "history" => {
+            let preview: usize = arg
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(400)
+                .max(80);
+            match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+                Ok(store) => match store
+                    .load_messages(&hermes_contracts::SessionId::new(effective_session.clone()))
+                {
+                    Ok(messages) => {
+                        let lines = format_history(&messages, preview);
+                        if lines.is_empty() {
+                            app.push_system(&["No conversation yet.".to_owned()]);
+                        } else {
+                            app.push_system(&lines);
+                        }
+                    }
+                    Err(e) => app.push_system(&[format!("Cannot load history: {e}")]),
+                },
+                Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+            }
+        }
+        "config" => {
+            let key_names: Vec<&str> = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"]
+                .into_iter()
+                .filter(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+                .collect();
+            let key_state = if key_names.is_empty() {
+                "not configured".to_owned()
+            } else {
+                format!("configured ({})", key_names.join(", "))
+            };
+            let terminal_state = if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() == Ok("1") {
+                "off (HERMES_NO_TERMINAL_TOOL=1)"
+            } else {
+                "on"
+            };
+            let window = match app.context_length {
+                Some(n) => format_context_length(n),
+                None => "unknown".to_owned(),
+            };
+            app.push_system(&[
+                format!("Profile: {}", ctx.profile_name),
+                format!("Home: {}", ctx.profile_home.display()),
+                format!("Config: {}", ctx.profile_home.join("config.yaml").display()),
+                format!("State DB: {}", ctx.profile_home.join("state.db").display()),
+                format!("Model: {effective_model}"),
+                format!("Context window: {window}"),
+                format!("Terminal tool: {terminal_state}"),
+                format!("Provider key: {key_state}"),
+            ]);
+        }
+        "logs" => {
+            let n: usize = arg
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20)
+                .clamp(1, 80);
+            let logs_dir = ctx.profile_home.join("logs");
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_log = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e == "log" || e == "out");
+                    if is_log {
+                        candidates.push(path);
+                    }
+                }
+            }
+            let preferred = candidates
+                .iter()
+                .find(|p| p.file_name().is_some_and(|n| n == "hermes.log"))
+                .cloned()
+                .or_else(|| {
+                    candidates
+                        .into_iter()
+                        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+                });
+            match preferred {
+                None => {
+                    app.push_system(&[format!("No log files under {} yet.", logs_dir.display())])
+                }
+                Some(path) => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let start = bytes.len().saturating_sub(262_144);
+                        let text = String::from_utf8_lossy(&bytes[start..]);
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "?".to_owned());
+                        let mut lines = vec![format!("— {name} (last {n})")];
+                        lines.extend(tail_lines_text(&text, n));
+                        app.push_system(&lines);
+                    }
+                    Err(e) => app.push_system(&[format!("Cannot read {}: {e}", path.display())]),
+                },
+            }
+        }
+        "save" => {
+            match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+                Ok(store) => match store
+                    .load_messages(&hermes_contracts::SessionId::new(effective_session.clone()))
+                {
+                    Ok(messages) => {
+                        let (format, filename, redact) = parse_save_args(arg);
+                        let ext = format.as_str();
+                        let short: String = effective_session.chars().take(8).collect();
+                        let name =
+                            filename.unwrap_or_else(|| format!("hermes-session-{short}.{ext}"));
+                        let path = {
+                            let candidate = std::path::PathBuf::from(&name);
+                            if candidate.is_absolute() {
+                                candidate
+                            } else {
+                                std::env::current_dir()
+                                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                                    .join(candidate)
+                            }
+                        };
+                        let mut body = render_save(&format, &effective_session, &messages);
+                        if redact {
+                            body = redact_text(&body);
+                        }
+                        match std::fs::write(&path, &body) {
+                            Ok(()) => app.push_system(&[format!(
+                                "Saved {} ({} bytes).",
+                                path.display(),
+                                body.len()
+                            )]),
+                            Err(e) => app
+                                .push_system(&[format!("Cannot save to {}: {e}", path.display())]),
+                        }
+                    }
+                    Err(e) => app.push_system(&[format!("Cannot load session: {e}")]),
+                },
+                Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+            }
+        }
+        "title" => {
+            if arg.is_empty() {
+                match hermes_store::ReadOnlyStore::open_read_only(
+                    &ctx.profile_home.join("state.db"),
+                ) {
+                    Ok(store) => match store.session_title(&effective_session) {
+                        Ok(Some(title)) => {
+                            app.push_system(&[format!("Title: {title}")]);
+                        }
+                        Ok(None) => {
+                            app.push_system(&["No title set. Usage: /title <name>".to_owned()]);
+                        }
+                        Err(e) => app.push_system(&[format!("Cannot read title: {e}")]),
+                    },
+                    Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+                }
+            } else {
+                let sid = hermes_contracts::SessionId::new(effective_session.clone());
+                // The session row may not exist until the first turn
+                // seeds it; create it so /title works before then.
+                use hermes_store::SessionRepo as _;
+                let _ = ctx
+                    .store
+                    .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                        session_id: sid.clone(),
+                        source: "cli".to_owned(),
+                        parent_session_id: None,
+                        model: None,
+                        user_id: None,
+                        session_key: None,
+                    });
+                match ctx.store.set_session_title(&sid, arg) {
+                    Ok(()) => app.push_system(&[format!("Title set to: {arg}")]),
+                    Err(e) => app.push_system(&[format!("Cannot set title: {e}")]),
+                }
+            }
+        }
+        "retry" => {
+            if app.last_user_text.is_empty() {
+                app.push_system(&["Nothing to retry yet.".to_owned()]);
+            } else {
+                return SlashOutcome::Retry(app.last_user_text.clone());
+            }
+        }
+        "redraw" => return SlashOutcome::Redraw,
+        "update" => return SlashOutcome::Update,
         _ => {
             app.push_system(&[format!("Unknown command: /{name} (try /help)")]);
         }
@@ -1967,6 +2472,147 @@ fn scan_skills(roots: &[std::path::PathBuf]) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// `/connect` device-code login: start via the daemon's in-process
+/// OAuth API, show the verification URL/code, then poll the session
+/// (notice lines stream into the transcript) until it settles.
+async fn run_device_login(
+    home: std::path::PathBuf,
+    profile: String,
+    provider_id: String,
+    tx: mpsc::Sender<String>,
+) {
+    use hermes_daemon::dashboard_api_oauth as oauth;
+    let name = oauth::list_providers(&home)
+        .iter()
+        .find(|p| p.id == provider_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| provider_id.clone());
+    let profile_name = if profile == "default" || profile.is_empty() {
+        None
+    } else {
+        Some(profile)
+    };
+    let start = match oauth::start_device_login(&provider_id, profile_name, home).await {
+        Ok(start) => start,
+        Err(e) => {
+            let _ = tx
+                .send(format!("Connect failed ({}): {}", e.code, e.message))
+                .await;
+            return;
+        }
+    };
+    if tx
+        .send(format!(
+            "Device login for {name}: open {} and enter code {} (expires in {}m). Waiting…",
+            start.verification_url,
+            start.user_code,
+            start.expires_in / 60
+        ))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(start.expires_in.max(60));
+    loop {
+        tokio::time::sleep(Duration::from_secs(start.poll_interval.max(2))).await;
+        match oauth::poll_device_login(&start.session_id) {
+            None => {
+                let _ = tx.send("Login session ended.".to_owned()).await;
+                return;
+            }
+            Some(status) => match status.status.as_str() {
+                "approved" => {
+                    let _ = tx.send(format!("Connected to {name}.")).await;
+                    return;
+                }
+                "pending" => {
+                    if Instant::now() >= deadline {
+                        oauth::cancel_device_login(&start.session_id);
+                        let _ = tx
+                            .send("Device code expired — run /connect again.".to_owned())
+                            .await;
+                        return;
+                    }
+                }
+                other => {
+                    let detail = status.message.unwrap_or_default();
+                    let _ = tx.send(format!("Login {other}: {detail}")).await;
+                    return;
+                }
+            },
+        }
+    }
+}
+
+/// `/update`: run this binary's `update` subcommand as a subprocess
+/// (its stdout/stderr would fight the alternate screen if inherited)
+/// and stream its lines in as notices.
+async fn run_update_task(tx: mpsc::Sender<String>, profile: String) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            let _ = tx.send(format!("Cannot locate hermes binary: {e}")).await;
+            return;
+        }
+    };
+    let mut cmd = Command::new(exe);
+    if profile != "default" && !profile.is_empty() {
+        cmd.args(["-p", &profile]);
+    }
+    cmd.arg("update")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = tx.send(format!("Update failed to start: {e}")).await;
+            return;
+        }
+    };
+    let _ = tx.send("Running hermes update…".to_owned()).await;
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let tx2 = tx.clone();
+        readers.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx2.send(line).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx2 = tx.clone();
+        readers.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx2.send(line).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    let status = child.wait().await;
+    for reader in readers {
+        let _ = reader.await;
+    }
+    match status {
+        Ok(s) if s.success() => {
+            let _ = tx.send("Update finished.".to_owned()).await;
+        }
+        Ok(s) => {
+            let _ = tx.send(format!("Update failed (exit {s}).")).await;
+        }
+        Err(e) => {
+            let _ = tx.send(format!("Update failed: {e}")).await;
+        }
+    }
+}
+
 async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
@@ -1995,6 +2641,12 @@ async fn run_loop<W: Write>(
     let key_handle = tokio::task::spawn_blocking(move || produce_keys(key_tx, reader_shutdown));
 
     let (turn_tx, mut turn_rx) = mpsc::channel::<Result<(String, Option<usize>), String>>(4);
+    // Background notices (`/connect`, `/update`) stream in as
+    // system lines; the kept sender keeps `recv` from ever
+    // reporting a closed channel while the loop runs.
+    let (notice_tx, mut notice_rx) = mpsc::channel::<String>(32);
+    let _notice_keep = notice_tx.clone();
+    let mut needs_clear = false;
     // `/new`/`/resume`/`/model` rotate per-submit clones of the
     // base context; the base itself never changes.
     let mut session_override: Option<String> = None;
@@ -2024,7 +2676,6 @@ async fn run_loop<W: Write>(
                             Action::None => {}
                             Action::Submit(text) => {
                                 let trimmed = text.trim();
-                                let mut send_turn = true;
                                 if trimmed.starts_with('/') {
                                     match handle_tui_command(
                                         &mut app,
@@ -2034,23 +2685,49 @@ async fn run_loop<W: Write>(
                                         &mut model_override,
                                     ) {
                                         SlashOutcome::Quit => break 'outer,
-                                        SlashOutcome::Handled => send_turn = false,
+                                        SlashOutcome::Handled => {}
+                                        SlashOutcome::Retry(retry_text) => {
+                                            app.transcript.push(format!("You: {retry_text}"));
+                                            app.busy = true;
+                                            app.busy_since = Some(Instant::now());
+                                            app.scroll_offset = 0;
+                                            app.prompt_count += 1;
+                                            spawn_turn(
+                                                &turn_tx,
+                                                ctx,
+                                                &session_override,
+                                                &model_override,
+                                                &retry_text,
+                                            );
+                                        }
+                                        SlashOutcome::Redraw => needs_clear = true,
+                                        SlashOutcome::Connect(id) => {
+                                            let tx = notice_tx.clone();
+                                            let home = ctx.profile_home.clone();
+                                            let profile = ctx.profile_name.clone();
+                                            tokio::spawn(async move {
+                                                run_device_login(home, profile, id, tx)
+                                                    .await;
+                                            });
+                                        }
+                                        SlashOutcome::Update => {
+                                            let tx = notice_tx.clone();
+                                            let profile = ctx.profile_name.clone();
+                                            tokio::spawn(
+                                                async move {
+                                                    run_update_task(tx, profile).await
+                                                },
+                                            );
+                                        }
                                     }
-                                }
-                                if send_turn {
-                                    let tx = turn_tx.clone();
-                                    let mut turn_ctx = clone_context(ctx);
-                                    turn_ctx.session_id = session_override
-                                        .clone()
-                                        .unwrap_or_else(|| ctx.session_id.clone());
-                                    if let Some(m) = &model_override {
-                                        turn_ctx.model = m.clone();
-                                    }
-                                    tokio::spawn(async move {
-                                        let result =
-                                            super::run_one_turn_with_usage(&turn_ctx, &text).await;
-                                        let _ = tx.send(result).await;
-                                    });
+                                } else {
+                                    spawn_turn(
+                                        &turn_tx,
+                                        ctx,
+                                        &session_override,
+                                        &model_override,
+                                        &text,
+                                    );
                                 }
                             }
                         }
@@ -2071,6 +2748,11 @@ async fn run_loop<W: Write>(
                     None => break 'outer,
                 }
             }
+            maybe_notice = notice_rx.recv() => {
+                if let Some(line) = maybe_notice {
+                    app.push_system(&[line]);
+                }
+            }
             _ = tick_interval.tick() => {
                 if app.is_busy() {
                     app.tick();
@@ -2084,6 +2766,10 @@ async fn run_loop<W: Write>(
                     last_idle_secs = secs;
                 }
             }
+        }
+        if needs_clear {
+            let _ = terminal.clear();
+            needs_clear = false;
         }
         if let Err(e) = terminal.draw(|frame| render(&app, frame)) {
             outcome = Err(RunError::Failed(e.to_string()));
@@ -2623,6 +3309,116 @@ mod tests {
         assert_eq!(fmt_duration(Duration::from_secs(3661)), "1h 1m");
         assert_eq!(pad_verb("musing").chars().count(), 14);
         assert!(pad_verb("musing").starts_with("musing…"));
+    }
+
+    fn msg(role: &str, content: Option<&str>) -> hermes_contracts::MessageRecord {
+        hermes_contracts::MessageRecord {
+            role: role.to_owned(),
+            content: content.map(str::to_owned),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: 0.0,
+            message_uid: None,
+        }
+    }
+
+    #[test]
+    fn history_format_numbers_clips_and_marks_tool_only_rows() {
+        let mut tool_only = msg("assistant", None);
+        tool_only.tool_calls = Some(serde_json::json!([{"id": "c1"}]));
+        let messages = vec![
+            msg("system", Some("secret prompt")),
+            msg("user", Some("hello there")),
+            msg("assistant", Some("hi back")),
+            tool_only,
+            msg("tool", Some("result")),
+        ];
+        let lines = format_history(&messages, 400);
+        assert_eq!(
+            lines,
+            [
+                "[1 you]",
+                "hello there",
+                "[2 hermes]",
+                "hi back",
+                "[3 hermes]",
+                "(1 tool call)"
+            ]
+        );
+        let long = vec![msg("user", Some(&"x".repeat(100)))];
+        let clipped = format_history(&long, 10);
+        assert_eq!(clipped[1].chars().count(), 11);
+        assert!(clipped[1].ends_with('…'));
+    }
+
+    #[test]
+    fn save_args_render_and_redact_match_shapes() {
+        assert_eq!(parse_save_args(""), ("md".to_owned(), None, false));
+        assert_eq!(
+            parse_save_args("json out.json redact"),
+            ("json".to_owned(), Some("out.json".to_owned()), true)
+        );
+        assert_eq!(parse_save_args("html"), ("html".to_owned(), None, false));
+        let messages = vec![
+            msg("system", Some("hidden")),
+            msg("user", Some("key is sk-abc123XYZ9 ok")),
+            msg("assistant", Some("done <b>")),
+        ];
+        let md = render_save("md", "sess-1", &messages);
+        assert!(md.contains("# Hermes session sess-1"), "{md}");
+        assert!(md.contains("## you"), "{md}");
+        assert!(!md.contains("hidden"), "{md}");
+        let redacted = redact_text(&md);
+        assert!(!redacted.contains("sk-abc123XYZ9"), "{redacted}");
+        assert!(redacted.contains("***"), "{redacted}");
+        let html = render_save("html", "sess-1", &messages);
+        assert!(html.contains("&lt;b&gt;"), "{html}");
+        let json: serde_json::Value =
+            serde_json::from_str(&render_save("json", "sess-1", &messages)).expect("json");
+        assert_eq!(json["session_id"], "sess-1");
+        assert_eq!(json["messages"].as_array().expect("rows").len(), 2);
+    }
+
+    #[test]
+    fn provider_lines_and_log_tail_format() {
+        let providers = vec![
+            hermes_daemon::dashboard_api_oauth::ProviderInfo {
+                id: "nous".to_owned(),
+                name: "Nous Portal".to_owned(),
+                flow: "device_code".to_owned(),
+                cli_command: "hermes auth add nous".to_owned(),
+                logged_in: true,
+                detail: "…abcdef".to_owned(),
+            },
+            hermes_daemon::dashboard_api_oauth::ProviderInfo {
+                id: "anthropic".to_owned(),
+                name: "Anthropic Account".to_owned(),
+                flow: "external".to_owned(),
+                cli_command: "hermes auth add anthropic".to_owned(),
+                logged_in: false,
+                detail: String::new(),
+            },
+        ];
+        let lines = provider_lines(&providers);
+        assert!(
+            lines[1].contains("nous — Nous Portal [device_code] — logged in · …abcdef"),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains("not logged in"), "{lines:?}");
+        assert_eq!(tail_lines_text("a\nb\nc\nd", 2), ["c", "d"]);
+        assert_eq!(tail_lines_text("a", 5), ["a"]);
+    }
+
+    #[test]
+    fn submit_records_last_user_text_for_retry() {
+        let mut app = App::new("default");
+        type_str(&mut app, "again please");
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Submit(_)
+        ));
+        assert_eq!(app.last_user_text, "again please");
     }
 
     #[test]
