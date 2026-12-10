@@ -794,12 +794,12 @@ fn resolve_tui_command() -> (String, Vec<String>) {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("hermes");
+        let sibling = dir.join("hermes-agent");
         if sibling.exists() {
             return (sibling.display().to_string(), vec!["chat".to_string()]);
         }
     }
-    ("hermes".to_string(), vec!["chat".to_string()])
+    ("hermes-agent".to_string(), vec!["chat".to_string()])
 }
 
 /// Full-frame resize escape `\x1b[RESIZE:cols;rows]` (Python

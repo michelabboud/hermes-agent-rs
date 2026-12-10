@@ -8,9 +8,6 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Hermes gateway daemon: PID-lock, tick supervision with graceful drain, gateway + dashboard HTTP listeners"
 
-[[bin]]
-name = "hermes-gateway"
-path = "src/main.rs"
 
 [features]
 default = []

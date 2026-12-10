@@ -37,6 +37,7 @@ pub mod dashboard_api_ops2;
 pub mod error;
 pub mod http;
 pub mod pid_lock;
+pub mod serve;
 pub mod state;
 pub mod supervisor;
 
@@ -50,6 +51,7 @@ pub use http::{
     dashboard_router, gateway_router,
 };
 pub use pid_lock::{PidLock, PidRecord};
+pub use serve::{exit_code_for, run_gateway, serve_daemon};
 pub use state::RuntimeState;
 pub use supervisor::{
     DrainReport, InboundHandler, ShutdownReceiver, ShutdownSender, Supervisor, SupervisorConfig,

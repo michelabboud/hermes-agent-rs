@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Hermes Agent CLI binary (Wave 1 skeleton: chat REPL + oneshot)"
 
 [[bin]]
-name = "hermes"
+name = "hermes-agent"
 path = "src/main.rs"
 
 
@@ -21,6 +21,9 @@ hermes-agent = { path = "../hermes-agent" }
 hermes-llm = { path = "../hermes-llm" }
 hermes-store = { path = "../hermes-store" }
 hermes-tools = { path = "../hermes-tools" }
+hermes-daemon = { path = "../hermes-daemon" }
+hermes-tui-gateway = { path = "../hermes-tui-gateway" }
+hermes-acp = { path = "../hermes-acp" }
 serde_json = "1.0.157"
 async-trait = "0.1.92"
 

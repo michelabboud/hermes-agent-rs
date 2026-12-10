@@ -768,7 +768,7 @@ pub async fn test_webhook(
 // a child that dies inside the confirm grace is reported with its log
 // tail. Stop/restart signal ONLY the pid named by the own
 // `gateway.pid` record, and only after `/proc/<pid>/cmdline` proves the
-// process is a `hermes-gateway` (PID-reuse guard); they then wait up to
+// process is a `hermes-agent` (PID-reuse guard); they then wait up to
 // 10s for exit and report the drained/stopped state honestly. All
 // process effects sit behind [`PidControl`]/[`GatewaySpawner`] so tests
 // exercise the guard and spawn-arg logic with fakes and never signal a
@@ -781,9 +781,9 @@ enum StopVerdict {
     NoRecord,
     /// A record exists but its pid is dead (or reused; start-time differs).
     Dead(u32),
-    /// Pid is alive but its cmdline does not prove `hermes-gateway`.
+    /// Pid is alive but its cmdline does not prove `hermes-agent`.
     AliveUnverified(u32),
-    /// Pid is alive and verified as a hermes-gateway process.
+    /// Pid is alive and verified as a hermes-agent process.
     Verified(u32),
 }
 
@@ -800,7 +800,12 @@ fn stop_guard(record: Option<&PidRecord>, live: bool, cmdline: Option<&str>) -> 
         return StopVerdict::Dead(record.pid);
     }
     match cmdline {
-        Some(cmdline) if cmdline.contains("hermes-gateway") => StopVerdict::Verified(record.pid),
+        Some(cmdline)
+            if cmdline.contains("hermes-agent")
+                && cmdline.split_whitespace().any(|token| token == "gateway") =>
+        {
+            StopVerdict::Verified(record.pid)
+        }
         _ => StopVerdict::AliveUnverified(record.pid),
     }
 }
@@ -950,12 +955,16 @@ fn gateway_spawn_plan(exe: &Path, home: &Path, env: Vec<(String, String)>) -> Sp
             "sh".to_owned(),
             "-c".to_owned(),
             "exec \"$@\"".to_owned(),
-            "hermes-gateway".to_owned(),
+            "hermes-agent".to_owned(),
             exe.to_string_lossy().into_owned(),
+            "gateway".to_owned(),
         ],
     );
     #[cfg(not(unix))]
-    let (program, args) = (exe.to_string_lossy().into_owned(), Vec::new());
+    let (program, args) = (
+        exe.to_string_lossy().into_owned(),
+        vec!["gateway".to_owned()],
+    );
     SpawnPlan {
         program,
         args,
@@ -983,10 +992,14 @@ fn dashboard_restart_plan(
             "hermes-dashboard-restart-helper".to_owned(),
             target_pid.to_string(),
             exe.to_string_lossy().into_owned(),
+            "gateway".to_owned(),
         ],
     );
     #[cfg(not(unix))]
-    let (program, args) = (exe.to_string_lossy().into_owned(), Vec::new());
+    let (program, args) = (
+        exe.to_string_lossy().into_owned(),
+        vec!["gateway".to_owned()],
+    );
     SpawnPlan {
         program,
         args,
@@ -1186,7 +1199,7 @@ async fn do_stop_gateway(
                 Some(pid),
                 "gateway_pid_unverified",
                 format!(
-                    "recorded pid {pid} is alive but its cmdline is not a hermes-gateway; refusing to signal it"
+                    "recorded pid {pid} is alive but its cmdline is not a hermes-agent; refusing to signal it"
                 ),
             ),
         }),
@@ -1241,7 +1254,7 @@ async fn do_restart_gateway(
                     Some(pid),
                     "gateway_pid_unverified",
                     format!(
-                        "recorded pid {pid} is alive but its cmdline is not a hermes-gateway; refusing to signal or replace it"
+                        "recorded pid {pid} is alive but its cmdline is not a hermes-agent; refusing to signal or replace it"
                     ),
                 ),
             });
@@ -2680,7 +2693,7 @@ mod tests {
     fn write_pid_record(home: &Path, pid: u32) {
         let record = PidRecord {
             pid,
-            kind: "hermes-gateway".to_owned(),
+            kind: "hermes-agent".to_owned(),
             start_time: None,
             hermes_home: home.display().to_string(),
             argv: Vec::new(),
@@ -2968,7 +2981,7 @@ mod tests {
     fn stop_guard_verdicts_from_evidence_only() {
         let record = |pid: u32| PidRecord {
             pid,
-            kind: "hermes-gateway".to_owned(),
+            kind: "hermes-agent".to_owned(),
             start_time: None,
             hermes_home: String::new(),
             argv: Vec::new(),
@@ -2976,7 +2989,7 @@ mod tests {
         assert_eq!(stop_guard(None, false, None), StopVerdict::NoRecord);
         let fake = 31337;
         assert_eq!(
-            stop_guard(Some(&record(fake)), false, Some("hermes-gateway")),
+            stop_guard(Some(&record(fake)), false, Some("hermes-agent gateway")),
             StopVerdict::Dead(fake)
         );
         assert_eq!(
@@ -2991,7 +3004,7 @@ mod tests {
             stop_guard(
                 Some(&record(fake)),
                 true,
-                Some("/usr/bin/hermes-gateway run")
+                Some("/usr/bin/hermes-agent gateway")
             ),
             StopVerdict::Verified(fake)
         );
@@ -3415,7 +3428,7 @@ mod tests {
     }
 
     fn fake_exe() -> PathBuf {
-        PathBuf::from("/fake/hermes-gateway")
+        PathBuf::from("/fake/hermes-agent")
     }
 
     #[test]
@@ -3439,7 +3452,8 @@ mod tests {
             assert_eq!(plan.args[0], "sh");
             assert_eq!(plan.args[1], "-c");
             assert!(plan.args[2].contains("exec"));
-            assert_eq!(plan.args[plan.args.len() - 1], "/fake/hermes-gateway");
+            assert_eq!(plan.args[plan.args.len() - 2], "/fake/hermes-agent");
+            assert_eq!(plan.args[plan.args.len() - 1], "gateway");
         }
         let helper = dashboard_restart_plan(&fake_exe(), home, 424242, env.clone());
         assert_eq!(
@@ -3454,7 +3468,8 @@ mod tests {
             assert!(script.contains("kill -0"), "helper waits: {script}");
             assert!(script.contains("exec"), "helper execs: {script}");
             assert!(helper.args.iter().any(|a| a == "424242"), "target pid");
-            assert_eq!(helper.args[helper.args.len() - 1], "/fake/hermes-gateway");
+            assert_eq!(helper.args[helper.args.len() - 2], "/fake/hermes-agent");
+            assert_eq!(helper.args[helper.args.len() - 1], "gateway");
         }
         let pairs = gateway_env_pairs(home);
         assert!(
@@ -3468,7 +3483,7 @@ mod tests {
     async fn stop_verified_fake_signals_once_and_reports_stopped() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_pid_record(dir.path(), 31337);
-        let fake = FakeControl::new(Some("/usr/bin/hermes-gateway run"), &[31337], true);
+        let fake = FakeControl::new(Some("/usr/bin/hermes-agent gateway"), &[31337], true);
         let value = do_stop_gateway(
             dir.path(),
             &fake,
@@ -3503,7 +3518,7 @@ mod tests {
         assert_eq!(err.value["error"], "gateway_pid_unverified");
         assert!(fake.terminated().is_empty());
         // Dead recorded pid: honest 409, never signal.
-        let fake = FakeControl::new(Some("hermes-gateway"), &[], true);
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[], true);
         let err = do_stop_gateway(
             dir.path(),
             &fake,
@@ -3531,7 +3546,7 @@ mod tests {
     async fn stop_timeout_fake_is_honest_409_not_claimed_stopped() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_pid_record(dir.path(), 31337);
-        let fake = FakeControl::new(Some("hermes-gateway"), &[31337], false);
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[31337], false);
         let err = do_stop_gateway(
             dir.path(),
             &fake,
@@ -3551,7 +3566,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_pid_record(dir.path(), 31337);
         let spawner = FakeSpawner::new(777);
-        let live_fake = FakeControl::new(Some("hermes-gateway"), &[31337], false);
+        let live_fake = FakeControl::new(Some("hermes-agent gateway"), &[31337], false);
         let err = do_start_gateway(
             dir.path(),
             &fake_exe(),
@@ -3565,7 +3580,7 @@ mod tests {
         assert_eq!(err.value["error"], "already_running");
         assert!(spawner.plans().is_empty(), "never spawned a second");
 
-        let dead_fake = FakeControl::new(Some("hermes-gateway"), &[777], false);
+        let dead_fake = FakeControl::new(Some("hermes-agent gateway"), &[777], false);
         let value = do_start_gateway(
             dir.path(),
             &fake_exe(),
@@ -3623,7 +3638,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write_pid_record(dir.path(), 31337);
         let spawner = FakeSpawner::new(888);
-        let fake = FakeControl::new(Some("hermes-gateway"), &[31337, 888], true);
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[31337, 888], true);
         let value = do_restart_gateway(
             dir.path(),
             &fake_exe(),
@@ -3661,7 +3676,7 @@ mod tests {
 
         // Survives the stop wait: no replacement spawned.
         let spawner3 = FakeSpawner::new(888);
-        let stubborn = FakeControl::new(Some("hermes-gateway"), &[31337, 888], false);
+        let stubborn = FakeControl::new(Some("hermes-agent gateway"), &[31337, 888], false);
         let err = do_restart_gateway(
             dir.path(),
             &fake_exe(),
@@ -3682,7 +3697,7 @@ mod tests {
     async fn dispatch_gateway_stop_fake_polls_to_terminal() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_pid_record(dir.path(), 31337);
-        let fake = FakeControl::new(Some("hermes-gateway"), &[31337], true);
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[31337], true);
         let spawner = FakeSpawner::new(777);
         let (status, body) = body_json(
             dispatch_action_with(

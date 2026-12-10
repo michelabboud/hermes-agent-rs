@@ -81,7 +81,7 @@ fn extract_profile(args: &[String]) -> Option<String> {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "hermes",
+    name = "hermes-agent",
     disable_version_flag = true,
     about = "Hermes Agent (Rust port, Wave 1 skeleton)"
 )]
@@ -112,8 +112,12 @@ struct Cli {
 enum Command {
     /// Interactive chat REPL (the default subcommand)
     Chat(ChatArgs),
-    /// Gateway daemon
+    /// Gateway daemon (gateway HTTP API + dashboard on PORT_GATEWAY/PORT_DASHBOARD)
     Gateway,
+    /// TUI gateway websocket server (PORT_TUI_WS)
+    TuiGateway,
+    /// Agent Client Protocol stdio server
+    Acp(AcpArgs),
     /// Cron job management
     Cron,
     /// Print resolved Hermes home paths for the selected profile
@@ -135,6 +139,17 @@ struct ChatArgs {
         help = "Run a single turn with PROMPT and exit (alias: --message)"
     )]
     oneshot: Option<String>,
+}
+
+#[derive(Args, Debug, Default)]
+struct AcpArgs {
+    /// Run the labelled echo-responder smoke server instead of the
+    /// daemon-wired gateway-projection mode.
+    #[arg(
+        long = "echo-responder",
+        help = "Run the labelled echo responder (not a model-backed agent)"
+    )]
+    echo_responder: bool,
 }
 
 /// `(year, month, day)` for `days` since 1970-01-01 (proleptic
@@ -502,10 +517,44 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Gateway => run_stub("gateway", "Wave 3"),
+        Command::Gateway => hermes_daemon::run_gateway().await,
+        Command::TuiGateway => {
+            match hermes_tui_gateway::run(hermes_tui_gateway::state::AppState::with_echo()).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("hermes-agent tui-gateway failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Acp(args) => run_acp(&args).await,
         Command::Cron => run_stub("cron", "Wave 2"),
         Command::Model => run_stub("model", "Wave 2"),
         Command::Setup => run_stub("setup", "Wave 2"),
+    }
+}
+
+/// `hermes-agent acp` entry: gateway-projection mode needs the
+/// daemon-wired SessionPort/responder; until that wiring lands the
+/// honest default is refusal, with `--echo-responder` as the
+/// labelled smoke mode (never a fake model-backed agent).
+async fn run_acp(args: &AcpArgs) -> ExitCode {
+    if !args.echo_responder {
+        eprintln!(
+            "hermes-agent acp: gateway-projection mode requires the daemon-wired \
+             SessionPort/responder (integrator follow-up); refusing to fake \
+             an agent. Pass --echo-responder for a labelled smoke test."
+        );
+        return ExitCode::from(2);
+    }
+    eprintln!("hermes-agent acp: ECHO RESPONDER smoke mode (not a model-backed agent)");
+    let server = hermes_acp::AcpServer::in_process(Arc::new(hermes_acp::EchoResponder::new()));
+    match server.run_stdio().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hermes-agent acp: stdio serve failed: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

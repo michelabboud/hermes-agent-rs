@@ -1,4 +1,5 @@
-//! `hermes-gateway` daemon binary.
+//! Gateway daemon serving entry, invoked by the `hermes-agent`
+//! binary's `gateway` subcommand (one binary for the whole product).
 //!
 //! Startup order (mirrors the Python daemon's ownership-first boot):
 //! 1. Resolve the profile home (`HERMES_HOME` via `hermes-home`).
@@ -12,37 +13,33 @@
 //!    accepting, the supervisor stops polling, in-flight handlers
 //!    drain to their deadline, adapters close, PID lock releases.
 //!
-//! Integrator seams (explicit placeholders, not finished wiring):
-//! - the adapter registry is EMPTY: real `PlatformAdapter` impls
-//!   (Telegram/Discord/...) register here at merge;
-//! - [`LoggingHandler`] logs and drops inbound messages instead of
-//!   persisting via `hermes-contracts` `SessionPort` and running a
-//!   turn. No database is opened by this binary (constraint 1).
+//! Seam (honest): the adapter registry is empty in this process and
+//! [`LoggingHandler`] logs/drops inbound messages; no database is
+//! opened here (constraint 1 — sessions flow through the gateway
+//! core's `SessionPort` trait, not this supervisor loop).
 
 use std::future::IntoFuture;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hermes_daemon::{
-    BindConfig, DaemonError, InboundHandler, PidLock, RuntimeState, Supervisor, SupervisorConfig,
-    dashboard_router, gateway_router,
-};
 use hermes_gateway::InboundMessage;
 use hermes_home::HomeResolver;
 
-const USAGE: &str = "usage: hermes-gateway [--version] [--help]";
+use crate::{
+    BindConfig, DaemonError, InboundHandler, PidLock, RuntimeState, Supervisor, SupervisorConfig,
+    dashboard_router, gateway_router,
+};
 
-/// Placeholder inbound handler: counts/ids only, never message
-/// bodies (logs could otherwise leak user content). Replaced at
-/// integration by a `SessionPort`-backed turn handler.
+/// Logging inbound handler: counts/ids only, never message bodies
+/// (logs could otherwise leak user content).
 struct LoggingHandler;
 
 #[async_trait]
 impl InboundHandler for LoggingHandler {
     async fn handle(&self, msg: InboundMessage) {
         eprintln!(
-            "hermes-gateway: inbound platform={} chat={} user={} text_len={}",
+            "hermes-agent gateway: inbound platform={} chat={} user={} text_len={}",
             msg.platform,
             msg.chat_id,
             msg.user_id,
@@ -51,7 +48,8 @@ impl InboundHandler for LoggingHandler {
     }
 }
 
-fn exit_code_for(err: &DaemonError) -> ExitCode {
+/// Map a daemon error to the CLI process exit code.
+pub fn exit_code_for(err: &DaemonError) -> ExitCode {
     match err {
         // Bad operator configuration: distinct, scriptable code
         // (mirrors the Python daemon's corrupt-config SystemExit(2)).
@@ -60,31 +58,13 @@ fn exit_code_for(err: &DaemonError) -> ExitCode {
     }
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    for arg in &args {
-        match arg.as_str() {
-            "--version" | "-V" => {
-                println!("hermes-gateway {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            other if other.starts_with('-') => {
-                eprintln!("hermes-gateway: unknown option {other:?}\n{USAGE}");
-                return ExitCode::from(2);
-            }
-            _ => {}
-        }
-    }
-
-    match run().await {
+/// CLI entry for `hermes-agent gateway`: serve until SIGINT/SIGTERM,
+/// printing the drain report like the former standalone binary did.
+pub async fn run_gateway() -> ExitCode {
+    match serve_daemon().await {
         Ok(report) => {
             eprintln!(
-                "hermes-gateway: stopped received={} completed={} failures={} abandoned={} clean_drain={}",
+                "hermes-agent gateway: stopped received={} completed={} failures={} abandoned={} clean_drain={}",
                 report.received,
                 report.completed,
                 report.handler_failures,
@@ -94,13 +74,14 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("hermes-gateway: {err}");
+            eprintln!("hermes-agent gateway: {err}");
             exit_code_for(&err)
         }
     }
 }
 
-async fn run() -> Result<hermes_daemon::DrainReport, DaemonError> {
+/// Bind both listeners and run the supervisor until shutdown.
+pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     let home = HomeResolver::process()
         .hermes_home()
         .map_err(|source| DaemonError::Io {
@@ -113,7 +94,7 @@ async fn run() -> Result<hermes_daemon::DrainReport, DaemonError> {
 
     let binds = BindConfig::from_env()?;
     let state = Arc::new(RuntimeState::new(std::process::id(), home.clone()));
-    let (shutdown_tx, shutdown_rx) = hermes_daemon::shutdown_pair();
+    let (shutdown_tx, shutdown_rx) = crate::shutdown_pair();
 
     let gateway_listener =
         tokio::net::TcpListener::bind(binds.gateway)
@@ -131,7 +112,7 @@ async fn run() -> Result<hermes_daemon::DrainReport, DaemonError> {
             source,
         })?;
     eprintln!(
-        "hermes-gateway: home={} gateway={} dashboard={}",
+        "hermes-agent gateway: home={} gateway={} dashboard={}",
         home.display(),
         gateway_listener
             .local_addr()
@@ -145,7 +126,7 @@ async fn run() -> Result<hermes_daemon::DrainReport, DaemonError> {
 
     #[cfg(feature = "systemd")]
     {
-        let _ = hermes_daemon::systemd::notify_ready();
+        let _ = crate::systemd::notify_ready();
     }
 
     // Signal watcher: SIGINT/SIGTERM flip the shared shutdown flag.
@@ -168,7 +149,7 @@ async fn run() -> Result<hermes_daemon::DrainReport, DaemonError> {
             }
             #[cfg(feature = "systemd")]
             {
-                let _ = hermes_daemon::systemd::notify_stopping();
+                let _ = crate::systemd::notify_stopping();
             }
             let _ = tx.send(true);
         });
@@ -187,7 +168,7 @@ async fn run() -> Result<hermes_daemon::DrainReport, DaemonError> {
             let _ = dash_rx.wait_for(|v| *v).await;
         });
 
-    // Integrator seam: real adapters register here at merge.
+    // Seam: real adapters register here at merge.
     let supervisor = Supervisor::new(
         Vec::new(),
         Arc::new(LoggingHandler),
@@ -205,7 +186,7 @@ async fn run() -> Result<hermes_daemon::DrainReport, DaemonError> {
     let _ = gateway_task.await;
     let _ = dashboard_task.await;
 
-    state.set_gateway_state(hermes_daemon::state::STATE_STOPPED);
+    state.set_gateway_state(crate::state::STATE_STOPPED);
     // _pid_lock drops here: pid file removed, flock released last.
     Ok(report)
 }

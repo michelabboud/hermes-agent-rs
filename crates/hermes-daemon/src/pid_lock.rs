@@ -39,14 +39,14 @@ pub const LOCK_FILENAME: &str = "gateway.lock";
 /// PID record file name inside the profile home (Python parity).
 pub const PID_FILENAME: &str = "gateway.pid";
 /// `kind` value recorded in the PID file (Python parity).
-pub const GATEWAY_KIND: &str = "hermes-gateway";
+pub const GATEWAY_KIND: &str = "hermes-agent";
 
 /// JSON record persisted in `gateway.pid` while the lock is held.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PidRecord {
     /// PID of the daemon process.
     pub pid: u32,
-    /// Always `"hermes-gateway"`.
+    /// Always `"hermes-agent"`.
     pub kind: String,
     /// Process start-time fingerprint (Linux `/proc` field 22;
     /// `null` where unavailable). Guards against PID reuse.

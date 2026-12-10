@@ -16,7 +16,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
 }
 
 fn run_with_stdin(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-agent"));
     command
         .args(args)
         .env("HOME", home)
@@ -129,7 +129,7 @@ fn message_alias_and_top_level_oneshot_both_echo() {
 #[test]
 fn stub_subcommands_exit_zero_and_help_exits_zero() {
     let home = tempfile::tempdir().unwrap();
-    for name in ["gateway", "cron", "model", "setup"] {
+    for name in ["cron", "model", "setup"] {
         let out = run(home.path(), &[name]);
         assert!(out.status.success(), "{name} stderr: {}", stderr(&out));
         assert!(
@@ -143,6 +143,24 @@ fn stub_subcommands_exit_zero_and_help_exits_zero() {
             "{name} --help stderr: {}",
             stderr(&out)
         );
+    }
+}
+
+#[test]
+fn server_subcommands_help_lists_gateway_tui_and_acp() {
+    let home = tempfile::tempdir().unwrap();
+    for name in ["gateway", "tui-gateway", "acp"] {
+        let out = run(home.path(), &[name, "--help"]);
+        assert!(
+            out.status.success(),
+            "{name} --help stderr: {}",
+            stderr(&out)
+        );
+    }
+    let out = run(home.path(), &["--help"]);
+    let text = stdout(&out);
+    for name in ["gateway", "tui-gateway", "acp"] {
+        assert!(text.contains(name), "help lists {name}: {text}");
     }
 }
 
