@@ -12,24 +12,146 @@
 //! working status while a turn runs, then appends the final reply;
 //! a failed turn appends an error line. Nothing here panics on IO or
 //! turn errors.
+//!
+//! Rendering mirrors the Python Ink TUI (ui-tui) visually: dark
+//! palette, width-tiered banner as the first transcript block,
+//! role-gutter transcript with markdown-lite assistant text, a
+//! borderless composer with placeholder rotation, a status rule
+//! above the composer, and a braille working spinner ticked while
+//! a turn is busy. Storage and key handling are unchanged: the
+//! renderer interprets the stored `You:`/`Assistant:`/`Error:`
+//! lines (plus the banner sentinel) into styled, wrapped rows.
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 use tokio::sync::mpsc;
 
 use super::ChatContext;
+
+/// Python Ink TUI dark palette (research spec section 1), mapped
+/// to ratatui `Color::Rgb`. `#[allow(dead_code)]` keeps the full
+/// token set for parity features this turn-final engine does not
+/// reach yet (completion popup, selection, syntax lexer tiers).
+#[allow(dead_code)]
+mod theme {
+    use ratatui::style::Color;
+
+    pub const PRIMARY: Color = Color::Rgb(0xFF, 0xD7, 0x00);
+    pub const ACCENT: Color = Color::Rgb(0xFF, 0xBF, 0x00);
+    pub const BORDER: Color = Color::Rgb(0xCD, 0x7F, 0x32);
+    pub const TEXT: Color = Color::Rgb(0xFF, 0xF8, 0xDC);
+    pub const MUTED: Color = Color::Rgb(0xCA, 0x9E, 0x1D);
+    pub const LABEL: Color = Color::Rgb(0xD7, 0xA8, 0x1D);
+    pub const OK: Color = Color::Rgb(0x4C, 0xAF, 0x50);
+    pub const ERROR: Color = Color::Rgb(0xEF, 0x53, 0x50);
+    pub const WARN: Color = Color::Rgb(0xFF, 0xA7, 0x26);
+    pub const TOOL: Color = Color::Rgb(0xFF, 0xBF, 0x00);
+    pub const THINKING: Color = Color::Rgb(0xCA, 0x9E, 0x1D);
+    pub const PROMPT: Color = Color::Rgb(0xFF, 0xF8, 0xDC);
+    pub const SESSION_LABEL: Color = Color::Rgb(0xCA, 0x9E, 0x1D);
+    pub const SESSION_BORDER: Color = Color::Rgb(0xCA, 0x9E, 0x1D);
+    pub const STATUS_FG: Color = Color::Rgb(0xC0, 0xC0, 0xC0);
+    pub const STATUS_GOOD: Color = Color::Rgb(0x8F, 0xBC, 0x8F);
+    pub const STATUS_WARN: Color = Color::Rgb(0xFF, 0xD7, 0x00);
+    pub const STATUS_BAD: Color = Color::Rgb(0xFF, 0x8C, 0x00);
+    pub const STATUS_CRITICAL: Color = Color::Rgb(0xFF, 0x6B, 0x6B);
+    pub const COMPLETION_BG: Color = Color::Rgb(0x1A, 0x1A, 0x2E);
+    pub const COMPLETION_CURRENT_BG: Color = Color::Rgb(0x33, 0x33, 0x55);
+    pub const SELECTION_BG: Color = Color::Rgb(0x3A, 0x3A, 0x55);
+    pub const SYNTAX_STRING: Color = Color::Rgb(0xFF, 0xBF, 0x00);
+    pub const SYNTAX_NUMBER: Color = Color::Rgb(0xFF, 0xF8, 0xDC);
+    pub const SYNTAX_KEYWORD: Color = Color::Rgb(0xCD, 0x7F, 0x32);
+    pub const SYNTAX_COMMENT: Color = Color::Rgb(0xCA, 0x9E, 0x1D);
+    pub const SHELL_DOLLAR: Color = Color::Rgb(0x4D, 0xAB, 0xF7);
+    pub const DIFF_ADDED: Color = Color::Rgb(0xDC, 0xFF, 0xDC);
+    pub const DIFF_REMOVED: Color = Color::Rgb(0xFF, 0xDC, 0xDC);
+    pub const DIFF_ADDED_WORD: Color = Color::Rgb(0x24, 0x8A, 0x3D);
+    pub const DIFF_REMOVED_WORD: Color = Color::Rgb(0xCF, 0x22, 0x2E);
+}
+
+use theme::*;
+
+/// Stored as the first transcript line at startup. The renderer
+/// expands it into the width-tiered banner plus session panel, so
+/// the banner scrolls away naturally and `Ctrl+L` clear behaves
+/// exactly as before (the sentinel line is cleared with the rest).
+const BANNER_LINE: &str = "\u{1}hermes-banner";
+
+/// Exact Python `LOGO_ART` (6 rows, width 101); row colors are
+/// PRIMARY, PRIMARY, ACCENT, ACCENT, BORDER, BORDER.
+const LOGO_ART: [&str; 6] = [
+    "██╗  ██╗███████╗██████╗ ███╗   ███╗███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗",
+    "██║  ██║██╔════╝██╔══██╗████╗ ████║██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝",
+    "███████║█████╗  ██████╔╝██╔████╔██║█████╗  ███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║   ",
+    "██╔══██║██╔══╝  ██╔══██╗██║╚██╔╝██║██╔══╝  ╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║   ",
+    "██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║   ",
+    "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝   ",
+];
+const LOGO_ROW_COLORS: [Color; 6] = [PRIMARY, PRIMARY, ACCENT, ACCENT, BORDER, BORDER];
+const TAGLINE_FULL: &str = "Nous Research · Messenger of the Digital Gods";
+const TAGLINE_MID: &str = "Messenger of the Digital Gods";
+
+/// Python FaceTicker default style: kaomoji faces rotating every
+/// 2500ms (25 ticks at the 100ms cadence), verb rotating in step.
+const KAOMOJI_FACES: [&str; 15] = [
+    "(｡•́︿•̀｡)",
+    "(◔_◔)",
+    "(¬‿¬)",
+    "( •_•)>⌐■-■",
+    "(⌐■_■)",
+    "(´･_･`)",
+    "◉_◉",
+    "(°ロ°)",
+    "( ˘⌣˘)♡",
+    "ヽ(>∀<☆)☆",
+    "٩(๑❛┗❛๑)۶",
+    "(⊙_⊙)",
+    "(¬_¬)",
+    "( ͡° ͜ʖ ͡°)",
+    "ಠ_ಠ",
+];
+const TICK_MS: u64 = 100;
+const VERBS: [&str; 15] = [
+    "pondering",
+    "contemplating",
+    "musing",
+    "cogitating",
+    "ruminating",
+    "deliberating",
+    "mulling",
+    "reflecting",
+    "processing",
+    "reasoning",
+    "analyzing",
+    "computing",
+    "synthesizing",
+    "formulating",
+    "brainstorming",
+];
+/// Composer placeholders picked once per launch (research set).
+const PLACEHOLDERS: [&str; 7] = [
+    "Ask me anything…",
+    "Try \"explain this codebase\"",
+    "Try \"write a test for…\"",
+    "Try \"refactor the auth module\"",
+    "Try \"/help\" for commands",
+    "Try \"fix the lint errors\"",
+    "Try \"how does the config loader work?\"",
+];
+const BUSY_PLACEHOLDER: &str = "Ctrl+C to interrupt…";
+const DEFAULT_MODEL: &str = "gpt-4o-mini";
 
 /// Lines scrolled per PageUp/PageDown press.
 const SCROLL_PAGE: usize = 10;
@@ -55,10 +177,20 @@ pub struct App {
     cursor: usize,
     busy: bool,
     scroll_offset: usize,
+    /// Spinner tick count, advanced by [`App::tick`] while busy.
+    tick_count: u64,
+    busy_since: Option<Instant>,
+    created_at: Instant,
+    model_name: String,
+    placeholder: String,
 }
 
 impl App {
     pub fn new(profile_name: impl Into<String>) -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u8(0x5A);
+        let placeholder_idx = (hasher.finish() % PLACEHOLDERS.len() as u64) as usize;
         Self {
             profile_name: profile_name.into(),
             transcript: Vec::new(),
@@ -66,7 +198,39 @@ impl App {
             cursor: 0,
             busy: false,
             scroll_offset: 0,
+            tick_count: 0,
+            busy_since: None,
+            created_at: Instant::now(),
+            model_name: std::env::var("HERMES_LLM_MODEL")
+                .unwrap_or_else(|_| DEFAULT_MODEL.to_owned()),
+            placeholder: PLACEHOLDERS[placeholder_idx].to_owned(),
         }
+    }
+
+    /// Advance the working-spinner animation by one tick (100ms
+    /// of busy time in the live loop via `TICK_MS`).
+    pub fn tick(&mut self) {
+        self.tick_count = self.tick_count.wrapping_add(1);
+    }
+
+    pub fn tick_count(&self) -> u64 {
+        self.tick_count
+    }
+
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
+    pub fn busy_elapsed(&self) -> Option<Duration> {
+        self.busy_since.map(|started| started.elapsed())
+    }
+
+    pub fn session_elapsed(&self) -> Duration {
+        self.created_at.elapsed()
     }
 
     pub fn profile_name(&self) -> &str {
@@ -111,6 +275,7 @@ impl App {
             self.transcript.push(line.to_owned());
         }
         self.busy = false;
+        self.busy_since = None;
         self.clamp_scroll();
     }
 
@@ -118,11 +283,15 @@ impl App {
     pub fn append_error(&mut self, error: &str) {
         self.transcript.push(format!("Error: {error}"));
         self.busy = false;
+        self.busy_since = None;
         self.clamp_scroll();
     }
 
     /// The transcript slice visible in a window `height` lines tall,
-    /// honouring the bottom-relative scroll offset.
+    /// honouring the bottom-relative scroll offset. Retained as
+    /// the pure stored-line windowing API (reducer tests); the
+    /// renderer windows its own expanded rows by the same offset.
+    #[allow(dead_code)]
     pub fn visible_transcript(&self, height: usize) -> &[String] {
         if height == 0 || self.transcript.is_empty() {
             return &[];
@@ -209,6 +378,7 @@ impl App {
                 self.input.clear();
                 self.cursor = 0;
                 self.busy = true;
+                self.busy_since = Some(Instant::now());
                 self.scroll_offset = 0;
                 Action::Submit(text)
             }
@@ -336,58 +506,818 @@ fn produce_keys(tx: mpsc::Sender<InputEvent>, shutdown: Arc<AtomicBool>) {
     }
 }
 
+/// Research `shortModel`: basename, provider prefixes stripped,
+/// separators to spaces, `4 5` collapsed to `4.5`.
+fn short_model(model: &str) -> String {
+    let tail = model.rsplit('/').next().unwrap_or(model);
+    let tail = tail
+        .strip_prefix("claude-")
+        .or_else(|| tail.strip_prefix("claude_"))
+        .or_else(|| tail.strip_prefix("anthropic-"))
+        .or_else(|| tail.strip_prefix("anthropic_"))
+        .unwrap_or(tail);
+    tail.replace(['-', '_'], " ").replace("4 5", "4.5")
+}
+
+/// Research `fmtDuration`: `12s`, `3m 4s`, or `2h 5m`.
+fn fmt_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn spinner_frame(tick: u64) -> &'static str {
+    KAOMOJI_FACES[((tick / 25) % KAOMOJI_FACES.len() as u64) as usize]
+}
+
+/// Verb rotates every 25 ticks (2500ms at the 100ms cadence).
+fn verb_for_tick(tick: u64) -> &'static str {
+    VERBS[((tick / 25) % VERBS.len() as u64) as usize]
+}
+
+/// Research `padVerb`: `{verb}…` padded to 14 chars.
+fn pad_verb(verb: &str) -> String {
+    let padded = format!("{verb}…");
+    let width = padded.chars().count();
+    if width >= 14 {
+        padded
+    } else {
+        format!("{}{}", padded, " ".repeat(14 - width))
+    }
+}
+
+fn busy_status_text(app: &App) -> String {
+    let elapsed = app.busy_elapsed().unwrap_or_default();
+    format!(
+        "{} {} · {}",
+        spinner_frame(app.tick_count()),
+        pad_verb(verb_for_tick(app.tick_count())),
+        fmt_duration(elapsed)
+    )
+}
+
+/// One styled character; wrapping and inline markdown operate on
+/// these so styles survive line breaks and continuation rows can
+/// align under the entry text.
+type StyledChars = Vec<(char, Style)>;
+
+fn styled_text(text: &str, style: Style) -> StyledChars {
+    text.chars().map(|ch| (ch, style)).collect()
+}
+
+fn spans_from_styled(chars: &StyledChars) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for &(ch, style) in chars {
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push(ch),
+            _ => spans.push(Span::styled(ch.to_string(), style)),
+        }
+    }
+    if spans.is_empty() {
+        spans.push(Span::raw(String::new()));
+    }
+    spans
+}
+
+/// Wrap styled chars to `width` columns. Word mode keeps words
+/// whole (hard-splitting overlong ones); hard mode breaks anywhere
+/// (code lines).
+fn wrap_styled(chars: StyledChars, width: usize, hard: bool) -> Vec<StyledChars> {
+    if width == 0 {
+        return vec![Vec::new()];
+    }
+    if chars.is_empty() {
+        return vec![Vec::new()];
+    }
+    if hard {
+        return chars.chunks(width).map(|chunk| chunk.to_vec()).collect();
+    }
+    // Tokenize into words, remembering each separator space style
+    // and any leading indent.
+    let mut words: Vec<(StyledChars, Style)> = Vec::new();
+    let mut current: StyledChars = Vec::new();
+    let mut sep_style = Style::default();
+    let mut leading = 0usize;
+    for (ch, style) in chars {
+        if ch == ' ' {
+            if current.is_empty() {
+                if words.is_empty() {
+                    leading += 1;
+                }
+            } else {
+                words.push((std::mem::take(&mut current), sep_style));
+            }
+            sep_style = style;
+        } else {
+            current.push((ch, style));
+        }
+    }
+    if !current.is_empty() {
+        words.push((current, sep_style));
+    }
+    let mut lines: Vec<StyledChars> = Vec::new();
+    let mut line: StyledChars = Vec::new();
+    if leading > 0 && leading < width {
+        line.extend(std::iter::repeat_n((' ', Style::default()), leading));
+    }
+    for (word, word_sep_style) in words {
+        let sep = if line.is_empty() { 0 } else { 1 };
+        if line.len() + sep + word.len() <= width {
+            if sep == 1 {
+                line.push((' ', word_sep_style));
+            }
+            line.extend(word);
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if word.len() > width {
+            let mut chunks = word.chunks(width);
+            let mut tail: StyledChars = chunks.next_back().map(|c| c.to_vec()).unwrap_or_default();
+            for chunk in chunks {
+                lines.push(chunk.to_vec());
+            }
+            if tail.len() == width {
+                lines.push(std::mem::take(&mut tail));
+            }
+            line = tail;
+        } else {
+            line = word;
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+fn push_wrapped(
+    lines: &mut Vec<Line<'static>>,
+    first_prefix: &str,
+    first_style: Style,
+    cont_prefix: &str,
+    body: StyledChars,
+    width: usize,
+    hard: bool,
+) {
+    let gutter = first_prefix.chars().count();
+    let avail = width.saturating_sub(gutter).max(1);
+    for (index, segment) in wrap_styled(body, avail, hard).into_iter().enumerate() {
+        let (prefix, style) = if index == 0 {
+            (first_prefix, first_style)
+        } else {
+            (cont_prefix, Style::default())
+        };
+        let mut spans = vec![Span::styled(prefix.to_owned(), style)];
+        spans.extend(spans_from_styled(&segment));
+        lines.push(Line::from(spans));
+    }
+}
+
+fn find_seq(chars: &[char], from: usize, needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || chars.len() < needle.len() {
+        return None;
+    }
+    (from..=chars.len() - needle.len()).find(|&start| &chars[start..start + needle.len()] == needle)
+}
+
+/// Inline markdown-lite: `code`, **bold**, __bold__, *italic*,
+/// _italic_ (word-boundary only), ~~strike~~, ==highlight==, and
+/// [label](url) links. Markers are stripped and replaced with
+/// styles; unmatched markers stay literal.
+fn inline_styled(text: &str, base: Style) -> StyledChars {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: StyledChars = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let boundary = i == 0 || chars[i - 1] == ' ';
+        let pair: Option<(usize, Style, usize)> = if ch == '`' {
+            find_seq(&chars, i + 1, &['`'])
+                .map(|end| (end, base.fg(ACCENT).add_modifier(Modifier::DIM), 1))
+        } else if ch == '*' && chars.get(i + 1) == Some(&'*') {
+            find_seq(&chars, i + 2, &['*', '*'])
+                .map(|end| (end, base.add_modifier(Modifier::BOLD), 2))
+        } else if ch == '_' && chars.get(i + 1) == Some(&'_') {
+            find_seq(&chars, i + 2, &['_', '_'])
+                .map(|end| (end, base.add_modifier(Modifier::BOLD), 2))
+        } else if ch == '~' && chars.get(i + 1) == Some(&'~') {
+            find_seq(&chars, i + 2, &['~', '~'])
+                .map(|end| (end, base.add_modifier(Modifier::CROSSED_OUT), 2))
+        } else if ch == '=' && chars.get(i + 1) == Some(&'=') {
+            find_seq(&chars, i + 2, &['=', '='])
+                .map(|end| (end, Style::default().fg(DIFF_ADDED_WORD).bg(DIFF_ADDED), 2))
+        } else if ch == '*' {
+            find_seq(&chars, i + 1, &['*']).map(|end| (end, base.add_modifier(Modifier::ITALIC), 1))
+        } else if ch == '_' && boundary {
+            find_seq(&chars, i + 1, &['_']).map(|end| (end, base.add_modifier(Modifier::ITALIC), 1))
+        } else {
+            None
+        };
+        if let Some((end, style, marker_len)) = pair
+            && end > i + marker_len
+        {
+            let inner: StyledChars = chars[i + marker_len..end]
+                .iter()
+                .map(|c| (*c, style))
+                .collect();
+            out.extend(inner);
+            i = end + marker_len;
+            continue;
+        }
+        if ch == '['
+            && let Some(close) = find_seq(&chars, i + 1, &[']'])
+            && chars.get(close + 1) == Some(&'(')
+            && let Some(url_end) = find_seq(&chars, close + 2, &[')'])
+        {
+            let label: StyledChars = chars[i + 1..close]
+                .iter()
+                .map(|c| (*c, base.fg(ACCENT).add_modifier(Modifier::UNDERLINED)))
+                .collect();
+            if !label.is_empty() {
+                out.extend(label);
+                i = url_end + 1;
+                continue;
+            }
+        }
+        out.push((ch, base));
+        i += 1;
+    }
+    out
+}
+
+/// User body style: label color, with `@word` segments in accent.
+fn user_styled(text: &str) -> StyledChars {
+    let label = Style::default().fg(LABEL);
+    let accent = Style::default().fg(ACCENT);
+    let mut out: StyledChars = Vec::new();
+    let mut word_start = true;
+    let mut in_at_word = false;
+    for ch in text.chars() {
+        if ch == ' ' {
+            word_start = true;
+            in_at_word = false;
+            out.push((ch, label));
+            continue;
+        }
+        if word_start && ch == '@' {
+            in_at_word = true;
+        }
+        word_start = false;
+        out.push((ch, if in_at_word { accent } else { label }));
+    }
+    out
+}
+
+/// Width-tiered banner (research tiers by terminal columns):
+/// hidden below 34, text 34-57, compact rule 58-102, full logo
+/// art at 103+. A blank row follows (marginBottom 1).
+fn banner_lines(width: usize) -> Vec<Line<'static>> {
+    if width < 34 {
+        return Vec::new();
+    }
+    if width >= 103 {
+        let mut lines: Vec<Line<'static>> = LOGO_ART
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                Line::from(Span::styled(
+                    (*row).to_owned(),
+                    Style::default().fg(LOGO_ROW_COLORS[index]),
+                ))
+            })
+            .collect();
+        lines.push(Line::from(Span::styled(
+            TAGLINE_FULL.to_owned(),
+            Style::default().fg(MUTED),
+        )));
+        lines.push(Line::raw(String::new()));
+        return lines;
+    }
+    if width >= 58 {
+        let rule_width = width.saturating_sub(4).max(28);
+        let title = " Hermes Agent ";
+        let title_len = title.chars().count();
+        let left = rule_width.saturating_sub(title_len) / 2;
+        let right = rule_width.saturating_sub(left + title_len);
+        let first = format!("{}{}{}", "─".repeat(left), title, "─".repeat(right));
+        let tag_len = TAGLINE_FULL.chars().count();
+        let pad = rule_width.saturating_sub(tag_len) / 2;
+        let second = format!("{}{}", " ".repeat(pad), TAGLINE_FULL);
+        return vec![
+            Line::from(Span::styled(first, Style::default().fg(PRIMARY))),
+            Line::from(Span::styled(second, Style::default().fg(MUTED))),
+            Line::from(Span::styled(
+                "─".repeat(rule_width),
+                Style::default().fg(PRIMARY),
+            )),
+            Line::raw(String::new()),
+        ];
+    }
+    let name = if width >= 52 {
+        "Hermes Agent"
+    } else {
+        "Hermes"
+    };
+    let tag = if width >= 46 {
+        TAGLINE_MID
+    } else {
+        "Nous Research"
+    };
+    vec![
+        Line::from(Span::styled(
+            format!("☤ {name}"),
+            Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(format!("☤ {tag}"), Style::default().fg(MUTED))),
+        Line::raw(String::new()),
+    ]
+}
+
+fn fit_chars(text: &str, width: usize) -> String {
+    let mut out: String = text.chars().take(width).collect();
+    while out.chars().count() < width {
+        out.push(' ');
+    }
+    out
+}
+
+/// Session panel under the banner: round border, centered bold
+/// title, `key.padEnd(20)` rows (research narrow single-column
+/// form; no session id exists in this engine).
+fn panel_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    if width < 20 {
+        return Vec::new();
+    }
+    let panel_width = width.min(64);
+    let inner = panel_width.saturating_sub(2);
+    let bar = Style::default().fg(SESSION_BORDER);
+    let mut lines = vec![Line::from(Span::styled(
+        format!("╭{}╮", "─".repeat(inner)),
+        bar,
+    ))];
+    let title = "Hermes Agent";
+    let title_pad = inner.saturating_sub(title.chars().count()) / 2;
+    let title_text = fit_chars(&format!("{}{}", " ".repeat(title_pad), title), inner);
+    lines.push(Line::from(vec![
+        Span::styled("│".to_owned(), bar),
+        Span::styled(
+            title_text,
+            Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("│".to_owned(), bar),
+    ]));
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let rows = [
+        ("Profile", app.profile_name().to_owned()),
+        ("Model", short_model(app.model_name())),
+        ("Working directory", cwd),
+    ];
+    for (key, value) in rows {
+        let key_text = fit_chars(key, 20);
+        let value_room = inner.saturating_sub(2 + 20);
+        let value_text: String = value.chars().take(value_room).collect();
+        let used = 2 + key_text.chars().count() + value_text.chars().count();
+        let trailing = " ".repeat(inner.saturating_sub(used));
+        lines.push(Line::from(vec![
+            Span::styled("│".to_owned(), bar),
+            Span::styled(format!("  {key_text}"), Style::default().fg(SESSION_LABEL)),
+            Span::styled(value_text, Style::default().fg(TEXT)),
+            Span::styled(trailing, Style::default()),
+            Span::styled("│".to_owned(), bar),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(inner)),
+        bar,
+    )));
+    lines.push(Line::raw(String::new()));
+    lines
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    System,
+    User,
+    Assistant,
+}
+
+fn emit_assistant_line(
+    lines: &mut Vec<Line<'static>>,
+    width: usize,
+    text: &str,
+    is_first: bool,
+    fence: &mut Option<String>,
+) {
+    let first_prefix = if is_first { "┊ " } else { "   " };
+    let first_style = if is_first {
+        Style::default().fg(BORDER)
+    } else {
+        Style::default()
+    };
+    let cont_prefix = "   ";
+    let body_style = Style::default().fg(TEXT);
+    if let Some(lang) = fence.clone() {
+        if text.trim_start().starts_with("```") {
+            *fence = None;
+            return;
+        }
+        let style = if lang == "diff" && text.starts_with('+') {
+            Style::default().fg(DIFF_ADDED_WORD).bg(DIFF_ADDED)
+        } else if lang == "diff" && text.starts_with('-') {
+            Style::default().fg(DIFF_REMOVED_WORD).bg(DIFF_REMOVED)
+        } else if lang == "diff" && text.starts_with("@@") {
+            Style::default().fg(MUTED)
+        } else if text.trim_start().starts_with("//") {
+            Style::default().fg(SYNTAX_COMMENT)
+        } else {
+            Style::default().fg(SYNTAX_NUMBER)
+        };
+        let mut body = styled_text("  ", Style::default());
+        body.extend(styled_text(text, style));
+        push_wrapped(
+            lines,
+            first_prefix,
+            first_style,
+            cont_prefix,
+            body,
+            width,
+            true,
+        );
+        return;
+    }
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let lang = rest.trim().to_owned();
+        *fence = Some(lang.clone());
+        let label = if lang.is_empty() {
+            "─".to_owned()
+        } else {
+            format!("─ {lang}")
+        };
+        let mut body = styled_text("  ", Style::default());
+        body.extend(styled_text(&label, Style::default().fg(MUTED)));
+        push_wrapped(
+            lines,
+            first_prefix,
+            first_style,
+            cont_prefix,
+            body,
+            width,
+            true,
+        );
+        return;
+    }
+    if text.is_empty() {
+        lines.push(Line::raw(String::new()));
+        return;
+    }
+    let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
+    if hashes > 0 && (trimmed.len() == hashes || trimmed.as_bytes().get(hashes) == Some(&b' ')) {
+        let content = trimmed[hashes..].trim_start();
+        let heading = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+        push_wrapped(
+            lines,
+            first_prefix,
+            first_style,
+            cont_prefix,
+            inline_styled(content, heading),
+            width,
+            false,
+        );
+        return;
+    }
+    if trimmed.len() >= 3 && trimmed.chars().all(|ch| "-*_".contains(ch)) {
+        push_wrapped(
+            lines,
+            first_prefix,
+            first_style,
+            cont_prefix,
+            styled_text(&"─".repeat(36), Style::default().fg(MUTED)),
+            width,
+            false,
+        );
+        return;
+    }
+    let indent_len = text.len() - trimmed.len();
+    let indent = " ".repeat(indent_len / 2 * 2);
+    if let Some(after) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        let (marker, content) = if let Some(rest) = after.strip_prefix("[ ] ") {
+            ("☐ ", rest)
+        } else if let Some(rest) = after
+            .strip_prefix("[x] ")
+            .or_else(|| after.strip_prefix("[X] "))
+        {
+            ("☑ ", rest)
+        } else {
+            ("• ", after)
+        };
+        let mut body = styled_text(&indent, Style::default());
+        body.extend(styled_text(marker, Style::default().fg(MUTED)));
+        body.extend(inline_styled(content, body_style));
+        push_wrapped(
+            lines,
+            first_prefix,
+            first_style,
+            cont_prefix,
+            body,
+            width,
+            false,
+        );
+        return;
+    }
+    let digits: usize = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits > 0 && trimmed[digits..].starts_with(". ") {
+        let mut body = styled_text(&indent, Style::default());
+        body.extend(styled_text(
+            &format!("{}. ", &trimmed[..digits]),
+            Style::default().fg(MUTED),
+        ));
+        body.extend(inline_styled(&trimmed[digits + 2..], body_style));
+        push_wrapped(
+            lines,
+            first_prefix,
+            first_style,
+            cont_prefix,
+            body,
+            width,
+            false,
+        );
+        return;
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        let mut body = styled_text(&indent, Style::default());
+        body.extend(styled_text("│ ", Style::default().fg(MUTED)));
+        body.extend(inline_styled(rest.trim_start(), body_style));
+        push_wrapped(
+            lines,
+            first_prefix,
+            first_style,
+            cont_prefix,
+            body,
+            width,
+            false,
+        );
+        return;
+    }
+    push_wrapped(
+        lines,
+        first_prefix,
+        first_style,
+        cont_prefix,
+        inline_styled(text, body_style),
+        width,
+        false,
+    );
+}
+
+/// Build every rendered transcript row (banner expansion, role
+/// gutters, markdown-lite assistant text, turn separators, and
+/// the busy spinner row) before bottom-pinned windowing.
+fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut mode = Mode::System;
+    let mut fence: Option<String> = None;
+    let mut user_seen = 0usize;
+    for stored in app.transcript() {
+        if stored == BANNER_LINE {
+            lines.extend(banner_lines(width));
+            lines.extend(panel_lines(app, width));
+            mode = Mode::System;
+            fence = None;
+            continue;
+        }
+        if let Some(text) = stored.strip_prefix("You: ") {
+            user_seen += 1;
+            mode = Mode::User;
+            fence = None;
+            if user_seen > 1 {
+                lines.push(Line::raw(String::new()));
+                lines.push(Line::from(Span::styled(
+                    "───".to_owned(),
+                    Style::default().fg(BORDER),
+                )));
+            }
+            push_wrapped(
+                &mut lines,
+                "❯ ",
+                Style::default().fg(LABEL).add_modifier(Modifier::BOLD),
+                "  ",
+                user_styled(text),
+                width,
+                false,
+            );
+            continue;
+        }
+        if let Some(error) = stored.strip_prefix("Error: ") {
+            mode = Mode::System;
+            fence = None;
+            push_wrapped(
+                &mut lines,
+                "· ",
+                Style::default().fg(MUTED),
+                "   ",
+                styled_text(error, Style::default().fg(ERROR)),
+                width,
+                false,
+            );
+            continue;
+        }
+        let assistant_text = stored
+            .strip_prefix("Assistant: ")
+            .or_else(|| stored.strip_prefix("Assistant:"));
+        if let Some(text) = assistant_text {
+            mode = Mode::Assistant;
+            emit_assistant_line(&mut lines, width, text, true, &mut fence);
+            continue;
+        }
+        match mode {
+            Mode::Assistant => emit_assistant_line(&mut lines, width, stored, false, &mut fence),
+            Mode::User => push_wrapped(
+                &mut lines,
+                "  ",
+                Style::default(),
+                "  ",
+                user_styled(stored),
+                width,
+                false,
+            ),
+            Mode::System => push_wrapped(
+                &mut lines,
+                "· ",
+                Style::default().fg(MUTED),
+                "   ",
+                styled_text(stored, Style::default()),
+                width,
+                false,
+            ),
+        }
+    }
+    if app.is_busy() {
+        lines.push(Line::from(vec![
+            Span::styled("┊ ".to_owned(), Style::default().fg(BORDER)),
+            Span::styled(busy_status_text(app), Style::default().fg(MUTED)),
+        ]));
+    }
+    lines
+}
+
+fn has_turns(app: &App) -> bool {
+    app.transcript()
+        .iter()
+        .any(|line| line.starts_with("You: ") || line.starts_with("Assistant:"))
+}
+
+/// Status rule (research default position: top of the composer
+/// stack). Segments joined by exactly ` │ ` in muted; the lead
+/// `─ ` is in border color. The busy slot carries the spinner,
+/// padded verb, and elapsed time; idle shows `ready` in ok green.
+fn status_line(app: &App) -> Line<'static> {
+    let mut spans = vec![Span::styled("─ ".to_owned(), Style::default().fg(BORDER))];
+    if app.is_busy() {
+        spans.push(Span::styled(
+            busy_status_text(app),
+            Style::default().fg(MUTED),
+        ));
+    } else {
+        spans.push(Span::styled("ready".to_owned(), Style::default().fg(OK)));
+    }
+    let segments = [
+        format!("profile: {}", app.profile_name()),
+        short_model(app.model_name()),
+        fmt_duration(app.session_elapsed()),
+        "Enter send · Ctrl+C quit".to_owned(),
+    ];
+    for segment in segments {
+        spans.push(Span::styled(" │ ".to_owned(), Style::default().fg(MUTED)));
+        spans.push(Span::styled(segment, Style::default().fg(MUTED)));
+    }
+    Line::from(spans)
+}
+
 fn render(app: &App, frame: &mut ratatui::Frame) {
+    // Research zone order: transcript (flex) taking the rest,
+    // one blank margin row, the 1-row hint row, the status rule,
+    // then the borderless composer input row.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(frame.area());
 
-    let state = if app.is_busy() { "working..." } else { "ready" };
-    let status = format!(
-        "profile: {} | {state} | Enter send | Ctrl+C/Esc quit | PgUp/PgDn scroll | Ctrl+U clear input | Ctrl+L clear transcript",
-        app.profile_name()
-    );
-    frame.render_widget(
-        Paragraph::new(status).style(Style::default().add_modifier(Modifier::BOLD)),
-        chunks[0],
-    );
-
-    let height = chunks[1].height.saturating_sub(2) as usize;
-    let lines: Vec<Line> = app
-        .visible_transcript(height)
-        .iter()
-        .map(|line| Line::from(line.clone()))
-        .collect();
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(" Transcript "))
-            .wrap(Wrap { trim: false }),
-        chunks[1],
-    );
-
-    let input_area = chunks[2];
-    let inner_width = input_area.width.saturating_sub(2) as usize;
-    let chars: Vec<char> = app.input().chars().collect();
-    let cursor = app.cursor_chars();
-    let start = if inner_width == 0 || cursor < inner_width {
-        0
-    } else {
-        cursor + 1 - inner_width
+    // Transcript: borderless flex area with paddingX 1 (plus a
+    // right reserve column), bottom-pinned by rendered rows.
+    let transcript_area = chunks[0];
+    let inner = Rect {
+        x: transcript_area.x + 1,
+        y: transcript_area.y,
+        width: transcript_area.width.saturating_sub(2),
+        height: transcript_area.height,
     };
-    let end = (start + inner_width).min(chars.len());
-    let visible: String = chars[start..end].iter().collect();
-    frame.render_widget(
-        Paragraph::new(visible).block(Block::default().borders(Borders::ALL).title(" Message ")),
-        input_area,
-    );
-    if inner_width > 0 && input_area.height > 0 {
-        let x = input_area.x + 1 + (cursor - start) as u16;
-        let y = input_area.y + 1;
-        frame.set_cursor_position((x, y));
+    let all_lines = transcript_lines(app, inner.width as usize);
+    let visible: Vec<Line<'static>> = if all_lines.is_empty() || inner.height == 0 {
+        Vec::new()
+    } else {
+        let max_scroll = all_lines.len() - 1;
+        let end = all_lines.len() - app.scroll_offset().min(max_scroll);
+        let start = end.saturating_sub(inner.height as usize);
+        all_lines[start..end].to_vec()
+    };
+    frame.render_widget(Paragraph::new(visible), inner);
+
+    let hint = Line::from(vec![
+        Span::styled("↳ ".to_owned(), Style::default().fg(LABEL)),
+        Span::styled(
+            "Enter send · Ctrl+C/Esc quit · PgUp/PgDn scroll · Ctrl+U clear input · Ctrl+L clear"
+                .to_owned(),
+            Style::default().fg(MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(hint), chunks[2]);
+    frame.render_widget(Paragraph::new(status_line(app)), chunks[3]);
+
+    // Composer: borderless single row with paddingX 1. Prompt
+    // glyph ❯ in prompt color (profile-prefixed when non-default;
+    // $ in shell color when the draft starts with `!`). Empty
+    // drafts show the placeholder rotation, or the busy interrupt
+    // hint once the first turn has happened; the placeholder's
+    // first char is drawn as a reverse chip under the cursor.
+    let input_area = chunks[4];
+    let composer_inner = Rect {
+        x: input_area.x + 1,
+        y: input_area.y,
+        width: input_area.width.saturating_sub(2),
+        height: input_area.height,
+    };
+    let shell = app.input().starts_with('!');
+    let prompt_text = if shell {
+        "$".to_owned()
+    } else if app.profile_name().is_empty() || app.profile_name() == "default" {
+        "❯".to_owned()
+    } else {
+        format!("{} ❯", app.profile_name())
+    };
+    let prompt_style = if shell {
+        Style::default()
+            .fg(SHELL_DOLLAR)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(PROMPT).add_modifier(Modifier::BOLD)
+    };
+    let prompt_display = format!("{prompt_text} ");
+    let prompt_width = prompt_display.chars().count() as u16;
+    let avail = composer_inner.width.saturating_sub(prompt_width) as usize;
+    let mut spans = vec![Span::styled(prompt_display, prompt_style)];
+    let mut cursor_x = composer_inner.x + prompt_width;
+    if app.input().is_empty() {
+        let placeholder = if app.is_busy() && has_turns(app) {
+            BUSY_PLACEHOLDER
+        } else {
+            app.placeholder()
+        };
+        let mut chars = placeholder.chars();
+        if let Some(first) = chars.next() {
+            spans.push(Span::styled(
+                first.to_string(),
+                Style::default().fg(Color::Black).bg(MUTED),
+            ));
+            spans.push(Span::styled(
+                chars.collect::<String>(),
+                Style::default().fg(MUTED),
+            ));
+        }
+    } else {
+        let chars: Vec<char> = app.input().chars().collect();
+        let cursor = app.cursor_chars();
+        let start = if avail == 0 || cursor < avail {
+            0
+        } else {
+            cursor + 1 - avail
+        };
+        let end = (start + avail).min(chars.len());
+        let visible: String = chars[start..end].iter().collect();
+        spans.push(Span::styled(visible, Style::default().fg(TEXT)));
+        cursor_x += (cursor - start) as u16;
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), composer_inner);
+    if input_area.height > 0 && composer_inner.width > 0 {
+        let max_x = input_area.x + input_area.width.saturating_sub(1);
+        frame.set_cursor_position((cursor_x.min(max_x), input_area.y));
     }
 }
 
@@ -427,8 +1357,10 @@ async fn run_loop<W: Write>(
     ctx: &ChatContext,
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
-    app.append_line(format!("Hermes TUI - profile {}", ctx.profile_name));
-    app.append_line("Type a message and press Enter. Ctrl+C quits.");
+    // First transcript block: expanded by the renderer into the
+    // width-tiered banner plus session panel (research empty
+    // state). It scrolls away naturally as turns append below it.
+    app.append_line(BANNER_LINE);
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let (key_tx, mut key_rx) = mpsc::channel::<InputEvent>(32);
@@ -438,9 +1370,14 @@ async fn run_loop<W: Write>(
     let (turn_tx, mut turn_rx) = mpsc::channel::<Result<String, String>>(4);
 
     let mut outcome: Result<(), RunError> = Ok(());
+    // Redraw only on events: keys, turn results, resizes, and --
+    // while busy -- spinner ticks at the research cadence.
+    if let Err(e) = terminal.draw(|frame| render(&app, frame)) {
+        outcome = Err(RunError::Failed(e.to_string()));
+    }
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(TICK_MS));
     'outer: loop {
-        if let Err(e) = terminal.draw(|frame| render(&app, frame)) {
-            outcome = Err(RunError::Failed(e.to_string()));
+        if outcome.is_err() {
             break;
         }
         tokio::select! {
@@ -448,7 +1385,7 @@ async fn run_loop<W: Write>(
             maybe_key = key_rx.recv() => {
                 match maybe_key {
                     None => break 'outer,
-                    Some(InputEvent::Resize) => continue 'outer,
+                    Some(InputEvent::Resize) => {}
                     Some(InputEvent::Key(key)) => {
                         match app.handle_key(key) {
                             Action::Quit => break 'outer,
@@ -474,6 +1411,18 @@ async fn run_loop<W: Write>(
                     None => break 'outer,
                 }
             }
+            _ = tick_interval.tick() => {
+                if app.is_busy() {
+                    app.tick();
+                } else {
+                    // Idle tick: no state changed, skip the redraw.
+                    continue 'outer;
+                }
+            }
+        }
+        if let Err(e) = terminal.draw(|frame| render(&app, frame)) {
+            outcome = Err(RunError::Failed(e.to_string()));
+            break;
         }
     }
 
@@ -720,5 +1669,217 @@ mod tests {
         assert_eq!(app.cursor_chars(), 1);
         app.handle_key(key(KeyCode::Left));
         assert_eq!(app.cursor_chars(), 0);
+    }
+
+    // -- Headless rendering (TestBackend) visual-parity tests --
+
+    fn render_terminal(
+        app: &App,
+        width: u16,
+        height: u16,
+    ) -> Terminal<ratatui::backend::TestBackend> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(app, frame)).unwrap();
+        terminal
+    }
+
+    fn buffer_text(terminal: &Terminal<ratatui::backend::TestBackend>) -> String {
+        let buffer = terminal.backend().buffer().clone();
+        let width = buffer.area.width as usize;
+        let mut text = String::new();
+        for row in buffer.content.chunks(width.max(1)) {
+            for cell in row {
+                text.push_str(cell.symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    fn row_text(terminal: &Terminal<ratatui::backend::TestBackend>, y: u16) -> String {
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for x in buffer.area.left()..buffer.area.right() {
+            text.push_str(buffer[(x, y)].symbol());
+        }
+        text
+    }
+
+    fn first_fg(terminal: &Terminal<ratatui::backend::TestBackend>, symbol: &str) -> Option<Color> {
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == symbol)
+            .map(|cell| cell.fg)
+    }
+
+    fn app_with_banner() -> App {
+        let mut app = App::new("default");
+        app.append_line(BANNER_LINE);
+        app
+    }
+
+    fn submit(app: &mut App, text: &str) {
+        type_str(app, text);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Submit(_)
+        ));
+    }
+
+    #[test]
+    fn banner_full_tier_renders_exact_logo_at_wide_width() {
+        let app = app_with_banner();
+        let terminal = render_terminal(&app, 120, 30);
+        let text = buffer_text(&terminal);
+        for row in LOGO_ART {
+            // Lines carry the transcript's 1-column left padding.
+            assert!(
+                text.lines().any(|line| line.trim() == row.trim()),
+                "missing exact logo row: {row:?}\n{text}"
+            );
+        }
+        assert!(text.contains(TAGLINE_FULL), "{text}");
+        // Session panel below the banner.
+        assert!(text.contains("╭") && text.contains("╰"), "{text}");
+        assert!(text.contains("Profile"), "{text}");
+        assert!(text.contains("Model"), "{text}");
+    }
+
+    #[test]
+    fn banner_compact_tier_and_empty_state_at_80_cols() {
+        let app = app_with_banner();
+        let terminal = render_terminal(&app, 80, 24);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Hermes Agent"), "{text}");
+        assert!(text.contains(TAGLINE_FULL), "{text}");
+        // Full logo art does not fit the compact tier.
+        assert!(!text.contains(LOGO_ART[0].trim_end()), "{text}");
+        // Research empty state: banner + panel only, no
+        // "no messages" placeholder anywhere.
+        assert!(
+            !app.transcript()
+                .iter()
+                .any(|line| line.starts_with("You: "))
+        );
+        assert!(!text.contains("no messages"), "{text}");
+    }
+
+    #[test]
+    fn composer_shows_prompt_glyph_and_launch_placeholder() {
+        let app = app_with_banner();
+        let terminal = render_terminal(&app, 80, 24);
+        let text = buffer_text(&terminal);
+        assert!(
+            PLACEHOLDERS.contains(&app.placeholder()),
+            "{}",
+            app.placeholder()
+        );
+        assert!(text.contains(app.placeholder()), "{text}");
+        let composer_row = row_text(&terminal, 23);
+        assert!(composer_row.contains('❯'), "{composer_row}");
+        // With no user turn yet, the only ❯ is the composer prompt.
+        assert_eq!(first_fg(&terminal, "❯"), Some(PROMPT));
+    }
+
+    #[test]
+    fn busy_empty_composer_shows_interrupt_placeholder_after_first_turn() {
+        let mut app = app_with_banner();
+        submit(&mut app, "hi");
+        app.append_reply("hello");
+        submit(&mut app, "again");
+        assert!(app.is_busy());
+        let terminal = render_terminal(&app, 80, 24);
+        let text = buffer_text(&terminal);
+        assert!(text.contains(BUSY_PLACEHOLDER), "{text}");
+    }
+
+    #[test]
+    fn status_bar_joins_profile_model_and_ready_with_muted_separators() {
+        let mut app = app_with_banner();
+        app.model_name = "anthropic/claude-4-5".to_owned();
+        let terminal = render_terminal(&app, 100, 24);
+        let status_row = row_text(&terminal, 22);
+        assert!(status_row.contains('─'), "{status_row}");
+        assert!(status_row.contains("profile: default"), "{status_row}");
+        assert!(status_row.contains("4.5"), "{status_row}");
+        assert!(status_row.contains(" │ "), "{status_row}");
+        assert!(
+            status_row.contains("Enter send · Ctrl+C quit"),
+            "{status_row}"
+        );
+        let ready_byte = status_row.find("ready").expect("ready in status row");
+        let ready_x = status_row[..ready_byte].chars().count() as u16;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(ready_x, 22)].fg, OK);
+    }
+
+    #[test]
+    fn role_gutters_and_colors_match_research() {
+        let mut app = app_with_banner();
+        submit(&mut app, "hello there");
+        app.append_reply("hi back");
+        let terminal = render_terminal(&app, 80, 24);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("❯ hello there"), "{text}");
+        assert!(text.contains("┊ hi back"), "{text}");
+        assert_eq!(first_fg(&terminal, "❯"), Some(LABEL));
+        assert_eq!(first_fg(&terminal, "┊"), Some(BORDER));
+        // No literal legacy role words are rendered.
+        assert!(!text.contains("You:"), "{text}");
+        assert!(!text.contains("Assistant:"), "{text}");
+    }
+
+    #[test]
+    fn assistant_markdown_lite_strips_markers_and_styles_text() {
+        let mut app = app_with_banner();
+        submit(&mut app, "docs please");
+        app.append_reply(
+            "# Title\n\n- first item\n\n```rust\nlet x = 1;\n```\n\nsome **bold** and `code` here",
+        );
+        let terminal = render_terminal(&app, 100, 30);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Title"), "{text}");
+        assert!(!text.contains("# Title"), "{text}");
+        assert!(text.contains("• first item"), "{text}");
+        assert!(text.contains("─ rust"), "{text}");
+        assert!(text.contains("let x = 1;"), "{text}");
+        assert!(!text.contains("```"), "{text}");
+        assert!(text.contains("some bold and code here"), "{text}");
+        assert!(!text.contains("**bold**"), "{text}");
+    }
+
+    #[test]
+    fn spinner_frame_advances_between_ticks_while_busy() {
+        let mut app = app_with_banner();
+        submit(&mut app, "hi");
+        let first = buffer_text(&render_terminal(&app, 80, 24));
+        // Face 0 contains combining accents that split across cells
+        // in the test buffer, so assert on its stable opening + verb.
+        assert!(first.contains("(｡"), "{first}");
+        assert!(first.contains("pondering…"), "{first}");
+        // Face and verb rotate together every 25 ticks (2500ms).
+        for _ in 0..25 {
+            app.tick();
+        }
+        assert_eq!(app.tick_count(), 25);
+        let second = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(second.contains("(◔_◔)"), "{second}");
+        assert!(!second.contains("pondering…"), "{second}");
+        assert!(second.contains("contemplating…"), "{second}");
+    }
+
+    #[test]
+    fn short_model_and_duration_formatting_match_research() {
+        assert_eq!(short_model("openai/gpt-4o-mini"), "gpt 4o mini");
+        assert_eq!(short_model("anthropic/claude-4-5"), "4.5");
+        assert_eq!(short_model("claude-sonnet-4-5"), "sonnet 4.5");
+        assert_eq!(fmt_duration(Duration::from_secs(9)), "9s");
+        assert_eq!(fmt_duration(Duration::from_secs(65)), "1m 5s");
+        assert_eq!(fmt_duration(Duration::from_secs(3661)), "1h 1m");
+        assert_eq!(pad_verb("musing").chars().count(), 14);
+        assert!(pad_verb("musing").starts_with("musing…"));
     }
 }
