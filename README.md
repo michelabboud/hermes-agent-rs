@@ -15,7 +15,9 @@ Migrate `~/projects/hermes-agent` (Python) to Rust, block by block. The research
 3. [Workflow index](docs/workflows-index.md) - section map of the catalogue plus supplement slice links.
 4. [Building blocks and Rust map](docs/02-building-blocks-and-rust-map.md) - components, interfaces, proposed crates, corrections, canonical owners, migration order.
 5. [Slice reports](docs/slices/) - 40 full subsystem reports behind the synthesis. Start here for depth on any one area.
-6. [Completeness critics](docs/03-completeness-critic.md) and [unresolved gaps](docs/04-unresolved-gaps.md) - what the critics falsified and what tails remain.
+6. [Crate matrix](docs/05-crate-matrix.md) - latest-stable crate per need, with runner-ups and risks.
+7. [Rust swarm port plan](docs/06-rust-swarm-port-plan.md) - phased work packages for a muse-ember-1.1 swarm.
+8. [Completeness critics](docs/03-completeness-critic.md) and [unresolved gaps](docs/04-unresolved-gaps.md) - what the critics falsified and what tails remain.
 
 ## Status
 

@@ -66,3 +66,21 @@ Two further workflow passes closed the first-pass gaps. Pass two ran 16 agents: 
 | 38 | `deep-tui-gateway` | 8,526 |
 | 39 | `deep-gateway-core-api` | 17,684 |
 | 40 | `deep-desktop-shared` | 9,918 |
+
+## Crate-selection and swarm-plan pass
+
+A fourth workflow pass selected latest-stable crates per need (versions verified on crates.io, 2026-12-10; rate-limited checks marked UNVERIFIED-429) and designed the phased swarm port plan. Its 13 slice reports live in `docs/crates/` (41-53); syntheses are [crate matrix](05-crate-matrix.md) and [swarm port plan](06-rust-swarm-port-plan.md). User constraints encoded in every prompt: never use a database that is not yours, and troll for all port mapping and leasing.
+
+| 41 | `crates-foundation` | 3,400 |
+| 42 | `crates-cli-repl-tui` | 3,875 |
+| 43 | `crates-persistence` | 9,754 |
+| 44 | `crates-providers` | 4,167 |
+| 45 | `crates-agent-core` | 4,781 |
+| 46 | `crates-tools-terminal` | 4,729 |
+| 47 | `crates-gateway-heavy-adapters` | 6,635 |
+| 48 | `crates-gateway-light-web` | 9,222 |
+| 49 | `crates-mcp-plugins-skills` | 6,703 |
+| 50 | `crates-security-secrets` | 6,478 |
+| 51 | `crates-cron-delegation-browser` | 6,652 |
+| 52 | `crates-update-daemon-ci` | 8,868 |
+| 53 | `swarm-plan-architect` | 28,552 |
