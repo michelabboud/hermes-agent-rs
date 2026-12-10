@@ -344,12 +344,61 @@ fn build_chat_context(
     let db_path = resolver
         .profile_state_db(profile)
         .map_err(|e| e.to_string())?;
+    // Default-profile home resolution lands on ~/.hermes, the Python
+    // install home, whose state.db the store rightly refuses to open.
+    // Degrade gracefully: keep Rust data in the sibling ~/.hermes-rs
+    // root instead of failing bare `hermes` on a Python machine.
+    if is_python_live_shape(&db_path) {
+        let root = resolver.hermes_root().map_err(|e| e.to_string())?;
+        let Some(account_home) = root.parent() else {
+            return Err(format!(
+                "refusing to open Python live database at {} \
+                 (set HERMES_HOME to a Rust-owned directory)",
+                db_path.display()
+            ));
+        };
+        let fallback_root = account_home.join(".hermes-rs");
+        let fallback_home = if profile == "default" {
+            fallback_root.clone()
+        } else {
+            fallback_root.join("profiles").join(profile)
+        };
+        std::fs::create_dir_all(&fallback_home).map_err(|e| e.to_string())?;
+        let fallback_db = fallback_home.join("state.db");
+        eprintln!(
+            "note: {} is the Python live home; using {} for Rust data \
+             (set HERMES_HOME to choose a different root)",
+            root.display(),
+            fallback_root.display()
+        );
+        let store = StoreHolder::open_own_db(&fallback_db).map_err(|e| e.to_string())?;
+        return Ok(ChatContext {
+            profile_name: profile.to_owned(),
+            profile_home: fallback_home,
+            store: Arc::new(store),
+        });
+    }
     let store = StoreHolder::open_own_db(&db_path).map_err(|e| e.to_string())?;
     Ok(ChatContext {
         profile_name: profile.to_owned(),
         profile_home,
         store: Arc::new(store),
     })
+}
+
+/// Mirrors hermes-store's live-path guard shape: a `.hermes` path
+/// component immediately followed by `state.db`.
+fn is_python_live_shape(path: &std::path::Path) -> bool {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        if component.as_os_str() == ".hermes"
+            && let Some(next) = components.next()
+            && next.as_os_str() == "state.db"
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Offline echo transport used only when no provider key is configured.
@@ -718,9 +767,9 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Ok(logs_dir) = resolver.logs_dir(profile)
-        && let Err(e) = opts.init_tracing_for(&logs_dir, profile)
-    {
+    // Logs follow the context home (which may be the .hermes-rs
+    // fallback root) rather than the resolver's Python-live root.
+    if let Err(e) = opts.init_tracing_for(&ctx.profile_home.join("logs"), profile) {
         eprintln!("warning: logging setup failed: {e}");
     }
     // No bundled provider profiles are loaded by this binary yet, so

@@ -249,6 +249,30 @@ fn legacy_no_query_prints_help_and_exits_zero() {
 }
 
 #[test]
+fn chat_falls_back_to_rust_home_when_default_home_is_python_live() {
+    // Bare `hermes` with no HERMES_HOME resolves its DB under
+    // ~/.hermes/state.db (the Python live path the store must refuse).
+    // The CLI should fall back to ~/.hermes-rs with a notice instead
+    // of failing, and must never create/open the Python-live DB.
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hermes-agent"))
+        .env("HOME", home.path())
+        .env_remove("HERMES_HOME")
+        .args(["chat", "--oneshot", "hi"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("echo: hi"), "got: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains(".hermes-rs"),
+        "fallback notice expected, got: {}",
+        stderr(&out)
+    );
+    assert!(home.path().join(".hermes-rs").join("state.db").is_file());
+    assert!(!home.path().join(".hermes").join("state.db").exists());
+}
+
+#[test]
 fn chat_with_piped_stdin_echoes_lines_and_exits_at_eof() {
     // Non-interactive REPL path: no TTY in CI, so stdin lines are read
     // through the same channel the reedline thread feeds on a TTY.
