@@ -1,0 +1,20 @@
+# Standalone [workspace] so `cargo test` works inside this crate dir
+# before integration; the integrator strips it at merge.
+[package]
+name = "hermes-update"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Hermes self-update pipeline (Wave 5 W5-A): update lock, receipts, handoff/early-recovery, fleet registry, git custody templates, read-only gix inspection, zip bundle extraction"
+
+[dependencies]
+fd-lock = "4.0.4"
+gix = { version = "0.91.0", features = ["revision"] }
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+zip = "9.9.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

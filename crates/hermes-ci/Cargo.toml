@@ -1,0 +1,16 @@
+# Standalone [workspace] so `cargo test` works inside this crate dir
+# before integration; the integrator strips it at merge.
+[package]
+name = "hermes-ci"
+version = "0.1.0"
+edition = "2024"
+description = "Repo CI tooling for the Hermes Rust port (Wave 5 W5-E): changed-file classifier, nextest/cargo-deny/cargo-audit config renderers, per-file WAL layout assert, and repo guard scans (Wave 5)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"

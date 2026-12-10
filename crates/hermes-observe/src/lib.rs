@@ -18,11 +18,15 @@
 //!   table itself is owned by `hermes-providers`).
 //! - [`status`]: pure status/doctor data collection
 //!   ([`collect_status`], [`doctor_checks`]); the CLI renders.
+//! - [`status_report`]: dual-subsystem report (Wave 5 W5-E)
+//!   combining the store snapshot above with a gateway-status
+//!   trait behind one [`CombinedStatusReport`].
 
 pub mod emitter;
 pub mod error;
 pub mod metrics;
 pub mod status;
+pub mod status_report;
 pub mod tracing_setup;
 
 pub use emitter::{Emitter, JsonlEmitter, NoopEmitter, ObservationEvent};
@@ -33,6 +37,10 @@ pub use metrics::{
 };
 pub use rust_decimal::Decimal;
 pub use status::{DoctorCheck, StatusInputs, StatusSnapshot, collect_status, doctor_checks};
+pub use status_report::{
+    CombinedStatusReport, GatewayPlatformStatus, GatewayStatus, GatewayStatusReport,
+    SnapshotStoreStatus, StoreStatus, StoreStatusReport, build_status_report,
+};
 pub use tracing_setup::{
     ClosureRedactor, IdentityRedactor, RedactFn, RedactingFormat, SharedFileWriter, SharedRedactor,
     TracingConfig, build_env_filter, default_redactor, format_log_record, init_tracing,

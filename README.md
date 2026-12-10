@@ -41,14 +41,14 @@ Upstream Hermes Agent remains under its own MIT License (copyright Nous Research
 | Crate selection: latest-stable matrix, 13 selection reports | Done |
 | Wave 0: foundations (`hermes-home`, `hermes-config`, `hermes-secrets`, `hermes-store` contracts) | Done (`checkpoint/0.2.0`, 86 tests green) |
 | Wave 1: vertical slice (store impl, OpenAI transport, agent loop, one tool, CLI REPL) | Done (`checkpoint/0.3.0`, 217 tests green, slice verified live) |
-| Wave 2: core breadth (providers, recovery, tools, security, context, skills, cron, delegation) | Planned |
-| Wave 3: gateway and surfaces (platform adapters, tui-gateway, ACP, daemon/dashboard) | Planned |
-| Wave 4: extensions and media (browser, MCP/plugins, LSP, goals/loops, kanban, bots) | Planned |
-| Wave 5: productize (update pipeline, installer/packaging, live voice, evals, CI) | Planned |
+| Wave 2: core breadth (providers, recovery, tools, security, context, skills, cron, delegation) | Done (`checkpoint/0.4.0`, 505 tests green) |
+| Wave 3: gateway and surfaces (platform adapters, tui-gateway, ACP, daemon/dashboard) | Done (`checkpoint/0.5.0`, 888 tests green) |
+| Wave 4: extensions and media (browser, MCP/plugins, LSP, goals/loops, kanban, bots) | Done (`checkpoint/0.6.0`, 1260 tests green) |
+| Wave 5: productize (update pipeline, installer/packaging, live voice, evals, CI) | Done (`checkpoint/0.7.0`, 1532 tests green) |
 
 Known open items are tracked in [unresolved gaps](docs/04-unresolved-gaps.md). Highlights: the YAML engine pick is a
 Wave-0 coordinator decision (serde-saphyr behind an adapter is the plan recommendation), a few crate checks are marked
-UNVERIFIED-429 pending re-verification, and the troll app reservation lands at Wave 3 start per plan.
+UNVERIFIED-429 pending re-verification; the troll reservation (`hermes-agent-rs`: gateway/dashboard/tui-ws/a2a) was executed at Wave 3 start and verified clean by `troll doctor`. Live-browser/Discord/Matrix/voice hardware paths sit behind Cargo features (see docs/12).
 
 ## References
 

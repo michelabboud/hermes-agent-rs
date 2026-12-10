@@ -35,4 +35,10 @@ members = [
     "crates/hermes-kanban",
     "crates/hermes-bots",
     "crates/hermes-pm",
+    "crates/hermes-update",
+    "crates/hermes-installer",
+    "crates/hermes-voice",
+    "crates/hermes-evals",
+    "crates/hermes-ci",
+    "crates/hermes-desktop-bridge",
 ]

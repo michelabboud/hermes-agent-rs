@@ -1,0 +1,26 @@
+[package]
+name = "hermes-evals"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Evals harness (RESULT_JSON battery orchestrator/worker protocol, postmortem/compaction/wire-canary scenarios) and read-only snapshot forensics for the Hermes Rust port (Wave 5 W5-D)"
+
+[features]
+default = []
+
+[dependencies]
+hermes-context = { path = "../hermes-context" }
+hermes-contracts = { path = "../hermes-contracts" }
+hermes-llm = { path = "../hermes-llm" }
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+tempfile = "3.27.0"
+
+# Standalone [workspace] so `cargo test` works inside this crate dir
+# before integration; the integrator strips this table at merge and
+# adds the crate to the root workspace members.

@@ -1,0 +1,26 @@
+# cargo-deny configuration for the hermes Rust workspace.
+# Rendered by hermes-ci (Wave 5 W5-E); tool pin: cargo-deny 0.22.3.
+# The integrator copies this file to deny.toml at the repo root.
+
+[advisories]
+version = 2
+unmaintained = "workspace"
+yanked = "deny"
+unsound = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]  # Unicode-3.0: unicode-ident (via proc-macro2, ecosystem-wide); project crates remain MIT OR Apache-2.0
+confidence-threshold = 0.8
+unused-allowed-license = "deny"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []

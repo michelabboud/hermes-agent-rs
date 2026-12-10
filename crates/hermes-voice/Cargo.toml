@@ -1,0 +1,27 @@
+[package]
+name = "hermes-voice"
+version = "0.1.0"
+edition = "2024"
+description = "Live voice pipeline for the Hermes Rust port (Wave 5, W5-C): capture/VAD/wake/playback/barge-in traits with offline fakes, plus the GPT-Live SDP session backend"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# Microphone capture via cpal. Off by default: needs ALSA/CoreAudio/WASAPI
+# system libraries and real hardware; CI exercises the trait over fakes.
+audio-capture = ["dep:cpal"]
+# Sherpa-onnx keyword-spotting wake word. Off by default: builds/downloads
+# native sherpa-onnx libraries and needs a downloaded KWS model directory.
+wake-sherpa = ["dep:sherpa-onnx"]
+# rodio playback sink. Off by default: needs audio output libraries/hardware.
+playback-rodio = ["dep:rodio"]
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+cpal = { version = "0.18.2", optional = true }
+sherpa-onnx = { version = "2.0.4", optional = true }
+rodio = { version = "0.23.0", optional = true }
+
+[dev-dependencies]

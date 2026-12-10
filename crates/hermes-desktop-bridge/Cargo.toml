@@ -1,0 +1,18 @@
+# Standalone [workspace] so `cargo test` works inside this crate dir
+# before integration; the integrator strips it at merge and adds the
+# crate to the root workspace members.
+[package]
+name = "hermes-desktop-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Desktop shared bridge contracts for the Hermes Rust port (Wave 5, W5-F): HMAC ticket auth, channel registry, liveness, mutation guard"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+hmac = "=0.13.0"
+sha2 = "=0.11.3"
+subtle = "=2.6.1"
+base64ct = { version = "=1.8.3", features = ["alloc"] }

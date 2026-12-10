@@ -1,0 +1,31 @@
+# Standalone [workspace] so `cargo test` works inside this crate dir
+# before integration; the integrator strips it at merge.
+[package]
+name = "hermes-installer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Hermes installer + packaging (Wave 5 W5-B): pure service-unit renderers (systemd/launchd/s6/Windows), signed-bundle install flow over an injected transport with atomic swap and rollback, bundle manifest, zip-slip-safe extraction, cargo-dist workspace config builder"
+
+[features]
+default = []
+# Real Ed25519 verification via ed25519-dalek behind this feature.
+# Default builds carry only the SignatureVerifier seam trait.
+ed25519-verify = ["dep:ed25519-dalek"]
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+ed25519-dalek = { version = "3.0.0", optional = true, default-features = false }
+
+# Target-gated so Linux builds never compile the windows crate.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Services"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
