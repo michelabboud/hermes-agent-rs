@@ -163,11 +163,13 @@ pub enum TransportError {
 pub type TransportResult<T> = Result<T, TransportError>;
 
 /// Normalized LLM transport: one `complete` (non-streaming) and one
-/// `stream` (collect-the-events streaming) entry point.
+/// `stream` (collect-the-events streaming) entry point, plus
+/// [`Transport::stream_observed`] for live per-event delivery.
 ///
-/// `stream` collects the full event sequence before returning (the
-/// frozen Wave 1 shape); live per-token callbacks are an agent-loop
-/// concern layered on top later, not part of this trait.
+/// The default `stream_observed` collects via `stream` and replays
+/// the events to the observer in one burst (correct content, not
+/// live). Transports that read the wire incrementally override it
+/// so each event reaches the observer as it arrives.
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
     /// Run one non-streaming request (`stream: false` on the wire).
@@ -178,6 +180,33 @@ pub trait Transport: Send + Sync {
     /// order, ending with exactly one [`NormalizedEvent::Finish`].
     async fn stream(&self, req: &NormalizedRequest)
     -> Result<Vec<NormalizedEvent>, TransportError>;
+
+    /// Run one streaming request, delivering each event to
+    /// `observer` as it is produced (then collecting the same
+    /// sequence `stream` would return). With `observer = None` this
+    /// is exactly `stream`. The default implementation replays the
+    /// collected events in a burst at the end; incremental wire
+    /// readers override for true live delivery.
+    async fn stream_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        let events = self.stream(req).await?;
+        if let Some(observe) = observer {
+            for event in &events {
+                observe.on_event(event);
+            }
+        }
+        Ok(events)
+    }
+}
+
+/// Live sink for normalized stream events (see
+/// [`Transport::stream_observed`]). Implementations must be cheap
+/// and non-blocking: they run inline on the streaming task.
+pub trait EventObserver: Send + Sync {
+    fn on_event(&self, event: &NormalizedEvent);
 }
 
 #[cfg(test)]

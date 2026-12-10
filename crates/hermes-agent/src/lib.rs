@@ -39,7 +39,7 @@ pub mod result;
 pub mod retry;
 pub mod truncation;
 
-pub use agent::{Agent, AgentConfig, DEFAULT_MAX_OUTER_ERRORS, accumulate_events};
+pub use agent::{Agent, AgentConfig, DEFAULT_MAX_OUTER_ERRORS, TurnObserver, accumulate_events};
 pub use budget::IterationBudget;
 pub use classify::{FailoverClass, classify};
 pub use compact::{compact_transcript, made_progress, serialized_bytes};

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hermes_agent::{Agent, AgentConfig, CancellationToken};
+use hermes_agent::{Agent, AgentConfig, CancellationToken, TurnObserver};
 use hermes_contracts::{
     AppendMessagesRequest, ContractsError, ContractsResult, EnsureSessionRequest, MessageRecord,
     SessionId, SessionPort, SessionRecord, ToolCall, ToolRegistry, ToolSpec,
@@ -389,6 +389,78 @@ async fn tool_round_executes_then_final_text() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1].messages.len(), 3);
     assert_eq!(requests[1].messages[2]["role"], "tool");
+}
+
+/// Records every observer callback as one string per call.
+#[derive(Default)]
+struct RecordingObserver {
+    events: Mutex<Vec<String>>,
+}
+
+impl RecordingObserver {
+    fn snapshot(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl TurnObserver for RecordingObserver {
+    fn on_text_delta(&self, fragment: &str) {
+        self.events.lock().unwrap().push(format!("text:{fragment}"));
+    }
+    fn on_tool_call_start(&self, name: &str) {
+        self.events.lock().unwrap().push(format!("start:{name}"));
+    }
+    fn on_tool_call_args(&self, name: &str, fragment: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("args:{name}:{fragment}"));
+    }
+    fn on_tool_result(&self, name: &str, is_error: bool, preview: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("result:{name}:{is_error}:{preview}"));
+    }
+}
+
+#[tokio::test]
+async fn observer_receives_stream_fragments_and_tool_result() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_stream([
+        Ok({
+            let mut events = vec![NormalizedEvent::TextDelta("Reading".into())];
+            events.extend(tool_call_events("c9", "echo", "{\"x\": 2}"));
+            events
+        }),
+        Ok(text_events("Done")),
+    ]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let recorder = Arc::new(RecordingObserver::default());
+    let agent = make_agent(transport, session, registry, AgentConfig::new("fake-model"))
+        .with_observer(recorder.clone());
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-observe"), "go")
+        .await
+        .unwrap();
+    assert!(result.completed);
+    let events = recorder.snapshot();
+    assert!(
+        events.contains(&"text:Reading".to_owned()),
+        "pre-tool text fragment: {events:?}"
+    );
+    assert!(events.contains(&"start:echo".to_owned()), "{events:?}");
+    assert!(
+        events.contains(&"args:echo:{\"x\": 2}".to_owned()),
+        "args fragments forwarded under the call name: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.starts_with("result:echo:false:")),
+        "tool result emitted: {events:?}"
+    );
+    assert!(events.contains(&"text:Done".to_owned()), "{events:?}");
 }
 
 #[tokio::test]

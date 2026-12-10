@@ -31,7 +31,8 @@ use serde_json::{Value, json};
 
 use crate::sse::{SseAccumulator, flatten_text, normalize_finish_reason, parse_arguments};
 use crate::types::{
-    NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport, TransportError,
+    EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
+    TransportError,
 };
 
 /// Configuration for [`OpenAiChatTransport`].
@@ -268,6 +269,14 @@ impl Transport for OpenAiChatTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.stream_observed(req, None).await
+    }
+
+    async fn stream_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
         let body = self.build_body(req, true)?;
         let resp = self
             .post(body)
@@ -284,9 +293,19 @@ impl Transport for OpenAiChatTransport {
         let mut byte_stream = resp.bytes_stream();
         while let Some(chunk) = byte_stream.next().await {
             let chunk = chunk.map_err(|e| TransportError::Transport(e.to_string()))?;
-            events.extend(acc.push_bytes(&chunk));
+            for event in acc.push_bytes(&chunk) {
+                if let Some(observe) = observer {
+                    observe.on_event(&event);
+                }
+                events.push(event);
+            }
         }
-        events.extend(acc.finish());
+        for event in acc.finish() {
+            if let Some(observe) = observer {
+                observe.on_event(&event);
+            }
+            events.push(event);
+        }
         if let Some(err) = acc.stream_error() {
             return Err(TransportError::Provider(err.to_string()));
         }

@@ -237,6 +237,21 @@ pub struct App {
     prompt_count: usize,
     /// Last submitted user prompt (the `/retry` target).
     last_user_text: String,
+    /// Live streaming rows for the in-flight turn (text fragments
+    /// merged in arrival order, tool calls with pending state);
+    /// cleared when the turn finishes and the final reply lands.
+    live_rows: Vec<LiveRow>,
+}
+
+/// One live turn row: streamed assistant text, or a tool call.
+#[derive(Debug, Clone)]
+enum LiveRow {
+    Text(String),
+    Tool {
+        name: String,
+        args: String,
+        result: Option<(bool, String)>,
+    },
 }
 
 impl App {
@@ -262,6 +277,7 @@ impl App {
             last_finished_at: None,
             prompt_count: 0,
             last_user_text: String::new(),
+            live_rows: Vec::new(),
         }
     }
 
@@ -343,6 +359,69 @@ impl App {
         self.last_finished_at = Some(Instant::now());
         self.busy = false;
         self.busy_since = None;
+        self.live_rows.clear();
+    }
+
+    /// Fold one live streaming update into the in-flight rows:
+    /// text fragments merge into the trailing text row, argument
+    /// fragments append to the matching pending tool row.
+    pub fn on_live(&mut self, event: LiveEvent) {
+        match event {
+            LiveEvent::Text(fragment) => match self.live_rows.last_mut() {
+                Some(LiveRow::Text(text)) => text.push_str(&fragment),
+                _ => self.live_rows.push(LiveRow::Text(fragment)),
+            },
+            LiveEvent::ToolStart(name) => self.live_rows.push(LiveRow::Tool {
+                name,
+                args: String::new(),
+                result: None,
+            }),
+            LiveEvent::ToolArgs(name, fragment) => {
+                let pending = self.live_rows.iter_mut().rev().find_map(|row| match row {
+                    LiveRow::Tool {
+                        name: row_name,
+                        args,
+                        result: None,
+                    } if *row_name == name => Some(args),
+                    _ => None,
+                });
+                match pending {
+                    Some(args) => {
+                        if args.len() < 500 {
+                            args.push_str(&fragment);
+                        }
+                    }
+                    None => self.live_rows.push(LiveRow::Tool {
+                        name,
+                        args: fragment,
+                        result: None,
+                    }),
+                }
+            }
+            LiveEvent::ToolResult {
+                name,
+                is_error,
+                preview,
+            } => {
+                let pending = self.live_rows.iter_mut().rev().find_map(|row| match row {
+                    LiveRow::Tool {
+                        name: row_name,
+                        result,
+                        ..
+                    } if *row_name == name && result.is_none() => Some(result),
+                    _ => None,
+                });
+                match pending {
+                    Some(slot) => *slot = Some((is_error, preview)),
+                    None => self.live_rows.push(LiveRow::Tool {
+                        name,
+                        args: String::new(),
+                        result: Some((is_error, preview)),
+                    }),
+                }
+            }
+        }
+        self.clamp_scroll();
     }
 
     /// Append a finished assistant reply and mark the turn done.
@@ -571,16 +650,62 @@ impl Drop for RestoreOnDrop {
 /// Owned copy of the chat context, so a turn task can run
 /// `run_one_turn` (env transport, own-profile store) without
 /// borrowing the caller's context.
+/// One live-streaming update from a running turn (see
+/// [`hermes_agent::TurnObserver`]).
+#[derive(Debug, Clone)]
+enum LiveEvent {
+    Text(String),
+    ToolStart(String),
+    ToolArgs(String, String),
+    ToolResult {
+        name: String,
+        is_error: bool,
+        preview: String,
+    },
+}
+
+/// Forwards turn-observer callbacks into the runner loop as
+/// [`LiveEvent`]s (best-effort: a full/closed channel drops).
+struct ChannelObserver {
+    tx: mpsc::Sender<LiveEvent>,
+}
+
+impl hermes_agent::TurnObserver for ChannelObserver {
+    fn on_text_delta(&self, fragment: &str) {
+        let _ = self.tx.try_send(LiveEvent::Text(fragment.to_owned()));
+    }
+    fn on_tool_call_start(&self, name: &str) {
+        let _ = self.tx.try_send(LiveEvent::ToolStart(name.to_owned()));
+    }
+    fn on_tool_call_args(&self, name: &str, fragment: &str) {
+        let _ = self
+            .tx
+            .try_send(LiveEvent::ToolArgs(name.to_owned(), fragment.to_owned()));
+    }
+    fn on_tool_result(&self, name: &str, is_error: bool, preview: &str) {
+        let _ = self.tx.try_send(LiveEvent::ToolResult {
+            name: name.to_owned(),
+            is_error,
+            preview: preview.to_owned(),
+        });
+    }
+}
+
 /// Spawn one chat turn on a cloned context (session/model
-/// overrides applied), reporting `(reply, ctx estimate)`.
+/// overrides applied), reporting `(reply, ctx estimate)`; live
+/// fragments stream through `live_tx`'s observer.
 fn spawn_turn(
     turn_tx: &mpsc::Sender<Result<(String, Option<usize>), String>>,
+    live_tx: &mpsc::Sender<LiveEvent>,
     ctx: &ChatContext,
     session_override: &Option<String>,
     model_override: &Option<String>,
     text: &str,
 ) {
     let tx = turn_tx.clone();
+    let observer: Arc<dyn hermes_agent::TurnObserver> = Arc::new(ChannelObserver {
+        tx: live_tx.clone(),
+    });
     let mut turn_ctx = clone_context(ctx);
     turn_ctx.session_id = session_override
         .clone()
@@ -590,7 +715,7 @@ fn spawn_turn(
     }
     let text = text.to_owned();
     tokio::spawn(async move {
-        let result = super::run_one_turn_with_usage(&turn_ctx, &text).await;
+        let result = super::run_one_turn_with_usage(&turn_ctx, &text, Some(observer)).await;
         let _ = tx.send(result).await;
     });
 }
@@ -1569,10 +1694,71 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         }
     }
     if app.is_busy() {
-        lines.push(Line::from(vec![
-            Span::styled("┊ ".to_owned(), Style::default().fg(BORDER)),
-            Span::styled(busy_status_text(app), Style::default().fg(MUTED)),
-        ]));
+        if app.live_rows.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("┊ ".to_owned(), Style::default().fg(BORDER)),
+                Span::styled(busy_status_text(app), Style::default().fg(MUTED)),
+            ]));
+        } else {
+            // Live rows: streamed text (assistant gutter) and tool
+            // calls in arrival order, replacing the spinner row.
+            for row in &app.live_rows {
+                match row {
+                    LiveRow::Text(text) => {
+                        for (index, line) in text.lines().enumerate() {
+                            let (prefix, style) = if index == 0 {
+                                ("┊ ", Style::default().fg(BORDER))
+                            } else {
+                                ("   ", Style::default())
+                            };
+                            push_wrapped(
+                                &mut lines,
+                                prefix,
+                                style,
+                                "   ",
+                                inline_styled(line, Style::default().fg(TEXT)),
+                                width,
+                                false,
+                            );
+                        }
+                    }
+                    LiveRow::Tool { name, args, result } => {
+                        let (glyph, glyph_style, tail, tail_style) = match result {
+                            None => (
+                                "⚡ ",
+                                Style::default().fg(ACCENT),
+                                format!(" {args}"),
+                                Style::default().fg(MUTED),
+                            ),
+                            Some((false, preview)) => (
+                                "✓ ",
+                                Style::default().fg(OK),
+                                format!(" — {preview}"),
+                                Style::default().fg(TEXT),
+                            ),
+                            Some((true, preview)) => (
+                                "✗ ",
+                                Style::default().fg(ERROR),
+                                format!(" — {preview}"),
+                                Style::default().fg(ERROR),
+                            ),
+                        };
+                        let mut body: StyledChars = styled_text(glyph, glyph_style);
+                        body.extend(styled_text(name, Style::default().fg(TOOL)));
+                        body.extend(styled_text(&tail, tail_style));
+                        push_wrapped(
+                            &mut lines,
+                            "┊ ",
+                            Style::default().fg(BORDER),
+                            "   ",
+                            body,
+                            width,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
     }
     lines
 }
@@ -2646,6 +2832,9 @@ async fn run_loop<W: Write>(
     // reporting a closed channel while the loop runs.
     let (notice_tx, mut notice_rx) = mpsc::channel::<String>(32);
     let _notice_keep = notice_tx.clone();
+    // Live turn fragments (streamed text/tool rows).
+    let (live_tx, mut live_rx) = mpsc::channel::<LiveEvent>(256);
+    let _live_keep = live_tx.clone();
     let mut needs_clear = false;
     // `/new`/`/resume`/`/model` rotate per-submit clones of the
     // base context; the base itself never changes.
@@ -2694,6 +2883,7 @@ async fn run_loop<W: Write>(
                                             app.prompt_count += 1;
                                             spawn_turn(
                                                 &turn_tx,
+                                                &live_tx,
                                                 ctx,
                                                 &session_override,
                                                 &model_override,
@@ -2723,6 +2913,7 @@ async fn run_loop<W: Write>(
                                 } else {
                                     spawn_turn(
                                         &turn_tx,
+                                        &live_tx,
                                         ctx,
                                         &session_override,
                                         &model_override,
@@ -2746,6 +2937,11 @@ async fn run_loop<W: Write>(
                     // The sender half is held for the whole loop, so
                     // a closed channel means the loop cannot go on.
                     None => break 'outer,
+                }
+            }
+            maybe_live = live_rx.recv() => {
+                if let Some(event) = maybe_live {
+                    app.on_live(event);
                 }
             }
             maybe_notice = notice_rx.recv() => {
@@ -3408,6 +3604,37 @@ mod tests {
         assert!(lines[2].contains("not logged in"), "{lines:?}");
         assert_eq!(tail_lines_text("a\nb\nc\nd", 2), ["c", "d"]);
         assert_eq!(tail_lines_text("a", 5), ["a"]);
+    }
+
+    #[test]
+    fn live_rows_merge_fragments_and_clear_on_finish() {
+        let mut app = App::new("default");
+        type_str(&mut app, "hi");
+        app.handle_key(key(KeyCode::Enter));
+        app.on_live(LiveEvent::Text("Hel".into()));
+        app.on_live(LiveEvent::Text("lo".into()));
+        app.on_live(LiveEvent::ToolStart("read_file".into()));
+        app.on_live(LiveEvent::ToolArgs("read_file".into(), "{\"path\":".into()));
+        app.on_live(LiveEvent::ToolArgs(
+            "read_file".into(),
+            "\"/tmp/x\"}".into(),
+        ));
+        app.on_live(LiveEvent::ToolResult {
+            name: "read_file".into(),
+            is_error: false,
+            preview: "contents".into(),
+        });
+        app.on_live(LiveEvent::Text(" world".into()));
+        assert_eq!(app.live_rows.len(), 3);
+        // Busy render shows merged text and the completed tool row.
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("Hello"), "live text shown: {text}");
+        assert!(text.contains("✓ read_file"), "tool result row: {text}");
+        assert!(text.contains("contents"), "{text}");
+        app.append_reply("Hello world");
+        assert!(app.live_rows.is_empty(), "final reply replaces live rows");
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("┊ Hello world"), "{text}");
     }
 
     #[test]

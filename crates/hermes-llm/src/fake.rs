@@ -271,6 +271,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_observed_default_replays_in_order() {
+        use crate::types::EventObserver;
+        use std::sync::Mutex as StdMutex;
+        struct Recorder(StdMutex<Vec<NormalizedEvent>>);
+        impl EventObserver for Recorder {
+            fn on_event(&self, event: &NormalizedEvent) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+        let events = vec![
+            NormalizedEvent::TextDelta("Hel".into()),
+            NormalizedEvent::TextDelta("lo".into()),
+            NormalizedEvent::ToolCallStarted {
+                id: "c1".into(),
+                name: "echo".into(),
+            },
+            NormalizedEvent::Finish {
+                reason: Some("tool_calls".into()),
+            },
+        ];
+        let fake = FakeTransport::from_steps(vec![FakeStep::Stream(events.clone())]);
+        let recorder = Recorder(StdMutex::new(Vec::new()));
+        let got = fake
+            .stream_observed(&req("m"), Some(&recorder))
+            .await
+            .unwrap();
+        assert_eq!(got, events, "collected sequence unchanged");
+        assert_eq!(
+            recorder.0.lock().unwrap().as_slice(),
+            events.as_slice(),
+            "observer saw the same events in order"
+        );
+    }
+
+    #[tokio::test]
     async fn empty_queue_errors_and_still_records() {
         let fake = FakeTransport::new();
         let err = fake.complete(&req("m")).await.unwrap_err();

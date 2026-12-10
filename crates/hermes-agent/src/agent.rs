@@ -146,6 +146,71 @@ impl AgentConfig {
     }
 }
 
+/// Live turn observer: receives text fragments, tool-call starts
+/// and argument fragments, and tool results as the turn produces
+/// them (UI streaming rows). Observation is additive only — it
+/// never affects the turn outcome. Fragment text comes from the
+/// transport's `stream_observed` when the transport reads the wire
+/// incrementally, otherwise it replays in a burst when the model
+/// call completes; tool results are always emitted at dispatch.
+pub trait TurnObserver: Send + Sync {
+    /// One assistant text fragment (may arrive per-token).
+    fn on_text_delta(&self, fragment: &str);
+    /// A tool call's name became known.
+    fn on_tool_call_start(&self, name: &str);
+    /// One raw argument fragment for the named call.
+    fn on_tool_call_args(&self, name: &str, fragment: &str);
+    /// One finished tool execution (`preview` is short, single-run).
+    fn on_tool_result(&self, name: &str, is_error: bool, preview: &str);
+}
+
+/// Transport-side adapter: forwards live stream events to the
+/// turn observer, tracking call ids to names for arg fragments.
+struct ObserverAdapter {
+    observer: Arc<dyn TurnObserver>,
+    names: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+}
+
+impl hermes_llm::EventObserver for ObserverAdapter {
+    fn on_event(&self, event: &NormalizedEvent) {
+        forward_event(self.observer.as_ref(), &self.names, event);
+    }
+}
+
+/// Forward one normalized event to an observer, tracking call ids
+/// to names for argument fragments.
+fn forward_event(
+    observer: &dyn TurnObserver,
+    names: &std::sync::Mutex<std::collections::HashMap<String, String>>,
+    event: &NormalizedEvent,
+) {
+    match event {
+        NormalizedEvent::TextDelta(text) => observer.on_text_delta(text),
+        NormalizedEvent::ToolCallStarted { id, name } => {
+            names
+                .lock()
+                .expect("tool names lock")
+                .insert(id.clone(), name.clone());
+            observer.on_tool_call_start(name);
+        }
+        NormalizedEvent::ToolCallArgsDelta { id, fragment } => {
+            let name = names
+                .lock()
+                .expect("tool names lock")
+                .get(id)
+                .cloned()
+                .unwrap_or_default();
+            observer.on_tool_call_args(&name, fragment);
+        }
+        NormalizedEvent::Finish { .. } => {}
+    }
+}
+
+/// Short single-line preview for observer tool results.
+fn preview_text(text: &str) -> String {
+    text.chars().take(160).collect()
+}
+
 /// Conversation agent: one turn loop over frozen transport/session/tool ports.
 pub struct Agent {
     transport: Arc<dyn Transport>,
@@ -156,6 +221,7 @@ pub struct Agent {
     config: AgentConfig,
     stop_gate: Option<Arc<dyn StopGate>>,
     partial_transport: Option<Arc<dyn PartialStreamTransport>>,
+    observer: Option<Arc<dyn TurnObserver>>,
 }
 
 impl Agent {
@@ -176,6 +242,7 @@ impl Agent {
             config,
             stop_gate: None,
             partial_transport: None,
+            observer: None,
         }
     }
 
@@ -208,6 +275,39 @@ impl Agent {
     pub fn with_partial_transport(mut self, transport: Arc<dyn PartialStreamTransport>) -> Self {
         self.partial_transport = Some(transport);
         self
+    }
+
+    /// Builder: install a live turn observer (streaming text/tool
+    /// rows for UIs). Purely additive; see [`TurnObserver`].
+    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Replay collected events / a completed response to the
+    /// observer in order (burst paths: partial transport, the
+    /// non-streaming `complete` call and its stream fallback).
+    fn emit_response(&self, response: &NormalizedResponse) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        if !response.text.is_empty() {
+            observer.on_text_delta(&response.text);
+        }
+        for call in &response.tool_calls {
+            observer.on_tool_call_start(&call.name);
+            observer.on_tool_call_args(&call.name, &call.arguments.to_string());
+        }
+    }
+
+    fn replay_events(&self, events: &[NormalizedEvent]) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let names = std::sync::Mutex::new(std::collections::HashMap::new());
+        for event in events {
+            forward_event(observer.as_ref(), &names, event);
+        }
     }
 
     /// Clone of this agent's cancellation token.
@@ -684,7 +784,7 @@ impl Agent {
             let mut tool_records: Vec<MessageRecord> =
                 Vec::with_capacity(response.tool_calls.len());
             for call in &response.tool_calls {
-                let content = match self
+                let (content, is_error) = match self
                     .tools
                     .dispatch(ToolCall {
                         name: call.name.clone(),
@@ -692,9 +792,18 @@ impl Agent {
                     })
                     .await
                 {
-                    Ok(value) => value_to_content(&value),
-                    Err(err) => err.to_string(),
+                    Ok(value) => {
+                        let is_error = value
+                            .get("is_error")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        (value_to_content(&value), is_error)
+                    }
+                    Err(err) => (err.to_string(), true),
                 };
+                if let Some(observer) = &self.observer {
+                    observer.on_tool_result(&call.name, is_error, &preview_text(&content));
+                }
                 tool_records.push(MessageRecord {
                     role: "tool".to_owned(),
                     content: Some(content.clone()),
@@ -752,11 +861,15 @@ impl Agent {
         if self.config.stream {
             if let Some(partial_transport) = &self.partial_transport {
                 return match partial_transport.stream_partial(req).await {
-                    Ok(events) => ModelOutcome::Ok {
-                        response: accumulate_events(events),
-                        was_stream: true,
-                    },
+                    Ok(events) => {
+                        self.replay_events(&events);
+                        ModelOutcome::Ok {
+                            response: accumulate_events(events),
+                            was_stream: true,
+                        }
+                    }
                     Err(failure) => {
+                        self.replay_events(&failure.partial_events);
                         let partial_text = accumulate_events(failure.partial_events).text;
                         ModelOutcome::Failed {
                             error: failure.error,
@@ -769,16 +882,26 @@ impl Agent {
                     }
                 };
             }
-            match self.transport.stream(req).await {
+            let adapter = self.observer.clone().map(|observer| ObserverAdapter {
+                observer,
+                names: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            });
+            let observed: Option<&dyn hermes_llm::EventObserver> = adapter
+                .as_ref()
+                .map(|a| a as &dyn hermes_llm::EventObserver);
+            match self.transport.stream_observed(req, observed).await {
                 Ok(events) => ModelOutcome::Ok {
                     response: accumulate_events(events),
                     was_stream: true,
                 },
                 Err(stream_err) => match self.transport.complete(req).await {
-                    Ok(response) => ModelOutcome::Ok {
-                        response,
-                        was_stream: false,
-                    },
+                    Ok(response) => {
+                        self.emit_response(&response);
+                        ModelOutcome::Ok {
+                            response,
+                            was_stream: false,
+                        }
+                    }
                     Err(_) => ModelOutcome::Failed {
                         error: stream_err,
                         partial_text: None,
@@ -787,10 +910,13 @@ impl Agent {
             }
         } else {
             match self.transport.complete(req).await {
-                Ok(response) => ModelOutcome::Ok {
-                    response,
-                    was_stream: false,
-                },
+                Ok(response) => {
+                    self.emit_response(&response);
+                    ModelOutcome::Ok {
+                        response,
+                        was_stream: false,
+                    }
+                }
                 Err(error) => ModelOutcome::Failed {
                     error,
                     partial_text: None,

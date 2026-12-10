@@ -46,6 +46,6 @@ pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport};
 pub use fake::{FakeStep, FakeTransport};
 pub use sse::{SseAccumulator, normalize_finish_reason};
 pub use types::{
-    NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport, TransportError,
-    TransportResult,
+    EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
+    TransportError, TransportResult,
 };

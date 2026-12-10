@@ -766,17 +766,28 @@ async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, Stri
         make_transport(&ctx.model, &ctx.profile_home)?,
         cli_tool_registry()?,
         AgentConfig::new(ctx.model.clone()),
+        None,
     )
     .await
 }
 
 /// One turn plus the rough token estimate of the stored session
 /// transcript afterwards (the TUI status bar's `ctx` segment).
+/// `observer`, when set, receives live text/tool fragments.
 async fn run_one_turn_with_usage(
     ctx: &ChatContext,
     user_text: &str,
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
 ) -> Result<(String, Option<usize>), String> {
-    let reply = run_one_turn(ctx, user_text).await?;
+    let reply = run_turn_with(
+        ctx,
+        user_text,
+        make_transport(&ctx.model, &ctx.profile_home)?,
+        cli_tool_registry()?,
+        AgentConfig::new(ctx.model.clone()),
+        observer,
+    )
+    .await?;
     let session_id = SessionId::new(ctx.session_id.clone());
     let used = ctx
         .store
@@ -795,10 +806,14 @@ async fn run_turn_with(
     transport: Arc<dyn Transport>,
     registry: Arc<HermesToolRegistry>,
     agent_cfg: AgentConfig,
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
 ) -> Result<String, String> {
     let session_id = SessionId::new(ctx.session_id.clone());
     seed_system_once(ctx, &session_id).await?;
-    let agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
+    let mut agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
+    if let Some(observer) = observer {
+        agent = agent.with_observer(observer);
+    }
     let result = agent
         .run_conversation(&session_id, user_text)
         .await
@@ -1132,7 +1147,7 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     opts.apply_to_agent_config(&mut agent_cfg, &providers);
     let model_name = agent_cfg.model.clone();
 
-    let outcome = run_turn_with(&ctx, &prompt, transport, registry.clone(), agent_cfg).await;
+    let outcome = run_turn_with(&ctx, &prompt, transport, registry.clone(), agent_cfg, None).await;
     let (completed, exit) = match &outcome {
         Ok(text) => {
             println!("{text}");
