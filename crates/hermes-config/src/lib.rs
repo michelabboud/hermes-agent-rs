@@ -17,20 +17,23 @@
 //! - **Last-good fallback**: [`ConfigCache`] keeps the last successfully
 //!   merged+expanded value; a failed reload keeps serving it and reports
 //!   the error instead of silently dropping user overrides.
-//! - **Migration stub**: the `_config_version` field is read and checked
-//!   ([`read_config_version`], [`check_migration_supported`]), but the
-//!   v12..57 migration ladder is NOT implemented in Wave 0. The
-//!   [`ConfigMigration`] trait is the seam Wave 2-E will fill.
+//! - **Migration ladder (Wave 2-E)**: [`migrations::run_migrations`] applies
+//!   ordered [`ConfigMigration`] steps to a clone, effects queued and run only
+//!   after every step succeeds, and [`migrations::migrate_config_file`] writes
+//!   back once (atomic tempfile rewrite + `.bak-v<N>` backup). See the
+//!   `migrations` module for the honest v12..57 coverage subset.
 //!
 //! [`InMemoryConfigStore`] is the Wave 0 implementation: layers live in
-//! memory and have no file-residency semantics beyond this trait's docs.
-//! File backends (with stamp/mtime signatures like Python's
-//! `file_cache_version`) plug in behind the same trait in Wave 2-E.
+//! memory. [`file_backend::FileConfigStore`] (Wave 2-E) loads layered YAML
+//! files behind the same trait; wrap it in [`ConfigCache`] for signature
+//! reload with last-good fallback.
 //!
 //! The `.env` helper ([`parse_dotenv_layer`]) uses `dotenvy` primitives
-//! only. Python uses a custom ordered parser because `dotenvy` semantics
-//! differ from `python-dotenv`; the ordered parser is Wave 2-E work, so
-//! treat this helper's parsing as provisional.
+//! only and feeds [`FileConfigStore`]'s lookup layering (dotenv map
+//! first, base lookup fallback). Python uses a custom ordered parser
+//! because `dotenvy` semantics differ from `python-dotenv`; that ordered
+//! parser remains future work, so treat this helper's parsing as
+//! provisional.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -38,7 +41,15 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::{Map, Value};
 
+pub mod file_backend;
+pub mod migrations;
+
+pub use file_backend::FileConfigStore;
 pub use hermes_yaml::YamlError;
+pub use migrations::{
+    MigrateFileOutcome, MigrationEffect, MigrationOptions, MigrationReport,
+    default_migration_steps, migrate_config_file, run_migrations,
+};
 
 /// Current config schema stamp (Python `_config_version: 57`).
 pub const CURRENT_CONFIG_VERSION: u32 = 57;
@@ -65,6 +76,12 @@ pub enum ConfigError {
 
     #[error("config migration from version {found} to {current} is not implemented in Wave 0")]
     MigrationNotImplemented { found: u32, current: u32 },
+
+    #[error("config migration to version {version} failed: {message}")]
+    MigrationFailed { version: u32, message: String },
+
+    #[error("I/O error on {path}: {message}")]
+    Io { path: String, message: String },
 
     #[error("dotenv parse error on line {line}: {message}")]
     Dotenv { line: usize, message: String },
@@ -595,42 +612,46 @@ pub fn read_config_version(value: &Value) -> Result<u32, ConfigError> {
     }
 }
 
-/// Wave 0 migration gate. Only the current stamp passes:
-/// - `< MIN_SUPPORTED_CONFIG_VERSION` (and non-zero): unsupported floor.
-/// - `1..CURRENT` in range, or `0` (unversioned): the v12..57 ladder is
-///   not implemented yet — [`ConfigError::MigrationNotImplemented`].
-/// - `> CURRENT`: newer than this build understands.
+/// Migration gate (Wave 2-E). The returned stamp is migratable:
+/// - `MIN_SUPPORTED_CONFIG_VERSION..=CURRENT`: run the ladder.
+/// - `0` (unversioned: stamp missing or null — Wave 0 reads both as `0`):
+///   legacy-key steps only, then stamped current. Deviation from Python:
+///   an explicit `_config_version: 0` is floor-refused there; here it reads
+///   as unversioned, as in Wave 0.
+/// - Below the floor (non-zero) or above `CURRENT`: unsupported — callers
+///   must not write the file back.
 pub fn check_migration_supported(value: &Value) -> Result<u32, ConfigError> {
     let found = read_config_version(value)?;
-    if found == CURRENT_CONFIG_VERSION {
-        return Ok(found);
-    }
-    if found > CURRENT_CONFIG_VERSION {
+    if found > CURRENT_CONFIG_VERSION || (found != 0 && found < MIN_SUPPORTED_CONFIG_VERSION) {
         return Err(ConfigError::UnsupportedVersion {
             found,
             min: MIN_SUPPORTED_CONFIG_VERSION,
             current: CURRENT_CONFIG_VERSION,
         });
     }
-    if found != 0 && found < MIN_SUPPORTED_CONFIG_VERSION {
-        return Err(ConfigError::UnsupportedVersion {
-            found,
-            min: MIN_SUPPORTED_CONFIG_VERSION,
-            current: CURRENT_CONFIG_VERSION,
-        });
-    }
-    Err(ConfigError::MigrationNotImplemented {
-        found,
-        current: CURRENT_CONFIG_VERSION,
-    })
+    Ok(found)
 }
 
-/// One step of the config migration ladder. Wave 0 defines the trait
-/// only; no implementations exist yet (Wave 2-E owns v12..57).
+/// One step of the config migration ladder. Steps transform a private
+/// clone; the runner ([`migrations::run_migrations`]) only keeps a step's
+/// changes when it returns `Ok`, and queues its effects via
+/// [`apply_with_effects`](ConfigMigration::apply_with_effects) for the
+/// caller to run after every step has succeeded (effects-before-commit).
 pub trait ConfigMigration: Send + Sync {
     fn source_version(&self) -> u32;
     fn target_version(&self) -> u32;
     fn apply(&self, config: &mut Value) -> Result<(), ConfigError>;
+
+    /// Apply, optionally queueing deferred effects (file/env side effects
+    /// the caller runs once, in order, after all steps succeed). The
+    /// default delegates to [`apply`](ConfigMigration::apply).
+    fn apply_with_effects(
+        &self,
+        config: &mut Value,
+        _effects: &mut Vec<migrations::MigrationEffect>,
+    ) -> Result<(), ConfigError> {
+        self.apply(config)
+    }
 }
 
 // ---- dotenv layer -----------------------------------------------------------
@@ -873,14 +894,12 @@ mod tests {
             check_migration_supported(&json!({"_config_version": 58})),
             Err(ConfigError::UnsupportedVersion { found: 58, .. })
         ));
-        assert!(matches!(
-            check_migration_supported(&json!({"_config_version": 30})),
-            Err(ConfigError::MigrationNotImplemented { found: 30, .. })
-        ));
-        assert!(matches!(
-            check_migration_supported(&json!({})),
-            Err(ConfigError::MigrationNotImplemented { found: 0, .. })
-        ));
+        // Wave 2-E: in-range stamps and unversioned docs are migratable.
+        assert_eq!(
+            check_migration_supported(&json!({"_config_version": 30})).unwrap(),
+            30
+        );
+        assert_eq!(check_migration_supported(&json!({})).unwrap(), 0);
     }
 
     #[test]

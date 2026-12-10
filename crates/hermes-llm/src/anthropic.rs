@@ -1,0 +1,1952 @@
+//! Anthropic Messages wire transport over `reqwest`.
+//!
+//! Wire semantics ported from Python `agent/transports/anthropic.py` +
+//! `agent/anthropic_adapter.py` (`build_anthropic_kwargs`) +
+//! `agent/anthropic_message_convert.py` (`convert_messages_to_anthropic`,
+//! `convert_tools_to_anthropic`), trimmed to what the frozen
+//! [`NormalizedRequest`](crate::NormalizedRequest) contract can express:
+//!
+//! - Request body is `{model, messages[, system][, tools], max_tokens[, stream]}`;
+//!   `system` is extracted from system-role messages (last one wins, as in
+//!   Python), `tools` is omitted when the converted list is empty, and
+//!   `stream: true` is sent only by `stream()`.
+//! - Auth is the plain API-key shape: `x-api-key` plus
+//!   `anthropic-version: 2023-06-01` (the header pair Python's model
+//!   metadata fetch sends verbatim). OAuth/Bearer routing, betas, and
+//!   prompt-cache markers stay with the agent layer; the frozen request
+//!   carries no fields for them.
+//! - `max_tokens` is required by the Messages API. The frozen request
+//!   has no such field, so it comes from config and otherwise resolves
+//!   through Python's per-model output ceiling table (longest substring
+//!   match, dots normalized to hyphens).
+//! - Message conversion follows Python's structure: assistant turns
+//!   become content blocks (text, preserved thinking, `tool_use`),
+//!   tool-role messages become merged `tool_result` user blocks,
+//!   orphaned tool blocks are stripped, consecutive same-role messages
+//!   merge, and a leading user turn is guaranteed. Blank text blocks
+//!   are dropped (with Python's placeholder fallbacks) because the API
+//!   400s on them. Signed thinking blocks replay verbatim; unsigned
+//!   thinking is preserved as-is (Python's route-based signature policy
+//!   needs endpoint knowledge the frozen contract does not carry).
+//! - When the request declares no tools, tool history is rewritten as
+//!   assistant text first (Python `tool_history_for_request`): the API
+//!   hard-400s on `tool_use`/`tool_result` blocks in a tools-free call.
+//! - Non-streaming answers parse `content[]` blocks: text blocks join
+//!   with `\n` (Python `normalize_response`), `tool_use` blocks become
+//!   tool calls with the already-parsed `input` object as arguments,
+//!   thinking blocks carry no frozen field and are skipped, and
+//!   `stop_reason` folds through Python's map (unknown -> `stop`).
+//!   Empty content is valid only for `end_turn`/`refusal` (Python
+//!   `validate_response`); anything else is `InvalidResponse`.
+//! - Streaming parses Anthropic SSE events by hand
+//!   (`content_block_start` announces `tool_use`, `input_json_delta`
+//!   streams arguments, `text_delta` streams text, `message_delta`
+//!   carries the stop reason, `message_stop` terminates), mirroring
+//!   the Python `_call_anthropic` fold into the frozen event vocabulary.
+//!   Thinking deltas have no frozen event and are dropped. Image parts
+//!   convert data URLs to base64 blocks; unsupported inline subtypes
+//!   become the same text placeholder Python emits (this port has no
+//!   SVG rasterizer, so SVGs take the placeholder too).
+
+use std::collections::{HashMap, HashSet};
+
+use futures::StreamExt;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Map, Value, json};
+
+use crate::sse::parse_arguments;
+use crate::types::{
+    NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport, TransportError,
+};
+
+/// Anthropic API version header value (Python model-metadata fetch uses
+/// this exact pair: `x-api-key` + `anthropic-version: 2023-06-01`).
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+const EMPTY_TEXT_PLACEHOLDER: &str = "(empty)";
+const EMPTY_USER_PLACEHOLDER: &str = "(empty message)";
+const EMPTY_SCHEMA_TYPE: &str = "object";
+
+/// Configuration for [`AnthropicTransport`].
+///
+/// `Debug` is hand-written so the API key can never leak through logs.
+#[derive(Clone)]
+pub struct AnthropicConfig {
+    /// API root, with or without trailing slash, e.g.
+    /// `https://api.anthropic.com/v1`. A value already ending in
+    /// `/messages` is used as the endpoint verbatim.
+    pub base_url: String,
+    /// Plain API key sent as `x-api-key`, when the endpoint needs one.
+    pub api_key: Option<SecretString>,
+    /// Model used when a request's model is empty.
+    pub default_model: Option<String>,
+    /// Output-token cap override. `None` resolves the model's native
+    /// ceiling through the Python output-limit table.
+    pub max_tokens: Option<u32>,
+}
+
+impl std::fmt::Debug for AnthropicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("default_model", &self.default_model)
+            .field("max_tokens", &self.max_tokens)
+            .finish()
+    }
+}
+
+impl AnthropicConfig {
+    /// Config with an explicit base URL and optional key/default model.
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: Option<SecretString>,
+        default_model: Option<String>,
+    ) -> Self {
+        AnthropicConfig {
+            base_url: base_url.into(),
+            api_key,
+            default_model,
+            max_tokens: None,
+        }
+    }
+
+    /// Attach an explicit `max_tokens` override (positive values only,
+    /// mirroring Python `_resolve_positive_anthropic_max_tokens`).
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        if max_tokens > 0 {
+            self.max_tokens = Some(max_tokens);
+        }
+        self
+    }
+
+    /// Messages endpoint URL for this config.
+    pub fn endpoint(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/messages") {
+            base.to_string()
+        } else {
+            format!("{base}/messages")
+        }
+    }
+}
+
+/// `Transport` for Anthropic Messages endpoints.
+pub struct AnthropicTransport {
+    client: reqwest::Client,
+    config: AnthropicConfig,
+}
+
+impl std::fmt::Debug for AnthropicTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicTransport")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnthropicTransport {
+    /// Build with a default `reqwest` client (rustls).
+    pub fn new(config: AnthropicConfig) -> Self {
+        AnthropicTransport {
+            client: reqwest::Client::new(),
+            config,
+        }
+    }
+
+    /// Build with a caller-provided client (timeouts, proxies).
+    pub fn with_client(config: AnthropicConfig, client: reqwest::Client) -> Self {
+        AnthropicTransport { client, config }
+    }
+
+    /// Borrow the config (key stays redacted in its `Debug`).
+    pub fn config(&self) -> &AnthropicConfig {
+        &self.config
+    }
+
+    fn resolve_model(&self, req: &NormalizedRequest) -> Result<String, TransportError> {
+        if !req.model.trim().is_empty() {
+            return Ok(req.model.clone());
+        }
+        match self
+            .config
+            .default_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+        {
+            Some(model) => Ok(model.to_string()),
+            None => Err(TransportError::InvalidResponse(
+                "empty model and no configured default_model".into(),
+            )),
+        }
+    }
+
+    fn build_body(&self, req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
+        let model = normalize_model_name(&self.resolve_model(req)?);
+        let max_tokens = self
+            .config
+            .max_tokens
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| anthropic_max_output(&model));
+        let (system, messages) = convert_messages(&req.messages, req.tools.is_empty());
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+        });
+        if let Some(system) = system {
+            body["system"] = system;
+        }
+        let tools = convert_tools(&req.tools);
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+        }
+        if stream {
+            body["stream"] = json!(true);
+        }
+        Ok(body)
+    }
+
+    fn post(&self, body: Value) -> reqwest::RequestBuilder {
+        let mut request = self
+            .client
+            .post(self.config.endpoint())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body);
+        if let Some(key) = &self.config.api_key {
+            request = request.header("x-api-key", key.expose_secret());
+        }
+        request
+    }
+}
+
+/// Python `normalize_model_name` (preserve_dots = false): strip an
+/// `anthropic/` prefix, then convert dots to hyphens for Claude models
+/// only. Bedrock ids keep their namespace dots; non-Anthropic names
+/// keep dots as part of their canonical form.
+fn normalize_model_name(model: &str) -> String {
+    let stripped = match model.to_lowercase().strip_prefix("anthropic/") {
+        Some(rest) => model[model.len() - rest.len()..].to_string(),
+        None => model.to_string(),
+    };
+    const BEDROCK_PREFIXES: [&str; 11] = [
+        "global.", "us.", "eu.", "apac.", "ap.", "au.", "jp.", "ca.", "sa.", "me.", "af.",
+    ];
+    let lower = stripped.to_lowercase();
+    let is_bedrock =
+        BEDROCK_PREFIXES.iter().any(|p| lower.starts_with(p)) || lower.starts_with("anthropic.");
+    if !is_bedrock && (lower.starts_with("claude-") || lower.starts_with("anthropic/")) {
+        stripped.replace('.', "-")
+    } else {
+        stripped
+    }
+}
+
+/// Python `_ANTHROPIC_OUTPUT_LIMITS` (longest substring match wins).
+const OUTPUT_LIMITS: [(&str, u32); 18] = [
+    ("claude-fable", 128_000),
+    ("claude-sonnet-5", 128_000),
+    ("claude-opus-4-8", 128_000),
+    ("claude-opus-4-7", 128_000),
+    ("claude-opus-4-6", 128_000),
+    ("claude-sonnet-4-6", 64_000),
+    ("claude-opus-4-5", 64_000),
+    ("claude-sonnet-4-5", 64_000),
+    ("claude-haiku-4-5", 64_000),
+    ("claude-opus-4", 32_000),
+    ("claude-sonnet-4", 64_000),
+    ("claude-3-7-sonnet", 128_000),
+    ("claude-3-5-sonnet", 8_192),
+    ("claude-3-5-haiku", 8_192),
+    ("claude-3-opus", 4_096),
+    ("claude-3-sonnet", 4_096),
+    ("minimax", 131_072),
+    ("qwen3", 65_536),
+];
+
+/// Output ceiling for a model id (default 128_000, as in Python).
+fn anthropic_max_output(model: &str) -> u32 {
+    let normalized = model.to_lowercase().replace('.', "-");
+    OUTPUT_LIMITS
+        .iter()
+        .filter(|(key, _)| normalized.contains(key))
+        .max_by_key(|(key, _)| key.len())
+        .map_or(128_000, |(_, limit)| *limit)
+}
+
+/// Python `_sanitize_tool_id`: ids must match `[a-zA-Z0-9_-]`; anything
+/// else becomes `_`, and an empty result becomes `tool_0`.
+fn sanitize_tool_id(tool_id: &str) -> String {
+    let cleaned: String = tool_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "tool_0".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Python `_parse_tool_args`: JSON-decode a tool-call arguments string;
+/// non-strings pass through, bad JSON becomes `{}`.
+fn parse_tool_args(raw: &Value) -> Value {
+    match raw {
+        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+        Value::Null => json!({}),
+        other => other.clone(),
+    }
+}
+
+/// Visible text of a stored tool message (Python `tool_history_as_text`
+/// `_text_of` subset: strings as-is, lists flattened, else JSON).
+fn text_of(content: &Value) -> String {
+    match content {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(_) => crate::sse::flatten_text(content),
+        other => other.to_string(),
+    }
+}
+
+/// Python `tool_history_for_request`: with no tools declared, tool
+/// calls and tool results are rewritten as assistant text.
+fn tool_history_as_text(messages: &[Value]) -> Vec<Value> {
+    let has_tool_history = messages.iter().any(|m| {
+        m.get("role").and_then(Value::as_str) == Some("tool")
+            || m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+    });
+    if !has_tool_history {
+        return messages.to_vec();
+    }
+    messages
+        .iter()
+        .map(|m| {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "tool" {
+                let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                return json!({
+                    "role": "assistant",
+                    "content": format!("[Tool result {id}]: {}", text_of(m.get("content").unwrap_or(&Value::Null))),
+                });
+            }
+            if role == "assistant"
+                && let Some(calls) = m.get("tool_calls").and_then(Value::as_array)
+            {
+                let mut text = text_of(m.get("content").unwrap_or(&Value::Null));
+                let lines: Vec<String> = calls
+                    .iter()
+                    .map(|tc| {
+                        let fn_obj = tc.get("function");
+                        let name = fn_obj
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("tool");
+                        let args = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .map(|a| match a {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_default();
+                        format!("  {name}({args})")
+                    })
+                    .collect();
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[Tool calls:\n{}\n]", lines.join("\n")));
+                let mut rewritten = m
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                rewritten.remove("tool_calls");
+                rewritten.insert("content".into(), Value::String(text));
+                return Value::Object(rewritten);
+            }
+            m.clone()
+        })
+        .collect()
+}
+
+/// Recursively collapse nullable unions (`anyOf: [{type: X}, {type: null}]`
+/// -> the non-null branch), mirroring Python `strip_nullable_unions`
+/// with `keep_nullable_hint=False` for the common Pydantic/MCP shape.
+fn strip_nullable_unions(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            let mut collapsed: Option<Map<String, Value>> = None;
+            if let Some(any_of) = map.get("anyOf").and_then(Value::as_array) {
+                let non_null: Vec<&Value> = any_of
+                    .iter()
+                    .filter(|branch| branch.get("type").and_then(Value::as_str) != Some("null"))
+                    .collect();
+                let has_null = any_of.len() > non_null.len();
+                if has_null
+                    && non_null.len() == 1
+                    && let Some(branch) = non_null[0].as_object()
+                {
+                    collapsed = Some(branch.clone());
+                }
+            }
+            let has_collapsed = collapsed.is_some();
+            if let Some(branch) = &collapsed {
+                for (k, v) in branch {
+                    out.insert(k.clone(), strip_nullable_unions(v));
+                }
+            }
+            for (k, v) in map {
+                if k == "anyOf" {
+                    if !has_collapsed {
+                        out.insert(k.clone(), strip_nullable_unions(v));
+                    }
+                    continue;
+                }
+                out.insert(k.clone(), strip_nullable_unions(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_nullable_unions).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Python `_normalize_tool_input_schema`: collapse nullable unions,
+/// drop top-level `oneOf`/`allOf`/`anyOf` (rejected with a generic
+/// 400), and guarantee object schemas carry a `properties` dict.
+fn normalize_input_schema(schema: &Value) -> Value {
+    let normalized = strip_nullable_unions(schema);
+    let Some(mut map) = normalized.as_object().cloned() else {
+        return json!({"type": EMPTY_SCHEMA_TYPE, "properties": {}});
+    };
+    let banned = ["oneOf", "allOf", "anyOf"];
+    if banned.iter().any(|k| map.contains_key(*k)) {
+        for k in banned {
+            map.remove(k);
+        }
+        map.entry("type".to_string())
+            .or_insert_with(|| Value::String(EMPTY_SCHEMA_TYPE.to_string()));
+    }
+    if map.get("type").and_then(Value::as_str) == Some(EMPTY_SCHEMA_TYPE)
+        && !map.get("properties").is_some_and(Value::is_object)
+    {
+        map.insert("properties".to_string(), json!({}));
+    }
+    Value::Object(map)
+}
+
+/// Python `convert_tools_to_anthropic`: OpenAI tool schemas ->
+/// `{name, description, input_schema}`; duplicate names are dropped
+/// (first wins, Anthropic hard-400s on them); `cache_control` on the
+/// OpenAI tool dict is forwarded.
+fn convert_tools(tools: &[Value]) -> Vec<Value> {
+    let mut result = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for t in tools {
+        let empty = Map::new();
+        let fn_obj = t
+            .get("function")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let name = fn_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !name.is_empty() && !seen.insert(name.clone()) {
+            continue;
+        }
+        let description = fn_obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let params = fn_obj.get("parameters").cloned().unwrap_or(Value::Null);
+        let mut tool = json!({
+            "name": name,
+            "description": description,
+            "input_schema": normalize_input_schema(&params),
+        });
+        if let Some(cc) = t.get("cache_control").filter(|v| v.is_object()) {
+            tool["cache_control"] = cc.clone();
+        }
+        result.push(tool);
+    }
+    result
+}
+
+fn block_type(block: &Value) -> Option<&str> {
+    block.get("type").and_then(Value::as_str)
+}
+
+fn is_thinking_type(ty: &str) -> bool {
+    ty == "thinking" || ty == "redacted_thinking"
+}
+
+fn is_blank_text_block(block: &Value) -> bool {
+    block_type(block) == Some("text")
+        && !block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn cache_control_of(block: &Value) -> Option<Value> {
+    block
+        .get("cache_control")
+        .filter(|v| v.is_object())
+        .cloned()
+}
+
+fn text_block(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+/// Python `_image_block_from_openai_url` (no rasterizer in this port):
+/// non-data URLs become `url` sources; data URLs become base64 blocks;
+/// unsupported inline subtypes become a text placeholder.
+fn image_block_from_url(url: &str) -> Value {
+    let url = url.trim();
+    if !url.starts_with("data:") {
+        return json!({"type": "image", "source": {"type": "url", "url": url}});
+    }
+    let (header, data) = match url.split_once(',') {
+        Some(pair) => pair,
+        None => return text_block("[image omitted: image/jpeg is not a supported image format]"),
+    };
+    let mime_part = header["data:".len()..]
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let media_type = if mime_part.starts_with("image/") {
+        mime_part.clone()
+    } else {
+        "image/jpeg".to_string()
+    };
+    let media_type = if media_type == "image/jpg" {
+        "image/jpeg".to_string()
+    } else {
+        media_type
+    };
+    const SUPPORTED: [&str; 5] = [
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "image/jpg",
+    ];
+    if !SUPPORTED.contains(&media_type.as_str()) {
+        return text_block(&format!(
+            "[image omitted: {media_type} is not a supported image format]"
+        ));
+    }
+    json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": media_type, "data": data},
+    })
+}
+
+/// Python `_convert_content_part_to_anthropic`: one OpenAI part ->
+/// one Anthropic block. Unknown dict parts pass through (they may
+/// already be Anthropic-native blocks); `cache_control` is carried.
+fn convert_content_part(part: &Value) -> Option<Value> {
+    match part {
+        Value::Null => None,
+        Value::String(s) => Some(text_block(s)),
+        _ => {
+            let ty = block_type(part).unwrap_or("");
+            let mut block = match ty {
+                "input_text" | "text" => {
+                    let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                    let mut b = text_block(text);
+                    if ty == "text"
+                        && let Some(cits) = part.get("citations").filter(|v| v.is_array())
+                        && !cits.as_array().is_some_and(|a| a.is_empty())
+                    {
+                        b["citations"] = cits.clone();
+                    }
+                    b
+                }
+                "image_url" | "input_image" => {
+                    let url = match part.get("image_url") {
+                        Some(Value::Object(m)) => m
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        Some(Value::String(s)) => s.clone(),
+                        _ => part
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    };
+                    image_block_from_url(&url)
+                }
+                _ => part.clone(),
+            };
+            if let Some(cc) = cache_control_of(part)
+                && block.get("cache_control").is_none()
+            {
+                block["cache_control"] = cc;
+            }
+            Some(block)
+        }
+    }
+}
+
+/// Python `_convert_content_to_anthropic`: lists convert part-wise;
+/// non-lists pass through untouched.
+fn convert_content(content: &Value) -> Value {
+    match content {
+        Value::Array(parts) => {
+            Value::Array(parts.iter().filter_map(convert_content_part).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Python `_sanitize_replay_block`: whitelist a stored Anthropic block
+/// so it is valid as request input (output-only SDK fields dropped,
+/// unknown types dropped, blank text dropped).
+fn sanitize_replay_block(block: &Value) -> Option<Value> {
+    let ty = block_type(block)?;
+    let mut out = match ty {
+        "text" => {
+            if is_blank_text_block(block) {
+                return None;
+            }
+            let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+            let mut b = text_block(text);
+            if let Some(cits) = block.get("citations").filter(|v| v.is_array())
+                && !cits.as_array().is_some_and(|a| a.is_empty())
+            {
+                b["citations"] = cits.clone();
+            }
+            b
+        }
+        "thinking" => {
+            let mut b = json!({
+                "type": "thinking",
+                "thinking": block.get("thinking").and_then(Value::as_str).unwrap_or(""),
+            });
+            if let Some(sig) = block.get("signature").and_then(Value::as_str)
+                && !sig.is_empty()
+            {
+                b["signature"] = json!(sig);
+            }
+            b
+        }
+        "redacted_thinking" => {
+            let data = block.get("data").and_then(Value::as_str).unwrap_or("");
+            if data.is_empty() {
+                return None;
+            }
+            json!({"type": "redacted_thinking", "data": data})
+        }
+        "tool_use" => {
+            let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+            let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+            json!({
+                "type": "tool_use",
+                "id": sanitize_tool_id(id),
+                "name": name,
+                "input": input,
+            })
+        }
+        "image" => {
+            let source = block.get("source").filter(|v| v.is_object())?;
+            json!({"type": "image", "source": source.clone()})
+        }
+        _ => return None,
+    };
+    if let Some(cc) = cache_control_of(block) {
+        out["cache_control"] = cc;
+    }
+    Some(out)
+}
+
+/// Apply a `cache_control` marker to the last cacheable (text/tool_use)
+/// block, as Python `_apply_assistant_cache_control_to_last_cacheable_block`.
+fn apply_cache_control_to_last(blocks: &mut [Value], cache_control: Option<&Value>) {
+    let Some(cc) = cache_control.filter(|v| v.is_object()) else {
+        return;
+    };
+    for block in blocks.iter_mut().rev() {
+        if matches!(block_type(block), Some("text" | "tool_use")) {
+            if block.get("cache_control").is_none() {
+                block["cache_control"] = cc.clone();
+            }
+            break;
+        }
+    }
+}
+
+/// Python `_extract_preserved_thinking_blocks` (sanitized): thinking /
+/// redacted_thinking dicts from `reasoning_details`.
+fn preserved_thinking_blocks(message: &Value) -> Vec<Value> {
+    let Some(details) = message.get("reasoning_details").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    details
+        .iter()
+        .filter(|d| {
+            d.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| is_thinking_type(t.trim().to_lowercase().as_str()))
+        })
+        .filter_map(sanitize_replay_block)
+        .collect()
+}
+
+/// Python `_convert_assistant_message` (ordered-sidecar replay,
+/// thinking preservation, text, tool_use, placeholders).
+fn convert_assistant_message(m: &Value) -> Value {
+    // Ordered sidecar: verbatim block list stored by normalize_response
+    // for turns interleaving signed thinking with tool_use. Tool input
+    // is re-sourced from `tool_calls` (the stored, redacted copy).
+    if let Some(ordered) = m
+        .get("anthropic_content_blocks")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        let mut redacted_by_id: HashMap<String, Value> = HashMap::new();
+        if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+            for tc in calls {
+                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                    let args = tc
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!("{}"));
+                    redacted_by_id.insert(sanitize_tool_id(id), parse_tool_args(&args));
+                }
+            }
+        }
+        let mut blocks: Vec<Value> = Vec::new();
+        let mut dropped_blank_text = false;
+        let mut relocated_cc: Option<Value> = None;
+        for b in ordered {
+            match sanitize_replay_block(b) {
+                Some(mut clean) => {
+                    if block_type(&clean) == Some("tool_use")
+                        && let Some(id) = clean.get("id").and_then(Value::as_str)
+                        && let Some(input) = redacted_by_id.get(id)
+                    {
+                        clean["input"] = input.clone();
+                    }
+                    blocks.push(clean);
+                }
+                None => {
+                    if block_type(b) == Some("text") {
+                        dropped_blank_text = true;
+                    }
+                    if relocated_cc.is_none() {
+                        relocated_cc = cache_control_of(b);
+                    }
+                }
+            }
+        }
+        let has_cacheable = blocks
+            .iter()
+            .any(|b| matches!(block_type(b), Some("text" | "tool_use")));
+        if !has_cacheable && (dropped_blank_text || relocated_cc.is_some()) {
+            blocks.push(text_block(EMPTY_TEXT_PLACEHOLDER));
+        }
+        if !blocks.is_empty() {
+            apply_cache_control_to_last(&mut blocks, relocated_cc.as_ref());
+            apply_cache_control_to_last(&mut blocks, m.get("cache_control"));
+            return json!({"role": "assistant", "content": blocks});
+        }
+    }
+
+    let mut blocks: Vec<Value> = preserved_thinking_blocks(m);
+    let mut relocated_cc: Option<Value> = None;
+    match m.get("content").cloned().unwrap_or(Value::Null) {
+        Value::Array(_) => {
+            let converted = convert_content(m.get("content").unwrap_or(&Value::Null));
+            if let Some(parts) = converted.as_array() {
+                for part in parts {
+                    if is_blank_text_block(part) {
+                        if relocated_cc.is_none() {
+                            relocated_cc = cache_control_of(part);
+                        }
+                    } else {
+                        blocks.push(part.clone());
+                    }
+                }
+            }
+        }
+        Value::String(s) if !s.trim().is_empty() => {
+            blocks.push(text_block(&s));
+        }
+        _ => {}
+    }
+    if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+        for tc in calls {
+            if tc.is_null() || !tc.is_object() {
+                continue;
+            }
+            let fn_obj = tc.get("function");
+            let name = fn_obj
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = fn_obj
+                .and_then(|f| f.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!("{}"));
+            let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+            blocks.push(json!({
+                "type": "tool_use",
+                "id": sanitize_tool_id(id),
+                "name": name,
+                "input": parse_tool_args(&args),
+            }));
+        }
+    }
+    // Unsigned reasoning_content replay (Kimi-family rule): prepend a
+    // thinking block when no thinking block is already present.
+    let has_thinking = blocks
+        .iter()
+        .any(|b| block_type(b).is_some_and(is_thinking_type));
+    if !has_thinking && let Some(rc) = m.get("reasoning_content").and_then(Value::as_str) {
+        blocks.insert(0, json!({"type": "thinking", "thinking": rc}));
+    }
+    if blocks.is_empty() {
+        blocks.push(text_block(EMPTY_TEXT_PLACEHOLDER));
+    }
+    apply_cache_control_to_last(&mut blocks, relocated_cc.as_ref());
+    apply_cache_control_to_last(&mut blocks, m.get("cache_control"));
+    json!({"role": "assistant", "content": blocks})
+}
+
+/// Python `_tool_result_content` (string/list subset): multimodal
+/// lists keep text+image blocks; anything else stringifies.
+fn tool_result_content(m: &Value) -> Value {
+    let content = m.get("content").cloned().unwrap_or(Value::Null);
+    if let Value::Array(parts) = &content {
+        let converted = convert_content(&content);
+        let blocks: Vec<Value> = converted
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|b| match block_type(b) {
+                        Some("text")
+                            if b.get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty()) =>
+                        {
+                            Some(text_block(b.get("text").and_then(Value::as_str).unwrap()))
+                        }
+                        Some("image") if b.get("source").is_some_and(Value::is_object) => {
+                            Some(json!({"type": "image", "source": b["source"].clone()}))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if blocks.iter().any(|b| block_type(b) == Some("image")) && !blocks.is_empty() {
+            return Value::Array(blocks);
+        }
+        let _ = parts;
+    }
+    match &content {
+        Value::String(s) if !s.is_empty() => Value::String(s.clone()),
+        Value::Null => Value::String("(no output)".to_string()),
+        other => {
+            let rendered = match other {
+                Value::String(s) => s.clone(),
+                v => v.to_string(),
+            };
+            if rendered.is_empty() {
+                Value::String("(no output)".to_string())
+            } else {
+                Value::String(rendered)
+            }
+        }
+    }
+}
+
+/// Python `_convert_tool_message_to_result`: append a tool_result,
+/// merging into a trailing tool_result user message.
+fn convert_tool_message(result: &mut Vec<Value>, m: &Value) {
+    let tool_call_id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+    let mut tool_result = json!({
+        "type": "tool_result",
+        "tool_use_id": sanitize_tool_id(tool_call_id),
+        "content": tool_result_content(m),
+    });
+    if let Some(cc) = cache_control_of(m) {
+        tool_result["cache_control"] = cc;
+    }
+    if let Some(last) = result.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
+        && !content.is_empty()
+        && block_type(&content[0]) == Some("tool_result")
+    {
+        content.push(tool_result);
+        return;
+    }
+    result.push(json!({"role": "user", "content": [tool_result]}));
+}
+
+/// Python `_convert_user_message`.
+fn convert_user_message(content: &Value) -> Value {
+    let converted = match content {
+        Value::Array(_) => {
+            let blocks = convert_content(content);
+            let kept: Vec<Value> = blocks
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|b| !is_blank_text_block(b))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if kept.is_empty() {
+                json!([text_block(EMPTY_USER_PLACEHOLDER)])
+            } else {
+                Value::Array(kept)
+            }
+        }
+        Value::String(s) if s.trim().is_empty() => {
+            Value::String(EMPTY_USER_PLACEHOLDER.to_string())
+        }
+        Value::Null => Value::String(EMPTY_USER_PLACEHOLDER.to_string()),
+        other => other.clone(),
+    };
+    json!({"role": "user", "content": converted})
+}
+
+/// Python `_convert_system_content`: strings pass through; lists join
+/// text parts with `\n` unless a cache marker forces block form.
+fn convert_system_content(content: &Value) -> Value {
+    match content {
+        Value::Array(parts) => {
+            let has_cache = parts
+                .iter()
+                .any(|p| p.get("cache_control").is_some_and(Value::is_object));
+            if !has_cache {
+                let joined = parts
+                    .iter()
+                    .filter(|p| block_type(p) == Some("text"))
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Value::String(joined);
+            }
+            Value::Array(
+                parts
+                    .iter()
+                    .filter(|p| p.is_object())
+                    .map(|p| {
+                        if is_blank_text_block(p) && p.get("text").is_some_and(Value::is_string) {
+                            let mut fixed = p.clone();
+                            fixed["text"] = json!(EMPTY_TEXT_PLACEHOLDER);
+                            fixed
+                        } else {
+                            p.clone()
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+fn block_ids<'a>(blocks: &'a [Value], btype: &str, key: &str) -> HashSet<&'a str> {
+    blocks
+        .iter()
+        .filter(|b| block_type(b) == Some(btype))
+        .filter_map(|b| b.get(key).and_then(Value::as_str))
+        .collect()
+}
+
+/// Python `_strip_orphaned_tool_blocks`: drop `tool_use` blocks with
+/// no adjacent `tool_result` and vice versa (the API requires the
+/// result in the immediately following user message).
+fn strip_orphaned_tool_blocks(result: &mut [Value]) {
+    let mut i = 0;
+    while i < result.len() {
+        let is_assistant_blocks = result[i].get("role").and_then(Value::as_str)
+            == Some("assistant")
+            && result[i].get("content").is_some_and(Value::is_array);
+        if is_assistant_blocks {
+            let tool_use_ids: HashSet<String> = {
+                let blocks = result[i]["content"].as_array().cloned().unwrap_or_default();
+                block_ids(&blocks, "tool_use", "id")
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            };
+            if !tool_use_ids.is_empty() {
+                let mut adjacent: HashSet<String> = HashSet::new();
+                if let Some(next) = result.get(i + 1)
+                    && next.get("role").and_then(Value::as_str) == Some("user")
+                    && let Some(blocks) = next.get("content").and_then(Value::as_array)
+                {
+                    adjacent = block_ids(blocks, "tool_result", "tool_use_id")
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                }
+                let orphaned: HashSet<String> =
+                    tool_use_ids.difference(&adjacent).cloned().collect();
+                if !orphaned.is_empty() {
+                    let blocks = result[i]["content"].as_array().cloned().unwrap_or_default();
+                    let kept: Vec<Value> = blocks
+                        .into_iter()
+                        .filter(|b| {
+                            !(block_type(b) == Some("tool_use")
+                                && b.get("id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| orphaned.contains(id)))
+                        })
+                        .collect();
+                    result[i]["content"] = if kept.is_empty() {
+                        json!([text_block("(tool call removed)")])
+                    } else {
+                        Value::Array(kept)
+                    };
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut surviving: HashSet<String> = HashSet::new();
+    for m in result.iter() {
+        if m.get("role").and_then(Value::as_str) == Some("assistant")
+            && let Some(blocks) = m.get("content").and_then(Value::as_array)
+        {
+            surviving.extend(
+                block_ids(blocks, "tool_use", "id")
+                    .into_iter()
+                    .map(str::to_string),
+            );
+        }
+    }
+    for m in result.iter_mut() {
+        if m.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(blocks) = m.get("content").and_then(Value::as_array).cloned() else {
+            continue;
+        };
+        if !blocks.iter().any(|b| block_type(b) == Some("tool_result")) {
+            continue;
+        }
+        let kept: Vec<Value> = blocks
+            .into_iter()
+            .filter(|b| {
+                block_type(b) != Some("tool_result")
+                    || b.get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| surviving.contains(id))
+            })
+            .collect();
+        m["content"] = if kept.is_empty() {
+            json!([text_block("(tool result removed)")])
+        } else {
+            Value::Array(kept)
+        };
+    }
+}
+
+/// Python `_concat_content`: merge two contents block-wise (strings
+/// become their own text block; bytes are never joined).
+fn concat_content(prev: Value, curr: Value) -> Vec<Value> {
+    let as_blocks = |c: Value| -> Vec<Value> {
+        match c {
+            Value::String(s) => vec![text_block(&s)],
+            Value::Array(a) => a,
+            other => vec![text_block(&other.to_string())],
+        }
+    };
+    let mut out = as_blocks(prev);
+    out.extend(as_blocks(curr));
+    out
+}
+
+/// Python `_merge_consecutive_roles`: enforce role alternation.
+fn merge_consecutive_roles(result: Vec<Value>) -> Vec<Value> {
+    let mut fixed: Vec<Value> = Vec::new();
+    for m in result {
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .to_string();
+        let same_role = fixed
+            .last()
+            .and_then(|last| last.get("role").and_then(Value::as_str))
+            .is_some_and(|r| r == role);
+        if !same_role {
+            fixed.push(m);
+            continue;
+        }
+        // Merged-away assistant turns lose their thinking blocks (the
+        // signature was over the unmerged turn).
+        let mut current = m;
+        if role != "user"
+            && let Some(blocks) = current.get("content").and_then(Value::as_array).cloned()
+        {
+            let kept: Vec<Value> = blocks
+                .into_iter()
+                .filter(|b| !block_type(b).is_some_and(is_thinking_type))
+                .collect();
+            current["content"] = Value::Array(kept);
+        }
+        let prev_content = fixed
+            .last_mut()
+            .and_then(|last| last.get_mut("content"))
+            .map(std::mem::take)
+            .unwrap_or(Value::Null);
+        let curr_content = current.get("content").cloned().unwrap_or(Value::Null);
+        let merged = concat_content(prev_content, curr_content);
+        if let Some(last) = fixed.last_mut() {
+            last["content"] = Value::Array(merged);
+        }
+    }
+    fixed
+}
+
+/// Python `convert_messages_to_anthropic` (screenshot eviction and
+/// route-based thinking policy omitted; see module docs).
+fn convert_messages(messages: &[Value], no_tools: bool) -> (Option<Value>, Vec<Value>) {
+    let owned;
+    let source: &[Value] = if no_tools {
+        owned = tool_history_as_text(messages);
+        &owned
+    } else {
+        messages
+    };
+    let mut system: Option<Value> = None;
+    let mut result: Vec<Value> = Vec::new();
+    for m in source {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        match role {
+            "system" => {
+                let content = m.get("content").cloned().unwrap_or(Value::Null);
+                system = Some(convert_system_content(&content));
+            }
+            "assistant" => result.push(convert_assistant_message(m)),
+            "tool" => convert_tool_message(&mut result, m),
+            _ => result.push(convert_user_message(
+                &m.get("content").cloned().unwrap_or(Value::Null),
+            )),
+        }
+    }
+    strip_orphaned_tool_blocks(&mut result);
+    let mut result = merge_consecutive_roles(result);
+    if !result.is_empty() && result[0].get("role").and_then(Value::as_str) != Some("user") {
+        result.insert(
+            0,
+            json!({"role": "user", "content": [text_block(EMPTY_TEXT_PLACEHOLDER)]}),
+        );
+    }
+    (system, result)
+}
+
+/// Python `AnthropicTransport._STOP_REASON_MAP` (unknown -> `stop`).
+fn map_stop_reason(raw: &str) -> String {
+    match raw {
+        "end_turn" => "stop".to_string(),
+        "tool_use" => "tool_calls".to_string(),
+        "max_tokens" => "length".to_string(),
+        "stop_sequence" => "stop".to_string(),
+        "refusal" => "content_filter".to_string(),
+        "model_context_window_exceeded" => "length".to_string(),
+        _ => "stop".to_string(),
+    }
+}
+
+/// Summary of a provider error value, truncated to 512 chars.
+fn error_summary(err: &Value) -> String {
+    let text = match err {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| err.to_string(), str::to_string),
+        other => other.to_string(),
+    };
+    text.chars().take(512).collect()
+}
+
+/// Parse a non-streaming Messages JSON body.
+pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, TransportError> {
+    if let Some(err) = body.get("error").filter(|v| !v.is_null()) {
+        return Err(TransportError::Provider(error_summary(err)));
+    }
+    let Some(content) = body.get("content").and_then(Value::as_array) else {
+        return Err(TransportError::InvalidResponse(
+            "response has no content blocks".into(),
+        ));
+    };
+    let stop_reason = body.get("stop_reason").and_then(Value::as_str);
+    // Python validate_response: empty content is legitimate only for
+    // end_turn/refusal (retrying either would loop forever).
+    if content.is_empty() && !matches!(stop_reason, Some("end_turn" | "refusal")) {
+        return Err(TransportError::InvalidResponse(
+            "response has empty content and no end_turn/refusal stop_reason".into(),
+        ));
+    }
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut tool_calls = Vec::new();
+    for block in content {
+        match block_type(block) {
+            Some("text") => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    text_parts.push(t.to_string());
+                }
+            }
+            Some("tool_use") => {
+                let Some(name) = block.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let id = match block.get("id") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                };
+                let arguments = block
+                    .get("input")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                tool_calls.push(ToolCallReq {
+                    id,
+                    name: name.to_string(),
+                    arguments,
+                });
+            }
+            // thinking/redacted_thinking and unknown blocks: no frozen
+            // field carries them, so they are skipped here.
+            _ => {}
+        }
+    }
+    Ok(NormalizedResponse {
+        text: if text_parts.is_empty() {
+            String::new()
+        } else {
+            text_parts.join("\n")
+        },
+        tool_calls,
+        finish_reason: stop_reason.map(map_stop_reason),
+        usage: body.get("usage").filter(|v| !v.is_null()).cloned(),
+    })
+}
+
+#[async_trait::async_trait]
+impl Transport for AnthropicTransport {
+    async fn complete(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let body = self.build_body(req, false)?;
+        let resp = self
+            .post(body)
+            .send()
+            .await
+            .map_err(|e| TransportError::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = crate::client::error_body(resp, self.config.api_key.as_ref()).await;
+            return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| TransportError::Transport(e.to_string()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
+        parse_complete_body(&value)
+    }
+
+    async fn stream(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        let body = self.build_body(req, true)?;
+        let resp = self
+            .post(body)
+            .send()
+            .await
+            .map_err(|e| TransportError::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = crate::client::error_body(resp, self.config.api_key.as_ref()).await;
+            return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
+        }
+        let mut acc = AnthropicStreamAccumulator::new();
+        let mut events = Vec::new();
+        let mut byte_stream = resp.bytes_stream();
+        while let Some(chunk) = byte_stream.next().await {
+            let chunk = chunk.map_err(|e| TransportError::Transport(e.to_string()))?;
+            events.extend(acc.push_bytes(&chunk));
+        }
+        events.extend(acc.finish());
+        if let Some(err) = acc.stream_error() {
+            return Err(TransportError::Provider(err.to_string()));
+        }
+        Ok(events)
+    }
+}
+
+/// One streamed content block (tool blocks carry call identity).
+#[derive(Debug, Default)]
+struct AnthropicBlockSlot {
+    id: String,
+    name: String,
+    arg_parts: Vec<String>,
+    notified: bool,
+}
+
+/// Incremental Anthropic SSE parser + accumulator.
+///
+/// Feed arbitrary byte chunks with [`push_bytes`](Self::push_bytes),
+/// then [`finish`](Self::finish) at EOF. Frames dispatch on their
+/// JSON `type` (falling back to the `event:` line). `message_stop`
+/// emits the terminal `Finish` exactly once; EOF without it also
+/// emits `Finish` (with `None` when no stop reason was seen), matching
+/// the frozen contract's EOF rule for the OpenAI-chat wire.
+#[derive(Debug)]
+pub struct AnthropicStreamAccumulator {
+    byte_buf: Vec<u8>,
+    pending_data: String,
+    pending_event: Option<String>,
+    blocks: HashMap<i64, AnthropicBlockSlot>,
+    block_order: Vec<i64>,
+    text_parts: Vec<String>,
+    stop_reason: Option<String>,
+    usage: Option<Value>,
+    stream_error: Option<String>,
+    skipped_lines: usize,
+    finish_emitted: bool,
+}
+
+impl Default for AnthropicStreamAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnthropicStreamAccumulator {
+    /// Empty accumulator.
+    pub fn new() -> Self {
+        AnthropicStreamAccumulator {
+            byte_buf: Vec::new(),
+            pending_data: String::new(),
+            pending_event: None,
+            blocks: HashMap::new(),
+            block_order: Vec::new(),
+            text_parts: Vec::new(),
+            stop_reason: None,
+            usage: None,
+            stream_error: None,
+            skipped_lines: 0,
+            finish_emitted: false,
+        }
+    }
+
+    /// Feed one arbitrary byte chunk; returns events completed by it.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<NormalizedEvent> {
+        if self.finish_emitted {
+            return Vec::new();
+        }
+        self.byte_buf.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(pos) = self.byte_buf.iter().position(|b| *b == b'\n') {
+            let line_bytes: Vec<u8> = self.byte_buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let line = line.trim_end_matches('\n').trim_end_matches('\r');
+            events.extend(self.process_line(line));
+            if self.finish_emitted {
+                self.byte_buf.clear();
+                break;
+            }
+        }
+        events
+    }
+
+    /// Flush at EOF: dispatch a held frame, then emit the terminal
+    /// `Finish` if `message_stop` did not already. Idempotent.
+    pub fn finish(&mut self) -> Vec<NormalizedEvent> {
+        if self.finish_emitted {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if !self.byte_buf.is_empty() {
+            let line = String::from_utf8_lossy(&self.byte_buf).into_owned();
+            self.byte_buf.clear();
+            let line = line.trim_end_matches('\r');
+            events.extend(self.process_line(line));
+        }
+        events.extend(self.dispatch_pending());
+        events.extend(self.emit_finish());
+        events
+    }
+
+    fn emit_finish(&mut self) -> Vec<NormalizedEvent> {
+        if self.finish_emitted {
+            return Vec::new();
+        }
+        self.finish_emitted = true;
+        vec![NormalizedEvent::Finish {
+            reason: self.stop_reason.clone().map(|r| map_stop_reason(&r)),
+        }]
+    }
+
+    /// Normalized finish reason from the events seen so far.
+    pub fn finish_reason(&self) -> Option<String> {
+        self.stop_reason.as_ref().map(|r| map_stop_reason(r))
+    }
+
+    /// Last usage object seen (message_start merged with message_delta).
+    pub fn usage(&self) -> Option<&Value> {
+        self.usage.as_ref()
+    }
+
+    /// First provider stream error summary, if any frame carried one.
+    pub fn stream_error(&self) -> Option<&str> {
+        self.stream_error.as_deref()
+    }
+
+    /// Count of malformed frames dropped.
+    pub fn skipped_lines(&self) -> usize {
+        self.skipped_lines
+    }
+
+    /// Assemble the accumulated stream into a [`NormalizedResponse`].
+    pub fn response(&self) -> NormalizedResponse {
+        let mut tool_calls = Vec::new();
+        for key in &self.block_order {
+            let Some(slot) = self.blocks.get(key) else {
+                continue;
+            };
+            if slot.name.is_empty() {
+                continue;
+            }
+            tool_calls.push(ToolCallReq {
+                id: slot.id.clone(),
+                name: slot.name.clone(),
+                arguments: parse_arguments(&slot.arg_parts.concat()),
+            });
+        }
+        NormalizedResponse {
+            text: self.text_parts.concat(),
+            tool_calls,
+            finish_reason: self.finish_reason(),
+            usage: self.usage.clone(),
+        }
+    }
+
+    fn process_line(&mut self, line: &str) -> Vec<NormalizedEvent> {
+        if self.finish_emitted {
+            return Vec::new();
+        }
+        if line.is_empty() {
+            return self.dispatch_pending();
+        }
+        if line.starts_with(':') {
+            return Vec::new();
+        }
+        let (field, value) = match line.find(':') {
+            Some(pos) => (line[..pos].trim().to_lowercase(), &line[pos + 1..]),
+            None => (line.trim().to_lowercase(), ""),
+        };
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field.as_str() {
+            "data" => {
+                if !self.pending_data.is_empty() {
+                    self.pending_data.push('\n');
+                }
+                self.pending_data.push_str(value);
+                Vec::new()
+            }
+            "event" => {
+                self.pending_event = Some(value.trim().to_string());
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn dispatch_pending(&mut self) -> Vec<NormalizedEvent> {
+        if self.pending_data.trim().is_empty() {
+            self.pending_data.clear();
+            self.pending_event = None;
+            return Vec::new();
+        }
+        let data = std::mem::take(&mut self.pending_data);
+        let event_name = self.pending_event.take();
+        let payload: Value = match serde_json::from_str::<Value>(data.trim()) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                self.skipped_lines += 1;
+                return Vec::new();
+            }
+        };
+        self.handle_payload(&payload, event_name.as_deref())
+    }
+
+    fn slot(&mut self, index: i64) -> &mut AnthropicBlockSlot {
+        if !self.blocks.contains_key(&index) {
+            self.block_order.push(index);
+        }
+        self.blocks.entry(index).or_default()
+    }
+
+    fn handle_payload(
+        &mut self,
+        payload: &Value,
+        event_name: Option<&str>,
+    ) -> Vec<NormalizedEvent> {
+        let mut events = Vec::new();
+        let event_type = payload
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event_name)
+            .unwrap_or("")
+            .to_string();
+        if event_type == "error" || payload.get("error").is_some_and(|e| !e.is_null()) {
+            if self.stream_error.is_none() {
+                let err = payload
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| payload.clone());
+                self.stream_error = Some(error_summary(&err));
+            }
+            return events;
+        }
+        match event_type.as_str() {
+            "message_start" => {
+                if let Some(usage) = payload
+                    .get("message")
+                    .and_then(|m| m.get("usage"))
+                    .filter(|v| !v.is_null())
+                {
+                    self.usage = Some(usage.clone());
+                }
+            }
+            "content_block_start" => {
+                let index = payload.get("index").and_then(Value::as_i64).unwrap_or(0);
+                let block = payload.get("content_block").cloned().unwrap_or(Value::Null);
+                if block_type(&block) == Some("tool_use") {
+                    let id = match block.get("id") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    let name = block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let slot = self.slot(index);
+                    if !id.is_empty() {
+                        slot.id = id;
+                    }
+                    if !name.is_empty() {
+                        slot.name = name;
+                    }
+                    if !slot.name.is_empty() && !slot.notified {
+                        slot.notified = true;
+                        events.push(NormalizedEvent::ToolCallStarted {
+                            id: slot.id.clone(),
+                            name: slot.name.clone(),
+                        });
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let index = payload.get("index").and_then(Value::as_i64).unwrap_or(0);
+                let delta = payload.get("delta").cloned().unwrap_or(Value::Null);
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.text_parts.push(text.to_string());
+                            events.push(NormalizedEvent::TextDelta(text.to_string()));
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        let fragment = delta
+                            .get("partial_json")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if !fragment.is_empty() {
+                            let slot = self.slot(index);
+                            slot.arg_parts.push(fragment.clone());
+                            events.push(NormalizedEvent::ToolCallArgsDelta {
+                                id: slot.id.clone(),
+                                fragment,
+                            });
+                        }
+                    }
+                    // thinking_delta / signature_delta: no frozen event.
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = payload
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.stop_reason = Some(reason.to_string());
+                }
+                if let Some(delta_usage) = payload.get("usage").filter(|v| !v.is_null()) {
+                    match (&mut self.usage, delta_usage.as_object()) {
+                        (Some(Value::Object(base)), Some(extra)) => {
+                            for (k, v) in extra {
+                                base.insert(k.clone(), v.clone());
+                            }
+                        }
+                        _ => self.usage = Some(delta_usage.clone()),
+                    }
+                }
+            }
+            "message_stop" => {
+                events.extend(self.emit_finish());
+            }
+            // ping, content_block_stop, and unknown frames: no event.
+            _ => {}
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transport() -> AnthropicTransport {
+        AnthropicTransport::new(AnthropicConfig::new(
+            "https://api.anthropic.com/v1",
+            Some(SecretString::from("unit-test-key")),
+            Some("claude-sonnet-4-5".into()),
+        ))
+    }
+
+    #[test]
+    fn endpoint_shapes() {
+        let cfg = |u: &str| AnthropicConfig::new(u, None, None).endpoint();
+        assert_eq!(
+            cfg("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            cfg("https://api.anthropic.com/v1/"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            cfg("http://127.0.0.1:0/v1/messages"),
+            "http://127.0.0.1:0/v1/messages"
+        );
+    }
+
+    #[test]
+    fn config_debug_redacts_key() {
+        let cfg = AnthropicConfig::new(
+            "https://example.invalid/v1",
+            Some(SecretString::from("sekret-value")),
+            None,
+        );
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("sekret-value"), "{rendered}");
+        assert!(rendered.contains("redacted"));
+    }
+
+    #[test]
+    fn model_name_and_max_tokens_rules() {
+        assert_eq!(
+            normalize_model_name("anthropic/claude-opus-4.6"),
+            "claude-opus-4-6"
+        );
+        assert_eq!(
+            normalize_model_name("claude-sonnet-4.5"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            normalize_model_name("us.anthropic.claude-opus-4-6"),
+            "us.anthropic.claude-opus-4-6"
+        );
+        assert_eq!(normalize_model_name("gpt-5.4"), "gpt-5.4");
+        assert_eq!(anthropic_max_output("claude-opus-4-6"), 128_000);
+        assert_eq!(anthropic_max_output("claude-3-5-sonnet-20241022"), 8_192);
+        assert_eq!(anthropic_max_output("claude-opus-4-5"), 64_000);
+        assert_eq!(anthropic_max_output("some-unknown-model"), 128_000);
+    }
+
+    fn sample_messages() -> Vec<Value> {
+        vec![
+            json!({"role": "system", "content": "Be terse."}),
+            json!({"role": "user", "content": "read the file"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "toolu_01",
+                    "type": "function",
+                    "function": {"name": "file_read", "arguments": "{\"path\": \"/tmp/x.txt\"}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "toolu_01", "content": "file body"}),
+            json!({"role": "user", "content": "thanks"}),
+        ]
+    }
+
+    fn sample_tools() -> Vec<Value> {
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+            }
+        })]
+    }
+
+    #[test]
+    fn build_body_extracts_system_and_tool_blocks() {
+        let req = NormalizedRequest::new("claude-sonnet-4.5", sample_messages())
+            .with_tools(sample_tools());
+        let body = transport().build_body(&req, false).unwrap();
+        assert_eq!(body["model"], "claude-sonnet-4-5", "dots normalized");
+        assert_eq!(body["system"], "Be terse.");
+        assert_eq!(body["max_tokens"], 64_000);
+        assert!(body.get("stream").is_none(), "complete omits stream");
+        let msgs = body["messages"].as_array().unwrap();
+        // The tool_result turn and the following user turn merge into
+        // one user message (Python _merge_consecutive_roles).
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0], json!({"role": "user", "content": "read the file"}));
+        assert_eq!(
+            msgs[1],
+            json!({"role": "assistant", "content": [{
+                "type": "tool_use", "id": "toolu_01", "name": "file_read",
+                "input": {"path": "/tmp/x.txt"}
+            }]})
+        );
+        assert_eq!(
+            msgs[2],
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_01", "content": "file body"},
+                {"type": "text", "text": "thanks"}
+            ]})
+        );
+        assert_eq!(
+            body["tools"][0]["input_schema"]["properties"]["path"]["type"],
+            "string"
+        );
+        // Streaming adds stream:true.
+        let body = transport().build_body(&req, true).unwrap();
+        assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn build_body_no_tools_rewrites_history_as_text() {
+        let req = NormalizedRequest::new("claude-sonnet-4-5", sample_messages());
+        let body = transport().build_body(&req, false).unwrap();
+        assert!(body.get("tools").is_none());
+        let text = serde_json::to_string(&body["messages"]).unwrap();
+        assert!(text.contains("[Tool calls:"), "{text}");
+        assert!(text.contains("[Tool result toolu_01]: file body"), "{text}");
+        assert!(
+            !text.contains("tool_use"),
+            "no tool blocks without tools: {text}"
+        );
+    }
+
+    #[test]
+    fn convert_tools_dedups_and_normalizes_schema() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "a", "parameters": null}}),
+            json!({"type": "function", "function": {"name": "a", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "b", "parameters": {
+                "anyOf": [{"type": "string"}, {"type": "null"}]
+            }}}),
+        ];
+        let converted = convert_tools(&tools);
+        assert_eq!(converted.len(), 2, "duplicate name dropped");
+        assert_eq!(
+            converted[0]["input_schema"],
+            json!({"type": "object", "properties": {}})
+        );
+        assert_eq!(converted[1]["input_schema"]["type"], "string");
+    }
+
+    #[test]
+    fn parse_complete_tool_use_and_stop_map() {
+        let body = json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+                {"type": "text", "text": "working on it"},
+                {"type": "tool_use", "id": "toolu_9", "name": "file_read", "input": {"path": "/tmp/y"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 11, "output_tokens": 7}
+        });
+        let resp = parse_complete_body(&body).unwrap();
+        assert_eq!(resp.text, "working on it");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "toolu_9");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"path": "/tmp/y"}));
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(
+            resp.usage,
+            Some(json!({"input_tokens": 11, "output_tokens": 7}))
+        );
+
+        let map_case = |stop: &str| {
+            let b = json!({"content": [{"type": "text", "text": "x"}], "stop_reason": stop});
+            parse_complete_body(&b).unwrap().finish_reason
+        };
+        assert_eq!(map_case("end_turn").as_deref(), Some("stop"));
+        assert_eq!(map_case("max_tokens").as_deref(), Some("length"));
+        assert_eq!(map_case("refusal").as_deref(), Some("content_filter"));
+        assert_eq!(map_case("something_new").as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn parse_complete_empty_content_rules() {
+        let ok = json!({"content": [], "stop_reason": "end_turn"});
+        let resp = parse_complete_body(&ok).unwrap();
+        assert_eq!(resp.text, "");
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+
+        let bad = json!({"content": [], "stop_reason": "tool_use"});
+        assert!(matches!(
+            parse_complete_body(&bad),
+            Err(TransportError::InvalidResponse(_))
+        ));
+        let missing = json!({"stop_reason": "end_turn"});
+        assert!(matches!(
+            parse_complete_body(&missing),
+            Err(TransportError::InvalidResponse(_))
+        ));
+        let err_body =
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}});
+        assert_eq!(
+            parse_complete_body(&err_body),
+            Err(TransportError::Provider("busy".into()))
+        );
+    }
+
+    fn feed_all(acc: &mut AnthropicStreamAccumulator, fixture: &str) -> Vec<NormalizedEvent> {
+        let mut events = acc.push_bytes(fixture.as_bytes());
+        events.extend(acc.finish());
+        events
+    }
+
+    #[test]
+    fn stream_fixture_text_and_tool_use() {
+        let fixture = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"pondering\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"file_read\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \\\"/tmp\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"/x.txt\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut acc = AnthropicStreamAccumulator::new();
+        let events = feed_all(&mut acc, fixture);
+        assert_eq!(
+            events,
+            vec![
+                NormalizedEvent::TextDelta("Hello".into()),
+                NormalizedEvent::ToolCallStarted {
+                    id: "toolu_1".into(),
+                    name: "file_read".into()
+                },
+                NormalizedEvent::ToolCallArgsDelta {
+                    id: "toolu_1".into(),
+                    fragment: "{\"path\": \"/tmp".into()
+                },
+                NormalizedEvent::ToolCallArgsDelta {
+                    id: "toolu_1".into(),
+                    fragment: "/x.txt\"}".into()
+                },
+                NormalizedEvent::Finish {
+                    reason: Some("tool_calls".into())
+                },
+            ]
+        );
+        let resp = acc.response();
+        assert_eq!(resp.text, "Hello", "thinking deltas dropped");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].arguments, json!({"path": "/tmp/x.txt"}));
+        assert_eq!(
+            acc.usage(),
+            Some(&json!({"input_tokens": 10, "output_tokens": 9}))
+        );
+        assert!(acc.finish().is_empty(), "Finish emitted exactly once");
+    }
+
+    #[test]
+    fn stream_eof_without_message_stop_and_error_frame() {
+        let mut acc = AnthropicStreamAccumulator::new();
+        let fixture = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n";
+        let events = feed_all(&mut acc, fixture);
+        assert_eq!(
+            events.last(),
+            Some(&NormalizedEvent::Finish { reason: None })
+        );
+
+        let mut acc = AnthropicStreamAccumulator::new();
+        feed_all(
+            &mut acc,
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n",
+        );
+        assert_eq!(acc.stream_error(), Some("busy"));
+    }
+}

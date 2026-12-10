@@ -43,6 +43,18 @@ where
 struct RegisteredTool {
     spec: ToolSpec,
     handler: Option<ToolHandler>,
+    /// Whether calls to this tool may run inside a parallel segment
+    /// (Python `_PARALLEL_SAFE_TOOLS` membership). Default `false`: tools
+    /// are sequential barriers unless registration says otherwise.
+    parallel_safe: bool,
+}
+
+/// Registration metadata beyond the contracts [`ToolSpec`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegistrationOptions {
+    /// Admit this tool to parallel execution segments (see
+    /// [`HermesToolRegistry::is_parallel_safe`]).
+    pub parallel_safe: bool,
 }
 
 /// In-memory [`ToolRegistry`] with handlers bound at registration.
@@ -54,6 +66,12 @@ struct RegisteredTool {
 pub struct HermesToolRegistry {
     tools: RwLock<HashMap<String, RegisteredTool>>,
     base_dir: PathBuf,
+    /// Caller-provided result-spill configuration applied by the batch
+    /// executors (`execute_concurrent` / `execute_segmented` /
+    /// `execute_sequential`). `None` (the default) keeps every result
+    /// inline, matching Wave 1. Direct `dispatch` never spills — in
+    /// Python the spill happens at executor commit, not in the registry.
+    spill_config: Option<crate::spill::SpillConfig>,
 }
 
 impl Default for HermesToolRegistry {
@@ -75,7 +93,30 @@ impl HermesToolRegistry {
         Self {
             tools: RwLock::new(HashMap::new()),
             base_dir: base_dir.into(),
+            spill_config: None,
         }
+    }
+
+    /// Attach a result-spill configuration (caller-provided spill
+    /// directory, conventionally `<profile>/tool-spills`). Applied by
+    /// the batch executors; `None` disables spilling.
+    pub fn with_spill_config(mut self, spill_config: Option<crate::spill::SpillConfig>) -> Self {
+        self.spill_config = spill_config;
+        self
+    }
+
+    /// The registry's spill configuration, if any.
+    pub fn spill_config(&self) -> Option<&crate::spill::SpillConfig> {
+        self.spill_config.as_ref()
+    }
+
+    /// Effective spill config for one batch: the per-call override when
+    /// present, otherwise the registry's.
+    pub(crate) fn effective_spill(
+        &self,
+        override_config: Option<crate::spill::SpillConfig>,
+    ) -> Option<crate::spill::SpillConfig> {
+        override_config.or_else(|| self.spill_config.clone())
     }
 
     /// Directory that relative paths (currently `read_file`'s) resolve under.
@@ -95,6 +136,17 @@ impl HermesToolRegistry {
         spec: ToolSpec,
         handler: ToolHandler,
     ) -> ContractsResult<()> {
+        self.register_with_handler_opts(spec, handler, RegistrationOptions::default())
+    }
+
+    /// Register (or replace) a tool with explicit [`RegistrationOptions`]
+    /// (currently the `parallel_safe` segment-planner flag).
+    pub fn register_with_handler_opts(
+        &self,
+        spec: ToolSpec,
+        handler: ToolHandler,
+        options: RegistrationOptions,
+    ) -> ContractsResult<()> {
         let spec = validate_and_normalize_spec(spec)?;
         let mut tools = self.tools.write().map_err(poisoned)?;
         tools.insert(
@@ -102,9 +154,38 @@ impl HermesToolRegistry {
             RegisteredTool {
                 spec,
                 handler: Some(handler),
+                parallel_safe: options.parallel_safe,
             },
         );
         Ok(())
+    }
+
+    /// Whether `name` (legacy aliases canonicalized) registered as
+    /// parallel-safe. Unknown tools are not parallel-safe. The executor's
+    /// never-parallel set (`clarify`, `manage_connections`, …) overrides
+    /// this flag at planning time.
+    pub fn is_parallel_safe(&self, name: &str) -> bool {
+        let canonical = canonical_name(name);
+        let Ok(tools) = self.tools.read() else {
+            return false;
+        };
+        tools.get(canonical).is_some_and(|tool| tool.parallel_safe)
+    }
+
+    /// Flip the parallel-safe flag of an existing registration. Returns
+    /// `false` when no tool is registered under that (canonical) name.
+    pub fn set_parallel_safe(&self, name: &str, parallel_safe: bool) -> bool {
+        let canonical = canonical_name(name).to_string();
+        let Ok(mut tools) = self.tools.write() else {
+            return false;
+        };
+        match tools.get_mut(&canonical) {
+            Some(tool) => {
+                tool.parallel_safe = parallel_safe;
+                true
+            }
+            None => false,
+        }
     }
 
     fn snapshot(&self, name: &str) -> Option<(ToolSpec, Option<ToolHandler>)> {
@@ -147,12 +228,13 @@ impl HermesToolRegistry {
     }
 
     /// Execute `calls` strictly in order, one at a time, collecting one
-    /// result envelope per call. Concurrent execution is Wave 2; the
-    /// sequential helper exists so the agent loop's ordering contract
-    /// (persist-before-execute is the caller's job via `SessionPort`)
-    /// has a stable seam now.
+    /// result envelope per call (persist-before-execute is the caller's
+    /// job via `SessionPort`). The registry's spill configuration, when
+    /// set, applies at the same commit point as the Wave 2 executors.
     pub async fn execute_sequential(&self, calls: Vec<ToolCall>) -> Vec<Value> {
-        execute_sequential(self, calls).await
+        let options =
+            crate::executor::ExecutorOptions::default().with_spill(self.effective_spill(None));
+        crate::executor::run_sequential(self, calls, &options).await
     }
 }
 
@@ -221,7 +303,7 @@ fn json_kind(value: &Value) -> &'static str {
 /// Only the Wave 1 file tool exists so far; the map grows with Wave 2
 /// tools. Dispatch canonicalizes before schema lookup and execution;
 /// `describe`/`list` stay exact-name, as in Python's registry.
-fn canonical_name(name: &str) -> &str {
+pub(crate) fn canonical_name(name: &str) -> &str {
     match name {
         "file_read" => "read_file",
         other => other,
@@ -230,7 +312,7 @@ fn canonical_name(name: &str) -> &str {
 
 /// `{"error": msg, "content": msg, "is_error": true}` — the Python
 /// `tool_error` shape plus this crate's envelope keys.
-fn error_envelope(message: String) -> Value {
+pub(crate) fn error_envelope(message: String) -> Value {
     serde_json::json!({"error": message.clone(), "content": message, "is_error": true})
 }
 
@@ -414,11 +496,18 @@ impl ToolRegistry for HermesToolRegistry {
     fn register(&self, spec: ToolSpec) -> ContractsResult<()> {
         let spec = validate_and_normalize_spec(spec)?;
         let mut tools = self.tools.write().map_err(poisoned)?;
-        let handler = match tools.get(&spec.name) {
-            Some(existing) => existing.handler.clone(),
-            None => None,
+        let (handler, parallel_safe) = match tools.get(&spec.name) {
+            Some(existing) => (existing.handler.clone(), existing.parallel_safe),
+            None => (None, false),
         };
-        tools.insert(spec.name.clone(), RegisteredTool { spec, handler });
+        tools.insert(
+            spec.name.clone(),
+            RegisteredTool {
+                spec,
+                handler,
+                parallel_safe,
+            },
+        );
         Ok(())
     }
 
@@ -493,7 +582,7 @@ impl ToolRegistry for HermesToolRegistry {
     }
 }
 
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(text) = panic.downcast_ref::<&str>() {
         (*text).to_string()
     } else if let Some(text) = panic.downcast_ref::<String>() {

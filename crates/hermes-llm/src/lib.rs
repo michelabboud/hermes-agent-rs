@@ -1,30 +1,48 @@
-//! Normalized LLM transport layer for the Hermes Rust port (Wave 1).
+//! Normalized LLM transport layer for the Hermes Rust port (Wave 1
+//! contract; Wave 2 adds the Anthropic and Codex/Responses wires).
 //!
 //! Owns the coordinator-frozen transport contract —
 //! [`NormalizedRequest`], [`NormalizedResponse`], [`NormalizedEvent`],
-//! [`ToolCallReq`], [`Transport`], [`TransportError`] — plus two
-//! implementations:
+//! [`ToolCallReq`], [`Transport`], [`TransportError`] — plus three
+//! hand-rolled `reqwest` wire implementations of that trait:
 //!
-//! - [`OpenAiChatTransport`]: the OpenAI-chat wire over `reqwest`
-//!   (rustls + stream). Request building and response normalization
-//!   port the Python `agent/transports/chat_completions.py` subset the
-//!   frozen contract needs; streaming parses SSE by hand (no
-//!   eventsource crate) through [`SseAccumulator`], whose semantics
-//!   port `_ToolCallAccumulator` and the `_call_chat_completions`
-//!   chunk loop in `chat_completion_helpers.py`.
+//! - [`OpenAiChatTransport`]: the OpenAI-chat wire. Request building
+//!   and response normalization port the Python
+//!   `agent/transports/chat_completions.py` subset the frozen contract
+//!   needs; streaming parses SSE by hand (no eventsource crate)
+//!   through [`SseAccumulator`], whose semantics port
+//!   `_ToolCallAccumulator` and the `_call_chat_completions` chunk
+//!   loop in `chat_completion_helpers.py`.
+//! - [`AnthropicTransport`]: the Anthropic Messages wire (Wave 2).
+//!   Conversion ports `agent/transports/anthropic.py` +
+//!   `anthropic_adapter.py` + `anthropic_message_convert.py` trimmed
+//!   to the frozen contract; streaming parses Anthropic SSE events
+//!   through [`AnthropicStreamAccumulator`].
+//! - [`CodexTransport`]: the OpenAI Responses (Codex) wire (Wave 2).
+//!   Conversion ports `agent/transports/codex.py` +
+//!   `codex_responses_adapter.py` trimmed to the frozen contract;
+//!   streaming parses raw Responses events through
+//!   [`CodexStreamAccumulator`], mirroring the Python
+//!   `_CodexResponseAssembler` fold.
 //! - [`FakeTransport`]: scripted queue + request recording for agent
 //!   tests, same trait, no I/O.
 //!
-//! The Anthropic/Bedrock/Codex wires are later waves; they implement
-//! this same trait. Retry, credential resolution, and stream-stale
-//! watchdogs stay in the agent layer, as in Python.
+//! The Bedrock wire is a later wave; it implements this same trait.
+//! Retry, credential resolution, and stream-stale watchdogs stay in
+//! the agent layer, as in Python.
 
+mod anthropic;
 mod client;
+mod codex;
 mod fake;
 mod sse;
 mod types;
 
+pub use anthropic::{
+    ANTHROPIC_VERSION, AnthropicConfig, AnthropicStreamAccumulator, AnthropicTransport,
+};
 pub use client::{OpenAiChatConfig, OpenAiChatTransport};
+pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport};
 pub use fake::{FakeStep, FakeTransport};
 pub use sse::{SseAccumulator, normalize_finish_reason};
 pub use types::{

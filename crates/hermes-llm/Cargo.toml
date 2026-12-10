@@ -2,7 +2,7 @@
 name = "hermes-llm"
 version = "0.1.0"
 edition = "2024"
-description = "Normalized LLM transport trait and OpenAI-chat wire implementation for the Hermes Rust port (Wave 1)"
+description = "Normalized LLM transport trait with OpenAI-chat, Anthropic Messages, and Codex Responses wire implementations for the Hermes Rust port (Waves 1-2)"
 license = "MIT OR Apache-2.0"
 
 

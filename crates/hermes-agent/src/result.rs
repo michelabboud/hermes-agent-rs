@@ -23,6 +23,26 @@ pub const REASON_SESSION_PERSISTENCE_FAILED: &str = "session_persistence_failed"
 pub const REASON_OUTER_LOOP_ERROR_BOUND: &str = "outer_loop_error_bound_exceeded";
 /// Python's initial `_turn_exit_reason` before any exit path stamps it.
 pub const REASON_UNKNOWN: &str = "unknown";
+/// Context overflow survived every byte-scored compression attempt (or the
+/// transcript could not shrink); Python `stamp_failure(reason="context_overflow")`.
+pub const REASON_CONTEXT_OVERFLOW: &str = "context_overflow";
+/// Provider safety filter rejected the request; never resent unchanged.
+/// Python refuses to persist content-policy turns — this subset fails the
+/// turn and persists no assistant row (erase semantics deferred).
+pub const REASON_CONTENT_POLICY: &str = "content_policy_blocked";
+/// Authentication rejected and no credential pool is wired yet (W2-A2).
+pub const REASON_AUTH_FAILED: &str = "auth_failed";
+/// Billing/credit wall and no credential pool is wired yet (W2-A2).
+pub const REASON_BILLING_FAILED: &str = "billing_failed";
+/// Deterministic request rejection (bad shape, unknown model); fail fast.
+pub const REASON_NON_RETRYABLE: &str = "non_retryable_error";
+/// Empty-response re-prompts exhausted without visible text (Wave 2 ladder).
+pub const REASON_EMPTY_RESPONSE: &str = "empty_response_exhausted";
+/// Length continuations exhausted; the joined partial is the final text
+/// but the turn did not complete (Python truncation ceiling exit).
+pub const REASON_TRUNCATED: &str = "truncated";
+/// Wedged stream exhausted its retries; partial text stayed preserved.
+pub const REASON_STREAM_INTERRUPTED: &str = "stream_interrupted";
 
 /// Typed outcome of one [`run_conversation`](crate::Agent::run_conversation) turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

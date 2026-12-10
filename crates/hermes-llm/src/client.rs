@@ -162,7 +162,7 @@ impl OpenAiChatTransport {
 /// Truncated provider error body for `Provider` errors (512 chars).
 /// The key is header-only, but scrub it defensively if a broken
 /// gateway echoes it back.
-async fn error_body(resp: reqwest::Response, api_key: Option<&SecretString>) -> String {
+pub(crate) async fn error_body(resp: reqwest::Response, api_key: Option<&SecretString>) -> String {
     let text = resp.text().await.unwrap_or_default();
     let text = text.chars().take(512).collect::<String>();
     match api_key {

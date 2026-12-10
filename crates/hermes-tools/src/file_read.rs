@@ -76,9 +76,12 @@ impl HermesToolRegistry {
     /// Register the `read_file` tool bound to this registry's base
     /// directory for relative paths.
     pub fn register_file_read(&self) -> hermes_contracts::ContractsResult<()> {
-        self.register_with_handler(
+        self.register_with_handler_opts(
             read_file_spec(),
             file_read_handler(self.base_dir().to_path_buf()),
+            crate::registry::RegistrationOptions {
+                parallel_safe: true,
+            },
         )
     }
 }
@@ -213,7 +216,7 @@ fn error_payload(message: String) -> Value {
 
 /// Lenient integer argument read, mirroring Python `_coerce_int` plus the
 /// float truncation `int()` performs. Unparseable input yields `default`.
-fn arg_int(value: Option<&Value>, default: i64) -> i64 {
+pub(crate) fn arg_int(value: Option<&Value>, default: i64) -> i64 {
     match value {
         Some(Value::Number(number)) => {
             if let Some(i) = number.as_i64() {
@@ -260,7 +263,7 @@ fn normalize_read_pagination(offset: i64, limit: i64) -> (i64, i64) {
 /// Expand a leading `~` or `~/` against `$HOME`. `~user` forms are left
 /// as-is here (Python expands them via the backend shell); they resolve
 /// as relative paths under the base dir in this skeleton.
-fn expand_tilde(path: &str) -> String {
+pub(crate) fn expand_tilde(path: &str) -> String {
     if (path == "~" || path.starts_with("~/"))
         && let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
@@ -274,7 +277,7 @@ fn expand_tilde(path: &str) -> String {
 /// `..` lexically (no filesystem access, symlinks preserved as written).
 /// Python resolves through the task's terminal cwd with symlink
 /// resolution; the lexical form is this skeleton's host-only equivalent.
-fn resolve_path(base_dir: &Path, path: &str) -> PathBuf {
+pub(crate) fn resolve_path(base_dir: &Path, path: &str) -> PathBuf {
     let candidate = Path::new(path);
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
@@ -449,7 +452,7 @@ fn assemble_text_payload(
 }
 
 /// `100000` → `"100,000"`, as in Python's `f"{n:,}"` hint wording.
-fn group_thousands(value: u64) -> String {
+pub(crate) fn group_thousands(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, ch) in digits.chars().enumerate() {
@@ -531,7 +534,7 @@ fn lower_suffix(path: &str) -> String {
     }
 }
 
-fn has_binary_extension(path: &str) -> bool {
+pub(crate) fn has_binary_extension(path: &str) -> bool {
     let suffix = lower_suffix(path);
     // SQLite sidecars (`x.db-wal`) count as their database's extension.
     for marker in ["-wal", "-shm", "-journal"] {

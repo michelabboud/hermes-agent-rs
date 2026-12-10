@@ -2,7 +2,7 @@
 name = "hermes-secrets"
 version = "0.1.0"
 edition = "2024"
-description = "Fail-closed profile-scoped secret resolution for the Hermes Rust port (Wave 0)"
+description = "Fail-closed profile-scoped secret resolution for the Hermes Rust port (Wave 0 traits; Wave 2-E real sources + credentials DB)"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -13,3 +13,9 @@ secrecy = "0.10.3"
 zeroize = "1.9.2"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "macros"] }
+serde_json = "1.0.157"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+fd-lock = "4.0.4"
+
+[dev-dependencies]
+tempfile = "3.27.0"

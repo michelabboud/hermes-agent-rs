@@ -1,7 +1,7 @@
-//! Conversation turn loop (Wave 1 skeleton).
+//! Conversation turn loop (Wave 1 skeleton + Wave 2 recovery).
 //!
 //! Mirrors the one-turn flow of Python `agent/conversation_loop.py`
-//! `run_conversation` at skeleton fidelity:
+//! `run_conversation`:
 //!
 //! 1. **Persist before execute.** `ensure_session` + the user message
 //!    `append_messages` batch land *before* the first model call; after a
@@ -9,27 +9,48 @@
 //!    any tool dispatch, and tool results are appended before the next
 //!    model call. `SessionPort::append_messages` returning `Ok` is the
 //!    durability fence (see `hermes-contracts`).
-//! 2. **Budget gate.** Each iteration consumes one [`IterationBudget`]
-//!    unit and respects `max_iterations`; an armed one-shot grace call
-//!    bypasses the gate exactly once. Exhaustion exits with
-//!    `budget_exhausted`.
-//! 3. **Model call.** Streaming is preferred; a stream failure falls back
-//!    to `complete` within the same attempt. Transport errors retry up to
-//!    `max_retries` (spent on [`TurnRetryState`]) then fail the turn with
-//!    `all_retries_exhausted_no_response`.
-//! 4. **Tools.** Tool calls dispatch through the `ToolRegistry` contract;
+//! 2. **Budget gate.** Each new iteration (first call, and each call after
+//!    a tool round) consumes one [`IterationBudget`] unit and respects
+//!    `max_iterations`; an armed one-shot grace call bypasses the gate
+//!    exactly once. Recovery restarts (overflow compaction, length
+//!    continuation, empty re-prompt, stop-gate hold) stay inside the
+//!    current iteration and do not consume fresh budget. Exhaustion exits
+//!    with `budget_exhausted`.
+//! 3. **Model call + classifier.** Streaming is preferred; a stream failure
+//!    falls back to `complete` within the same attempt (unless a
+//!    [`PartialStreamTransport`] reports partial events — see `partial.rs`).
+//!    Every failure is classified by [`crate::classify::classify`]:
+//!    Overflow byte-scores a drop-middle compaction of the working
+//!    transcript and restarts under [`TurnRetryState::compressed`] within
+//!    `max_compression_attempts`; Retryable spends `max_retries` then fails
+//!    `all_retries_exhausted_no_response`; Auth/Billing/ContentPolicy/
+//!    NonRetryable fail fast with their own reasons (pool/fallback in W2-A2).
+//! 4. **Length continuation.** `finish_reason == "length"` (and a stream
+//!    that ended with text but no finish reason, fenced as a partial stub)
+//!    keeps the fragment in the working transcript, appends the Python
+//!    continuation prompt, and re-calls up to `max_length_continuations`;
+//!    fragments join via [`crate::truncation::join_truncated_parts`] into a
+//!    single persisted row. A length-cut tool call is never dispatched:
+//!    the call restarts bounded, then the turn fails `truncated`.
+//! 5. **Empty ladder.** Empty text with no tool calls re-prompts up to
+//!    `max_empty_retries`, then fails `empty_response_exhausted`.
+//! 6. **Stop gate.** Before a final text is accepted, the installed
+//!    [`StopGate`](crate::gates::StopGate) may hold it: the candidate is
+//!    persisted as an interim row and kept as the pending fallback, a
+//!    nudge is appended (working transcript only), and the loop re-calls
+//!    up to `max_stop_gate_holds` times, then accepts regardless.
+//! 7. **Tools.** Tool calls dispatch through the `ToolRegistry` contract;
 //!    a dispatch error becomes the tool result content instead of failing
 //!    the turn. The loop then iterates for the next model call.
-//! 5. **Interrupt.** The [`CancellationToken`] is checked at every
+//! 8. **Interrupt.** The [`CancellationToken`] is checked at every
 //!    iteration boundary and before every API attempt; cancellation exits
 //!    with `interrupted`, preserving everything already persisted.
 //!
-//! Deliberately not yet (Wave 2): context compression / restart handling,
-//! provider fallback ladder and credential recovery (the `TurnRetryState`
-//! restart flags exist as data), empty-response guards, system-prompt
-//! building (sibling `hermes-context`). The working transcript is seeded
-//! from `SessionPort::load_messages` so multi-turn history flows through
-//! the store, and tool definitions come from `ToolRegistry::list`.
+//! Deliberately not yet: summarising compression / credential pool /
+//! provider fallback (W2-A2/D), system-prompt building (sibling
+//! `hermes-context`). The working transcript is seeded from
+//! `SessionPort::load_messages` so multi-turn history flows through the
+//! store, and tool definitions come from `ToolRegistry::list`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,15 +64,35 @@ use hermes_llm::{NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCal
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::IterationBudget;
+use crate::classify::{FailoverClass, classify};
+use crate::compact::{compact_transcript, made_progress, serialized_bytes};
 use crate::error::AgentResult;
+use crate::gates::{FnGate, GateDecision, StopGate};
+use crate::partial::{PARTIAL_STREAM_STUB_ID, PartialStreamTransport};
 use crate::result::{
-    REASON_ALL_RETRIES_EXHAUSTED, REASON_BUDGET_EXHAUSTED, REASON_OUTER_LOOP_ERROR_BOUND,
-    REASON_SESSION_PERSISTENCE_FAILED, REASON_TEXT_RESPONSE, TurnResult,
+    REASON_ALL_RETRIES_EXHAUSTED, REASON_AUTH_FAILED, REASON_BILLING_FAILED,
+    REASON_BUDGET_EXHAUSTED, REASON_CONTENT_POLICY, REASON_CONTEXT_OVERFLOW, REASON_EMPTY_RESPONSE,
+    REASON_NON_RETRYABLE, REASON_OUTER_LOOP_ERROR_BOUND, REASON_SESSION_PERSISTENCE_FAILED,
+    REASON_STREAM_INTERRUPTED, REASON_TEXT_RESPONSE, REASON_TRUNCATED, TurnResult,
 };
 use crate::retry::TurnRetryState;
+use crate::truncation::{EMPTY_RESPONSE_NUDGE, continuation_prompt, join_truncated_parts};
 
 /// Python `_MAX_OUTER_LOOP_ERRORS`: repeated hard errors cap the loop.
 pub const DEFAULT_MAX_OUTER_ERRORS: usize = 8;
+
+/// Python `agent.max_compression_attempts` default (turn_overflow cap).
+pub const DEFAULT_MAX_COMPRESSION_ATTEMPTS: usize = 3;
+/// Python text-continuation ceiling (`_continue_text`: up to 4 nudges).
+pub const DEFAULT_MAX_LENGTH_CONTINUATIONS: usize = 4;
+/// Wave 2 empty-ladder bound: re-prompts after the first empty response.
+pub const DEFAULT_MAX_EMPTY_RETRIES: usize = 2;
+/// Stop-gate holds per turn before the candidate is accepted regardless.
+pub const DEFAULT_MAX_STOP_GATE_HOLDS: usize = 2;
+/// Drop-middle compaction keeps this many leading working messages.
+pub const DEFAULT_COMPACT_HEAD: usize = 2;
+/// Drop-middle compaction keeps this many trailing working messages.
+pub const DEFAULT_COMPACT_TAIL: usize = 4;
 
 /// Configuration for one [`Agent`].
 #[derive(Debug, Clone)]
@@ -70,6 +111,18 @@ pub struct AgentConfig {
     pub stream: bool,
     /// Session source stamped by `ensure_session` (Python `sessions.source`).
     pub source: String,
+    /// Byte-scored compaction attempts per turn before `context_overflow`.
+    pub max_compression_attempts: usize,
+    /// Length-continuation restarts per turn before the truncated ceiling.
+    pub max_length_continuations: usize,
+    /// Empty-response re-prompts per turn before failure (default 2).
+    pub max_empty_retries: usize,
+    /// Stop-gate holds per turn before a held candidate is accepted.
+    pub max_stop_gate_holds: usize,
+    /// Leading working messages kept by overflow compaction.
+    pub compact_head: usize,
+    /// Trailing working messages kept by overflow compaction.
+    pub compact_tail: usize,
 }
 
 impl AgentConfig {
@@ -83,6 +136,12 @@ impl AgentConfig {
             max_outer_errors: DEFAULT_MAX_OUTER_ERRORS,
             stream: true,
             source: "cli".to_owned(),
+            max_compression_attempts: DEFAULT_MAX_COMPRESSION_ATTEMPTS,
+            max_length_continuations: DEFAULT_MAX_LENGTH_CONTINUATIONS,
+            max_empty_retries: DEFAULT_MAX_EMPTY_RETRIES,
+            max_stop_gate_holds: DEFAULT_MAX_STOP_GATE_HOLDS,
+            compact_head: DEFAULT_COMPACT_HEAD,
+            compact_tail: DEFAULT_COMPACT_TAIL,
         }
     }
 }
@@ -95,6 +154,8 @@ pub struct Agent {
     budget: IterationBudget,
     cancel: CancellationToken,
     config: AgentConfig,
+    stop_gate: Option<Arc<dyn StopGate>>,
+    partial_transport: Option<Arc<dyn PartialStreamTransport>>,
 }
 
 impl Agent {
@@ -113,6 +174,8 @@ impl Agent {
             budget,
             cancel: CancellationToken::new(),
             config,
+            stop_gate: None,
+            partial_transport: None,
         }
     }
 
@@ -120,6 +183,30 @@ impl Agent {
     /// transport/session wrapper that fires it mid-turn).
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel = token;
+        self
+    }
+
+    /// Builder: install a stop gate consulted before final-text acceptance
+    /// (default: no gate, everything passes).
+    pub fn with_stop_gate(mut self, gate: Arc<dyn StopGate>) -> Self {
+        self.stop_gate = Some(gate);
+        self
+    }
+
+    /// Builder: install a trait-free consult function as the stop gate.
+    pub fn with_stop_gate_fn(
+        mut self,
+        consult: fn(&str, &[serde_json::Value]) -> GateDecision,
+    ) -> Self {
+        self.stop_gate = Some(Arc::new(FnGate(consult)));
+        self
+    }
+
+    /// Builder: stream through a partial-aware transport so a wedged stream
+    /// preserves its partial text (see `partial.rs`). The plain `transport`
+    /// still serves `complete` calls and the non-streaming path.
+    pub fn with_partial_transport(mut self, transport: Arc<dyn PartialStreamTransport>) -> Self {
+        self.partial_transport = Some(transport);
         self
     }
 
@@ -147,7 +234,7 @@ impl Agent {
     ///
     /// Returns [`Err`](crate::AgentError) only when pre-model persistence
     /// (`ensure_session` / initial append) fails; every other outcome —
-    /// completion, budget exhaustion, interrupt, retry exhaustion,
+    /// completion, budget exhaustion, interrupt, classifier failure,
     /// mid-turn persistence failure — is a typed [`TurnResult`].
     pub async fn run_conversation(
         &self,
@@ -192,6 +279,16 @@ impl Agent {
         let mut api_calls = 0usize;
         let mut outer_errors = 0usize;
         let mut last_assistant_text: Option<String> = None;
+        // Wave 2 recovery counters (turn-scoped).
+        let mut compression_attempts = 0usize;
+        let mut length_continuations = 0usize;
+        let mut empty_retries = 0usize;
+        let mut stop_gate_holds = 0usize;
+        let mut fragments: Vec<(String, bool)> = Vec::new();
+        let mut pending_candidate: Option<String> = None;
+        // Budget is consumed for the first call and after each tool round;
+        // recovery restarts inside an iteration do not re-consume.
+        let mut need_iteration = true;
 
         loop {
             // Iteration-boundary interrupt check.
@@ -202,22 +299,27 @@ impl Agent {
                     messages.len(),
                 ));
             }
-            if !self.consume_iteration(api_calls) {
-                return Ok(TurnResult {
-                    final_response: last_assistant_text.clone(),
-                    api_calls,
-                    completed: false,
-                    failed: false,
-                    interrupted: false,
-                    turn_exit_reason: REASON_BUDGET_EXHAUSTED.to_owned(),
-                    messages_len: messages.len(),
-                });
+            if need_iteration {
+                if !self.consume_iteration(api_calls) {
+                    return Ok(TurnResult {
+                        final_response: pending_candidate
+                            .clone()
+                            .or_else(|| last_assistant_text.clone()),
+                        api_calls,
+                        completed: false,
+                        failed: false,
+                        interrupted: false,
+                        turn_exit_reason: REASON_BUDGET_EXHAUSTED.to_owned(),
+                        messages_len: messages.len(),
+                    });
+                }
+                need_iteration = false;
             }
 
-            // One API call with its transport-retry loop. `api_calls`
+            // One API call with its classifier-driven retry loop. `api_calls`
             // counts every attempt (Python: 1 original + retries).
             let mut retry = TurnRetryState::new(self.config.max_retries);
-            let response = loop {
+            let (response, was_stream) = loop {
                 // API-boundary interrupt check.
                 if self.cancel.is_cancelled() {
                     return Ok(TurnResult::interrupted(
@@ -234,46 +336,308 @@ impl Agent {
                     stream: self.config.stream,
                 };
                 match self.call_model(&req).await {
-                    Ok(response) => break response,
-                    Err(err) => {
-                        if !retry.should_retry() {
-                            return Ok(TurnResult::failed(
-                                err.to_string(),
-                                api_calls,
-                                REASON_ALL_RETRIES_EXHAUSTED,
-                                messages.len(),
-                            ));
+                    ModelOutcome::Ok {
+                        response,
+                        was_stream,
+                    } => break (response, was_stream),
+                    ModelOutcome::Failed {
+                        error,
+                        partial_text,
+                    } => {
+                        let class = classify(&error);
+
+                        // Wedged-stream fence: preserve partial text durably
+                        // BEFORE any retry/fail decision (Python stub row).
+                        let mut wedged = false;
+                        if let Some(partial) = partial_text.filter(|t| !t.is_empty()) {
+                            wedged = true;
+                            let record = partial_record(&partial);
+                            messages.push(partial_json(&partial));
+                            if let Err(err) = self.append_record(session_id, record).await {
+                                outer_errors += 1;
+                                return Ok(self.persistence_failure(
+                                    &err,
+                                    outer_errors,
+                                    Some(partial),
+                                    api_calls,
+                                    messages.len(),
+                                ));
+                            }
+                            fragments.push((partial, true));
+                            last_assistant_text = Some(join_truncated_parts(&fragments));
                         }
-                        retry.record_retry();
+                        let joined_partial = || {
+                            if fragments.is_empty() {
+                                None
+                            } else {
+                                Some(join_truncated_parts(&fragments))
+                            }
+                        };
+
+                        match class {
+                            FailoverClass::Overflow => {
+                                if wedged {
+                                    // Overflow-terminal stub: never seed a
+                                    // continuation into the same overflow.
+                                    return Ok(TurnResult::failed(
+                                        error.to_string(),
+                                        api_calls,
+                                        REASON_CONTEXT_OVERFLOW,
+                                        messages.len(),
+                                    ));
+                                }
+                                if compression_attempts >= self.config.max_compression_attempts {
+                                    return Ok(TurnResult::failed(
+                                        joined_partial().unwrap_or_else(|| error.to_string()),
+                                        api_calls,
+                                        REASON_CONTEXT_OVERFLOW,
+                                        messages.len(),
+                                    ));
+                                }
+                                compression_attempts += 1;
+                                let before_len = messages.len();
+                                let before_bytes = serialized_bytes(&messages);
+                                let shrank = compact_transcript(
+                                    &mut messages,
+                                    self.config.compact_head,
+                                    self.config.compact_tail,
+                                );
+                                if !shrank || !made_progress(before_len, before_bytes, &messages) {
+                                    return Ok(TurnResult::failed(
+                                        error.to_string(),
+                                        api_calls,
+                                        REASON_CONTEXT_OVERFLOW,
+                                        messages.len(),
+                                    ));
+                                }
+                                retry.arm_compressed();
+                                debug_assert!(retry.take_compressed());
+                                continue;
+                            }
+                            FailoverClass::ContentPolicy => {
+                                return Ok(TurnResult::failed(
+                                    error.to_string(),
+                                    api_calls,
+                                    REASON_CONTENT_POLICY,
+                                    messages.len(),
+                                ));
+                            }
+                            FailoverClass::Auth => {
+                                return Ok(TurnResult::failed(
+                                    error.to_string(),
+                                    api_calls,
+                                    REASON_AUTH_FAILED,
+                                    messages.len(),
+                                ));
+                            }
+                            FailoverClass::Billing => {
+                                return Ok(TurnResult::failed(
+                                    error.to_string(),
+                                    api_calls,
+                                    REASON_BILLING_FAILED,
+                                    messages.len(),
+                                ));
+                            }
+                            FailoverClass::NonRetryable => {
+                                return Ok(TurnResult::failed(
+                                    error.to_string(),
+                                    api_calls,
+                                    REASON_NON_RETRYABLE,
+                                    messages.len(),
+                                ));
+                            }
+                            FailoverClass::Retryable => {
+                                if wedged {
+                                    if length_continuations < self.config.max_length_continuations {
+                                        length_continuations += 1;
+                                        retry.arm_length_continuation();
+                                        debug_assert!(retry.take_length_continuation());
+                                        messages.push(user_json(continuation_prompt(true)));
+                                        continue;
+                                    }
+                                    return Ok(TurnResult {
+                                        final_response: joined_partial(),
+                                        api_calls,
+                                        completed: false,
+                                        failed: true,
+                                        interrupted: false,
+                                        turn_exit_reason: REASON_STREAM_INTERRUPTED.to_owned(),
+                                        messages_len: messages.len(),
+                                    });
+                                }
+                                if !retry.should_retry() {
+                                    return Ok(TurnResult::failed(
+                                        error.to_string(),
+                                        api_calls,
+                                        REASON_ALL_RETRIES_EXHAUSTED,
+                                        messages.len(),
+                                    ));
+                                }
+                                retry.record_retry();
+                            }
+                        }
                     }
                 }
             };
 
-            if response.tool_calls.is_empty() {
-                // Final text: persist the assistant row, then complete.
+            let finish = response
+                .finish_reason
+                .as_deref()
+                .map(|reason| reason.to_ascii_lowercase());
+            let is_length = finish.as_deref() == Some("length");
+            // Stream ended with visible text but no finish reason: fence it
+            // as a partial-stream stub (Python _finish_chat_stream subset).
+            let is_stub_finish = was_stream
+                && finish.is_none()
+                && !response.text.is_empty()
+                && response.tool_calls.is_empty();
+
+            if finish
+                .as_deref()
+                .is_some_and(|reason| reason.contains("content_filter"))
+            {
+                return Ok(TurnResult::failed(
+                    format!(
+                        "provider finished with {finish:?}: refusing content-filtered response"
+                    ),
+                    api_calls,
+                    REASON_CONTENT_POLICY,
+                    messages.len(),
+                ));
+            }
+
+            if is_length || is_stub_finish {
+                if !response.tool_calls.is_empty() {
+                    // Length-cut tool call: never dispatch incomplete
+                    // arguments; restart the same call bounded, then fail.
+                    if length_continuations < self.config.max_length_continuations {
+                        length_continuations += 1;
+                        continue;
+                    }
+                    return Ok(TurnResult::failed(
+                        "truncated tool call: refusing to execute incomplete tool arguments"
+                            .to_owned(),
+                        api_calls,
+                        REASON_TRUNCATED,
+                        messages.len(),
+                    ));
+                }
                 if !response.text.is_empty() {
-                    last_assistant_text = Some(response.text.clone());
-                    messages.push(assistant_text_json(&response.text));
+                    fragments.push((response.text.clone(), is_stub_finish));
+                }
+                if length_continuations < self.config.max_length_continuations {
+                    length_continuations += 1;
+                    retry.arm_length_continuation();
+                    debug_assert!(retry.take_length_continuation());
+                    if !response.text.is_empty() {
+                        messages.push(assistant_text_json(&response.text));
+                    }
+                    messages.push(user_json(continuation_prompt(is_stub_finish)));
+                    last_assistant_text = Some(join_truncated_parts(&fragments));
+                    continue;
+                }
+                // Ceiling exit: collapse the fragment trail into one row.
+                let joined = join_truncated_parts(&fragments);
+                if !joined.is_empty() {
+                    messages.push(assistant_text_json(&joined));
                     if let Err(err) = self
-                        .append_record(session_id, assistant_text_record(&response.text))
+                        .append_record(session_id, assistant_text_record(&joined))
                         .await
                     {
                         outer_errors += 1;
                         return Ok(self.persistence_failure(
                             &err,
                             outer_errors,
-                            last_assistant_text.clone(),
+                            Some(joined),
                             api_calls,
                             messages.len(),
                         ));
                     }
                 }
                 return Ok(TurnResult {
-                    final_response: if response.text.is_empty() {
+                    final_response: if joined.is_empty() {
                         None
                     } else {
-                        Some(response.text.clone())
+                        Some(joined)
                     },
+                    api_calls,
+                    completed: false,
+                    failed: false,
+                    interrupted: false,
+                    turn_exit_reason: REASON_TRUNCATED.to_owned(),
+                    messages_len: messages.len(),
+                });
+            }
+
+            if response.tool_calls.is_empty() {
+                // Empty-response ladder: bounded re-prompts, then fail.
+                if response.text.trim().is_empty() {
+                    if empty_retries < self.config.max_empty_retries {
+                        empty_retries += 1;
+                        messages.push(user_json(EMPTY_RESPONSE_NUDGE));
+                        continue;
+                    }
+                    return Ok(TurnResult::failed(
+                        "model returned no content after all retries".to_owned(),
+                        api_calls,
+                        REASON_EMPTY_RESPONSE,
+                        messages.len(),
+                    ));
+                }
+
+                let candidate = if fragments.is_empty() {
+                    response.text.clone()
+                } else {
+                    let mut parts = fragments.clone();
+                    parts.push((response.text.clone(), false));
+                    join_truncated_parts(&parts)
+                };
+
+                // Stop gate: a hold persists the candidate as an interim
+                // row (kept as the pending fallback) and re-calls.
+                if let Some(gate) = &self.stop_gate
+                    && stop_gate_holds < self.config.max_stop_gate_holds
+                    && let GateDecision::Hold { nudge } = gate.consult(&candidate, &messages)
+                {
+                    messages.push(assistant_text_json(&candidate));
+                    if let Err(err) = self
+                        .append_record(session_id, assistant_text_record(&candidate))
+                        .await
+                    {
+                        outer_errors += 1;
+                        return Ok(self.persistence_failure(
+                            &err,
+                            outer_errors,
+                            Some(candidate),
+                            api_calls,
+                            messages.len(),
+                        ));
+                    }
+                    pending_candidate = Some(candidate.clone());
+                    last_assistant_text = Some(candidate);
+                    stop_gate_holds += 1;
+                    messages.push(user_json(&nudge));
+                    continue;
+                }
+
+                // Final text: persist the joined assistant row, then complete.
+                last_assistant_text = Some(candidate.clone());
+                messages.push(assistant_text_json(&candidate));
+                if let Err(err) = self
+                    .append_record(session_id, assistant_text_record(&candidate))
+                    .await
+                {
+                    outer_errors += 1;
+                    return Ok(self.persistence_failure(
+                        &err,
+                        outer_errors,
+                        last_assistant_text.clone(),
+                        api_calls,
+                        messages.len(),
+                    ));
+                }
+                return Ok(TurnResult {
+                    final_response: Some(candidate),
                     api_calls,
                     completed: true,
                     failed: false,
@@ -351,6 +715,9 @@ impl Agent {
                     messages.len(),
                 ));
             }
+            // Real progress: empty ladder resets; next call is a new iteration.
+            empty_retries = 0;
+            need_iteration = true;
             // Loop for the next iteration; budget + interrupt re-checked.
         }
     }
@@ -366,20 +733,56 @@ impl Agent {
     }
 
     /// Stream-preferred model call with `complete` fallback on stream error.
-    async fn call_model(
-        &self,
-        req: &NormalizedRequest,
-    ) -> Result<NormalizedResponse, hermes_llm::TransportError> {
+    /// With a partial-aware transport installed, streaming failures report
+    /// their partial text instead of falling back (the fence decides).
+    async fn call_model(&self, req: &NormalizedRequest) -> ModelOutcome {
         if self.config.stream {
+            if let Some(partial_transport) = &self.partial_transport {
+                return match partial_transport.stream_partial(req).await {
+                    Ok(events) => ModelOutcome::Ok {
+                        response: accumulate_events(events),
+                        was_stream: true,
+                    },
+                    Err(failure) => {
+                        let partial_text = accumulate_events(failure.partial_events).text;
+                        ModelOutcome::Failed {
+                            error: failure.error,
+                            partial_text: if partial_text.is_empty() {
+                                None
+                            } else {
+                                Some(partial_text)
+                            },
+                        }
+                    }
+                };
+            }
             match self.transport.stream(req).await {
-                Ok(events) => Ok(accumulate_events(events)),
+                Ok(events) => ModelOutcome::Ok {
+                    response: accumulate_events(events),
+                    was_stream: true,
+                },
                 Err(stream_err) => match self.transport.complete(req).await {
-                    Ok(response) => Ok(response),
-                    Err(_) => Err(stream_err),
+                    Ok(response) => ModelOutcome::Ok {
+                        response,
+                        was_stream: false,
+                    },
+                    Err(_) => ModelOutcome::Failed {
+                        error: stream_err,
+                        partial_text: None,
+                    },
                 },
             }
         } else {
-            self.transport.complete(req).await
+            match self.transport.complete(req).await {
+                Ok(response) => ModelOutcome::Ok {
+                    response,
+                    was_stream: false,
+                },
+                Err(error) => ModelOutcome::Failed {
+                    error,
+                    partial_text: None,
+                },
+            }
         }
     }
 
@@ -425,6 +828,18 @@ impl Agent {
     }
 }
 
+/// Outcome of one model attempt inside the classifier retry loop.
+enum ModelOutcome {
+    Ok {
+        response: NormalizedResponse,
+        was_stream: bool,
+    },
+    Failed {
+        error: hermes_llm::TransportError,
+        partial_text: Option<String>,
+    },
+}
+
 /// Epoch-seconds timestamp for durable message rows (Python store uses REAL).
 fn now_epoch_secs() -> f64 {
     SystemTime::now()
@@ -461,8 +876,26 @@ fn assistant_text_record(text: &str) -> MessageRecord {
     }
 }
 
+/// Preserved wedged-stream partial row: assistant text stamped with the
+/// Python partial-stream stub id so replay/inspection can tell it apart.
+fn partial_record(text: &str) -> MessageRecord {
+    MessageRecord {
+        message_uid: Some(PARTIAL_STREAM_STUB_ID.to_owned()),
+        ..assistant_text_record(text)
+    }
+}
+
 fn assistant_text_json(text: &str) -> serde_json::Value {
     serde_json::json!({"role": "assistant", "content": text})
+}
+
+fn partial_json(text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "role": "assistant",
+        "content": text,
+        "finish_reason": "length",
+        "_partial": true,
+    })
 }
 
 fn tool_calls_value(response: &NormalizedResponse) -> serde_json::Value {

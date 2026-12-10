@@ -3,7 +3,18 @@ name = "hermes-context"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Minimal prompt assembly tiers for the Hermes Rust port (Wave 1)"
+description = "Tiered system-prompt assembly, bounded memory, and extractive context compression for the Hermes Rust port (Wave 2)"
 
+[features]
+default = []
+# Real BPE token estimation via tiktoken-rs (cl100k_base); default off,
+# the rough chars/4 estimator is the default pressure measure.
+tiktoken = ["dep:tiktoken-rs"]
 
 [dependencies]
+hermes-contracts = { path = "../hermes-contracts" }
+serde_json = "1.0.157"
+tiktoken-rs = { version = "=0.12.1", optional = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"

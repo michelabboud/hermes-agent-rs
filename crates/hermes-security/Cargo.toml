@@ -1,0 +1,24 @@
+[package]
+name = "hermes-security"
+version = "0.1.0"
+edition = "2024"
+description = "Secret scanning/redaction, approval risk policy, and audit JSONL for the Hermes Rust port (Wave 2)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+regex = "=1.13.2"
+aho-corasick = "=1.1.5"
+fancy-regex = "=0.21.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+async-trait = "0.1.92"
+jiff = "1.1.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+async-trait = "0.1.92"
+tokio = { version = "=1.54.1", features = ["macros", "rt"] }
+
+# Standalone-workspace marker so `cargo test` works in this worktree before
+# the integrator adds the crate to the root workspace; integrator strips it.

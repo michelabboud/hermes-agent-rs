@@ -1,0 +1,40 @@
+//! `hermes-cron`: cron scheduling + delegation core (Wave 2 W2-H).
+//!
+//! Owns exactly one database file — the injected `cron.db` (jobs, attempts
+//! ledger, delegations; `fd-lock` writer sidecar) — and no other store.
+//! Tests use throwaway `TempDir` databases; no ports are bound anywhere.
+//!
+//! Surfaces:
+//! - [`CronStore`]: jobs CRUD, CAS claim with token+lease (Python
+//!   `claim_job_for_fire` parity), ledger-before-send attempt rows,
+//!   owner-fenced finish, heartbeat, and delegation persistence.
+//! - [`Scheduler`]: tokio interval ticker; `tick_once(now)` (clock
+//!   injected) claims due jobs and delivers through the contracts
+//!   [`hermes_contracts::DeliveryPort`] after the attempt row commits.
+//! - [`schedule::Schedule`]: cron (croner over jiff wall clock; DST gap =
+//!   skip-and-advance, fall-back folds tried in order), elapsed intervals,
+//!   one-shots; grace/cadence/coalesce per Python `jobs.py`/`missed_runs.py`.
+//! - [`DelegateRunner`]: background delegation registry — spawn a tokio
+//!   task calling an injected [`TurnFn`], CAS lifecycle
+//!   `pending -> running -> done|failed|cancelled`, per-delegation
+//!   cancellation token. Agent wiring is Wave 3.
+//!
+//! Deliberate Wave-2 reductions (documented at each site): no jobs.json
+//! strangler import, no pending-slot/extra-fire machinery, no delivery-lane
+//! zoo (one port call per fire; `local` is save-only), no startup recovery
+//! sweeps beyond lease expiry, and recurring advancement happens at claim
+//! time (at-most-once) instead of Python's completion-time re-anchor.
+
+pub mod delegate;
+pub mod error;
+pub mod schedule;
+pub mod scheduler;
+pub mod store;
+
+pub use delegate::{DelegateRequest, DelegateResult, DelegateRunner, TurnFn};
+pub use error::{CronError, CronResult};
+pub use schedule::Schedule;
+pub use scheduler::{DueJob, Scheduler, TickOutcome};
+pub use store::{
+    Attempt, ClaimedJob, CronStore, DelegationRecord, DelegationState, Job, JobState, NewJob,
+};

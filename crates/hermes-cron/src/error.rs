@@ -1,0 +1,33 @@
+//! Error taxonomy for `hermes-cron` (thiserror, library-style).
+
+/// Result alias used across this crate.
+pub type CronResult<T> = Result<T, CronError>;
+
+/// Every failure this crate reports. SQL failures keep the rusqlite error;
+/// validation failures name the offending input so callers can show it.
+#[derive(Debug, thiserror::Error)]
+pub enum CronError {
+    /// Filesystem failure opening/creating the owned `cron.db` or its lock sidecar.
+    #[error("cron store I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// SQLite failure against the owned `cron.db`.
+    #[error("cron store SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// A schedule string/expression does not parse or is out of range.
+    #[error("invalid schedule: {0}")]
+    InvalidSchedule(String),
+    /// A timezone name is not a resolvable IANA zone (Python `normalize_timezone` parity:
+    /// a typo must never reach the tick loop).
+    #[error("invalid timezone: {0}")]
+    InvalidTimezone(String),
+    /// No job/delegation with that id exists in the owned store.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// The caller's claim token no longer owns the job (stale runner fence,
+    /// Python `mark_job_run(expected_fire_owner=…)` parity).
+    #[error("claim lost for job {0}")]
+    ClaimLost(String),
+    /// The record's current state forbids the requested transition.
+    #[error("invalid state for {0}: {1}")]
+    InvalidState(String, String),
+}

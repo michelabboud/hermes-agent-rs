@@ -1,0 +1,29 @@
+[package]
+name = "hermes-providers"
+version = "0.1.0"
+edition = "2024"
+description = "Provider registry, fallback pool transport, usage pricing, prompt-cache metrics, and model-metadata TTL cache for the Hermes Rust port (Wave 2)"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# OAuth2 PKCE helpers (loopback listener binds 127.0.0.1:0 only). Off by
+# default so the core crate stays free of the oauth2 dependency tree; the
+# integrator enables it where sign-in flows are wired.
+oauth2-pkce = ["dep:oauth2"]
+
+[dependencies]
+hermes-llm = { path = "../hermes-llm" }
+hermes-contracts = { path = "../hermes-contracts" }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+async-trait = "0.1.92"
+secrecy = "0.10.3"
+rust_decimal = { version = "1.43.0", features = ["serde"] }
+tempfile = "3.27.0"
+oauth2 = { version = "5.0.0", default-features = false, optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }

@@ -13,4 +13,9 @@ members = [
     "crates/hermes-context",
     "crates/hermes-agent",
     "crates/hermes-cli",
+    "crates/hermes-security",
+    "crates/hermes-providers",
+    "crates/hermes-observe",
+    "crates/hermes-skills",
+    "crates/hermes-cron",
 ]

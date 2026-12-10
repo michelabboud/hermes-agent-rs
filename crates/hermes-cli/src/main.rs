@@ -300,6 +300,7 @@ async fn seed_system_once(ctx: &ChatContext, session_id: &SessionId) -> Result<(
         home_display: ctx.profile_home.display().to_string(),
         profile_name: ctx.profile_name.clone(),
         date: utc_today_string(),
+        ..Default::default()
     };
     ctx.store
         .append_messages(AppendMessagesRequest {

@@ -12,11 +12,11 @@
 //! | `rebuilt` | `restart_with_rebuilt_messages` |
 //! | `length_continuation` | `restart_with_length_continuation` |
 //!
-//! Wave 1 wires only `retry_count` / `max_retries` (transport-error retries).
-//! The restart flags are armed and taken here as data; the recovery paths
-//! that arm them (redirect checkpoints, compression, fallback rebuilds,
-//! length continuation) land with Wave 2 recovery work. Each flag is
-//! one-shot: a `take_*` consumes it and returns `true` exactly once.
+//! Wave 2 wires `compressed` (overflow compaction restart) and
+//! `length_continuation` (truncation + wedged-stream continuation) in the
+//! loop; `redirected`/`rebuilt` remain data-only until redirect/fallback
+//! work lands. Each flag is one-shot: a `take_*` consumes it and returns
+//! `true` exactly once.
 
 /// One-shot restart signals plus retry counter for a single API attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]

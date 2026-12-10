@@ -7,8 +7,15 @@
 //! profile. A miss inside an installed scope is `Ok(None)`, never another
 //! profile's value.
 //!
-//! Wave 0 ships no credentials DB and no file vault; those arrive in
-//! Wave 2-E. [`SecretSource`] is the seam they will plug into.
+//! Wave 2-E adds the real sources ([`EnvSecretSource`],
+//! [`CommandSecretSource`], [`FileSecretSource`]) and the secrets-owned
+//! credentials SQLite store ([`CredentialsStore`], its own file only —
+//! never shared with any other component's DB). Values in the
+//! credentials DB are stored as-is bytes for now; encryption at rest
+//! (age) is Wave 3 hardening and is deliberately not half-implemented
+//! here. Sources are consulted only through the scope gate
+//! ([`scoped_fetch`]) or while building a scope
+//! ([`collect_profile_scope`]); [`ProfileScope`] itself stays fail-closed.
 //!
 //! Callers that run single-profile must still install a scope (possibly
 //! the profile's own loaded map) before reading scoped secrets; there is
@@ -22,7 +29,12 @@ use std::sync::Arc;
 use secrecy::SecretString;
 use zeroize::Zeroize;
 
+pub mod credentials;
+pub mod sources;
+
+pub use credentials::CredentialsStore;
 pub use secrecy::ExposeSecret;
+pub use sources::{CommandSecretSource, EnvSecretSource, FileSecretSource};
 
 /// A secret name is not visible because no [`ProfileScope`] is installed
 /// for the current task. This is the fail-closed error: callers must not
@@ -44,6 +56,10 @@ pub enum SecretError {
         "invalid profile name '{profile}': must match ^[a-z0-9][a-z0-9_-]{{0,63}}$ (hermes-home ProfileName contract)"
     )]
     InvalidProfile { profile: String },
+    #[error("credentials store '{path}' failed: {message}")]
+    Credentials { path: String, message: String },
+    #[error("secret file '{path}' failed: {message}")]
+    SecretFile { path: String, message: String },
 }
 
 /// Profile-name grammar shared with `hermes-home`'s `ProfileName`:
@@ -171,6 +187,59 @@ pub fn scoped_secret(name: &str) -> Result<Option<SecretString>, UnscopedSecretE
 /// name so the two cases cannot be confused at call sites.
 pub fn scoped_secret_or_unscoped(name: &str) -> Result<Option<SecretString>, UnscopedSecretError> {
     scoped_secret(name)
+}
+
+/// Error from [`scoped_fetch`]: the two cases a caller must not confuse —
+/// no scope installed (abort; never consult a source) versus a source
+/// failure inside an installed scope.
+#[derive(Debug, thiserror::Error)]
+pub enum ScopedFetchError {
+    #[error("{0}")]
+    Unscoped(#[from] UnscopedSecretError),
+    #[error("{0}")]
+    Source(#[from] SecretError),
+}
+
+/// Fetch `name` from `source`, but only inside an installed
+/// [`ProfileScope`]. With no scope active this returns
+/// [`ScopedFetchError::Unscoped`] *before* the source is consulted
+/// (fail-closed: a source must never become an unscoped back door to
+/// the process environment or another profile's store). Inside a scope
+/// the source is asked directly; the scope's own map remains the
+/// synchronous fast path via [`scoped_secret`].
+pub async fn scoped_fetch(
+    source: &dyn SecretSource,
+    name: &str,
+) -> Result<Option<SecretString>, ScopedFetchError> {
+    if current_scope().is_none() {
+        return Err(UnscopedSecretError {
+            name: name.to_string(),
+        }
+        .into());
+    }
+    Ok(source.fetch(name).await?)
+}
+
+/// Build a [`ProfileScope`] by consulting `sources` in order for each of
+/// `names`; the first hit wins (staged publish: nothing is installed
+/// until the caller wraps reads in [`with_profile_scope`]). This is the
+/// one place sources are consulted scope-free — it *creates* the scope.
+/// A source error aborts the build (no partial scope).
+pub async fn collect_profile_scope(
+    profile: impl Into<String>,
+    sources: &[Arc<dyn SecretSource>],
+    names: &[String],
+) -> Result<ProfileScope, SecretError> {
+    let mut secrets: HashMap<String, SecretString> = HashMap::new();
+    for name in names {
+        for source in sources {
+            if let Some(value) = source.fetch(name).await? {
+                secrets.insert(name.clone(), value);
+                break;
+            }
+        }
+    }
+    ProfileScope::try_new(profile, secrets)
 }
 
 /// A pluggable secret provider (environment overlay, 1Password, Bitwarden,

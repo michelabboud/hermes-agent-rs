@@ -1,4 +1,4 @@
-//! `hermes-agent`: conversation turn loop (Wave 1 skeleton).
+//! `hermes-agent`: conversation turn loop (Wave 1 skeleton + Wave 2 recovery).
 //!
 //! Ports the one-turn flow of Python `agent/conversation_loop.py`
 //! `run_conversation` over the frozen Wave 0/1 contracts:
@@ -12,28 +12,50 @@
 //!   one-shot grace call (Python `agent/iteration_budget.py`).
 //! - [`TurnRetryState`]: one-shot restart flags (redirect/compressed/
 //!   rebuilt/length) + `retry_count`/`max_retries` (Python
-//!   `agent/turn_retry_state.py` subset; restart handling is Wave 2).
+//!   `agent/turn_retry_state.py` subset).
 //! - [`CancellationToken`] checks at iteration/API boundaries exit as
 //!   `interrupted` with partial work preserved in the store.
 //!
-//! Transport errors retry up to `max_retries = 3` per iteration, then the
-//! turn fails with `all_retries_exhausted_no_response`. No compression and
-//! no provider fallback ladder yet (Wave 2): a single transport, a single
-//! session port, a single tool registry.
+//! Wave 2 recovery depth (see [`classify`], [`compact`], [`truncation`],
+//! [`gates`], [`partial`]): every transport error is classified by
+//! [`classify::classify`] and acted on — overflow compacts the working
+//! transcript (byte-scored, drop-middle) and restarts under
+//! `TurnRetryState.compressed`; retryable errors spend `max_retries`;
+//! auth/billing/content-policy/non-retryable fail fast (credential pool
+//! and fallback ladder are W2-A2). `finish_reason=length` joins fragments
+//! under a bounded continuation ladder, empty responses re-prompt a
+//! bounded number of times, a [`gates::StopGate`] may hold a candidate
+//! final answer for verification, and a wedged stream's partial text is
+//! preserved as a marked assistant row before any retry/fail decision.
 
 pub mod agent;
 pub mod budget;
+pub mod classify;
+pub mod compact;
 pub mod error;
+pub mod gates;
+pub mod partial;
 pub mod result;
 pub mod retry;
+pub mod truncation;
 
 pub use agent::{Agent, AgentConfig, DEFAULT_MAX_OUTER_ERRORS, accumulate_events};
 pub use budget::IterationBudget;
+pub use classify::{FailoverClass, classify};
+pub use compact::{compact_transcript, made_progress, serialized_bytes};
 pub use error::{AgentError, AgentResult};
+pub use gates::{FnGate, GateDecision, PassGate, StopGate};
+pub use partial::{PARTIAL_STREAM_STUB_ID, PartialStreamFailure, PartialStreamTransport};
 pub use result::{
-    REASON_ALL_RETRIES_EXHAUSTED, REASON_BUDGET_EXHAUSTED, REASON_INTERRUPTED,
-    REASON_OUTER_LOOP_ERROR_BOUND, REASON_SESSION_PERSISTENCE_FAILED, REASON_TEXT_RESPONSE,
-    REASON_UNKNOWN, TurnResult,
+    REASON_ALL_RETRIES_EXHAUSTED, REASON_AUTH_FAILED, REASON_BILLING_FAILED,
+    REASON_BUDGET_EXHAUSTED, REASON_CONTENT_POLICY, REASON_CONTEXT_OVERFLOW, REASON_EMPTY_RESPONSE,
+    REASON_INTERRUPTED, REASON_NON_RETRYABLE, REASON_OUTER_LOOP_ERROR_BOUND,
+    REASON_SESSION_PERSISTENCE_FAILED, REASON_STREAM_INTERRUPTED, REASON_TEXT_RESPONSE,
+    REASON_TRUNCATED, REASON_UNKNOWN, TurnResult,
 };
 pub use retry::{DEFAULT_MAX_RETRIES, TurnRetryState};
 pub use tokio_util::sync::CancellationToken;
+pub use truncation::{
+    EMPTY_RESPONSE_NUDGE, LENGTH_CONTINUATION_NETWORK_STUB, LENGTH_CONTINUATION_OUTPUT_LIMIT,
+    continuation_prompt, join_truncated_parts,
+};

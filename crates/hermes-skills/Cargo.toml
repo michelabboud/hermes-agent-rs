@@ -1,0 +1,23 @@
+[package]
+name = "hermes-skills"
+version = "0.1.0"
+edition = "2024"
+description = "Skills manager core for the Hermes Rust port (Wave 2): discovery, slash/bundle resolution, scanner guard, usage ledger, md5 manifests"
+license = "MIT OR Apache-2.0"
+
+
+[features]
+default = ["watch"]
+watch = ["dep:notify", "dep:notify-debouncer-mini"]
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tempfile = "3.27.0"
+ignore = "0.4.35"
+md-5 = "0.11.0"
+hermes-yaml = { path = "../hermes-yaml" }
+notify = { version = "9.0.0", optional = true }
+notify-debouncer-mini = { version = "0.8.0", optional = true }
+hermes-security = { path = "../hermes-security" }
