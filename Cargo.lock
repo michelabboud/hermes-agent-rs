@@ -980,6 +980,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermes-gateway"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hermes-contracts",
+ "hermes-store",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "hermes-home"
 version = "0.1.0"
 dependencies = [

@@ -18,4 +18,5 @@ members = [
     "crates/hermes-observe",
     "crates/hermes-skills",
     "crates/hermes-cron",
+    "crates/hermes-gateway",
 ]
