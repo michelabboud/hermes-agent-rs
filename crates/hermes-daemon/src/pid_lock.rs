@@ -79,11 +79,32 @@ pub fn pid_is_live(pid: u32) -> bool {
     // SAFETY: kill(2) with signal 0 is a pure existence probe; it
     // sends nothing. pid fits in libc::pid_t for any realistic pid.
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
+    let exists = rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if !exists {
+        return false;
     }
-    let errno = std::io::Error::last_os_error();
-    errno.raw_os_error() == Some(libc::EPERM)
+    // A zombie child still answers kill(pid, 0) but is finished:
+    // dashboard-spawned actions would otherwise poll as running
+    // forever. Linux: state Z/X in /proc/<pid>/stat means dead.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && proc_state_is_dead(&stat)
+    {
+        return false;
+    }
+    true
+}
+
+/// True when a `/proc/<pid>/stat` line's state field (first token
+/// after the parenthesised comm) is Zombie or Dead.
+fn proc_state_is_dead(stat: &str) -> bool {
+    let Some(close) = stat.rfind(')') else {
+        return false;
+    };
+    matches!(
+        stat[close + 1..].split_whitespace().next(),
+        Some("Z" | "X" | "x")
+    )
 }
 
 /// Start-time fingerprint for `pid` (PID-reuse guard). On Linux this
@@ -458,6 +479,17 @@ mod tests {
     #[test]
     fn pid_zero_is_never_live() {
         assert!(!pid_is_live(0));
+    }
+
+    #[test]
+    fn proc_state_dead_only_for_zombie_or_dead() {
+        assert!(proc_state_is_dead("123 (hermes) Z 1 2 3"));
+        assert!(proc_state_is_dead("123 (hermes) X 1 2 3"));
+        assert!(!proc_state_is_dead("123 (hermes) S 1 2 3"));
+        assert!(!proc_state_is_dead("123 (hermes) R 1 2 3"));
+        // comm may contain parens/spaces; state follows the last ')'.
+        assert!(proc_state_is_dead("123 (weird (name)) Z 1 2 3"));
+        assert!(!proc_state_is_dead("no parens here"));
     }
 
     #[test]
