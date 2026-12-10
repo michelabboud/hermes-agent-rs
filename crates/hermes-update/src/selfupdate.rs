@@ -911,7 +911,8 @@ f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6\trefs/tags/checkpoint/not-a-version\n\
         assert!(can_apply(DEFAULT_REMOTE_URL, &target));
         // Running-process exe path after an atomic replace carries a
         // " (deleted)" suffix; the live replacement file still counts.
-        let deleted = Path::new(&format!("{} (deleted)", target.display()));
+        let deleted_text = format!("{} (deleted)", target.display());
+        let deleted = Path::new(&deleted_text);
         assert!(can_apply(DEFAULT_REMOTE_URL, deleted));
         assert!(!can_apply("", &target));
         assert!(!can_apply("-oProxyCommand=id", &target));
