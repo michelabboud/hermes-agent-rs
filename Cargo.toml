@@ -27,4 +27,12 @@ members = [
     "crates/hermes-tui-gateway",
     "crates/hermes-acp",
     "crates/hermes-daemon",
+    "crates/hermes-browser",
+    "crates/hermes-media",
+    "crates/hermes-extensions",
+    "crates/hermes-lsp",
+    "crates/hermes-goals",
+    "crates/hermes-kanban",
+    "crates/hermes-bots",
+    "crates/hermes-pm",
 ]

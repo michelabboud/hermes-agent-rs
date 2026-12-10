@@ -1,0 +1,18 @@
+[package]
+name = "hermes-goals"
+version = "0.1.0"
+edition = "2024"
+description = "Goals and loops core for the Hermes Rust port (Wave 4 W4-E): single canonical GoalState/LoopState schemas over a store state_meta trait, CAS updates, judge counters, tick loop runner. Owns NO database."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+hermes-session-rules = { path = "../hermes-session-rules" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+
+# Standalone [workspace] so `cargo test` works inside this crate dir
+# before integration; the integrator strips it at merge.

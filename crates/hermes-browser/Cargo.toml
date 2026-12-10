@@ -1,0 +1,32 @@
+[package]
+name = "hermes-browser"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Browser CDP supervision (janitor, profile vault, SSRF guard) and computer-use JSONL channel for the Hermes Rust port (Wave 4 W4-A)"
+
+[features]
+default = []
+# Real chromiumoxide launch/connect path. Default off: the supervisor,
+# janitor, vault, SSRF guard and CUA channel are fully tested through the
+# Launcher seam without linking the (pre-1.0, heavy codegen) CDP types.
+live = ["dep:chromiumoxide", "dep:tokio"]
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.21"
+url = "=2.5.9"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+chromiumoxide = { version = "=0.9.1", optional = true }
+tokio = { version = "=1.54.1", optional = true, features = ["process", "rt"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+# Standalone-workspace shim so `cargo test` works inside this crate dir
+# before the integrator adds the crate to the root workspace members.
+# The integrator strips this table at merge; do not rely on it.

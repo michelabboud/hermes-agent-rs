@@ -1,0 +1,740 @@
+//! The owned-database holder: one caller-supplied `kanban.db` path,
+//! WAL mode, `BEGIN IMMEDIATE` write transactions with busy retry.
+//!
+//! Single-writer discipline comes from SQLite itself (WAL +
+//! `BEGIN IMMEDIATE` + CAS `UPDATE ... WHERE status = expected` with
+//! row-count checks), not from an advisory file lock — so two holders
+//! (two dispatchers, threads or processes) racing on the same file can
+//! never double-claim: exactly one CAS updates a row. Python reaches
+//! the same invariant with a per-board dispatch lock plus CAS; the
+//! lock only serializes ticks, the CAS is the correctness mechanism.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+
+use crate::error::{KanbanError, KanbanResult};
+use crate::types::{BlockKind, Task, TaskEvent, TaskRun, TaskStatus};
+
+/// File names this crate must always refuse (hard constraint 1): they
+/// belong to `hermes-store`, `hermes-secrets`, `hermes-cron`, and
+/// `hermes-observe`.
+const FOREIGN_DB_NAMES: [&str; 4] = ["state.db", "credentials.db", "cron.db", "metrics.db"];
+
+/// SQLite busy timeout per attempt (ms). Python's default is 120 s
+/// (`DEFAULT_BUSY_TIMEOUT_MS`); the write helper additionally retries
+/// whole transactions, so a shorter per-attempt wait composes to the
+/// same patience without hiding a wedged writer for two minutes.
+const BUSY_TIMEOUT_MS: u64 = 10_000;
+
+/// Total patience for acquiring the write lock, seconds.
+const WRITE_PATIENCE_S: f64 = 30.0;
+
+/// Sole holder for one owned `kanban.db` file.
+pub struct KanbanDb {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl KanbanDb {
+    /// Open (creating if absent) the owned database at `path` and apply
+    /// the schema idempotently.
+    ///
+    /// Refuses foreign database names (`state.db`, `credentials.db`,
+    /// `cron.db`, `metrics.db`) before touching the filesystem.
+    /// Callers must pass a path inside this component's own profile
+    /// home (tests pass throwaway `tempfile::TempDir` paths); the
+    /// expected file name is `kanban.db`.
+    pub fn open(path: &Path) -> KanbanResult<Self> {
+        refuse_foreign(path)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;\
+             PRAGMA foreign_keys=ON;\
+             PRAGMA synchronous=FULL;",
+        )?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(KanbanError::InvalidInput(format!(
+                "journal_mode is {mode:?} for {}, expected WAL",
+                path.display()
+            )));
+        }
+        let db = Self {
+            path: path.to_path_buf(),
+            conn: Mutex::new(conn),
+        };
+        db.write_txn(crate::schema::migrate)?;
+        Ok(db)
+    }
+
+    /// The owned database path this holder opened.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Run `f` against the connection (reads/inspection hook).
+    pub fn with_connection<R>(
+        &self,
+        f: impl FnOnce(&Connection) -> KanbanResult<R>,
+    ) -> KanbanResult<R> {
+        let conn = self.conn.lock().map_err(|_| KanbanError::LockPoisoned)?;
+        f(&conn)
+    }
+
+    /// Current stamped schema version (0 when the meta row is absent).
+    pub fn schema_version(&self) -> KanbanResult<i64> {
+        self.with_connection(|conn| {
+            let v: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM kanban_meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(v.and_then(|s| s.trim().parse().ok()).unwrap_or(0))
+        })
+    }
+
+    /// Run `f` inside `BEGIN IMMEDIATE`, retrying the whole callback
+    /// under lock contention until the patience budget expires.
+    /// `f` must be idempotent under replay (a rolled-back attempt
+    /// re-runs from scratch; every kernel write here is).
+    pub(crate) fn write_txn<R>(
+        &self,
+        f: impl Fn(&Transaction<'_>) -> KanbanResult<R>,
+    ) -> KanbanResult<R> {
+        enum Attempt<R> {
+            Done(R),
+            Busy,
+            Fatal(KanbanError),
+        }
+        let started = Instant::now();
+        loop {
+            let outcome = {
+                let mut conn = self.conn.lock().map_err(|_| KanbanError::LockPoisoned)?;
+                (|| -> Attempt<R> {
+                    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                        Ok(tx) => tx,
+                        Err(e) if is_busy_error(&e) => return Attempt::Busy,
+                        Err(e) => return Attempt::Fatal(e.into()),
+                    };
+                    match f(&tx) {
+                        Ok(value) => match tx.commit() {
+                            Ok(()) => Attempt::Done(value),
+                            Err(e) if is_busy_error(&e) => Attempt::Busy,
+                            Err(e) => Attempt::Fatal(e.into()),
+                        },
+                        Err(err) => {
+                            let _ = tx.rollback();
+                            if matches!(&err, KanbanError::Sqlite(e) if is_busy_error(e)) {
+                                Attempt::Busy
+                            } else {
+                                Attempt::Fatal(err)
+                            }
+                        }
+                    }
+                })()
+            };
+            match outcome {
+                Attempt::Done(v) => return Ok(v),
+                Attempt::Fatal(e) => return Err(e),
+                Attempt::Busy => {
+                    if started.elapsed().as_secs_f64() >= WRITE_PATIENCE_S {
+                        return Err(KanbanError::WriteBusy {
+                            waited_s: started.elapsed().as_secs_f64(),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(retry_sleep_ms()));
+                }
+            }
+        }
+    }
+}
+
+/// Refuse another component's database file name (constraint 1),
+/// before creating directories or touching the file.
+pub(crate) fn refuse_foreign(path: &Path) -> KanbanResult<()> {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Err(KanbanError::InvalidInput(format!(
+            "database path {} has no file name",
+            path.display()
+        )));
+    };
+    if FOREIGN_DB_NAMES
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+    {
+        return Err(KanbanError::ForeignDatabase {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// Whether a rusqlite failure is lock contention worth a retry.
+pub(crate) fn is_busy_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, _) => {
+            ffi.code == ErrorCode::DatabaseBusy || ffi.code == ErrorCode::DatabaseLocked
+        }
+        _ => {
+            let msg = err.to_string().to_lowercase();
+            msg.contains("database is locked")
+                || msg.contains("database table is locked")
+                || msg.contains("database is busy")
+        }
+    }
+}
+
+/// Small decorrelated retry sleep (5–45 ms) from a process-local counter.
+fn retry_sleep_ms() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    5 + (n.wrapping_mul(7) % 41)
+}
+
+/// Current epoch seconds — the default clock when a caller does not
+/// inject `now` (tests inject explicit times for lease control).
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `host:pid:nonce` claim-lock identity (Python `_claimer_id` is
+/// `host:pid`; the nonce keeps two claimers on one host distinct).
+pub(crate) fn claimer_id() -> String {
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
+    let host = if host.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        host
+    };
+    format!(
+        "{host}:{}:{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    )
+}
+
+/// Truncate failure text to `limit` chars (Python caps at 500).
+pub(crate) fn cap_chars(s: &str, limit: usize) -> String {
+    if s.chars().count() <= limit {
+        s.to_string()
+    } else {
+        s.chars().take(limit).collect()
+    }
+}
+
+/// First non-blank line, capped (Python `_first_line`).
+pub(crate) fn first_line(s: Option<&str>, limit: usize) -> String {
+    match s {
+        None => String::new(),
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return String::new();
+            }
+            cap_chars(trimmed.lines().next().unwrap_or(""), limit)
+        }
+    }
+}
+
+/// Whether `s` has any non-whitespace content.
+pub(crate) fn substantive(s: Option<&str>) -> bool {
+    s.map(|t| !t.trim().is_empty()).unwrap_or(false)
+}
+
+/// Column list for task row mapping (single source for SELECTs).
+pub(crate) const TASK_COLUMNS: &str = "id, title, body, assignee, status, priority, \
+    created_by, created_at, started_at, completed_at, workspace_kind, workspace_path, \
+    branch_name, project_id, claim_lock, claim_expires, tenant, result, idempotency_key, \
+    consecutive_failures, worker_pid, worker_started_at, last_failure_error, \
+    max_runtime_seconds, last_heartbeat_at, current_run_id, skills, model_override, \
+    provider_override, reasoning_effort, max_retries, goal_mode, goal_max_turns, \
+    session_id, block_kind, block_recurrences, completion_contract, scheduled_until, \
+    pr_url, pr_expected_head_sha";
+
+/// Map a `tasks` row. Unknown status is a typed error, never a panic;
+/// an unknown `block_kind` string degrades lossily to `None` (Python
+/// `_lossy_text` behaviour for outside writers).
+pub(crate) fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+    let status_raw: String = row.get("status")?;
+    // Carry the offending string in InvalidColumnName so `map_task_err`
+    // can report it precisely as `InvalidStatus`.
+    let status = TaskStatus::from_db_str(&status_raw)
+        .ok_or_else(|| rusqlite::Error::InvalidColumnName(status_raw.clone()))?;
+    let block_kind_raw: Option<String> = row.get("block_kind")?;
+    let skills_raw: Option<String> = row.get("skills")?;
+    let skills = skills_raw.and_then(|s| {
+        serde_json::from_str::<Vec<serde_json::Value>>(&s)
+            .ok()
+            .map(|vals| {
+                vals.iter()
+                    .filter_map(|v| v.as_str().map(|t| t.to_string()))
+                    .collect::<Vec<String>>()
+            })
+    });
+    Ok(Task {
+        id: row.get("id")?,
+        title: row.get("title")?,
+        body: row.get("body")?,
+        assignee: row.get("assignee")?,
+        status,
+        priority: row.get("priority")?,
+        created_by: row.get("created_by")?,
+        created_at: row.get("created_at")?,
+        started_at: row.get("started_at")?,
+        completed_at: row.get("completed_at")?,
+        workspace_kind: row.get("workspace_kind")?,
+        workspace_path: row.get("workspace_path")?,
+        branch_name: row.get("branch_name")?,
+        project_id: row.get("project_id")?,
+        claim_lock: row.get("claim_lock")?,
+        claim_expires: row.get("claim_expires")?,
+        tenant: row.get("tenant")?,
+        result: row.get("result")?,
+        idempotency_key: row.get("idempotency_key")?,
+        consecutive_failures: row.get("consecutive_failures")?,
+        worker_pid: row.get("worker_pid")?,
+        worker_started_at: row.get("worker_started_at")?,
+        last_failure_error: row.get("last_failure_error")?,
+        max_runtime_seconds: row.get("max_runtime_seconds")?,
+        last_heartbeat_at: row.get("last_heartbeat_at")?,
+        current_run_id: row.get("current_run_id")?,
+        skills,
+        model_override: row.get("model_override")?,
+        provider_override: row.get("provider_override")?,
+        reasoning_effort: row.get("reasoning_effort")?,
+        max_retries: row.get("max_retries")?,
+        goal_mode: row.get::<_, i64>("goal_mode")? != 0,
+        goal_max_turns: row.get("goal_max_turns")?,
+        session_id: row.get("session_id")?,
+        block_kind: block_kind_raw.as_deref().and_then(BlockKind::from_db_str),
+        block_recurrences: row.get("block_recurrences")?,
+        completion_contract: row.get("completion_contract")?,
+        scheduled_until: row.get("scheduled_until")?,
+        pr_url: row.get("pr_url")?,
+        pr_expected_head_sha: row.get("pr_expected_head_sha")?,
+    })
+}
+
+/// Map a typed status failure into [`KanbanError::InvalidStatus`].
+/// `task_from_row` signals it via `InvalidColumnName`; reads translate.
+pub(crate) fn map_task_err(_task_id: &str, err: rusqlite::Error) -> KanbanError {
+    match err {
+        rusqlite::Error::InvalidColumnName(name) => KanbanError::InvalidStatus(name.to_string()),
+        other => other.into(),
+    }
+}
+
+/// Load one task inside any connection/transaction.
+pub(crate) fn load_task(conn: &Connection, task_id: &str) -> KanbanResult<Option<Task>> {
+    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1");
+    match conn.query_row(&sql, [task_id], task_from_row) {
+        Ok(t) => Ok(Some(t)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(map_task_err(task_id, e)),
+    }
+}
+
+/// Map a `task_runs` row.
+pub(crate) fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRun> {
+    Ok(TaskRun {
+        id: row.get("id")?,
+        task_id: row.get("task_id")?,
+        profile: row.get("profile")?,
+        step_key: row.get("step_key")?,
+        status: row.get("status")?,
+        claim_lock: row.get("claim_lock")?,
+        claim_expires: row.get("claim_expires")?,
+        worker_pid: row.get("worker_pid")?,
+        worker_started_at: row.get("worker_started_at")?,
+        max_runtime_seconds: row.get("max_runtime_seconds")?,
+        last_heartbeat_at: row.get("last_heartbeat_at")?,
+        started_at: row.get("started_at")?,
+        ended_at: row.get("ended_at")?,
+        outcome: row.get("outcome")?,
+        summary: row.get("summary")?,
+        metadata: row.get("metadata")?,
+        error: row.get("error")?,
+    })
+}
+
+/// Map a `task_events` row.
+pub(crate) fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskEvent> {
+    Ok(TaskEvent {
+        id: row.get("id")?,
+        task_id: row.get("task_id")?,
+        run_id: row.get("run_id")?,
+        kind: row.get("kind")?,
+        payload: row.get("payload")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+// --- Transaction-internal helpers shared by kernel operations ---
+
+/// Append one `task_events` row (caller holds the write txn).
+pub(crate) fn append_event(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    kind: &str,
+    payload: Option<serde_json::Value>,
+    run_id: Option<i64>,
+    now: i64,
+) -> KanbanResult<i64> {
+    let payload_text = payload.map(|v| v.to_string());
+    tx.execute(
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![task_id, run_id, kind, payload_text, now],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// The task's `current_run_id`, if any.
+pub(crate) fn current_run_id(conn: &Connection, task_id: &str) -> KanbanResult<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT current_run_id FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Parameters for closing a run (Python `_end_run` kwargs).
+#[derive(Debug, Clone)]
+pub(crate) struct EndRun<'a> {
+    pub outcome: &'a str,
+    /// Run status; defaults to `outcome` when `None`.
+    pub status: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub metadata: Option<serde_json::Value>,
+    pub now: i64,
+}
+
+impl<'a> EndRun<'a> {
+    /// Bare close: outcome only, no summary/error/metadata.
+    pub(crate) fn new(outcome: &'a str, now: i64) -> Self {
+        Self {
+            outcome,
+            status: None,
+            summary: None,
+            error: None,
+            metadata: None,
+            now,
+        }
+    }
+}
+
+/// Close the active run (status defaults to outcome) and clear
+/// `current_run_id`. Run pid/lock evidence stays on the closed row
+/// (Python `_end_run`); returns the closed run id, if any.
+pub(crate) fn end_run(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    end: &EndRun<'_>,
+) -> KanbanResult<Option<i64>> {
+    let Some(run_id) = current_run_id(tx, task_id)? else {
+        return Ok(None);
+    };
+    let metadata_text = end.metadata.clone().map(|v| v.to_string());
+    tx.execute(
+        "UPDATE task_runs SET status = ?1, outcome = ?2, summary = ?3, error = ?4, \
+            metadata = ?5, ended_at = ?6, claim_expires = NULL \
+         WHERE id = ?7 AND ended_at IS NULL",
+        rusqlite::params![
+            end.status.unwrap_or(end.outcome),
+            end.outcome,
+            end.summary,
+            end.error,
+            metadata_text,
+            end.now,
+            run_id
+        ],
+    )?;
+    tx.execute(
+        "UPDATE tasks SET current_run_id = NULL WHERE id = ?1",
+        [task_id],
+    )?;
+    Ok(Some(run_id))
+}
+
+/// Insert a zero-duration closed run for a never-claimed task so
+/// handoff fields survive (Python `_synthesize_ended_run`).
+pub(crate) fn synthesize_ended_run(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    outcome: &str,
+    summary: Option<&str>,
+    metadata: Option<serde_json::Value>,
+    profile: Option<String>,
+    now: i64,
+) -> KanbanResult<i64> {
+    let (assignee, step_key): (Option<String>, Option<String>) = tx
+        .query_row(
+            "SELECT assignee, current_step_key FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None));
+    let metadata_text = metadata.map(|v| v.to_string());
+    tx.execute(
+        "INSERT INTO task_runs \
+            (task_id, profile, step_key, status, outcome, summary, metadata, started_at, ended_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
+            task_id,
+            profile.or(assignee),
+            step_key,
+            outcome,
+            outcome,
+            summary,
+            metadata_text,
+            now,
+            now
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// `_end_run`, synthesizing a closed run when none was active and
+/// `synthesize` holds.
+pub(crate) fn end_or_synthesize_run(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    end: &EndRun<'_>,
+    synthesize: bool,
+    profile: Option<String>,
+) -> KanbanResult<Option<i64>> {
+    if let Some(run_id) = end_run(tx, task_id, end)? {
+        return Ok(Some(run_id));
+    }
+    if synthesize {
+        Ok(Some(synthesize_ended_run(
+            tx,
+            task_id,
+            end.outcome,
+            end.summary,
+            end.metadata.clone(),
+            profile,
+            end.now,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Whether every direct parent is `done`/`archived` (vacuously true
+/// with no parents). Missing parent rows count as unsatisfied.
+pub(crate) fn parents_satisfied(conn: &Connection, task_id: &str) -> KanbanResult<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM task_links l \
+         LEFT JOIN tasks p ON p.id = l.parent_id \
+         WHERE l.child_id = ?1 AND (p.id IS NULL OR p.status NOT IN ('done', 'archived'))",
+        [task_id],
+        |row| row.get(0),
+    )?;
+    Ok(n == 0)
+}
+
+/// `(parent_id, status)` for every unsatisfied direct parent, id order.
+pub(crate) fn unsatisfied_parents(
+    conn: &Connection,
+    task_id: &str,
+) -> KanbanResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.status FROM task_links l \
+         JOIN tasks p ON p.id = l.parent_id \
+         WHERE l.child_id = ?1 AND p.status NOT IN ('done', 'archived') \
+         ORDER BY p.id",
+    )?;
+    let mut rows = stmt.query([task_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push((row.get(0)?, row.get(1)?));
+    }
+    Ok(out)
+}
+
+/// `ready` if every parent is terminal else `todo` (Python
+/// `_landing_status_after_parents`).
+pub(crate) fn landing_status(conn: &Connection, task_id: &str) -> KanbanResult<TaskStatus> {
+    Ok(if parents_satisfied(conn, task_id)? {
+        TaskStatus::Ready
+    } else {
+        TaskStatus::Todo
+    })
+}
+
+/// Newest event payload of `kind` (optionally scoped to a run), parsed
+/// leniently: malformed JSON reads as an empty object, never panics.
+pub(crate) fn latest_event_payload(
+    conn: &Connection,
+    task_id: &str,
+    kind: &str,
+    run_id: Option<i64>,
+) -> KanbanResult<Option<serde_json::Value>> {
+    let raw: Option<Option<String>> = match run_id {
+        Some(rid) => conn
+            .query_row(
+                "SELECT payload FROM task_events WHERE task_id = ?1 AND kind = ?2 AND run_id = ?3 \
+                 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![task_id, kind, rid],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT payload FROM task_events WHERE task_id = ?1 AND kind = ?2 \
+                 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![task_id, kind],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?,
+    };
+    Ok(raw
+        .flatten()
+        .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)))
+}
+
+/// True when the newest `blocked`/`unblocked` event is `blocked`, or a
+/// sticky `gave_up` trip postdates the last `unblocked` (Python
+/// `_has_sticky_block`). Sticky blocks wait for an operator.
+pub(crate) fn has_sticky_block(conn: &Connection, task_id: &str) -> KanbanResult<bool> {
+    let newest: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM task_events \
+             WHERE task_id = ?1 AND kind IN ('blocked', 'unblocked') \
+             ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if newest.as_deref() == Some("blocked") {
+        return Ok(true);
+    }
+    // Newest gave_up after the last unblocked, with sticky=true.
+    let trip: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM task_events \
+             WHERE task_id = ?1 AND kind = 'gave_up' AND id > COALESCE( \
+                 (SELECT MAX(id) FROM task_events WHERE task_id = ?1 AND kind = 'unblocked'), 0) \
+             ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(text) = trip
+        && let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        return Ok(payload
+            .get("sticky")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false));
+    }
+    Ok(false)
+}
+
+/// `review` when the newest lifecycle event carries a review
+/// resume/retry/source status, else `ready` (Python
+/// `_resume_status_from_events`).
+pub(crate) fn resume_status(conn: &Connection, task_id: &str) -> KanbanResult<TaskStatus> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM task_events WHERE task_id = ?1 AND kind IN \
+                 ('blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', \
+                  'unblocked', 'changes_requested', 'review_reopened', 'status', \
+                  'reclaimed', 'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited') \
+             ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(text) = raw
+        && let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        for key in ["resume_status", "retry_status", "source_status"] {
+            if payload.get(key).and_then(|v| v.as_str()) == Some("review") {
+                return Ok(TaskStatus::Review);
+            }
+        }
+    }
+    Ok(TaskStatus::Ready)
+}
+
+/// Retry phase for a run: `review` when its `claimed` event says it
+/// was claimed from review, else `ready` (Python `_retry_status_for_run`).
+pub(crate) fn retry_status_for_run(
+    conn: &Connection,
+    task_id: &str,
+    run_id: Option<i64>,
+) -> KanbanResult<TaskStatus> {
+    let rid = match run_id {
+        Some(r) => Some(r),
+        None => current_run_id(conn, task_id)?,
+    };
+    if let Some(rid) = rid
+        && let Some(payload) = latest_event_payload(conn, task_id, "claimed", Some(rid))?
+        && payload.get("source_status").and_then(|v| v.as_str()) == Some("review")
+    {
+        return Ok(TaskStatus::Review);
+    }
+    Ok(TaskStatus::Ready)
+}
+
+/// Close a leaked still-`running` run when the task sits in one of
+/// `statuses` (invariant recovery on unblock/reclaim paths).
+pub(crate) fn reclaim_dangling_run_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    statuses: &[TaskStatus],
+    now: i64,
+) -> KanbanResult<()> {
+    let Some(task) = load_task(tx, task_id)? else {
+        return Ok(());
+    };
+    if !statuses.contains(&task.status) {
+        return Ok(());
+    }
+    if current_run_id(tx, task_id)?.is_some() {
+        end_run(
+            tx,
+            task_id,
+            &EndRun {
+                status: Some("reclaimed"),
+                ..EndRun::new("reclaimed", now)
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether a task row carries a live worker claim worth fencing.
+/// Python requires a live PID + fingerprint; this kernel (which never
+/// spawns or signals workers itself) fences on a recorded worker PID
+/// under an unexpired claim — see crate docs for the deviation.
+pub(crate) fn claim_is_live(task: &Task, now: i64) -> bool {
+    task.status == TaskStatus::Running
+        && task.claim_lock.is_some()
+        && task.worker_pid.is_some()
+        && task.claim_expires.map(|e| e > now).unwrap_or(false)
+}

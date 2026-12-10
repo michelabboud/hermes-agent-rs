@@ -32,6 +32,7 @@
 //! transcript repair/dedupe, and display-identity hashing.
 
 pub mod holder;
+pub mod portability;
 pub mod read_only;
 pub mod reconcile;
 pub mod repo;
@@ -42,6 +43,10 @@ mod error;
 
 pub use error::{StoreError, StoreResult};
 pub use holder::StoreHolder;
+pub use portability::{
+    ExportReport, ForeignImportOutcome, ForeignParseReport, ForeignSession, ForeignTurn,
+    ImportReport, PortabilityError, PortabilityResult, WriterLease,
+};
 pub use read_only::ReadOnlyStore;
 pub use repo::{LineageRepo, MessageRepo, SessionRepo};
 pub use search::{MAX_SEARCH_QUERY_CHARS, MessageSearchFilter, MessageSearchHit, SearchSort};

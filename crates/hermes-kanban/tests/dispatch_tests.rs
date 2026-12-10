@@ -1,0 +1,476 @@
+//! Dispatcher tests: exit classification matrix, concurrency bound,
+//! lease reclaim inside the tick, PR mismatch booking, and the
+//! two-dispatcher / two-holder race (never double-claim).
+
+use hermes_kanban::{
+    BlockKind, CreateTask, Dispatcher, ExitClassification, KanbanDb, RawExit, TaskStatus,
+    WorkerContext, WorkerOutcome, booked_exit_for_raw, classify_exit_code, classify_outcome,
+    classify_worker_exit,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Barrier, Mutex};
+
+const T0: i64 = 1_700_000_000;
+
+fn open_temp() -> (tempfile::TempDir, KanbanDb, PathBuf) {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = dir.path().join("kanban.db");
+    let db = KanbanDb::open(&path).expect("open kanban db");
+    (dir, db, path)
+}
+
+fn create(db: &KanbanDb, title: &str) -> hermes_kanban::Task {
+    db.create_task(
+        &CreateTask {
+            title: title.to_string(),
+            ..Default::default()
+        },
+        T0,
+    )
+    .expect("create")
+}
+
+fn done_outcome() -> WorkerOutcome {
+    WorkerOutcome::Done {
+        result: Some("ok".into()),
+        summary: None,
+        observed_pr_head_sha: None,
+    }
+}
+
+/// Fake worker scripted by task title; unscripted tasks complete.
+fn scripted(script: HashMap<String, WorkerOutcome>) -> impl Fn(&WorkerContext) -> WorkerOutcome {
+    move |ctx: &WorkerContext| script.get(&ctx.title).cloned().unwrap_or_else(done_outcome)
+}
+
+#[test]
+fn classification_matrix_pure() {
+    assert_eq!(classify_exit_code(0), RawExit::CleanExit);
+    assert_eq!(classify_exit_code(75), RawExit::RateLimited);
+    assert_eq!(classify_exit_code(78), RawExit::TerminalProvider);
+    assert_eq!(classify_exit_code(1), RawExit::NonzeroExit(1));
+    assert_eq!(classify_worker_exit(Some(0), None), RawExit::CleanExit);
+    assert_eq!(classify_worker_exit(None, Some(9)), RawExit::Signaled(9));
+    assert_eq!(classify_worker_exit(Some(1), Some(9)), RawExit::Signaled(9));
+    assert_eq!(classify_worker_exit(None, None), RawExit::Unknown);
+    // Booked six-way: clean exit while running is a crash, never done.
+    assert_eq!(
+        booked_exit_for_raw(RawExit::CleanExit),
+        ExitClassification::Crashed
+    );
+    assert_eq!(
+        booked_exit_for_raw(RawExit::Signaled(9)),
+        ExitClassification::Crashed
+    );
+    assert_eq!(
+        booked_exit_for_raw(RawExit::Unknown),
+        ExitClassification::Crashed
+    );
+    assert_eq!(
+        booked_exit_for_raw(RawExit::RateLimited),
+        ExitClassification::Failed
+    );
+    assert_eq!(
+        booked_exit_for_raw(RawExit::TerminalProvider),
+        ExitClassification::Failed
+    );
+    assert_eq!(
+        booked_exit_for_raw(RawExit::NonzeroExit(3)),
+        ExitClassification::Failed
+    );
+    assert_eq!(classify_outcome(&done_outcome()), ExitClassification::Done);
+    assert_eq!(
+        classify_outcome(&WorkerOutcome::Failed {
+            error: "x".into(),
+            exit_code: Some(1)
+        }),
+        ExitClassification::Failed
+    );
+    assert_eq!(
+        classify_outcome(&WorkerOutcome::Blocked {
+            kind: BlockKind::Capability,
+            reason: "x".into()
+        }),
+        ExitClassification::Blocked
+    );
+    assert_eq!(
+        classify_outcome(&WorkerOutcome::Cancelled { reason: "x".into() }),
+        ExitClassification::Cancelled
+    );
+    assert_eq!(
+        classify_outcome(&WorkerOutcome::Crashed {
+            error: "x".into(),
+            exit_code: None,
+            signal: Some(9)
+        }),
+        ExitClassification::Crashed
+    );
+    assert_eq!(ExitClassification::LeaseExpired.as_str(), "reclaimed");
+}
+
+#[test]
+fn dispatch_respects_concurrency_bound() {
+    let (_dir, db, _path) = open_temp();
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        ids.push(create(&db, &format!("t{i}")).id);
+    }
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let worker = move |ctx: &WorkerContext| {
+        seen2.lock().expect("lock").push(ctx.task_id.clone());
+        done_outcome()
+    };
+    let dispatcher = Dispatcher {
+        max_concurrency: 2,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+    let r1 = dispatcher.tick(&db, &worker, T0 + 1).expect("tick1");
+    assert_eq!(r1.spawned, 2);
+    assert_eq!(r1.done, 2);
+    assert_eq!(r1.running_after, 0);
+    assert_eq!(
+        db.list_tasks(Some(TaskStatus::Ready), None)
+            .expect("ready")
+            .len(),
+        3
+    );
+    let r2 = dispatcher.tick(&db, &worker, T0 + 2).expect("tick2");
+    assert_eq!(r2.spawned, 2);
+    let r3 = dispatcher.tick(&db, &worker, T0 + 3).expect("tick3");
+    assert_eq!(r3.spawned, 1);
+    assert_eq!(seen.lock().expect("lock").len(), 5);
+    for id in &ids {
+        assert_eq!(
+            db.get_task(id).expect("get").expect("p").status,
+            TaskStatus::Done
+        );
+    }
+
+    // A pre-claimed running task consumes the whole budget of 1.
+    let held = create(&db, "held");
+    assert!(
+        db.claim_task(&held.id, Some("manual"), 3600, None, T0 + 4)
+            .expect("claim")
+            .is_some()
+    );
+    let dispatcher1 = Dispatcher {
+        max_concurrency: 1,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+    let r = dispatcher1.tick(&db, &worker, T0 + 5).expect("tick bound");
+    assert_eq!(r.spawned, 0);
+    assert_eq!(r.running_after, 1);
+}
+
+#[test]
+fn dispatch_exit_matrix_booking() {
+    let (_dir, db, _path) = open_temp();
+    let t_done = create(&db, "done");
+    let t_rate = create(&db, "rate75");
+    let t_term = create(&db, "term78");
+    let t_fail = create(&db, "fail");
+    let t_block = create(&db, "block");
+    let t_cancel = create(&db, "cancel");
+    let t_crash = create(&db, "crash");
+    let mut script: HashMap<String, WorkerOutcome> = HashMap::new();
+    script.insert(
+        "rate75".into(),
+        WorkerOutcome::Failed {
+            error: "throttled".into(),
+            exit_code: Some(75),
+        },
+    );
+    script.insert(
+        "term78".into(),
+        WorkerOutcome::Failed {
+            error: "bad config".into(),
+            exit_code: Some(78),
+        },
+    );
+    script.insert(
+        "fail".into(),
+        WorkerOutcome::Failed {
+            error: "nope".into(),
+            exit_code: Some(1),
+        },
+    );
+    script.insert(
+        "block".into(),
+        WorkerOutcome::Blocked {
+            kind: BlockKind::NeedsInput,
+            reason: "human pls".into(),
+        },
+    );
+    script.insert(
+        "cancel".into(),
+        WorkerOutcome::Cancelled {
+            reason: "operator stop".into(),
+        },
+    );
+    script.insert(
+        "crash".into(),
+        WorkerOutcome::Crashed {
+            error: "segfault".into(),
+            exit_code: None,
+            signal: Some(11),
+        },
+    );
+    let worker = scripted(script);
+    let dispatcher = Dispatcher {
+        max_concurrency: 10,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+    let r = dispatcher.tick(&db, &worker, T0 + 1).expect("tick");
+    assert_eq!(r.spawned, 7);
+    assert_eq!(r.done, 1);
+    assert_eq!(r.rate_limited, 1);
+    assert_eq!(r.terminal_blocked, 1);
+    assert_eq!(r.failed, 1);
+    assert_eq!(r.blocked, 1);
+    assert_eq!(r.cancelled, 1);
+    assert_eq!(r.crashed, 1);
+
+    let get = |t: &hermes_kanban::Task| db.get_task(&t.id).expect("get").expect("p");
+    assert_eq!(get(&t_done).status, TaskStatus::Done);
+    // 75: free requeue, no failure counted.
+    let l = get(&t_rate);
+    assert_eq!(l.status, TaskStatus::Ready);
+    assert_eq!(l.consecutive_failures, 0);
+    assert_eq!(
+        db.list_runs(&t_rate.id).expect("runs")[0]
+            .outcome
+            .as_deref(),
+        Some("rate_limited")
+    );
+    // 78: sticky blocked on first occurrence (limit is 2, trip is forced).
+    let l = get(&t_term);
+    assert_eq!(l.status, TaskStatus::Blocked);
+    assert_eq!(l.consecutive_failures, 1);
+    assert_eq!(
+        db.recompute_ready(2, T0 + 2).expect("recompute"),
+        0,
+        "sticky holds"
+    );
+    assert_eq!(get(&t_term).status, TaskStatus::Blocked);
+    // Plain failure: counted, requeued below the limit.
+    let l = get(&t_fail);
+    assert_eq!(l.status, TaskStatus::Ready);
+    assert_eq!(l.consecutive_failures, 1);
+    // Typed block parks blocked with its kind.
+    let l = get(&t_block);
+    assert_eq!(l.status, TaskStatus::Blocked);
+    assert_eq!(l.block_kind, Some(BlockKind::NeedsInput));
+    // Cancelled: free requeue, no failure.
+    let l = get(&t_cancel);
+    assert_eq!(l.status, TaskStatus::Ready);
+    assert_eq!(l.consecutive_failures, 0);
+    assert_eq!(
+        db.list_runs(&t_cancel.id).expect("runs")[0]
+            .outcome
+            .as_deref(),
+        Some("cancelled")
+    );
+    // Crashed: counted, requeued below the limit.
+    let l = get(&t_crash);
+    assert_eq!(l.status, TaskStatus::Ready);
+    assert_eq!(l.consecutive_failures, 1);
+    assert_eq!(
+        db.list_runs(&t_crash.id).expect("runs")[0]
+            .outcome
+            .as_deref(),
+        Some("crashed")
+    );
+}
+
+#[test]
+fn dispatch_repeated_failure_trips_breaker() {
+    let (_dir, db, _path) = open_temp();
+    let task = create(&db, "always fails");
+    let worker = scripted(HashMap::from([(
+        "always fails".to_string(),
+        WorkerOutcome::Failed {
+            error: "no".into(),
+            exit_code: Some(1),
+        },
+    )]));
+    let dispatcher = Dispatcher {
+        max_concurrency: 1,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+    let r1 = dispatcher.tick(&db, &worker, T0 + 1).expect("tick1");
+    assert_eq!((r1.failed, r1.blocked), (1, 0));
+    let r2 = dispatcher.tick(&db, &worker, T0 + 2).expect("tick2");
+    assert_eq!((r2.failed, r2.blocked), (1, 1));
+    assert_eq!(
+        db.get_task(&task.id).expect("get").expect("p").status,
+        TaskStatus::Blocked
+    );
+}
+
+#[test]
+fn dispatch_reclaims_expired_lease_then_runs_same_tick() {
+    let (_dir, db, _path) = open_temp();
+    let task = create(&db, "orphaned");
+    assert!(
+        db.claim_task(&task.id, Some("dead-worker"), 5, None, T0)
+            .expect("claim")
+            .is_some()
+    );
+    let worker = scripted(HashMap::new());
+    let dispatcher = Dispatcher {
+        max_concurrency: 1,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+    let r = dispatcher.tick(&db, &worker, T0 + 10).expect("tick");
+    assert_eq!(r.lease_expired, 1);
+    assert_eq!(r.done, 1);
+    assert_eq!(
+        db.get_task(&task.id).expect("get").expect("p").status,
+        TaskStatus::Done
+    );
+    let outcomes: Vec<Option<String>> = db
+        .list_runs(&task.id)
+        .expect("runs")
+        .into_iter()
+        .map(|r| r.outcome)
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![Some("reclaimed".to_string()), Some("completed".to_string())]
+    );
+}
+
+#[test]
+fn dispatch_pr_mismatch_parks_blocked() {
+    let (_dir, db, _path) = open_temp();
+    let expected = "c".repeat(40);
+    let mut s = CreateTask {
+        title: "pr work".into(),
+        ..Default::default()
+    };
+    s.pr_url = Some("https://github.com/o/r/pull/3".into());
+    s.pr_expected_head_sha = Some(expected.clone());
+    let bad = db.create_task(&s, T0).expect("bad pr task");
+    s.title = "pr ok".into();
+    let good = db.create_task(&s, T0).expect("good pr task");
+    let worker = move |ctx: &WorkerContext| WorkerOutcome::Done {
+        result: Some("done".into()),
+        summary: None,
+        observed_pr_head_sha: Some(if ctx.title == "pr work" {
+            "d".repeat(40)
+        } else {
+            expected.clone()
+        }),
+    };
+    let dispatcher = Dispatcher {
+        max_concurrency: 2,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+    let r = dispatcher.tick(&db, &worker, T0 + 1).expect("tick");
+    assert_eq!(r.pr_mismatch, 1);
+    assert_eq!(r.done, 1);
+    assert_eq!(r.blocked, 1);
+    let l = db.get_task(&bad.id).expect("get").expect("p");
+    assert_eq!(l.status, TaskStatus::Blocked);
+    assert_eq!(l.block_kind, Some(BlockKind::NeedsInput));
+    assert!(l.last_failure_error.is_none());
+    assert_eq!(
+        db.get_task(&good.id).expect("get").expect("p").status,
+        TaskStatus::Done
+    );
+}
+
+#[test]
+fn concurrent_holders_never_double_claim() {
+    let (_dir, db, path) = open_temp();
+    let mut ids = Vec::new();
+    for i in 0..24 {
+        ids.push(create(&db, &format!("race{i}")).id);
+    }
+    drop(db);
+    let claimed: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let barrier = Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        for w in 0..2 {
+            let claimed = claimed.clone();
+            let barrier = barrier.clone();
+            let ids = ids.clone();
+            let path = path.clone();
+            scope.spawn(move || {
+                let db = KanbanDb::open(&path).expect("open second holder");
+                barrier.wait();
+                for id in &ids {
+                    let claim = db
+                        .claim_task(id, Some(&format!("racer{w}")), 600, None, T0 + 1)
+                        .expect("claim");
+                    if claim.is_some() {
+                        *claimed.lock().expect("lock").entry(id.clone()).or_insert(0) += 1;
+                    }
+                }
+            });
+        }
+    });
+    let claimed = claimed.lock().expect("lock");
+    assert_eq!(
+        claimed.len(),
+        24,
+        "every task claimed exactly once: {claimed:?}"
+    );
+    assert!(
+        claimed.values().all(|&n| n == 1),
+        "double-claim detected: {claimed:?}"
+    );
+}
+
+#[test]
+fn concurrent_dispatchers_never_double_run() {
+    let (_dir, db, path) = open_temp();
+    for i in 0..12 {
+        create(&db, &format!("job{i}"));
+    }
+    drop(db);
+    let ran: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let barrier = Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let ran = ran.clone();
+            let barrier = barrier.clone();
+            let path = path.clone();
+            scope.spawn(move || {
+                let db = KanbanDb::open(&path).expect("open holder");
+                let dispatcher = Dispatcher {
+                    max_concurrency: 8,
+                    failure_limit: 2,
+                    claim_ttl_seconds: 600,
+                };
+                let worker = move |ctx: &WorkerContext| {
+                    *ran.lock()
+                        .expect("lock")
+                        .entry(ctx.task_id.clone())
+                        .or_insert(0) += 1;
+                    done_outcome()
+                };
+                barrier.wait();
+                // One tick may legitimately claim only part of the board;
+                // keep ticking until this handle sees no ready work twice.
+                for _ in 0..6 {
+                    dispatcher.tick(&db, &worker, T0 + 1).expect("tick");
+                }
+            });
+        }
+    });
+    let ran = ran.lock().expect("lock");
+    assert_eq!(ran.len(), 12, "every task ran: {ran:?}");
+    assert!(
+        ran.values().all(|&n| n == 1),
+        "double-run detected: {ran:?}"
+    );
+}

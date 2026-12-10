@@ -1,0 +1,22 @@
+[package]
+name = "hermes-bots"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Bots fan-out runner over the frozen F3a PlatformAdapter contract, bot identity registry, and desktop-shared pure modules (Wave 4 W4-F2)"
+
+[dependencies]
+async-trait = "0.1.92"
+futures = "0.3.34"
+hermes-gateway = { path = "../hermes-gateway" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+# Standalone testing inside the swarm worktree; the integrator strips this
+# table at merge and adds the crate to the root workspace members.

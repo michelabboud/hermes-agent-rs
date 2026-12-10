@@ -1,0 +1,15 @@
+[package]
+name = "hermes-lsp"
+version = "0.1.0"
+edition = "2024"
+description = "LSP front service and language-server manager for the Hermes Rust port (Wave 4 W4-D): editor-facing JSON-RPC over stdio, spawned language-server lifecycle with restart, debounced version-gated diagnostics"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+# Standalone testing inside the swarm worktree; the integrator strips this
+# table at merge and adds the crate to the root workspace members.

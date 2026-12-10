@@ -1,0 +1,18 @@
+# Standalone [workspace] so `cargo test` works inside this crate dir
+# before integration; the integrator strips it at merge.
+[package]
+name = "hermes-pm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Hermes project/package manager facade (Wave 4 W4-H): durable facts store, file lock, fixed-template uv runner with generations/leases/GC, extras catalog"
+
+[dependencies]
+fd-lock = "4.0.4"
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"

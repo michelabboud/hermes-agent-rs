@@ -1,0 +1,32 @@
+[package]
+name = "hermes-extensions"
+version = "0.1.0"
+edition = "2024"
+description = "MCP host, wasm plugin sandbox, Python sidecar seam and lifecycle hooks for the Hermes Rust port (Wave 4)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+async-trait = "0.1.92"
+tokio = { version = "=1.54.1", features = ["rt", "time", "process", "io-util", "sync"] }
+regex = "=1.13.2"
+# rmcp 3.13.0 verified latest stable on crates.io (2026-12-10).
+rmcp = { version = "=3.13.0", features = ["client", "elicitation"] }
+# NOTE: rmcp's `transport-child-process` feature currently requires
+# process-wrap ^11 which is not published on crates.io (max 10.0.1), so
+# stdio children are wired directly over AsyncRwTransport instead (see
+# mcp/client.rs). Same wire behaviour, no resolver breakage.
+# wasmtime 51.0.1 verified latest stable (52.0.0-rc.1 is a prerelease).
+# Minimal features: sync runtime + cranelift codegen + wat text parsing.
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "cranelift", "wat", "std", "anyhow"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
+# wat 1.264.0 verified latest stable on crates.io; used to build test fixtures.
+wat = "=1.264.0"
+
+# Standalone-workspace marker so `cargo test` works in this worktree before
+# the integrator adds the crate to the root workspace; integrator strips it.
