@@ -181,7 +181,23 @@ pub fn check_for_update(
 /// configured and the target exists as a regular file (the atomic
 /// rename replaces it in place).
 pub fn can_apply(remote: &str, target_binary: &Path) -> bool {
-    !remote.trim().is_empty() && validate_remote_target(remote).is_ok() && target_binary.is_file()
+    !remote.trim().is_empty()
+        && validate_remote_target(remote).is_ok()
+        && existing_binary_path(target_binary).is_some()
+}
+
+/// The binary path that currently exists on disk. After an atomic
+/// replace, a still-running process reports its exe with a
+/// ` (deleted)` suffix (Linux /proc); the replacement file at the
+/// unsuffixed path is the apply target.
+fn existing_binary_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let text = path.to_string_lossy();
+    let stripped = text.strip_suffix(" (deleted)")?;
+    let candidate = Path::new(stripped);
+    candidate.is_file().then(|| candidate.to_path_buf())
 }
 
 /// Outcome of one spawned command (the [`CommandRunner`] seam).
@@ -893,6 +909,10 @@ f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6\trefs/tags/checkpoint/not-a-version\n\
         assert!(!can_apply(DEFAULT_REMOTE_URL, &target));
         std::fs::write(&target, b"x").expect("seed");
         assert!(can_apply(DEFAULT_REMOTE_URL, &target));
+        // Running-process exe path after an atomic replace carries a
+        // " (deleted)" suffix; the live replacement file still counts.
+        let deleted = Path::new(&format!("{} (deleted)", target.display()));
+        assert!(can_apply(DEFAULT_REMOTE_URL, deleted));
         assert!(!can_apply("", &target));
         assert!(!can_apply("-oProxyCommand=id", &target));
     }
