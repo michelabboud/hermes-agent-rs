@@ -72,8 +72,9 @@ pub use guidance::{
 pub use marker::{elide, elide_middle, elision_marker};
 pub use memory::{
     AddOutcome, DEFAULT_MEMORY_CHAR_LIMIT, DEFAULT_USER_CHAR_LIMIT, ENTRY_DELIMITER,
-    MEMORY_BLOCK_HEADER, MemoryCaps, MemoryError, MemoryStore, MemoryTarget, USER_BLOCK_HEADER,
-    char_count, parse_entries, render_block, usage_pct,
+    MEMORY_BLOCK_HEADER, MEMORY_FILE_NAME, MemoryCaps, MemoryError, MemoryStore, MemoryTarget,
+    USER_BLOCK_HEADER, USER_FILE_NAME, bound_entries, char_count, load_profile_memory_facts,
+    parse_entries, render_block, usage_pct,
 };
 
 /// Marker line starting the stable tier block.
@@ -836,6 +837,24 @@ mod tests {
                 .contains(&format!("> {RUNTIME_ENVIRONMENT_HEADING}"))
         );
         assert!(parts.volatile.ends_with(RUNTIME_ENVIRONMENT_END));
+    }
+
+    #[test]
+    fn assembled_prompt_contains_marker_memory_and_user_facts() {
+        // End-to-end injection shape used by the CLI seed: facts loaded
+        // from the profile memories files land in the volatile tier of
+        // the assembled prompt under their block headers.
+        let mut f = facts();
+        f.memory_facts = vec!["marker fact xyz".into()];
+        f.user_facts = vec!["marker user fact xyz".into()];
+        let prompt = assemble_system_prompt(&f);
+        assert!(prompt.contains("MEMORY (your personal notes)"));
+        assert!(prompt.contains("marker fact xyz"));
+        assert!(prompt.contains("USER PROFILE (who the user is)"));
+        assert!(prompt.contains("marker user fact xyz"));
+        let parts = assemble_system_prompt_parts(&f);
+        assert!(parts.volatile.contains("marker fact xyz"));
+        assert!(!parts.stable.contains("marker fact xyz"));
     }
 
     #[test]

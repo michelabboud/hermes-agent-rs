@@ -22,14 +22,19 @@
 //! `System:`/`Plain:` lines (plus the banner sentinel) into
 //! styled, wrapped rows.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -191,6 +196,77 @@ const DEFAULT_MODEL: &str = "gpt-4o-mini";
 /// Lines scrolled per PageUp/PageDown press.
 const SCROLL_PAGE: usize = 10;
 
+/// Transcript lines scrolled per mouse-wheel notch.
+const WHEEL_LINES: usize = 3;
+
+/// List rows moved per mouse-wheel notch over a picker overlay.
+const WHEEL_OVERLAY_ROWS: i64 = 1;
+
+/// Environment switches for boot-time mouse capture (mirrors the
+/// upstream Ink env precedence): explicit tracking mode first,
+/// then the disable flag, then Termux defaults off.
+const MOUSE_TRACKING_ENV: &str = "HERMES_TUI_MOUSE_TRACKING";
+const MOUSE_DISABLE_ENV: &str = "HERMES_TUI_DISABLE_MOUSE";
+const TERMUX_VERSION_ENV: &str = "TERMUX_VERSION";
+
+/// `make_transport`'s built-in OpenAI base URL when neither the
+/// shell nor config sets one.
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Terminal backends offered by the setup wizard (upstream
+/// `setup_terminal.py` picker order).
+const SETUP_TERMINAL_BACKENDS: &[&str] = &["local", "docker", "modal", "daytona", "vercel", "ssh"];
+
+/// `display.tool_progress` values the setup wizard accepts.
+const SETUP_TOOL_PROGRESS_VALUES: &[&str] = &["off", "new", "all", "verbose", "log"];
+
+/// Setup wizard agent defaults (upstream `_apply_default_agent_settings`
+/// quick path and the 0.50 compression default).
+const SETUP_FIRST_RUN_MAX_TURNS: &str = "150";
+const SETUP_DEFAULT_MAX_TURNS: &str = "90";
+const SETUP_DEFAULT_COMPRESSION: &str = "0.50";
+const SETUP_COMPRESSION_MIN: f64 = 0.50;
+const SETUP_COMPRESSION_MAX: f64 = 0.95;
+
+/// Suffix stamped on setup backups (`<file>.bak-setup-<unix>`).
+const SETUP_BACKUP_SUFFIX: &str = ".bak-setup-";
+
+/// `/queue` usage line for malformed verbs.
+const QUEUE_USAGE: &str =
+    "Usage: /queue [list|clear|add <prompt>|edit <n> <prompt>|rm <n>|move <a> <b>]";
+
+/// Built-in dashboard themes (names mirror the daemon's
+/// `BUILTIN_THEMES` table); `/theme` only ever sets these or a
+/// user theme from `<profile>/dashboard-themes/`.
+const DASHBOARD_BUILTIN_THEMES: &[&str] = &[
+    "default",
+    "default-large",
+    "nous-blue",
+    "midnight",
+    "ember",
+    "mono",
+    "cyberpunk",
+    "rose",
+];
+
+/// Default Nous portal URL when a key is configured but config
+/// sets no `portal.portal_url` (mirrors the daemon portal API).
+const NOUS_PORTAL_DEFAULT_URL: &str = "https://portal.nousresearch.com";
+/// Nous subscription management page (mirrors the daemon portal API).
+const NOUS_SUBSCRIPTION_URL: &str = "https://portal.nousresearch.com/manage-subscription";
+
+/// Memory entry delimiter in `MEMORY.md`/`USER.md` files.
+const MEMORY_ENTRY_DELIMITER: &str = "\n§\n";
+/// Entries previewed by `/journey` at most.
+const JOURNEY_MEMORY_PREVIEW_MAX: usize = 10;
+/// Chars kept per `/journey` memory preview line.
+const JOURNEY_MEMORY_CLIP: usize = 80;
+
+/// Harness rows recorded in the picker while rendering so a later
+/// mouse click can hit-test against the exact drawn geometry:
+/// (row y, first drawn x, one past last drawn x, filtered index).
+type OverlayHit = (u16, u16, u16, usize);
+
 /// What [`App::handle_key`] decided a key press means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -204,7 +280,210 @@ pub enum Action {
     Interrupt,
     /// An overlay picker confirmed this value.
     OverlaySelect(OverlayKind, String),
+    /// The setup wizard reached its Review step confirmed: the
+    /// runner applies the draft transaction (writes + notices).
+    SetupConfirm,
 }
+
+/// Runtime TUI palette subset a `/skin` can repaint: picker box,
+/// setup box, rules-adjacent accents, and the composer prompt.
+/// The `default` skin's hexes reproduce the compile-time gold
+/// palette exactly, so default rendering is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SkinPalette {
+    title: Color,
+    accent: Color,
+    border: Color,
+    prompt: Color,
+}
+
+impl SkinPalette {
+    /// The built-in `default` skin (upstream hexes, which match
+    /// the `theme` consts: title `#FFD700`, accent `#FFBF00`,
+    /// border `#CD7F32`, prompt `#FFF8DC`).
+    const DEFAULT: SkinPalette = SkinPalette {
+        title: PRIMARY,
+        accent: ACCENT,
+        border: BORDER,
+        prompt: PROMPT,
+    };
+}
+
+/// Built-in skins as `(name, title, accent, border, prompt)` hex
+/// values copied from upstream `skin_engine._BUILTIN_SKINS`.
+const BUILTIN_SKINS: &[(&str, &str, &str, &str, &str)] = &[
+    ("default", "#FFD700", "#FFBF00", "#CD7F32", "#FFF8DC"),
+    ("ares", "#C7A96B", "#DD4A3A", "#A93333", "#F1E6CF"),
+    ("mono", "#E6EDF3", "#AAAAAA", "#5E5E5E", "#C9D1D9"),
+    ("slate", "#7EB8F6", "#8EA8FF", "#4169E1", "#C9D1D9"),
+    ("daylight", "#0F172A", "#1D4ED8", "#2563EB", "#111827"),
+    ("warm-lightmode", "#5C3D11", "#8B4513", "#8B6914", "#2C1810"),
+    ("poseidon", "#A9DFFF", "#5DB8F5", "#2A6FB9", "#EAF7FF"),
+    ("sisyphus", "#F5F5F5", "#E7E7E7", "#B7B7B7", "#F5F5F5"),
+    ("charizard", "#FFD39A", "#F29C38", "#C75B1D", "#FFF0D4"),
+];
+
+/// Parse a `#RRGGBB` hex color; anything else is `None`.
+fn hex_color(text: &str) -> Option<Color> {
+    let hex = text.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+    let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+    let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
+    Some(Color::Rgb(r, g, b))
+}
+
+/// Palette for a built-in skin name.
+fn builtin_skin_palette(name: &str) -> Option<SkinPalette> {
+    let row = BUILTIN_SKINS.iter().find(|(n, ..)| *n == name)?;
+    Some(SkinPalette {
+        title: hex_color(row.1)?,
+        accent: hex_color(row.2)?,
+        border: hex_color(row.3)?,
+        prompt: hex_color(row.4)?,
+    })
+}
+
+/// User skin names from `<profile>/skins/*.yaml` (file stems,
+/// sorted by the directory walk order made deterministic here).
+fn user_skin_names(home: &std::path::Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(home.join("skins")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("yaml")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                names.push(stem.to_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Palette for `name`: built-ins first, then a user skin file
+/// whose `colors` carry any of the four repaint keys (missing
+/// keys fall back to the default palette's value).
+fn skin_palette_for(home: &std::path::Path, name: &str) -> Option<SkinPalette> {
+    if let Some(palette) = builtin_skin_palette(name) {
+        return Some(palette);
+    }
+    let path = home.join("skins").join(format!("{name}.yaml"));
+    let text = std::fs::read_to_string(&path).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    let colors = value.get("colors")?;
+    let pick = |key: &str, fallback: Color| -> Color {
+        colors
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_color)
+            .unwrap_or(fallback)
+    };
+    let default = SkinPalette::DEFAULT;
+    Some(SkinPalette {
+        title: pick("banner_title", default.title),
+        accent: pick("banner_accent", default.accent),
+        border: pick("banner_border", default.border),
+        prompt: pick("prompt", default.prompt),
+    })
+}
+
+/// All skin names `/skin` accepts (built-ins, then user files).
+fn all_skin_names(home: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = BUILTIN_SKINS
+        .iter()
+        .map(|(n, ..)| (*n).to_owned())
+        .collect();
+    for user in user_skin_names(home) {
+        if !names.contains(&user) {
+            names.push(user);
+        }
+    }
+    names
+}
+
+/// One wizard step. Picker steps are `Model`/`Terminal`/
+/// `Deferred`; text steps edit `SetupWizard::text`; `Review`
+/// confirms the whole transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupStep {
+    Model,
+    CustomModel,
+    BaseUrl,
+    ApiKey,
+    Terminal,
+    MaxTurns,
+    Compression,
+    ToolProgress,
+    Deferred,
+    Review,
+}
+
+impl SetupStep {
+    fn title(self) -> &'static str {
+        match self {
+            SetupStep::Model => "Model & provider",
+            SetupStep::CustomModel => "Custom model",
+            SetupStep::BaseUrl => "Base URL (optional)",
+            SetupStep::ApiKey => "API key",
+            SetupStep::Terminal => "Terminal backend",
+            SetupStep::MaxTurns => "Max turns",
+            SetupStep::Compression => "Compression threshold",
+            SetupStep::ToolProgress => "Tool progress",
+            SetupStep::Deferred => "Messaging, tools, voice",
+            SetupStep::Review => "Review & confirm",
+        }
+    }
+
+    fn is_text(self) -> bool {
+        matches!(
+            self,
+            SetupStep::CustomModel
+                | SetupStep::BaseUrl
+                | SetupStep::ApiKey
+                | SetupStep::MaxTurns
+                | SetupStep::Compression
+                | SetupStep::ToolProgress
+        )
+    }
+}
+
+/// In-memory wizard values only; nothing reaches disk until the
+/// Review step confirms the transaction.
+#[derive(Debug, Clone)]
+struct SetupDraft {
+    model: String,
+    custom_model: bool,
+    base_url: String,
+    /// Entered key (draft-only until confirm; never rendered raw).
+    api_key: Option<String>,
+    terminal: String,
+    max_turns: String,
+    compression: String,
+    tool_progress: String,
+}
+
+/// Interactive `/setup` wizard state (see `handle_setup_key`).
+#[derive(Debug, Clone)]
+struct SetupWizard {
+    step: SetupStep,
+    draft: SetupDraft,
+    /// Profile home every write targets (own profile only).
+    home: PathBuf,
+    /// Current text-step buffer (masked when the step is `ApiKey`).
+    text: String,
+    model_selected: usize,
+    terminal_selected: usize,
+    /// Last validation error, rendered in the wizard footer.
+    error: Option<String>,
+}
+
+/// Sentinel picker values for the model step's non-list rows.
+const SETUP_MODEL_CUSTOM: &str = "__custom__";
+const SETUP_MODEL_KEEP: &str = "__keep__";
 
 /// Which picker an [`Overlay`] serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +571,21 @@ pub struct App {
     show_tool_args: bool,
     /// `/statusbar`: the bottom status bar renders.
     show_statusbar: bool,
+    /// Queue index loaded into the composer for editing
+    /// (Up/Down cycles queued drafts; Esc cancels, Ctrl-X
+    /// deletes). While set, the runner pauses queue draining.
+    queue_edit: Option<usize>,
+    /// Open `/setup` wizard, when one is showing.
+    setup: Option<SetupWizard>,
+    /// Mouse capture active (`/mouse` toggles at runtime; the
+    /// boot default comes from the mouse env switches).
+    mouse_enabled: bool,
+    /// Active `/skin` name and its repaint palette.
+    skin_name: String,
+    skin: SkinPalette,
+    /// Picker row geometry recorded by the last draw, for mouse
+    /// hit-testing (`render` takes `&App`, hence `RefCell`).
+    overlay_hits: RefCell<Vec<OverlayHit>>,
 }
 
 /// One live turn row: streamed assistant text, or a tool call.
@@ -304,6 +598,55 @@ enum LiveRow {
         args: String,
         result: Option<(bool, String)>,
     },
+}
+
+/// Boot-time mouse default from an env lookup (split out so
+/// tests can pin the precedence without mutating process env):
+/// explicit tracking mode wins (`off`/`none`/`0`/`false`
+/// disable, anything else enables), then the disable flag,
+/// then Termux defaults off; otherwise on.
+fn mouse_enabled_from(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    if let Some(mode) = get(MOUSE_TRACKING_ENV) {
+        let mode = mode.trim().to_lowercase();
+        if !mode.is_empty() {
+            return !matches!(mode.as_str(), "off" | "none" | "0" | "false");
+        }
+    }
+    if get(MOUSE_DISABLE_ENV).is_some() {
+        return false;
+    }
+    if get(TERMUX_VERSION_ENV).is_some() {
+        return false;
+    }
+    true
+}
+
+/// Boot-time mouse default from the process environment.
+fn mouse_default_enabled() -> bool {
+    mouse_enabled_from(&|name| std::env::var(name).ok())
+}
+
+/// Model-step picker values: the known models, then the custom
+/// and keep-current sentinel rows.
+fn setup_model_values() -> Vec<&'static str> {
+    let mut values: Vec<&'static str> = super::KNOWN_MODELS.iter().map(|(name, _)| *name).collect();
+    values.push(SETUP_MODEL_CUSTOM);
+    values.push(SETUP_MODEL_KEEP);
+    values
+}
+
+/// Terminal-step rows: the known backends, with the draft's
+/// current backend prepended when it is not one of them (so an
+/// exotic configured value stays selectable as keep-current).
+fn setup_terminal_items(current: &str) -> Vec<String> {
+    let mut items: Vec<String> = SETUP_TERMINAL_BACKENDS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    if !items.iter().any(|item| item == current) {
+        items.insert(0, current.to_owned());
+    }
+    items
 }
 
 impl App {
@@ -336,6 +679,12 @@ impl App {
             queue: VecDeque::new(),
             show_tool_args: true,
             show_statusbar: true,
+            queue_edit: None,
+            setup: None,
+            mouse_enabled: mouse_default_enabled(),
+            skin_name: "default".to_owned(),
+            skin: SkinPalette::DEFAULT,
+            overlay_hits: RefCell::new(Vec::new()),
         }
     }
 
@@ -555,6 +904,120 @@ impl App {
         lines
     }
 
+    /// Whether a queued draft is loaded into the composer for
+    /// editing (the runner pauses draining while this is set).
+    pub fn is_editing_queue(&self) -> bool {
+        self.queue_edit.is_some()
+    }
+
+    /// 0-based index being edited, when one is.
+    pub fn queue_edit_index(&self) -> Option<usize> {
+        self.queue_edit
+    }
+
+    /// Enqueue one draft at the tail (FIFO); `false` when the
+    /// text is blank.
+    pub fn queue_enqueue(&mut self, text: &str) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        self.queue.push_back(text.to_owned());
+        true
+    }
+
+    /// Replace the queued draft at 0-based `index`; `false` when
+    /// out of range. Editing that index refreshes the composer.
+    pub fn queue_replace(&mut self, index: usize, text: &str) -> bool {
+        let Some(slot) = self.queue.get_mut(index) else {
+            return false;
+        };
+        *slot = text.to_owned();
+        if self.queue_edit == Some(index) {
+            self.input = text.to_owned();
+            self.cursor = self.input.len();
+        }
+        true
+    }
+
+    /// Remove the queued draft at 0-based `index`; `false` when
+    /// out of range. Fixing up an in-progress edit index keeps
+    /// the composer text if the edited item itself was removed
+    /// by a slash verb (edit mode ends; the text stays draft).
+    pub fn queue_remove(&mut self, index: usize) -> bool {
+        if index >= self.queue.len() {
+            return false;
+        }
+        self.queue.remove(index);
+        match self.queue_edit {
+            Some(edit) if edit == index => self.queue_edit = None,
+            Some(edit) if edit > index => self.queue_edit = Some(edit - 1),
+            _ => {}
+        }
+        true
+    }
+
+    /// Move the queued draft at 0-based `from` to 0-based `to`;
+    /// `false` when either index is out of range.
+    pub fn queue_move(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.queue.len() || to >= self.queue.len() || from == to {
+            return from == to && from < self.queue.len();
+        }
+        let Some(item) = self.queue.remove(from) else {
+            return false;
+        };
+        self.queue.insert(to, item);
+        if let Some(edit) = self.queue_edit {
+            self.queue_edit = Some(match edit {
+                e if e == from => to,
+                e if from < e && e <= to => e - 1,
+                e if to <= e && e < from => e + 1,
+                e => e,
+            });
+        }
+        true
+    }
+
+    /// Cycle queue editing: `delta -1` (Up) starts at the first
+    /// queued draft (or wraps to the previous), `+1` (Down) at
+    /// the last (or wraps to the next). Loads the draft into the
+    /// composer. Returns `false` when the queue is empty.
+    pub fn cycle_queue_edit(&mut self, delta: i64) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        let len = self.queue.len() as i64;
+        let next = match self.queue_edit {
+            None if delta < 0 => 0i64,
+            None => len - 1,
+            Some(edit) => (edit as i64 + delta).rem_euclid(len),
+        } as usize;
+        self.queue_edit = Some(next);
+        self.input = self.queue[next].clone();
+        self.cursor = self.input.len();
+        true
+    }
+
+    /// Cancel queue editing: the loaded draft is dropped from
+    /// the composer and the queue itself is untouched.
+    pub fn cancel_queue_edit(&mut self) {
+        self.queue_edit = None;
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    /// Delete the queued draft under edit (Ctrl-X) and clear the
+    /// composer. Returns `false` when not editing.
+    pub fn delete_edited_queue_item(&mut self) -> bool {
+        let Some(index) = self.queue_edit else {
+            return false;
+        };
+        let removed = self.queue_remove(index);
+        self.queue_edit = None;
+        self.input.clear();
+        self.cursor = 0;
+        removed
+    }
+
     /// Trim the transcript back `n` exchanges: truncate at the
     /// nth-from-last `You:` row (stamped rows included), clearing
     /// live rows. Returns how many exchanges were actually trimmed
@@ -648,16 +1111,24 @@ impl App {
     }
 
     fn scroll_up(&mut self) {
+        self.scroll_up_by(SCROLL_PAGE);
+    }
+
+    fn scroll_up_by(&mut self, lines: usize) {
         if self.transcript.is_empty() {
             self.scroll_offset = 0;
             return;
         }
         let max_scroll = self.transcript.len() - 1;
-        self.scroll_offset = (self.scroll_offset + SCROLL_PAGE).min(max_scroll);
+        self.scroll_offset = (self.scroll_offset + lines).min(max_scroll);
     }
 
     fn scroll_down(&mut self) {
-        self.scroll_offset = self.scroll_offset.saturating_sub(SCROLL_PAGE);
+        self.scroll_down_by(SCROLL_PAGE);
+    }
+
+    fn scroll_down_by(&mut self, lines: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
     }
 
     fn prev_boundary(&self) -> usize {
@@ -739,12 +1210,404 @@ impl App {
         overlay.selected = next as usize;
     }
 
+    /// Setup wizard keys (the wizard owns the keyboard while
+    /// open, ahead of pickers and the composer): Esc/Ctrl-C
+    /// cancel everything with zero writes, Left goes back one
+    /// step, Right/Enter advances (validating text steps),
+    /// Up/Down move picker steps, typing edits text steps.
+    fn handle_setup_key(&mut self, key: KeyEvent) -> Action {
+        let Some(step) = self.setup.as_ref().map(|wizard| wizard.step) else {
+            return Action::None;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.setup = None;
+                self.push_system(&["Setup cancelled. No changes were saved.".to_owned()]);
+                Action::None
+            }
+            KeyCode::Char('c' | 'C') if ctrl => {
+                self.setup = None;
+                self.push_system(&["Setup cancelled. No changes were saved.".to_owned()]);
+                Action::None
+            }
+            KeyCode::Left => {
+                self.setup_back();
+                Action::None
+            }
+            KeyCode::Right => self.setup_advance(),
+            KeyCode::Enter => self.setup_advance(),
+            KeyCode::Up => {
+                self.setup_move(-1);
+                Action::None
+            }
+            KeyCode::Down => {
+                self.setup_move(1);
+                Action::None
+            }
+            KeyCode::Backspace if step.is_text() => {
+                if let Some(wizard) = &mut self.setup {
+                    wizard.text.pop();
+                }
+                Action::None
+            }
+            KeyCode::Char(ch)
+                if !ctrl
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && step.is_text()
+                    && !ch.is_control() =>
+            {
+                if let Some(wizard) = &mut self.setup {
+                    wizard.text.push(ch);
+                }
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn setup_move(&mut self, delta: i64) {
+        let Some(wizard) = &mut self.setup else {
+            return;
+        };
+        match wizard.step {
+            SetupStep::Model => {
+                let count = setup_model_values().len();
+                let next = (wizard.model_selected as i64 + delta).clamp(0, count as i64 - 1);
+                wizard.model_selected = next as usize;
+            }
+            SetupStep::Terminal => {
+                let count = setup_terminal_items(&wizard.draft.terminal).len();
+                let next = (wizard.terminal_selected as i64 + delta).clamp(0, count as i64 - 1);
+                wizard.terminal_selected = next as usize;
+            }
+            _ => {}
+        }
+    }
+
+    fn setup_back(&mut self) {
+        let Some(wizard) = &mut self.setup else {
+            return;
+        };
+        wizard.error = None;
+        match wizard.step {
+            SetupStep::Model | SetupStep::Deferred => {}
+            SetupStep::CustomModel => wizard.step = SetupStep::Model,
+            SetupStep::BaseUrl => {
+                if wizard.draft.custom_model {
+                    wizard.text = wizard.draft.model.clone();
+                    wizard.step = SetupStep::CustomModel;
+                } else {
+                    wizard.step = SetupStep::Model;
+                }
+            }
+            SetupStep::ApiKey => {
+                wizard.text = wizard.draft.base_url.clone();
+                wizard.step = SetupStep::BaseUrl;
+            }
+            SetupStep::Terminal => {
+                wizard.text = wizard.draft.api_key.clone().unwrap_or_default();
+                wizard.step = SetupStep::ApiKey;
+            }
+            SetupStep::MaxTurns => wizard.step = SetupStep::Terminal,
+            SetupStep::Compression => {
+                wizard.text = wizard.draft.max_turns.clone();
+                wizard.step = SetupStep::MaxTurns;
+            }
+            SetupStep::ToolProgress => {
+                wizard.text = wizard.draft.compression.clone();
+                wizard.step = SetupStep::Compression;
+            }
+            SetupStep::Review => {
+                wizard.text = wizard.draft.tool_progress.clone();
+                wizard.step = SetupStep::ToolProgress;
+            }
+        }
+    }
+
+    /// Enter/Right on the current wizard step: validate and
+    /// advance, close with guidance from Deferred, or confirm
+    /// (Review) via `Action::SetupConfirm`.
+    fn setup_advance(&mut self) -> Action {
+        let Some(step) = self.setup.as_ref().map(|wizard| wizard.step) else {
+            return Action::None;
+        };
+        match step {
+            SetupStep::Model => {
+                let (value, custom, keep_model) = {
+                    let wizard = self.setup.as_ref().expect("wizard present");
+                    let values = setup_model_values();
+                    let picked = values
+                        .get(wizard.model_selected.min(values.len() - 1))
+                        .map(|s| (*s).to_owned())
+                        .unwrap_or_default();
+                    (
+                        picked.clone(),
+                        picked == SETUP_MODEL_CUSTOM,
+                        wizard.draft.model.clone(),
+                    )
+                };
+                let wizard = self.setup.as_mut().expect("wizard present");
+                wizard.error = None;
+                if custom {
+                    wizard.text = if wizard.draft.custom_model {
+                        wizard.draft.model.clone()
+                    } else {
+                        String::new()
+                    };
+                    wizard.step = SetupStep::CustomModel;
+                } else {
+                    if value != SETUP_MODEL_KEEP {
+                        wizard.draft.model = value;
+                        wizard.draft.custom_model = false;
+                    } else {
+                        wizard.draft.model = keep_model;
+                    }
+                    wizard.text = wizard.draft.base_url.clone();
+                    wizard.step = SetupStep::BaseUrl;
+                }
+                Action::None
+            }
+            SetupStep::CustomModel => {
+                let wizard = self.setup.as_mut().expect("wizard present");
+                let trimmed = wizard.text.trim().to_owned();
+                if trimmed.is_empty() {
+                    wizard.error = Some("Model name cannot be empty — Esc to cancel.".to_owned());
+                } else if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    wizard.error = Some("Model name cannot contain spaces.".to_owned());
+                } else {
+                    wizard.draft.model = trimmed;
+                    wizard.draft.custom_model = true;
+                    wizard.text = wizard.draft.base_url.clone();
+                    wizard.error = None;
+                    wizard.step = SetupStep::BaseUrl;
+                }
+                Action::None
+            }
+            SetupStep::BaseUrl => {
+                let wizard = self.setup.as_mut().expect("wizard present");
+                let trimmed = wizard.text.trim().to_owned();
+                let valid = trimmed.is_empty()
+                    || ((trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control()));
+                if valid {
+                    wizard.draft.base_url = trimmed;
+                    wizard.text = wizard.draft.api_key.clone().unwrap_or_default();
+                    wizard.error = None;
+                    wizard.step = SetupStep::ApiKey;
+                } else {
+                    wizard.error = Some(
+                        "Enter a valid http(s) URL, or leave it empty for the default.".to_owned(),
+                    );
+                }
+                Action::None
+            }
+            SetupStep::ApiKey => {
+                let wizard = self.setup.as_mut().expect("wizard present");
+                wizard.draft.api_key = if wizard.text.trim().is_empty() {
+                    None
+                } else {
+                    Some(wizard.text.clone())
+                };
+                wizard.error = None;
+                wizard.step = SetupStep::Terminal;
+                Action::None
+            }
+            SetupStep::Terminal => {
+                let wizard = self.setup.as_mut().expect("wizard present");
+                let items = setup_terminal_items(&wizard.draft.terminal);
+                if let Some(picked) =
+                    items.get(wizard.terminal_selected.min(items.len().saturating_sub(1)))
+                {
+                    wizard.draft.terminal = (*picked).clone();
+                }
+                wizard.text = wizard.draft.max_turns.clone();
+                wizard.error = None;
+                wizard.step = SetupStep::MaxTurns;
+                Action::None
+            }
+            SetupStep::MaxTurns => {
+                let wizard = self.setup.as_mut().expect("wizard present");
+                let trimmed = wizard.text.trim().to_owned();
+                let valid = trimmed.is_empty() || trimmed.parse::<u64>().is_ok_and(|n| n > 0);
+                if valid {
+                    wizard.draft.max_turns = trimmed;
+                    wizard.text = wizard.draft.compression.clone();
+                    wizard.error = None;
+                    wizard.step = SetupStep::Compression;
+                } else {
+                    wizard.error = Some(
+                        "max_turns must be a positive integer (or empty to keep the current value)."
+                            .to_owned(),
+                    );
+                }
+                Action::None
+            }
+            SetupStep::Compression => {
+                let wizard = self.setup.as_mut().expect("wizard present");
+                let trimmed = wizard.text.trim().to_owned();
+                let valid = trimmed.is_empty()
+                    || trimmed.parse::<f64>().is_ok_and(|n| {
+                        (SETUP_COMPRESSION_MIN..=SETUP_COMPRESSION_MAX).contains(&n)
+                    });
+                if valid {
+                    wizard.draft.compression = trimmed;
+                    wizard.text = wizard.draft.tool_progress.clone();
+                    wizard.error = None;
+                    wizard.step = SetupStep::ToolProgress;
+                } else {
+                    wizard.error = Some(format!(
+                        "Compression threshold must be between {SETUP_COMPRESSION_MIN:.2} and {SETUP_COMPRESSION_MAX:.2} (or empty to keep the current value)."
+                    ));
+                }
+                Action::None
+            }
+            SetupStep::ToolProgress => {
+                let wizard = self.setup.as_mut().expect("wizard present");
+                let trimmed = wizard.text.trim().to_owned();
+                if trimmed.is_empty() || SETUP_TOOL_PROGRESS_VALUES.contains(&trimmed.as_str()) {
+                    wizard.draft.tool_progress = trimmed;
+                    wizard.error = None;
+                    wizard.step = SetupStep::Review;
+                } else {
+                    wizard.error = Some(
+                        "tool_progress must be one of off, new, all, verbose, log (or empty)."
+                            .to_owned(),
+                    );
+                }
+                Action::None
+            }
+            SetupStep::Deferred => {
+                self.setup = None;
+                self.push_system(&[
+                    "Messaging, tools, and voice setup are not part of this wizard yet.".to_owned(),
+                    "Use /providers and /connect for sign-in, /tools to list tools.".to_owned(),
+                    "Nothing was changed by this step.".to_owned(),
+                ]);
+                Action::None
+            }
+            SetupStep::Review => Action::SetupConfirm,
+        }
+    }
+
+    /// Mouse input: wheel scrolls the transcript (or moves the
+    /// open picker/wizard selection), left click selects a
+    /// picker row and a second click on the selected row
+    /// confirms it. Returns the same actions as the keyboard.
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> Action {
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                if self.setup.is_some() {
+                    self.setup_move(-1);
+                } else if self.overlay.is_some() {
+                    self.overlay_move(-WHEEL_OVERLAY_ROWS);
+                } else {
+                    self.scroll_up_by(WHEEL_LINES);
+                }
+                Action::None
+            }
+            MouseEventKind::ScrollDown => {
+                if self.setup.is_some() {
+                    self.setup_move(1);
+                } else if self.overlay.is_some() {
+                    self.overlay_move(WHEEL_OVERLAY_ROWS);
+                } else {
+                    self.scroll_down_by(WHEEL_LINES);
+                }
+                Action::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !self.overlay.is_some() {
+                    return Action::None;
+                }
+                let hits = self.overlay_hits.borrow().clone();
+                let Some(&(_, _, _, index)) = hits.iter().find(|(y, x0, x1, _)| {
+                    event.row == *y && event.column >= *x0 && event.column < *x1
+                }) else {
+                    return Action::None;
+                };
+                let already_selected = self
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.selected == index);
+                if !already_selected {
+                    if let Some(overlay) = &mut self.overlay {
+                        overlay.selected = index;
+                    }
+                    return Action::None;
+                }
+                let Some(overlay) = self.overlay.take() else {
+                    return Action::None;
+                };
+                let filtered = overlay.filtered();
+                match filtered.get(index) {
+                    Some((value, _)) => Action::OverlaySelect(overlay.kind, value.clone()),
+                    None => Action::None,
+                }
+            }
+            _ => Action::None,
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        if self.setup.is_some() {
+            return self.handle_setup_key(key);
+        }
         if self.overlay.is_some() {
             return self.handle_overlay_key(key);
+        }
+        // Queue editing owns Esc/Ctrl-X/Up/Down/Enter while a
+        // queued draft is loaded; other keys fall through to
+        // normal composer editing below.
+        if self.queue_edit.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.cancel_queue_edit();
+                    return Action::None;
+                }
+                KeyCode::Char('x' | 'X') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.delete_edited_queue_item();
+                    return Action::None;
+                }
+                KeyCode::Up => {
+                    self.cycle_queue_edit(-1);
+                    return Action::None;
+                }
+                KeyCode::Down => {
+                    self.cycle_queue_edit(1);
+                    return Action::None;
+                }
+                KeyCode::Enter => {
+                    let index = self.queue_edit.unwrap_or(0);
+                    let text = self.input.clone();
+                    if text.trim().is_empty() {
+                        self.cancel_queue_edit();
+                        return Action::None;
+                    }
+                    self.queue_remove(index);
+                    self.queue_edit = None;
+                    self.input.clear();
+                    self.cursor = 0;
+                    if self.busy {
+                        if text.trim_start().starts_with('/') {
+                            return Action::Submit(text);
+                        }
+                        // Edited prompts promote to the front of
+                        // the queue (next drained after this turn).
+                        self.queue.push_front(text);
+                        return Action::None;
+                    }
+                    if text.trim_start().starts_with('/') {
+                        return Action::Submit(text);
+                    }
+                    self.begin_turn(&text);
+                    return Action::Submit(text);
+                }
+                _ => {}
+            }
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -795,7 +1658,17 @@ impl App {
                     let passthrough = draft.trim_start().starts_with('/')
                         && matches!(
                             slash_name.as_str(),
-                            "steer" | "queue" | "busy" | "details" | "statusbar" | "copy"
+                            "steer"
+                                | "s"
+                                | "queue"
+                                | "q"
+                                | "busy"
+                                | "details"
+                                | "statusbar"
+                                | "copy"
+                                | "yolo"
+                                | "approvals"
+                                | "mouse"
                         );
                     self.input.clear();
                     self.cursor = 0;
@@ -858,6 +1731,14 @@ impl App {
                 self.scroll_down();
                 Action::None
             }
+            KeyCode::Up if self.input.is_empty() && !self.queue.is_empty() => {
+                self.cycle_queue_edit(-1);
+                Action::None
+            }
+            KeyCode::Down if self.input.is_empty() && !self.queue.is_empty() => {
+                self.cycle_queue_edit(1);
+                Action::None
+            }
             KeyCode::Char(ch) if !ch.is_control() => {
                 self.input.insert(self.cursor, ch);
                 self.cursor += ch.len_utf8();
@@ -892,6 +1773,7 @@ impl std::error::Error for RunError {}
 /// Events from the blocking key-reader thread.
 enum InputEvent {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Resize,
 }
 
@@ -902,7 +1784,7 @@ struct RestoreOnDrop;
 impl Drop for RestoreOnDrop {
     fn drop(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
     }
 }
 
@@ -1009,6 +1891,11 @@ fn produce_keys(tx: mpsc::Sender<InputEvent>, shutdown: Arc<AtomicBool>) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     if tx.blocking_send(InputEvent::Key(key)).is_err() {
+                        break;
+                    }
+                }
+                Ok(Event::Mouse(mouse)) => {
+                    if tx.blocking_send(InputEvent::Mouse(mouse)).is_err() {
                         break;
                     }
                 }
@@ -2124,6 +3011,15 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     }
     ordered.push(fmt_duration(app.session_elapsed()));
     ordered.push(prompt_seg);
+    if let Some(edit) = app.queue_edit_index() {
+        ordered.push(format!(
+            "editing queued {}/{} · Ctrl+X delete · Esc cancel",
+            edit + 1,
+            app.queue_len()
+        ));
+    } else if app.queue_len() > 0 {
+        ordered.push(format!("{} queued", app.queue_len()));
+    }
     if width >= 76
         && let Some(idle) = idle_seg
     {
@@ -2154,7 +3050,14 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
 
 /// Centered picker box over the frame: bordered title, windowed
 /// item list with the selection reversed, filter + hint footer.
-fn draw_overlay(frame: &mut ratatui::Frame, overlay: &Overlay) {
+/// Records each drawn row's geometry into `hits` for mouse
+/// hit-testing (cleared here, rewritten every draw).
+fn draw_overlay(
+    frame: &mut ratatui::Frame,
+    overlay: &Overlay,
+    palette: &SkinPalette,
+    hits: &RefCell<Vec<OverlayHit>>,
+) {
     let area = frame.area();
     let filtered = overlay.filtered();
     let visible_rows = (filtered.len().min(12)) as u16;
@@ -2174,16 +3077,19 @@ fn draw_overlay(frame: &mut ratatui::Frame, overlay: &Overlay) {
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER))
+        .border_style(Style::default().fg(palette.border))
         .title(Span::styled(
             format!(" {} ", overlay.title),
-            Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette.title)
+                .add_modifier(Modifier::BOLD),
         ));
     let inner_height = height.saturating_sub(2) as usize;
     let start = overlay
         .selected
         .saturating_sub(visible_rows as usize / 2)
         .min(filtered.len().saturating_sub(visible_rows as usize));
+    let mut hits_now: Vec<OverlayHit> = Vec::new();
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (index, (_, label)) in filtered
         .iter()
@@ -2197,8 +3103,23 @@ fn draw_overlay(frame: &mut ratatui::Frame, overlay: &Overlay) {
         if selected {
             style = style.add_modifier(Modifier::REVERSED);
         }
-        lines.push(Line::from(Span::styled(format!("{marker}{label}"), style)));
+        let marker_span = if selected {
+            Span::styled(marker.to_owned(), Style::default().fg(palette.accent)).patch_style(style)
+        } else {
+            Span::styled(marker.to_owned(), style)
+        };
+        hits_now.push((
+            rect.y + 1 + (index - start) as u16,
+            rect.x,
+            rect.x + rect.width,
+            index,
+        ));
+        lines.push(Line::from(vec![
+            marker_span,
+            Span::styled(label.clone(), style),
+        ]));
     }
+    *hits.borrow_mut() = hits_now;
     if filtered.is_empty() {
         lines.push(Line::from(Span::styled(
             "No matches".to_owned(),
@@ -2213,7 +3134,204 @@ fn draw_overlay(frame: &mut ratatui::Frame, overlay: &Overlay) {
         Style::default().fg(MUTED),
     )));
     lines.push(Line::from(Span::styled(
-        "↑↓ move · Enter select · Esc close".to_owned(),
+        "↑↓ move · Enter select · Esc close · click a row twice to pick".to_owned(),
+        Style::default().fg(MUTED),
+    )));
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+/// Body lines for the wizard Review step (also the confirm
+/// summary prefix): draft values with the key masked, and the
+/// exact files a confirm writes.
+fn setup_review_lines(wizard: &SetupWizard) -> Vec<String> {
+    let key_state = match &wizard.draft.api_key {
+        Some(_) => "•••• (new entry)".to_owned(),
+        None => "(kept)".to_owned(),
+    };
+    let env_path = wizard.home.join(".env");
+    let config_path = wizard.home.join("config.yaml");
+    vec![
+        format!("Model: {}", wizard.draft.model),
+        format!(
+            "Base URL: {}",
+            if wizard.draft.base_url.is_empty() {
+                format!("{DEFAULT_OPENAI_BASE_URL} (default)")
+            } else {
+                wizard.draft.base_url.clone()
+            }
+        ),
+        format!("API key (OPENAI_API_KEY): {key_state}"),
+        format!("Terminal backend: {}", wizard.draft.terminal),
+        format!(
+            "Max turns: {}",
+            if wizard.draft.max_turns.is_empty() {
+                "(kept current)".to_owned()
+            } else {
+                wizard.draft.max_turns.clone()
+            }
+        ),
+        format!(
+            "Compression threshold: {}",
+            if wizard.draft.compression.is_empty() {
+                "(kept current)".to_owned()
+            } else {
+                wizard.draft.compression.clone()
+            }
+        ),
+        format!(
+            "Tool progress: {}",
+            if wizard.draft.tool_progress.is_empty() {
+                "(unset)".to_owned()
+            } else {
+                wizard.draft.tool_progress.clone()
+            }
+        ),
+        format!("Writes: {}", config_path.display()),
+        format!(
+            "Writes: {} (OPENAI_API_KEY if entered, TERMINAL_ENV)",
+            env_path.display()
+        ),
+        "Previous files are backed up next to them before writing.".to_owned(),
+        "YAML comments in config.yaml are not preserved by the write.".to_owned(),
+    ]
+}
+
+/// Centered wizard box: step title, picker rows or masked text
+/// buffer, review lines on the final step, error + hint footer.
+fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPalette) {
+    let area = frame.area();
+    let width = 64u16
+        .min(area.width.saturating_sub(4))
+        .max(20)
+        .min(area.width);
+    let height = 16u16.min(area.height.saturating_sub(2)).max(6);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border))
+        .title(Span::styled(
+            format!(" Setup — {} ", wizard.step.title()),
+            Style::default()
+                .fg(palette.title)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner_height = height.saturating_sub(2) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match wizard.step {
+        SetupStep::Model => {
+            let values = setup_model_values();
+            let base = model_basename(&wizard.draft.model);
+            for (index, value) in values.iter().enumerate() {
+                let selected = index == wizard.model_selected;
+                let label = match *value {
+                    SETUP_MODEL_CUSTOM => "Custom OpenAI-compatible model…".to_owned(),
+                    SETUP_MODEL_KEEP => format!("Keep current ({})", wizard.draft.model),
+                    name => {
+                        let marker = if name == base { "  <- current" } else { "" };
+                        format!("{name}{marker}")
+                    }
+                };
+                let marker = if selected { "▸ " } else { "  " };
+                let mut style = Style::default().fg(TEXT);
+                if selected {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                lines.push(Line::from(Span::styled(format!("{marker}{label}"), style)));
+            }
+            lines.push(Line::from(Span::styled(
+                "Sign in for other providers any time with /connect.".to_owned(),
+                Style::default().fg(MUTED),
+            )));
+        }
+        SetupStep::Terminal => {
+            for (index, name) in setup_terminal_items(&wizard.draft.terminal)
+                .iter()
+                .enumerate()
+            {
+                let selected = index == wizard.terminal_selected;
+                let marker = if selected { "▸ " } else { "  " };
+                let mut style = Style::default().fg(TEXT);
+                if selected {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                lines.push(Line::from(Span::styled(format!("{marker}{name}"), style)));
+            }
+            lines.push(Line::from(Span::styled(
+                "Writes terminal.backend and mirrors TERMINAL_ENV in .env.".to_owned(),
+                Style::default().fg(MUTED),
+            )));
+        }
+        SetupStep::Deferred => {
+            lines.push(Line::from(Span::styled(
+                "Messaging platforms, tool toggles, and voice are not wizard steps yet.".to_owned(),
+                Style::default().fg(TEXT),
+            )));
+            lines.push(Line::from(Span::styled(
+                "Use /providers and /connect for sign-in, /tools and /plugins to inspect."
+                    .to_owned(),
+                Style::default().fg(MUTED),
+            )));
+        }
+        SetupStep::Review => {
+            for line in setup_review_lines(wizard) {
+                lines.push(Line::from(Span::styled(line, Style::default().fg(TEXT))));
+            }
+        }
+        text_step => {
+            let prompt = match text_step {
+                SetupStep::CustomModel => "Model id:",
+                SetupStep::BaseUrl => "Base URL (empty = default):",
+                SetupStep::ApiKey => "OPENAI_API_KEY (empty keeps the existing key):",
+                SetupStep::MaxTurns => "agent.max_turns (empty keeps current):",
+                SetupStep::Compression => "compression.threshold 0.50–0.95 (empty keeps current):",
+                SetupStep::ToolProgress => {
+                    "display.tool_progress off|new|all|verbose|log (empty = unset):"
+                }
+                _ => "",
+            };
+            lines.push(Line::from(Span::styled(
+                prompt.to_owned(),
+                Style::default().fg(MUTED),
+            )));
+            let shown = if text_step == SetupStep::ApiKey {
+                "•".repeat(wizard.text.chars().count())
+            } else {
+                wizard.text.clone()
+            };
+            if text_step == SetupStep::ApiKey {
+                let already = std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+                if already {
+                    lines.push(Line::from(Span::styled(
+                        "A key is already configured (OPENAI_API_KEY).".to_owned(),
+                        Style::default().fg(MUTED),
+                    )));
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                format!("{shown}▌"),
+                Style::default().fg(TEXT),
+            )));
+        }
+    }
+    while lines.len() + 2 < inner_height {
+        lines.push(Line::raw(String::new()));
+    }
+    if let Some(error) = &wizard.error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(ERROR),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "Enter/→ next · ← back · Esc cancel (no changes saved)".to_owned(),
         Style::default().fg(MUTED),
     )));
     frame.render_widget(Paragraph::new(lines).block(block), rect);
@@ -2283,7 +3401,9 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
             .fg(SHELL_DOLLAR)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(PROMPT).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(app.skin.prompt)
+            .add_modifier(Modifier::BOLD)
     };
     let prompt_display = format!("{prompt_text} ");
     let prompt_width = prompt_display.chars().count() as u16;
@@ -2331,8 +3451,10 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         let max_x = input_area.x + input_area.width.saturating_sub(1);
         frame.set_cursor_position((cursor_x.min(max_x), input_area.y));
     }
-    if let Some(overlay) = &app.overlay {
-        draw_overlay(frame, overlay);
+    if let Some(wizard) = &app.setup {
+        draw_setup(frame, wizard, &app.skin);
+    } else if let Some(overlay) = &app.overlay {
+        draw_overlay(frame, overlay, &app.skin, &app.overlay_hits);
     }
 }
 
@@ -2347,8 +3469,18 @@ pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
 
     crossterm::terminal::enable_raw_mode().map_err(|e| RunError::Failed(e.to_string()))?;
     let mut stdout = io::stdout();
+    // Boot reset: clear any mouse modes a previous crashed TUI
+    // left armed before enabling ours (when env allows it).
+    let _ = crossterm::execute!(stdout, DisableMouseCapture);
     if let Err(e) = crossterm::execute!(stdout, EnterAlternateScreen) {
         let _ = crossterm::terminal::disable_raw_mode();
+        return Err(RunError::Failed(e.to_string()));
+    }
+    if mouse_default_enabled()
+        && let Err(e) = crossterm::execute!(stdout, EnableMouseCapture)
+    {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
         return Err(RunError::Failed(e.to_string()));
     }
     let backend = CrosstermBackend::new(stdout);
@@ -2356,7 +3488,7 @@ pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
         Ok(terminal) => terminal,
         Err(e) => {
             let _ = crossterm::terminal::disable_raw_mode();
-            let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
             return Err(RunError::Failed(e.to_string()));
         }
     };
@@ -2389,6 +3521,8 @@ enum SlashOutcome {
     Copy(String),
     /// Compress the stored middle history (`/compress`).
     Compress,
+    /// Enable or disable mouse capture (`/mouse on|off`).
+    MouseToggle(bool),
 }
 
 /// A `/steer` captured mid-turn: the turn is cancelled and its
@@ -2719,6 +3853,550 @@ fn resume_session(
     }
 }
 
+/// Read the profile `config.yaml` as a JSON object. A missing
+/// or empty file reads as an empty object; a malformed or
+/// non-mapping file is an error naming the path (callers refuse
+/// to write rather than clobber a config they cannot parse).
+fn read_profile_config_value(home: &std::path::Path) -> Result<serde_json::Value, String> {
+    let path = home.join("config.yaml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(serde_json::json!({}));
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let value = hermes_yaml::parse_yaml_to_value(&text)
+        .map_err(|e| format!("{} does not parse: {e}", path.display()))?;
+    match value {
+        serde_json::Value::Null => Ok(serde_json::json!({})),
+        object @ serde_json::Value::Object(_) => Ok(object),
+        _ => Err(format!(
+            "{} is not a mapping; a mapping config is required.",
+            path.display()
+        )),
+    }
+}
+
+/// One nested string key (`section.key`) from a config value.
+fn config_get_str(value: &serde_json::Value, section: &str, key: &str) -> Option<String> {
+    value
+        .get(section)?
+        .get(key)?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Set `section.key = value`, promoting `section` to a mapping
+/// when it is missing or not one already.
+fn config_set_nested(
+    root: &mut serde_json::Value,
+    section: &str,
+    key: &str,
+    value: serde_json::Value,
+) {
+    if !root.is_object() {
+        *root = serde_json::json!({});
+    }
+    let map = root.as_object_mut().expect("object ensured above");
+    let entry = map
+        .entry(section.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    entry
+        .as_object_mut()
+        .expect("object ensured above")
+        .insert(key.to_owned(), value);
+}
+
+/// Write `data` to `path` via a same-directory temp file, fsync,
+/// and rename, so readers never see a partial file. Unix mode
+/// `mode` is applied to the temp file before the rename.
+fn atomic_write_file(path: &std::path::Path, data: &str, mode: u32) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("cannot write {}: no file name", path.display()))?;
+    let mut tmp = path.to_path_buf();
+    tmp.set_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    let write = (|| -> io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(data.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    match write {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("cannot write {}: {e}", path.display()))
+        }
+    }
+}
+
+/// Apply `section.key = value` to the profile config (read,
+/// patch, atomic write). Errors name the config path.
+fn write_config_patch(
+    home: &std::path::Path,
+    section: &str,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let mut root = read_profile_config_value(home)?;
+    config_set_nested(&mut root, section, key, value);
+    let emitted = hermes_yaml::emit_yaml(&root)
+        .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
+    atomic_write_file(&home.join("config.yaml"), &emitted, 0o644)
+}
+
+/// Encode one `.env` value, double-quoting when it carries
+/// whitespace or comment/quote characters.
+fn env_value_encode(value: &str) -> String {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '#' | '"' | '\\' | '\''))
+    {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Replace-or-append `KEY=value` lines in `.env` text, preserving
+/// every other line (comments included) verbatim.
+fn edit_env_text(existing: &str, updates: &[(String, String)]) -> String {
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    for (key, value) in updates {
+        let encoded = format!("{}={}", key, env_value_encode(value));
+        let mut replaced = false;
+        for line in &mut lines {
+            let trimmed = line.trim_start();
+            let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+            if let Some((existing_key, _)) = trimmed.split_once('=')
+                && existing_key.trim() == key.as_str()
+            {
+                *line = encoded.clone();
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            lines.push(encoded);
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Split a draft model into `(provider, model)`: a
+/// `provider/name` prefix wins, otherwise the OpenAI provider.
+fn setup_split_model(model: &str) -> (&str, &str) {
+    match model.split_once('/') {
+        Some((provider, rest)) if !provider.is_empty() && !rest.is_empty() => (provider, rest),
+        _ => ("openai", model),
+    }
+}
+
+/// Effective model string for a draft (provider-prefixed when
+/// the provider is not OpenAI, mirroring `config_model_at`).
+fn setup_effective_model(draft: &SetupDraft) -> String {
+    let (provider, model) = setup_split_model(&draft.model);
+    if provider != "openai" {
+        format!("{provider}/{model}")
+    } else {
+        model.to_owned()
+    }
+}
+
+/// Pure draft-to-config patch for the setup confirm: deep-merges
+/// onto the existing mapping, preserving unknown keys and the
+/// existing `model` shape (string stays a string) unless a
+/// non-OpenAI provider or a custom base URL forces the object
+/// shape. Empty numeric/text fields keep the current values.
+fn build_setup_config(existing: &serde_json::Value, draft: &SetupDraft) -> serde_json::Value {
+    let mut root = if existing.is_object() {
+        existing.clone()
+    } else {
+        serde_json::json!({})
+    };
+    let (provider, model_name) = setup_split_model(&draft.model);
+    let base = draft.base_url.trim();
+    let base_nondefault = !base.is_empty() && base != DEFAULT_OPENAI_BASE_URL;
+    let existing_context_length = root
+        .get("model")
+        .and_then(|model| model.get("context_length"))
+        .cloned();
+    let model_value = if provider != "openai" || base_nondefault {
+        let mut model = serde_json::json!({"provider": provider, "default": model_name});
+        if !base.is_empty() {
+            model["base_url"] = serde_json::json!(base);
+        }
+        if let Some(context_length) = existing_context_length {
+            model["context_length"] = context_length;
+        }
+        model
+    } else if root.get("model").is_some_and(|m| m.is_string()) {
+        serde_json::json!(model_name)
+    } else {
+        let mut model = serde_json::json!({"default": model_name});
+        if let Some(context_length) = existing_context_length {
+            model["context_length"] = context_length;
+        }
+        model
+    };
+    if let Some(map) = root.as_object_mut() {
+        map.insert("model".to_owned(), model_value);
+    }
+    config_set_nested(
+        &mut root,
+        "terminal",
+        "backend",
+        serde_json::json!(draft.terminal),
+    );
+    if let Ok(turns) = draft.max_turns.trim().parse::<u64>()
+        && turns > 0
+    {
+        config_set_nested(&mut root, "agent", "max_turns", serde_json::json!(turns));
+    }
+    if let Ok(threshold) = draft.compression.trim().parse::<f64>() {
+        config_set_nested(&mut root, "compression", "enabled", serde_json::json!(true));
+        config_set_nested(
+            &mut root,
+            "compression",
+            "threshold",
+            serde_json::json!(threshold),
+        );
+    }
+    if !draft.tool_progress.trim().is_empty() {
+        config_set_nested(
+            &mut root,
+            "display",
+            "tool_progress",
+            serde_json::json!(draft.tool_progress.trim()),
+        );
+    }
+    root
+}
+
+/// Build the wizard draft pre-filled from disk. Errors when the
+/// config exists but does not parse (the caller refuses to open
+/// the wizard then, writing nothing).
+fn build_setup_wizard(
+    home: &std::path::Path,
+    effective_model: &str,
+    section: Option<&str>,
+) -> Result<SetupWizard, String> {
+    let config = read_profile_config_value(home)?;
+    let configured_model = super::config_model_at(home);
+    let first_run = configured_model.is_none();
+    let model = configured_model.unwrap_or_else(|| effective_model.to_owned());
+    let base = model_basename(&model).to_owned();
+    let custom_model = !super::KNOWN_MODELS.iter().any(|(name, _)| *name == base);
+    let base_url = config_get_str(&config, "model", "base_url")
+        .or_else(|| {
+            std::env::var("HERMES_LLM_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_default();
+    let terminal =
+        config_get_str(&config, "terminal", "backend").unwrap_or_else(|| "local".to_owned());
+    let max_turns = config
+        .get("agent")
+        .and_then(|agent| agent.get("max_turns"))
+        .and_then(|value| match value {
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            if first_run {
+                SETUP_FIRST_RUN_MAX_TURNS.to_owned()
+            } else {
+                SETUP_DEFAULT_MAX_TURNS.to_owned()
+            }
+        });
+    let compression = config
+        .get("compression")
+        .and_then(|compression| compression.get("threshold"))
+        .and_then(|value| match value {
+            serde_json::Value::Number(n) => n.as_f64().map(|f| format!("{f:.2}")),
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| SETUP_DEFAULT_COMPRESSION.to_owned());
+    let draft = SetupDraft {
+        tool_progress: config_get_str(&config, "display", "tool_progress").unwrap_or_default(),
+        model,
+        custom_model,
+        base_url,
+        api_key: None,
+        terminal: terminal.clone(),
+        max_turns: max_turns.clone(),
+        compression,
+    };
+    let model_values = setup_model_values();
+    let model_selected = if draft.custom_model {
+        model_values
+            .iter()
+            .position(|value| *value == SETUP_MODEL_CUSTOM)
+            .unwrap_or(0)
+    } else {
+        model_values
+            .iter()
+            .position(|value| *value == base)
+            .unwrap_or(0)
+    };
+    let terminal_items = setup_terminal_items(&terminal);
+    let terminal_selected = terminal_items
+        .iter()
+        .position(|item| item == &terminal)
+        .unwrap_or(0);
+    let (step, text) = match section {
+        Some("terminal") => (SetupStep::Terminal, String::new()),
+        Some("gateway") | Some("tools") => (SetupStep::Deferred, String::new()),
+        Some("agent") => (SetupStep::MaxTurns, max_turns),
+        _ => (SetupStep::Model, String::new()),
+    };
+    Ok(SetupWizard {
+        step,
+        draft,
+        home: home.to_path_buf(),
+        text,
+        model_selected,
+        terminal_selected,
+        error: None,
+    })
+}
+
+/// Apply the wizard draft transaction: back up both files
+/// first, write `.env` then `config.yaml` atomically, and
+/// restore both byte-for-byte when a later write fails. Pushes
+/// the user-facing notices itself and returns the effective
+/// model on success (the runner installs it as the session
+/// model override). The wizard is closed either way.
+fn apply_setup_wizard(app: &mut App) -> Option<String> {
+    let wizard = app.setup.take()?;
+    let home = wizard.home.clone();
+    let draft = &wizard.draft;
+    let config_path = home.join("config.yaml");
+    let env_path = home.join(".env");
+
+    let restore = |backups: &[(PathBuf, PathBuf)], created: &[&PathBuf]| -> Vec<String> {
+        let mut failed = Vec::new();
+        for (original, backup) in backups {
+            if std::fs::copy(backup, original).is_err() {
+                failed.push(backup.display().to_string());
+            }
+        }
+        for path in created {
+            let _ = std::fs::remove_file(path);
+        }
+        failed
+    };
+
+    let existing = match read_profile_config_value(&home) {
+        Ok(value) => value,
+        Err(e) => {
+            app.push_system(&[format!(
+                "Setup failed: {e} Nothing was written; re-run /setup."
+            )]);
+            return None;
+        }
+    };
+    let patched = build_setup_config(&existing, draft);
+
+    let config_existed = config_path.exists();
+    let env_existed = env_path.exists();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for original in [&config_path, &env_path] {
+        if original.exists() {
+            let file_name = original
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let backup = home.join(format!("{file_name}{SETUP_BACKUP_SUFFIX}{stamp}"));
+            match std::fs::copy(original, &backup) {
+                Ok(_) => backups.push(((*original).clone(), backup)),
+                Err(e) => {
+                    app.push_system(&[format!(
+                        "Setup failed: cannot back up {} ({e}). Nothing was written.",
+                        original.display()
+                    )]);
+                    return None;
+                }
+            }
+        }
+    }
+
+    let fail_after_write = |app: &mut App,
+                            backups: &[(PathBuf, PathBuf)],
+                            created: &[&PathBuf],
+                            error: String| {
+        let failed = restore(backups, created);
+        if failed.is_empty() {
+            app.push_system(&[format!("Setup failed ({error}); previous config restored.")]);
+        } else {
+            app.push_system(&[format!(
+                "Setup failed ({error}); restore FAILED — backups are at {}. Restore them manually.",
+                failed.join(", ")
+            )]);
+        }
+    };
+
+    // .env first (when it carries updates), then config.yaml.
+    let mut env_updates: Vec<(String, String)> = Vec::new();
+    if let Some(key) = &draft.api_key
+        && !key.trim().is_empty()
+    {
+        env_updates.push(("OPENAI_API_KEY".to_owned(), key.trim().to_owned()));
+    }
+    env_updates.push(("TERMINAL_ENV".to_owned(), draft.terminal.clone()));
+    let env_existing = match std::fs::read_to_string(&env_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            fail_after_write(
+                app,
+                &backups,
+                &[],
+                format!("cannot read {}: {e}", env_path.display()),
+            );
+            return None;
+        }
+    };
+    let env_text = edit_env_text(&env_existing, &env_updates);
+    if let Err(e) = atomic_write_file(&env_path, &env_text, 0o600) {
+        let created: Vec<&PathBuf> = if env_existed {
+            Vec::new()
+        } else {
+            vec![&env_path]
+        };
+        fail_after_write(app, &backups, &created, e);
+        return None;
+    }
+
+    let write_config = (|| -> Result<(), String> {
+        let emitted = hermes_yaml::emit_yaml(&patched)
+            .map_err(|e| format!("cannot emit {}: {e}", config_path.display()))?;
+        atomic_write_file(&config_path, &emitted, 0o644)
+    })();
+    if let Err(e) = write_config {
+        let mut created: Vec<&PathBuf> = Vec::new();
+        if !env_existed {
+            created.push(&env_path);
+        }
+        if !config_existed {
+            created.push(&config_path);
+        }
+        fail_after_write(app, &backups, &created, e);
+        return None;
+    }
+
+    let mut lines = vec!["Setup saved.".to_owned()];
+    for (_, backup) in &backups {
+        lines.push(format!(
+            "Previous config backed up to: {}",
+            backup.display()
+        ));
+    }
+    lines.push(format!(
+        "Wrote {} and {}.",
+        config_path.display(),
+        env_path.display()
+    ));
+    lines.push(format!(
+        "Model {} applies in this session; the API key and base URL apply on next TUI launch.",
+        setup_effective_model(draft)
+    ));
+    lines.push("Restart the gateway/dashboard to apply outside this TUI.".to_owned());
+    app.push_system(&lines);
+    Some(setup_effective_model(draft))
+}
+
+/// Retired upstream slash names -> their current spelling
+/// (upstream `COMMAND_REGISTRY` retired table). `/details` is
+/// deliberately absent: this TUI implements the bare toggle
+/// under that name, so retiring it would break the live arm.
+const RETIRED_SLASH_NAMES: &[(&str, &str)] = &[
+    ("set-home", "sethome"),
+    ("platform", "platforms"),
+    ("gateway", "platforms"),
+    ("snapshot", "backup snapshot"),
+    ("snap", "backup snapshot"),
+    ("export", "backup export"),
+    ("import", "backup import"),
+    ("sessions", "resume"),
+    ("session", "resume"),
+    ("switch", "resume"),
+    ("reload-mcp", "reload mcp"),
+    ("reload-skills", "reload skills"),
+    ("focus", "verbose focus"),
+    ("battery", "statusbar battery"),
+    ("indicator", "statusbar indicator"),
+    ("egress", "status"),
+    ("codex-runtime", "model --runtime"),
+    ("hatch", "pet hatch"),
+    ("generate-pet", "pet hatch"),
+    ("subgoal", "goal add"),
+    ("commands", "help"),
+    ("topup", "billing topup"),
+    ("subscription", "billing upgrade"),
+    ("upgrade", "billing upgrade"),
+    ("heartbeat", "loop --later --forever"),
+    ("hb", "loop"),
+    ("proactive", "loop"),
+    ("density", "verbose density"),
+    ("detail", "verbose details"),
+];
+
+fn retired_notice_target(name: &str) -> Option<&'static str> {
+    RETIRED_SLASH_NAMES
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map(|(_, new)| *new)
+}
+
+/// Live alias -> canonical arm name. Only aliases whose target
+/// arm exists in this TUI are mapped; `fork`/`compose` stay
+/// unmapped because their upstream targets are not the local
+/// arms with those names (`/branch` is git here, `/prompt`
+/// prints rather than composes).
+fn canonical_slash_alias(name: &str) -> &str {
+    match name {
+        "reset" => "new",
+        "compact" => "compress",
+        "sb" => "statusbar",
+        "ts" => "timestamps",
+        "q" => "queue",
+        "s" => "steer",
+        "tasks" => "agents",
+        "ctx" => "context",
+        "v" => "version",
+        "learning" | "memory-graph" => "journey",
+        other => other,
+    }
+}
+
 /// Dispatch one `/…` line locally. Slash lines never reach the
 /// model: known commands act here, unknown ones say so.
 fn handle_tui_command(
@@ -2739,14 +4417,25 @@ fn handle_tui_command(
         .clone()
         .unwrap_or_else(|| ctx.session_id.clone());
     let effective_model = model_override.clone().unwrap_or_else(|| ctx.model.clone());
+    // Retired upstream names get their rename notice (never a
+    // silent alias); live aliases map onto their canonical arm.
+    if let Some(new_name) = retired_notice_target(&name) {
+        app.push_system(&[format!("`/{name}` is now `/{new_name}`.")]);
+        return SlashOutcome::Handled;
+    }
+    let name = canonical_slash_alias(&name).to_owned();
     match name.as_str() {
         "help" => {
             app.push_system(&[
                 "Commands:".to_owned(),
                 "/help — this list".to_owned(),
                 "/status — profile, model, session, working directory".to_owned(),
+                "/whoami — profile identity summary".to_owned(),
+                "/profile — profile paths and skills roots".to_owned(),
+                "/context — stored messages and context estimate".to_owned(),
+                "/version — build version".to_owned(),
                 "/model — list models; /model <name> switches model".to_owned(),
-                "/providers — list providers and login state".to_owned(),
+                "/providers, /connectors — list providers and login state".to_owned(),
                 "/connect <id> — device-code sign-in for a provider".to_owned(),
                 "/new — start a new session".to_owned(),
                 "/list — list sessions in this profile".to_owned(),
@@ -2761,31 +4450,43 @@ fn handle_tui_command(
                 "/retry — resend the last prompt".to_owned(),
                 "/undo — remove the last exchange".to_owned(),
                 "/stop — interrupt the running turn".to_owned(),
-                "/queue [clear] — list or clear queued prompts".to_owned(),
+                "/queue [list|clear|add|edit|rm|move] — queued prompts (Up/Down edits while busy)"
+                    .to_owned(),
                 "/steer <instruction> — steer the running turn (sends as a prompt when idle)"
                     .to_owned(),
                 "/copy — copy the last reply to the clipboard".to_owned(),
                 "/compress — summarize older stored messages".to_owned(),
-                "/setup — profile setup checklist".to_owned(),
+                "/setup — interactive setup wizard (/setup status = checklist)".to_owned(),
                 "/agents — delegated (child) sessions".to_owned(),
                 "/busy — running-turn state".to_owned(),
                 "/details — toggle live tool-call arguments".to_owned(),
                 "/statusbar — toggle the status bar".to_owned(),
                 "/memory — MEMORY.md and USER.md previews".to_owned(),
                 "/branch — git branch and dirty count".to_owned(),
+                "/diff — git diffstat for the working directory".to_owned(),
                 "/rollback [n] — undo the last n exchanges".to_owned(),
                 "/replay — re-append stored messages to the transcript".to_owned(),
                 "/prompt — show the stored system prompt".to_owned(),
                 "/verbose — toggle reasoning rows".to_owned(),
                 "/timestamps — toggle [HH:MM] row prefixes".to_owned(),
                 "/usage — session messages and context estimate".to_owned(),
+                "/journey — learned skills and memory entries (read-only)".to_owned(),
+                "/plugins — user plugins (read-only list)".to_owned(),
+                "/platforms — gateway running state (read-only)".to_owned(),
+                "/billing — Nous portal sign-in state (balances not available)".to_owned(),
+                "/theme [name] — dashboard theme (does not repaint this TUI)".to_owned(),
+                "/skin [name] — TUI skin for accents, prompt, and pickers".to_owned(),
+                "/mouse [on|off|status] — mouse capture toggle".to_owned(),
                 "/reload — rescan tools and skills".to_owned(),
                 "/personality [text] — show or write SOUL.md".to_owned(),
                 "/update — run hermes update".to_owned(),
                 "/redraw — force a full redraw".to_owned(),
                 "/clear — clear the transcript".to_owned(),
+                "/pet, /bg, /voice, /browser, /yolo, /approvals — not available in this build (notice only)"
+                    .to_owned(),
                 "/exit, /quit — leave the TUI".to_owned(),
-                "Anything else is sent to the model.".to_owned(),
+                "Unknown /commands are rejected here (try /help); anything else is sent to the model."
+                    .to_owned(),
             ]);
         }
         "exit" | "quit" => return SlashOutcome::Quit,
@@ -3191,13 +4892,98 @@ fn handle_tui_command(
             app.push_system(&["Nothing is running.".to_owned()]);
         }
         "queue" => {
-            if arg.is_empty() {
-                app.push_system(&app.queue_lines());
-            } else if arg.eq_ignore_ascii_case("clear") {
-                let removed = app.clear_queue();
-                app.push_system(&[format!("Cleared {removed} queued prompt(s).")]);
-            } else {
-                app.push_system(&["Usage: /queue [clear]".to_owned()]);
+            // Upstream grammar: list/clear act only alone; the
+            // management verbs need their indexes; anything else
+            // queues the whole argument as a prompt.
+            let mut tokens = arg.splitn(2, char::is_whitespace);
+            let verb = tokens.next().unwrap_or("").to_lowercase();
+            let rest = tokens.next().map(str::trim).unwrap_or("");
+            match verb.as_str() {
+                "" | "list" | "ls" | "show" if rest.is_empty() => {
+                    app.push_system(&app.queue_lines());
+                }
+                "clear" if rest.is_empty() => {
+                    app.queue_edit = None;
+                    let removed = app.clear_queue();
+                    app.push_system(&[format!("Cleared {removed} queued prompt(s).")]);
+                }
+                "add" if !rest.is_empty() => {
+                    app.queue_enqueue(rest);
+                    app.push_system(&[format!(
+                        "Queued as #{}: {}",
+                        app.queue_len(),
+                        clip_chars(rest, JOURNEY_MEMORY_CLIP)
+                    )]);
+                }
+                "edit" | "set" => {
+                    let mut parts = rest.splitn(2, char::is_whitespace);
+                    let number = parts.next().unwrap_or("").parse::<usize>();
+                    let text = parts.next().map(str::trim).unwrap_or("");
+                    match number {
+                        Ok(n) if !text.is_empty() && n >= 1 => {
+                            if app.queue_replace(n - 1, text) {
+                                app.push_system(&[format!("Updated queued prompt {n}.")]);
+                            } else {
+                                app.push_system(&[format!("No queued prompt {n}.")]);
+                            }
+                        }
+                        _ => {
+                            // Bad index or missing text enqueues
+                            // the whole argument (upstream rule).
+                            app.queue_enqueue(arg);
+                            app.push_system(&[format!(
+                                "Queued as #{}: {}",
+                                app.queue_len(),
+                                clip_chars(arg, JOURNEY_MEMORY_CLIP)
+                            )]);
+                        }
+                    }
+                }
+                "rm" | "remove" | "delete" | "del" | "pop" => {
+                    let mut parts = rest.split_whitespace();
+                    let first = parts.next();
+                    let extra = parts.next().is_some();
+                    match (first.and_then(|n| n.parse::<usize>().ok()), extra) {
+                        (Some(n), false) if n >= 1 => {
+                            if app.queue_remove(n - 1) {
+                                app.push_system(&[format!("Removed queued prompt {n}.")]);
+                            } else {
+                                app.push_system(&[format!("No queued prompt {n}.")]);
+                            }
+                        }
+                        _ => app.push_system(&[QUEUE_USAGE.to_owned()]),
+                    }
+                }
+                "move" => {
+                    let mut parts = rest.split_whitespace();
+                    let parsed = (
+                        parts.next().and_then(|n| n.parse::<usize>().ok()),
+                        parts.next().and_then(|n| n.parse::<usize>().ok()),
+                        parts.next().is_some(),
+                    );
+                    match parsed {
+                        (Some(a), Some(b), false) if a >= 1 && b >= 1 => {
+                            if app.queue_move(a - 1, b - 1) {
+                                app.push_system(&[format!("Moved queued prompt {a} to {b}.")]);
+                            } else {
+                                app.push_system(&[format!(
+                                    "No queued prompt {} (queue has {}).",
+                                    if a > app.queue_len() { a } else { b },
+                                    app.queue_len()
+                                )]);
+                            }
+                        }
+                        _ => app.push_system(&[QUEUE_USAGE.to_owned()]),
+                    }
+                }
+                _ => {
+                    app.queue_enqueue(arg);
+                    app.push_system(&[format!(
+                        "Queued as #{}: {}",
+                        app.queue_len(),
+                        clip_chars(arg, JOURNEY_MEMORY_CLIP)
+                    )]);
+                }
             }
         }
         "steer" => {
@@ -3219,71 +5005,98 @@ fn handle_tui_command(
             }
         }
         "setup" => {
-            let home = &ctx.profile_home;
-            let config_path = home.join("config.yaml");
-            let db_path = home.join("state.db");
-            let key_names: Vec<&str> = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"]
-                .into_iter()
-                .filter(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
-                .collect();
-            let key_state = if key_names.is_empty() {
-                "not configured".to_owned()
+            let section_word = arg.split_whitespace().next().unwrap_or("");
+            if section_word == "status" {
+                let home = &ctx.profile_home;
+                let config_path = home.join("config.yaml");
+                let db_path = home.join("state.db");
+                let key_names: Vec<&str> = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"]
+                    .into_iter()
+                    .filter(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+                    .collect();
+                let key_state = if key_names.is_empty() {
+                    "not configured".to_owned()
+                } else {
+                    format!("configured ({})", key_names.join(", "))
+                };
+                let window = match app.context_length {
+                    Some(n) => format_context_length(n),
+                    None => "unknown".to_owned(),
+                };
+                let skills_total: usize = app
+                    .skills_by_category
+                    .iter()
+                    .map(|(_, skills)| skills.len())
+                    .sum();
+                let tools_total: usize = app
+                    .tools_by_toolset
+                    .iter()
+                    .map(|(_, tools)| tools.len())
+                    .sum();
+                let present = |path: &std::path::Path| {
+                    if path.exists() { "present" } else { "missing" }
+                };
+                let mut lines = vec![
+                    "Setup checklist:".to_owned(),
+                    format!(
+                        "Profile {}: {} ([{}])",
+                        ctx.profile_name,
+                        home.display(),
+                        present(home)
+                    ),
+                    format!(
+                        "Config {}: [{}]",
+                        config_path.display(),
+                        present(&config_path)
+                    ),
+                    format!("Model: {effective_model} (context {window})"),
+                    format!("API key: {key_state}"),
+                    format!("Skills: {skills_total} installed across roots"),
+                    format!("Tools: {tools_total} registered"),
+                    format!("State DB {}: [{}]", db_path.display(), present(&db_path)),
+                ];
+                if !config_path.exists() {
+                    lines.push(format!(
+                        "Next: create {} (model/provider settings), then restart.",
+                        config_path.display()
+                    ));
+                }
+                if key_names.is_empty() {
+                    lines.push(format!(
+                        "Next: set OPENAI_API_KEY in {} or your shell environment.",
+                        home.join(".env").display()
+                    ));
+                }
+                if !db_path.exists() {
+                    lines.push(
+                        "Next: send any chat message to create the state database.".to_owned(),
+                    );
+                }
+                lines.push("Next: /config for details, /model to switch models.".to_owned());
+                app.push_system(&lines);
+            } else if matches!(
+                section_word,
+                "" | "model" | "terminal" | "gateway" | "tools" | "agent"
+            ) {
+                if app.is_busy() {
+                    app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+                } else {
+                    let section = if section_word.is_empty() {
+                        None
+                    } else {
+                        Some(section_word)
+                    };
+                    match build_setup_wizard(&ctx.profile_home, &effective_model, section) {
+                        Ok(wizard) => app.setup = Some(wizard),
+                        Err(e) => app
+                            .push_system(&[format!("Cannot open setup: {e} Nothing was changed.")]),
+                    }
+                }
             } else {
-                format!("configured ({})", key_names.join(", "))
-            };
-            let window = match app.context_length {
-                Some(n) => format_context_length(n),
-                None => "unknown".to_owned(),
-            };
-            let skills_total: usize = app
-                .skills_by_category
-                .iter()
-                .map(|(_, skills)| skills.len())
-                .sum();
-            let tools_total: usize = app
-                .tools_by_toolset
-                .iter()
-                .map(|(_, tools)| tools.len())
-                .sum();
-            let present = |path: &std::path::Path| {
-                if path.exists() { "present" } else { "missing" }
-            };
-            let mut lines = vec![
-                "Setup checklist:".to_owned(),
-                format!(
-                    "Profile {}: {} ([{}])",
-                    ctx.profile_name,
-                    home.display(),
-                    present(home)
-                ),
-                format!(
-                    "Config {}: [{}]",
-                    config_path.display(),
-                    present(&config_path)
-                ),
-                format!("Model: {effective_model} (context {window})"),
-                format!("API key: {key_state}"),
-                format!("Skills: {skills_total} installed across roots"),
-                format!("Tools: {tools_total} registered"),
-                format!("State DB {}: [{}]", db_path.display(), present(&db_path)),
-            ];
-            if !config_path.exists() {
-                lines.push(format!(
-                    "Next: create {} (model/provider settings), then restart.",
-                    config_path.display()
-                ));
+                app.push_system(&[format!(
+                    "Unknown setup section: {section_word}. Valid: model, terminal, gateway, tools, agent, status."
+                )]);
             }
-            if key_names.is_empty() {
-                lines.push(format!(
-                    "Next: set OPENAI_API_KEY in {} or your shell environment.",
-                    home.join(".env").display()
-                ));
-            }
-            if !db_path.exists() {
-                lines.push("Next: send any chat message to create the state database.".to_owned());
-            }
-            lines.push("Next: /config for details, /model to switch models.".to_owned());
-            app.push_system(&lines);
         }
         "agents" => {
             match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
@@ -3728,6 +5541,512 @@ fn handle_tui_command(
                 }
             }
         }
+        "version" => {
+            app.push_system(&[format!("hermes-agent tui {}", env!("CARGO_PKG_VERSION"))]);
+        }
+        "whoami" => {
+            app.push_system(&[
+                format!("Profile: {}", ctx.profile_name),
+                format!("Model: {effective_model}"),
+                format!("Session: {effective_session}"),
+                format!("Home: {}", ctx.profile_home.display()),
+            ]);
+        }
+        "profile" => {
+            let roots = if ctx.skills_roots.is_empty() {
+                "(none)".to_owned()
+            } else {
+                ctx.skills_roots
+                    .iter()
+                    .map(|root| root.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            app.push_system(&[
+                format!("Profile: {}", ctx.profile_name),
+                format!("Home: {}", ctx.profile_home.display()),
+                format!("Config: {}", ctx.profile_home.join("config.yaml").display()),
+                format!("State DB: {}", ctx.profile_home.join("state.db").display()),
+                format!("Skills roots ({}) : {roots}", ctx.skills_roots.len()),
+            ]);
+        }
+        "context" => {
+            let count =
+                hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+                    .and_then(|store| {
+                        store.load_messages(&hermes_contracts::SessionId::new(
+                            effective_session.clone(),
+                        ))
+                    })
+                    .map(|messages| messages.len());
+            let ctx_seg = match (app.ctx_used, app.context_length) {
+                (Some(used), Some(max)) if max > 0 => format!(
+                    "~{}/{} tok ({}%)",
+                    compact_number(used),
+                    compact_number(max),
+                    used * 100 / max
+                ),
+                (Some(used), _) => format!("~{} tok (window unknown)", compact_number(used)),
+                (None, Some(max)) => format!("-- (window {})", compact_number(max)),
+                (None, None) => "-- (no completed turn yet)".to_owned(),
+            };
+            let mut lines = vec![format!("Session: {effective_session}")];
+            match count {
+                Ok(n) => lines.push(format!("Messages: {n}")),
+                Err(e) => lines.push(format!("Messages: cannot load ({e})")),
+            }
+            lines.push(format!("Context: {ctx_seg}"));
+            app.push_system(&lines);
+        }
+        "diff" => {
+            let output = std::process::Command::new("git")
+                .args(["diff", "--stat"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output();
+            match output {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    app.push_system(&["git not found on PATH.".to_owned()]);
+                }
+                Err(e) => {
+                    app.push_system(&[format!("Cannot run git: {e}")]);
+                }
+                Ok(out) if !out.status.success() => {
+                    app.push_system(&[format!("Not a git repository (cwd {}).", cwd_label())]);
+                }
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let stat_lines: Vec<String> = text
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if stat_lines.is_empty() {
+                        app.push_system(&["No unstaged changes.".to_owned()]);
+                    } else {
+                        let mut lines = vec!["Unstaged changes (git diff --stat):".to_owned()];
+                        lines.extend(stat_lines.into_iter().take(20));
+                        app.push_system(&lines);
+                    }
+                }
+            }
+        }
+        "theme" => {
+            let home = &ctx.profile_home;
+            let mut available: Vec<String> = DASHBOARD_BUILTIN_THEMES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            if let Ok(entries) = std::fs::read_dir(home.join("dashboard-themes")) {
+                let mut user: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        (path.extension().and_then(|e| e.to_str()) == Some("yaml"))
+                            .then(|| path.file_stem()?.to_str().map(str::to_owned))
+                            .flatten()
+                    })
+                    .collect();
+                user.sort();
+                for name in user {
+                    if !available.contains(&name) {
+                        available.push(name);
+                    }
+                }
+            }
+            match read_profile_config_value(home) {
+                Err(e) => {
+                    app.push_system(&[format!("Cannot read dashboard theme: {e}")]);
+                }
+                Ok(config) => {
+                    let active = config_get_str(&config, "dashboard", "theme")
+                        .unwrap_or_else(|| "default".to_owned());
+                    let wanted = arg.split_whitespace().next().unwrap_or("");
+                    if wanted.is_empty() {
+                        app.push_system(&[
+                            format!("Dashboard theme: {active}"),
+                            format!("Themes: {}", available.join(", ")),
+                            "This changes the dashboard theme only; it does not repaint this TUI (see /skin)."
+                                .to_owned(),
+                        ]);
+                    } else if available.iter().any(|name| name == wanted) {
+                        match write_config_patch(
+                            home,
+                            "dashboard",
+                            "theme",
+                            serde_json::json!(wanted),
+                        ) {
+                            Ok(()) => app.push_system(&[format!(
+                                "Dashboard theme set to {wanted}. (This TUI does not repaint; see /skin.)"
+                            )]),
+                            Err(e) => app
+                                .push_system(&[format!("Cannot set dashboard theme: {e}")]),
+                        }
+                    } else {
+                        app.push_system(&[format!(
+                            "Unknown theme {wanted}. Available: {}",
+                            available.join(", ")
+                        )]);
+                    }
+                }
+            }
+        }
+        "skin" => {
+            let home = &ctx.profile_home;
+            let wanted = arg.split_whitespace().next().unwrap_or("");
+            if wanted.is_empty() {
+                let names = all_skin_names(home);
+                let markers: Vec<String> = names
+                    .iter()
+                    .map(|name| {
+                        if name == &app.skin_name {
+                            format!("{name} <- active")
+                        } else {
+                            name.clone()
+                        }
+                    })
+                    .collect();
+                app.push_system(&[
+                    format!("TUI skin: {} (active)", app.skin_name),
+                    format!("Skins: {}", markers.join(", ")),
+                    "Applies to this TUI's picker/setup accents, rules, and composer prompt."
+                        .to_owned(),
+                ]);
+            } else {
+                match skin_palette_for(home, wanted) {
+                    Some(palette) => {
+                        match write_config_patch(home, "display", "skin", serde_json::json!(wanted))
+                        {
+                            Ok(()) => {
+                                app.skin_name = wanted.to_owned();
+                                app.skin = palette;
+                                app.push_system(&[format!(
+                                    "Skin set to {wanted} (applies to this TUI's accents, rules, prompt, and pickers)."
+                                )]);
+                            }
+                            Err(e) => app.push_system(&[format!("Cannot set skin: {e}")]),
+                        }
+                    }
+                    None => app.push_system(&[format!(
+                        "Unknown skin {wanted}. Available: {}",
+                        all_skin_names(home).join(", ")
+                    )]),
+                }
+            }
+        }
+        "journey" => {
+            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            if verb == "delete" || verb == "edit" {
+                app.push_system(&[
+                    "/journey delete and edit are not available in this build (read-only list only). Nothing was deleted or changed."
+                        .to_owned(),
+                ]);
+            } else if verb.is_empty() || verb == "list" {
+                let home = &ctx.profile_home;
+                let mut lines = vec!["Journey:".to_owned()];
+                let mut ledger_paths: Vec<PathBuf> = ctx
+                    .skills_roots
+                    .iter()
+                    .map(|root| root.join(".usage.json"))
+                    .collect();
+                ledger_paths.push(home.join("skills").join(".usage.json"));
+                let ledger_path = ledger_paths.iter().find(|path| path.is_file()).cloned();
+                match ledger_path {
+                    Some(path) => match hermes_skills::UsageLedger::load(&path) {
+                        Ok(ledger) => {
+                            let mut learned: Vec<(&String, &hermes_skills::UsageRecord)> = ledger
+                                .all()
+                                .iter()
+                                .filter(|(_, rec)| {
+                                    rec.created_by.as_deref() == Some("agent")
+                                        || rec.activity_count() > 0
+                                })
+                                .collect();
+                            learned.sort_by(|a, b| {
+                                b.1.last_used_at
+                                    .cmp(&a.1.last_used_at)
+                                    .then_with(|| a.0.cmp(b.0))
+                            });
+                            lines.push(format!("Learned skills ({}):", learned.len()));
+                            for (name, rec) in learned {
+                                lines.push(format!(
+                                    "{name} — used {}×, viewed {}×, patched {}× (last {})",
+                                    rec.use_count,
+                                    rec.view_count,
+                                    rec.patch_count,
+                                    rec.last_used_at.as_deref().unwrap_or("-")
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            lines.push(format!("Learned skills: cannot read usage ledger ({e})."));
+                        }
+                    },
+                    None => {
+                        let skills = scan_skills(&ctx.skills_roots);
+                        let total: usize = skills.iter().map(|(_, names)| names.len()).sum();
+                        lines.push(format!(
+                            "Learned skills: no usage ledger found ({total} skills installed)."
+                        ));
+                        for (category, names) in &skills {
+                            lines.push(format!("{category}: {}", names.join(", ")));
+                        }
+                    }
+                }
+                let memory_path = home.join("memories").join("MEMORY.md");
+                let entries: Vec<String> = std::fs::read_to_string(&memory_path)
+                    .map(|text| {
+                        text.split(MEMORY_ENTRY_DELIMITER)
+                            .map(str::trim)
+                            .filter(|entry| !entry.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if entries.is_empty() {
+                    lines.push("Memory entries: none yet.".to_owned());
+                } else {
+                    lines.push(format!("Memory entries ({}):", entries.len()));
+                    for entry in entries.iter().take(JOURNEY_MEMORY_PREVIEW_MAX) {
+                        lines.push(format!(
+                            "- {}",
+                            clip_chars(&entry.replace('\n', " "), JOURNEY_MEMORY_CLIP)
+                        ));
+                    }
+                }
+                app.push_system(&lines);
+            } else {
+                app.push_system(&["Usage: /journey [list|delete <id>|edit <id>]".to_owned()]);
+            }
+        }
+        "plugins" => {
+            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            if verb == "update" || verb == "auto-update" {
+                app.push_system(&[format!(
+                    "/plugins {verb} is not available in this build: plugin install and update are not wired yet. Nothing was updated."
+                )]);
+            } else if verb.is_empty() || verb == "list" {
+                let home = &ctx.profile_home;
+                let dir = home.join("plugins");
+                let mut names: Vec<String> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() && path.join("plugin.yaml").is_file() {
+                            names.push(entry.file_name().to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                names.sort();
+                let mut lines = vec!["Plugins:".to_owned()];
+                if names.is_empty() {
+                    lines.push(format!("No user plugins found under {}.", dir.display()));
+                } else {
+                    for name in &names {
+                        lines.push(format!("- {name} (plugin.yaml)"));
+                    }
+                }
+                match read_profile_config_value(home) {
+                    Ok(config) => {
+                        for key in ["enabled", "disabled"] {
+                            if let Some(list) = config
+                                .get("plugins")
+                                .and_then(|p| p.get(key))
+                                .and_then(|v| {
+                                    v.as_array().map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    })
+                                })
+                                && !list.is_empty()
+                            {
+                                lines.push(format!("{key} in config: {list}"));
+                            }
+                        }
+                    }
+                    Err(e) => lines.push(format!("Cannot read plugin config ({e}).")),
+                }
+                app.push_system(&lines);
+            } else {
+                app.push_system(&["Usage: /plugins [list|update]".to_owned()]);
+            }
+        }
+        "platforms" => {
+            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            if verb == "pause" || verb == "resume" {
+                app.push_system(&[format!(
+                    "/platforms {verb} acts on a running gateway's adapter: send it from a messaging chat."
+                )]);
+            } else {
+                let home = &ctx.profile_home;
+                let record = hermes_daemon::pid_lock::read_pid_record(
+                    &home.join(hermes_daemon::pid_lock::PID_FILENAME),
+                );
+                let detail = "Platform detail is available from the gateway/dashboard status API; this chat cannot list adapters.".to_owned();
+                match record {
+                    Some(rec) if hermes_daemon::pid_lock::record_pid_is_live(&rec) => {
+                        app.push_system(&[
+                            format!(
+                                "Gateway: running (pid {}, home {}).",
+                                rec.pid, rec.hermes_home
+                            ),
+                            detail,
+                        ]);
+                    }
+                    Some(rec) => {
+                        app.push_system(&[
+                            format!("Gateway: not running (stale pid record {}).", rec.pid),
+                            detail,
+                        ]);
+                    }
+                    None => {
+                        app.push_system(&[
+                            format!(
+                                "Gateway: not running (no {} record under {}).",
+                                hermes_daemon::pid_lock::PID_FILENAME,
+                                home.display()
+                            ),
+                            detail,
+                        ]);
+                    }
+                }
+            }
+        }
+        "billing" => {
+            let home = &ctx.profile_home;
+            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            let has_nous = std::env::var("NOUS_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || std::fs::read_to_string(home.join(".env"))
+                    .ok()
+                    .and_then(|text| hermes_config::parse_dotenv_layer(&text).ok())
+                    .is_some_and(|keys| keys.contains_key("NOUS_API_KEY"));
+            let config = read_profile_config_value(home).unwrap_or_else(|_| serde_json::json!({}));
+            let provider = config_get_str(&config, "model", "provider").unwrap_or_default();
+            let configured = has_nous || !provider.is_empty();
+            let portal_url = config_get_str(&config, "portal", "portal_url")
+                .or_else(|| has_nous.then(|| NOUS_PORTAL_DEFAULT_URL.to_owned()));
+            let unavailable = "/billing balance and top-up are not available in this build: the Nous billing account API is not wired yet. Nothing was charged.".to_owned();
+            if matches!(verb.as_str(), "topup" | "upgrade" | "balance") {
+                let mut lines = vec![unavailable];
+                if let Some(url) = &portal_url {
+                    lines.push(format!("Manage your plan at {url}"));
+                }
+                app.push_system(&lines);
+            } else {
+                let mut lines = vec![
+                    format!(
+                        "Nous portal: {} (NOUS_API_KEY {}).",
+                        if configured {
+                            "configured"
+                        } else {
+                            "not configured"
+                        },
+                        if has_nous {
+                            "configured"
+                        } else {
+                            "not configured"
+                        }
+                    ),
+                    format!("Subscription: {NOUS_SUBSCRIPTION_URL}"),
+                    unavailable,
+                ];
+                if let Some(url) = &portal_url {
+                    lines.push(format!("Portal: {url}"));
+                }
+                app.push_system(&lines);
+            }
+        }
+        "pet" => {
+            app.push_system(&[
+                "/pet is not available in this build: no pet renderer is wired for the terminal UI yet. Nothing was changed."
+                    .to_owned(),
+            ]);
+        }
+        "bg" => {
+            app.push_system(&[
+                "/bg is not available in this build: background sessions cannot be started from this chat yet, so nothing was queued."
+                    .to_owned(),
+            ]);
+        }
+        "voice" => {
+            let verb = arg
+                .split_whitespace()
+                .next()
+                .unwrap_or("status")
+                .to_lowercase();
+            if verb == "status" {
+                app.push_system(&[
+                    "/voice status is not available in this build: microphone capture and spoken playback are not wired into this terminal UI."
+                        .to_owned(),
+                ]);
+            } else {
+                app.push_system(&[format!(
+                    "/voice {verb} is not available in this build: microphone capture and spoken playback are not wired into this terminal UI, so voice mode was not enabled."
+                )]);
+            }
+        }
+        "browser" => {
+            let verb = arg
+                .split_whitespace()
+                .next()
+                .unwrap_or("connect")
+                .to_lowercase();
+            app.push_system(&[format!(
+                "/browser {verb} is not available in this build: this terminal UI cannot attach to your running browser. Nothing was changed."
+            )]);
+        }
+        "yolo" => {
+            app.push_system(&[
+                "/yolo is not available in this build: tool approvals are not wired into this terminal UI, so no approval gate was changed and YOLO mode stays off."
+                    .to_owned(),
+            ]);
+        }
+        "approvals" => {
+            app.push_system(&[
+                "/approvals is not available in this build: tool approvals are not wired into this terminal UI, so nothing was changed."
+                    .to_owned(),
+            ]);
+        }
+        "approve" | "deny" => {
+            app.push_system(&[format!(
+                "/{name} is not available in this build: tool approvals are not wired into this terminal UI, so nothing was {}.",
+                if name == "approve" { "approved" } else { "denied" }
+            )]);
+        }
+        "mouse" => {
+            let verb = arg
+                .split_whitespace()
+                .next()
+                .unwrap_or("status")
+                .to_lowercase();
+            match verb.as_str() {
+                "on" => return SlashOutcome::MouseToggle(true),
+                "off" => return SlashOutcome::MouseToggle(false),
+                "" | "status" => {
+                    app.push_system(&[format!(
+                        "Mouse tracking {} (toggle with /mouse on|off).",
+                        if app.mouse_enabled { "on" } else { "off" }
+                    )]);
+                }
+                _ => app.push_system(&["Usage: /mouse [on|off|status]".to_owned()]),
+            }
+        }
+        "fork" => {
+            app.push_system(&[
+                "/fork is not available in this build: session forking is not wired yet. Nothing was forked."
+                    .to_owned(),
+            ]);
+        }
+        "compose" => {
+            app.push_system(&[
+                "/compose is not available in this build: opening an editor is not wired yet. Nothing was changed. (/prompt shows the stored system prompt.)"
+                    .to_owned(),
+            ]);
+        }
         _ => {
             app.push_system(&[format!("Unknown command: /{name} (try /help)")]);
         }
@@ -3917,6 +6236,74 @@ fn dispatch_slash<W: Write>(
                 run_compress_task(task_ctx, tx).await;
             });
             SlashDispatch::Turnless
+        }
+        SlashOutcome::MouseToggle(on) => {
+            let result = {
+                let backend = terminal.backend_mut();
+                if on {
+                    crossterm::execute!(backend, EnableMouseCapture)
+                } else {
+                    crossterm::execute!(backend, DisableMouseCapture)
+                }
+            };
+            match result {
+                Ok(()) => {
+                    app.mouse_enabled = on;
+                    app.push_system(&[format!(
+                        "Mouse tracking {}.",
+                        if on { "on" } else { "off" }
+                    )]);
+                }
+                Err(e) => {
+                    app.push_system(&[format!("Cannot change mouse tracking: {e}")]);
+                }
+            }
+            SlashDispatch::Turnless
+        }
+    }
+}
+
+/// Apply one picker confirmation (keyboard Enter or mouse
+/// double-click share this path in the runner).
+fn apply_overlay_select(
+    app: &mut App,
+    ctx: &ChatContext,
+    session_override: &mut Option<String>,
+    model_override: &mut Option<String>,
+    notice_tx: &mpsc::Sender<String>,
+    kind: OverlayKind,
+    value: String,
+) {
+    match kind {
+        OverlayKind::Model => {
+            *model_override = Some(value.clone());
+            app.model_name = value.clone();
+            app.push_system(&[format!("Model switched to {value} for this session.")]);
+        }
+        OverlayKind::Session => {
+            resume_session(app, ctx, session_override, &value);
+        }
+        OverlayKind::Provider => {
+            let providers = hermes_daemon::dashboard_api_oauth::list_providers(&ctx.profile_home);
+            match providers.iter().find(|p| p.id == value) {
+                Some(p) if p.flow == "device_code" => {
+                    let tx = notice_tx.clone();
+                    let home = ctx.profile_home.clone();
+                    let profile = ctx.profile_name.clone();
+                    tokio::spawn(async move {
+                        run_device_login(home, profile, value, tx).await;
+                    });
+                }
+                Some(p) => {
+                    app.push_system(&[format!(
+                        "{} uses an external CLI; run `{}` manually.",
+                        p.id, p.cli_command
+                    )]);
+                }
+                None => {
+                    app.push_system(&[format!("Unknown provider {value}.")]);
+                }
+            }
         }
     }
 }
@@ -4190,6 +6577,15 @@ async fn run_loop<W: Write>(
         ctx.session_id.clone(),
         ctx.context_length,
     );
+    // Boot skin: a saved `display.skin` repaints this TUI's
+    // accents/prompt/pickers from the first frame.
+    if let Ok(config) = read_profile_config_value(&ctx.profile_home)
+        && let Some(saved) = config_get_str(&config, "display", "skin")
+        && let Some(palette) = skin_palette_for(&ctx.profile_home, &saved)
+    {
+        app.skin_name = saved;
+        app.skin = palette;
+    }
     // First transcript block: expanded by the renderer into the
     // logo plus startup panel. It scrolls away naturally as turns
     // append below it; welcome/tip lines sit under the panel.
@@ -4243,7 +6639,11 @@ async fn run_loop<W: Write>(
         // their turn here because `handle_key` only begins turns
         // for idle Enter.
         loop {
-            if app.is_busy() || app.overlay.is_some() {
+            if app.is_busy()
+                || app.overlay.is_some()
+                || app.setup.is_some()
+                || app.is_editing_queue()
+            {
                 break;
             }
             if let Some(steer) = pending_steer.take() {
@@ -4302,6 +6702,19 @@ async fn run_loop<W: Write>(
                 match maybe_key {
                     None => break 'outer,
                     Some(InputEvent::Resize) => {}
+                    Some(InputEvent::Mouse(mouse)) => {
+                        if let Action::OverlaySelect(kind, value) = app.handle_mouse(mouse) {
+                            apply_overlay_select(
+                                &mut app,
+                                ctx,
+                                &mut session_override,
+                                &mut model_override,
+                                &notice_tx,
+                                kind,
+                                value,
+                            );
+                        }
+                    }
                     Some(InputEvent::Key(key)) => {
                         match app.handle_key(key) {
                             Action::Quit => break 'outer,
@@ -4313,51 +6726,23 @@ async fn run_loop<W: Write>(
                                 }
                                 app.push_system(&["[turn interrupted]".to_owned()]);
                             }
-                            Action::OverlaySelect(kind, value) => match kind {
-                                OverlayKind::Model => {
-                                    model_override = Some(value.clone());
-                                    app.model_name = value.clone();
-                                    app.push_system(&[format!(
-                                        "Model switched to {value} for this session."
-                                    )]);
+                            Action::OverlaySelect(kind, value) => {
+                                apply_overlay_select(
+                                    &mut app,
+                                    ctx,
+                                    &mut session_override,
+                                    &mut model_override,
+                                    &notice_tx,
+                                    kind,
+                                    value,
+                                );
+                            }
+                            Action::SetupConfirm => {
+                                if let Some(model) = apply_setup_wizard(&mut app) {
+                                    model_override = Some(model.clone());
+                                    app.model_name = model;
                                 }
-                                OverlayKind::Session => {
-                                    resume_session(
-                                        &mut app,
-                                        ctx,
-                                        &mut session_override,
-                                        &value,
-                                    );
-                                }
-                                OverlayKind::Provider => {
-                                    let providers =
-                                        hermes_daemon::dashboard_api_oauth::list_providers(
-                                            &ctx.profile_home,
-                                        );
-                                    match providers.iter().find(|p| p.id == value) {
-                                        Some(p) if p.flow == "device_code" => {
-                                            let tx = notice_tx.clone();
-                                            let home = ctx.profile_home.clone();
-                                            let profile = ctx.profile_name.clone();
-                                            tokio::spawn(async move {
-                                                run_device_login(home, profile, value, tx)
-                                                    .await;
-                                            });
-                                        }
-                                        Some(p) => {
-                                            app.push_system(&[format!(
-                                                "{} uses an external CLI; run `{}` manually.",
-                                                p.id, p.cli_command
-                                            )]);
-                                        }
-                                        None => {
-                                            app.push_system(&[format!(
-                                                "Unknown provider {value}."
-                                            )]);
-                                        }
-                                    }
-                                }
-                            },
+                            }
                             Action::Submit(text) => {
                                 let trimmed = text.trim();
                                 if trimmed.starts_with('/') {
@@ -5427,5 +7812,754 @@ mod tests {
             truncate_tool_names(&few),
             vec![Some("read_file".to_owned())]
         );
+    }
+
+    // -- Wave: aliases/retired, queue editing, setup wizard,
+    // mouse, theme/skin, and the misc honest commands --
+
+    fn joined(app: &App) -> String {
+        app.transcript().join("\n")
+    }
+
+    fn test_ctx(home: &std::path::Path) -> ChatContext {
+        let store =
+            crate::StoreHolder::open_own_db(&home.join("state.db")).expect("open own temp db");
+        ChatContext {
+            profile_name: "default".to_owned(),
+            profile_home: home.to_path_buf(),
+            model: "gpt-4o-mini".to_owned(),
+            session_id: "test-session".to_owned(),
+            store: Arc::new(store),
+            context_length: None,
+            skills_roots: Vec::new(),
+        }
+    }
+
+    fn run_cmd(app: &mut App, ctx: &ChatContext, text: &str) -> SlashOutcome {
+        let mut session_override = None;
+        let mut model_override = None;
+        handle_tui_command(app, ctx, text, &mut session_override, &mut model_override)
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn help_trailer_is_truthful_and_lists_real_aliases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/help");
+        let text = joined(&app);
+        assert!(
+            text.contains(
+                "Unknown /commands are rejected here (try /help); anything else is sent to the model."
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Anything else is sent to the model."),
+            "{text}"
+        );
+        assert!(text.contains("/providers, /connectors"), "{text}");
+        assert!(text.contains("/setup — interactive setup wizard"), "{text}");
+        assert!(text.contains("/mouse [on|off|status]"), "{text}");
+    }
+
+    #[test]
+    fn aliases_map_to_live_arms() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/v");
+        assert!(
+            joined(&app).contains("hermes-agent tui"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/sb");
+        assert!(!app.show_statusbar);
+        assert!(joined(&app).contains("Status bar off."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/reset");
+        assert!(joined(&app).contains("New session:"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/q");
+        assert!(joined(&app).contains("Queue is empty."), "{}", joined(&app));
+    }
+
+    #[test]
+    fn retired_names_print_rename_notices_and_details_stays_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/subscription");
+        assert!(
+            joined(&app).contains("`/subscription` is now `/billing upgrade`."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/sessions");
+        assert!(
+            joined(&app).contains("`/sessions` is now `/resume`."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/detail");
+        assert!(
+            joined(&app).contains("`/detail` is now `/verbose details`."),
+            "{}",
+            joined(&app)
+        );
+        // Bare /details remains the live toggle arm in this TUI.
+        let before = app.show_tool_args;
+        run_cmd(&mut app, &ctx, "/details");
+        assert_eq!(app.show_tool_args, !before);
+    }
+
+    #[test]
+    fn queue_slash_verbs_manage_edit_remove_move_and_enqueue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/queue add first prompt");
+        assert_eq!(app.queue_lines(), ["Queued (1):", "1. first prompt"]);
+        assert!(
+            joined(&app).contains("Queued as #1: first prompt"),
+            "{}",
+            joined(&app)
+        );
+        // A non-verb argument queues whole, upstream-style.
+        run_cmd(&mut app, &ctx, "/queue second prompt");
+        assert_eq!(app.queue_len(), 2);
+        run_cmd(&mut app, &ctx, "/queue edit 1 first edited");
+        assert_eq!(
+            app.queue_lines(),
+            ["Queued (2):", "1. first edited", "2. second prompt"]
+        );
+        run_cmd(&mut app, &ctx, "/queue edit 9 nope");
+        assert!(
+            joined(&app).contains("No queued prompt 9."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/queue move 2 1");
+        assert_eq!(
+            app.queue_lines(),
+            ["Queued (2):", "1. second prompt", "2. first edited"]
+        );
+        run_cmd(&mut app, &ctx, "/queue rm 1");
+        assert!(
+            joined(&app).contains("Removed queued prompt 1."),
+            "{}",
+            joined(&app)
+        );
+        assert_eq!(app.queue_len(), 1);
+        run_cmd(&mut app, &ctx, "/queue rm");
+        assert!(joined(&app).contains(QUEUE_USAGE), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/queue rm 9");
+        assert!(
+            joined(&app).contains("No queued prompt 9."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/queue clear");
+        assert!(
+            joined(&app).contains("Cleared 1 queued prompt(s)."),
+            "{}",
+            joined(&app)
+        );
+        assert_eq!(app.queue_len(), 0);
+    }
+
+    #[test]
+    fn queue_edit_cycle_cancel_delete_and_busy_resubmit_promotes_front() {
+        let mut app = App::new("default");
+        type_str(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.is_busy());
+        app.queue_enqueue("alpha");
+        app.queue_enqueue("beta");
+        // Up from an empty composer loads the first queued draft.
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.input(), "alpha");
+        assert_eq!(app.queue_edit_index(), Some(0));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.input(), "beta");
+        assert_eq!(app.queue_edit_index(), Some(1));
+        // Down wraps; Esc cancels editing without touching the queue.
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.queue_edit_index(), Some(0));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.input(), "");
+        assert_eq!(app.queue_edit_index(), None);
+        assert_eq!(app.queue_len(), 2);
+        // Ctrl-X deletes the draft under edit.
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.handle_key(ctrl('x')), Action::None);
+        assert_eq!(app.queue_lines(), ["Queued (1):", "1. beta"]);
+        assert_eq!(app.input(), "");
+        // Resubmitting an edited draft while busy promotes it.
+        app.queue_enqueue("gamma");
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.input(), "gamma");
+        type_str(&mut app, "!");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.queue_lines(), ["Queued (2):", "1. gamma!", "2. beta"]);
+        assert_eq!(app.queue_edit_index(), None);
+    }
+
+    #[test]
+    fn queue_edit_resubmit_idle_starts_a_turn() {
+        let mut app = App::new("default");
+        app.queue_enqueue("solo draft");
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Submit("solo draft".to_owned())
+        );
+        assert!(app.is_busy());
+        assert_eq!(app.queue_len(), 0);
+    }
+
+    #[test]
+    fn busy_passthrough_includes_queue_and_notice_aliases() {
+        let mut app = App::new("default");
+        type_str(&mut app, "turn");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.is_busy());
+        for draft in ["/q", "/yolo", "/s hold on"] {
+            type_str(&mut app, draft);
+            assert_eq!(
+                app.handle_key(key(KeyCode::Enter)),
+                Action::Submit(draft.to_owned()),
+                "{draft} must pass through while busy"
+            );
+            assert_eq!(app.queue_len(), 0, "{draft} must not queue");
+        }
+    }
+
+    #[test]
+    fn queue_editing_status_segment_renders() {
+        let mut app = App::new("default");
+        type_str(&mut app, "turn");
+        app.handle_key(key(KeyCode::Enter));
+        app.queue_enqueue("alpha");
+        app.queue_enqueue("beta");
+        app.handle_key(key(KeyCode::Up));
+        let text = buffer_text(&render_terminal(&app, 170, 24));
+        assert!(text.contains("editing queued 1/2"), "{text}");
+        assert!(text.contains("Ctrl+X delete"), "{text}");
+    }
+
+    #[test]
+    fn setup_status_keeps_the_checklist_verbatim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/setup status");
+        assert!(
+            joined(&app).contains("Setup checklist:"),
+            "{}",
+            joined(&app)
+        );
+        assert!(app.setup.is_none());
+    }
+
+    #[test]
+    fn setup_open_prefills_and_cancel_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let config_path = home.join("config.yaml");
+        std::fs::write(&config_path, "model: gpt-4o\n").expect("seed config");
+        let before = std::fs::read(&config_path).expect("read config");
+        let ctx = test_ctx(home);
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/setup");
+        let wizard = app.setup.as_ref().expect("wizard opens");
+        assert_eq!(wizard.step, SetupStep::Model);
+        assert_eq!(wizard.draft.model, "gpt-4o");
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::None);
+        assert!(app.setup.is_none());
+        assert!(
+            joined(&app).contains("Setup cancelled. No changes were saved."),
+            "{}",
+            joined(&app)
+        );
+        assert_eq!(std::fs::read(&config_path).expect("read config"), before);
+        let leftovers: Vec<String> = std::fs::read_dir(home)
+            .expect("read home")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".bak-setup-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "cancel must not back up: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn setup_malformed_config_refuses_to_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join("config.yaml"), "a: 1\na: 2\n").expect("seed bad config");
+        let ctx = test_ctx(home);
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/setup");
+        assert!(app.setup.is_none());
+        let text = joined(&app);
+        assert!(text.contains("Cannot open setup:"), "{text}");
+        assert!(text.contains("does not parse"), "{text}");
+        assert!(text.contains("Nothing was changed."), "{text}");
+    }
+
+    #[test]
+    fn setup_busy_and_unknown_section_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        type_str(&mut app, "turn");
+        app.handle_key(key(KeyCode::Enter));
+        run_cmd(&mut app, &ctx, "/setup");
+        assert!(app.setup.is_none());
+        assert!(
+            joined(&app).contains("Wait for the turn to finish first."),
+            "{}",
+            joined(&app)
+        );
+        app.append_reply("done");
+        run_cmd(&mut app, &ctx, "/setup bogus");
+        assert!(app.setup.is_none());
+        assert!(
+            joined(&app).contains(
+                "Unknown setup section: bogus. Valid: model, terminal, gateway, tools, agent, status."
+            ),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn setup_validation_rejections_stay_on_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/setup");
+        {
+            let wizard = app.setup.as_mut().expect("wizard");
+            wizard.step = SetupStep::CustomModel;
+            wizard.text = String::new();
+        }
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        {
+            let wizard = app.setup.as_ref().expect("wizard");
+            assert_eq!(wizard.step, SetupStep::CustomModel);
+            assert!(
+                wizard
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("cannot be empty")),
+                "{:?}",
+                wizard.error
+            );
+        }
+        app.setup.as_mut().expect("wizard").text = "has space".to_owned();
+        app.handle_key(key(KeyCode::Enter));
+        let wizard = app.setup.as_ref().expect("wizard");
+        assert_eq!(wizard.step, SetupStep::CustomModel);
+        assert!(
+            wizard
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("cannot contain spaces")),
+            "{:?}",
+            wizard.error
+        );
+    }
+
+    #[test]
+    fn setup_confirm_writes_config_env_and_backups_without_leaking_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "model: gpt-4o-mini\ncustom_key: keep\n",
+        )
+        .expect("seed config");
+        std::fs::write(home.join(".env"), "# comment\nFOO=bar\n").expect("seed env");
+        let ctx = test_ctx(home);
+        let mut app = App::new("default");
+        let mut wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("wizard");
+        wizard.draft.model = "gpt-4o".to_owned();
+        wizard.draft.api_key = Some("sk-test-secret-123".to_owned());
+        wizard.draft.terminal = "docker".to_owned();
+        wizard.draft.max_turns = "42".to_owned();
+        wizard.draft.compression = "0.75".to_owned();
+        wizard.draft.tool_progress = "all".to_owned();
+        app.setup = Some(wizard);
+        let picked = apply_setup_wizard(&mut app);
+        assert_eq!(picked.as_deref(), Some("gpt-4o"));
+        assert!(app.setup.is_none());
+        let config = read_profile_config_value(home).expect("config parses after write");
+        // The pre-existing string `model:` shape is preserved.
+        assert_eq!(config["model"], serde_json::json!("gpt-4o"));
+        assert_eq!(config["terminal"]["backend"], serde_json::json!("docker"));
+        assert_eq!(config["agent"]["max_turns"], serde_json::json!(42));
+        assert_eq!(config["compression"]["threshold"], serde_json::json!(0.75));
+        assert_eq!(config["compression"]["enabled"], serde_json::json!(true));
+        assert_eq!(config["display"]["tool_progress"], serde_json::json!("all"));
+        assert_eq!(config["custom_key"], serde_json::json!("keep"));
+        let env_text = std::fs::read_to_string(home.join(".env")).expect("read env");
+        assert!(env_text.contains("# comment"), "{env_text}");
+        assert!(env_text.contains("FOO=bar"), "{env_text}");
+        assert!(
+            env_text.contains("OPENAI_API_KEY=sk-test-secret-123"),
+            "{env_text}"
+        );
+        assert!(env_text.contains("TERMINAL_ENV=docker"), "{env_text}");
+        let backups: Vec<String> = std::fs::read_dir(home)
+            .expect("read home")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".bak-setup-"))
+            .collect();
+        assert_eq!(backups.len(), 2, "both files backed up: {backups:?}");
+        let transcript = joined(&app);
+        assert!(transcript.contains("Setup saved."), "{transcript}");
+        assert!(!transcript.contains("sk-test-secret-123"), "{transcript}");
+        let _ = ctx;
+    }
+
+    #[test]
+    fn setup_confirm_failure_leaves_existing_files_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), "FOO=bar\n").expect("seed env");
+        let env_before = std::fs::read(home.join(".env")).expect("read env");
+        let mut app = App::new("default");
+        let mut wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("wizard");
+        wizard.draft.api_key = Some("sk-should-not-land".to_owned());
+        app.setup = Some(wizard);
+        // Corrupt the config after the wizard opened: the confirm
+        // re-read must abort before any write.
+        std::fs::write(home.join("config.yaml"), "a: 1\na: 2\n").expect("corrupt config");
+        assert_eq!(apply_setup_wizard(&mut app), None);
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect("read env"),
+            env_before
+        );
+        let text = joined(&app);
+        assert!(text.contains("Setup failed:"), "{text}");
+        assert!(text.contains("Nothing was written"), "{text}");
+        assert!(!text.contains("sk-should-not-land"), "{text}");
+    }
+
+    #[test]
+    fn setup_key_step_masks_the_secret_in_render() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = App::new("default");
+        app.setup = Some(SetupWizard {
+            step: SetupStep::ApiKey,
+            draft: SetupDraft {
+                model: "gpt-4o".to_owned(),
+                custom_model: false,
+                base_url: String::new(),
+                api_key: None,
+                terminal: "local".to_owned(),
+                max_turns: String::new(),
+                compression: String::new(),
+                tool_progress: String::new(),
+            },
+            home: dir.path().to_path_buf(),
+            text: "sk-secret999".to_owned(),
+            model_selected: 0,
+            terminal_selected: 0,
+            error: None,
+        });
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("••••••••••••"), "{text}");
+        assert!(!text.contains("sk-secret999"), "{text}");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_transcript_and_moves_picker() {
+        let mut app = app_with_lines(25);
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 5));
+        assert_eq!(app.scroll_offset(), WHEEL_LINES);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(app.scroll_offset(), 0);
+        app.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "Select model".to_owned(),
+            items: vec![
+                ("a".into(), "a".into()),
+                ("b".into(), "b".into()),
+                ("c".into(), "c".into()),
+            ],
+            selected: 0,
+            filter: String::new(),
+        });
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 40, 12));
+        assert_eq!(app.overlay.as_ref().expect("overlay").selected, 1);
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 40, 12));
+        assert_eq!(app.overlay.as_ref().expect("overlay").selected, 0);
+        // Wheel over the picker must not scroll the transcript.
+        assert_eq!(app.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn mouse_click_selects_then_second_click_confirms() {
+        let mut app = App::new("default");
+        app.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "Select model".to_owned(),
+            items: vec![
+                ("gpt-4o-mini".into(), "gpt-4o-mini".into()),
+                ("gpt-4o".into(), "gpt-4o".into()),
+                ("o4-mini".into(), "o4-mini".into()),
+            ],
+            selected: 0,
+            filter: String::new(),
+        });
+        // Clicking outside the picker is ignored.
+        assert_eq!(
+            app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)),
+            Action::None
+        );
+        assert_eq!(app.overlay.as_ref().expect("overlay").selected, 0);
+        let _ = render_terminal(&app, 80, 24);
+        let hits = app.overlay_hits.borrow().clone();
+        assert_eq!(hits.len(), 3, "every drawn row is hit-testable: {hits:?}");
+        let (row_y, x0, _, _) = hits[1];
+        // First click on row 2 selects it without confirming.
+        assert_eq!(
+            app.handle_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                x0 + 1,
+                row_y
+            )),
+            Action::None
+        );
+        assert_eq!(app.overlay.as_ref().expect("overlay").selected, 1);
+        // Second click on the selected row confirms.
+        assert_eq!(
+            app.handle_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                x0 + 1,
+                row_y
+            )),
+            Action::OverlaySelect(OverlayKind::Model, "gpt-4o".to_owned())
+        );
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn mouse_env_precedence_matches_upstream_order() {
+        let none = |_: &str| None;
+        assert!(mouse_enabled_from(&none));
+        let disabled = |name: &str| (name == MOUSE_DISABLE_ENV).then(|| "1".to_owned());
+        assert!(!mouse_enabled_from(&disabled));
+        let tracking_off = |name: &str| (name == MOUSE_TRACKING_ENV).then(|| "off".to_owned());
+        assert!(!mouse_enabled_from(&tracking_off));
+        // Explicit tracking mode wins over the disable flag.
+        let tracking_wins = |name: &str| match name {
+            MOUSE_TRACKING_ENV => Some("all".to_owned()),
+            MOUSE_DISABLE_ENV => Some("1".to_owned()),
+            _ => None,
+        };
+        assert!(mouse_enabled_from(&tracking_wins));
+        let termux = |name: &str| (name == TERMUX_VERSION_ENV).then(|| "1".to_owned());
+        assert!(!mouse_enabled_from(&termux));
+    }
+
+    #[test]
+    fn mouse_slash_toggles_via_outcome_and_status_reads_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        app.mouse_enabled = true;
+        run_cmd(&mut app, &ctx, "/mouse status");
+        assert!(
+            joined(&app).contains("Mouse tracking on"),
+            "{}",
+            joined(&app)
+        );
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/mouse off"),
+            SlashOutcome::MouseToggle(false)
+        ));
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/mouse on"),
+            SlashOutcome::MouseToggle(true)
+        ));
+        run_cmd(&mut app, &ctx, "/mouse bogus");
+        assert!(
+            joined(&app).contains("Usage: /mouse [on|off|status]"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn theme_and_skin_persist_and_skin_repaints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ctx = test_ctx(home);
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/theme bogus-x");
+        assert!(
+            joined(&app).contains("Unknown theme bogus-x."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/theme midnight");
+        assert!(
+            joined(&app).contains("Dashboard theme set to midnight."),
+            "{}",
+            joined(&app)
+        );
+        let config = read_profile_config_value(home).expect("config parses");
+        assert_eq!(config["dashboard"]["theme"], serde_json::json!("midnight"));
+        run_cmd(&mut app, &ctx, "/skin ares");
+        assert_eq!(app.skin_name, "ares");
+        assert_eq!(app.skin.accent, Color::Rgb(0xDD, 0x4A, 0x3A));
+        let config = read_profile_config_value(home).expect("config parses");
+        assert_eq!(config["display"]["skin"], serde_json::json!("ares"));
+        run_cmd(&mut app, &ctx, "/skin bogus-x");
+        assert!(
+            joined(&app).contains("Unknown skin bogus-x."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/skin");
+        assert!(joined(&app).contains("ares <- active"), "{}", joined(&app));
+    }
+
+    #[test]
+    fn journey_plugins_platforms_billing_and_honest_notices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("plugins").join("demo")).expect("plugin dir");
+        std::fs::write(
+            home.join("plugins").join("demo").join("plugin.yaml"),
+            "name: demo\n",
+        )
+        .expect("plugin yaml");
+        std::fs::create_dir_all(home.join("memories")).expect("memories dir");
+        std::fs::write(
+            home.join("memories").join("MEMORY.md"),
+            "fact one\n§\nsecond fact",
+        )
+        .expect("memory file");
+        let ctx = test_ctx(home);
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/journey");
+        let text = joined(&app);
+        assert!(text.contains("Memory entries (2):"), "{text}");
+        assert!(text.contains("- fact one"), "{text}");
+        run_cmd(&mut app, &ctx, "/journey delete 1");
+        assert!(
+            joined(&app).contains(
+                "/journey delete and edit are not available in this build (read-only list only). Nothing was deleted or changed."
+            ),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/plugins");
+        assert!(
+            joined(&app).contains("- demo (plugin.yaml)"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/plugins update");
+        assert!(
+            joined(&app).contains(
+                "/plugins update is not available in this build: plugin install and update are not wired yet. Nothing was updated."
+            ),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/platforms");
+        assert!(
+            joined(&app).contains("Gateway: not running"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/platforms pause telegram");
+        assert!(
+            joined(&app).contains(
+                "/platforms pause acts on a running gateway's adapter: send it from a messaging chat."
+            ),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/billing topup");
+        assert!(
+            joined(&app).contains("Nothing was charged."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/pet");
+        assert!(
+            joined(&app).contains(
+                "/pet is not available in this build: no pet renderer is wired for the terminal UI yet. Nothing was changed."
+            ),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/yolo");
+        assert!(
+            joined(&app).contains("YOLO mode stays off"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/bg");
+        assert!(
+            joined(&app).contains("nothing was queued"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/fork");
+        assert!(
+            joined(&app).contains("Nothing was forked."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/compose");
+        assert!(
+            joined(&app).contains("opening an editor is not wired yet"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn info_commands_report_real_local_facts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/whoami");
+        assert!(
+            joined(&app).contains("Profile: default"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/profile");
+        assert!(joined(&app).contains("State DB:"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/context");
+        assert!(joined(&app).contains("Messages:"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/version");
+        assert!(
+            joined(&app).contains("hermes-agent tui"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/diff");
+        assert!(joined(&app).contains("changes"), "{}", joined(&app));
     }
 }

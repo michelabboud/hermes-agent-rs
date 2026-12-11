@@ -37,6 +37,14 @@ pub const MEMORY_BLOCK_HEADER: &str = "MEMORY (your personal notes)";
 /// Block header for the `user` target (Python `MEMORY_BLOCK_HEADERS`).
 pub const USER_BLOCK_HEADER: &str = "USER PROFILE (who the user is)";
 
+/// Profile memory file name for the `memory` target
+/// (`<profile_home>/memories/MEMORY.md` in Python).
+pub const MEMORY_FILE_NAME: &str = "MEMORY.md";
+
+/// Profile memory file name for the `user` target
+/// (`<profile_home>/memories/USER.md` in Python).
+pub const USER_FILE_NAME: &str = "USER.md";
+
 /// Which curated store a [`MemoryStore`] instance backs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryTarget {
@@ -60,6 +68,15 @@ impl MemoryTarget {
         match self {
             MemoryTarget::Memory => "memory",
             MemoryTarget::User => "user",
+        }
+    }
+
+    /// Profile file name (`MEMORY.md` / `USER.md`) under the profile's
+    /// `memories/` directory.
+    pub fn file_name(&self) -> &'static str {
+        match self {
+            MemoryTarget::Memory => MEMORY_FILE_NAME,
+            MemoryTarget::User => USER_FILE_NAME,
         }
     }
 }
@@ -125,6 +142,41 @@ pub fn joined_char_count(entries: &[String]) -> usize {
     }
     entries.iter().map(|e| char_count(e)).sum::<usize>()
         + char_count(ENTRY_DELIMITER) * (entries.len() - 1)
+}
+
+/// Bound `entries` to `total_char_cap` over the delimiter-joined text,
+/// newest-first: walk from the newest entry backward, skipping any
+/// single entry larger than the cap and any entry that would push the
+/// joined total over the cap, then restore stored (oldest-first) order
+/// among the kept entries.
+///
+/// This mirrors [`MemoryStore::add`]'s oldest-first eviction so the
+/// newest facts survive a hand-oversized file. It is a deliberate
+/// deviation from Python's keep-oversized-load behavior (see
+/// [`MemoryStore::from_entries`]): the prompt path must never render a
+/// block over its stated cap, so the loader bounds here instead.
+pub fn bound_entries(entries: &[String], total_char_cap: usize) -> Vec<String> {
+    let delimiter_chars = char_count(ENTRY_DELIMITER);
+    let mut kept_newest_first: Vec<String> = Vec::new();
+    let mut joined_total: usize = 0;
+    for entry in entries.iter().rev() {
+        let entry_chars = char_count(entry);
+        if entry_chars == 0 || entry_chars > total_char_cap {
+            continue;
+        }
+        let extra = if kept_newest_first.is_empty() {
+            entry_chars
+        } else {
+            entry_chars + delimiter_chars
+        };
+        if joined_total + extra > total_char_cap {
+            continue;
+        }
+        joined_total += extra;
+        kept_newest_first.push(entry.clone());
+    }
+    kept_newest_first.reverse();
+    kept_newest_first
 }
 
 /// Parse raw memory-file text into entries (Python `_parse_entries`):
@@ -442,6 +494,27 @@ impl MemoryStore {
     }
 }
 
+/// Load one profile memory target's facts for prompt injection:
+/// `<profile_home>/memories/<file>` parsed via [`MemoryStore`] (strict
+/// UTF-8 with BOM tolerance, within-file dedupe keeping first
+/// occurrence) and bounded to the target's default total cap via
+/// [`bound_entries`].
+///
+/// A missing directory or file loads as an empty vec (never an error).
+/// Invalid UTF-8 and other I/O errors surface as [`MemoryError`] so the
+/// caller can fail open per target (seed without that block) instead of
+/// blocking prompt assembly.
+pub fn load_profile_memory_facts(
+    profile_home: &Path,
+    target: MemoryTarget,
+) -> Result<Vec<String>, MemoryError> {
+    let caps = MemoryCaps::for_target(target);
+    let path = profile_home.join("memories").join(target.file_name());
+    let mut store = MemoryStore::file_backed(target, caps, path);
+    store.load()?;
+    Ok(bound_entries(store.entries(), caps.total_char_cap))
+}
+
 fn dedupe(entries: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     entries
@@ -636,5 +709,79 @@ mod tests {
     fn load_dedupes_preserving_order() {
         let store = store_with(&["b", "a", "b", "a"], MemoryCaps::memory());
         assert_eq!(store.entries(), &["b".to_owned(), "a".to_owned()]);
+    }
+
+    #[test]
+    fn bound_entries_skips_oversized_and_keeps_newest_within_cap() {
+        let cap = DEFAULT_MEMORY_CHAR_LIMIT;
+        let entries = vec![
+            "old fitting fact".to_owned(),
+            "new fitting fact".to_owned(),
+            "x".repeat(cap + 1),
+        ];
+        let bounded = bound_entries(&entries, cap);
+        // Oversized newest entry skipped; fitting entries kept in
+        // stored order and the joined total stays within the cap.
+        assert_eq!(
+            bounded,
+            vec!["old fitting fact".to_owned(), "new fitting fact".to_owned()]
+        );
+        assert!(joined_char_count(&bounded) <= cap);
+
+        // Newest-first retention: with room for only the newest entry,
+        // the oldest is the one dropped.
+        let tight = bound_entries(
+            &["aaaa".to_owned(), "bbbb".to_owned(), "cccc".to_owned()],
+            6,
+        );
+        assert_eq!(tight, vec!["cccc".to_owned()]);
+        assert!(joined_char_count(&tight) <= 6);
+        assert!(bound_entries(&[], cap).is_empty());
+    }
+
+    #[test]
+    fn load_profile_memory_facts_missing_is_empty_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_profile_memory_facts(dir.path(), MemoryTarget::Memory).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            load_profile_memory_facts(dir.path(), MemoryTarget::User).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn load_profile_memory_facts_parses_delimited_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let memories = dir.path().join("memories");
+        std::fs::create_dir_all(&memories).unwrap();
+        std::fs::write(
+            memories.join(MEMORY_FILE_NAME),
+            "marker fact\n§\nsecond fact",
+        )
+        .unwrap();
+        std::fs::write(memories.join(USER_FILE_NAME), "marker user fact").unwrap();
+        assert_eq!(
+            load_profile_memory_facts(dir.path(), MemoryTarget::Memory).unwrap(),
+            vec!["marker fact".to_owned(), "second fact".to_owned()]
+        );
+        assert_eq!(
+            load_profile_memory_facts(dir.path(), MemoryTarget::User).unwrap(),
+            vec!["marker user fact".to_owned()]
+        );
+    }
+
+    #[test]
+    fn load_profile_memory_facts_invalid_utf8_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let memories = dir.path().join("memories");
+        std::fs::create_dir_all(&memories).unwrap();
+        std::fs::write(memories.join(MEMORY_FILE_NAME), [0xff_u8, 0xfe]).unwrap();
+        assert!(matches!(
+            load_profile_memory_facts(dir.path(), MemoryTarget::Memory),
+            Err(MemoryError::InvalidUtf8)
+        ));
     }
 }

@@ -32,7 +32,10 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use hermes_agent::{Agent, AgentConfig};
-use hermes_context::{PromptFacts, assemble_system_prompt};
+use hermes_context::{
+    DEFAULT_MEMORY_CHAR_LIMIT, DEFAULT_USER_CHAR_LIMIT, MemoryTarget, PromptFacts,
+    assemble_system_prompt, load_profile_memory_facts,
+};
 use hermes_contracts::{
     AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort,
 };
@@ -723,6 +726,29 @@ fn build_skills_index(ctx: &ChatContext) -> String {
     out
 }
 
+/// Load one profile memory target's facts for the seeded system
+/// prompt, failing open per target: a missing file loads empty (no
+/// error), and an unreadable or invalid-UTF-8 file yields empty facts
+/// for that target only plus a stderr note, so memory trouble never
+/// blocks seeding. Facts freeze into the first system row; later
+/// edits to the files apply to the next new session.
+fn load_seed_memory_facts(profile_home: &Path, target: MemoryTarget) -> Vec<String> {
+    match load_profile_memory_facts(profile_home, target) {
+        Ok(facts) => facts,
+        Err(err) => {
+            eprintln!(
+                "note: could not read {} ({}); seeding without it",
+                profile_home
+                    .join("memories")
+                    .join(target.file_name())
+                    .display(),
+                err
+            );
+            Vec::new()
+        }
+    }
+}
+
 async fn seed_system_once(
     ctx: &ChatContext,
     session_id: &SessionId,
@@ -762,6 +788,13 @@ async fn seed_system_once(
         session_id: session_id.as_str().to_owned(),
         skills_index_text: build_skills_index(ctx),
         tool_names: tool_names.to_vec(),
+        // Profile memory facts ride the volatile tier as data blocks;
+        // explicit limits keep the usage denominator aligned with the
+        // loader caps instead of drifting from the defaults.
+        memory_facts: load_seed_memory_facts(&ctx.profile_home, MemoryTarget::Memory),
+        user_facts: load_seed_memory_facts(&ctx.profile_home, MemoryTarget::User),
+        memory_char_limit: DEFAULT_MEMORY_CHAR_LIMIT,
+        user_char_limit: DEFAULT_USER_CHAR_LIMIT,
         ..Default::default()
     };
     ctx.store
@@ -2279,5 +2312,95 @@ mod tests {
         assert!(is_exit_command("/exit"));
         assert!(is_exit_command("/quit"));
         assert!(!is_exit_command("/help"));
+    }
+
+    fn seed_test_context(profile_home: &Path) -> ChatContext {
+        let store =
+            StoreHolder::open_own_db(&profile_home.join("state.db")).expect("open own temp db");
+        ChatContext {
+            profile_name: "default".to_owned(),
+            profile_home: profile_home.to_path_buf(),
+            model: "gpt-4o-mini".to_owned(),
+            session_id: DEMO_SESSION_ID.to_owned(),
+            store: Arc::new(store),
+            context_length: None,
+            skills_roots: Vec::new(),
+        }
+    }
+
+    async fn seeded_system_contents(ctx: &ChatContext, session_id: &SessionId) -> Vec<String> {
+        ctx.store
+            .load_messages(session_id)
+            .await
+            .expect("load messages")
+            .into_iter()
+            .filter(|m| m.role == "system")
+            .filter_map(|m| m.content)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn seed_row_contains_soul_and_memory_marker_facts_exactly_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join("SOUL.md"), "seed soul marker").expect("write SOUL.md");
+        let memories = home.join("memories");
+        std::fs::create_dir_all(&memories).expect("create memories dir");
+        std::fs::write(memories.join("MEMORY.md"), "seed memory marker fact")
+            .expect("write MEMORY.md");
+        std::fs::write(memories.join("USER.md"), "seed user marker fact").expect("write USER.md");
+        let ctx = seed_test_context(home);
+        let session_id = SessionId::new("seed-memory-test");
+        seed_system_once(&ctx, &session_id, &[])
+            .await
+            .expect("seed");
+        // Second call is a no-op: the system row lands exactly once.
+        seed_system_once(&ctx, &session_id, &[])
+            .await
+            .expect("seed again");
+        let systems = seeded_system_contents(&ctx, &session_id).await;
+        assert_eq!(systems.len(), 1, "exactly one seeded system row");
+        let prompt = &systems[0];
+        assert!(prompt.contains("seed soul marker"), "SOUL text seeded");
+        assert!(prompt.contains("MEMORY (your personal notes)"));
+        assert!(prompt.contains("seed memory marker fact"));
+        assert!(prompt.contains("USER PROFILE (who the user is)"));
+        assert!(prompt.contains("seed user marker fact"));
+    }
+
+    #[tokio::test]
+    async fn seed_row_without_memory_files_has_no_memory_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = seed_test_context(dir.path());
+        let session_id = SessionId::new("seed-absent-test");
+        seed_system_once(&ctx, &session_id, &[])
+            .await
+            .expect("seed");
+        let systems = seeded_system_contents(&ctx, &session_id).await;
+        assert_eq!(systems.len(), 1);
+        let prompt = &systems[0];
+        assert!(!prompt.contains("MEMORY (your personal notes)"));
+        assert!(!prompt.contains("USER PROFILE (who the user is)"));
+        assert!(prompt.contains("Hermes Agent version"));
+    }
+
+    #[tokio::test]
+    async fn seed_corrupt_memory_file_still_seeds_user_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let memories = home.join("memories");
+        std::fs::create_dir_all(&memories).expect("create memories dir");
+        std::fs::write(memories.join("MEMORY.md"), [0xff_u8, 0xfe]).expect("write corrupt");
+        std::fs::write(memories.join("USER.md"), "seed user marker fact").expect("write USER.md");
+        let ctx = seed_test_context(home);
+        let session_id = SessionId::new("seed-corrupt-test");
+        seed_system_once(&ctx, &session_id, &[])
+            .await
+            .expect("seed");
+        let systems = seeded_system_contents(&ctx, &session_id).await;
+        assert_eq!(systems.len(), 1);
+        let prompt = &systems[0];
+        assert!(!prompt.contains("MEMORY (your personal notes)"));
+        assert!(prompt.contains("seed user marker fact"));
     }
 }
