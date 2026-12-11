@@ -348,6 +348,41 @@ impl StoreHolder {
         })
     }
 
+    /// Soft-delete the last exchange (the newest user message and
+    /// everything after it) and recount the session — the TUI
+    /// `/retry` verb (Python `undo` trims to the last user row).
+    /// Returns how many live rows were deactivated (0 when the
+    /// session has no user message yet).
+    pub fn undo_last_exchange(&self, session_id: &SessionId) -> StoreResult<usize> {
+        let id = session_id.as_str().to_owned();
+        self.run_write::<usize>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+            let cut: Option<i64> = conn.query_row(
+                "SELECT MAX(id) FROM messages WHERE session_id = ?1 AND role = 'user' AND active = 1",
+                rusqlite::params![id],
+                |row| row.get::<_, Option<i64>>(0),
+            )?;
+            let Some(cut) = cut else {
+                return Ok(0);
+            };
+            let removed = conn.execute(
+                "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id >= ?2 AND active = 1",
+                rusqlite::params![id, cut],
+            )?;
+            let (message_count, tool_count): (i64, i64) = conn.query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND role = 'tool')",
+                rusqlite::params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            conn.execute(
+                "UPDATE sessions SET message_count = ?1, tool_call_count = ?2 WHERE id = ?3",
+                rusqlite::params![message_count, tool_count, id],
+            )?;
+            Ok(removed)
+        })
+    }
+
     /// Current `schema_version` row value.
     pub fn schema_version(&self) -> StoreResult<i64> {
         self.with_connection(|conn| {

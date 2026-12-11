@@ -6,12 +6,11 @@
 //! thread feeding an async loop (same pattern as the reedline REPL:
 //! blocking terminal reads never run on a runtime worker), and each
 //! submitted turn runs on a spawned tokio task calling the existing
-//! in-process `run_one_turn` path. The Agent/Transport API is
-//! turn-final (a whole `Vec<NormalizedEvent>` is collected before any
-//! tool dispatch and there is no observer hook), so the UI shows a
-//! working status while a turn runs, then appends the final reply;
-//! a failed turn appends an error line. Nothing here panics on IO or
-//! turn errors.
+//! in-process `run_one_turn` path. While a turn runs, a
+//! [`hermes_agent::TurnObserver`] forwards live text/tool fragments
+//! into the runner, which renders streaming rows; when the turn
+//! finishes the final reply replaces them, and a failed turn
+//! appends an error line. Nothing here panics on IO or turn errors.
 //!
 //! Rendering mirrors the Python classic TUI startup screen
 //! (`hermes_cli/banner.py` + status-bar mixin): logo block, the
@@ -424,6 +423,18 @@ impl App {
         self.clamp_scroll();
     }
 
+    /// Trim the transcript back to just before the last `You:` row
+    /// carrying `text` (the `/retry` UI half; the store half is
+    /// `StoreHolder::undo_last_exchange`).
+    pub fn trim_last_exchange(&mut self, text: &str) {
+        let needle = format!("You: {text}");
+        if let Some(pos) = self.transcript.iter().rposition(|line| line == &needle) {
+            self.transcript.truncate(pos);
+        }
+        self.live_rows.clear();
+        self.clamp_scroll();
+    }
+
     /// Append a finished assistant reply and mark the turn done.
     pub fn append_reply(&mut self, text: &str) {
         let mut lines = text.lines();
@@ -653,7 +664,7 @@ impl Drop for RestoreOnDrop {
 /// One live-streaming update from a running turn (see
 /// [`hermes_agent::TurnObserver`]).
 #[derive(Debug, Clone)]
-enum LiveEvent {
+pub(crate) enum LiveEvent {
     Text(String),
     ToolStart(String),
     ToolArgs(String, String),
@@ -2805,7 +2816,7 @@ async fn run_loop<W: Write>(
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
     app.model_name = ctx.model.clone();
-    let tools_by_toolset = super::cli_tool_registry()
+    let tools_by_toolset = super::cli_tool_registry(&ctx.skills_roots)
         .map(|registry| super::cli_tool_groups(&registry.definitions()))
         .unwrap_or_default();
     app.set_banner_data(
@@ -2876,6 +2887,17 @@ async fn run_loop<W: Write>(
                                         SlashOutcome::Quit => break 'outer,
                                         SlashOutcome::Handled => {}
                                         SlashOutcome::Retry(retry_text) => {
+                                            // Python retry: undo the last
+                                            // exchange (store + UI), resend.
+                                            let eff = session_override
+                                                .clone()
+                                                .unwrap_or_else(|| {
+                                                    ctx.session_id.clone()
+                                                });
+                                            let _ = ctx.store.undo_last_exchange(
+                                                &hermes_contracts::SessionId::new(eff),
+                                            );
+                                            app.trim_last_exchange(&retry_text);
                                             app.transcript.push(format!("You: {retry_text}"));
                                             app.busy = true;
                                             app.busy_since = Some(Instant::now());
@@ -3635,6 +3657,22 @@ mod tests {
         assert!(app.live_rows.is_empty(), "final reply replaces live rows");
         let text = buffer_text(&render_terminal(&app, 80, 24));
         assert!(text.contains("┊ Hello world"), "{text}");
+    }
+
+    #[test]
+    fn trim_last_exchange_cuts_ui_back_to_the_prompt() {
+        let mut app = App::new("default");
+        type_str(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        app.append_reply("one");
+        type_str(&mut app, "second");
+        app.handle_key(key(KeyCode::Enter));
+        app.append_error("boom");
+        app.trim_last_exchange("second");
+        assert_eq!(app.last_user_text, "second");
+        assert!(!app.transcript.iter().any(|l| l.contains("boom")));
+        assert!(app.transcript.iter().any(|l| l == "You: first"));
+        assert!(!app.transcript.iter().any(|l| l == "You: second"));
     }
 
     #[test]

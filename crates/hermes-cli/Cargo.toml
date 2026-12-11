@@ -28,6 +28,7 @@ hermes-update = { path = "../hermes-update" }
 hermes-tui-gateway = { path = "../hermes-tui-gateway" }
 hermes-acp = { path = "../hermes-acp" }
 hermes-providers = { path = "../hermes-providers" }
+hermes-skills = { path = "../hermes-skills" }
 hermes-observe = { path = "../hermes-observe" }
 secrecy = "=0.10.3"
 serde_json = "1.0.157"

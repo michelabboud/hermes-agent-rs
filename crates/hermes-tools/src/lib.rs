@@ -47,6 +47,7 @@ mod file_read;
 mod file_write;
 mod registry;
 mod search;
+mod skills_view;
 mod spill;
 mod terminal;
 
@@ -78,6 +79,7 @@ pub use search::{
     DEFAULT_SEARCH_LIMIT, DEFAULT_SEARCH_OFFSET, MAX_SEARCH_FILE_BYTES, SEARCH_FILES_NAME,
     search_files_spec, search_handler,
 };
+pub use skills_view::{SKILL_VIEW_NAME, skill_file_for, skill_view_handler, skill_view_spec};
 pub use spill::{
     BUDGET_TOOL_NAME, BudgetConfig, DEFAULT_MAX_BYTES, DEFAULT_MCP_RESULT_SIZE_CHARS,
     DEFAULT_PREVIEW_SIZE_CHARS, DEFAULT_RESULT_SIZE_CHARS, DEFAULT_TURN_BUDGET_CHARS, SpillConfig,

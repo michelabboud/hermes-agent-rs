@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use hermes_agent::{Agent, AgentConfig};
-use hermes_context::{PromptFacts, assemble_system_prompt_min};
+use hermes_context::{PromptFacts, assemble_system_prompt};
 use hermes_contracts::{
     AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort,
 };
@@ -673,7 +673,61 @@ fn make_transport(model: &str, profile_home: &Path) -> Result<Arc<dyn Transport>
 /// Seed the prompt_min system row on a fresh session (Wave 2 assembler
 /// replaces prompt_min). No-op once any message exists, so the system
 /// row lands exactly once per session transcript.
-async fn seed_system_once(ctx: &ChatContext, session_id: &SessionId) -> Result<(), String> {
+/// Skills index text for the volatile prompt tier, discovered from
+/// the context's skills roots (profile first). Empty when nothing
+/// is installed or discovery fails (the turn still runs).
+fn build_skills_index(ctx: &ChatContext) -> String {
+    use hermes_skills::{RootTier, SkillRoot, SkillsManager};
+    if ctx.skills_roots.is_empty() {
+        return String::new();
+    }
+    let roots: Vec<SkillRoot> = ctx
+        .skills_roots
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            SkillRoot::new(
+                path.clone(),
+                if index == 0 {
+                    RootTier::Profile
+                } else {
+                    RootTier::Bundled
+                },
+            )
+        })
+        .collect();
+    let bundles_dir = ctx
+        .skills_roots
+        .get(1)
+        .and_then(|path| path.parent())
+        .map(|parent| parent.join("bundles"))
+        .unwrap_or_else(|| ctx.profile_home.join("bundles"));
+    let Ok((manager, _report)) = SkillsManager::discover(&roots, &bundles_dir, None, None) else {
+        return String::new();
+    };
+    let entries = manager.entries();
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Skills\n<available_skills>\n");
+    for entry in entries {
+        let desc: String = entry
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let desc: String = desc.chars().take(200).collect();
+        out.push_str(&format!("  - {}: {}\n", entry.name, desc.trim_end()));
+    }
+    out.push_str("</available_skills>");
+    out
+}
+
+async fn seed_system_once(
+    ctx: &ChatContext,
+    session_id: &SessionId,
+    tool_names: &[String],
+) -> Result<(), String> {
     let needs_seed = match ctx.store.load_messages(session_id).await {
         Ok(messages) => messages.is_empty(),
         Err(_) => true,
@@ -693,10 +747,14 @@ async fn seed_system_once(ctx: &ChatContext, session_id: &SessionId) -> Result<(
         .await
         .map_err(|e| e.to_string())?;
     let facts = PromptFacts {
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: REPO_VERSION.trim().to_owned(),
         home_display: ctx.profile_home.display().to_string(),
         profile_name: ctx.profile_name.clone(),
         date: utc_today_string(),
+        model: ctx.model.clone(),
+        session_id: session_id.as_str().to_owned(),
+        skills_index_text: build_skills_index(ctx),
+        tool_names: tool_names.to_vec(),
         ..Default::default()
     };
     ctx.store
@@ -704,7 +762,7 @@ async fn seed_system_once(ctx: &ChatContext, session_id: &SessionId) -> Result<(
             session_id: session_id.clone(),
             messages: vec![MessageRecord {
                 role: "system".to_owned(),
-                content: Some(assemble_system_prompt_min(&facts)),
+                content: Some(assemble_system_prompt(&facts)),
                 tool_name: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -720,12 +778,15 @@ async fn seed_system_once(ctx: &ChatContext, session_id: &SessionId) -> Result<(
 /// The CLI turn registry: the real file tools plus the terminal
 /// tool (Python's default toolsets include both; set
 /// `HERMES_NO_TERMINAL_TOOL=1` to omit the terminal).
-fn cli_tool_registry() -> Result<Arc<HermesToolRegistry>, String> {
+fn cli_tool_registry(skills_roots: &[PathBuf]) -> Result<Arc<HermesToolRegistry>, String> {
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
     registry.register_file_tools().map_err(|e| e.to_string())?;
     registry
         .register_search_files()
+        .map_err(|e| e.to_string())?;
+    registry
+        .register_skill_view(skills_roots.to_vec())
         .map_err(|e| e.to_string())?;
     if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() != Ok("1") {
         registry.register_terminal().map_err(|e| e.to_string())?;
@@ -746,6 +807,7 @@ fn cli_tool_groups(definitions: &[serde_json::Value]) -> Vec<(String, Vec<String
         let toolset = match name {
             "read_file" | "write_file" | "patch" | "search_files" => "file",
             "terminal" => "terminal",
+            "skill_view" => "skills",
             _ => "other",
         };
         groups
@@ -764,7 +826,7 @@ async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, Stri
         ctx,
         user_text,
         make_transport(&ctx.model, &ctx.profile_home)?,
-        cli_tool_registry()?,
+        cli_tool_registry(&ctx.skills_roots)?,
         AgentConfig::new(ctx.model.clone()),
         None,
     )
@@ -783,7 +845,7 @@ async fn run_one_turn_with_usage(
         ctx,
         user_text,
         make_transport(&ctx.model, &ctx.profile_home)?,
-        cli_tool_registry()?,
+        cli_tool_registry(&ctx.skills_roots)?,
         AgentConfig::new(ctx.model.clone()),
         observer,
     )
@@ -809,7 +871,12 @@ async fn run_turn_with(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
 ) -> Result<String, String> {
     let session_id = SessionId::new(ctx.session_id.clone());
-    seed_system_once(ctx, &session_id).await?;
+    let tool_names: Vec<String> = registry
+        .definitions()
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    seed_system_once(ctx, &session_id, &tool_names).await?;
     let mut agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
     if let Some(observer) = observer {
         agent = agent.with_observer(observer);

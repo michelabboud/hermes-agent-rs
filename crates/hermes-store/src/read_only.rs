@@ -301,6 +301,68 @@ mod tests {
     }
 
     #[test]
+    fn undo_last_exchange_soft_deletes_and_recounts() {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("undo-session");
+        let _ = holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        let msg = |role: &str, content: &str| MessageRecord {
+            role: role.to_owned(),
+            content: Some(content.to_owned()),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: 0.0,
+            message_uid: None,
+        };
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![
+                    msg("system", "seed"),
+                    msg("user", "first"),
+                    msg("assistant", "reply1"),
+                    msg("user", "second"),
+                    msg("assistant", "reply2"),
+                    msg("tool", "toolout"),
+                ],
+            })
+            .expect("append");
+        let removed = holder.undo_last_exchange(&sid).expect("undo");
+        assert_eq!(removed, 3, "second user + assistant + tool");
+        // Idempotent-ish: a second undo trims the first exchange too.
+        assert_eq!(
+            holder.undo_last_exchange(&sid).expect("undo2"),
+            2,
+            "first user + assistant"
+        );
+        assert_eq!(holder.undo_last_exchange(&sid).expect("undo3"), 0);
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let live = reader.load_messages(&sid).expect("load");
+        assert_eq!(live.len(), 1, "only the system seed stays live");
+        assert_eq!(live[0].role, "system");
+        let summary = reader.list_sessions().expect("list");
+        let row = summary
+            .iter()
+            .find(|s| s.id == "undo-session")
+            .expect("summary row");
+        assert_eq!(row.messages, 1, "recounted after undo");
+    }
+
+    #[test]
     fn missing_file_is_not_found_not_created() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let missing = dir.path().join("nope.db");
