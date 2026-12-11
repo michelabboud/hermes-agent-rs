@@ -23,12 +23,15 @@ hermes-agent = { path = "../hermes-agent" }
 hermes-llm = { path = "../hermes-llm" }
 hermes-store = { path = "../hermes-store" }
 hermes-tools = { path = "../hermes-tools" }
+hermes-security = { path = "../hermes-security" }
 hermes-daemon = { path = "../hermes-daemon" }
 hermes-update = { path = "../hermes-update" }
 hermes-tui-gateway = { path = "../hermes-tui-gateway" }
 hermes-acp = { path = "../hermes-acp" }
 hermes-providers = { path = "../hermes-providers" }
 hermes-skills = { path = "../hermes-skills" }
+hermes-cron = { path = "../hermes-cron" }
+hermes-kanban = { path = "../hermes-kanban" }
 tokio-util = "0.7.20"
 hermes-observe = { path = "../hermes-observe" }
 secrecy = "=0.10.3"
@@ -39,3 +42,8 @@ crossterm = "=0.29.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# Test-only: constructing a jiff ZonedDateTime to seed hermes-cron
+# stores (the version is already locked workspace-wide via
+# hermes-cron/hermes-kanban; vetted 2026-12: jiff 1.1.1 is the
+# current stable release by BurntSushi, actively maintained).
+jiff = "=1.1.1"

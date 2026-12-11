@@ -81,11 +81,38 @@ pub struct ApprovalRequest {
     pub reasons: Vec<String>,
 }
 
+/// The user's answer to one approval prompt, with the grant scope
+/// they picked. `Deny` is the fail-closed answer for timeout,
+/// cancellation, closed transports, and explicit refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApprovalChoice {
+    /// Run this one command only.
+    Once,
+    /// Run it and allow the same reason keys for this session.
+    Session,
+    /// Run it, allow the reason keys for this session, and persist
+    /// them to the profile allowlist.
+    Always,
+    /// Do not run the command.
+    Deny,
+}
+
 /// Interactive prompt seam. Implementations must fail closed: timeout,
 /// cancellation, and transport errors are `Deny`, never `Allow`.
 #[async_trait]
 pub trait ApprovalPrompt: Send + Sync {
     async fn ask(&self, request: &ApprovalRequest) -> ApprovalDecision;
+
+    /// Choice-aware prompt. The default delegates to
+    /// [`ask`](ApprovalPrompt::ask): `Allow` maps to
+    /// [`ApprovalChoice::Once`]; `Deny` and `Ask` both map to
+    /// [`ApprovalChoice::Deny`] (an `Ask` answer grants nothing).
+    async fn ask_choice(&self, request: &ApprovalRequest) -> ApprovalChoice {
+        match self.ask(request).await {
+            ApprovalDecision::Allow => ApprovalChoice::Once,
+            ApprovalDecision::Deny | ApprovalDecision::Ask => ApprovalChoice::Deny,
+        }
+    }
 }
 
 /// Default prompt for tests and non-interactive surfaces: always denies.
@@ -110,23 +137,48 @@ impl ApprovalPrompt for StaticPrompt {
     }
 }
 
+/// Choice-aware gate: classify, apply floors/policy, and only
+/// prompt on `Ask`. `Allow` maps to [`ApprovalChoice::Once`] (this
+/// command only), `Deny` to [`ApprovalChoice::Deny`]; `Ask` goes to
+/// [`ApprovalPrompt::ask_choice`] with a redacted request. Callers
+/// own grant persistence; a `ScanIncomplete` command may only ever
+/// be one-shot, so wrappers must coerce `Session`/`Always` answers
+/// for it to `Once`.
+pub async fn run_approval_gate_choice<P: ApprovalPrompt + ?Sized>(
+    prompt: &P,
+    command: &str,
+    policy: &ApprovalPolicy,
+) -> ApprovalChoice {
+    let assessment = classify_command(command);
+    let decision = decide(command, &assessment, policy);
+    match decision {
+        ApprovalDecision::Allow => ApprovalChoice::Once,
+        ApprovalDecision::Deny => ApprovalChoice::Deny,
+        ApprovalDecision::Ask => {
+            let request = ApprovalRequest {
+                command: RegexSecretScanner::new().redact_text(command),
+                risk: assessment.risk,
+                reasons: assessment.reasons,
+            };
+            prompt.ask_choice(&request).await
+        }
+    }
+}
+
 /// Full gate: classify, apply floors/policy, and only prompt on `Ask`.
+/// Delegates to [`run_approval_gate_choice`]; `Once`/`Session`/
+/// `Always` answers are all `Allow` at this decision granularity.
 pub async fn run_approval_gate<P: ApprovalPrompt + ?Sized>(
     prompt: &P,
     command: &str,
     policy: &ApprovalPolicy,
 ) -> ApprovalDecision {
-    let assessment = classify_command(command);
-    let decision = decide(command, &assessment, policy);
-    if decision != ApprovalDecision::Ask {
-        return decision;
+    match run_approval_gate_choice(prompt, command, policy).await {
+        ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::Always => {
+            ApprovalDecision::Allow
+        }
+        ApprovalChoice::Deny => ApprovalDecision::Deny,
     }
-    let request = ApprovalRequest {
-        command: RegexSecretScanner::new().redact_text(command),
-        risk: assessment.risk,
-        reasons: assessment.reasons,
-    };
-    prompt.ask(&request).await
 }
 
 fn re_compiled(pattern: &'static str) -> Regex {

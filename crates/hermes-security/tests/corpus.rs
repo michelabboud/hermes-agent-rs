@@ -2,9 +2,9 @@
 //! floor-ordered decisions, and audit append/readback.
 
 use hermes_security::{
-    ApprovalDecision, ApprovalPolicy, ApprovalPrompt, ApprovalRequest, AuditWriter, DenyPrompt,
-    RegexSecretScanner, RiskClass, SecretScanner, StaticPrompt, classify_command, decide,
-    glob_match, read_entries, run_approval_gate,
+    ApprovalChoice, ApprovalDecision, ApprovalPolicy, ApprovalPrompt, ApprovalRequest, AuditWriter,
+    DenyPrompt, RegexSecretScanner, RiskClass, SecretScanner, StaticPrompt, classify_command,
+    decide, glob_match, read_entries, run_approval_gate, run_approval_gate_choice,
 };
 
 fn scanner() -> RegexSecretScanner {
@@ -364,6 +364,102 @@ async fn gate_prompts_only_on_ask_and_redacts_request() {
         .await,
         ApprovalDecision::Deny
     );
+}
+
+fn sample_request() -> ApprovalRequest {
+    ApprovalRequest {
+        command: "rm -rf build/".to_owned(),
+        risk: RiskClass::Dangerous,
+        reasons: vec!["recursive delete".to_owned()],
+    }
+}
+
+#[tokio::test]
+async fn ask_choice_default_mapping_from_ask() {
+    assert_eq!(
+        StaticPrompt(ApprovalDecision::Allow)
+            .ask_choice(&sample_request())
+            .await,
+        ApprovalChoice::Once
+    );
+    assert_eq!(
+        StaticPrompt(ApprovalDecision::Deny)
+            .ask_choice(&sample_request())
+            .await,
+        ApprovalChoice::Deny
+    );
+    assert_eq!(
+        StaticPrompt(ApprovalDecision::Ask)
+            .ask_choice(&sample_request())
+            .await,
+        ApprovalChoice::Deny
+    );
+    assert_eq!(
+        DenyPrompt.ask_choice(&sample_request()).await,
+        ApprovalChoice::Deny
+    );
+}
+
+struct CountingChoicePrompt {
+    calls: std::sync::Mutex<usize>,
+    choice: ApprovalChoice,
+}
+
+#[async_trait::async_trait]
+impl ApprovalPrompt for CountingChoicePrompt {
+    async fn ask(&self, _request: &ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::Deny
+    }
+
+    async fn ask_choice(&self, _request: &ApprovalRequest) -> ApprovalChoice {
+        *self.calls.lock().unwrap() += 1;
+        self.choice
+    }
+}
+
+#[tokio::test]
+async fn gate_choice_prompts_only_on_ask_and_never_on_hardline() {
+    let policy = ApprovalPolicy::default();
+    let prompt = CountingChoicePrompt {
+        calls: std::sync::Mutex::new(0),
+        choice: ApprovalChoice::Session,
+    };
+    assert_eq!(
+        run_approval_gate_choice(&prompt, "ls -la", &policy).await,
+        ApprovalChoice::Once
+    );
+    assert_eq!(*prompt.calls.lock().unwrap(), 0);
+    assert_eq!(
+        run_approval_gate_choice(&prompt, "rm -rf build/", &policy).await,
+        ApprovalChoice::Session
+    );
+    assert_eq!(*prompt.calls.lock().unwrap(), 1);
+    assert_eq!(
+        run_approval_gate_choice(&prompt, "rm -rf /", &policy).await,
+        ApprovalChoice::Deny
+    );
+    assert_eq!(*prompt.calls.lock().unwrap(), 1);
+    assert_eq!(
+        run_approval_gate(&prompt, "rm -rf build/", &policy).await,
+        ApprovalDecision::Allow
+    );
+}
+
+#[tokio::test]
+async fn gate_choice_allowlist_hit_never_prompts() {
+    let policy = ApprovalPolicy {
+        allowlist: vec!["rm -rf build/".to_owned()],
+        ..ApprovalPolicy::default()
+    };
+    let prompt = CountingChoicePrompt {
+        calls: std::sync::Mutex::new(0),
+        choice: ApprovalChoice::Deny,
+    };
+    assert_eq!(
+        run_approval_gate_choice(&prompt, "rm -rf build/", &policy).await,
+        ApprovalChoice::Once
+    );
+    assert_eq!(*prompt.calls.lock().unwrap(), 0);
 }
 
 #[test]

@@ -148,11 +148,13 @@ fn message_alias_and_top_level_oneshot_both_require_a_key() {
 }
 
 #[test]
-fn stub_subcommands_exit_zero_and_help_exits_zero() {
+fn stub_subcommands_exit_failure_and_help_exits_zero() {
     let home = tempfile::tempdir().unwrap();
     for name in ["cron", "model", "setup"] {
         let out = run(home.path(), &[name]);
-        assert!(out.status.success(), "{name} stderr: {}", stderr(&out));
+        // Unimplemented subcommands fail loudly (nonzero), never a
+        // success-looking stub; --help still exits zero below.
+        assert!(!out.status.success(), "{name} must exit nonzero");
         assert!(
             stdout(&out).contains("not implemented yet"),
             "{name} got: {}",

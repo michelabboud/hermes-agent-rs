@@ -348,6 +348,75 @@ impl StoreHolder {
         })
     }
 
+    /// Read one session's `sessions.model_config` JSON object.
+    /// `Ok(None)` when the row is missing or the stored text is not
+    /// a JSON object (null/invalid/object-less values read empty).
+    pub fn get_session_model_config(
+        &self,
+        session_id: &SessionId,
+    ) -> StoreResult<Option<serde_json::Value>> {
+        let id = session_id.as_str().to_owned();
+        self.with_connection(|conn| {
+            let stored: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT model_config FROM sessions WHERE id = ?1",
+                    rusqlite::params![id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            let Some(Some(text)) = stored else {
+                return Ok(None);
+            };
+            let parsed: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            };
+            Ok(parsed.is_object().then_some(parsed))
+        })
+    }
+
+    /// Merge one key into a session's `model_config` JSON object,
+    /// preserving every other key. A missing/invalid/non-object
+    /// stored value restarts from `{}` (the reconcile CASE-WHEN
+    /// posture). Errors `NotFound` when the session row does not
+    /// exist; the merge is idempotent under `run_write` replay.
+    pub fn set_session_model_config_key(
+        &self,
+        session_id: &SessionId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> StoreResult<()> {
+        let id = session_id.as_str().to_owned();
+        let key = key.to_owned();
+        self.run_write::<()>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+            let stored: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT model_config FROM sessions WHERE id = ?1",
+                    rusqlite::params![id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            let Some(stored_text) = stored else {
+                return Err(StoreError::Contracts(ContractsError::NotFound {
+                    kind: "session",
+                    id: id.clone(),
+                }));
+            };
+            let mut object: serde_json::Map<String, serde_json::Value> = stored_text
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            object.insert(key.clone(), value.clone());
+            let merged = serde_json::Value::Object(object).to_string();
+            conn.execute(
+                "UPDATE sessions SET model_config = ?1 WHERE id = ?2",
+                rusqlite::params![merged, id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Soft-delete the last exchange (the newest user message and
     /// everything after it) and recount the session — the TUI
     /// `/retry` verb (Python `undo` trims to the last user row).

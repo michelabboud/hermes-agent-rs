@@ -13,7 +13,8 @@
 //! (matrix: reedline is blocking, so it never runs on a runtime worker).
 //! Non-TTY stdin falls back to a plain line reader on the same channel
 //! so piped use stays testable without a terminal. `doctor` is
-//! implemented read-only; `gateway`/`cron`/`model`/`setup` are stubs.
+//! implemented read-only; the `gateway` and `dashboard` commands are
+//! real; `cron`/`model`/`setup` are not implemented and exit nonzero.
 //!
 //! Persistence goes through `hermes-store`'s `SessionPort` on the
 //! profile's own `state.db` (created/opened by `StoreHolder`; the store
@@ -46,6 +47,7 @@ use hermes_tools::HermesToolRegistry;
 use reedline::{DefaultPrompt, Reedline, Signal};
 use tokio::sync::mpsc;
 
+mod approval;
 #[allow(dead_code)]
 mod legacy_query;
 #[allow(dead_code)]
@@ -60,6 +62,10 @@ use legacy_trajectories::{TrajectoryRecordInput, inputs_from_records};
 
 /// Stable demo session id used by the Wave 1 chat skeleton.
 const DEMO_SESSION_ID: &str = "chat-demo";
+
+/// Char cap for SOUL.md identity text seeded into the system prompt,
+/// so a huge identity file cannot flood every turn's prompt.
+const SOUL_IDENTITY_CHAR_LIMIT: usize = 4000;
 
 /// Repo checkpoint version (`VERSION` at the workspace root), shown
 /// by `--version` in Python's `Hermes Agent v…` format
@@ -449,6 +455,14 @@ struct ChatContext {
     /// Directories scanned for the skills catalog (profile home,
     /// effective root, and the Python home when diverted).
     skills_roots: Vec<PathBuf>,
+    /// Shared approval state (session grants + yolo bits); cloned
+    /// contexts share the same `Arc`, so `/yolo` and grants made on
+    /// one submit apply to the next.
+    approvals: Arc<approval::ApprovalState>,
+    /// `agent.max_turns` from the profile config when set; `None`
+    /// keeps the chat path's unbounded default. Resolved once at
+    /// boot (the setup wizard's value applies on the next launch).
+    max_turns: Option<usize>,
 }
 
 fn build_chat_context(
@@ -485,13 +499,48 @@ fn build_chat_context(
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
     Ok(ChatContext {
         profile_name: profile.to_owned(),
-        profile_home: paths.profile_home,
+        profile_home: paths.profile_home.clone(),
         model,
         session_id: DEMO_SESSION_ID.to_owned(),
         store: Arc::new(store),
         context_length,
         skills_roots,
+        approvals: Arc::new(approval::ApprovalState::from_env()),
+        max_turns: config_max_turns_at(&paths.profile_home),
     })
+}
+
+/// `agent.max_turns` from one home's `config.yaml` (positive only;
+/// missing/invalid keeps the chat path unbounded).
+fn config_max_turns_at(home: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    value
+        .get("agent")?
+        .get("max_turns")?
+        .as_u64()
+        .map(|n| n as usize)
+        .filter(|n| *n > 0)
+}
+
+/// `model.base_url` from one home's `config.yaml` (trimmed,
+/// non-empty). This binary still speaks only the OpenAI wire; the
+/// value only retargets that endpoint.
+fn config_base_url_at(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    let base = value.get("model")?.get("base_url")?.as_str()?.trim();
+    (!base.is_empty()).then(|| base.to_owned())
+}
+
+/// Chat-path agent config: the model plus the configured
+/// `agent.max_turns` cap when the profile sets one.
+fn chat_agent_config(ctx: &ChatContext) -> AgentConfig {
+    let mut config = AgentConfig::new(ctx.model.clone());
+    if let Some(max_turns) = ctx.max_turns {
+        config.max_iterations = max_turns;
+    }
+    config
 }
 
 /// Load the profile's own `.env` into process env for keys that are
@@ -655,9 +704,12 @@ fn make_transport(model: &str, profile_home: &Path) -> Result<Arc<dyn Transport>
         .filter(|k| !k.trim().is_empty());
     match key {
         Some(key) => {
+            // Precedence: shell env, then the profile's
+            // `model.base_url`, then the built-in OpenAI endpoint.
             let base_url = std::env::var("HERMES_LLM_BASE_URL")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
+                .or_else(|| config_base_url_at(profile_home))
                 .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
             Ok(Arc::new(OpenAiChatTransport::new(OpenAiChatConfig::new(
                 base_url,
@@ -776,8 +828,39 @@ async fn seed_system_once(
     // `/personality`); capped so a huge file cannot flood the
     // prompt. Missing file leaves the default identity fallback.
     let identity: String = std::fs::read_to_string(ctx.profile_home.join("SOUL.md"))
-        .map(|text| text.trim().chars().take(4000).collect())
+        .map(|text| text.trim().chars().take(SOUL_IDENTITY_CHAR_LIMIT).collect())
         .unwrap_or_default();
+    // `memory.*` gates and limits from the profile config (Python
+    // `hermes_cli/config_defaults.py` spellings); absent keys keep
+    // the enabled/default behavior.
+    let memory_config = std::fs::read_to_string(ctx.profile_home.join("config.yaml"))
+        .ok()
+        .and_then(|text| hermes_yaml::parse_yaml_to_value(&text).ok())
+        .and_then(|value| value.get("memory").cloned());
+    let memory_enabled = memory_config
+        .as_ref()
+        .and_then(|m| m.get("memory_enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let user_profile_enabled = memory_config
+        .as_ref()
+        .and_then(|m| m.get("user_profile_enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let memory_char_limit = memory_config
+        .as_ref()
+        .and_then(|m| m.get("memory_char_limit"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| *n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MEMORY_CHAR_LIMIT);
+    let user_char_limit = memory_config
+        .as_ref()
+        .and_then(|m| m.get("user_char_limit"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| *n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_USER_CHAR_LIMIT);
     let facts = PromptFacts {
         identity,
         version: REPO_VERSION.trim().to_owned(),
@@ -789,12 +872,21 @@ async fn seed_system_once(
         skills_index_text: build_skills_index(ctx),
         tool_names: tool_names.to_vec(),
         // Profile memory facts ride the volatile tier as data blocks;
-        // explicit limits keep the usage denominator aligned with the
-        // loader caps instead of drifting from the defaults.
-        memory_facts: load_seed_memory_facts(&ctx.profile_home, MemoryTarget::Memory),
-        user_facts: load_seed_memory_facts(&ctx.profile_home, MemoryTarget::User),
-        memory_char_limit: DEFAULT_MEMORY_CHAR_LIMIT,
-        user_char_limit: DEFAULT_USER_CHAR_LIMIT,
+        // a disabled target seeds empty instead of loading its file.
+        memory_enabled,
+        user_profile_enabled,
+        memory_facts: if memory_enabled {
+            load_seed_memory_facts(&ctx.profile_home, MemoryTarget::Memory)
+        } else {
+            Vec::new()
+        },
+        user_facts: if user_profile_enabled {
+            load_seed_memory_facts(&ctx.profile_home, MemoryTarget::User)
+        } else {
+            Vec::new()
+        },
+        memory_char_limit,
+        user_char_limit,
         ..Default::default()
     };
     ctx.store
@@ -861,13 +953,42 @@ fn cli_tool_groups(definitions: &[serde_json::Value]) -> Vec<(String, Vec<String
     groups.into_iter().collect()
 }
 
+/// Wrap the concrete CLI registry in the approval gate. The gate
+/// lives only here (hermes-cli): hermes-agent/tools/contracts are
+/// untouched, and the agent loop sees an ordinary `ToolRegistry`.
+fn gated_registry(
+    ctx: &ChatContext,
+    inner: Arc<HermesToolRegistry>,
+    prompt: Arc<dyn hermes_security::ApprovalPrompt>,
+    cancel: Option<hermes_agent::CancellationToken>,
+) -> Arc<dyn hermes_contracts::ToolRegistry> {
+    Arc::new(approval::GatedRegistry::new(
+        inner,
+        prompt,
+        ctx.approvals.clone(),
+        ctx.profile_home.clone(),
+        SessionId::new(ctx.session_id.clone()),
+        cancel,
+    ))
+}
+
 async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, String> {
+    // REPL/oneshot have no prompt surface: the gate runs with a
+    // DenyPrompt (fail closed). Safe commands run; Ask/Dangerous
+    // commands are BLOCKED. This deliberately diverges from the
+    // Python legacy runner's trusted-local auto-approve: without a
+    // human at a prompt, nothing dangerous runs.
     run_turn_with(
         ctx,
         user_text,
         make_transport(&ctx.model, &ctx.profile_home)?,
-        cli_tool_registry(&ctx.skills_roots)?,
-        AgentConfig::new(ctx.model.clone()),
+        gated_registry(
+            ctx,
+            cli_tool_registry(&ctx.skills_roots)?,
+            Arc::new(hermes_security::DenyPrompt),
+            None,
+        ),
+        chat_agent_config(ctx),
         None,
         None,
     )
@@ -883,13 +1004,19 @@ async fn run_one_turn_with_usage(
     user_text: &str,
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
+    approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
 ) -> Result<(String, Option<usize>), String> {
+    let concrete = cli_tool_registry(&ctx.skills_roots)?;
+    let registry: Arc<dyn hermes_contracts::ToolRegistry> = match approval_prompt {
+        Some(prompt) => gated_registry(ctx, concrete, prompt, cancel.clone()),
+        None => concrete,
+    };
     let reply = run_turn_with(
         ctx,
         user_text,
         make_transport(&ctx.model, &ctx.profile_home)?,
-        cli_tool_registry(&ctx.skills_roots)?,
-        AgentConfig::new(ctx.model.clone()),
+        registry,
+        chat_agent_config(ctx),
         observer,
         cancel,
     )
@@ -910,17 +1037,13 @@ async fn run_turn_with(
     ctx: &ChatContext,
     user_text: &str,
     transport: Arc<dyn Transport>,
-    registry: Arc<HermesToolRegistry>,
+    registry: Arc<dyn hermes_contracts::ToolRegistry>,
     agent_cfg: AgentConfig,
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<String, String> {
     let session_id = SessionId::new(ctx.session_id.clone());
-    let tool_names: Vec<String> = registry
-        .definitions()
-        .iter()
-        .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
-        .collect();
+    let tool_names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
     seed_system_once(ctx, &session_id, &tool_names).await?;
     let mut agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
     if let Some(observer) = observer {
@@ -1262,11 +1385,18 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     opts.apply_to_agent_config(&mut agent_cfg, &providers);
     let model_name = agent_cfg.model.clone();
 
+    // Legacy runner: no prompt surface, so the gate wraps with a
+    // DenyPrompt (fail closed — see `run_one_turn`).
     let outcome = run_turn_with(
         &ctx,
         &prompt,
         transport,
-        registry.clone(),
+        gated_registry(
+            &ctx,
+            registry.clone(),
+            Arc::new(hermes_security::DenyPrompt),
+            None,
+        ),
         agent_cfg,
         None,
         None,
@@ -1359,7 +1489,7 @@ async fn save_legacy_trajectories(
 
 fn run_stub(name: &str, wave: &str) -> ExitCode {
     println!("hermes {name}: not implemented yet ({wave})");
-    ExitCode::SUCCESS
+    ExitCode::FAILURE
 }
 
 #[tokio::main]
@@ -2325,6 +2455,8 @@ mod tests {
             store: Arc::new(store),
             context_length: None,
             skills_roots: Vec::new(),
+            approvals: Arc::new(approval::ApprovalState::default()),
+            max_turns: None,
         }
     }
 
@@ -2402,5 +2534,64 @@ mod tests {
         let prompt = &systems[0];
         assert!(!prompt.contains("MEMORY (your personal notes)"));
         assert!(prompt.contains("seed user marker fact"));
+    }
+
+    #[test]
+    fn config_max_turns_and_base_url_read_profile_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Missing config: both stay unset (unbounded / built-in URL).
+        assert_eq!(config_max_turns_at(dir.path()), None);
+        assert_eq!(config_base_url_at(dir.path()), None);
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "agent:\n  max_turns: 7\nmodel:\n  base_url: \"https://example.invalid/v1\"\n",
+        )
+        .expect("write config");
+        assert_eq!(config_max_turns_at(dir.path()), Some(7));
+        assert_eq!(
+            config_base_url_at(dir.path()).as_deref(),
+            Some("https://example.invalid/v1")
+        );
+        // Zero / blank values never become a cap or an endpoint.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "agent:\n  max_turns: 0\nmodel:\n  base_url: \"  \"\n",
+        )
+        .expect("rewrite config");
+        assert_eq!(config_max_turns_at(dir.path()), None);
+        assert_eq!(config_base_url_at(dir.path()), None);
+    }
+
+    #[test]
+    fn chat_agent_config_applies_max_turns_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx = seed_test_context(dir.path());
+        assert_eq!(chat_agent_config(&ctx).max_iterations, usize::MAX);
+        ctx.max_turns = Some(3);
+        assert_eq!(chat_agent_config(&ctx).max_iterations, 3);
+    }
+
+    #[tokio::test]
+    async fn seed_memory_disabled_config_keeps_facts_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let memories = home.join("memories");
+        std::fs::create_dir_all(&memories).expect("create memories dir");
+        std::fs::write(memories.join("MEMORY.md"), "seed memory marker").expect("write MEMORY.md");
+        std::fs::write(memories.join("USER.md"), "seed user marker").expect("write USER.md");
+        std::fs::write(
+            home.join("config.yaml"),
+            "memory:\n  memory_enabled: false\n  user_profile_enabled: false\n",
+        )
+        .expect("write config");
+        let ctx = seed_test_context(home);
+        let session_id = SessionId::new("seed-memory-disabled-test");
+        seed_system_once(&ctx, &session_id, &[])
+            .await
+            .expect("seed");
+        let systems = seeded_system_contents(&ctx, &session_id).await;
+        assert_eq!(systems.len(), 1);
+        assert!(!systems[0].contains("seed memory marker"), "{}", systems[0]);
+        assert!(!systems[0].contains("seed user marker"), "{}", systems[0]);
     }
 }

@@ -518,13 +518,12 @@ async fn list_hooks(State(state): State<DashboardState>, uri: Uri) -> Response {
 // Real counts from hermes-context tier assembly over profile facts
 // (SOUL.md identity, memories/*.md facts, skills index, config model).
 
-fn memory_facts(home: &Path, file: &str) -> Vec<String> {
-    read_text_opt(&home.join("memories").join(file))
-        .lines()
-        .map(|l| l.trim().to_owned())
-        .filter(|l| !l.is_empty())
-        .take(200)
-        .collect()
+/// Profile memory facts via the shared `hermes-context` loader
+/// (§-delimited entries, bounded to the target cap). A missing or
+/// unreadable file yields no facts so prompt-size stays a report,
+/// never a 500.
+fn memory_facts(home: &Path, target: hermes_context::MemoryTarget) -> Vec<String> {
+    hermes_context::load_profile_memory_facts(home, target).unwrap_or_default()
 }
 
 fn skills_index(home: &Path) -> String {
@@ -556,8 +555,8 @@ async fn prompt_size(State(state): State<DashboardState>, uri: Uri) -> Response 
     };
     let (model, provider) = config_model_provider(&config);
     let identity = read_text_opt(&home.join("SOUL.md"));
-    let mem_facts = memory_facts(&home, "MEMORY.md");
-    let user_line_facts = memory_facts(&home, "USER.md");
+    let mem_facts = memory_facts(&home, hermes_context::MemoryTarget::Memory);
+    let user_line_facts = memory_facts(&home, hermes_context::MemoryTarget::User);
     let today = crate::dashboard_api::iso_from_unix(now_unix_s());
     let date = today.get(..10).unwrap_or(&today).to_owned();
     let facts = hermes_context::PromptFacts {
@@ -1516,9 +1515,11 @@ mod tests {
         let home = dir.path();
         std::fs::write(home.join("SOUL.md"), "You are a careful test agent.").expect("soul");
         std::fs::create_dir_all(home.join("memories")).expect("memories");
+        // §-delimited entries, the on-disk memory format the shared
+        // hermes-context loader parses (not raw lines).
         std::fs::write(
             home.join("memories").join("MEMORY.md"),
-            "- likes tea\n- prefers concise answers\n",
+            "likes tea\n§\nprefers concise answers",
         )
         .expect("memory");
         std::fs::create_dir_all(home.join("skills").join("demo-skill")).expect("skill");
