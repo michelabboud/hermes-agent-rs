@@ -3150,6 +3150,7 @@ dependencies = [
  "hermes-llm",
  "hermes-observe",
  "hermes-providers",
+ "hermes-skills",
  "hermes-store",
  "hermes-tools",
  "hermes-tui-gateway",
