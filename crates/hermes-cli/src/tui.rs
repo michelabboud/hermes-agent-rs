@@ -32,10 +32,10 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use tokio::sync::mpsc;
 
 use super::ChatContext;
@@ -199,6 +199,44 @@ pub enum Action {
     Submit(String),
     /// Quit the TUI.
     Quit,
+    /// Interrupt the running turn (Ctrl-C/Esc while busy, `/stop`).
+    Interrupt,
+    /// An overlay picker confirmed this value.
+    OverlaySelect(OverlayKind, String),
+}
+
+/// Which picker an [`Overlay`] serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayKind {
+    Model,
+    Session,
+    Provider,
+}
+
+/// Modal picker state: filterable list, `↑↓` + Enter, Esc closes.
+#[derive(Debug, Clone)]
+pub(crate) struct Overlay {
+    kind: OverlayKind,
+    title: String,
+    /// `(value, label)` rows in display order.
+    items: Vec<(String, String)>,
+    selected: usize,
+    filter: String,
+}
+
+impl Overlay {
+    fn filtered(&self) -> Vec<&(String, String)> {
+        if self.filter.is_empty() {
+            return self.items.iter().collect();
+        }
+        let needle = self.filter.to_lowercase();
+        self.items
+            .iter()
+            .filter(|(value, label)| {
+                value.to_lowercase().contains(&needle) || label.to_lowercase().contains(&needle)
+            })
+            .collect()
+    }
 }
 
 /// Pure chat-client state. `cursor` is a byte offset into `input`,
@@ -240,12 +278,19 @@ pub struct App {
     /// merged in arrival order, tool calls with pending state);
     /// cleared when the turn finishes and the final reply lands.
     live_rows: Vec<LiveRow>,
+    /// Open picker overlay, when one is showing.
+    overlay: Option<Overlay>,
+    /// `/verbose`: reasoning rows render while a turn streams.
+    verbose: bool,
+    /// `/timestamps`: `[HH:MM]` prefixes on new transcript rows.
+    show_timestamps: bool,
 }
 
 /// One live turn row: streamed assistant text, or a tool call.
 #[derive(Debug, Clone)]
 enum LiveRow {
     Text(String),
+    Reasoning(String),
     Tool {
         name: String,
         args: String,
@@ -277,6 +322,9 @@ impl App {
             prompt_count: 0,
             last_user_text: String::new(),
             live_rows: Vec::new(),
+            overlay: None,
+            verbose: false,
+            show_timestamps: false,
         }
     }
 
@@ -370,6 +418,10 @@ impl App {
                 Some(LiveRow::Text(text)) => text.push_str(&fragment),
                 _ => self.live_rows.push(LiveRow::Text(fragment)),
             },
+            LiveEvent::Reasoning(fragment) => match self.live_rows.last_mut() {
+                Some(LiveRow::Reasoning(text)) => text.push_str(&fragment),
+                _ => self.live_rows.push(LiveRow::Reasoning(fragment)),
+            },
             LiveEvent::ToolStart(name) => self.live_rows.push(LiveRow::Tool {
                 name,
                 args: String::new(),
@@ -423,12 +475,25 @@ impl App {
         self.clamp_scroll();
     }
 
+    /// `[HH:MM]` UTC prefix when timestamps are on.
+    fn stamp(&self, text: &str) -> String {
+        if self.show_timestamps {
+            format!("[{}] {text}", hhmm_utc())
+        } else {
+            text.to_owned()
+        }
+    }
+
     /// Trim the transcript back to just before the last `You:` row
     /// carrying `text` (the `/retry` UI half; the store half is
     /// `StoreHolder::undo_last_exchange`).
     pub fn trim_last_exchange(&mut self, text: &str) {
         let needle = format!("You: {text}");
-        if let Some(pos) = self.transcript.iter().rposition(|line| line == &needle) {
+        let stamped_suffix = format!("] {text}");
+        let pos = self.transcript.iter().rposition(|line| {
+            line == &needle || (line.starts_with("You: [") && line.ends_with(&stamped_suffix))
+        });
+        if let Some(pos) = pos {
             self.transcript.truncate(pos);
         }
         self.live_rows.clear();
@@ -439,7 +504,10 @@ impl App {
     pub fn append_reply(&mut self, text: &str) {
         let mut lines = text.lines();
         match lines.next() {
-            Some(first) => self.transcript.push(format!("Assistant: {first}")),
+            Some(first) => {
+                let stamped = self.stamp(first);
+                self.transcript.push(format!("Assistant: {stamped}"))
+            }
             None => self.transcript.push("Assistant:".to_owned()),
         }
         for line in lines {
@@ -451,7 +519,8 @@ impl App {
 
     /// Append a turn error line and mark the turn done.
     pub fn append_error(&mut self, error: &str) {
-        self.transcript.push(format!("Error: {error}"));
+        let stamped = self.stamp(error);
+        self.transcript.push(format!("Error: {stamped}"));
         self.finish_turn();
         self.clamp_scroll();
     }
@@ -526,13 +595,83 @@ impl App {
 
     /// Handle one key event. KeyRelease events (sent by some
     /// terminals for every press) are always ignored.
+    /// Keys while a picker overlay is open: arrows move, typing
+    /// filters, Enter selects, Esc/Ctrl-C closes (never quits).
+    fn handle_overlay_key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = None;
+                Action::None
+            }
+            KeyCode::Char('c' | 'C') if ctrl => {
+                self.overlay = None;
+                Action::None
+            }
+            KeyCode::Enter => {
+                let Some(overlay) = self.overlay.take() else {
+                    return Action::None;
+                };
+                let filtered = overlay.filtered();
+                match filtered.get(overlay.selected.min(filtered.len().saturating_sub(1))) {
+                    Some((value, _)) => Action::OverlaySelect(overlay.kind, value.clone()),
+                    None => Action::None,
+                }
+            }
+            KeyCode::Up => {
+                self.overlay_move(-1);
+                Action::None
+            }
+            KeyCode::Down => {
+                self.overlay_move(1);
+                Action::None
+            }
+            KeyCode::Backspace => {
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.filter.pop();
+                    overlay.selected = 0;
+                }
+                Action::None
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.filter.push(c);
+                    overlay.selected = 0;
+                }
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn overlay_move(&mut self, delta: i64) {
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        let count = overlay.filtered().len();
+        if count == 0 {
+            return;
+        }
+        let next = (overlay.selected as i64 + delta).clamp(0, count as i64 - 1);
+        overlay.selected = next as usize;
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        if self.overlay.is_some() {
+            return self.handle_overlay_key(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c' | 'C') if ctrl => Action::Quit,
+            KeyCode::Char('c' | 'C') if ctrl => {
+                if self.busy {
+                    Action::Interrupt
+                } else {
+                    Action::Quit
+                }
+            }
             KeyCode::Char('u' | 'U') if ctrl => {
                 self.input.clear();
                 self.cursor = 0;
@@ -546,13 +685,23 @@ impl App {
             KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => Action::None,
             KeyCode::Esc => {
                 if self.busy {
-                    Action::None
+                    Action::Interrupt
                 } else {
                     Action::Quit
                 }
             }
             KeyCode::Enter => {
-                if self.busy || self.input.trim().is_empty() {
+                if self.busy {
+                    // Only `/stop` submits mid-turn (interrupt); other
+                    // drafts wait for the turn to finish.
+                    if self.input.trim() == "/stop" {
+                        self.input.clear();
+                        self.cursor = 0;
+                        return Action::Submit("/stop".to_owned());
+                    }
+                    return Action::None;
+                }
+                if self.input.trim().is_empty() {
                     return Action::None;
                 }
                 let text = self.input.clone();
@@ -564,7 +713,8 @@ impl App {
                     return Action::Submit(text);
                 }
                 self.last_user_text = text.clone();
-                self.transcript.push(format!("You: {text}"));
+                let stamped = self.stamp(&text);
+                self.transcript.push(format!("You: {stamped}"));
                 self.busy = true;
                 self.busy_since = Some(Instant::now());
                 self.scroll_offset = 0;
@@ -666,6 +816,7 @@ impl Drop for RestoreOnDrop {
 #[derive(Debug, Clone)]
 pub(crate) enum LiveEvent {
     Text(String),
+    Reasoning(String),
     ToolStart(String),
     ToolArgs(String, String),
     ToolResult {
@@ -684,6 +835,9 @@ struct ChannelObserver {
 impl hermes_agent::TurnObserver for ChannelObserver {
     fn on_text_delta(&self, fragment: &str) {
         let _ = self.tx.try_send(LiveEvent::Text(fragment.to_owned()));
+    }
+    fn on_reasoning_delta(&self, fragment: &str) {
+        let _ = self.tx.try_send(LiveEvent::Reasoning(fragment.to_owned()));
     }
     fn on_tool_call_start(&self, name: &str) {
         let _ = self.tx.try_send(LiveEvent::ToolStart(name.to_owned()));
@@ -712,11 +866,13 @@ fn spawn_turn(
     session_override: &Option<String>,
     model_override: &Option<String>,
     text: &str,
-) {
+) -> hermes_agent::CancellationToken {
     let tx = turn_tx.clone();
     let observer: Arc<dyn hermes_agent::TurnObserver> = Arc::new(ChannelObserver {
         tx: live_tx.clone(),
     });
+    let cancel = hermes_agent::CancellationToken::new();
+    let turn_cancel = cancel.clone();
     let mut turn_ctx = clone_context(ctx);
     turn_ctx.session_id = session_override
         .clone()
@@ -726,9 +882,12 @@ fn spawn_turn(
     }
     let text = text.to_owned();
     tokio::spawn(async move {
-        let result = super::run_one_turn_with_usage(&turn_ctx, &text, Some(observer)).await;
+        let result =
+            super::run_one_turn_with_usage(&turn_ctx, &text, Some(observer), Some(turn_cancel))
+                .await;
         let _ = tx.send(result).await;
     });
+    cancel
 }
 
 fn clone_context(ctx: &ChatContext) -> ChatContext {
@@ -855,6 +1014,15 @@ fn cwd_label() -> String {
         }
     }
     cwd
+}
+
+/// `HH:MM` UTC clock for `/timestamps` row prefixes.
+fn hhmm_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
 }
 
 /// Research `fmtDuration`: `12s`, `3m 4s`, or `2h 5m`.
@@ -1705,7 +1873,11 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         }
     }
     if app.is_busy() {
-        if app.live_rows.is_empty() {
+        let has_visible = app
+            .live_rows
+            .iter()
+            .any(|row| !matches!(row, LiveRow::Reasoning(_)) || app.verbose);
+        if !has_visible {
             lines.push(Line::from(vec![
                 Span::styled("┊ ".to_owned(), Style::default().fg(BORDER)),
                 Span::styled(busy_status_text(app), Style::default().fg(MUTED)),
@@ -1715,6 +1887,25 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             // calls in arrival order, replacing the spinner row.
             for row in &app.live_rows {
                 match row {
+                    LiveRow::Reasoning(text) => {
+                        if !app.verbose {
+                            continue;
+                        }
+                        for (index, line) in text.lines().enumerate() {
+                            let mut body: StyledChars =
+                                styled_text("✦ ", Style::default().fg(MUTED));
+                            body.extend(styled_text(
+                                line,
+                                Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                            ));
+                            let (prefix, style) = if index == 0 {
+                                ("┊ ", Style::default().fg(BORDER))
+                            } else {
+                                ("   ", Style::default())
+                            };
+                            push_wrapped(&mut lines, prefix, style, "   ", body, width, false);
+                        }
+                    }
                     LiveRow::Text(text) => {
                         for (index, line) in text.lines().enumerate() {
                             let (prefix, style) = if index == 0 {
@@ -1859,6 +2050,73 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     Line::from(spans_from_styled(&chars))
 }
 
+/// Centered picker box over the frame: bordered title, windowed
+/// item list with the selection reversed, filter + hint footer.
+fn draw_overlay(frame: &mut ratatui::Frame, overlay: &Overlay) {
+    let area = frame.area();
+    let filtered = overlay.filtered();
+    let visible_rows = (filtered.len().min(12)) as u16;
+    let height = (visible_rows + 4).min(area.height.saturating_sub(2)).max(4);
+    let width = 64u16
+        .min(area.width.saturating_sub(4))
+        .max(20)
+        .min(area.width);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .title(Span::styled(
+            format!(" {} ", overlay.title),
+            Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+        ));
+    let inner_height = height.saturating_sub(2) as usize;
+    let start = overlay
+        .selected
+        .saturating_sub(visible_rows as usize / 2)
+        .min(filtered.len().saturating_sub(visible_rows as usize));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, (_, label)) in filtered
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_rows as usize)
+    {
+        let selected = index == overlay.selected;
+        let marker = if selected { "▸ " } else { "  " };
+        let mut style = Style::default().fg(TEXT);
+        if selected {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        lines.push(Line::from(Span::styled(format!("{marker}{label}"), style)));
+    }
+    if filtered.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No matches".to_owned(),
+            Style::default().fg(MUTED),
+        )));
+    }
+    while lines.len() + 2 < inner_height {
+        lines.push(Line::raw(String::new()));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("Filter: {}▌", overlay.filter),
+        Style::default().fg(MUTED),
+    )));
+    lines.push(Line::from(Span::styled(
+        "↑↓ move · Enter select · Esc close".to_owned(),
+        Style::default().fg(MUTED),
+    )));
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
 fn render(app: &App, frame: &mut ratatui::Frame) {
     // Classic zone order (screenshot): transcript (flex), rule,
     // composer input row, rule, status bar.
@@ -1960,6 +2218,9 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         let max_x = input_area.x + input_area.width.saturating_sub(1);
         frame.set_cursor_position((cursor_x.min(max_x), input_area.y));
     }
+    if let Some(overlay) = &app.overlay {
+        draw_overlay(frame, overlay);
+    }
 }
 
 /// Run the TUI against an already-built chat context. Refuses
@@ -2007,6 +2268,8 @@ enum SlashOutcome {
     Connect(String),
     /// Run `hermes update` (`/update`).
     Update,
+    /// Cancel the running turn (`/stop`).
+    Interrupt,
 }
 
 /// Fresh session id for `/new` (time-derived, no registry needed).
@@ -2206,6 +2469,34 @@ fn render_save(
     }
 }
 
+/// Shared `/resume` body (command arm and the session picker).
+fn resume_session(
+    app: &mut App,
+    ctx: &ChatContext,
+    session_override: &mut Option<String>,
+    arg: &str,
+) {
+    match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+        Ok(store) => match store.list_sessions() {
+            Ok(sessions) => match sessions.iter().find(|s| s.id == arg) {
+                Some(found) => {
+                    let n = found.messages;
+                    *session_override = Some(arg.to_owned());
+                    app.session_id = arg.to_owned();
+                    app.transcript.clear();
+                    app.scroll_offset = 0;
+                    app.push_system(&[format!("Resumed session {arg} ({n} messages).")]);
+                }
+                None => {
+                    app.push_system(&[format!("No such session: {arg} (try /list).")]);
+                }
+            },
+            Err(e) => app.push_system(&[format!("Cannot list sessions: {e}")]),
+        },
+        Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+    }
+}
+
 /// Dispatch one `/…` line locally. Slash lines never reach the
 /// model: known commands act here, unknown ones say so.
 fn handle_tui_command(
@@ -2246,6 +2537,13 @@ fn handle_tui_command(
                 "/logs [n] — recent log lines".to_owned(),
                 "/save [json|md|html] [file] [redact] — export conversation".to_owned(),
                 "/retry — resend the last prompt".to_owned(),
+                "/undo — remove the last exchange".to_owned(),
+                "/stop — interrupt the running turn".to_owned(),
+                "/verbose — toggle reasoning rows".to_owned(),
+                "/timestamps — toggle [HH:MM] row prefixes".to_owned(),
+                "/usage — session messages and context estimate".to_owned(),
+                "/reload — rescan tools and skills".to_owned(),
+                "/personality [text] — show or write SOUL.md".to_owned(),
                 "/update — run hermes update".to_owned(),
                 "/redraw — force a full redraw".to_owned(),
                 "/clear — clear the transcript".to_owned(),
@@ -2280,23 +2578,34 @@ fn handle_tui_command(
         "model" => {
             if arg.is_empty() {
                 let current_base = model_basename(&effective_model);
-                let mut lines = vec![format!("Current model: {effective_model}")];
-                for (name, window) in super::KNOWN_MODELS {
-                    let marker = if *name == current_base {
-                        "  <- current"
-                    } else {
-                        ""
-                    };
-                    lines.push(format!(
-                        "  {name} ({} context){marker}",
-                        format_context_length(*window)
-                    ));
-                }
-                lines.push(
-                    "Switch with /model <name> (any provider/model id this binary can reach)."
-                        .to_owned(),
-                );
-                app.push_system(&lines);
+                let items: Vec<(String, String)> = super::KNOWN_MODELS
+                    .iter()
+                    .map(|(name, window)| {
+                        let marker = if *name == current_base {
+                            "  <- current"
+                        } else {
+                            ""
+                        };
+                        (
+                            (*name).to_owned(),
+                            format!(
+                                "{name} ({} context){marker}",
+                                format_context_length(*window)
+                            ),
+                        )
+                    })
+                    .collect();
+                let selected = items
+                    .iter()
+                    .position(|(value, _)| value == current_base)
+                    .unwrap_or(0);
+                app.overlay = Some(Overlay {
+                    kind: OverlayKind::Model,
+                    title: format!("Select model (current: {effective_model})"),
+                    items,
+                    selected,
+                    filter: String::new(),
+                });
             } else {
                 *model_override = Some(arg.to_owned());
                 app.model_name = arg.to_owned();
@@ -2336,31 +2645,39 @@ fn handle_tui_command(
         }
         "resume" => {
             if arg.is_empty() {
-                app.push_system(&["Usage: /resume <session-id> (see /list).".to_owned()]);
-            } else {
                 match hermes_store::ReadOnlyStore::open_read_only(
                     &ctx.profile_home.join("state.db"),
                 ) {
                     Ok(store) => match store.list_sessions() {
-                        Ok(sessions) => match sessions.iter().find(|s| s.id == arg) {
-                            Some(found) => {
-                                let n = found.messages;
-                                *session_override = Some(arg.to_owned());
-                                app.session_id = arg.to_owned();
-                                app.transcript.clear();
-                                app.scroll_offset = 0;
-                                app.push_system(&[format!(
-                                    "Resumed session {arg} ({n} messages)."
-                                )]);
-                            }
-                            None => {
-                                app.push_system(&[format!("No such session: {arg} (try /list).")]);
-                            }
-                        },
+                        Ok(sessions) if !sessions.is_empty() => {
+                            app.overlay = Some(Overlay {
+                                kind: OverlayKind::Session,
+                                title: "Resume session".to_owned(),
+                                items: sessions
+                                    .iter()
+                                    .map(|s| {
+                                        (
+                                            s.id.clone(),
+                                            format!("{} — {} messages", s.id, s.messages),
+                                        )
+                                    })
+                                    .collect(),
+                                selected: sessions
+                                    .iter()
+                                    .position(|s| s.id == effective_session)
+                                    .unwrap_or(0),
+                                filter: String::new(),
+                            });
+                        }
+                        Ok(_) => {
+                            app.push_system(&["No sessions yet.".to_owned()]);
+                        }
                         Err(e) => app.push_system(&[format!("Cannot list sessions: {e}")]),
                     },
                     Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
                 }
+            } else {
+                resume_session(app, ctx, session_override, arg);
             }
         }
         "providers" | "connectors" => {
@@ -2372,7 +2689,26 @@ fn handle_tui_command(
             if id.is_empty() {
                 let providers =
                     hermes_daemon::dashboard_api_oauth::list_providers(&ctx.profile_home);
-                app.push_system(&provider_lines(&providers));
+                app.overlay = Some(Overlay {
+                    kind: OverlayKind::Provider,
+                    title: "Connect provider".to_owned(),
+                    items: providers
+                        .iter()
+                        .map(|p| {
+                            let state = if p.logged_in {
+                                "logged in"
+                            } else {
+                                "not logged in"
+                            };
+                            (
+                                p.id.clone(),
+                                format!("{} — {} [{}] — {}", p.id, p.name, p.flow, state),
+                            )
+                        })
+                        .collect(),
+                    selected: 0,
+                    filter: String::new(),
+                });
             } else {
                 let providers =
                     hermes_daemon::dashboard_api_oauth::list_providers(&ctx.profile_home);
@@ -2611,6 +2947,130 @@ fn handle_tui_command(
         }
         "redraw" => return SlashOutcome::Redraw,
         "update" => return SlashOutcome::Update,
+        "stop" => {
+            if app.is_busy() {
+                return SlashOutcome::Interrupt;
+            }
+            app.push_system(&["Nothing is running.".to_owned()]);
+        }
+        "verbose" => {
+            app.verbose = !app.verbose;
+            app.push_system(&[format!(
+                "Verbose {}.",
+                if app.verbose {
+                    "on (reasoning rows shown while streaming)"
+                } else {
+                    "off"
+                }
+            )]);
+        }
+        "timestamps" => {
+            app.show_timestamps = !app.show_timestamps;
+            app.push_system(&[format!(
+                "Timestamps {}.",
+                if app.show_timestamps { "on" } else { "off" }
+            )]);
+        }
+        "usage" => {
+            let count =
+                hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+                    .and_then(|store| {
+                        store.load_messages(&hermes_contracts::SessionId::new(
+                            effective_session.clone(),
+                        ))
+                    })
+                    .map(|messages| messages.len());
+            let ctx_seg = match (app.ctx_used, app.context_length) {
+                (Some(used), Some(max)) if max > 0 => format!(
+                    "~{}/{} tok ({}%)",
+                    compact_number(used),
+                    compact_number(max),
+                    used * 100 / max
+                ),
+                (Some(used), Some(_)) => format!("~{} tok (window unknown)", compact_number(used)),
+                (Some(used), None) => format!("~{} tok (window unknown)", compact_number(used)),
+                (None, Some(max)) => format!("-- (window {})", compact_number(max)),
+                (None, None) => "-- (no completed turn yet)".to_owned(),
+            };
+            let mut lines = vec![format!("Session: {effective_session}")];
+            match count {
+                Ok(n) => lines.push(format!("Messages: {n}")),
+                Err(e) => lines.push(format!("Messages: cannot load ({e})")),
+            }
+            lines.push(format!("Context: {ctx_seg}"));
+            lines.push(format!(
+                "Tools: {} registered",
+                app.tools_by_toolset
+                    .iter()
+                    .map(|(_, tools)| tools.len())
+                    .sum::<usize>()
+            ));
+            app.push_system(&lines);
+        }
+        "undo" => {
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else if app.last_user_text.is_empty() {
+                app.push_system(&["Nothing to undo.".to_owned()]);
+            } else {
+                let sid = hermes_contracts::SessionId::new(effective_session.clone());
+                match ctx.store.undo_last_exchange(&sid) {
+                    Ok(removed) => {
+                        let text = app.last_user_text.clone();
+                        app.trim_last_exchange(&text);
+                        app.push_system(&[format!("Undid last exchange ({removed} rows).")]);
+                    }
+                    Err(e) => app.push_system(&[format!("Cannot undo: {e}")]),
+                }
+            }
+        }
+        "reload" => {
+            let tools = super::cli_tool_registry(&ctx.skills_roots)
+                .map(|registry| super::cli_tool_groups(&registry.definitions()))
+                .unwrap_or_default();
+            let skills = scan_skills(&ctx.skills_roots);
+            let tool_count: usize = tools.iter().map(|(_, t)| t.len()).sum();
+            let skill_count: usize = skills.iter().map(|(_, s)| s.len()).sum();
+            app.tools_by_toolset = tools;
+            app.skills_by_category = skills;
+            app.push_system(&[format!(
+                "Reloaded: {tool_count} tools, {skill_count} skills."
+            )]);
+        }
+        "personality" => {
+            let path = ctx.profile_home.join("SOUL.md");
+            if arg.is_empty() {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let mut lines: Vec<String> =
+                            text.lines().take(10).map(str::to_owned).collect();
+                        if lines.is_empty() {
+                            lines.push("(empty SOUL.md)".to_owned());
+                        }
+                        app.push_system(&lines);
+                    }
+                    Err(_) => {
+                        app.push_system(&[format!(
+                            "No SOUL.md at {} yet. Usage: /personality <identity text>",
+                            path.display()
+                        )]);
+                    }
+                }
+            } else {
+                let write = (|| -> std::io::Result<()> {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&path, arg)
+                })();
+                match write {
+                    Ok(()) => app.push_system(&[
+                        "Wrote SOUL.md (applies from the next session).".to_owned()
+                    ]),
+                    Err(e) => app.push_system(&[format!("Cannot write SOUL.md: {e}")]),
+                }
+            }
+        }
         _ => {
             app.push_system(&[format!("Unknown command: /{name} (try /help)")]);
         }
@@ -2847,6 +3307,8 @@ async fn run_loop<W: Write>(
     let (live_tx, mut live_rx) = mpsc::channel::<LiveEvent>(256);
     let _live_keep = live_tx.clone();
     let mut needs_clear = false;
+    // Live turn's cancel token (`/stop`, Ctrl-C/Esc while busy).
+    let mut current_cancel: Option<hermes_agent::CancellationToken> = None;
     // `/new`/`/resume`/`/model` rotate per-submit clones of the
     // base context; the base itself never changes.
     let mut session_override: Option<String> = None;
@@ -2874,6 +3336,57 @@ async fn run_loop<W: Write>(
                         match app.handle_key(key) {
                             Action::Quit => break 'outer,
                             Action::None => {}
+                            Action::Interrupt => {
+                                if let Some(token) = current_cancel.take() {
+                                    token.cancel();
+                                }
+                                app.push_system(&["[turn interrupted]".to_owned()]);
+                            }
+                            Action::OverlaySelect(kind, value) => match kind {
+                                OverlayKind::Model => {
+                                    model_override = Some(value.clone());
+                                    app.model_name = value.clone();
+                                    app.push_system(&[format!(
+                                        "Model switched to {value} for this session."
+                                    )]);
+                                }
+                                OverlayKind::Session => {
+                                    resume_session(
+                                        &mut app,
+                                        ctx,
+                                        &mut session_override,
+                                        &value,
+                                    );
+                                }
+                                OverlayKind::Provider => {
+                                    let providers =
+                                        hermes_daemon::dashboard_api_oauth::list_providers(
+                                            &ctx.profile_home,
+                                        );
+                                    match providers.iter().find(|p| p.id == value) {
+                                        Some(p) if p.flow == "device_code" => {
+                                            let tx = notice_tx.clone();
+                                            let home = ctx.profile_home.clone();
+                                            let profile = ctx.profile_name.clone();
+                                            tokio::spawn(async move {
+                                                run_device_login(home, profile, value, tx)
+                                                    .await;
+                                            });
+                                        }
+                                        Some(p) => {
+                                            app.push_system(&[format!(
+                                                "{} uses an external CLI; run `{}` manually.",
+                                                p.id, p.cli_command
+                                            )]);
+                                        }
+                                        None => {
+                                            app.push_system(&[format!(
+                                                "Unknown provider {value}."
+                                            )]);
+                                        }
+                                    }
+                                }
+                            },
                             Action::Submit(text) => {
                                 let trimmed = text.trim();
                                 if trimmed.starts_with('/') {
@@ -2898,19 +3411,21 @@ async fn run_loop<W: Write>(
                                                 &hermes_contracts::SessionId::new(eff),
                                             );
                                             app.trim_last_exchange(&retry_text);
-                                            app.transcript.push(format!("You: {retry_text}"));
+                                            let stamped = app.stamp(&retry_text);
+                                            app.transcript
+                                                .push(format!("You: {stamped}"));
                                             app.busy = true;
                                             app.busy_since = Some(Instant::now());
                                             app.scroll_offset = 0;
                                             app.prompt_count += 1;
-                                            spawn_turn(
+                                            current_cancel = Some(spawn_turn(
                                                 &turn_tx,
                                                 &live_tx,
                                                 ctx,
                                                 &session_override,
                                                 &model_override,
                                                 &retry_text,
-                                            );
+                                            ));
                                         }
                                         SlashOutcome::Redraw => needs_clear = true,
                                         SlashOutcome::Connect(id) => {
@@ -2931,16 +3446,24 @@ async fn run_loop<W: Write>(
                                                 },
                                             );
                                         }
+                                        SlashOutcome::Interrupt => {
+                                            if let Some(token) = current_cancel.take() {
+                                                token.cancel();
+                                            }
+                                            app.push_system(&[
+                                                "[turn interrupted]".to_owned()
+                                            ]);
+                                        }
                                     }
                                 } else {
-                                    spawn_turn(
+                                    current_cancel = Some(spawn_turn(
                                         &turn_tx,
                                         &live_tx,
                                         ctx,
                                         &session_override,
                                         &model_override,
                                         &text,
-                                    );
+                                    ));
                                 }
                             }
                         }
@@ -2948,6 +3471,7 @@ async fn run_loop<W: Write>(
                 }
             }
             maybe_turn = turn_rx.recv() => {
+                current_cancel = None;
                 match maybe_turn {
                     Some(Ok((reply, used))) => {
                         app.append_reply(&reply);
@@ -3150,25 +3674,93 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_quits_idle_and_busy() {
+    fn ctrl_c_quits_idle_and_interrupts_busy() {
         let mut app = App::new("default");
         assert_eq!(app.handle_key(ctrl('c')), Action::Quit);
         type_str(&mut app, "hi");
         app.handle_key(key(KeyCode::Enter));
         assert!(app.is_busy());
-        assert_eq!(app.handle_key(ctrl('c')), Action::Quit);
+        assert_eq!(app.handle_key(ctrl('c')), Action::Interrupt);
     }
 
     #[test]
-    fn esc_quits_only_when_idle() {
+    fn esc_quits_idle_and_interrupts_busy() {
         let mut app = App::new("default");
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
         type_str(&mut app, "hi");
         app.handle_key(key(KeyCode::Enter));
         assert!(app.is_busy());
-        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::None);
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Interrupt);
         app.append_reply("done");
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
+    }
+
+    #[test]
+    fn stop_submits_mid_turn_other_drafts_wait() {
+        let mut app = App::new("default");
+        type_str(&mut app, "hi");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.is_busy());
+        type_str(&mut app, "later");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        app.input.clear();
+        app.cursor = 0;
+        type_str(&mut app, "/stop");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Submit("/stop".to_owned())
+        );
+    }
+
+    #[test]
+    fn overlay_filter_navigate_select_and_cancel() {
+        let mut app = App::new("default");
+        app.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "Select model".to_owned(),
+            items: vec![
+                ("gpt-4o-mini".into(), "gpt-4o-mini (128K)".into()),
+                ("gpt-4o".into(), "gpt-4o (128K)".into()),
+                ("o4-mini".into(), "o4-mini (200K)".into()),
+            ],
+            selected: 0,
+            filter: String::new(),
+        });
+        // Typing filters; arrows move within the filtered list.
+        for c in "gpt-4".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Down));
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            action,
+            Action::OverlaySelect(OverlayKind::Model, "gpt-4o".to_owned())
+        );
+        assert!(app.overlay.is_none());
+        // Esc closes without selecting (and never quits).
+        app.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "Select model".to_owned(),
+            items: vec![("x".into(), "x".into())],
+            selected: 0,
+            filter: String::new(),
+        });
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::None);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn reasoning_rows_render_only_when_verbose() {
+        let mut app = App::new("default");
+        type_str(&mut app, "hi");
+        app.handle_key(key(KeyCode::Enter));
+        app.on_live(LiveEvent::Reasoning("pondering deeply".into()));
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(!text.contains("pondering deeply"), "hidden by default");
+        app.verbose = true;
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("pondering deeply"), "shown when verbose");
+        assert!(text.contains('✦'), "{text}");
     }
 
     #[test]

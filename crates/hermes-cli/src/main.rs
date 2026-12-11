@@ -829,17 +829,20 @@ async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, Stri
         cli_tool_registry(&ctx.skills_roots)?,
         AgentConfig::new(ctx.model.clone()),
         None,
+        None,
     )
     .await
 }
 
 /// One turn plus the rough token estimate of the stored session
 /// transcript afterwards (the TUI status bar's `ctx` segment).
-/// `observer`, when set, receives live text/tool fragments.
+/// `observer`, when set, receives live text/tool fragments;
+/// `cancel`, when set, interrupts the turn at the next boundary.
 async fn run_one_turn_with_usage(
     ctx: &ChatContext,
     user_text: &str,
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+    cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<(String, Option<usize>), String> {
     let reply = run_turn_with(
         ctx,
@@ -848,6 +851,7 @@ async fn run_one_turn_with_usage(
         cli_tool_registry(&ctx.skills_roots)?,
         AgentConfig::new(ctx.model.clone()),
         observer,
+        cancel,
     )
     .await?;
     let session_id = SessionId::new(ctx.session_id.clone());
@@ -869,6 +873,7 @@ async fn run_turn_with(
     registry: Arc<HermesToolRegistry>,
     agent_cfg: AgentConfig,
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+    cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<String, String> {
     let session_id = SessionId::new(ctx.session_id.clone());
     let tool_names: Vec<String> = registry
@@ -880,6 +885,9 @@ async fn run_turn_with(
     let mut agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
     if let Some(observer) = observer {
         agent = agent.with_observer(observer);
+    }
+    if let Some(token) = cancel {
+        agent = agent.with_cancel_token(token);
     }
     let result = agent
         .run_conversation(&session_id, user_text)
@@ -1214,7 +1222,16 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     opts.apply_to_agent_config(&mut agent_cfg, &providers);
     let model_name = agent_cfg.model.clone();
 
-    let outcome = run_turn_with(&ctx, &prompt, transport, registry.clone(), agent_cfg, None).await;
+    let outcome = run_turn_with(
+        &ctx,
+        &prompt,
+        transport,
+        registry.clone(),
+        agent_cfg,
+        None,
+        None,
+    )
+    .await;
     let (completed, exit) = match &outcome {
         Ok(text) => {
             println!("{text}");

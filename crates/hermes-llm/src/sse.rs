@@ -392,6 +392,16 @@ impl SseAccumulator {
                 events.push(NormalizedEvent::TextDelta(text));
             }
         }
+        // Reasoning deltas (DeepSeek `reasoning_content`, OpenRouter
+        // `reasoning`) ride alongside content but are not text.
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(reasoning) = delta.get(key).and_then(Value::as_str)
+                && !reasoning.is_empty()
+            {
+                events.push(NormalizedEvent::ReasoningDelta(reasoning.to_string()));
+                break;
+            }
+        }
         if let Some(refusal) = delta.get("refusal").and_then(Value::as_str)
             && !refusal.is_empty()
         {
@@ -618,6 +628,29 @@ mod tests {
             ]
         );
         assert_eq!(acc.response().text, "Hello world");
+    }
+
+    #[test]
+    fn reasoning_content_is_a_separate_event_not_text() {
+        let mut acc = SseAccumulator::new();
+        let events = feed_all(
+            &mut acc,
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think-1 \",\"content\":\"\"},\"finish_reason\":null}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"reasoning\":\"think-2\",\"content\":\"Answer\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        assert_eq!(
+            events,
+            vec![
+                NormalizedEvent::ReasoningDelta("think-1 ".into()),
+                NormalizedEvent::TextDelta("Answer".into()),
+                NormalizedEvent::ReasoningDelta("think-2".into()),
+                NormalizedEvent::Finish {
+                    reason: Some("stop".into())
+                },
+            ]
+        );
+        assert_eq!(acc.response().text, "Answer");
     }
 
     #[test]

@@ -109,6 +109,10 @@ impl NormalizedResponse {
 pub enum NormalizedEvent {
     /// A non-empty assistant text fragment.
     TextDelta(String),
+    /// A non-empty provider reasoning/thinking fragment. Never part
+    /// of the assistant text (accumulation ignores it); UIs render
+    /// it as a separate, usually-collapsed row.
+    ReasoningDelta(String),
     /// A tool call's name became known for the first time. `id` is the
     /// slot's id at that moment (providers normally send id+name
     /// together in the first delta, so it is the call id).

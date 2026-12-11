@@ -1608,7 +1608,14 @@ impl AnthropicStreamAccumulator {
                             });
                         }
                     }
-                    // thinking_delta / signature_delta: no frozen event.
+                    Some("thinking_delta") => {
+                        if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
+                            && !thinking.is_empty()
+                        {
+                            events.push(NormalizedEvent::ReasoningDelta(thinking.to_string()));
+                        }
+                    }
+                    // signature_delta: no event.
                     _ => {}
                 }
             }
@@ -1903,6 +1910,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
+                NormalizedEvent::ReasoningDelta("pondering".into()),
                 NormalizedEvent::TextDelta("Hello".into()),
                 NormalizedEvent::ToolCallStarted {
                     id: "toolu_1".into(),

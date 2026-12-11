@@ -156,6 +156,8 @@ impl AgentConfig {
 pub trait TurnObserver: Send + Sync {
     /// One assistant text fragment (may arrive per-token).
     fn on_text_delta(&self, fragment: &str);
+    /// One provider reasoning fragment (UI-only; default: ignore).
+    fn on_reasoning_delta(&self, _fragment: &str) {}
     /// A tool call's name became known.
     fn on_tool_call_start(&self, name: &str);
     /// One raw argument fragment for the named call.
@@ -186,6 +188,7 @@ fn forward_event(
 ) {
     match event {
         NormalizedEvent::TextDelta(text) => observer.on_text_delta(text),
+        NormalizedEvent::ReasoningDelta(fragment) => observer.on_reasoning_delta(fragment),
         NormalizedEvent::ToolCallStarted { id, name } => {
             names
                 .lock()
@@ -857,7 +860,28 @@ impl Agent {
     /// Stream-preferred model call with `complete` fallback on stream error.
     /// With a partial-aware transport installed, streaming failures report
     /// their partial text instead of falling back (the fence decides).
+    /// One model call, raced against the cancel token so `/stop`
+    /// (and UI interrupts) land mid-stream, not just at loop
+    /// boundaries. Dropping the in-flight future closes the
+    /// connection; the retry loop's boundary check then exits as
+    /// interrupted instead of retrying.
     async fn call_model(&self, req: &NormalizedRequest) -> ModelOutcome {
+        use std::future::Future as _;
+        let mut inner = std::pin::pin!(self.call_model_inner(req));
+        let mut cancelled = std::pin::pin!(self.cancel.cancelled());
+        std::future::poll_fn(|cx| {
+            if matches!(cancelled.as_mut().poll(cx), std::task::Poll::Ready(())) {
+                return std::task::Poll::Ready(ModelOutcome::Failed {
+                    error: hermes_llm::TransportError::Transport("cancelled".to_owned()),
+                    partial_text: None,
+                });
+            }
+            inner.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    async fn call_model_inner(&self, req: &NormalizedRequest) -> ModelOutcome {
         if self.config.stream {
             if let Some(partial_transport) = &self.partial_transport {
                 return match partial_transport.stream_partial(req).await {
@@ -1124,6 +1148,7 @@ pub fn accumulate_events(events: Vec<NormalizedEvent>) -> NormalizedResponse {
     for event in events {
         match event {
             NormalizedEvent::TextDelta(delta) => text.push_str(&delta),
+            NormalizedEvent::ReasoningDelta(_) => {}
             NormalizedEvent::ToolCallStarted { id, name } => {
                 calls.push(ToolCallReq {
                     id,

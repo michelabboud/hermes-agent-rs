@@ -1538,6 +1538,12 @@ impl CodexStreamAccumulator {
                     }
                 }
             }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
+                if !delta.is_empty() {
+                    events.push(NormalizedEvent::ReasoningDelta(delta.to_string()));
+                }
+            }
             "response.refusal.delta" => {
                 // Python's assembler treats refusal deltas as answer text.
                 let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
@@ -1922,6 +1928,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
+                NormalizedEvent::ReasoningDelta("pondering".into()),
                 NormalizedEvent::TextDelta("Hel".into()),
                 NormalizedEvent::TextDelta("lo".into()),
                 NormalizedEvent::ToolCallStarted {
