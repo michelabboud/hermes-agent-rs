@@ -18,7 +18,8 @@ use hermes_contracts::{ContractsError, MessageRecord, SessionId, SessionRecord};
 
 use crate::holder::is_python_live_db_path;
 use crate::repo::{
-    count_empty_on_conn, load_messages_on_conn, load_session_on_conn, load_user_turns_on_conn,
+    count_empty_on_conn, decode_content, load_messages_on_conn, load_session_on_conn,
+    load_user_turns_on_conn,
 };
 use crate::search::{MessageSearchFilter, MessageSearchHit, SearchSort, search_on_conn};
 use crate::{StoreError, StoreResult};
@@ -54,6 +55,23 @@ pub struct UserTurnTarget {
     /// `StoreHolder::fork_session` as `through_message_id`); `None`
     /// for the first turn.
     pub through_row_id: Option<i64>,
+}
+
+/// One live transcript row with its durable `messages.id` (the
+/// `session_search` read/scroll shapes anchor on row ids, which
+/// [`MessageRecord`] deliberately does not carry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptRow {
+    /// Durable `messages.id`.
+    pub id: i64,
+    /// Speaker role (`user`, `assistant`, `tool`, …).
+    pub role: String,
+    /// Decoded message text, if any.
+    pub content: Option<String>,
+    /// Tool name for `role = "tool"` rows, if any.
+    pub tool_name: Option<String>,
+    /// Epoch-seconds timestamp.
+    pub timestamp: f64,
 }
 
 /// Read-only view of one owned `state.db` file.
@@ -134,6 +152,39 @@ impl ReadOnlyStore {
     /// Load a session's live messages in transcript (id) order.
     pub fn load_messages(&self, session_id: &SessionId) -> StoreResult<Vec<MessageRecord>> {
         load_messages_on_conn(&self.conn, session_id)
+    }
+
+    /// Load a session's live transcript rows with durable ids, in
+    /// transcript (id) order — same live-row filter as
+    /// [`Self::load_messages`], plus the row id each message carries.
+    pub fn load_transcript_rows(&self, session_id: &SessionId) -> StoreResult<Vec<TranscriptRow>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, role, content, tool_name, timestamp \
+                 FROM messages WHERE session_id = ?1 AND active = 1 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([session_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, f64>(4)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, role, content, tool_name, timestamp) = row?;
+                out.push(TranscriptRow {
+                    id,
+                    role,
+                    content: decode_content(content),
+                    tool_name,
+                    timestamp,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// Load a session's live user turns in transcript (id) order
@@ -240,6 +291,60 @@ mod tests {
         assert_eq!(encoded, "/tmp/a%3Fb%23c%20d/state.db");
         assert!(!encoded.contains('?'));
         assert!(!encoded.contains('#'));
+    }
+
+    #[test]
+    fn transcript_rows_carry_durable_ids_in_order() {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("rows-session");
+        let _ = holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        let msg = |role: &str, content: &str| MessageRecord {
+            role: role.to_owned(),
+            content: Some(content.to_owned()),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: 1.5,
+            message_uid: None,
+        };
+        let _ = holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![msg("user", "first row"), msg("assistant", "second row")],
+            })
+            .expect("append");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let rows = reader.load_transcript_rows(&sid).expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows[0].id >= 1 && rows[1].id > rows[0].id,
+            "ids ascending: {rows:?}"
+        );
+        assert_eq!(rows[0].role, "user");
+        assert_eq!(rows[0].content.as_deref(), Some("first row"));
+        assert_eq!(rows[1].content.as_deref(), Some("second row"));
+        assert_eq!(rows[0].timestamp, 1.5);
+        // Missing session reads empty, never errors.
+        assert!(
+            reader
+                .load_transcript_rows(&SessionId::new("no-such-session"))
+                .expect("rows")
+                .is_empty()
+        );
     }
 
     #[test]

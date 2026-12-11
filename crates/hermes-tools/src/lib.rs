@@ -40,6 +40,10 @@
 //! (atomic writes). `which` is deliberately not used: the terminal
 //! tool resolves `$SHELL` directly.
 
+/// `execute_code` tool name (registered by the CLI layer over a
+/// fresh `python3 -c` subprocess; gated like `terminal` there).
+pub const EXECUTE_CODE_NAME: &str = "execute_code";
+
 mod catalog;
 mod coerce;
 mod executor;
@@ -47,6 +51,7 @@ mod file_read;
 mod file_write;
 mod registry;
 mod search;
+mod skills_manage;
 mod skills_view;
 mod spill;
 mod terminal;
@@ -78,6 +83,10 @@ pub use registry::{
 pub use search::{
     DEFAULT_SEARCH_LIMIT, DEFAULT_SEARCH_OFFSET, MAX_SEARCH_FILE_BYTES, SEARCH_FILES_NAME,
     search_files_spec, search_handler,
+};
+pub use skills_manage::{
+    SKILL_MANAGE_NAME, SKILLS_LIST_NAME, skill_manage_handler, skill_manage_payload,
+    skill_manage_spec, skills_list_handler, skills_list_payload, skills_list_spec,
 };
 pub use skills_view::{SKILL_VIEW_NAME, skill_file_for, skill_view_handler, skill_view_spec};
 pub use spill::{

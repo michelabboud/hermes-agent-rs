@@ -98,12 +98,40 @@ pub async fn run_gateway() -> ExitCode {
 
 /// Bind both listeners and run the supervisor until shutdown.
 pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
-    let home = HomeResolver::process()
-        .hermes_home()
-        .map_err(|source| DaemonError::Io {
-            path: std::path::PathBuf::from("<hermes-home>"),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, source.to_string()),
-        })?;
+    let resolved_home =
+        HomeResolver::process()
+            .hermes_home()
+            .map_err(|source| DaemonError::Io {
+                path: std::path::PathBuf::from("<hermes-home>"),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, source.to_string()),
+            })?;
+    // Python-live diversion BEFORE anything opens a database
+    // (the cron ticker opens cron.db/state.db per profile): a
+    // home resolving onto `~/.hermes` diverts to `~/.hermes-rs`;
+    // ambiguous diversion refuses ticking (serving continues,
+    // `scheduler_active` stays false) rather than risking the
+    // Python DB. Via the CLI binary the env is usually already
+    // diverted, making this a pass-through.
+    let (home, python_root, ticker_refused) = match crate::cron_ticker::effective_home(
+        &resolved_home,
+    ) {
+        Ok((home, python_root)) => {
+            if let Some(python_root) = &python_root {
+                eprintln!(
+                    "note: {} is the Python live home; using {} for Rust data (set HERMES_HOME to choose a different root)",
+                    python_root.display(),
+                    home.display()
+                );
+            }
+            (home, python_root, false)
+        }
+        Err(error) => {
+            eprintln!(
+                "hermes-agent gateway: warning: unattended drivers disabled: {error}; scheduled cron jobs will not fire automatically, the kanban dispatcher will not tick, and idle goals/loops will not continue"
+            );
+            (resolved_home, None, true)
+        }
+    };
 
     // Ownership first: refuse a second instance before binding.
     let _pid_lock = PidLock::acquire(&home)?;
@@ -116,14 +144,13 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     if let Some(warning) = tui_ws_startup_warning(tui_ws_raw.as_deref()) {
         eprintln!("{warning}");
     }
-    // Honest cron copy (wave-8 scheduler blocker): no ticker is
-    // spawned in this process — scheduled jobs do not fire until
-    // an agent-turn runner is wired into the daemon. The dashboard
-    // mirrors this with `scheduler_active: false` and a 501 trigger.
-    eprintln!(
-        "hermes-agent gateway: warning: cron ticker is not wired in this build; scheduled cron jobs will not fire automatically (manual runs via `hermes cron run` still work)"
-    );
+    // The cron ticker spawns below alongside the supervisor; when
+    // diversion was refused it stays off and the dashboard keeps
+    // reporting `scheduler_active: false` (already warned above).
+    // Profiles without a configured provider key are skipped per
+    // cycle by the ticker's preflight (warned once per profile).
     let state = Arc::new(RuntimeState::new(std::process::id(), home.clone()));
+    state.set_python_root(python_root.clone());
     let (shutdown_tx, shutdown_rx) = crate::shutdown_pair();
 
     let gateway_listener =
@@ -206,6 +233,62 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     );
 
     let supervisor_task = tokio::spawn(supervisor.run(Arc::clone(&state), shutdown_rx));
+    // Cron ticker: real agent turns per profile on the 60 s
+    // cadence. `scheduler_active` flips true only after the task
+    // is actually spawned (never when diversion refused ticking).
+    let ticker_task = if ticker_refused {
+        None
+    } else {
+        let task = tokio::spawn(
+            crate::cron_ticker::CronTicker::production(home.clone(), python_root.clone())
+                .run(shutdown_tx.subscribe()),
+        );
+        state.set_scheduler_active(true);
+        eprintln!(
+            "hermes-agent gateway: cron ticker active: scheduled jobs run real agent turns every {}s per profile",
+            hermes_cron::TICK_INTERVAL_SECS
+        );
+        Some(task)
+    };
+    // Kanban dispatcher: real agent-turn workers per profile
+    // board on the 60 s cadence, per-board flock +
+    // `skipped_locked` skip, per-profile cap from config
+    // (default 1, noted per profile by the driver). Same
+    // diversion refusal as the cron ticker: never tick the
+    // Python-live board.
+    let kanban_task = if ticker_refused {
+        None
+    } else {
+        let task = tokio::spawn(
+            crate::kanban_driver::KanbanDriver::production(home.clone(), python_root.clone())
+                .run(shutdown_tx.subscribe()),
+        );
+        eprintln!(
+            "hermes-agent gateway: kanban dispatcher active: ticks every {}s per profile board (per-profile cap from kanban.max_in_progress_per_profile, default {})",
+            crate::kanban_driver::KANBAN_DISPATCH_INTERVAL_SECS,
+            crate::kanban_driver::DEFAULT_KANBAN_PER_PROFILE_CAP
+        );
+        Some(task)
+    };
+    // Goals/loop watcher: idle goals and due loops continue via
+    // real unattended turns every 5 s. Honest surface gap: this
+    // daemon has no synthetic gateway-message injection (no
+    // platform routing, busy-session deferral, or status
+    // notices) — turns run unattended in the persisted session
+    // and verdicts log to stderr.
+    let goals_task = if ticker_refused {
+        None
+    } else {
+        let task = tokio::spawn(
+            crate::goals_watcher::GoalsWatcher::production(home.clone(), python_root.clone())
+                .run(shutdown_tx.subscribe()),
+        );
+        eprintln!(
+            "hermes-agent gateway: goals watcher active: idle goals/loops continue every {}s per profile via real turns; note: no synthetic gateway-message surface in this daemon (continuations run unattended in-session, verdicts log here)",
+            crate::goals_watcher::GOALS_WATCHER_INTERVAL_SECS
+        );
+        Some(task)
+    };
     let gateway_task = tokio::spawn(gateway_server.into_future());
     let dashboard_task = tokio::spawn(dashboard_server.into_future());
 
@@ -215,6 +298,28 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     })?;
     let _ = gateway_task.await;
     let _ = dashboard_task.await;
+    if let Some(task) = kanban_task {
+        // Shutdown already flipped: an in-flight worker turn is
+        // abandoned at its next await point; its claim simply
+        // expires (lease) for a later tick — never fake-settled.
+        task.abort();
+        let _ = task.await;
+    }
+    if let Some(task) = goals_task {
+        // Abort bounds the wait like the cron ticker; a blocking
+        // cycle already running settles through the stores on
+        // its own thread (see goals_watcher::run docs).
+        task.abort();
+    }
+    if let Some(task) = ticker_task {
+        // Shutdown already flipped: the ticker exits after its
+        // current cycle; abort bounds the wait for a long turn.
+        // An aborted mid-turn claim simply expires (300 s lease)
+        // with its slot already advanced — never fake-settled.
+        task.abort();
+        let _ = task.await;
+        state.set_scheduler_active(false);
+    }
 
     state.set_gateway_state(crate::state::STATE_STOPPED);
     // _pid_lock drops here: pid file removed, flock released last.

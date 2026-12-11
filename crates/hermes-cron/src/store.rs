@@ -312,6 +312,11 @@ const JOB_COLUMNS: &str = "id, name, kind, expr, interval_minutes, run_at_ts, tz
 /// Column index of `skills` in [`JOB_COLUMNS`] (parse-error reporting).
 const SKILLS_COLUMN_INDEX: usize = 23;
 
+/// Default attempt error when a claim cancel carries no reason.
+const DEFAULT_CANCEL_REASON: &str = "cancelled on request";
+/// Cap on the stored cancel reason (attempt error text).
+const CANCEL_REASON_MAX_CHARS: usize = 500;
+
 fn skills_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<String>> {
     let text: String = row.get("skills")?;
     serde_json::from_str::<Vec<String>>(&text).map_err(|e| {
@@ -1127,6 +1132,93 @@ impl CronStore {
         self.settle_claim(
             job_id, token, attempt_id, delivered, receipt_id, error, now, false,
         )
+    }
+
+    /// Cancel a job's live run (upstream `cronjob` `cancel` /
+    /// `hermes cron cancel`): when the job holds a live (unexpired)
+    /// claim, finish its claimed attempt with the operator's cancel
+    /// reason, clear the claim fields, and stamp
+    /// `last_status = 'cancelled'` — without consuming the repeat
+    /// budget or touching `state` / `next_due_ts`, so the pending
+    /// scheduled slot still fires later. The attempt settles as
+    /// `failed` with error `cancelled on request[: reason]` because
+    /// the ledger CHECK (`claimed|delivered|failed|missed`) has no
+    /// `cancelled` status and existing databases keep that schema;
+    /// `last_status` carries the distinction. Returns the cancelled
+    /// attempt id (`""` when the claim had no claimed attempt row —
+    /// a legacy inconsistency this still repairs by clearing the
+    /// claim), or `Ok(None)` when nothing is live (no-op, nothing
+    /// changed, exactly upstream's idle cancel). The claim-token
+    /// fence means a runner still executing in another process
+    /// fails to record its result afterwards; stopping that runner
+    /// cooperatively is its owner's heartbeat/cancel check.
+    pub fn cancel_running_claim(
+        &self,
+        job_id: &str,
+        reason: Option<&str>,
+        now: &Zoned,
+    ) -> CronResult<Option<String>> {
+        let now_s = now_ts(now);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
+        let Some(job) = tx
+            .query_row(&sql, params![job_id], job_from_row)
+            .optional()?
+        else {
+            return Err(CronError::NotFound(format!("job {job_id}")));
+        };
+        let live = job.claim_token.is_some()
+            && job.claim_expires_ts.is_some_and(|expires| expires > now_s);
+        if !live {
+            return Ok(None);
+        }
+        let token = job.claim_token.clone().unwrap_or_default();
+        let trimmed = reason.unwrap_or("").trim();
+        let stored_reason: String = if trimmed.is_empty() {
+            DEFAULT_CANCEL_REASON.to_owned()
+        } else {
+            format!(
+                "{DEFAULT_CANCEL_REASON}: {}",
+                trimmed
+                    .chars()
+                    .take(CANCEL_REASON_MAX_CHARS)
+                    .collect::<String>()
+            )
+        };
+        let attempt_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM attempts WHERE job_id = ?1 AND status = 'claimed' \
+                 ORDER BY claimed_ts DESC, id DESC LIMIT 1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(attempt_id) = &attempt_id {
+            let changed = tx.execute(
+                "UPDATE attempts SET status = 'failed', error = ?3, finished_ts = ?4 \
+                 WHERE id = ?1 AND job_id = ?2 AND status = 'claimed'",
+                params![attempt_id, job_id, stored_reason, now_s],
+            )?;
+            if changed != 1 {
+                return Err(CronError::InvalidState(
+                    format!("attempt {attempt_id}"),
+                    "attempt is not in claimed state".into(),
+                ));
+            }
+        }
+        let changed = tx.execute(
+            "UPDATE jobs SET claim_token = NULL, claim_owner = NULL, claim_at_ts = NULL, \
+             claim_expires_ts = NULL, last_run_ts = ?2, last_status = 'cancelled', \
+             updated_ts = ?2 \
+             WHERE id = ?1 AND claim_token = ?3",
+            params![job_id, now_s, token],
+        )?;
+        if changed != 1 {
+            return Err(CronError::ClaimLost(job_id.into()));
+        }
+        tx.commit()?;
+        Ok(Some(attempt_id.unwrap_or_default()))
     }
 
     /// Settle a fired claim (Python `mark_job_run` reduced to delivery):

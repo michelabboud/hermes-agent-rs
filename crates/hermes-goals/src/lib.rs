@@ -36,6 +36,7 @@
 //! gateway admission/watcher glue stay caller-owned.
 
 pub mod error;
+pub mod evaluate;
 pub mod gates;
 pub mod goal_state;
 pub mod goal_store;
@@ -47,6 +48,7 @@ pub mod runner;
 pub mod store;
 
 pub use error::{GoalsError, Result};
+pub use evaluate::{EvaluateEffect, GoalJudgeCall, evaluate_after_turn};
 pub use gates::{
     CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE, FREEZE_MAX_FILES, FREEZE_SKIP_DIRS,
     GATE_OUTPUT_TAIL_CHARS, GateDecision, GateOutcome, GateRunner, build_gate,
@@ -64,7 +66,9 @@ pub use loop_store::{
     CompleteOutcome, CompleteStop, LoopCadence, LoopDefinition, LoopSettings, LoopStore,
     digest_response, new_claim_token, response_signals_complete,
 };
-pub use probes::{NeverWaitingProbe, SESSION_WAIT_RECENCY_THRESHOLD_S, SessionProbe};
+pub use probes::{
+    NeverWaitingProbe, SESSION_WAIT_RECENCY_THRESHOLD_S, SessionProbe, pid_alive_probe,
+};
 pub use runner::{RunConfig, RunReport, StopReason, TurnFn, run_loop};
 pub use store::{
     FOREIGN_DB_NAMES, GOAL_KEY_PREFIX, InMemoryStateMetaStore, LOOP_KEY_PREFIX, StateMetaStore,

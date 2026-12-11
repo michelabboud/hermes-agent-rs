@@ -1591,7 +1591,7 @@ fn schedule_text(schedule: &hermes_cron::Schedule) -> String {
     }
 }
 
-fn job_json(job: &hermes_cron::Job, profile: &str) -> Value {
+fn job_json(job: &hermes_cron::Job, profile: &str, scheduler_active: bool) -> Value {
     json!({
         "id": job.id,
         "name": job.name,
@@ -1613,11 +1613,10 @@ fn job_json(job: &hermes_cron::Job, profile: &str) -> Value {
         "skills": job.skills,
         "grace_minutes": job.grace_minutes,
         "catch_up": job.catch_up,
-        // Honest copy: the daemon does not spawn the delivery-only
-        // ticker (see hermes-cron scheduler.rs blocker note), so
-        // scheduled fires do not execute in this build. Manual runs
-        // from the CLI/TUI/agent tool are the executing path.
-        "scheduler_active": false,
+        // True only while this daemon process actually runs the
+        // cron ticker (real agent turns); false when ticking was
+        // refused at startup (ambiguous Python-live diversion).
+        "scheduler_active": scheduler_active,
         "profile": profile,
         "is_default_profile": profile == "default",
     })
@@ -1662,7 +1661,11 @@ pub async fn list_cron_jobs(State(state): State<DashboardState>, uri: axum::http
         if let Ok(store) = hermes_cron::CronStore::open(&db)
             && let Ok(listed) = store.list_jobs()
         {
-            jobs.extend(listed.iter().map(|job| job_json(job, &name)));
+            jobs.extend(
+                listed
+                    .iter()
+                    .map(|job| job_json(job, &name, state.scheduler_active())),
+            );
         }
     }
     // SPA getCronJobs expects a bare CronJob[] array (see list_skills).
@@ -1697,7 +1700,7 @@ pub async fn get_cron_job(
     let query = parse_query(uri.query().unwrap_or(""));
     match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok((name, _, store)) => match store.get_job(&id) {
-            Ok(Some(job)) => Json(job_json(&job, &name)).into_response(),
+            Ok(Some(job)) => Json(job_json(&job, &name, state.scheduler_active())).into_response(),
             Ok(None) => not_found("no such cron job"),
             Err(e) => server_err(format!("get cron job: {e}")),
         },
@@ -1785,7 +1788,7 @@ pub async fn create_cron_job(
     }
     let now = jiff::ZonedDateTime::now();
     match store.create_job(&input, &now) {
-        Ok(job) => Json(job_json(&job, &profile)).into_response(),
+        Ok(job) => Json(job_json(&job, &profile, state.scheduler_active())).into_response(),
         Err(hermes_cron::CronError::InvalidSchedule(detail))
         | Err(hermes_cron::CronError::InvalidTimezone(detail)) => {
             bad(format!("invalid cron job: {detail}"))
@@ -1812,7 +1815,7 @@ pub async fn pause_cron_job(
         store.resume_job(&id, &now)
     };
     match result {
-        Ok(job) => Json(job_json(&job, &name)).into_response(),
+        Ok(job) => Json(job_json(&job, &name, state.scheduler_active())).into_response(),
         Err(e) => server_err(format!("update cron job: {e}")),
     }
 }
@@ -1981,7 +1984,7 @@ pub async fn update_cron_job(
         }
     }
     match store.update_job(&id, &patch, &now) {
-        Ok(updated) => Json(job_json(&updated, &name)).into_response(),
+        Ok(updated) => Json(job_json(&updated, &name, state.scheduler_active())).into_response(),
         Err(hermes_cron::CronError::InvalidState(job_ref, reason)) => {
             conflict(format!("{job_ref}: {reason}"))
         }
@@ -1997,15 +2000,19 @@ pub async fn update_cron_job(
 /// Manual trigger (`POST .../trigger`, upstream parity name; `/run`
 /// is the alias the bundled SPA generation may call).
 ///
-/// Honest 501 today (wave-8 scheduler blocker, see
-/// `hermes-cron` `scheduler.rs`): the daemon has no agent-turn
-/// runner wired, and a queue-only or claim-only response would
-/// strand the attempt as fake success. This handler therefore
-/// claims nothing and mutates nothing; it only re-validates the
-/// stored prompt (and an optional extra prompt in the body) with
-/// the strict scan, then refuses. When a turn port lands, this
-/// becomes: strict scan -> claim -> run turn (deny-prompt
-/// approvals) -> settle, all behind the same route.
+/// Executes a REAL manual run through the same
+/// [`hermes_cron::AgentCronRunner`] the ticker uses (shared
+/// `CronTurnPort`: production agent turns with the deny-prompt
+/// gate, or the port injected on `RuntimeState` in tests):
+/// platform check -> skill assembly + tiered prompt scan
+/// (400 when blocked, nothing claimed) -> CAS claim -> turn ->
+/// settle. Refusal semantics mirror the CLI's manual run:
+/// non-local delivery is 501 naming the platform, paused or
+/// already-running is 409. An executed run whose turn fails
+/// settles its attempt `failed` and answers 200 with
+/// `success: false` + the booked error (the attempt row is the
+/// durable record). Local output is saved under
+/// `<home>/cron/output/<job>/<ts>.md` like scheduled fires.
 pub async fn trigger_cron_job(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
@@ -2013,7 +2020,7 @@ pub async fn trigger_cron_job(
     body: Option<Json<Value>>,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
-    let (_, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (name, home, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return e,
     };
@@ -2022,25 +2029,49 @@ pub async fn trigger_cron_job(
         Ok(None) => return not_found("no such cron job"),
         Err(e) => return server_err(format!("get cron job: {e}")),
     };
-    if let Err(blocked) = hermes_cron::scan_cron_prompt(&job.payload) {
-        return bad(blocked);
-    }
-    if let Some(extra) = body
+    drop(store);
+    let extra = body
         .as_ref()
         .and_then(|Json(value)| value.get("prompt").or_else(|| value.get("payload")))
         .and_then(Value::as_str)
-        && let Err(blocked) = hermes_cron::scan_cron_prompt(extra)
+        .map(ToOwned::to_owned);
+    let port = state.cron_turn_port().unwrap_or_else(|| {
+        crate::cron_ticker::production_port(&root_of(&state), state.python_root().as_deref())
+    });
+    let runner = hermes_cron::AgentCronRunner::new(port, "hermes-daemon-dashboard");
+    match runner
+        .run_manual(&home, &job, extra.as_deref(), &jiff::ZonedDateTime::now())
+        .await
     {
-        return bad(blocked);
+        Ok(outcome) => {
+            let mut payload = job_json(&outcome.job, &name, state.scheduler_active());
+            payload["executed"] = json!(true);
+            payload["success"] = json!(outcome.success);
+            payload["attempt_id"] = json!(outcome.attempt_id);
+            payload["output"] = json!(outcome.output);
+            payload["delivery_file"] = json!(
+                outcome
+                    .delivery_file
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            );
+            payload["error"] = json!(outcome.error);
+            Json(payload).into_response()
+        }
+        Err(hermes_cron::ManualRunRefusal::NotWired(detail)) => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "error": "cron_delivery_not_wired",
+                "detail": detail,
+            })),
+        )
+            .into_response(),
+        Err(hermes_cron::ManualRunRefusal::Blocked(detail)) => bad(detail),
+        Err(hermes_cron::ManualRunRefusal::NotRunnable(detail)) => conflict(detail),
+        Err(hermes_cron::ManualRunRefusal::Store(detail)) => {
+            server_err(format!("manual cron run: {detail}"))
+        }
     }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "error": "cron_run_unavailable",
-            "detail": "manual cron run is not wired in the dashboard daemon: scheduled agent turns do not execute in this build; run local jobs from the CLI with `hermes cron run`",
-        })),
-    )
-        .into_response()
 }
 
 // ---- skills ----------------------------------------------------------------
@@ -2319,6 +2350,38 @@ mod tests {
 
     fn test_state(home: &Path) -> DashboardState {
         Arc::new(RuntimeState::new(4242, home.to_path_buf()))
+    }
+
+    /// Fake cron turn port for trigger tests: real tiered scan in
+    /// assemble (so blocked prompts 400 exactly like production),
+    /// fixed output from the turn.
+    struct FakeTriggerPort;
+
+    #[async_trait::async_trait]
+    impl hermes_cron::CronTurnPort for FakeTriggerPort {
+        async fn assemble(
+            &self,
+            _home: &Path,
+            job: &hermes_cron::Job,
+            extra_prompt: Option<&str>,
+        ) -> Result<String, String> {
+            let mut assembled = job.payload.clone();
+            if let Some(extra) = extra_prompt
+                && !extra.trim().is_empty()
+            {
+                assembled.push_str(&format!("\n\n## Run Context\n{extra}"));
+            }
+            hermes_cron::scan_assembled_cron_prompt(&assembled, !job.skills.is_empty())
+        }
+
+        async fn run_turn(
+            &self,
+            _home: &Path,
+            _session_id: &str,
+            _prompt: &str,
+        ) -> Result<String, String> {
+            Ok("manual ran".to_owned())
+        }
     }
 
     async fn body_json(resp: Response) -> Value {
@@ -2738,7 +2801,10 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
         let _ = body_json(resp).await;
 
-        // Trigger today: honest 501, no claim, no attempt row.
+        // Trigger executes a real manual run through the injected
+        // fake port: 200, output returned, file saved, attempt
+        // settled delivered under the manual fence.
+        state.set_cron_turn_port(Arc::new(FakeTriggerPort));
         let resp = trigger_cron_job(
             State(state.clone()),
             uri(&format!("/api/cron/jobs/{id}/trigger")),
@@ -2746,17 +2812,18 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let body = body_json(resp).await;
-        assert_eq!(body["error"], "cron_run_unavailable");
-        assert!(
-            body["detail"]
-                .as_str()
-                .expect("detail")
-                .contains("hermes cron run"),
-            "{body}"
+        assert_eq!(body["executed"], true);
+        assert_eq!(body["success"], true);
+        assert_eq!(body["output"], "manual ran");
+        assert_eq!(body["scheduler_active"], false);
+        let delivery_file = body["delivery_file"].as_str().expect("delivery file");
+        assert_eq!(
+            std::fs::read_to_string(delivery_file).expect("output file"),
+            "manual ran"
         );
-        // A scan-blocked extra prompt is a 400 before the 501.
+        // A scan-blocked extra prompt is a 400 and claims nothing.
         let resp = trigger_cron_job(
             State(state.clone()),
             uri(&format!("/api/cron/jobs/{id}/run")),
@@ -2766,10 +2833,61 @@ mod tests {
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
         let _ = body_json(resp).await;
-        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("store");
+        // Paused job trigger is a 409 and claims nothing.
+        let resp = patch(json!({ "enabled": false })).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = body_json(resp).await;
+        let resp = trigger_cron_job(
+            State(state.clone()),
+            uri(&format!("/api/cron/jobs/{id}/trigger")),
+            AxPath(id.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+        let _ = body_json(resp).await;
+        let resp = patch(json!({ "enabled": true })).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let _ = body_json(resp).await;
+        // Non-local job trigger is a 501 naming the platform.
+        let remote_id = {
+            let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("store");
+            let mut input =
+                hermes_cron::NewJob::prompt(hermes_cron::Schedule::interval(30).unwrap(), "ping");
+            input.platform = "telegram".into();
+            input.target = "chat-9".into();
+            let created = store
+                .create_job(&input, &jiff::ZonedDateTime::now())
+                .expect("remote job");
+            created.id
+        };
+        let resp = trigger_cron_job(
+            State(state.clone()),
+            uri(&format!("/api/cron/jobs/{remote_id}/trigger")),
+            AxPath(remote_id.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"], "cron_delivery_not_wired");
         assert!(
-            store.list_attempts(&id).expect("attempts").is_empty(),
-            "501/400 trigger paths must not claim"
+            body["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("telegram"),
+            "{body}"
+        );
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("store");
+        let attempts = store.list_attempts(&id).expect("attempts");
+        assert_eq!(attempts.len(), 1, "only the executed trigger claimed");
+        assert_eq!(attempts[0].status, "delivered");
+        assert!(
+            store
+                .list_attempts(&remote_id)
+                .expect("remote attempts")
+                .is_empty(),
+            "501 trigger must not claim"
         );
         assert_eq!(
             store.get_job(&id).expect("get").expect("job").payload,

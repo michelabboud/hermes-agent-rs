@@ -474,3 +474,20 @@ fn concurrent_dispatchers_never_double_run() {
         "double-run detected: {ran:?}"
     );
 }
+
+#[test]
+fn done_gate_requires_completion_and_tool_evidence() {
+    use hermes_kanban::{DONE_GATE_REFUSAL, turn_satisfies_done_gate};
+    assert!(turn_satisfies_done_gate(true, 1));
+    assert!(turn_satisfies_done_gate(true, 7));
+    assert!(!turn_satisfies_done_gate(true, 0), "bare reply never done");
+    assert!(
+        !turn_satisfies_done_gate(false, 3),
+        "failed turn never done"
+    );
+    assert!(!turn_satisfies_done_gate(false, 0));
+    assert!(
+        DONE_GATE_REFUSAL.contains("without running any tool"),
+        "{DONE_GATE_REFUSAL}"
+    );
+}

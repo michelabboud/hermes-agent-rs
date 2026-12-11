@@ -255,3 +255,79 @@ fn resolve_job_ref_by_id_or_unique_name() {
     let err = store.resolve_job_ref("greeter").unwrap_err();
     assert!(err.to_string().contains("ambiguous"), "{err}");
 }
+
+#[test]
+fn cancel_running_claim_clears_claim_and_finishes_attempt_cancelled() {
+    let (_dir, store) = open();
+    let created = seed(&store);
+    // Nothing live: upstream idle cancel is a no-op success.
+    assert_eq!(
+        store
+            .cancel_running_claim(&created.id, Some("too early"), &at(T0))
+            .unwrap(),
+        None
+    );
+    let claim = store
+        .claim_manual(&created.id, "tester", &at(T0 + 5), 300)
+        .unwrap()
+        .expect("claim wins");
+    let cancelled = store
+        .cancel_running_claim(&created.id, Some("operator stop"), &at(T0 + 10))
+        .unwrap()
+        .expect("live claim cancelled");
+    assert_eq!(cancelled, claim.attempt_id);
+    let row = store.get_job(&created.id).unwrap().unwrap();
+    assert_eq!(row.claim_token, None);
+    assert_eq!(row.claim_owner, None);
+    assert_eq!(row.claim_expires_ts, None);
+    assert_eq!(row.last_status.as_deref(), Some("cancelled"));
+    assert_eq!(row.last_run_ts, Some(T0 + 10));
+    // Schedule, state, and repeat budget are untouched by a cancel.
+    assert_eq!(row.state, JobState::Scheduled);
+    assert_eq!(row.next_due_ts, created.next_due_ts);
+    assert_eq!(row.repeat_completed, 0);
+    let attempts = store.list_attempts(&created.id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    // Ledger CHECK has no 'cancelled' status: the attempt settles
+    // 'failed' with the cancel reason; last_status distinguishes it.
+    assert_eq!(attempts[0].status, "failed");
+    assert_eq!(
+        attempts[0].error.as_deref(),
+        Some("cancelled on request: operator stop")
+    );
+    assert_eq!(attempts[0].finished_ts, Some(T0 + 10));
+    // The fenced runner can no longer settle its claim.
+    assert!(
+        store
+            .finish_claim_manual(
+                &created.id,
+                &claim.token,
+                &claim.attempt_id,
+                true,
+                None,
+                None,
+                &at(T0 + 11),
+            )
+            .is_err()
+    );
+    // A second cancel finds nothing live.
+    assert_eq!(
+        store
+            .cancel_running_claim(&created.id, None, &at(T0 + 12))
+            .unwrap(),
+        None
+    );
+    // Missing job is NotFound-shaped; an expired claim is not live.
+    assert!(store.cancel_running_claim("nope", None, &at(T0)).is_err());
+    let claim = store
+        .claim_manual(&created.id, "tester", &at(T0 + 20), 60)
+        .unwrap()
+        .expect("claim wins again");
+    assert_eq!(
+        store
+            .cancel_running_claim(&created.id, None, &at(T0 + 20 + 600))
+            .unwrap(),
+        None,
+        "expired claim at {claim:?} is not live"
+    );
+}

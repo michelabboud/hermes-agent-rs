@@ -13,19 +13,26 @@
 //!   `PORT_GATEWAY` / `PORT_DASHBOARD` env vars (troll reservation),
 //!   falling back to `127.0.0.1:0`; no port number is hardcoded.
 //!
-//! Database ownership: this crate opens NO database file. Its only
-//! persistent writes are the PID/lock identity files in the profile
-//! home. Turn persistence is the integrator-wired
-//! [`InboundHandler`]'s job via the `hermes-contracts` `SessionPort`
-//! trait (hard constraint 1) — the binary ships a logging
-//! placeholder handler and an empty adapter registry as explicit
-//! seams, labelled as such in `src/main.rs`.
+//! Database ownership: this crate opens no database file directly.
+//! The unattended drivers delegate every open to the owning crate
+//! on that profile's own files under the Python-live diversion
+//! guard (`effective_home` refuses ambiguous diversion and the
+//! drivers stay off): the cron ticker drives `cron.db` through
+//! `hermes-cron`, the kanban driver ticks `kanban.db` through
+//! `hermes-kanban`, and the goals watcher reads/writes goal/loop
+//! rows in `state.db` through the `hermes-store` `state_meta`
+//! adapter. Turn persistence flows through the same
+//! `hermes-contracts` `SessionPort` seam (hard constraint 1) —
+//! the binary ships a logging placeholder handler and an empty
+//! adapter registry as explicit seams, labelled as such in
+//! `src/main.rs`.
 //!
 //! Optional systemd notification (`sd_notify` datagrams, feature
 //! `systemd`) lives in [`systemd`]; without the feature the module
 //! is inert.
 
 pub mod config;
+pub mod cron_ticker;
 pub mod dashboard_api;
 pub mod dashboard_api_chat;
 pub mod dashboard_api_config_raw;
@@ -38,9 +45,12 @@ pub mod dashboard_api_models;
 pub mod dashboard_api_oauth;
 pub mod dashboard_api_ops;
 pub mod dashboard_api_ops2;
+pub mod dashboard_api_stubs;
 pub mod dashboard_api_targets;
 pub mod error;
+pub mod goals_watcher;
 pub mod http;
+pub mod kanban_driver;
 pub mod pid_lock;
 pub mod serve;
 pub mod state;
@@ -50,10 +60,24 @@ pub mod supervisor;
 pub mod systemd;
 
 pub use config::{BindConfig, PORT_DASHBOARD_ENV, PORT_GATEWAY_ENV};
+pub use cron_ticker::{
+    CronTicker, DaemonCronTurnPort, ProfileInfo, effective_home, enumerate_profiles,
+    production_port,
+};
 pub use error::{DaemonError, DaemonResult};
+pub use goals_watcher::{
+    GOALS_WATCHER_INTERVAL_SECS, GOALS_WATCHER_MAX_DRIVEN_TICKS_PER_CYCLE, GoalsTurnPort,
+    GoalsWatcher, ProductionGateRunner, ProductionGoalJudge, ProductionGoalsTurnPort,
+    WatcherCycleReport, production_gate_factory, production_store_factory,
+};
 pub use http::{
     DASHBOARD_CSS, DASHBOARD_FAVICON_SVG, DASHBOARD_HTML, DASHBOARD_INDEX_HTML, DASHBOARD_JS,
     dashboard_router, gateway_router,
+};
+pub use kanban_driver::{
+    DEFAULT_KANBAN_PER_PROFILE_CAP, KANBAN_DISPATCH_INTERVAL_SECS, KANBAN_HEARTBEAT_INTERVAL_SECS,
+    KanbanDaemonConfig, KanbanDriver, KanbanTickOutcome, ProductionKanbanWorker,
+    build_kanban_worker_prompt, dispatch_lock_path,
 };
 pub use pid_lock::{PidLock, PidRecord};
 pub use serve::{exit_code_for, run_gateway, serve_daemon};

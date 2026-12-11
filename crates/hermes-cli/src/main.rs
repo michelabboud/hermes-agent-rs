@@ -42,11 +42,9 @@ use hermes_contracts::{
     AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort,
 };
 use hermes_home::{HomeResolver, ProcessEnv, validate_profile_name};
-use hermes_llm::{
-    AnthropicConfig, AnthropicTransport, CodexConfig, CodexTransport, EventObserver,
-    NormalizedEvent, NormalizedRequest, NormalizedResponse, OpenAiChatConfig, OpenAiChatTransport,
-    Transport, TransportError,
-};
+#[cfg(test)]
+use hermes_llm::{NormalizedRequest, TransportError};
+use hermes_llm::{OpenAiChatConfig, OpenAiChatTransport, Transport};
 use hermes_store::StoreHolder;
 use hermes_tools::HermesToolRegistry;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -62,6 +60,22 @@ mod legacy_trajectories;
 mod tui;
 
 use legacy_query::{LegacyClapFields, LegacyRunOptions};
+
+#[cfg(test)]
+pub(crate) use hermes_agent::turn_factory::{
+    CodexRebuildFn, CodexRefreshFn, CodexRefreshingTransport, base64url_decode, codex_jwt_expiring,
+    persist_codex_tokens, read_codex_refresh_token,
+};
+/// Turn-factory surface extracted to `hermes-agent` (wave 10):
+/// the CLI calls these exact functions — no forked copies.
+pub(crate) use hermes_agent::turn_factory::{
+    JudgeWire, MAX_CRON_SKILL_CHARS, VALID_REASONING_EFFORTS, chat_wire_for, codex_oauth_key,
+    config_base_url_at, config_max_turns_at, config_model_at, config_model_provider_at,
+    config_reasoning_effort_at, config_service_tier_at, config_terminal_backend_at, judge_wire_for,
+    load_profile_dotenv, make_judge_transport, make_transport, resolve_chat_model,
+    resolve_judge_base, resolve_judge_key, terminal_tool_allowed,
+};
+
 use legacy_tools::ToolsetFilters;
 use legacy_trajectories::{TrajectoryRecordInput, inputs_from_records};
 
@@ -107,6 +121,720 @@ fn extract_profile(args: &[String]) -> Option<String> {
     None
 }
 
+/// Canonicalize a `--reasoning` level word (clap value parser):
+/// case-insensitive match against [`VALID_REASONING_EFFORTS`],
+/// unknown words are a clap usage error (exit 2).
+fn parse_reasoning_level(raw: &str) -> Result<String, String> {
+    let word = raw.trim().to_lowercase();
+    if VALID_REASONING_EFFORTS.contains(&word.as_str()) {
+        Ok(word)
+    } else {
+        Err(format!(
+            "invalid reasoning level '{raw}' (expected one of: {})",
+            VALID_REASONING_EFFORTS.join(", ")
+        ))
+    }
+}
+
+/// Exact refusal reason for one refused CLI flag (playbook rule
+/// 1.1: defined flags that cannot be honored refuse by name with
+/// exit 1 before any work — never an accept-and-ignore no-op).
+fn refused_flag_reason(flag: &str) -> &'static str {
+    match flag {
+        "--dev" => {
+            "the TypeScript-source TUI dev runner does not exist in this build (the TUI here is native)"
+        }
+        "--native" => "native-terminal-scrollback mode is not wired in this build's TUI",
+        "--ignore-user-config" => {
+            "ignoring user config is not wired in this build (every command reads the selected profile's config)"
+        }
+        "--ignore-rules" => "skipping rules/memory injection is not wired in this build",
+        "--safe-mode" => {
+            "safe-mode isolation (disabling config, rules, plugins, and MCP servers) is not wired in this build"
+        }
+        "--cpu-profile" => "CPU profiling is not wired in this build",
+        "--usage-file" => "one-shot usage reports are not wired in this build",
+        "--pass-session-id" => {
+            "including the session id in the system prompt is not wired in this build's chat"
+        }
+        "--checkpoints" => "filesystem checkpoints are not wired in this build",
+        "--accept-hooks" => {
+            "shell-hook auto-acceptance is not wired in this build (no hook surface)"
+        }
+        "--no-restore-cwd" => {
+            "session working-directory restore is not implemented in this build, so there is no restore to suppress"
+        }
+        _ => "this flag is not wired in this build",
+    }
+}
+
+/// The first refused flag present on the top-level or chat surface,
+/// in a fixed order so the refusal is deterministic.
+fn refused_flag(cli: &Cli, chat: Option<&ChatArgs>) -> Option<&'static str> {
+    let present = |flag: &str| -> bool {
+        let top = match flag {
+            "--dev" => cli.dev,
+            "--native" => cli.native,
+            "--ignore-user-config" => cli.ignore_user_config,
+            "--ignore-rules" => cli.ignore_rules,
+            "--safe-mode" => cli.safe_mode,
+            "--cpu-profile" => cli.cpu_profile.is_some(),
+            "--usage-file" => cli.usage_file.is_some(),
+            "--pass-session-id" => cli.pass_session_id,
+            "--checkpoints" => cli.checkpoints,
+            "--accept-hooks" => cli.accept_hooks,
+            "--no-restore-cwd" => cli.no_restore_cwd,
+            _ => false,
+        };
+        let nested = chat.is_some_and(|c| match flag {
+            "--dev" => c.dev,
+            "--native" => c.native,
+            "--ignore-user-config" => c.ignore_user_config,
+            "--ignore-rules" => c.ignore_rules,
+            "--safe-mode" => c.safe_mode,
+            "--cpu-profile" => c.cpu_profile.is_some(),
+            "--usage-file" => c.usage_file.is_some(),
+            "--pass-session-id" => c.pass_session_id,
+            "--checkpoints" => c.checkpoints,
+            "--accept-hooks" => c.accept_hooks,
+            "--no-restore-cwd" => c.no_restore_cwd,
+            _ => false,
+        });
+        top || nested
+    };
+    const REFUSED_FLAGS: &[&str] = &[
+        "--safe-mode",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--dev",
+        "--native",
+        "--cpu-profile",
+        "--usage-file",
+        "--pass-session-id",
+        "--checkpoints",
+        "--accept-hooks",
+        "--no-restore-cwd",
+    ];
+    REFUSED_FLAGS.iter().copied().find(|flag| present(flag))
+}
+
+/// Merged chat-session flags from the top-level surface and the
+/// `chat` subcommand surface (the chat value wins when set). All
+/// resolution/validation happens once in [`validate_chat_flags`]
+/// before any profile database is opened.
+#[derive(Debug, Default)]
+struct RawChatFlags {
+    model: Option<String>,
+    provider: Option<String>,
+    reasoning: Option<String>,
+    toolsets: Option<String>,
+    skills: Vec<String>,
+    yolo: bool,
+    resume: Option<String>,
+    continue_last: Option<Option<String>>,
+    in_dir: Option<String>,
+    tui: bool,
+    cli_flag: bool,
+    max_turns: Option<u64>,
+    query: Option<String>,
+}
+
+impl RawChatFlags {
+    fn from_cli(cli: &Cli) -> Self {
+        Self {
+            model: cli.model.clone(),
+            provider: cli.provider.clone(),
+            reasoning: cli.reasoning.clone(),
+            toolsets: cli.toolsets.clone(),
+            skills: cli.skills.clone(),
+            yolo: cli.yolo,
+            resume: cli.resume.clone(),
+            continue_last: cli.continue_last.clone(),
+            in_dir: cli.in_dir.clone(),
+            tui: cli.tui,
+            cli_flag: cli.cli_flag,
+            max_turns: cli.max_turns,
+            query: cli.query.clone(),
+        }
+    }
+
+    fn merge_chat(&mut self, chat: &ChatArgs) {
+        if chat.model.is_some() {
+            self.model = chat.model.clone();
+        }
+        if chat.provider.is_some() {
+            self.provider = chat.provider.clone();
+        }
+        if chat.reasoning.is_some() {
+            self.reasoning = chat.reasoning.clone();
+        }
+        if chat.toolsets.is_some() {
+            self.toolsets = chat.toolsets.clone();
+        }
+        self.skills.extend(chat.skills.iter().cloned());
+        self.yolo |= chat.yolo;
+        if chat.resume.is_some() {
+            self.resume = chat.resume.clone();
+        }
+        if chat.continue_last.is_some() {
+            self.continue_last = chat.continue_last.clone();
+        }
+        if chat.in_dir.is_some() {
+            self.in_dir = chat.in_dir.clone();
+        }
+        self.tui |= chat.tui;
+        self.cli_flag |= chat.cli_flag;
+        if chat.max_turns.is_some() {
+            self.max_turns = chat.max_turns;
+        }
+        if chat.query.is_some() {
+            self.query = chat.query.clone();
+        }
+    }
+
+    /// First session flag set on the top-level surface, for the
+    /// honest refusal when a non-chat subcommand would otherwise
+    /// silently ignore it.
+    fn first_top_level_flag(cli: &Cli) -> Option<&'static str> {
+        if cli.model.is_some() {
+            return Some("--model");
+        }
+        if cli.provider.is_some() {
+            return Some("--provider");
+        }
+        if cli.reasoning.is_some() {
+            return Some("--reasoning");
+        }
+        if cli.toolsets.is_some() {
+            return Some("--toolsets");
+        }
+        if !cli.skills.is_empty() {
+            return Some("--skills");
+        }
+        if cli.yolo {
+            return Some("--yolo");
+        }
+        if cli.resume.is_some() {
+            return Some("--resume");
+        }
+        if cli.continue_last.is_some() {
+            return Some("--continue");
+        }
+        if cli.in_dir.is_some() {
+            return Some("--in");
+        }
+        if cli.max_turns.is_some() {
+            return Some("--max-turns");
+        }
+        if cli.query.is_some() {
+            return Some("--query");
+        }
+        if cli.cli_flag {
+            return Some("--cli");
+        }
+        None
+    }
+}
+
+/// Canonical provider slug for `--provider` (clap passes the raw
+/// word; `claude`/`codex` fold to their wire names). Unknown
+/// providers are an honest error naming the value (exit 1).
+fn canonical_provider(raw: &str) -> Result<String, (u8, String)> {
+    let word = raw.trim().to_lowercase();
+    match word.as_str() {
+        "openai" => Ok("openai".to_owned()),
+        "anthropic" | "claude" => Ok("anthropic".to_owned()),
+        "openai-codex" | "codex" => Ok("openai-codex".to_owned()),
+        "auto" => Ok("auto".to_owned()),
+        _ => Err((
+            1,
+            format!(
+                "--provider '{raw}' is not available in this build \
+                 (supported: openai, anthropic, openai-codex, auto). Nothing was changed."
+            ),
+        )),
+    }
+}
+
+/// Effective model string after `--model`/`--provider` folding:
+/// mirrors `config_model_at` (a non-OpenAI provider prefixes an
+/// unqualified model; `openai`/`auto` never do).
+fn folded_model(base: &str, model: Option<&str>, provider: Option<&str>) -> String {
+    let effective = model.unwrap_or(base);
+    match provider {
+        Some(provider)
+            if provider != "auto" && provider != "openai" && !effective.contains('/') =>
+        {
+            format!("{provider}/{effective}")
+        }
+        _ => effective.to_owned(),
+    }
+}
+
+/// Skills roots for a resolved profile (profile, effective root,
+/// Python home when diverted) — the same roots the chat context
+/// scans, computed without creating or opening anything.
+fn skills_roots_for_paths(paths: &EffectivePaths) -> Vec<PathBuf> {
+    let mut roots = vec![paths.profile_home.join("skills"), paths.root.join("skills")];
+    if let Some(python_root) = &paths.python_root {
+        roots.push(python_root.join("skills"));
+    }
+    roots.dedup();
+    roots
+}
+
+/// Load preloaded skill bodies by name (unknown skill = honest
+/// error naming it). Names are flattened (comma-separated allowed)
+/// and deduped preserving order; bodies cap like the cron gate.
+fn load_preloaded_skill_bodies(
+    roots: &[PathBuf],
+    names: &[String],
+) -> Result<Vec<(String, String)>, (u8, String)> {
+    let mut bodies: Vec<(String, String)> = Vec::new();
+    for name in flatten_skill_args(names) {
+        if bodies.iter().any(|(existing, _)| *existing == name) {
+            continue;
+        }
+        let path = hermes_tools::skill_file_for(roots, &name).ok_or_else(|| {
+            (
+                1,
+                format!(
+                    "unknown skill '{name}' (not found in the configured skills directories). Nothing was changed."
+                ),
+            )
+        })?;
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            (
+                1,
+                format!(
+                    "cannot read skill '{name}' ({}): {e}. Nothing was changed.",
+                    path.display()
+                ),
+            )
+        })?;
+        let body = if text.chars().count() > MAX_CRON_SKILL_CHARS {
+            let head: String = text.chars().take(MAX_CRON_SKILL_CHARS).collect();
+            format!("{head}\n…(truncated)")
+        } else {
+            text
+        };
+        bodies.push((name, body));
+    }
+    Ok(bodies)
+}
+
+/// One stored session row for resume resolution.
+struct ResumeRow {
+    id: String,
+    title: String,
+    display_name: String,
+    started_at: f64,
+    cwd: String,
+}
+
+/// Resume request decoded from `--resume`/`-c`.
+enum ResumeRequest {
+    Latest,
+    ByName(String),
+}
+
+fn resume_request(
+    resume: &Option<String>,
+    continue_last: &Option<Option<String>>,
+) -> Option<ResumeRequest> {
+    if let Some(value) = resume {
+        return Some(if value.trim().eq_ignore_ascii_case("latest") {
+            ResumeRequest::Latest
+        } else {
+            ResumeRequest::ByName(value.clone())
+        });
+    }
+    match continue_last {
+        Some(None) => Some(ResumeRequest::Latest),
+        Some(Some(name)) => Some(if name.trim().eq_ignore_ascii_case("latest") {
+            ResumeRequest::Latest
+        } else {
+            ResumeRequest::ByName(name.clone())
+        }),
+        None => None,
+    }
+}
+
+/// Resolve a resume request against the profile's own read-only
+/// session store: exact id first, then title/display-name
+/// (latest match wins), or the most recent session (`latest`),
+/// optionally scoped to `--in`'s workspace by recorded cwd.
+/// Unknown requests are honest errors naming the request.
+fn resolve_resume_session(
+    db_path: &Path,
+    request: &ResumeRequest,
+    in_dir: Option<&Path>,
+) -> Result<String, String> {
+    let label = match request {
+        ResumeRequest::Latest => "latest".to_owned(),
+        ResumeRequest::ByName(name) => name.clone(),
+    };
+    if !db_path.is_file() {
+        return Err(format!(
+            "cannot resume '{label}': no sessions exist yet ({} not found). Nothing was changed.",
+            db_path.display()
+        ));
+    }
+    let store = hermes_store::ReadOnlyStore::open_read_only(db_path).map_err(|e| {
+        format!(
+            "cannot open session store {}: {e}. Nothing was changed.",
+            db_path.display()
+        )
+    })?;
+    let rows: Vec<ResumeRow> = store
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, COALESCE(title, ''), COALESCE(display_name, ''), \
+                        COALESCE(started_at, 0.0), COALESCE(cwd, '') FROM sessions",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok(ResumeRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    display_name: row.get(2)?,
+                    started_at: row.get(3)?,
+                    cwd: row.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .map_err(|e| format!("cannot list sessions: {e}. Nothing was changed."))?;
+    let latest_of = |rows: &[&ResumeRow]| -> Option<String> {
+        rows.iter()
+            .max_by(|a, b| {
+                a.started_at
+                    .partial_cmp(&b.started_at)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|row| row.id.clone())
+    };
+    match request {
+        ResumeRequest::Latest => {
+            let scoped: Vec<&ResumeRow> = match in_dir {
+                Some(dir) => rows
+                    .iter()
+                    .filter(|row| {
+                        let recorded = row.cwd.trim();
+                        !recorded.is_empty()
+                            && (recorded == dir.to_string_lossy()
+                                || Path::new(recorded).canonicalize().is_ok_and(|c| c == dir))
+                    })
+                    .collect(),
+                None => rows.iter().collect(),
+            };
+            match latest_of(&scoped) {
+                Some(id) => Ok(id),
+                None => Err(match in_dir {
+                    Some(dir) => format!(
+                        "cannot resume 'latest': no session was recorded in workspace {}. Nothing was changed.",
+                        dir.display()
+                    ),
+                    None => "cannot resume 'latest': no sessions exist yet. Nothing was changed."
+                        .to_owned(),
+                }),
+            }
+        }
+        ResumeRequest::ByName(name) => {
+            let needle = name.trim();
+            if let Some(row) = rows.iter().find(|row| row.id == needle) {
+                return Ok(row.id.clone());
+            }
+            let matches: Vec<&ResumeRow> = rows
+                .iter()
+                .filter(|row| {
+                    row.title.trim().eq_ignore_ascii_case(needle)
+                        || row.display_name.trim().eq_ignore_ascii_case(needle)
+                })
+                .collect();
+            latest_of(&matches).ok_or_else(|| {
+                format!(
+                    "no such session: {name} (no session id or title matches). Nothing was changed."
+                )
+            })
+        }
+    }
+}
+
+/// Everything validation resolved before any database is opened.
+#[derive(Debug, Default)]
+struct ResolvedChatFlags {
+    session_id: Option<String>,
+    skill_bodies: Vec<(String, String)>,
+    toolsets: Option<Vec<String>>,
+    provider: Option<String>,
+    model_override: Option<String>,
+    in_dir: Option<PathBuf>,
+}
+
+/// Chat-session overrides threaded into the turn runner (the
+/// registry filter and skill preload live here, not on
+/// `ChatContext`, whose clones in the TUI/cron paths must stay
+/// field-for-field compatible).
+#[derive(Debug, Clone, Default)]
+struct ChatOverrides {
+    provider: Option<String>,
+    toolsets: Option<Vec<String>>,
+    skill_bodies: Vec<(String, String)>,
+}
+
+impl ResolvedChatFlags {
+    fn overrides(&self) -> ChatOverrides {
+        ChatOverrides {
+            provider: self.provider.clone(),
+            toolsets: self.toolsets.clone(),
+            skill_bodies: self.skill_bodies.clone(),
+        }
+    }
+}
+
+/// Validate and resolve the merged chat flags against the
+/// selected profile — provider supported, toolsets known, skills
+/// loadable, resume target exists, `--in` a real directory,
+/// `--max-turns` positive. Pure reads only (read-only store for
+/// resume): an `Err((exit, line))` here has changed nothing.
+fn validate_chat_flags(
+    raw: &RawChatFlags,
+    profile: &str,
+) -> Result<ResolvedChatFlags, (u8, String)> {
+    let provider = match raw.provider.as_deref() {
+        Some(value) => Some(canonical_provider(value)?),
+        None => None,
+    };
+    if raw.max_turns == Some(0) {
+        return Err((
+            1,
+            "--max-turns 0 is not valid: must be a positive integer. Nothing was changed."
+                .to_owned(),
+        ));
+    }
+    let toolsets = match raw.toolsets.as_deref() {
+        Some(value) => {
+            let mut names: Vec<String> = Vec::new();
+            for part in value.split(',') {
+                let name = part.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                if !legacy_tools::is_known_toolset(name) {
+                    return Err((2, format!("Unknown toolset: {name}. Nothing was changed.")));
+                }
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            Some(names)
+        }
+        None => None,
+    };
+    let in_dir = match raw.in_dir.as_deref() {
+        Some(dir) => {
+            let canonical = std::fs::canonicalize(dir).map_err(|e| {
+                (
+                    1,
+                    format!("--in '{dir}': cannot change into it ({e}). Nothing was changed."),
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err((
+                    1,
+                    format!("--in '{dir}': not a directory. Nothing was changed."),
+                ));
+            }
+            Some(canonical)
+        }
+        None => None,
+    };
+    let needs_paths = !raw.skills.is_empty()
+        || resume_request(&raw.resume, &raw.continue_last).is_some()
+        || (raw.model.is_none() && provider.is_some());
+    let mut resolved = ResolvedChatFlags {
+        toolsets,
+        provider: provider.clone(),
+        in_dir: in_dir.clone(),
+        model_override: match (&raw.model, &provider) {
+            (Some(model), Some(provider)) => Some(folded_model("", Some(model), Some(provider))),
+            (Some(model), None) => Some(model.clone()),
+            (None, _) => None,
+        },
+        ..ResolvedChatFlags::default()
+    };
+    if needs_paths {
+        let resolver = HomeResolver::<ProcessEnv>::process();
+        let paths = effective_profile_paths(&resolver, profile).map_err(|e| (1, e))?;
+        if !raw.skills.is_empty() {
+            let roots = skills_roots_for_paths(&paths);
+            resolved.skill_bodies = load_preloaded_skill_bodies(&roots, &raw.skills)?;
+        }
+        if let Some(request) = resume_request(&raw.resume, &raw.continue_last) {
+            resolved.session_id = Some(
+                resolve_resume_session(&paths.state_db, &request, in_dir.as_deref())
+                    .map_err(|e| (1, e))?,
+            );
+        }
+        if raw.model.is_none() && provider.is_some() {
+            let base = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref());
+            resolved.model_override = Some(folded_model(&base, None, provider.as_deref()));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Apply resolved chat overrides onto a built context (model,
+/// reasoning, max-turns, yolo, session — the fields the turn
+/// paths already read).
+fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &ResolvedChatFlags) {
+    if let Some(model) = &resolved.model_override {
+        ctx.model = model.clone();
+    }
+    if let Some(reasoning) = &raw.reasoning {
+        ctx.reasoning_effort = Some(reasoning.clone());
+    }
+    if let Some(max_turns) = raw.max_turns {
+        ctx.max_turns = Some(max_turns as usize);
+    }
+    if raw.yolo {
+        ctx.approvals.set_yolo(true);
+    }
+    if let Some(session_id) = &resolved.session_id {
+        ctx.session_id = session_id.clone();
+    }
+}
+
+/// Toolset name for one chat-registry tool (legacy mapping first,
+/// then the CLI-only tools the legacy table does not name).
+fn chat_toolset_for_tool(name: &str) -> Option<&'static str> {
+    legacy_tools::toolset_for_tool(name).or(match name {
+        "skill_view" | "skills_list" | "skill_manage" => Some("skills"),
+        "memory" => Some("memory"),
+        "cronjob_manage" => Some("cronjob"),
+        "session_search" => Some("session_search"),
+        "todo_list" => Some("todo"),
+        "delegate_task" => Some("delegation"),
+        "execute_code" => Some("code_execution"),
+        _ => None,
+    })
+}
+
+/// Dispatch-level toolset filter: tools outside the selected
+/// toolsets are neither listed nor executed (a model cannot call
+/// its way around `--toolsets` by hallucinating a name).
+struct ToolsetFilterRegistry {
+    inner: Arc<dyn hermes_contracts::ToolRegistry>,
+    allowed: std::collections::BTreeSet<String>,
+}
+
+#[async_trait::async_trait]
+impl hermes_contracts::ToolRegistry for ToolsetFilterRegistry {
+    fn register(&self, spec: hermes_contracts::ToolSpec) -> hermes_contracts::ContractsResult<()> {
+        self.inner.register(spec)
+    }
+
+    fn list(&self) -> Vec<hermes_contracts::ToolSpec> {
+        self.inner
+            .list()
+            .into_iter()
+            .filter(|spec| self.allowed.contains(&spec.name))
+            .collect()
+    }
+
+    fn describe(&self, name: &str) -> Option<hermes_contracts::ToolSpec> {
+        self.allowed
+            .contains(name)
+            .then(|| self.inner.describe(name))
+            .flatten()
+    }
+
+    async fn dispatch(
+        &self,
+        call: hermes_contracts::ToolCall,
+    ) -> hermes_contracts::ContractsResult<serde_json::Value> {
+        if !self.allowed.contains(&call.name) {
+            let message = format!(
+                "tool '{}' is not enabled in this run (restricted by --toolsets)",
+                call.name
+            );
+            return Ok(serde_json::json!({
+                "error": message,
+                "content": message,
+                "is_error": true,
+            }));
+        }
+        self.inner.dispatch(call).await
+    }
+}
+
+/// Wrap a registry so only tools in the selected toolsets pass.
+fn wrap_toolset_filter(
+    inner: Arc<dyn hermes_contracts::ToolRegistry>,
+    selected: &[String],
+) -> Arc<dyn hermes_contracts::ToolRegistry> {
+    let allowed: std::collections::BTreeSet<String> = inner
+        .list()
+        .iter()
+        .map(|spec| spec.name.clone())
+        .filter(|name| {
+            chat_toolset_for_tool(name)
+                .is_some_and(|toolset| selected.iter().any(|sel| sel == toolset))
+        })
+        .collect();
+    Arc::new(ToolsetFilterRegistry { inner, allowed })
+}
+
+/// Chat transport with an explicit provider override (mirrors
+/// `make_transport`'s key/base resolution through the shared
+/// judge helpers, with the wire chosen from the override instead
+/// of `model.provider` config). No override keeps `make_transport`.
+fn chat_transport_for(
+    ctx: &ChatContext,
+    provider_override: Option<&str>,
+) -> Result<Arc<dyn Transport>, String> {
+    let Some(provider) = provider_override else {
+        return make_transport(&ctx.model, &ctx.profile_home);
+    };
+    let wire = chat_wire_for(Some(provider), &ctx.model)?;
+    let model = &ctx.model;
+    let home = &ctx.profile_home;
+    let key = match wire {
+        JudgeWire::OpenAi => resolve_judge_key(wire, "", home).ok_or_else(|| {
+            format!(
+                "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
+                 in {} or your shell environment to chat with model {model}",
+                home.join(".env").display()
+            )
+        })?,
+        JudgeWire::Anthropic => resolve_judge_key(wire, "", home).ok_or_else(|| {
+            format!(
+                "no Anthropic API key configured: set ANTHROPIC_API_KEY \
+                 (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
+                 or your shell environment to chat with model {model}",
+                home.join(".env").display()
+            )
+        })?,
+        JudgeWire::Codex => codex_oauth_key(home).ok_or_else(|| {
+            format!(
+                "no Codex OAuth token configured: sign in so {} holds \
+                 providers.openai-codex tokens to chat with model {model}",
+                home.join("auth.json").display()
+            )
+        })?,
+    };
+    let aux_base = match wire {
+        JudgeWire::Anthropic => config_base_url_at(home).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let base_url = resolve_judge_base(wire, &aux_base, home);
+    Ok(make_judge_transport(wire, base_url, key, model, home))
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "hermes-agent",
@@ -125,11 +853,18 @@ struct Cli {
     )]
     profile: Option<String>,
     /// Single-turn mode without a subcommand (implies `chat`).
+    /// The value is optional: bare `--oneshot` takes the following
+    /// positional words as the prompt (upstream `-z/--oneshot` is a
+    /// bool that pairs with a query; this build keeps the value form
+    /// and accepts the bare form too).
     #[arg(
+        short = 'z',
         long = "oneshot",
         alias = "message",
         value_name = "PROMPT",
-        help = "Run a single chat turn with PROMPT and exit (alias: --message)"
+        num_args = 0..=1,
+        default_missing_value = "",
+        help = "Run a single chat turn with PROMPT and exit (alias: --message; bare --oneshot takes the following prompt words)"
     )]
     oneshot: Option<String>,
     /// Query to run (same as --query). Legacy `hermes-agent` runner
@@ -146,8 +881,10 @@ struct Cli {
         help = "natural-language query to run"
     )]
     query: Option<String>,
-    /// Model id, provider/model form (legacy runner, `legacy_cli.py:39`).
+    /// Model id, provider/model form (legacy runner, `legacy_cli.py:39`;
+    /// upstream top-level/chat `-m/--model`).
     #[arg(
+        short = 'm',
         long = "model",
         value_name = "MODEL",
         help = "model id (provider/model)"
@@ -169,15 +906,16 @@ struct Cli {
         help = "model API base URL"
     )]
     base_url: Option<String>,
-    /// Maximum API call iterations (legacy runner, `legacy_cli.py:42-43`).
+    /// Maximum API call iterations (legacy runner, `legacy_cli.py:42-43`;
+    /// upstream chat `--max-turns`). Unset keeps the legacy default of
+    /// 10 on the legacy path and `agent.max_turns` on the chat path.
     #[arg(
         long = "max-turns",
         alias = "max_turns",
         value_name = "MAX_TURNS",
-        default_value_t = 10,
-        help = "maximum API call iterations (default: 10)"
+        help = "maximum API call iterations per turn (legacy default: 10; chat default: agent.max_turns)"
     )]
-    max_turns: u64,
+    max_turns: Option<u64>,
     /// Comma-separated toolsets to enable (legacy runner, `legacy_cli.py:44-45`).
     #[arg(
         long = "enabled-toolsets",
@@ -227,6 +965,158 @@ struct Cli {
         help = "characters shown in tool-call log previews (default: 20)"
     )]
     log_prefix_chars: usize,
+    /// Inference provider override for this invocation (upstream
+    /// top-level/chat `--provider`); pairs with `--model` on the
+    /// chat path. Supported: openai, anthropic, openai-codex, auto.
+    #[arg(
+        long = "provider",
+        value_name = "SLUG",
+        help = "provider override for this run (openai, anthropic, openai-codex, auto)"
+    )]
+    provider: Option<String>,
+    /// Reasoning effort override for this run (upstream `--reasoning`).
+    #[arg(
+        long = "reasoning",
+        value_name = "LEVEL",
+        value_parser = parse_reasoning_level,
+        help = "reasoning effort for this run (none, minimal, low, medium, high, xhigh, max, ultra)"
+    )]
+    reasoning: Option<String>,
+    /// Comma-separated toolsets to enable for this invocation
+    /// (upstream `-t/--toolsets`).
+    #[arg(
+        short = 't',
+        long = "toolsets",
+        value_name = "TOOLSETS",
+        help = "comma-separated toolsets to enable for this run"
+    )]
+    toolsets: Option<String>,
+    /// Skill(s) to preload for the session (upstream `-s/--skills`,
+    /// repeatable or comma-separated).
+    #[arg(
+        short = 's',
+        long = "skills",
+        value_name = "NAME",
+        help = "skill to preload this session (repeatable, comma-separated allowed)"
+    )]
+    skills: Vec<String>,
+    /// Bypass dangerous-command approval prompts from boot
+    /// (upstream `--yolo`; same bit as the TUI `/yolo` toggle).
+    #[arg(
+        long = "yolo",
+        help = "bypass all dangerous command approval prompts (use at your own risk)"
+    )]
+    yolo: bool,
+    /// Resume a session by id or title, or `latest` (upstream `-r/--resume`).
+    #[arg(
+        short = 'r',
+        long = "resume",
+        value_name = "SESSION",
+        help = "resume a session by id or title, or 'latest' for the most recent (same as -c with no name)"
+    )]
+    resume: Option<String>,
+    /// Resume the most recent session, or one by name (upstream `-c/--continue`).
+    #[arg(
+        short = 'c',
+        long = "continue",
+        value_name = "SESSION_NAME",
+        num_args = 0..=1,
+        help = "resume a session by name, or the most recent session if no name is given"
+    )]
+    continue_last: Option<Option<String>>,
+    /// Change into DIR before starting or resuming (upstream `--in`).
+    #[arg(
+        long = "in",
+        value_name = "DIR",
+        help = "change into DIR before starting or resuming (scopes 'latest' resume to DIR's workspace)"
+    )]
+    in_dir: Option<String>,
+    /// Launch the TUI instead of the classic REPL (upstream `--tui`).
+    #[arg(
+        long = "tui",
+        help = "launch the modern TUI instead of the classic REPL"
+    )]
+    tui: bool,
+    /// Force the classic REPL (upstream `--cli`); this build's
+    /// default chat surface, refused only with the `tui` subcommand.
+    #[arg(
+        long = "cli",
+        help = "force the classic REPL (the default chat surface in this build)"
+    )]
+    cli_flag: bool,
+    /// Refused-flag family (defined so the refusal names the flag
+    /// with exit 1 instead of clap's unknown-flag exit 2; see
+    /// [`refused_flag_reason`]). Accepting and ignoring them is
+    /// forbidden: each is checked in `main` before any work.
+    #[arg(
+        long = "dev",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    dev: bool,
+    #[arg(
+        long = "native",
+        alias = "tui-native",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    native: bool,
+    #[arg(
+        long = "ignore-user-config",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    ignore_user_config: bool,
+    #[arg(
+        long = "ignore-rules",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    ignore_rules: bool,
+    #[arg(
+        long = "safe-mode",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    safe_mode: bool,
+    #[arg(
+        long = "cpu-profile",
+        value_name = "PATH",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    cpu_profile: Option<String>,
+    #[arg(
+        long = "usage-file",
+        value_name = "PATH",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    usage_file: Option<String>,
+    #[arg(
+        long = "pass-session-id",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    pass_session_id: bool,
+    #[arg(
+        long = "checkpoints",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    checkpoints: bool,
+    #[arg(
+        long = "accept-hooks",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    accept_hooks: bool,
+    #[arg(
+        long = "no-restore-cwd",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    no_restore_cwd: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -235,11 +1125,16 @@ struct Cli {
 enum Command {
     /// Interactive chat REPL (the default subcommand)
     Chat(ChatArgs),
-    /// Gateway daemon (gateway HTTP API + dashboard on PORT_GATEWAY/PORT_DASHBOARD)
-    Gateway,
+    /// Gateway daemon (bare/`run` serves gateway HTTP API + dashboard
+    /// on PORT_GATEWAY/PORT_DASHBOARD; sub-verbs manage the daemon)
+    Gateway(GatewayArgs),
     /// Dashboard web server (Python `hermes dashboard` parity: serves
-    /// the dashboard on PORT_DASHBOARD and prints its URL)
-    Dashboard,
+    /// the dashboard on PORT_DASHBOARD and prints its URL; in this
+    /// build the dashboard shares the gateway daemon process)
+    Dashboard(DashboardArgs),
+    /// Backend server (headless alias of `dashboard`: same daemon,
+    /// never opens a browser)
+    Serve(DashboardArgs),
     /// TUI gateway websocket server (PORT_TUI_WS)
     TuiGateway,
     /// Full-screen terminal chat TUI
@@ -252,7 +1147,7 @@ enum Command {
     /// publishes into the live profile after confirmation)
     Import(ImportArgs),
     /// Print resolved Hermes home paths for the selected profile
-    Doctor,
+    Doctor(DoctorArgs),
     /// Model selection (`hermes model [<name>]`)
     Model(ModelArgs),
     /// First-run setup summary, or `setup model <name>` to save one
@@ -264,6 +1159,237 @@ enum Command {
     /// `update` after a successful binary replace; not a user command)
     #[command(hide = true)]
     RestartServices(RestartServicesArgs),
+    /// Catch-all for unknown top-level commands (including plugin
+    /// dynamic commands this build does not load): `main` answers
+    /// with one honest line and exit 1 instead of clap usage spam.
+    /// Bare multi-word legacy prompts that land here are routed
+    /// back to the legacy runner (see
+    /// [`unknown_tokens_are_unavailable`]).
+    #[command(external_subcommand, hide = true)]
+    Unknown(Vec<String>),
+}
+
+/// Upstream top-level commands (`hermes_cli/main.py` subcommand
+/// sets) this Rust build does not implement as subcommands. A
+/// leading token naming one of these is an attempted command, not
+/// a legacy prompt, so the catch-all refuses it honestly instead
+/// of sending the words to the model as a query.
+const UNIMPLEMENTED_TOP_LEVEL_COMMANDS: &[&str] = &[
+    "approvals",
+    "auth",
+    "backup",
+    "bundles",
+    "checkpoints",
+    "claw",
+    "cloud",
+    "codex-runtime",
+    "completion",
+    "config",
+    "debug",
+    "desktop",
+    "dump",
+    "gui",
+    "insights",
+    "login",
+    "logout",
+    "logs",
+    "mcp",
+    "memory",
+    "pairing",
+    "peer",
+    "plugins",
+    "profile",
+    "security",
+    "sessions",
+    "skills",
+    "status",
+    "tools",
+    "uninstall",
+    "usage",
+    "webapp",
+    "webhook",
+    "whatsapp",
+    "whatsapp-cloud",
+];
+
+/// Whether an unknown leading word is an attempted (unavailable)
+/// command rather than a legacy bare prompt. Legacy flags
+/// (`-q`/`--oneshot`/`--list-tools`/…) mean prompt intent and
+/// always route legacy. Otherwise a known upstream command name,
+/// or a single bare word, reads as a command attempt; a
+/// multi-word sentence stays a legacy prompt (one-word prompts
+/// still work via `-q`/`--query`/`--oneshot`).
+fn unknown_head_is_unavailable(
+    head: &str,
+    positional_count: usize,
+    legacy_flags_present: bool,
+) -> bool {
+    if legacy_flags_present || positional_count == 0 {
+        return false;
+    }
+    let head = head.trim().to_lowercase();
+    positional_count == 1
+        || UNIMPLEMENTED_TOP_LEVEL_COMMANDS
+            .iter()
+            .any(|name| *name == head)
+}
+
+/// Tokens captured by the external-subcommand catch-all: see
+/// [`unknown_head_is_unavailable`].
+fn unknown_tokens_are_unavailable(tokens: &[String], legacy_flags_present: bool) -> bool {
+    tokens
+        .first()
+        .is_some_and(|head| unknown_head_is_unavailable(head, tokens.len(), legacy_flags_present))
+}
+
+/// The one honest line for an unknown top-level command.
+fn unknown_command_notice(head: &str) -> String {
+    format!(
+        "{head} is not available in this build: this command is not implemented in the Rust build yet (run `hermes-agent --help` for available commands). Nothing was changed."
+    )
+}
+
+/// Implemented top-level subcommand names (clap spellings).
+const KNOWN_TOP_LEVEL_COMMANDS: &[&str] = &[
+    "chat",
+    "gateway",
+    "dashboard",
+    "serve",
+    "tui-gateway",
+    "tui",
+    "acp",
+    "cron",
+    "import",
+    "doctor",
+    "model",
+    "setup",
+    "update",
+    "restart-services",
+];
+
+/// Top-level value flags whose presence means legacy prompt
+/// intent (the `-p`/`--profile` pair is excluded: selecting a
+/// profile says nothing about prompt vs command intent).
+const LEGACY_PROMPT_VALUE_FLAGS: &[&str] = &[
+    "--oneshot",
+    "--message",
+    "-z",
+    "-q",
+    "--query",
+    "--model",
+    "-m",
+    "--provider",
+    "--reasoning",
+    "--toolsets",
+    "-t",
+    "--skills",
+    "-s",
+    "--resume",
+    "-r",
+    "--in",
+    "--api-key",
+    "--api_key",
+    "--base-url",
+    "--base_url",
+    "--max-turns",
+    "--max_turns",
+    "--enabled-toolsets",
+    "--enabled_toolsets",
+    "--disabled-toolsets",
+    "--disabled_toolsets",
+    "--log-prefix-chars",
+    "--log_prefix_chars",
+    "--cpu-profile",
+    "--usage-file",
+];
+
+/// Top-level boolean legacy flags (prompt intent).
+const LEGACY_PROMPT_BOOL_FLAGS: &[&str] = &[
+    "--list-tools",
+    "--list_tools",
+    "--save-trajectories",
+    "--save_trajectories",
+    "--save-sample",
+    "--save_sample",
+    "--verbose",
+    "--yolo",
+    "--tui",
+    "--cli",
+    "--dev",
+    "--native",
+    "--tui-native",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--safe-mode",
+    "--pass-session-id",
+    "--checkpoints",
+    "--accept-hooks",
+    "--no-restore-cwd",
+];
+
+/// Pre-scan raw argv for an unknown-command attempt and return
+/// its head word when it should be refused honestly. Needed
+/// alongside the clap external subcommand because the variadic
+/// `prompt` positional wins over `external_subcommand` for bare
+/// words in clap, so command attempts would otherwise be sent to
+/// the model as legacy prompts. `--help` anywhere, `--`, unknown
+/// flags, and known subcommands defer to clap untouched.
+fn prescan_unknown_command(raw: &[String]) -> Option<String> {
+    let mut head: Option<String> = None;
+    let mut positional_count = 0usize;
+    let mut legacy_flags = false;
+    let mut i = 0;
+    while i < raw.len() {
+        let token = &raw[i];
+        if token == "--" || token == "-h" || token == "--help" {
+            return None;
+        }
+        let flag = token.split('=').next().unwrap_or(token.as_str());
+        if LEGACY_PROMPT_BOOL_FLAGS.contains(&flag) {
+            legacy_flags = true;
+            i += 1;
+            continue;
+        }
+        if flag == "-p" || flag == "--profile" {
+            i += if token.contains('=') { 1 } else { 2 };
+            continue;
+        }
+        if flag == "-c" || flag == "--continue" {
+            // Optional value: consume the next token only when it is
+            // a plain word (a following flag or the subcommand word
+            // must stay visible to the scan).
+            let next_is_value = !token.contains('=')
+                && raw
+                    .get(i + 1)
+                    .is_some_and(|next| !(next.starts_with('-') && next.len() > 1));
+            i += if next_is_value { 2 } else { 1 };
+            continue;
+        }
+        if LEGACY_PROMPT_VALUE_FLAGS.contains(&flag) {
+            legacy_flags = true;
+            i += if token.contains('=') { 1 } else { 2 };
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            // Attached short profile (`-pcoder`) or an unknown
+            // flag: let clap answer for both.
+            if !token.starts_with("--") && token.strip_prefix("-p").is_some_and(|v| !v.is_empty()) {
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        positional_count += 1;
+        if head.is_none() {
+            head = Some(token.clone());
+        }
+        i += 1;
+    }
+    let head = head?;
+    if KNOWN_TOP_LEVEL_COMMANDS.contains(&head.to_lowercase().as_str()) {
+        return None;
+    }
+    unknown_head_is_unavailable(&head, positional_count, legacy_flags).then_some(head)
 }
 
 #[derive(Args, Debug)]
@@ -275,10 +1401,32 @@ struct ImportArgs {
     /// after a confirmation prompt); without it the backup is
     /// only staged under `<profile>/backups/restored-*/`
     #[arg(
+        short = 'f',
         long = "force",
         help = "publish the staged backup into the live profile"
     )]
     force: bool,
+    /// Keep this host's own config.yaml/.env/auth.json instead of
+    /// the backup's copies at publish time (upstream `--keep-host`).
+    #[arg(
+        long = "keep-host",
+        help = "keep this host's config.yaml, .env, and auth.json instead of the backup's copies (applies at publish)"
+    )]
+    keep_host: bool,
+    /// With `--keep-host`: switch every messaging bot in the backup
+    /// off at publish (upstream `--messaging-off`).
+    #[arg(
+        long = "messaging-off",
+        help = "with --keep-host: switch the backup's messaging bots off at publish"
+    )]
+    messaging_off: bool,
+    /// With `--keep-host`: pause every scheduled job the backup
+    /// brings at publish (upstream `--routines-paused`).
+    #[arg(
+        long = "routines-paused",
+        help = "with --keep-host: pause every cron job the backup brings at publish"
+    )]
+    routines_paused: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -299,6 +1447,32 @@ struct UpdateArgs {
         help = "dashboard-spawned background update"
     )]
     background: bool,
+    /// Update against a named branch instead of checkpoint tags
+    /// (upstream `--branch`); refused in this build, which targets
+    /// checkpoint tags only.
+    #[arg(
+        long = "branch",
+        value_name = "NAME",
+        help = "update against NAME (not available in this build: refused)"
+    )]
+    branch: Option<String>,
+    /// Release channel override (upstream `--channel`); refused in
+    /// this build (no channel surface in the updater).
+    #[arg(
+        long = "channel",
+        value_name = "NAME",
+        help = "update channel (not available in this build: refused)"
+    )]
+    channel: Option<String>,
+    /// Accept migration prompts without asking (upstream `--yes`);
+    /// refused in this build (the updater never prompts, so there
+    /// is nothing for it to accept).
+    #[arg(
+        short = 'y',
+        long = "yes",
+        help = "accept prompts without asking (not available in this build: refused)"
+    )]
+    yes: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -311,17 +1485,376 @@ struct RestartServicesArgs {
     tui_pids: Option<String>,
 }
 
+/// `hermes gateway [verb]`: bare (or `run`) serves in the
+/// foreground exactly as before. `status`/`list` report the live
+/// daemon through the profile pid record; `start`/`stop`/`restart`
+/// drive it through the same detached-spawn + pid-record machinery
+/// the updater's restarter uses. Verbs with no backend in this
+/// build are defined so `--help` is truthful and each handler
+/// refuses honestly by name (exit 1) instead of clap's exit 2.
+#[derive(Args, Debug, Default)]
+struct GatewayArgs {
+    #[command(subcommand)]
+    verb: Option<GatewayCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum GatewayCommand {
+    /// Run the gateway in the foreground (same as bare `gateway`)
+    Run,
+    /// Show gateway status for the selected profile
+    Status,
+    /// Start the gateway detached (already running is a no-op success)
+    Start,
+    /// Stop the running gateway (SIGTERM, then SIGKILL after a grace wait)
+    Stop,
+    /// Restart the gateway (stop, then start detached)
+    Restart,
+    /// List profile homes and their gateway status
+    List,
+    /// Install the gateway login service (not available in this build)
+    Install,
+    /// Uninstall the gateway login service (not available in this build)
+    Uninstall,
+    /// Attach a local client ticket (not available in this build)
+    Attach,
+    /// Mint session tickets (not available in this build)
+    Tickets,
+    /// Enroll with a relay connector (not available in this build)
+    Enroll,
+    /// Converge per-profile gateways (not available in this build)
+    Migrate,
+    /// Remove legacy service units (not available in this build)
+    #[command(name = "migrate-legacy")]
+    MigrateLegacy,
+    /// Ensure a local runtime (not available in this build)
+    Ensure,
+    /// Report the login service (not available in this build)
+    #[command(name = "service-status")]
+    ServiceStatus,
+    /// Configure messaging platforms (not available in this build)
+    Setup,
+    /// Local proxy (not available in this build)
+    Proxy,
+}
+
+/// Per-verb refusal reason for gateway verbs with no backend here.
+fn gateway_refusal_reason(verb: &GatewayCommand) -> Option<(&'static str, &'static str)> {
+    Some(match verb {
+        GatewayCommand::Install => (
+            "install",
+            "installing a systemd/launchd login service is not wired in this build (run `gateway` in the foreground instead)",
+        ),
+        GatewayCommand::Uninstall => (
+            "uninstall",
+            "removing a login service is not wired in this build (this build installs no service)",
+        ),
+        GatewayCommand::Attach => (
+            "attach",
+            "minting attach tickets for the gateway websocket is not wired in this build",
+        ),
+        GatewayCommand::Tickets => (
+            "tickets",
+            "minting single-use session tickets is not wired in this build",
+        ),
+        GatewayCommand::Enroll => (
+            "enroll",
+            "relay-connector enrollment is not wired in this build",
+        ),
+        GatewayCommand::Migrate => (
+            "migrate",
+            "gateway backend migration is not wired in this build (there is one root gateway process)",
+        ),
+        GatewayCommand::MigrateLegacy => (
+            "migrate-legacy",
+            "legacy service-unit migration is not wired in this build",
+        ),
+        GatewayCommand::Ensure => (
+            "ensure",
+            "the machine-readable ensure contract is not wired in this build (use `gateway status`)",
+        ),
+        GatewayCommand::ServiceStatus => (
+            "service-status",
+            "login-service reporting is not wired in this build (this build installs no service; use `gateway status`)",
+        ),
+        GatewayCommand::Setup => (
+            "setup",
+            "messaging-platform setup is not wired in this build",
+        ),
+        GatewayCommand::Proxy => (
+            "proxy",
+            "the local OpenAI-compatible proxy is not wired in this build",
+        ),
+        _ => return None,
+    })
+}
+
+/// `hermes dashboard` / `hermes serve` flags (upstream
+/// `_add_server_runtime_args` subset this build can honor:
+/// loopback `--host`, `--port` threaded through `PORT_DASHBOARD`,
+/// `--no-open`, `--stop`/`--status` through the shared daemon pid
+/// record). `--insecure` is refused: this build binds loopback
+/// only and never disables authentication.
+#[derive(Args, Debug, Default)]
+struct DashboardArgs {
+    /// Port to bind the dashboard listener on (0 = ephemeral)
+    #[arg(
+        long = "port",
+        value_name = "PORT",
+        help = "dashboard port (0 = auto-assign by OS)"
+    )]
+    port: Option<u16>,
+    /// Host to bind (loopback only in this build)
+    #[arg(
+        long = "host",
+        value_name = "HOST",
+        help = "bind host (loopback only in this build)"
+    )]
+    host: Option<String>,
+    /// Never auto-open a browser (this build never opens one)
+    #[arg(
+        long = "no-open",
+        help = "do not open a browser (this build never opens one)"
+    )]
+    no_open: bool,
+    /// Refused: non-loopback/auth-bypass mode does not exist here
+    #[arg(
+        long = "insecure",
+        help = "refused in this build: loopback-only binds, authentication is never disabled"
+    )]
+    insecure: bool,
+    /// Stop the running dashboard/gateway daemon and exit
+    #[arg(
+        long = "stop",
+        conflicts_with = "status",
+        help = "stop the running dashboard/gateway daemon and exit"
+    )]
+    stop: bool,
+    /// List the running dashboard/gateway daemon and exit
+    #[arg(
+        long = "status",
+        help = "report the running dashboard/gateway daemon and exit"
+    )]
+    status: bool,
+}
+
+/// `hermes doctor` flags (upstream doctor parser): `--fix` runs
+/// the repairs this build backs with real operations, `--live`
+/// probes the configured provider endpoint for real, `--ack`
+/// persists a security-advisory acknowledgement.
+#[derive(Args, Debug, Default)]
+struct DoctorArgs {
+    /// Attempt automatic repairs (directory structure + SOUL.md;
+    /// every other repair item is reported as not available)
+    #[arg(
+        long = "fix",
+        help = "repair what this build can repair (missing directories, SOUL.md template)"
+    )]
+    fix: bool,
+    /// Probe the configured provider endpoint with one bounded,
+    /// real request after the static report (makes a network call)
+    #[arg(
+        long = "live",
+        help = "probe the configured provider endpoint with one bounded real request"
+    )]
+    live: bool,
+    /// Acknowledge a security advisory by id and exit
+    #[arg(
+        long = "ack",
+        value_name = "ADVISORY_ID",
+        help = "acknowledge a security advisory by id and exit"
+    )]
+    ack: Option<String>,
+}
+
 #[derive(Args, Debug, Default)]
 struct ChatArgs {
     /// Run a single turn with this prompt and exit (no REPL).
-    /// `--message` is accepted as an alias.
+    /// `--message` is an alias; `-z` is the short form. The value
+    /// is optional: bare `--oneshot` takes the following prompt
+    /// words (or the positional prompt below) as the prompt.
     #[arg(
+        short = 'z',
         long = "oneshot",
         alias = "message",
         value_name = "PROMPT",
-        help = "Run a single turn with PROMPT and exit (alias: --message)"
+        num_args = 0..=1,
+        default_missing_value = "",
+        help = "run a single turn with PROMPT and exit (bare --oneshot takes the following prompt words)"
     )]
     oneshot: Option<String>,
+    /// Prompt words for a barely-flagged oneshot (`chat --oneshot hello world`)
+    /// or a bare single-turn query (`chat hello`).
+    #[arg(value_name = "PROMPT", num_args = 0.., help = "prompt words (single-turn query, or the bare --oneshot prompt)")]
+    prompt: Vec<String>,
+    /// Query to run once (upstream chat `-q/--query`): answers and
+    /// exits on non-TTY; on a TTY the query is submitted as the
+    /// first turn of the interactive session.
+    #[arg(
+        short = 'q',
+        long = "query",
+        value_name = "QUERY",
+        help = "query to run once (seeds the interactive session on a TTY; answers and exits otherwise)"
+    )]
+    query: Option<String>,
+    /// Model override for this run (upstream chat `-m/--model`).
+    #[arg(
+        short = 'm',
+        long = "model",
+        value_name = "MODEL",
+        help = "model override for this run (e.g. anthropic/claude-sonnet-4)"
+    )]
+    model: Option<String>,
+    /// Provider override for this run (upstream chat `--provider`).
+    #[arg(
+        long = "provider",
+        value_name = "SLUG",
+        help = "provider override for this run (openai, anthropic, openai-codex, auto)"
+    )]
+    provider: Option<String>,
+    /// Reasoning effort override for this run (upstream `--reasoning`).
+    #[arg(
+        long = "reasoning",
+        value_name = "LEVEL",
+        value_parser = parse_reasoning_level,
+        help = "reasoning effort for this run (none, minimal, low, medium, high, xhigh, max, ultra)"
+    )]
+    reasoning: Option<String>,
+    /// Comma-separated toolsets to enable (upstream `-t/--toolsets`).
+    #[arg(
+        short = 't',
+        long = "toolsets",
+        value_name = "TOOLSETS",
+        help = "comma-separated toolsets to enable for this run"
+    )]
+    toolsets: Option<String>,
+    /// Skill(s) to preload for the session (upstream `-s/--skills`).
+    #[arg(
+        short = 's',
+        long = "skills",
+        value_name = "NAME",
+        help = "skill to preload this session (repeatable, comma-separated allowed)"
+    )]
+    skills: Vec<String>,
+    /// Maximum tool-calling iterations per turn (upstream `--max-turns`).
+    #[arg(
+        long = "max-turns",
+        value_name = "MAX_TURNS",
+        help = "maximum tool-calling iterations per turn (default: agent.max_turns)"
+    )]
+    max_turns: Option<u64>,
+    /// Resume a session by id or `latest` (upstream `-r/--resume`).
+    #[arg(
+        short = 'r',
+        long = "resume",
+        value_name = "SESSION",
+        help = "resume a session by id or 'latest' for the most recent"
+    )]
+    resume: Option<String>,
+    /// Resume the most recent session, or one by name (upstream `-c/--continue`).
+    #[arg(
+        short = 'c',
+        long = "continue",
+        value_name = "SESSION_NAME",
+        num_args = 0..=1,
+        help = "resume a session by name, or the most recent session if no name is given"
+    )]
+    continue_last: Option<Option<String>>,
+    /// Bypass dangerous-command approval prompts from boot (upstream `--yolo`).
+    #[arg(
+        long = "yolo",
+        help = "bypass all dangerous command approval prompts (use at your own risk)"
+    )]
+    yolo: bool,
+    /// Change into DIR before starting or resuming (upstream `--in`).
+    #[arg(
+        long = "in",
+        value_name = "DIR",
+        help = "change into DIR before starting or resuming (scopes 'latest' resume to DIR's workspace)"
+    )]
+    in_dir: Option<String>,
+    /// Launch the TUI instead of the classic REPL (upstream `--tui`).
+    #[arg(
+        long = "tui",
+        help = "launch the modern TUI instead of the classic REPL"
+    )]
+    tui: bool,
+    /// Force the classic REPL (upstream `--cli`).
+    #[arg(
+        long = "cli",
+        help = "force the classic REPL (the default chat surface in this build)"
+    )]
+    cli_flag: bool,
+    /// Refused-flag family (see [`Cli::dev`]); checked in `main`.
+    #[arg(
+        long = "dev",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    dev: bool,
+    #[arg(
+        long = "native",
+        alias = "tui-native",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    native: bool,
+    #[arg(
+        long = "ignore-user-config",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    ignore_user_config: bool,
+    #[arg(
+        long = "ignore-rules",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    ignore_rules: bool,
+    #[arg(
+        long = "safe-mode",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    safe_mode: bool,
+    #[arg(
+        long = "cpu-profile",
+        value_name = "PATH",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    cpu_profile: Option<String>,
+    #[arg(
+        long = "usage-file",
+        value_name = "PATH",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    usage_file: Option<String>,
+    #[arg(
+        long = "pass-session-id",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    pass_session_id: bool,
+    #[arg(
+        long = "checkpoints",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    checkpoints: bool,
+    #[arg(
+        long = "accept-hooks",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    accept_hooks: bool,
+    #[arg(
+        long = "no-restore-cwd",
+        hide = true,
+        help = "not available in this build (refused)"
+    )]
+    no_restore_cwd: bool,
 }
 
 /// `hermes cron` subcommands. Bare `hermes cron` lists jobs.
@@ -421,6 +1954,72 @@ struct CronCreateArgs {
         help = "skill to preload at run time (repeatable, comma-separated allowed)"
     )]
     skill: Vec<String>,
+    /// IANA zone for this job's schedule (upstream `--timezone`)
+    #[arg(
+        long = "timezone",
+        value_name = "ZONE",
+        help = "IANA zone for this job's schedule (e.g. Asia/Hong_Kong)"
+    )]
+    timezone: Option<String>,
+    /// Catch-up window override in minutes, 0-1440 (upstream `--grace-minutes`)
+    #[arg(
+        long = "grace-minutes",
+        value_name = "MINUTES",
+        value_parser = clap::value_parser!(u64).range(0..=1440),
+        help = "catch-up window override in minutes (0-1440; 0 = never catch up)"
+    )]
+    grace_minutes: Option<u64>,
+    /// Refused at create: the cron store has no model column in this
+    /// build, and the runner cannot execute script/monitor jobs.
+    /// Defined so the refusal names the flag (exit 1) instead of
+    /// clap's unknown-flag exit 2; never stored silently.
+    #[arg(
+        long = "model",
+        value_name = "MODEL",
+        help = "pin a model (not available in this build: refused)"
+    )]
+    model: Option<String>,
+    #[arg(
+        long = "provider",
+        value_name = "SLUG",
+        help = "pin a provider (not available in this build: refused)"
+    )]
+    provider: Option<String>,
+    #[arg(
+        long = "reasoning-effort",
+        value_name = "LEVEL",
+        help = "pin reasoning effort (not available in this build: refused)"
+    )]
+    reasoning_effort: Option<String>,
+    #[arg(
+        long = "script",
+        value_name = "PATH",
+        help = "script job (not available in this build: refused)"
+    )]
+    script: Option<String>,
+    #[arg(
+        long = "no-agent",
+        help = "script-only job (not available in this build: refused)"
+    )]
+    no_agent: bool,
+    #[arg(
+        long = "monitor-script",
+        value_name = "PATH",
+        help = "monitor job (not available in this build: refused)"
+    )]
+    monitor_script: Option<String>,
+    #[arg(
+        long = "monitor-url",
+        value_name = "URL",
+        help = "monitor job (not available in this build: refused)"
+    )]
+    monitor_url: Option<String>,
+    #[arg(
+        long = "workdir",
+        value_name = "DIR",
+        help = "job working directory (not available in this build: refused)"
+    )]
+    workdir: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -513,6 +2112,77 @@ struct CronEditArgs {
         help = "remove a preloaded skill (repeatable)"
     )]
     remove_skill: Vec<String>,
+    /// IANA zone for this job's schedule; empty string is refused
+    /// (jobs always carry a concrete zone in this build)
+    #[arg(
+        long = "timezone",
+        value_name = "ZONE",
+        help = "IANA zone for this job's schedule (empty string refused in this build)"
+    )]
+    timezone: Option<String>,
+    /// Catch-up window override in minutes, 0-1440; empty string
+    /// restores the computed window (upstream `--grace-minutes`)
+    #[arg(
+        long = "grace-minutes",
+        value_name = "MINUTES_OR_EMPTY",
+        help = "catch-up window override in minutes (0-1440), or empty to restore the computed window"
+    )]
+    grace_minutes: Option<String>,
+    /// Refused at edit (see [`CronCreateArgs::model`]): no backing
+    /// columns or runner support in this build.
+    #[arg(
+        long = "model",
+        value_name = "MODEL",
+        help = "pin a model (not available in this build: refused)"
+    )]
+    model: Option<String>,
+    #[arg(
+        long = "provider",
+        value_name = "SLUG",
+        help = "pin a provider (not available in this build: refused)"
+    )]
+    provider: Option<String>,
+    #[arg(
+        long = "reasoning-effort",
+        value_name = "LEVEL",
+        help = "pin reasoning effort (not available in this build: refused)"
+    )]
+    reasoning_effort: Option<String>,
+    #[arg(
+        long = "script",
+        value_name = "PATH",
+        help = "script job (not available in this build: refused)"
+    )]
+    script: Option<String>,
+    #[arg(
+        long = "no-agent",
+        help = "script-only job (not available in this build: refused)"
+    )]
+    no_agent: bool,
+    #[arg(
+        long = "agent",
+        help = "LLM-driven job (not available in this build: refused)",
+        conflicts_with = "no_agent"
+    )]
+    agent: bool,
+    #[arg(
+        long = "monitor-script",
+        value_name = "PATH",
+        help = "monitor job (not available in this build: refused)"
+    )]
+    monitor_script: Option<String>,
+    #[arg(
+        long = "monitor-url",
+        value_name = "URL",
+        help = "monitor job (not available in this build: refused)"
+    )]
+    monitor_url: Option<String>,
+    #[arg(
+        long = "workdir",
+        value_name = "DIR",
+        help = "job working directory (not available in this build: refused)"
+    )]
+    workdir: Option<String>,
 }
 
 /// `hermes model [<name>]` (Rust extension beyond upstream's
@@ -557,6 +2227,41 @@ struct SetupArgs {
     /// Terminal backend for `setup model`
     #[arg(long = "terminal", value_name = "BACKEND", help = "terminal backend")]
     terminal: Option<String>,
+    /// Non-interactive mode: print the current setup status (or
+    /// apply `setup model <MODEL>`) and exit (upstream `--non-interactive`)
+    #[arg(
+        long = "non-interactive",
+        help = "print current setup status and exit (or apply setup model); never prompts"
+    )]
+    non_interactive: bool,
+    /// Reset configuration to defaults (upstream `--reset`); refused
+    /// in this build (no backing reset operation).
+    #[arg(
+        long = "reset",
+        help = "reset configuration to defaults (not available in this build: refused)"
+    )]
+    reset: bool,
+    /// Re-run the full wizard (upstream `--reconfigure`); refused in
+    /// this build (the wizard lives only in the TUI `/setup`).
+    #[arg(
+        long = "reconfigure",
+        help = "re-run the full setup wizard (not available in this build: refused)"
+    )]
+    reconfigure: bool,
+    /// Prompt only for missing items (upstream `--quick`); refused
+    /// in this build (the wizard lives only in the TUI `/setup`).
+    #[arg(
+        long = "quick",
+        help = "prompt only for missing items (not available in this build: refused)"
+    )]
+    quick: bool,
+    /// One-shot Nous Portal setup (upstream `--portal`); refused in
+    /// this build (no portal OAuth flow here).
+    #[arg(
+        long = "portal",
+        help = "Nous Portal setup (not available in this build: refused)"
+    )]
+    portal: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -799,11 +2504,7 @@ fn build_chat_context(
     let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model);
     let context_length =
         resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
-    let mut skills_roots = vec![paths.profile_home.join("skills"), paths.root.join("skills")];
-    if let Some(python_root) = &paths.python_root {
-        skills_roots.push(python_root.join("skills"));
-    }
-    skills_roots.dedup();
+    let skills_roots = skills_roots_for_paths(&paths);
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
     let (gate_registry, gate_workspace) = gate_registry_for_workspace(&paths.profile_home);
     let goal_judge = make_goal_judge(&paths.profile_home, &model);
@@ -859,40 +2560,6 @@ fn gate_registry_for_workspace(
     (Some(registry), Some(workspace))
 }
 
-/// `agent.max_turns` from one home's `config.yaml` (positive only;
-/// missing/invalid keeps the chat path unbounded).
-fn config_max_turns_at(home: &Path) -> Option<usize> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    value
-        .get("agent")?
-        .get("max_turns")?
-        .as_u64()
-        .map(|n| n as usize)
-        .filter(|n| *n > 0)
-}
-
-/// `model.base_url` from one home's `config.yaml` (trimmed,
-/// non-empty). Only the OpenAI wire falls through to it (see
-/// `resolve_judge_base`); Anthropic/Codex chat wires use their
-/// provider defaults so a chat endpoint can never poison them.
-fn config_base_url_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    let base = value.get("model")?.get("base_url")?.as_str()?.trim();
-    (!base.is_empty()).then(|| base.to_owned())
-}
-
-/// `model.provider` from one home's `config.yaml` (map form only,
-/// trimmed, non-empty). This is the explicit chat-routing key:
-/// when set it beats model-prefix inference in [`chat_wire_for`].
-fn config_model_provider_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    let provider = value.get("model")?.get("provider")?.as_str()?.trim();
-    (!provider.is_empty()).then(|| provider.to_owned())
-}
-
 /// Floor for `loops.min_interval_seconds` (upstream
 /// `hermes_cli/loops.py` `_config_int(..., floor=5)`).
 const LOOP_MIN_INTERVAL_FLOOR_SECONDS: i64 = 5;
@@ -921,34 +2588,6 @@ fn config_loop_min_interval_seconds(home: &Path) -> u64 {
     parsed.max(LOOP_MIN_INTERVAL_FLOOR_SECONDS) as u64
 }
 
-/// Canonical reasoning-effort words (upstream `VALID_REASONING_EFFORTS`
-/// plus `none`); unknown config values read as unset.
-const VALID_REASONING_EFFORTS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-
-fn config_reasoning_effort_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    match value.get("agent")?.get("reasoning_effort")? {
-        serde_json::Value::Bool(false) => Some("none".to_owned()),
-        serde_json::Value::String(s) => {
-            let word = s.trim().to_lowercase();
-            VALID_REASONING_EFFORTS
-                .contains(&word.as_str())
-                .then_some(word)
-        }
-        _ => None,
-    }
-}
-
-fn config_service_tier_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    let tier = value.get("agent")?.get("service_tier")?.as_str()?.trim();
-    matches!(tier, "priority" | "ultrafast").then(|| tier.to_owned())
-}
-
 fn config_runtime_footer_at(home: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(home.join("config.yaml")) else {
         return false;
@@ -962,23 +2601,6 @@ fn config_runtime_footer_at(home: &Path) -> bool {
         .and_then(|f| f.get("enabled"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
-}
-
-fn config_terminal_backend_at(home: &Path) -> String {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok();
-    let value = text
-        .as_deref()
-        .and_then(|t| hermes_yaml::parse_yaml_to_value(t).ok());
-    value
-        .and_then(|v| {
-            v.get("terminal")?
-                .get("backend")?
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "local".to_owned())
 }
 
 /// `auxiliary.approval` block (upstream `_aux` shape): provider,
@@ -1015,619 +2637,6 @@ fn config_aux_approval_at(home: &Path) -> AuxApprovalConfig {
         base_url: field("base_url"),
         api_key: field("api_key"),
         reasoning_effort: field("reasoning_effort"),
-    }
-}
-
-/// Default OpenAI-chat endpoint for judge transports.
-const JUDGE_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-/// Default Anthropic Messages endpoint for judge transports
-/// (the transport appends `/messages`).
-const JUDGE_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
-/// Default Codex Responses endpoint for judge transports (the
-/// transport appends `/responses`).
-const JUDGE_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-/// Anthropic judge key env order (upstream anthropic provider
-/// profile `env_vars`).
-const JUDGE_ANTHROPIC_KEY_ENVS: [&str; 3] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-];
-/// OpenAI judge key env order (existing chat resolution).
-const JUDGE_OPENAI_KEY_ENVS: [&str; 2] = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"];
-
-/// Wire a judge provider name routes to. `auto`/empty infers from
-/// the resolved judge model (aux model else chat model): a
-/// `claude*` bare name or `anthropic/` prefix routes Anthropic,
-/// everything else OpenAI chat. Codex is never inferred (`gpt-*`
-/// names overlap the chat wire). Unknown providers route nowhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JudgeWire {
-    OpenAi,
-    Anthropic,
-    Codex,
-}
-
-impl JudgeWire {
-    fn label(self) -> &'static str {
-        match self {
-            JudgeWire::OpenAi => "openai",
-            JudgeWire::Anthropic => "anthropic",
-            JudgeWire::Codex => "openai-codex",
-        }
-    }
-}
-
-fn judge_wire_for(provider: &str, resolved_model: &str) -> Option<JudgeWire> {
-    match provider.trim().to_lowercase().as_str() {
-        "anthropic" | "claude" => Some(JudgeWire::Anthropic),
-        "openai-codex" | "codex" => Some(JudgeWire::Codex),
-        "openai" => Some(JudgeWire::OpenAi),
-        "" | "auto" => {
-            let lower = resolved_model.to_lowercase();
-            let bare = lower.rsplit('/').next().unwrap_or(&lower);
-            if lower.starts_with("anthropic/") || bare.starts_with("claude") {
-                Some(JudgeWire::Anthropic)
-            } else {
-                Some(JudgeWire::OpenAi)
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Chat wire inference from the model name alone (no configured
-/// provider): `anthropic/` prefix or bare `claude*` routes
-/// Anthropic, `openai-codex/` or `codex/` prefix routes Codex,
-/// everything else (including the default `gpt-4o-mini`) stays on
-/// the OpenAI chat wire byte-identically.
-fn chat_wire_for_model(model: &str) -> JudgeWire {
-    let lower = model.to_lowercase();
-    let bare = lower.rsplit('/').next().unwrap_or(&lower);
-    if lower.starts_with("anthropic/") || bare.starts_with("claude") {
-        JudgeWire::Anthropic
-    } else if lower.starts_with("openai-codex/") || lower.starts_with("codex/") {
-        JudgeWire::Codex
-    } else {
-        JudgeWire::OpenAi
-    }
-}
-
-/// Chat provider routing: an explicit `model.provider` config
-/// value wins (named providers reuse [`judge_wire_for`]
-/// semantics); `auto` and the no-config case infer from the model
-/// prefix via [`chat_wire_for_model`] (which, unlike the judge
-/// helper, can infer Codex). An unknown named provider is an
-/// error — fail-closed, never a silent OpenAI fallback. The
-/// error names the provider only (provider names are not
-/// credentials).
-fn chat_wire_for(configured_provider: Option<&str>, model: &str) -> Result<JudgeWire, String> {
-    let Some(provider) = configured_provider.map(str::trim).filter(|p| !p.is_empty()) else {
-        return Ok(chat_wire_for_model(model));
-    };
-    match provider.to_lowercase().as_str() {
-        "anthropic" | "claude" => Ok(JudgeWire::Anthropic),
-        "openai-codex" | "codex" => Ok(JudgeWire::Codex),
-        "openai" => Ok(JudgeWire::OpenAi),
-        "auto" => Ok(chat_wire_for_model(model)),
-        other => Err(format!(
-            "chat provider '{other}' is not available in this build \
-             (supported: openai, anthropic, openai-codex)"
-        )),
-    }
-}
-
-fn judge_env_key(envs: &[&str]) -> Option<String> {
-    envs.iter()
-        .find_map(|name| std::env::var(name).ok())
-        .filter(|k| !k.trim().is_empty())
-}
-
-/// Codex judge key: the profile's own `auth.json`
-/// `providers.openai-codex` OAuth access token (the codex provider
-/// profile declares no env vars). Absent or unreadable means no
-/// judge — never a fake credential, and no refresh dance here.
-fn codex_oauth_key(profile_home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(profile_home.join("auth.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let state = value.get("providers")?.get("openai-codex")?;
-    for object in [state.get("tokens"), Some(state)].into_iter().flatten() {
-        for field in ["access_token", "accessToken", "api_key"] {
-            if let Some(token) = object
-                .get(field)
-                .and_then(serde_json::Value::as_str)
-                .filter(|k| !k.trim().is_empty())
-            {
-                return Some(token.to_owned());
-            }
-        }
-    }
-    None
-}
-
-/// Judge key resolution: the aux `api_key` first (any wire), then
-/// the wire's env order (names only ever surface in warnings), or
-/// for Codex the profile `auth.json` OAuth token.
-fn resolve_judge_key(wire: JudgeWire, aux_key: &str, profile_home: &Path) -> Option<String> {
-    if !aux_key.trim().is_empty() {
-        return Some(aux_key.trim().to_owned());
-    }
-    match wire {
-        JudgeWire::OpenAi => judge_env_key(&JUDGE_OPENAI_KEY_ENVS),
-        JudgeWire::Anthropic => judge_env_key(&JUDGE_ANTHROPIC_KEY_ENVS),
-        JudgeWire::Codex => codex_oauth_key(profile_home),
-    }
-}
-
-/// Judge base URL: aux `base_url` always wins. The chat
-/// `HERMES_LLM_BASE_URL` / `model.base_url` fallthroughs apply
-/// only to the OpenAI wire (existing semantics); Anthropic/Codex
-/// fall back to their provider defaults so a chat endpoint can
-/// never poison those wires.
-fn resolve_judge_base(wire: JudgeWire, aux_base: &str, profile_home: &Path) -> String {
-    if !aux_base.trim().is_empty() {
-        return aux_base.trim().to_owned();
-    }
-    match wire {
-        JudgeWire::OpenAi => std::env::var("HERMES_LLM_BASE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| config_base_url_at(profile_home))
-            .unwrap_or_else(|| JUDGE_OPENAI_BASE_URL.to_owned()),
-        JudgeWire::Anthropic => JUDGE_ANTHROPIC_BASE_URL.to_owned(),
-        JudgeWire::Codex => JUDGE_CODEX_BASE_URL.to_owned(),
-    }
-}
-
-fn make_judge_transport(
-    wire: JudgeWire,
-    base_url: String,
-    key: String,
-    model: &str,
-    profile_home: &Path,
-) -> Arc<dyn Transport> {
-    match wire {
-        JudgeWire::OpenAi => Arc::new(OpenAiChatTransport::new(OpenAiChatConfig::new(
-            base_url,
-            Some(key.into()),
-            Some(model.to_owned()),
-        ))),
-        JudgeWire::Anthropic => Arc::new(AnthropicTransport::new(AnthropicConfig::new(
-            base_url,
-            Some(key.into()),
-            Some(model.to_owned()),
-        ))),
-        // Codex wires carry the single-refresh wrapper so an
-        // expired OAuth access token self-heals once per process
-        // transport (see `CodexRefreshingTransport`); the wrapper
-        // needs the profile home to persist refreshed tokens.
-        JudgeWire::Codex => {
-            let inner: Arc<dyn Transport> = Arc::new(CodexTransport::new(CodexConfig::new(
-                base_url.clone(),
-                Some(key.clone().into()),
-                Some(model.to_owned()),
-            )));
-            Arc::new(CodexRefreshingTransport::new(
-                inner,
-                profile_home.to_path_buf(),
-                key,
-                base_url,
-                model.to_owned(),
-            ))
-        }
-    }
-}
-
-/// Codex OAuth client id (mirrors `hermes-daemon`'s private
-/// `CODEX_CLIENT_ID`, `dashboard_api_oauth.rs`).
-const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-/// Codex OAuth token endpoint (mirrors `hermes-daemon`'s private
-/// `CODEX_TOKEN_URL`).
-const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
-/// Refresh-ahead skew for Codex access tokens: a JWT expiring
-/// within this many seconds counts as expiring (upstream
-/// `_codex_access_token_is_expiring` skew shape).
-const CODEX_REFRESH_SKEW_SECS: i64 = 60;
-/// Pool-entry status fields reset on a fresh Codex token sync
-/// (mirrors `hermes-daemon`'s `POOL_STATUS_FIELDS`).
-const CODEX_POOL_STATUS_FIELDS: [&str; 7] = [
-    "last_status",
-    "last_status_at",
-    "last_error_code",
-    "last_error_reason",
-    "last_error_message",
-    "last_error_reset_at",
-    "status_cleared_at",
-];
-
-/// Unix seconds now.
-fn now_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// Hand-rolled base64url decoder (padding optional). `None` on an
-/// invalid character or impossible length (`len % 4 == 1`).
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    fn value_of(byte: u8) -> Option<u32> {
-        match byte {
-            b'A'..=b'Z' => Some((byte - b'A') as u32),
-            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
-            b'-' => Some(62),
-            b'_' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes: Vec<u8> = input.bytes().filter(|b| *b != b'=').collect();
-    if bytes.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4 + 3);
-    let mut acc: u32 = 0;
-    let mut nbits: u32 = 0;
-    for byte in bytes {
-        acc = (acc << 6) | value_of(byte)?;
-        nbits += 6;
-        if nbits >= 8 {
-            nbits -= 8;
-            out.push((acc >> nbits) as u8);
-        }
-    }
-    Some(out)
-}
-
-/// Whether a Codex access-token JWT expires at or before
-/// `now_unix + skew_secs` (upstream `_codex_access_token_is_expiring`).
-/// Unparseable tokens (non-JWT, no numeric `exp`) read as *not*
-/// expiring — the pre-flight check only ever accelerates a refresh
-/// the 401 path would attempt anyway.
-fn codex_jwt_expiring(token: &str, skew_secs: i64, now_unix: i64) -> bool {
-    let Some(payload) = token.split('.').nth(1) else {
-        return false;
-    };
-    let Some(bytes) = base64url_decode(payload) else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return false;
-    };
-    let Some(exp) = value.get("exp").and_then(serde_json::Value::as_f64) else {
-        return false;
-    };
-    exp <= (now_unix + skew_secs) as f64
-}
-
-/// Refresh token from the profile's own `auth.json`
-/// `providers.openai-codex` state — top-level or nested under
-/// `tokens` (the daemon's `state_refresh_token` shape).
-fn read_codex_refresh_token(profile_home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(profile_home.join("auth.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let state = value.get("providers")?.get("openai-codex")?;
-    fn pick(o: &serde_json::Value) -> Option<String> {
-        ["refresh_token", "refreshToken"]
-            .iter()
-            .find_map(|f| o.get(*f).and_then(serde_json::Value::as_str))
-            .filter(|t| !t.trim().is_empty())
-            .map(str::to_owned)
-    }
-    pick(state).or_else(|| state.get("tokens").and_then(pick))
-}
-
-/// Persist refreshed Codex tokens to the profile's `auth.json`,
-/// mirroring the daemon's `save_codex_tokens` exactly (singleton
-/// state plus credential-pool sync: the `device_code` entry
-/// always follows; a `manual:device_code` entry follows only when
-/// it previously aliased the singleton token). Atomic
-/// tmp-file-plus-rename, same filename shape.
-fn persist_codex_tokens(
-    profile_home: &Path,
-    access_token: &str,
-    refresh_token: &str,
-) -> std::io::Result<()> {
-    use serde_json::{Map, Value, json};
-    let last_refresh = hermes_daemon::dashboard_api::iso_from_unix(now_unix_secs().max(0) as u64);
-    let mut store: Value = std::fs::read_to_string(profile_home.join("auth.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| json!({ "version": 1, "providers": {}, "credential_pool": {} }));
-    let mut state = store
-        .get("providers")
-        .and_then(|p| p.get("openai-codex"))
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let prev_access = state
-        .get("tokens")
-        .and_then(|t| t.get("access_token"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    state["tokens"] = json!({
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-    });
-    state["last_refresh"] = Value::String(last_refresh.clone());
-    state["auth_mode"] = Value::String("chatgpt".to_owned());
-    store
-        .as_object_mut()
-        .expect("store object ensured")
-        .entry("providers".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .expect("providers object ensured")
-        .insert("openai-codex".to_owned(), state);
-    store["active_provider"] = Value::String("openai-codex".to_owned());
-    let entries = store
-        .get_mut("credential_pool")
-        .and_then(Value::as_object_mut)
-        .and_then(|pool| pool.get_mut("openai-codex"))
-        .and_then(Value::as_array_mut);
-    if let Some(entries) = entries {
-        for entry in entries.iter_mut().filter(|e| e.is_object()) {
-            let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
-            let is_alias = source == "manual:device_code"
-                && prev_access.is_some()
-                && entry.get("access_token").and_then(Value::as_str) == prev_access.as_deref();
-            if source == "device_code" || is_alias {
-                entry["access_token"] = Value::String(access_token.to_owned());
-                if !refresh_token.is_empty() {
-                    entry["refresh_token"] = Value::String(refresh_token.to_owned());
-                }
-                entry["last_refresh"] = Value::String(last_refresh.clone());
-                for field in CODEX_POOL_STATUS_FIELDS {
-                    entry[field] = Value::Null;
-                }
-            }
-        }
-    }
-    std::fs::create_dir_all(profile_home)?;
-    let tmp = profile_home.join(format!(".auth.json.tmp.{}", std::process::id()));
-    let text = serde_json::to_string_pretty(&store).unwrap_or_else(|_| "{}".to_owned());
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, profile_home.join("auth.json"))
-}
-
-/// One Codex refresh attempt end to end: read the stored refresh
-/// token, exchange it at the token endpoint, persist the rotated
-/// pair (keeping the old refresh token when the endpoint returns
-/// none). Returns the new access token. Every failure is `None`
-/// (fail-closed: callers surface the original error and never
-/// fabricate a credential). Token values never appear in logs or
-/// errors.
-async fn refresh_codex_judge_key(profile_home: &Path) -> Option<String> {
-    let old_refresh = read_codex_refresh_token(profile_home)?;
-    let tokens =
-        hermes_llm::post_codex_refresh_token(CODEX_TOKEN_URL, CODEX_CLIENT_ID, &old_refresh)
-            .await?;
-    let refresh = tokens.refresh_token.clone().unwrap_or(old_refresh);
-    persist_codex_tokens(profile_home, &tokens.access_token, &refresh).ok()?;
-    Some(tokens.access_token)
-}
-
-/// One-shot Codex refresh seam: produces the replacement access
-/// token (already persisted), or `None` on any failure.
-type CodexRefreshFuture = std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send>>;
-type CodexRefreshFn = Arc<dyn Fn() -> CodexRefreshFuture + Send + Sync>;
-/// Rebuild seam for [`CodexRefreshingTransport`]: fresh inner
-/// transport for `(base_url, access_token, model)`.
-type CodexRebuildFn = Arc<dyn Fn(&str, &str, &str) -> Arc<dyn Transport> + Send + Sync>;
-
-/// Whether a transport error is a Codex auth rejection worth one
-/// refresh-and-retry: the wire formats provider errors as
-/// `HTTP {status}: {detail}` (`codex.rs`), so only a leading
-/// `HTTP 401` counts (bounded so `HTTP 4010`-shaped text cannot
-/// false-positive).
-fn is_codex_auth_failure(error: &TransportError) -> bool {
-    let TransportError::Provider(message) = error else {
-        return false;
-    };
-    let Some(rest) = message.strip_prefix("HTTP 401") else {
-        return false;
-    };
-    rest.is_empty() || rest.starts_with(' ') || rest.starts_with(':')
-}
-
-/// Counting observer for the stream-retry guard: a stream that
-/// already delivered events is never replayed after a refresh.
-struct CountingObserver<'a> {
-    inner: Option<&'a dyn EventObserver>,
-    delivered: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl EventObserver for CountingObserver<'_> {
-    fn on_event(&self, event: &NormalizedEvent) {
-        self.delivered
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(observe) = self.inner {
-            observe.on_event(event);
-        }
-    }
-}
-
-/// Codex transport wrapper with a single refresh attempt: when
-/// the access-token JWT is expiring (pre-flight) or the provider
-/// answers HTTP 401, refresh once via [`refresh_codex_judge_key`],
-/// rebuild the inner transport with the new token, and retry the
-/// one request. Any refresh failure surfaces the original error
-/// (fail-closed — judges escalate/record, chat errors loudly;
-/// never a fabricated credential or reply). The attempt latch is
-/// per wrapper instance: later requests never refresh again.
-struct CodexRefreshingTransport {
-    inner: std::sync::Mutex<Arc<dyn Transport>>,
-    /// Current access token (never logged; `Debug` is not derived).
-    access_token: std::sync::Mutex<String>,
-    base_url: String,
-    model: String,
-    refresh: CodexRefreshFn,
-    /// Rebuild the inner wire transport with a refreshed key
-    /// (production: a fresh `CodexTransport`; tests: the fake).
-    rebuild: CodexRebuildFn,
-    attempted: std::sync::atomic::AtomicBool,
-}
-
-impl CodexRefreshingTransport {
-    fn new(
-        inner: Arc<dyn Transport>,
-        profile_home: PathBuf,
-        access_token: String,
-        base_url: String,
-        model: String,
-    ) -> Self {
-        let refresh: CodexRefreshFn = Arc::new(move || {
-            let home = profile_home.clone();
-            Box::pin(async move { refresh_codex_judge_key(&home).await })
-        });
-        CodexRefreshingTransport {
-            inner: std::sync::Mutex::new(inner),
-            access_token: std::sync::Mutex::new(access_token),
-            base_url,
-            model,
-            refresh,
-            rebuild: Arc::new(|base_url, key, model| {
-                Arc::new(CodexTransport::new(CodexConfig::new(
-                    base_url.to_owned(),
-                    Some(key.to_owned().into()),
-                    Some(model.to_owned()),
-                ))) as Arc<dyn Transport>
-            }),
-            attempted: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    /// Test constructor with injected refresh/rebuild seams
-    /// (mirrors `CuratorTransport::new`'s fake-judge injection).
-    #[cfg(test)]
-    fn with_refresh_fn(
-        inner: Arc<dyn Transport>,
-        access_token: String,
-        base_url: String,
-        model: String,
-        refresh: CodexRefreshFn,
-        rebuild: CodexRebuildFn,
-    ) -> Self {
-        CodexRefreshingTransport {
-            inner: std::sync::Mutex::new(inner),
-            access_token: std::sync::Mutex::new(access_token),
-            base_url,
-            model,
-            refresh,
-            rebuild,
-            attempted: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    fn current(&self) -> Arc<dyn Transport> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
-    }
-
-    /// Spend the single attempt: refresh, persist (inside the
-    /// refresh seam), rebuild the inner transport. `None` when
-    /// the attempt was already spent or the refresh failed.
-    async fn try_refresh_once(&self) -> Option<Arc<dyn Transport>> {
-        if self
-            .attempted
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return None;
-        }
-        let new_token = (self.refresh)().await?;
-        *self
-            .access_token
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = new_token.clone();
-        let transport = (self.rebuild)(&self.base_url, &new_token, &self.model);
-        *self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = transport.clone();
-        Some(transport)
-    }
-
-    /// Refresh ahead when the current token JWT is expiring.
-    async fn preflight(&self) {
-        if self.attempted.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        let expiring = {
-            let token = self
-                .access_token
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            codex_jwt_expiring(&token, CODEX_REFRESH_SKEW_SECS, now_unix_secs())
-        };
-        if expiring {
-            self.try_refresh_once().await;
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Transport for CodexRefreshingTransport {
-    async fn complete(
-        &self,
-        req: &NormalizedRequest,
-    ) -> Result<NormalizedResponse, TransportError> {
-        self.preflight().await;
-        match self.current().complete(req).await {
-            Ok(response) => Ok(response),
-            Err(error) if is_codex_auth_failure(&error) => match self.try_refresh_once().await {
-                Some(transport) => transport.complete(req).await,
-                None => Err(error),
-            },
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn stream(
-        &self,
-        req: &NormalizedRequest,
-    ) -> Result<Vec<NormalizedEvent>, TransportError> {
-        self.preflight().await;
-        match self.current().stream(req).await {
-            Ok(events) => Ok(events),
-            Err(error) if is_codex_auth_failure(&error) => match self.try_refresh_once().await {
-                Some(transport) => transport.stream(req).await,
-                None => Err(error),
-            },
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn stream_observed(
-        &self,
-        req: &NormalizedRequest,
-        observer: Option<&dyn EventObserver>,
-    ) -> Result<Vec<NormalizedEvent>, TransportError> {
-        self.preflight().await;
-        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counting = CountingObserver {
-            inner: observer,
-            delivered: delivered.clone(),
-        };
-        let observed: Option<&dyn EventObserver> = observer.map(|_| &counting as _);
-        match self.current().stream_observed(req, observed).await {
-            Ok(events) => Ok(events),
-            Err(error)
-                if is_codex_auth_failure(&error)
-                    && delivered.load(std::sync::atomic::Ordering::SeqCst) == 0 =>
-            {
-                match self.try_refresh_once().await {
-                    Some(transport) => transport.stream_observed(req, observer).await,
-                    None => Err(error),
-                }
-            }
-            Err(error) => Err(error),
-        }
     }
 }
 
@@ -2040,82 +3049,6 @@ fn chat_agent_config(ctx: &ChatContext) -> AgentConfig {
     config.reasoning_effort = ctx.reasoning_effort.clone();
     config.service_tier = ctx.service_tier.clone();
     config
-}
-
-/// Load the profile's own `.env` into process env for keys that are
-/// not already set, mirroring Python's startup dotenv loading. This
-/// is the default-value layer for terminal launches: a key or model
-/// recorded in `~/.hermes-rs/.env` (or the active profile's `.env`)
-/// applies without exporting anything in the shell. Explicit shell
-/// environment always wins; a missing or malformed file is ignored.
-fn load_profile_dotenv(profile_home: &std::path::Path) {
-    let Ok(text) = std::fs::read_to_string(profile_home.join(".env")) else {
-        return;
-    };
-    let Ok(vars) = hermes_config::parse_dotenv_layer(&text) else {
-        return;
-    };
-    for (key, value) in vars {
-        if std::env::var_os(&key).is_none() {
-            unsafe {
-                std::env::set_var(key, value);
-            }
-        }
-    }
-}
-
-/// `model.default` (or string-form `model`) from one home's
-/// `config.yaml`; `provider/model` kept whole unless the provider
-/// is OpenAI (the only wire this binary speaks).
-fn config_model_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    let model = value.get("model")?;
-    match model {
-        serde_json::Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        serde_json::Value::Object(map) => {
-            let default = map.get("default")?.as_str()?.trim();
-            if default.is_empty() {
-                return None;
-            }
-            match map
-                .get("provider")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-            {
-                Some(provider) if !provider.is_empty() && provider != "openai" => {
-                    Some(format!("{provider}/{default}"))
-                }
-                _ => Some(default.to_owned()),
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Chat model resolution: `HERMES_LLM_MODEL` env, then the Rust
-/// profile's `config.yaml`, then (only when diverted from the
-/// Python-live home) that home's `config.yaml`, then the built-in
-/// default.
-fn resolve_chat_model(profile_home: &Path, python_root: Option<&Path>) -> String {
-    if let Ok(m) = std::env::var("HERMES_LLM_MODEL") {
-        let m = m.trim().to_owned();
-        if !m.is_empty() {
-            return m;
-        }
-    }
-    if let Some(m) = config_model_at(profile_home) {
-        return m;
-    }
-    if let Some(root) = python_root
-        && let Some(m) = config_model_at(root)
-    {
-        return m;
-    }
-    "gpt-4o-mini".to_owned()
 }
 
 /// `model.context_length` pin from one home's `config.yaml`.
@@ -3022,64 +3955,6 @@ fn is_python_live_shape(path: &std::path::Path) -> bool {
     false
 }
 
-/// Real chat transport for the resolved provider wire when a
-/// provider key is configured (from the shell environment or the
-/// profile `.env` layering in `build_chat_context`; Codex reads
-/// the profile `auth.json` OAuth token). Routing:
-/// `model.provider` config wins, else model-prefix inference
-/// (see [`chat_wire_for`]); key and base resolve per wire via
-/// the judge helpers ([`resolve_judge_key`] /
-/// [`resolve_judge_base`]), so the default OpenAI models keep
-/// byte-identical requests. Without a key — or for an unknown
-/// configured provider — the turn fails loudly naming only
-/// env-var/file names, never values: no fake replies.
-fn make_transport(model: &str, profile_home: &Path) -> Result<Arc<dyn Transport>, String> {
-    let configured = config_model_provider_at(profile_home);
-    let wire = chat_wire_for(configured.as_deref(), model)?;
-    let key = match wire {
-        JudgeWire::OpenAi => resolve_judge_key(wire, "", profile_home).ok_or_else(|| {
-            format!(
-                "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
-                 in {} or your shell environment to chat with model {model}",
-                profile_home.join(".env").display()
-            )
-        })?,
-        JudgeWire::Anthropic => resolve_judge_key(wire, "", profile_home).ok_or_else(|| {
-            format!(
-                "no Anthropic API key configured: set ANTHROPIC_API_KEY \
-                 (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
-                 or your shell environment to chat with model {model}",
-                profile_home.join(".env").display()
-            )
-        })?,
-        JudgeWire::Codex => codex_oauth_key(profile_home).ok_or_else(|| {
-            format!(
-                "no Codex OAuth token configured: sign in so {} holds \
-                 providers.openai-codex tokens to chat with model {model}",
-                profile_home.join("auth.json").display()
-            )
-        })?,
-    };
-    // Chat endpoint: the Anthropic wire honors the configured
-    // `model.base_url` (a self-hosted/proxied Anthropic-compatible
-    // endpoint must be reachable), passed as the aux base so the
-    // judge anti-poison rule stays intact for judge wires. The
-    // OpenAI chain keeps its env-over-config precedence and the
-    // Codex endpoint stays fixed upstream.
-    let aux_base = match wire {
-        JudgeWire::Anthropic => config_base_url_at(profile_home).unwrap_or_default(),
-        _ => String::new(),
-    };
-    let base_url = resolve_judge_base(wire, &aux_base, profile_home);
-    Ok(make_judge_transport(
-        wire,
-        base_url,
-        key,
-        model,
-        profile_home,
-    ))
-}
-
 /// Seed the prompt_min system row on a fresh session (Wave 2 assembler
 /// replaces prompt_min). No-op once any message exists, so the system
 /// row lands exactly once per session transcript.
@@ -3361,20 +4236,13 @@ pub(crate) fn estop_disengage(profile_home: &Path) -> bool {
     removed
 }
 
-/// The CLI turn registry: the real file tools plus the terminal
-/// tool (Python's default toolsets include both; set
-/// `HERMES_NO_TERMINAL_TOOL=1` to omit the terminal).
-fn terminal_tool_allowed(backend: &str) -> bool {
-    backend.trim().eq_ignore_ascii_case("local")
-}
-
-static TERMINAL_BACKEND_NOTICE: std::sync::Once = std::sync::Once::new();
-
 fn cli_tool_registry(
     skills_roots: &[PathBuf],
     profile_home: &Path,
+    store: Arc<StoreHolder>,
+    session_id: &str,
 ) -> Result<Arc<HermesToolRegistry>, String> {
-    cli_tool_registry_with_runner(skills_roots, profile_home, None)
+    cli_tool_registry_with_runner(skills_roots, profile_home, store, session_id, None, None)
 }
 
 /// Nested cronjob-run depth bound: a job turn may itself fire
@@ -3398,6 +4266,7 @@ trait CronTurnRunner: Send + Sync {
 struct ContextCronTurnRunner {
     ctx: ChatContext,
     depth: u8,
+    overrides: ChatOverrides,
 }
 
 #[async_trait::async_trait]
@@ -3405,52 +4274,56 @@ impl CronTurnRunner for ContextCronTurnRunner {
     async fn run_job_turn(&self, prompt: &str, job_id: &str) -> Result<String, String> {
         let mut ctx = tui::clone_context(&self.ctx);
         ctx.session_id = format!("cronjob-{job_id}");
-        run_one_turn_inner(&ctx, prompt, self.depth + 1).await
+        run_one_turn_inner(&ctx, prompt, self.depth + 1, &self.overrides).await
     }
 }
 
 /// Runner for a registry built at `depth`, unless the nesting
 /// bound is reached (then `run` answers with an honest error).
-fn cron_turn_runner_for(ctx: &ChatContext, depth: u8) -> Option<Arc<dyn CronTurnRunner>> {
+fn cron_turn_runner_for(
+    ctx: &ChatContext,
+    depth: u8,
+    overrides: &ChatOverrides,
+) -> Option<Arc<dyn CronTurnRunner>> {
     if depth >= MAX_CRON_RUN_DEPTH {
         None
     } else {
         Some(Arc::new(ContextCronTurnRunner {
             ctx: tui::clone_context(ctx),
             depth,
+            overrides: overrides.clone(),
         }))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cli_tool_registry_with_runner(
     skills_roots: &[PathBuf],
     profile_home: &Path,
+    store: Arc<StoreHolder>,
+    session_id: &str,
     turn_runner: Option<Arc<dyn CronTurnRunner>>,
+    delegate_turn: Option<Arc<dyn hermes_cron::TurnFn>>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
-    let registry = Arc::new(HermesToolRegistry::new());
-    registry.register_file_read().map_err(|e| e.to_string())?;
-    registry.register_file_tools().map_err(|e| e.to_string())?;
-    registry
-        .register_search_files()
-        .map_err(|e| e.to_string())?;
-    registry
-        .register_skill_view(skills_roots.to_vec())
-        .map_err(|e| e.to_string())?;
+    // Wave 10 extraction: the core registry (file tools, search,
+    // skill view, terminal) is built by the shared agent-crate
+    // builder; the CLI layers its memory + cronjob tools on top.
+    // Wave-10 W6 layers session_search (read-only own-profile DB),
+    // todo_list (per-session state_meta), delegate_task (injected
+    // child-turn seam), and execute_code (fresh python3 subprocess,
+    // approval-gated like terminal) on the same builder. Daemon
+    // turns use the core builder alone and do not get these tools.
+    let registry =
+        hermes_agent::turn_factory::build_core_tool_registry(skills_roots, profile_home)?;
     register_memory_tool(&registry, profile_home).map_err(|e| e.to_string())?;
     register_cronjob_tool(&registry, profile_home, skills_roots, turn_runner)
         .map_err(|e| e.to_string())?;
-    let backend = config_terminal_backend_at(profile_home);
-    if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() != Ok("1") {
-        if terminal_tool_allowed(&backend) {
-            registry.register_terminal().map_err(|e| e.to_string())?;
-        } else {
-            TERMINAL_BACKEND_NOTICE.call_once(|| {
-                eprintln!(
-                    "notice: terminal.backend is '{backend}', not 'local'; the terminal tool is not registered in this build (fail closed)."
-                );
-            });
-        }
-    }
+    register_session_search_tool(&registry, profile_home).map_err(|e| e.to_string())?;
+    register_todo_tool(&registry, store, session_id).map_err(|e| e.to_string())?;
+    register_delegate_tool(&registry, profile_home, session_id, delegate_turn)
+        .map_err(|e| e.to_string())?;
+    let base_dir = registry.base_dir().to_path_buf();
+    register_execute_code_tool(&registry, &base_dir).map_err(|e| e.to_string())?;
     Ok(registry)
 }
 
@@ -3557,51 +4430,1403 @@ fn memory_tool_payload(dir: &Path, args: &serde_json::Value) -> serde_json::Valu
     }
 }
 
+/// Per-message content cap for `session_search` read/scroll shapes
+/// (upstream `_READ_MAX_CONTENT`): one archived tool result must not
+/// flood the requesting turn; scroll retrieves detail around it.
+const SESSION_SEARCH_MAX_CONTENT_CHARS: usize = 2000;
+/// Discovery result cap when `limit` is omitted (upstream default 3).
+const SESSION_SEARCH_DEFAULT_LIMIT: i64 = 3;
+/// Browse (no-args) result cap when `limit` is omitted (upstream 10).
+const SESSION_SEARCH_BROWSE_DEFAULT_LIMIT: i64 = 10;
+/// Search-in-session hit cap when `limit` is omitted.
+const SESSION_SEARCH_IN_SESSION_DEFAULT_LIMIT: i64 = 10;
+/// Hard cap on `limit` for every shape (upstream schema maximum 10).
+const SESSION_SEARCH_MAX_LIMIT: i64 = 10;
+/// FTS rows scanned before per-session dedupe in discovery (upstream
+/// `_DISCOVER_SCAN_LIMIT` 300, so matches buried under high-volume
+/// cron rows survive the demotion pass).
+const SESSION_SEARCH_SCAN_LIMIT: i64 = 300;
+/// Session sources hidden from search/browse entirely (upstream
+/// `_HIDDEN_SESSION_SOURCES`): integrations and workers are not the
+/// user's history.
+const SESSION_SEARCH_HIDDEN_SOURCES: [&str; 3] = ["kanban", "subagent", "tool"];
+/// Sources kept searchable but ranked below interactive sessions
+/// (upstream `_DEMOTED_SESSION_SOURCES`).
+const SESSION_SEARCH_DEMOTED_SOURCES: [&str; 1] = ["cron"];
+/// Month names for the upstream `when` timestamp shape
+/// (`%B %d, %Y at %I:%M %p`).
+const SESSION_SEARCH_MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Register the real `session_search` tool (upstream
+/// `tools/session_search_tool.py`, toolset `session_search`). This
+/// build honors a subset of the upstream schema — `query`/`limit`/
+/// `sort`/`session_id`/`around_message_id`/`window`/`role_filter`;
+/// `detail`/`after`/`before`/`exclude_session_ids`/`profile` are
+/// omitted rather than accepted-and-dropped — served from the own
+/// profile's `state.db` through a fresh never-create read-only open
+/// per call (the handler holds no writer connection). Search uses
+/// the store's word-index FTS route; read/scroll serve live
+/// transcript rows with durable ids. Returned text is
+/// secret-redacted, matching upstream's derived-text redaction.
+fn register_session_search_tool(
+    registry: &HermesToolRegistry,
+    profile_home: &Path,
+) -> hermes_contracts::ContractsResult<()> {
+    let home = profile_home.to_path_buf();
+    let spec = hermes_contracts::ToolSpec {
+        name: "session_search".to_owned(),
+        description:
+            "Search or read past conversations in this profile's own session store (read-only). \
+             Shapes: query = discovery across sessions (deduped per session, cron-sourced sessions \
+             ranked last); session_id + around_message_id = scroll a window around that message \
+             (window = messages per side, default 5, max 20); session_id + query = search inside \
+             that session and its parent lineage; session_id alone = read a whole session \
+             (per-message content capped); no args = browse recent sessions. role_filter is a \
+             comma-separated role list (discovery default 'user,assistant'). Results carry \
+             session ids, message ids, and snippets to scroll from."
+                .to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "maximum": 10},
+                "sort": {"type": "string", "enum": ["newest", "oldest"]},
+                "session_id": {"type": "string"},
+                "around_message_id": {"type": "integer"},
+                "window": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+                "role_filter": {"type": "string"}
+            },
+            "required": []
+        }),
+    };
+    let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
+        let home = home.clone();
+        async move { Ok(session_search_tool_payload(&home, &args)) }
+    });
+    registry.register_with_handler(spec, handler)
+}
+
+fn session_search_error(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({"success": false, "error": message.into()})
+}
+
+/// Parse `limit` (clamped 1..=10) with a per-shape default.
+fn session_search_limit(args: &serde_json::Value, default: i64) -> Result<i64, String> {
+    match args.get("limit") {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(value) => match value.as_i64() {
+            Some(n) => Ok(n.clamp(1, SESSION_SEARCH_MAX_LIMIT)),
+            None => Err("session_search: 'limit' must be an integer.".to_owned()),
+        },
+    }
+}
+
+/// Parse `role_filter` (comma-separated string) into store roles.
+fn session_search_roles(args: &serde_json::Value, default: &[&str]) -> Result<Vec<String>, String> {
+    match args.get("role_filter") {
+        None | Some(serde_json::Value::Null) => {
+            Ok(default.iter().map(|s| (*s).to_owned()).collect())
+        }
+        Some(serde_json::Value::String(text)) => {
+            let roles: Vec<String> = text
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if roles.is_empty() {
+                Ok(default.iter().map(|s| (*s).to_owned()).collect())
+            } else {
+                Ok(roles)
+            }
+        }
+        Some(_) => {
+            Err("session_search: 'role_filter' must be a comma-separated string.".to_owned())
+        }
+    }
+}
+
+/// Upstream `when` shape (`Month DD, YYYY at HH:MM AM`) in system
+/// local time; unusable timestamps read `unknown` like upstream.
+fn session_search_when(timestamp: f64) -> String {
+    if !timestamp.is_finite() || timestamp < 0.0 {
+        return "unknown".to_owned();
+    }
+    let Ok(zoned) = jiff::Timestamp::from_second(timestamp as i64)
+        .map(|ts| ts.to_zoned_datetime(jiff::tz::TimeZone::system()))
+    else {
+        return "unknown".to_owned();
+    };
+    let month = SESSION_SEARCH_MONTHS
+        .get(zoned.month().saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("?");
+    let hour12 = match zoned.hour() % 12 {
+        0 => 12,
+        h => h,
+    };
+    let meridiem = if zoned.hour() < 12 { "AM" } else { "PM" };
+    format!(
+        "{month} {:02}, {} at {:02}:{:02} {meridiem}",
+        zoned.day(),
+        zoned.year(),
+        hour12,
+        zoned.minute(),
+    )
+}
+
+/// Secret-redact and cap one stored message body for recall output.
+fn session_search_shape_content(content: &str) -> (String, Option<usize>) {
+    use hermes_security::SecretScanner as _;
+    let redacted = hermes_security::RegexSecretScanner::new().redact_text(content);
+    let total = redacted.chars().count();
+    if total > SESSION_SEARCH_MAX_CONTENT_CHARS {
+        let kept: String = redacted
+            .chars()
+            .take(SESSION_SEARCH_MAX_CONTENT_CHARS)
+            .collect();
+        (format!("{kept}…"), Some(total))
+    } else {
+        (redacted, None)
+    }
+}
+
+fn session_search_message_json(
+    row: &hermes_store::TranscriptRow,
+    anchor: bool,
+) -> serde_json::Value {
+    let (content, truncated_from) =
+        session_search_shape_content(row.content.as_deref().unwrap_or(""));
+    let mut entry = serde_json::json!({
+        "id": row.id,
+        "role": row.role,
+        "content": content,
+        "timestamp": row.timestamp,
+    });
+    if let Some(tool_name) = &row.tool_name {
+        entry["tool_name"] = serde_json::json!(tool_name);
+    }
+    if anchor {
+        entry["anchor"] = serde_json::json!(true);
+    }
+    if let Some(original) = truncated_from {
+        entry["content_truncated"] = serde_json::json!(true);
+        entry["original_content_chars"] = serde_json::json!(original);
+    }
+    entry
+}
+
+/// `session_search` dispatch over one read-only open of the own
+/// profile DB. Missing store / bad args answer `success: false`
+/// with nothing searched or changed (the door never creates it).
+fn session_search_tool_payload(profile_home: &Path, args: &serde_json::Value) -> serde_json::Value {
+    use hermes_security::SecretScanner as _;
+    let db_path = profile_home.join("state.db");
+    if !db_path.is_file() {
+        return session_search_error(format!(
+            "session_search: no session store at {} yet; nothing was searched",
+            db_path.display()
+        ));
+    }
+    let reader = match hermes_store::ReadOnlyStore::open_read_only(&db_path) {
+        Ok(reader) => reader,
+        Err(e) => {
+            return session_search_error(format!("session_search: cannot open session store: {e}"));
+        }
+    };
+    let query = args
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let session_id = args
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    // Scroll shape: session_id + around_message_id.
+    if let Some(around) = args.get("around_message_id") {
+        let Some(around_id) = around.as_i64() else {
+            return session_search_error("session_search: 'around_message_id' must be an integer.");
+        };
+        let Some(session_id) = session_id else {
+            return session_search_error("session_search: 'around_message_id' needs 'session_id'.");
+        };
+        let window = match args.get("window") {
+            None | Some(serde_json::Value::Null) => 5i64,
+            Some(value) => match value.as_i64() {
+                Some(n) => n.clamp(1, 20),
+                None => {
+                    return session_search_error("session_search: 'window' must be an integer.");
+                }
+            },
+        };
+        let sid = hermes_contracts::SessionId::new(session_id.clone());
+        let rows = match reader.load_transcript_rows(&sid) {
+            Ok(rows) => rows,
+            Err(e) => return session_search_error(format!("session_search: {e}")),
+        };
+        let Some(pos) = rows.iter().position(|r| r.id == around_id) else {
+            return session_search_error(format!(
+                "session_search: around_message_id {around_id} not in session_id {session_id}"
+            ));
+        };
+        let window_usize = window as usize;
+        let start = pos.saturating_sub(window_usize);
+        let end = (pos + window_usize + 1).min(rows.len());
+        let messages: Vec<serde_json::Value> = rows[start..end]
+            .iter()
+            .map(|row| session_search_message_json(row, row.id == around_id))
+            .collect();
+        return serde_json::json!({
+            "success": true,
+            "mode": "scroll",
+            "session_id": session_id,
+            "around_message_id": around_id,
+            "window": window,
+            "messages": messages,
+            "messages_before": start,
+            "messages_after": rows.len() - end,
+            "count": messages.len(),
+        });
+    }
+    if let Some(session_id) = &session_id {
+        let sid = hermes_contracts::SessionId::new(session_id.clone());
+        if query.is_empty() {
+            // Read shape: whole session, bounded per message.
+            let exists = match reader.load_session(&sid) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(e) => return session_search_error(format!("session_search: {e}")),
+            };
+            if !exists {
+                return session_search_error(format!(
+                    "session_search: no such session '{session_id}'"
+                ));
+            }
+            let rows = match reader.load_transcript_rows(&sid) {
+                Ok(rows) => rows,
+                Err(e) => return session_search_error(format!("session_search: {e}")),
+            };
+            let messages: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| session_search_message_json(row, false))
+                .collect();
+            return serde_json::json!({
+                "success": true,
+                "mode": "read",
+                "session_id": session_id,
+                "link": format!("@session:{session_id}"),
+                "messages": messages,
+                "count": messages.len(),
+            });
+        }
+        // Search-in-session shape: FTS scoped to the session lineage
+        // (walk parents, visited-capped against cycles).
+        let roles = match session_search_roles(args, &["user", "assistant"]) {
+            Ok(roles) => roles,
+            Err(e) => return session_search_error(e),
+        };
+        let limit = match session_search_limit(args, SESSION_SEARCH_IN_SESSION_DEFAULT_LIMIT) {
+            Ok(limit) => limit,
+            Err(e) => return session_search_error(e),
+        };
+        let mut lineage: Vec<String> = Vec::new();
+        let mut cursor = Some(session_id.clone());
+        while let Some(current) = cursor {
+            if lineage.contains(&current) || lineage.len() >= 64 {
+                break;
+            }
+            lineage.push(current.clone());
+            let current_id = hermes_contracts::SessionId::new(current);
+            cursor = match reader.load_session(&current_id) {
+                Ok(Some(record)) => record.parent_session_id.map(|p| p.as_str().to_owned()),
+                Ok(None) => None,
+                Err(e) => return session_search_error(format!("session_search: {e}")),
+            };
+        }
+        let filter = hermes_store::MessageSearchFilter {
+            role_filter: Some(roles),
+            session_ids: Some(lineage),
+            ..hermes_store::MessageSearchFilter::default()
+        };
+        let hits = match reader.search_messages(
+            &query,
+            &filter,
+            hermes_store::SearchSort::Relevance,
+            limit,
+            0,
+        ) {
+            Ok(hits) => hits,
+            Err(e) => return session_search_error(format!("session_search: {e}")),
+        };
+        let scanner = hermes_security::RegexSecretScanner::new();
+        let results: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|hit| {
+                serde_json::json!({
+                    "session_id": hit.session_id,
+                    "message_id": hit.message_id,
+                    "matched_role": hit.role,
+                    "match_message_id": hit.message_id,
+                    "snippet": scanner.redact_text(&hit.snippet),
+                    "timestamp": hit.timestamp,
+                })
+            })
+            .collect();
+        let count = results.len();
+        return serde_json::json!({
+            "success": true,
+            "mode": "search_session",
+            "session_id": session_id,
+            "query": query,
+            "results": results,
+            "count": count,
+        });
+    }
+    if query.is_empty() {
+        // Browse shape: most recent sessions (id order reversed),
+        // hidden sources excluded.
+        let limit = match session_search_limit(args, SESSION_SEARCH_BROWSE_DEFAULT_LIMIT) {
+            Ok(limit) => limit,
+            Err(e) => return session_search_error(e),
+        };
+        let sessions = match reader.list_sessions() {
+            Ok(sessions) => sessions,
+            Err(e) => return session_search_error(format!("session_search: {e}")),
+        };
+        let results: Vec<serde_json::Value> = sessions
+            .iter()
+            .rev()
+            .filter(|s| !SESSION_SEARCH_HIDDEN_SOURCES.contains(&s.source.as_str()))
+            .take(limit as usize)
+            .map(|s| {
+                serde_json::json!({
+                    "session_id": s.id,
+                    "link": format!("@session:{}", s.id),
+                    "source": s.source,
+                    "message_count": s.messages,
+                })
+            })
+            .collect();
+        let count = results.len();
+        return serde_json::json!({
+            "success": true,
+            "mode": "browse",
+            "results": results,
+            "count": count,
+            "message": "Showing recent sessions. Pass query= to search, or session_id+around_message_id to scroll.",
+        });
+    }
+    // Discovery shape: FTS across sessions, cron demoted, deduped
+    // per session keeping the first (best) hit.
+    let roles = match session_search_roles(args, &["user", "assistant"]) {
+        Ok(roles) => roles,
+        Err(e) => return session_search_error(e),
+    };
+    let limit = match session_search_limit(args, SESSION_SEARCH_DEFAULT_LIMIT) {
+        Ok(limit) => limit,
+        Err(e) => return session_search_error(e),
+    };
+    let sort = match args.get("sort") {
+        None | Some(serde_json::Value::Null) => hermes_store::SearchSort::Relevance,
+        Some(serde_json::Value::String(s)) if s == "newest" => hermes_store::SearchSort::Newest,
+        Some(serde_json::Value::String(s)) if s == "oldest" => hermes_store::SearchSort::Oldest,
+        Some(_) => {
+            return session_search_error("session_search: 'sort' must be 'newest' or 'oldest'.");
+        }
+    };
+    let filter = hermes_store::MessageSearchFilter {
+        exclude_sources: Some(
+            SESSION_SEARCH_HIDDEN_SOURCES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        ),
+        role_filter: Some(roles),
+        ..hermes_store::MessageSearchFilter::default()
+    };
+    let mut hits = match reader.search_messages(&query, &filter, sort, SESSION_SEARCH_SCAN_LIMIT, 0)
+    {
+        Ok(hits) => hits,
+        Err(e) => return session_search_error(format!("session_search: {e}")),
+    };
+    // Stable partition: interactive sessions before demoted sources.
+    hits.sort_by_key(|hit| SESSION_SEARCH_DEMOTED_SOURCES.contains(&hit.source.as_str()));
+    let scanner = hermes_security::RegexSecretScanner::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    for hit in &hits {
+        if results.len() >= limit as usize {
+            break;
+        }
+        if seen.contains(&hit.session_id) {
+            continue;
+        }
+        seen.push(hit.session_id.clone());
+        let title = reader
+            .session_title(&hit.session_id)
+            .ok()
+            .flatten()
+            .map(|t| scanner.redact_text(&t));
+        results.push(serde_json::json!({
+            "session_id": hit.session_id,
+            "link": format!("@session:{}", hit.session_id),
+            "when": session_search_when(hit.session_started),
+            "source": hit.source,
+            "model": hit.model.as_deref().unwrap_or("unknown"),
+            "title": title,
+            "matched_role": hit.role,
+            "match_message_id": hit.message_id,
+            "snippet": scanner.redact_text(&hit.snippet),
+        }));
+    }
+    let count = results.len();
+    let mut payload = serde_json::json!({
+        "success": true,
+        "mode": "discover",
+        "query": query,
+        "results": results,
+        "count": count,
+        "link_hint": "When referring the user to a session, write its `link` value verbatim inline mid-sentence. To read more around a result, scroll: session_search(session_id=..., around_message_id=match_message_id).",
+    });
+    if count == 0 {
+        payload["message"] = serde_json::json!(
+            "No matching sessions found. Broaden the query or try different keywords."
+        );
+    }
+    payload
+}
+
+/// Todo item content cap (upstream `MAX_TODO_CONTENT_CHARS`): the
+/// list is re-read after every compression, so unbounded content
+/// would defeat the compression it rides through.
+const TODO_MAX_CONTENT_CHARS: usize = 4000;
+/// Todo list length cap (upstream `MAX_TODO_ITEMS`); writes keep the
+/// priority head.
+const TODO_MAX_ITEMS: usize = 256;
+/// Marker appended when todo content is capped (upstream wording).
+const TODO_TRUNCATION_MARKER: &str = "… [truncated]";
+/// Valid todo statuses (upstream `VALID_STATUSES`).
+const TODO_VALID_STATUSES: [&str; 4] = ["pending", "in_progress", "completed", "cancelled"];
+
+/// One validated todo item (`{id, content, status, parent?}`).
+#[derive(Clone, PartialEq)]
+struct TodoItem {
+    id: String,
+    content: String,
+    status: String,
+    parent: Option<String>,
+}
+
+impl TodoItem {
+    fn to_json(&self) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "id": self.id,
+            "content": self.content,
+            "status": self.status,
+        });
+        if let Some(parent) = &self.parent {
+            entry["parent"] = serde_json::json!(parent);
+        }
+        entry
+    }
+}
+
+fn todo_cap_content(content: String) -> String {
+    if content.chars().count() > TODO_MAX_CONTENT_CHARS {
+        let keep = TODO_MAX_CONTENT_CHARS - TODO_TRUNCATION_MARKER.chars().count();
+        let head: String = content.chars().take(keep).collect();
+        format!("{head}{TODO_TRUNCATION_MARKER}")
+    } else {
+        content
+    }
+}
+
+/// Validate one raw item (upstream `TodoStore._validate`): missing
+/// fields normalize to placeholders, empty content is an error.
+fn todo_validate(item: &serde_json::Value) -> Result<TodoItem, String> {
+    let Some(obj) = item.as_object() else {
+        return Ok(TodoItem {
+            id: "?".to_owned(),
+            content: "(invalid item)".to_owned(),
+            status: "pending".to_owned(),
+            parent: None,
+        });
+    };
+    let item_id = obj
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "?".to_owned());
+    let content = obj
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if content.is_empty() {
+        return Err(format!(
+            "Todo item '{item_id}' has empty or missing content. Each item must have a non-empty description."
+        ));
+    }
+    let status_raw = obj
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let status = if TODO_VALID_STATUSES.contains(&status_raw.as_str()) {
+        status_raw
+    } else {
+        "pending".to_owned()
+    };
+    let parent = obj
+        .get("parent")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(TodoItem {
+        id: item_id,
+        content: todo_cap_content(content),
+        status,
+        parent,
+    })
+}
+
+/// Collapse duplicate ids keeping the last occurrence in its
+/// position (upstream `_dedupe_by_id`); non-objects keep a synthetic
+/// key so validation normalizes them.
+fn todo_dedupe(raw: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut last_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, item) in raw.iter().enumerate() {
+        let key = item
+            .as_object()
+            .and_then(|obj| obj.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|| format!("__invalid_{i}"));
+        last_index.insert(if key.is_empty() { "?".to_owned() } else { key }, i);
+    }
+    let mut indices: Vec<usize> = last_index.values().copied().collect();
+    indices.sort_unstable();
+    indices.into_iter().map(|i| raw[i].clone()).collect()
+}
+
+/// Lift the in-progress step ahead of any earlier pending
+/// placeholder (upstream `_normalize_order`); nested lists keep
+/// authored order.
+fn todo_normalize_order(items: Vec<TodoItem>) -> Vec<TodoItem> {
+    if items.iter().any(|item| item.parent.is_some()) {
+        return items;
+    }
+    let statuses: Vec<&str> = items.iter().map(|item| item.status.as_str()).collect();
+    let Some(active) = statuses.iter().position(|s| *s == "in_progress") else {
+        return items;
+    };
+    let Some(pending) = statuses[..active].iter().position(|s| *s == "pending") else {
+        return items;
+    };
+    let mut normalized = items;
+    let item = normalized.remove(active);
+    normalized.insert(pending, item);
+    normalized
+}
+
+/// Drop dangling parent refs and break cycles (upstream
+/// `_sanitize_parents`); affected items become roots.
+fn todo_sanitize_parents(items: &mut [TodoItem]) {
+    let ids: std::collections::HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
+    for item in items.iter_mut() {
+        if let Some(parent) = &item.parent
+            && !ids.contains(parent.as_str())
+        {
+            item.parent = None;
+        }
+    }
+    for idx in 0..items.len() {
+        let mut walked: std::collections::HashSet<String> =
+            std::collections::HashSet::from([items[idx].id.clone()]);
+        let mut cursor = idx;
+        while let Some(parent) = items[cursor].parent.clone() {
+            if walked.contains(&parent) {
+                // Cut at the node the loop returns to (upstream walk).
+                if let Some(target) = items.iter().position(|item| item.id == parent) {
+                    items[target].parent = None;
+                }
+                break;
+            }
+            walked.insert(parent.clone());
+            match items.iter().position(|item| item.id == parent) {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+    }
+}
+
+fn todo_settle(items: &mut Vec<TodoItem>) {
+    items.truncate(TODO_MAX_ITEMS);
+    todo_sanitize_parents(items);
+}
+
+fn todo_summary(items: &[TodoItem]) -> serde_json::Value {
+    let mut summary = serde_json::json!({"total": items.len()});
+    for status in TODO_VALID_STATUSES {
+        summary[status] =
+            serde_json::json!(items.iter().filter(|item| item.status == status).count());
+    }
+    summary
+}
+
+/// Register the real `todo_list` tool (upstream
+/// `tools/todo_tool.py`, toolset `todo`). Upstream keeps the list
+/// in-memory on the per-session agent; this build persists it per
+/// session in the own profile DB's `state_meta` table under
+/// `todo:<session_id>` (JSON `{todos, revision}`), read fresh per
+/// call so disk stays truth. There is no `/todo` TUI verb in this
+/// build, so the tool result is the only surface. Every call
+/// returns the full list plus its monotonic revision.
+fn register_todo_tool(
+    registry: &HermesToolRegistry,
+    store: Arc<StoreHolder>,
+    session_id: &str,
+) -> hermes_contracts::ContractsResult<()> {
+    let session_id = session_id.to_owned();
+    let spec = hermes_contracts::ToolSpec {
+        name: "todo_list".to_owned(),
+        description:
+            "Track a task list for multi-step work (3+ steps). Call with no parameters to read \
+             the current list; pass todos to write (merge=true updates by id and appends new \
+             items, merge=false replaces the whole list). List order is priority. Only ONE item \
+             in_progress at a time. Break large phases into subtasks via parent. Mark an item \
+             completed only after the work is verified done. Always returns the full current \
+             list with its revision."
+                .to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "description": "Task items to write.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "content": {"type": "string", "description": "Task description"},
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"]},
+                            "parent": {"type": "string", "description": "Optional id of another item, making this a nested subtask. Omit for top-level."}
+                        },
+                        "required": ["id", "content", "status"]
+                    }
+                },
+                "merge": {"type": "boolean", "description": "true: update existing items by id, add new ones. false: replace the entire list with a fresh plan.", "default": false}
+            },
+            "required": []
+        }),
+    };
+    let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
+        let store = store.clone();
+        let session_id = session_id.clone();
+        async move { Ok(todo_tool_payload(&store, &session_id, &args)) }
+    });
+    registry.register_with_handler(spec, handler)
+}
+
+fn todo_tool_error(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({"success": false, "error": message.into()})
+}
+
+/// Load `(items, revision)` for one session from `state_meta`.
+/// Absent reads as the empty list at revision 0; corrupt stored
+/// JSON is an honest error (never silently dropped).
+fn todo_load(store: &StoreHolder, key: &str) -> Result<(Vec<TodoItem>, u64), String> {
+    let text = match store.get_state_meta(key) {
+        Ok(text) => text,
+        Err(e) => return Err(format!("todo store read failed: {e}")),
+    };
+    let Some(text) = text else {
+        return Ok((Vec::new(), 0));
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("stored todo list is corrupt ({e}); nothing was changed"))?;
+    let revision = parsed
+        .get("revision")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut items = Vec::new();
+    if let Some(raw_items) = parsed.get("todos").and_then(serde_json::Value::as_array) {
+        for raw in raw_items {
+            items.push(
+                todo_validate(raw).map_err(|e| {
+                    format!("stored todo list is corrupt ({e}); nothing was changed")
+                })?,
+            );
+        }
+    }
+    Ok((items, revision))
+}
+
+/// `todo_list` dispatch: read when `todos` is absent, else replace
+/// (default) or merge-by-id. Validation failures change nothing;
+/// the revision bumps only when the list actually changed.
+fn todo_tool_payload(
+    store: &StoreHolder,
+    session_id: &str,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let key = format!("todo:{session_id}");
+    let (before, revision) = match todo_load(store, &key) {
+        Ok(loaded) => loaded,
+        Err(e) => return todo_tool_error(e),
+    };
+    let Some(raw_todos) = args.get("todos").filter(|v| !v.is_null()) else {
+        return serde_json::json!({
+            "success": true,
+            "todos": before.iter().map(TodoItem::to_json).collect::<Vec<_>>(),
+            "revision": revision,
+            "summary": todo_summary(&before),
+        });
+    };
+    let Some(raw_array) = raw_todos.as_array() else {
+        return todo_tool_error(format!(
+            "todo_list: 'todos' must be a list, got {}",
+            match raw_todos {
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Object(_) => "object",
+                _ => "value",
+            }
+        ));
+    };
+    let merge = args
+        .get("merge")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let deduped = todo_dedupe(raw_array);
+    let mut items: Vec<TodoItem> = Vec::new();
+    if merge {
+        items = before.clone();
+        for raw in &deduped {
+            let Some(obj) = raw.as_object() else {
+                // Non-object inputs cannot merge by id; upstream
+                // skips id-less merge entries entirely.
+                continue;
+            };
+            let item_id = obj
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if item_id.is_empty() {
+                continue;
+            }
+            let existing = items.iter().position(|item| item.id == item_id);
+            match existing {
+                None => match todo_validate(raw) {
+                    Ok(validated) => items.push(validated),
+                    Err(e) => return todo_tool_error(e),
+                },
+                Some(pos) => {
+                    if let Some(content) = obj.get("content").and_then(serde_json::Value::as_str)
+                        && !content.is_empty()
+                    {
+                        items[pos].content = todo_cap_content(content.trim().to_owned());
+                    }
+                    if let Some(status) = obj.get("status").and_then(serde_json::Value::as_str) {
+                        let lowered = status.trim().to_lowercase();
+                        if TODO_VALID_STATUSES.contains(&lowered.as_str()) {
+                            items[pos].status = lowered;
+                        }
+                    }
+                    if let Some(parent) = obj.get("parent") {
+                        let trimmed = parent.as_str().unwrap_or("").trim().to_owned();
+                        items[pos].parent = (!trimmed.is_empty()).then_some(trimmed);
+                    }
+                }
+            }
+        }
+        items = todo_normalize_order(items);
+    } else {
+        for raw in &deduped {
+            match todo_validate(raw) {
+                Ok(validated) => items.push(validated),
+                Err(e) => return todo_tool_error(e),
+            }
+        }
+        items = todo_normalize_order(items);
+    }
+    todo_settle(&mut items);
+    let new_revision = if items != before {
+        revision + 1
+    } else {
+        revision
+    };
+    if items != before {
+        let stored = serde_json::json!({
+            "todos": items.iter().map(TodoItem::to_json).collect::<Vec<_>>(),
+            "revision": new_revision,
+        });
+        let text = stored.to_string();
+        if let Err(e) = store.set_state_meta(&key, &text) {
+            return todo_tool_error(format!("todo store write failed: {e}"));
+        }
+    }
+    serde_json::json!({
+        "success": true,
+        "todos": items.iter().map(TodoItem::to_json).collect::<Vec<_>>(),
+        "revision": new_revision,
+        "summary": todo_summary(&items),
+    })
+}
+
+/// Max tasks per `delegate_task` call (upstream default
+/// `delegation.max_concurrent_children` = 10, config_defaults.py).
+const MAX_DELEGATE_TASKS: usize = 10;
+/// Delegation nesting bound (upstream default
+/// `delegation.max_spawn_depth` = 1, flat: parent at depth 0 may
+/// spawn depth-1 children, children may not delegate further).
+const MAX_DELEGATE_DEPTH: u8 = 1;
+/// Per-task synchronous wait in this build (upstream top-level
+/// delegations run in the background; here the call waits and a
+/// task outliving the wait is reported `running` with its id).
+const DELEGATE_TASK_TIMEOUT_SECS: u64 = 600;
+/// Tools a delegate child never receives (upstream
+/// `DELEGATE_BLOCKED_TOOLS` intersected with this build's registry:
+/// no recursive delegation, no user interaction, no shared-memory
+/// writes, no scheduling in the parent's name).
+const DELEGATE_BLOCKED_TOOLS: [&str; 4] = ["delegate_task", "clarify", "memory", "cronjob_manage"];
+/// Counter uniquifying delegate child session ids within a process.
+static DELEGATE_CHILD_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn delegate_child_session_id() -> String {
+    let counter = DELEGATE_CHILD_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("delegate-{nanos:x}-{counter}")
+}
+
+/// Tool-deny decorator for delegate child turns: denied tools are
+/// neither listed nor dispatched (a model cannot call its way
+/// around the blocklist by hallucinating a name).
+struct DenyToolsRegistry {
+    inner: Arc<dyn hermes_contracts::ToolRegistry>,
+    denied: std::collections::BTreeSet<String>,
+}
+
+#[async_trait::async_trait]
+impl hermes_contracts::ToolRegistry for DenyToolsRegistry {
+    fn register(&self, spec: hermes_contracts::ToolSpec) -> hermes_contracts::ContractsResult<()> {
+        self.inner.register(spec)
+    }
+
+    fn list(&self) -> Vec<hermes_contracts::ToolSpec> {
+        self.inner
+            .list()
+            .into_iter()
+            .filter(|spec| !self.denied.contains(&spec.name))
+            .collect()
+    }
+
+    fn describe(&self, name: &str) -> Option<hermes_contracts::ToolSpec> {
+        (!self.denied.contains(name))
+            .then(|| self.inner.describe(name))
+            .flatten()
+    }
+
+    async fn dispatch(
+        &self,
+        call: hermes_contracts::ToolCall,
+    ) -> hermes_contracts::ContractsResult<serde_json::Value> {
+        if self.denied.contains(&call.name) {
+            let message = format!(
+                "BLOCKED: tool '{}' is not available to subagents (delegate_task blocked-tools policy). The call was not run.",
+                call.name
+            );
+            return Ok(serde_json::json!({
+                "error": message,
+                "content": message,
+                "is_error": true,
+            }));
+        }
+        self.inner.dispatch(call).await
+    }
+}
+
+/// Production [`hermes_cron::TurnFn`]: one real child turn over a
+/// cloned chat context in a dedicated `delegate-<id>` session,
+/// with the blocked-tools decorator applied (see
+/// `run_one_turn_inner_ex`). Cancellation drops the child future
+/// at its next await point.
+struct ContextDelegateTurnFn {
+    ctx: ChatContext,
+    depth: u8,
+    overrides: ChatOverrides,
+}
+
+#[async_trait::async_trait]
+impl hermes_cron::TurnFn for ContextDelegateTurnFn {
+    async fn run_turn(
+        &self,
+        prompt: &str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<String, String> {
+        let mut ctx = tui::clone_context(&self.ctx);
+        ctx.session_id = delegate_child_session_id();
+        let turn = run_one_turn_inner_ex(
+            &ctx,
+            prompt,
+            self.depth + 1,
+            &self.overrides,
+            &DELEGATE_BLOCKED_TOOLS,
+        );
+        tokio::select! {
+            biased;
+            result = turn => result,
+            _ = cancel.cancelled() => Err("delegate cancelled before completion".to_owned()),
+        }
+    }
+}
+
+/// Child-turn seam for a registry built at `depth`, unless the
+/// delegation depth bound is reached (then `delegate_task` answers
+/// with an honest error, like cron `run` without a runner).
+fn delegate_turn_fn_for(
+    ctx: &ChatContext,
+    depth: u8,
+    overrides: &ChatOverrides,
+) -> Option<Arc<dyn hermes_cron::TurnFn>> {
+    if depth >= MAX_DELEGATE_DEPTH {
+        None
+    } else {
+        Some(Arc::new(ContextDelegateTurnFn {
+            ctx: tui::clone_context(ctx),
+            depth,
+            overrides: overrides.clone(),
+        }))
+    }
+}
+
+/// Register the real `delegate_task` tool (upstream
+/// `tools/delegate_task_tool.py`, toolset `delegation`). Subset of
+/// the upstream schema: `tasks[]` of `{goal, context}` plus the
+/// legacy top-level `goal`/`context` single-task shape. Tasks run
+/// through the cron crate's [`hermes_cron::DelegateRunner`] over
+/// the injected child-turn seam and are awaited synchronously in
+/// this build (upstream top-level calls run in the background);
+/// children never receive the blocked tools above.
+fn register_delegate_tool(
+    registry: &HermesToolRegistry,
+    profile_home: &Path,
+    session_id: &str,
+    delegate_turn: Option<Arc<dyn hermes_cron::TurnFn>>,
+) -> hermes_contracts::ContractsResult<()> {
+    let home = profile_home.to_path_buf();
+    let parent_session = session_id.to_owned();
+    let spec = hermes_contracts::ToolSpec {
+        name: "delegate_task".to_owned(),
+        description:
+            "Spawn subagent(s) for delegated work. tasks: [{goal (required), context}] — or \
+             legacy top-level goal/context for one task. Each task runs as a real agent turn in \
+             its own session with delegate_task, clarify, memory, and cronjob_manage withheld, \
+             at depth 1 of 1 (children cannot delegate further). This build runs tasks \
+             synchronously: the call waits for each child (up to 600s per task) and returns its \
+             final text inline; a task still running at the wait is reported with its \
+             delegation id."
+                .to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "goal": {"type": "string", "description": "What this subagent should accomplish. Be specific and self-contained."},
+                            "context": {"type": "string", "description": "Background THIS child needs: file paths, error messages, constraints."}
+                        },
+                        "required": ["goal"]
+                    }
+                },
+                "goal": {"type": "string", "description": "Legacy single-task shape: what this subagent should accomplish."},
+                "context": {"type": "string", "description": "Legacy single-task shape: background for the child."}
+            },
+            "required": []
+        }),
+    };
+    let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
+        let home = home.clone();
+        let parent_session = parent_session.clone();
+        let delegate_turn = delegate_turn.clone();
+        async move { Ok(delegate_tool_payload(&home, &parent_session, &delegate_turn, &args).await) }
+    });
+    registry.register_with_handler(spec, handler)
+}
+
+fn delegate_tool_error(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({"success": false, "error": message.into()})
+}
+
+/// `delegate_task` dispatch: validate the batch, spawn every task
+/// through the delegation runner, then wait each to a terminal
+/// state (bounded). Per-task failures ride in `results`; batch
+/// validation failures change nothing.
+async fn delegate_tool_payload(
+    profile_home: &Path,
+    parent_session: &str,
+    delegate_turn: &Option<Arc<dyn hermes_cron::TurnFn>>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    // Parse (goal, context) pairs: tasks[] wins, else legacy goal.
+    let mut tasks: Vec<(String, String)> = Vec::new();
+    match args.get("tasks") {
+        Some(serde_json::Value::Null) | None => {
+            let goal = args
+                .get("goal")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if goal.is_empty() {
+                return delegate_tool_error("delegate_task needs tasks[] or a top-level goal.");
+            }
+            let context = args
+                .get("context")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            tasks.push((goal, context));
+        }
+        Some(serde_json::Value::Array(items)) => {
+            if items.is_empty() {
+                return delegate_tool_error("delegate_task: 'tasks' must be a non-empty array.");
+            }
+            if items.len() > MAX_DELEGATE_TASKS {
+                return delegate_tool_error(format!(
+                    "delegate_task: at most {MAX_DELEGATE_TASKS} tasks per call; split the batch."
+                ));
+            }
+            for (index, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return delegate_tool_error(format!(
+                        "delegate_task: tasks[{index}] must be an object with a goal."
+                    ));
+                };
+                let goal = obj
+                    .get("goal")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if goal.is_empty() {
+                    return delegate_tool_error(format!(
+                        "delegate_task: tasks[{index}].goal must be non-empty text."
+                    ));
+                }
+                let context = obj
+                    .get("context")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                tasks.push((goal, context));
+            }
+        }
+        Some(_) => {
+            return delegate_tool_error(
+                "delegate_task: 'tasks' must be an array of {goal, context} objects.",
+            );
+        }
+    }
+    let Some(turn) = delegate_turn.clone() else {
+        return delegate_tool_error(format!(
+            "delegate_task is unavailable at this nesting depth (max depth {MAX_DELEGATE_DEPTH}); tasks not run, nothing changed"
+        ));
+    };
+    let store = match hermes_cron::CronStore::open(&profile_home.join("cron.db")) {
+        Ok(store) => Arc::new(store),
+        Err(e) => {
+            return delegate_tool_error(format!(
+                "delegate_task: cannot open delegation store: {e}"
+            ));
+        }
+    };
+    let runner = hermes_cron::DelegateRunner::new(store);
+    // Spawn the whole batch first (children run concurrently),
+    // then wait each in order.
+    let mut spawned: Vec<(usize, String, String)> = Vec::new(); // (index, goal, id)
+    let mut failures: Vec<serde_json::Value> = Vec::new();
+    for (index, (goal, context)) in tasks.iter().enumerate() {
+        let prompt = if context.is_empty() {
+            goal.clone()
+        } else {
+            format!("{goal}\n\nContext:\n{context}")
+        };
+        let request = hermes_cron::DelegateRequest {
+            id: None,
+            prompt,
+            parent_session: Some(parent_session.to_owned()),
+        };
+        match runner.spawn(request, turn.clone()) {
+            Ok(id) => spawned.push((index, goal.clone(), id)),
+            Err(e) => failures.push(serde_json::json!({
+                "index": index,
+                "goal": goal,
+                "delegation_id": null,
+                "state": "failed",
+                "error": format!("spawn failed: {e}"),
+            })),
+        }
+    }
+    let mut results: Vec<serde_json::Value> = failures;
+    let timeout = Duration::from_secs(DELEGATE_TASK_TIMEOUT_SECS);
+    for (index, goal, id) in spawned {
+        match runner.wait(&id, timeout).await {
+            Ok(result) => {
+                let mut entry = serde_json::json!({
+                    "index": index,
+                    "goal": goal,
+                    "delegation_id": id,
+                    "state": result.state.as_str(),
+                });
+                if let Some(text) = &result.text {
+                    entry["summary"] = serde_json::json!(text);
+                }
+                if let Some(error) = &result.error {
+                    entry["error"] = serde_json::json!(error);
+                }
+                if !result.state.is_terminal() {
+                    entry["detail"] = serde_json::json!(format!(
+                        "still running after the {DELEGATE_TASK_TIMEOUT_SECS}s synchronous wait in this build; delegation {id} continues in the background (cron.db delegations table)"
+                    ));
+                }
+                results.push(entry);
+            }
+            Err(e) => results.push(serde_json::json!({
+                "index": index,
+                "goal": goal,
+                "delegation_id": id,
+                "state": "failed",
+                "error": format!("delegation result unavailable: {e}"),
+            })),
+        }
+    }
+    results.sort_by_key(|entry| entry["index"].as_u64().unwrap_or(0));
+    let count = results.len();
+    serde_json::json!({
+        "success": true,
+        "results": results,
+        "count": count,
+    })
+}
+
+/// `execute_code` timeout (upstream 5-minute sandbox limit).
+const EXECUTE_CODE_TIMEOUT_SECS: u64 = 300;
+/// Head/tail cap on captured stdout/stderr (upstream shows ~50KB
+/// inline; the full text spills to a file upstream — this build
+/// truncates with a marker instead).
+const EXECUTE_CODE_MAX_OUTPUT_CHARS: usize = 50_000;
+/// Marker for capped execute_code output.
+const EXECUTE_CODE_TRUNCATION_MARKER: &str = "… [truncated]";
+
+/// Register the real `execute_code` tool (upstream
+/// `tools/code_execution_tool.py`, toolset `code_execution`).
+/// Subset of upstream: each call is a fresh `python3 -c`
+/// subprocess in the workspace directory — no persistent kernel,
+/// no `hermes_tools` helpers, `reset` accepted and ignored — with
+/// the upstream 300s timeout and output cap. The CLI approval
+/// gate classifies the code exactly like a terminal command
+/// before dispatch, so this cannot bypass terminal approvals.
+fn register_execute_code_tool(
+    registry: &HermesToolRegistry,
+    base_dir: &Path,
+) -> hermes_contracts::ContractsResult<()> {
+    let base_dir = base_dir.to_path_buf();
+    let spec = hermes_contracts::ToolSpec {
+        name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
+        description: "Run Python code in a fresh python3 subprocess (one-shot: no state persists \
+             between calls, no hermes_tools helpers; reset is accepted and ignored). \
+             Runs in the workspace directory with a 300 second timeout; stdout/stderr are \
+             capped head/tail at 50k characters. Print your final result to stdout. \
+             For shell commands use terminal instead."
+            .to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Python code to execute; print your final result to stdout."},
+                "reset": {"type": "boolean", "description": "Accepted for upstream compatibility; ignored (every call is a fresh process)."}
+            },
+            "required": ["code"]
+        }),
+    };
+    let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
+        let base_dir = base_dir.clone();
+        async move { Ok(execute_code_payload(&base_dir, &args).await) }
+    });
+    registry.register_with_handler(spec, handler)
+}
+
+fn execute_code_tool_error(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({"success": false, "status": "error", "error": message.into()})
+}
+
+/// Cap one captured stream head/tail with a truncation marker.
+fn execute_code_cap_output(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= EXECUTE_CODE_MAX_OUTPUT_CHARS {
+        return text.to_owned();
+    }
+    let marker = EXECUTE_CODE_TRUNCATION_MARKER;
+    let budget = EXECUTE_CODE_MAX_OUTPUT_CHARS - marker.chars().count();
+    let head_len = budget / 2;
+    let tail_len = budget - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total - tail_len).collect();
+    format!("{head}\n{marker}\n{tail}")
+}
+
+async fn execute_code_payload(base_dir: &Path, args: &serde_json::Value) -> serde_json::Value {
+    execute_code_payload_with_timeout(base_dir, args, EXECUTE_CODE_TIMEOUT_SECS).await
+}
+
+/// `execute_code` dispatch with an explicit timeout (tests use a
+/// short one). Misdirected `command` calls and non-string code
+/// answer with upstream's actionable redirect errors.
+async fn execute_code_payload_with_timeout(
+    base_dir: &Path,
+    args: &serde_json::Value,
+    timeout_secs: u64,
+) -> serde_json::Value {
+    if args.get("code").is_none() && args.get("command").is_some() {
+        return execute_code_tool_error(
+            "execute_code received a 'command' parameter, but it requires Python source in 'code'. Use terminal(command=...) for shell commands; for Python, retry as execute_code(code=...).",
+        );
+    }
+    let code = match args.get("code") {
+        None | Some(serde_json::Value::Null) => {
+            return execute_code_tool_error(
+                "No code provided. execute_code requires a non-empty 'code' parameter containing Python source. To run shell commands, use terminal(command=...).",
+            );
+        }
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(other) => {
+            let kind = match other {
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+                _ => "value",
+            };
+            return execute_code_tool_error(format!(
+                "execute_code received a {kind} in 'code', but it requires Python source as a string. Retry as execute_code(code=\"...\")."
+            ));
+        }
+    };
+    if code.trim().is_empty() {
+        return execute_code_tool_error(
+            "No code provided. execute_code requires a non-empty 'code' parameter containing Python source. To run shell commands, use terminal(command=...).",
+        );
+    }
+    let mut command = tokio::process::Command::new("python3");
+    command
+        .arg("-c")
+        .arg(&code)
+        .current_dir(base_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return execute_code_tool_error(format!("execute_code: failed to launch python3: {e}"));
+        }
+    };
+    let output = match tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            return execute_code_tool_error(format!(
+                "execute_code: python3 did not run to completion: {e}"
+            ));
+        }
+        Err(_) => {
+            return serde_json::json!({
+                "success": false,
+                "status": "timeout",
+                "error": format!("execute_code timed out after {timeout_secs}s; the process was killed"),
+                "output": "",
+                "stderr": "",
+                "exit_code": null,
+            });
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_code = output.status.code();
+    if output.status.success() {
+        serde_json::json!({
+            "success": true,
+            "status": "success",
+            "output": execute_code_cap_output(&stdout),
+            "stderr": execute_code_cap_output(&stderr),
+            "exit_code": exit_code,
+        })
+    } else {
+        serde_json::json!({
+            "success": false,
+            "status": "error",
+            "output": execute_code_cap_output(&stdout),
+            "stderr": execute_code_cap_output(&stderr),
+            "exit_code": exit_code,
+        })
+    }
+}
+
 /// Heartbeat cadence for a running manual cron run: the claim
 /// lease is `DEFAULT_CLAIM_TTL_SECONDS` (300 s), so 60 s refreshes
 /// leave ample margin (upstream heartbeats at 10 s).
 const CRON_RUN_HEARTBEAT_SECONDS: u64 = 60;
 
-/// Cap on preloaded skill body characters per skill, mirroring the
-/// `skill_view` tool's cap so a run prompt cannot be flooded.
-const MAX_CRON_SKILL_CHARS: usize = 200_000;
-
-/// Assemble a manual run's prompt (upstream
-/// `cron/scheduler_prompt.py` `_build_job_prompt` reduced): every
-/// skill on the job is loaded in full, in order, as a stable prefix,
-/// then the job payload, then a transient `## Run Context` extra
-/// prompt when given. An unknown/unreadable skill is a hard error
-/// BEFORE any claim on manual surfaces (the user can fix it with
-/// edit); nothing is run and nothing changes.
+/// CLI-facing alias for the extracted
+/// [`hermes_agent::turn_factory::assemble_cron_prompt`] (wave 10
+/// extraction — one assembly implementation, shared with the
+/// daemon cron ticker).
 pub(crate) fn build_job_prompt(
     job: &hermes_cron::Job,
     skills_roots: &[PathBuf],
     extra_prompt: Option<&str>,
 ) -> Result<String, String> {
-    let mut parts: Vec<String> = Vec::new();
-    for name in &job.skills {
-        let path = hermes_tools::skill_file_for(skills_roots, name).ok_or_else(|| {
-            format!("unknown skill '{name}' (not found in the configured skills directories)")
-        })?;
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read skill '{name}' ({}): {e}", path.display()))?;
-        let body = if text.chars().count() > MAX_CRON_SKILL_CHARS {
-            let head: String = text.chars().take(MAX_CRON_SKILL_CHARS).collect();
-            format!("{head}\n…(truncated)")
-        } else {
-            text
-        };
-        parts.push(format!("## Preloaded skill: {name}\n\n{body}"));
-    }
-    if !job.payload.is_empty() {
-        parts.push(job.payload.clone());
-    }
-    if let Some(extra) = extra_prompt
-        && !extra.trim().is_empty()
-    {
-        parts.push(format!("## Run Context\n{extra}"));
-    }
-    Ok(parts.join("\n\n"))
+    hermes_agent::turn_factory::assemble_cron_prompt(job, skills_roots, extra_prompt)
 }
 
 /// Claim a job for a manual run in a short-lived store scope (the
@@ -3828,8 +6053,10 @@ fn cron_job_json(job: &hermes_cron::Job) -> serde_json::Value {
 /// `tools/cronjob_tools.py`, toolset `cronjob`). The schema mirrors
 /// only the subset this build's store can honor — fields with no
 /// Rust backing (`script`, `workdir`, model/provider pins, …) are
-/// omitted entirely rather than accepted-and-dropped, and `cancel`
-/// is omitted (no live-run registry exists to cancel). The tool is
+/// omitted entirely rather than accepted-and-dropped. `cancel`
+/// clears the job's live claim and finishes its attempt as
+/// cancelled (store-level; a runner still executing elsewhere is
+/// fenced off from recording its result). The tool is
 /// NOT approval-gated: the gate in this binary classifies only
 /// `terminal` dispatches and delegates every other tool untouched
 /// (see `approval.rs` module doc), and creating/pausing/deleting a
@@ -3855,13 +6082,17 @@ fn register_cronjob_tool(
              only and is never saved. Schedule forms: 5-field cron ('0 9 * * *'), 'every 30m', a \
              bare duration ('30m'), 'in 2h', or an ISO timestamp. deliver: 'local', 'origin' \
              (mapped to local in this build), 'platform:target', or a bare local target. \
-             skills are preloaded in full before each run. cancel is not supported."
+             skills are preloaded in full before each run. cancel stops a job's LIVE run \
+             (clears its claim, finishes the attempt as cancelled) without touching its \
+             schedule; a no-op when nothing is running. Optional reason is recorded on the \
+             cancelled attempt."
                 .to_owned(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["create", "list", "update", "pause", "resume", "remove", "run"]},
+                "action": {"type": "string", "enum": ["create", "list", "update", "pause", "resume", "remove", "run", "cancel"]},
                 "job_id": {"type": "string"},
+                "reason": {"type": "string", "description": "Cancel only: why the live run is being stopped (recorded on the attempt)."},
                 "prompt": {"type": "string"},
                 "schedule": {"type": "string"},
                 "name": {"type": "string"},
@@ -4079,7 +6310,7 @@ async fn cronjob_tool_payload(
                 Err(e) => cron_tool_error(e.to_string()),
             }
         }
-        "pause" | "resume" | "remove" | "update" | "run" => {
+        "pause" | "resume" | "remove" | "update" | "run" | "cancel" => {
             let Some(token) = job_ref() else {
                 return cron_tool_error(format!("action '{action}' needs a job_id."));
             };
@@ -4109,6 +6340,40 @@ async fn cronjob_tool_payload(
                     }
                     Err(e) => cron_tool_error(e.to_string()),
                 },
+                "cancel" => {
+                    let reason = match args.get("reason") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(serde_json::Value::String(text)) => Some(text.as_str()),
+                        Some(_) => return cron_tool_error("cancel: 'reason' must be a string."),
+                    };
+                    match store.cancel_running_claim(&job.id, reason, &now) {
+                        Ok(Some(attempt_id)) => {
+                            let fresh = match store.get_job(&job.id) {
+                                Ok(Some(updated)) => updated,
+                                _ => job.clone(),
+                            };
+                            serde_json::json!({
+                                "success": true,
+                                "cancelled": true,
+                                "execution_id": if attempt_id.is_empty() {
+                                    serde_json::Value::Null
+                                } else {
+                                    serde_json::json!(attempt_id)
+                                },
+                                "job": cron_job_json(&fresh),
+                                "detail": "Cancel requested: the live claim was cleared and its attempt finished as cancelled. A runner still executing in another process will fail to record its result (claim fenced); the schedule and repeat budget are untouched.",
+                            })
+                        }
+                        Ok(None) => serde_json::json!({
+                            "success": true,
+                            "cancelled": false,
+                            "execution_id": null,
+                            "job": cron_job_json(&job),
+                            "detail": "No run of this job is in flight — nothing to cancel.",
+                        }),
+                        Err(e) => cron_tool_error(e.to_string()),
+                    }
+                }
                 "remove" => match store.delete_job(&job.id) {
                     Ok(true) => serde_json::json!({
                         "success": true,
@@ -4278,11 +6543,8 @@ async fn cronjob_tool_payload(
                 }
             }
         }
-        "cancel" => cron_tool_error(
-            "action 'cancel' is not supported in this build: there is no live-run registry to cancel; remove the job instead (nothing was changed)",
-        ),
         _ => cron_tool_error(format!(
-            "unknown cronjob action '{action_raw}' (supported: create, list, update, pause, resume, remove, run)"
+            "unknown cronjob action '{action_raw}' (supported: create, list, update, pause, resume, remove, run, cancel)"
         )),
     }
 }
@@ -4302,6 +6564,10 @@ fn cli_tool_groups(definitions: &[serde_json::Value]) -> Vec<(String, Vec<String
             "terminal" => "terminal",
             "skill_view" => "skills",
             "cronjob_manage" => "cronjob",
+            "session_search" => "session_search",
+            "todo_list" => "todo",
+            "delegate_task" => "delegation",
+            "execute_code" => "code_execution",
             _ => "other",
         };
         groups
@@ -4340,8 +6606,42 @@ fn gated_registry(
     Arc::new(registry)
 }
 
-async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, String> {
-    run_one_turn_inner(ctx, user_text, 0).await
+async fn run_one_turn(
+    ctx: &ChatContext,
+    user_text: &str,
+    overrides: &ChatOverrides,
+) -> Result<String, String> {
+    run_one_turn_inner(ctx, user_text, 0, overrides).await
+}
+
+/// Preloaded-skill prefix for a fresh session's first turn
+/// (upstream `-s/--skills`: bodies ride the first user turn when
+/// the stored transcript is still empty; later turns carry them
+/// in history already).
+async fn preloaded_prefix(ctx: &ChatContext, overrides: &ChatOverrides) -> String {
+    if overrides.skill_bodies.is_empty() {
+        return String::new();
+    }
+    let fresh = ctx
+        .store
+        .load_messages(&SessionId::new(ctx.session_id.clone()))
+        .await
+        .map(|messages| messages.is_empty())
+        .unwrap_or(true);
+    if !fresh {
+        return String::new();
+    }
+    let mut parts: Vec<String> = overrides
+        .skill_bodies
+        .iter()
+        .map(|(name, body)| format!("## Preloaded skill: {name}\n\n{body}"))
+        .collect();
+    parts.push(String::new());
+    let mut prefix = parts.join("\n\n");
+    if !prefix.ends_with("\n\n") {
+        prefix.push_str("\n\n");
+    }
+    prefix
 }
 
 /// `run_one_turn` at a cronjob nesting depth (`ContextCronTurnRunner`
@@ -4350,6 +6650,22 @@ async fn run_one_turn_inner(
     ctx: &ChatContext,
     user_text: &str,
     depth: u8,
+    overrides: &ChatOverrides,
+) -> Result<String, String> {
+    run_one_turn_inner_ex(ctx, user_text, depth, overrides, &[]).await
+}
+
+/// `run_one_turn_inner` with an optional tool-deny list (delegate
+/// child turns withhold `DELEGATE_BLOCKED_TOOLS`; every other
+/// caller passes an empty slice). The deny decorator wraps the
+/// gated/filtered registry so denied tools are invisible to the
+/// child model and undispatched if called anyway.
+async fn run_one_turn_inner_ex(
+    ctx: &ChatContext,
+    user_text: &str,
+    depth: u8,
+    overrides: &ChatOverrides,
+    deny_tools: &[&str],
 ) -> Result<String, String> {
     // REPL/oneshot have no prompt surface: the gate runs with a
     // DenyPrompt (fail closed). Safe commands run; Ask/Dangerous
@@ -4359,21 +6675,38 @@ async fn run_one_turn_inner(
     // guardian APPROVE still runs and a guardian DENY blocks at
     // once, but an ESCALATE has no card to escalate to and blocks
     // fail-closed like any other Ask here.
+    let effective_text = format!("{}{user_text}", preloaded_prefix(ctx, overrides).await);
+    let gated = gated_registry(
+        ctx,
+        cli_tool_registry_with_runner(
+            &ctx.skills_roots,
+            &ctx.profile_home,
+            ctx.store.clone(),
+            &ctx.session_id,
+            cron_turn_runner_for(ctx, depth, overrides),
+            delegate_turn_fn_for(ctx, depth, overrides),
+        )?,
+        Arc::new(hermes_security::DenyPrompt),
+        None,
+    );
+    let registry: Arc<dyn hermes_contracts::ToolRegistry> = match &overrides.toolsets {
+        Some(selected) => wrap_toolset_filter(gated, selected),
+        None => gated,
+    };
+    let registry: Arc<dyn hermes_contracts::ToolRegistry> = if deny_tools.is_empty() {
+        registry
+    } else {
+        Arc::new(DenyToolsRegistry {
+            inner: registry,
+            denied: deny_tools.iter().map(|name| (*name).to_owned()).collect(),
+        })
+    };
     run_turn_with(
         ctx,
-        user_text,
+        &effective_text,
         &[],
-        make_transport(&ctx.model, &ctx.profile_home)?,
-        gated_registry(
-            ctx,
-            cli_tool_registry_with_runner(
-                &ctx.skills_roots,
-                &ctx.profile_home,
-                cron_turn_runner_for(ctx, depth),
-            )?,
-            Arc::new(hermes_security::DenyPrompt),
-            None,
-        ),
+        chat_transport_for(ctx, overrides.provider.as_deref())?,
+        registry,
         chat_agent_config(ctx),
         None,
         None,
@@ -4621,7 +6954,10 @@ async fn run_one_turn_with_usage_depth(
     let concrete = cli_tool_registry_with_runner(
         &ctx.skills_roots,
         &ctx.profile_home,
-        cron_turn_runner_for(ctx, depth),
+        ctx.store.clone(),
+        &ctx.session_id,
+        cron_turn_runner_for(ctx, depth, &ChatOverrides::default()),
+        delegate_turn_fn_for(ctx, depth, &ChatOverrides::default()),
     )?;
     let registry: Arc<dyn hermes_contracts::ToolRegistry> = match approval_prompt {
         Some(prompt) => gated_registry(ctx, concrete, prompt, cancel.clone()),
@@ -4737,7 +7073,7 @@ fn produce_lines(tx: mpsc::Sender<String>) {
     }
 }
 
-async fn run_repl(ctx: &ChatContext) -> Result<(), String> {
+async fn run_repl(ctx: &ChatContext, overrides: &ChatOverrides) -> Result<(), String> {
     if std::io::stdin().is_terminal() {
         println!(
             "hermes-agent — profile {} ready; type a message, /exit or Ctrl-D to quit",
@@ -4761,7 +7097,7 @@ async fn run_repl(ctx: &ChatContext) -> Result<(), String> {
             eprintln!("error: unknown command: {text} (try /help)");
             continue;
         }
-        match run_one_turn(ctx, &text).await {
+        match run_one_turn(ctx, &text, overrides).await {
             Ok(reply) => {
                 println!("{reply}");
                 if ctx.runtime_footer_enabled {
@@ -4778,11 +7114,31 @@ async fn run_repl(ctx: &ChatContext) -> Result<(), String> {
     Ok(())
 }
 
-/// Read-only doctor: resolve and print the selected profile's
-/// effective Rust paths (the same defaults every other command
-/// uses, Python-live fallback included). Creates nothing and opens
-/// no database (paths are printed, not used).
-fn run_doctor(profile: &str) -> Result<(), String> {
+/// Security-advisory ids this build recognizes for
+/// `doctor --ack` (upstream `security_advisories.ADVISORIES`
+/// catalog parity; the ack itself persists under
+/// `security.acked_advisories` in the profile config).
+const KNOWN_ADVISORY_IDS: &[&str] = &["shai-hulud-2026-05"];
+
+/// Timeout for one `doctor --live` provider probe.
+const DOCTOR_LIVE_TIMEOUT_SECS: u64 = 15;
+
+/// `doctor --fix` UNAVAILABLE items: repairs upstream performs
+/// that have no backing operation in this build. Each prints one
+/// `doctor --fix: <item> is not available...` line.
+const DOCTOR_FIX_UNAVAILABLE: &[&str] =
+    &["config drift repair", "state.db repair", "env file repair"];
+
+/// Read-only doctor report: resolve and print the selected
+/// profile's effective Rust paths (the same defaults every other
+/// command uses, Python-live fallback included). Creates nothing
+/// and opens no database. `--ack` exits through its own path,
+/// `--fix` additionally runs the backed repairs, `--live`
+/// additionally probes the configured provider endpoint for real.
+async fn run_doctor(profile: &str, args: &DoctorArgs) -> Result<ExitCode, String> {
+    if let Some(advisory_id) = &args.ack {
+        return doctor_ack(profile, advisory_id);
+    }
     let resolver = HomeResolver::<ProcessEnv>::process();
     let paths = effective_profile_paths(&resolver, profile)?;
     if let Some(python_root) = &paths.python_root {
@@ -4793,7 +7149,272 @@ fn run_doctor(profile: &str) -> Result<(), String> {
     println!("profile_home: {}", paths.profile_home.display());
     println!("config: {}", paths.config.display());
     println!("state_db: {}", paths.state_db.display());
-    Ok(())
+    let mut failed = false;
+    if args.fix {
+        failed |= !doctor_fix(&paths);
+    }
+    if args.live {
+        failed |= !doctor_live(&paths).await;
+    }
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// `doctor --ack <id>`: persist the acknowledgement under
+/// `security.acked_advisories` in the profile config (upstream
+/// parity). Unknown ids exit 2 naming the known catalog; an
+/// unparseable config refuses without writing anything.
+fn doctor_ack(profile: &str, advisory_id: &str) -> Result<ExitCode, String> {
+    let id = advisory_id.trim();
+    if !KNOWN_ADVISORY_IDS.contains(&id) {
+        eprintln!(
+            "Unknown advisory ID: '{id}'. Known IDs: {}",
+            KNOWN_ADVISORY_IDS.join(", ")
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let paths = cli_command_paths(profile)?;
+    let config_path = paths.config.clone();
+    let mut value: serde_json::Value = match std::fs::read_to_string(&config_path) {
+        Ok(text) if !text.trim().is_empty() => {
+            hermes_yaml::parse_yaml_to_value(&text).map_err(|e| {
+                format!(
+                    "cannot acknowledge advisory: {} does not parse ({e}); nothing was changed",
+                    config_path.display()
+                )
+            })?
+        }
+        Ok(_) => serde_json::json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => {
+            return Err(format!(
+                "cannot read {}: {e}; nothing was changed",
+                config_path.display()
+            ));
+        }
+    };
+    if value.is_null() {
+        value = serde_json::json!({});
+    }
+    let Some(map) = value.as_object_mut() else {
+        return Err(format!(
+            "cannot acknowledge advisory: {} is not a mapping; nothing was changed",
+            config_path.display()
+        ));
+    };
+    let security = map
+        .entry("security".to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    if !security.is_object() {
+        *security = serde_json::json!({});
+    }
+    let acked = security
+        .as_object_mut()
+        .expect("security object ensured")
+        .entry("acked_advisories".to_owned())
+        .or_insert_with(|| serde_json::json!([]));
+    if !acked.is_array() {
+        *acked = serde_json::json!([]);
+    }
+    let list = acked
+        .as_array_mut()
+        .expect("acked_advisories array ensured");
+    if !list.iter().any(|v| v.as_str() == Some(id)) {
+        list.push(serde_json::json!(id));
+    }
+    let rendered = hermes_yaml::emit_yaml(&value)
+        .map_err(|e| format!("cannot serialize config: {e}; nothing was changed"))?;
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "cannot create {}: {e}; nothing was changed",
+                parent.display()
+            )
+        })?;
+    }
+    let tmp_path = config_path.with_extension(format!("yaml.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, rendered.as_bytes()).map_err(|e| {
+        format!(
+            "cannot write {}: {e}; nothing was changed",
+            tmp_path.display()
+        )
+    })?;
+    std::fs::rename(&tmp_path, &config_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "cannot write {}: {e}; nothing was changed",
+            config_path.display()
+        )
+    })?;
+    println!("Acknowledged advisory {id}. It will no longer trigger startup banners.");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Whether either built-in memory target is enabled in the
+/// profile config (upstream `memory_on` for the `memories/` dir).
+fn config_memory_any_enabled(home: &Path) -> bool {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok();
+    let value = text
+        .as_deref()
+        .and_then(|t| hermes_yaml::parse_yaml_to_value(t).ok());
+    let flag = |key: &str| {
+        value
+            .as_ref()
+            .and_then(|v| v.get("memory"))
+            .and_then(|m| m.get(key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
+    };
+    flag("memory_enabled") || flag("user_profile_enabled")
+}
+
+/// `doctor --fix`: run only the repairs with real backing
+/// operations — create the profile directory structure and the
+/// SOUL.md template (upstream `_check_directory_structure`).
+/// Every other upstream repair item prints its honest
+/// not-available line. Returns false when anything remains
+/// unrepaired (the caller then exits 1).
+fn doctor_fix(paths: &EffectivePaths) -> bool {
+    let home = &paths.profile_home;
+    let mut ok = true;
+    let mut dirs: Vec<PathBuf> = vec![
+        home.clone(),
+        home.join("cron"),
+        home.join("sessions"),
+        home.join("logs"),
+        home.join("skills"),
+    ];
+    if config_memory_any_enabled(home) {
+        dirs.push(home.join("memories"));
+    }
+    for dir in &dirs {
+        if dir.is_dir() {
+            println!("doctor --fix: {} exists", dir.display());
+        } else {
+            match std::fs::create_dir_all(dir) {
+                Ok(()) => println!("doctor --fix: created {}", dir.display()),
+                Err(e) => {
+                    println!(
+                        "doctor --fix: could not create {}: {e} (not available)",
+                        dir.display()
+                    );
+                    ok = false;
+                }
+            }
+        }
+    }
+    let soul = home.join("SOUL.md");
+    if soul.is_file() {
+        println!("doctor --fix: {} exists", soul.display());
+    } else {
+        let template = "# Hermes Agent Persona\n\n<!-- Edit this file to customize how Hermes communicates. -->\n\nYou are Hermes, a helpful AI assistant.\n";
+        match std::fs::write(&soul, template) {
+            Ok(()) => println!("doctor --fix: created {} (basic template)", soul.display()),
+            Err(e) => {
+                println!(
+                    "doctor --fix: could not create {}: {e} (not available)",
+                    soul.display()
+                );
+                ok = false;
+            }
+        }
+    }
+    for item in DOCTOR_FIX_UNAVAILABLE {
+        println!("doctor --fix: {item} is not available in this build");
+        ok = false;
+    }
+    ok
+}
+
+/// `doctor --live`: one bounded real probe of the configured
+/// provider endpoint (a minimal completion through the same
+/// transport chat uses). Prints one honest line per outcome and
+/// never prints key material. Returns false only when a probe
+/// was attempted and failed; an unconfigured provider is a
+/// skipped line, not a failure.
+async fn doctor_live(paths: &EffectivePaths) -> bool {
+    let home = &paths.profile_home;
+    // Same dotenv loading as the chat context build: without it a
+    // key that lives only in the profile `.env` reads as
+    // "not configured" here while chat would find it.
+    load_profile_dotenv(home);
+    if let Some(python_root) = &paths.python_root {
+        load_profile_dotenv(python_root);
+    }
+    let model = resolve_chat_model(home, paths.python_root.as_deref());
+    let configured = config_model_provider_at(home);
+    let wire = match chat_wire_for(configured.as_deref(), &model) {
+        Ok(wire) => wire,
+        Err(e) => {
+            println!("live probe: skipped: {e}");
+            return true;
+        }
+    };
+    let label = wire.label();
+    let transport = match chat_transport_for_probe(&model, home, configured.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("live probe: {label} (model {model}) not configured: {e}; skipped");
+            return true;
+        }
+    };
+    let mut request = hermes_llm::NormalizedRequest::new(
+        model.clone(),
+        vec![serde_json::json!({"role": "user", "content": "ping"})],
+    );
+    request.max_tokens = Some(1);
+    let timeout = Duration::from_secs(DOCTOR_LIVE_TIMEOUT_SECS);
+    match tokio::time::timeout(timeout, transport.complete(&request)).await {
+        Ok(Ok(_)) => {
+            println!("live probe: {label} (model {model}) reachable");
+            true
+        }
+        Ok(Err(e)) => {
+            let detail: String = e.to_string().chars().take(200).collect();
+            println!("live probe: {label} (model {model}) FAILED: {detail}");
+            false
+        }
+        Err(_) => {
+            println!(
+                "live probe: {label} (model {model}) FAILED: timed out after {DOCTOR_LIVE_TIMEOUT_SECS}s"
+            );
+            false
+        }
+    }
+}
+
+/// Build the probe transport for a model/profile/provider triple
+/// through the same mirror `chat_transport_for` uses, without a
+/// `ChatContext` (doctor must not open the state DB).
+fn chat_transport_for_probe(
+    model: &str,
+    profile_home: &Path,
+    configured_provider: Option<&str>,
+) -> Result<Arc<dyn Transport>, String> {
+    let wire = chat_wire_for(configured_provider, model)?;
+    let key = match wire {
+        JudgeWire::OpenAi => resolve_judge_key(wire, "", profile_home)
+            .ok_or_else(|| "no OpenAI-compatible API key configured".to_owned())?,
+        JudgeWire::Anthropic => resolve_judge_key(wire, "", profile_home)
+            .ok_or_else(|| "no Anthropic API key configured".to_owned())?,
+        JudgeWire::Codex => codex_oauth_key(profile_home)
+            .ok_or_else(|| "no Codex OAuth token configured".to_owned())?,
+    };
+    let aux_base = match wire {
+        JudgeWire::Anthropic => config_base_url_at(profile_home).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let base_url = resolve_judge_base(wire, &aux_base, profile_home);
+    Ok(make_judge_transport(
+        wire,
+        base_url,
+        key,
+        model,
+        profile_home,
+    ))
 }
 
 /// Stable dashboard URL printed by `dashboard` before serving, when
@@ -4822,6 +7443,304 @@ fn apply_rust_home_defaults(profile: &str) {
     }
 }
 
+/// Grace wait after SIGTERM before escalating a gateway stop.
+const GATEWAY_STOP_GRACE_SECS: u64 = 5;
+/// Poll budget for a spawned gateway's pid record to appear.
+const GATEWAY_START_POLL_MS: u64 = 100;
+const GATEWAY_START_POLL_ATTEMPTS: u32 = 30;
+
+/// Stop the live gateway (SIGTERM, grace wait, then SIGKILL when
+/// still alive; every step verified live). `Ok(true)` when the
+/// pid exited. Identity is re-proven by cmdline before any signal.
+fn stop_live_gateway(pid: u32) -> bool {
+    terminate_service_pid(pid, false);
+    if wait_pid_exit(pid, Duration::from_secs(GATEWAY_STOP_GRACE_SECS)) {
+        return true;
+    }
+    sigkill_and_wait(pid, Duration::from_secs(2))
+}
+
+/// Start the gateway detached from this binary (the restarter's
+/// spawn path): returns the spawned pid, or an honest error.
+fn start_gateway_detached(root: &Path) -> Result<u32, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let mut env = vec![(
+        "HERMES_HOME".to_owned(),
+        root.to_string_lossy().into_owned(),
+    )];
+    env.extend(port_env_snapshot());
+    let log_path = root.join("logs").join("gateway.log");
+    let pid = spawn_detached(&exe, &["gateway".to_owned()], &env, &log_path)?;
+    // Poll the pid record so the report names the daemon pid,
+    // not the setsid wrapper.
+    for _ in 0..GATEWAY_START_POLL_ATTEMPTS {
+        if let Some(live) = live_gateway_pid(root) {
+            return Ok(live);
+        }
+        std::thread::sleep(Duration::from_millis(GATEWAY_START_POLL_MS));
+    }
+    Ok(pid)
+}
+
+/// `hermes gateway [verb]`: bare/`run` keeps the foreground serve;
+/// lifecycle verbs drive the one root daemon through its pid
+/// record (written by `hermes-daemon`'s `PidLock` in the root
+/// home). Refused verbs name themselves with exit 1.
+async fn run_gateway_cmd(profile: &str, args: GatewayArgs) -> ExitCode {
+    match &args.verb {
+        None | Some(GatewayCommand::Run) => {
+            apply_rust_home_defaults(profile);
+            hermes_daemon::run_gateway().await
+        }
+        Some(verb) => {
+            if let Some((name, reason)) = gateway_refusal_reason(verb) {
+                eprintln!(
+                    "hermes gateway {name}: not available in this build: {reason}. Nothing was changed."
+                );
+                return ExitCode::FAILURE;
+            }
+            let paths = match cli_command_paths(profile) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match verb {
+                GatewayCommand::Status => {
+                    match live_gateway_pid(&paths.root) {
+                        Some(pid) => {
+                            println!(
+                                "gateway: running (pid {pid}, home {})",
+                                paths.root.display()
+                            );
+                        }
+                        None => {
+                            println!(
+                                "gateway: not running (home {}; no live gateway.pid record)",
+                                paths.root.display()
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                GatewayCommand::List => {
+                    let root_pid = live_gateway_pid(&paths.root);
+                    match root_pid {
+                        Some(pid) => {
+                            println!("default ({}): running (pid {pid})", paths.root.display())
+                        }
+                        None => println!("default ({}): not running", paths.root.display()),
+                    }
+                    let profiles_dir = paths.root.join("profiles");
+                    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+                        let mut names: Vec<String> = entries
+                            .flatten()
+                            .filter(|e| e.path().is_dir())
+                            .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
+                            .collect();
+                        names.sort();
+                        for name in names {
+                            println!(
+                                "{name}: no per-profile gateway process in this build (one root gateway serves all profiles)"
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                GatewayCommand::Start => gateway_start(&paths),
+                GatewayCommand::Stop => gateway_stop(&paths, false),
+                GatewayCommand::Restart => match gateway_stop(&paths, true) {
+                    ExitCode::SUCCESS => gateway_start(&paths),
+                    other => other,
+                },
+                _ => unreachable!("refusal verbs handled above; run handled above"),
+            }
+        }
+    }
+}
+
+fn gateway_start(paths: &EffectivePaths) -> ExitCode {
+    if let Some(pid) = live_gateway_pid(&paths.root) {
+        println!("gateway: already running (pid {pid})");
+        return ExitCode::SUCCESS;
+    }
+    match start_gateway_detached(&paths.root) {
+        Ok(pid) => {
+            println!(
+                "gateway: started (pid {pid}, home {}, log {})",
+                paths.root.display(),
+                paths.root.join("logs").join("gateway.log").display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("gateway: could not start: {e}. Nothing was started.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn gateway_stop(paths: &EffectivePaths, restarting: bool) -> ExitCode {
+    let Some(pid) = live_gateway_pid(&paths.root) else {
+        if restarting {
+            println!("gateway: not running; nothing to stop before restart");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!(
+            "gateway: not running (home {}; no live gateway.pid record). Nothing was changed.",
+            paths.root.display()
+        );
+        return ExitCode::FAILURE;
+    };
+    if stop_live_gateway(pid) {
+        println!("gateway: stopped (pid {pid})");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "gateway: pid {pid} did not exit after SIGTERM and SIGKILL; it is still running."
+        );
+        ExitCode::FAILURE
+    }
+}
+
+/// Resolve the `PORT_DASHBOARD` env value for `--host`/`--port`
+/// overrides (daemon binds parse it first, ahead of the troll
+/// lease). Loopback only: a non-loopback host is an honest
+/// refusal, never a silent public bind.
+fn dashboard_bind_env(
+    host: Option<&str>,
+    port: Option<u16>,
+) -> Result<Option<String>, (u8, String)> {
+    let ip = match host {
+        Some(value) => {
+            // `localhost` is the one hostname this loopback-only
+            // build accepts (it resolves to 127.0.0.1 by definition);
+            // every other non-IP host refuses by name.
+            let parsed: std::net::IpAddr = if value.trim().eq_ignore_ascii_case("localhost") {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                value.trim().parse().map_err(|_| {
+                    (
+                        1,
+                        format!("--host '{value}': not an IP address. Nothing was changed."),
+                    )
+                })?
+            };
+            if !parsed.is_loopback() {
+                return Err((
+                    1,
+                    format!(
+                        "--host '{value}': non-loopback binds are not available in this build \
+                         (the dashboard binds loopback only; use an SSH tunnel for remote access). Nothing was changed."
+                    ),
+                ));
+            }
+            parsed
+        }
+        None => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    };
+    let port = match port {
+        Some(p) => p,
+        None => {
+            if host.is_none() {
+                return Ok(None);
+            }
+            std::env::var("PORT_DASHBOARD")
+                .ok()
+                .and_then(|v| {
+                    let v = v.trim();
+                    // Accept both the troll lease's plain port and
+                    // the `ip:port` form this command itself sets.
+                    v.rsplit(':').next().unwrap_or(v).trim().parse::<u16>().ok()
+                })
+                .unwrap_or(0)
+        }
+    };
+    Ok(Some(std::net::SocketAddr::new(ip, port).to_string()))
+}
+
+/// `hermes dashboard` / `hermes serve`: `--status`/`--stop` act on
+/// the shared daemon's pid record; serving threads `--port`/
+/// `--host` through `PORT_DASHBOARD` into the daemon binds.
+/// `--insecure` always refuses (loopback-only build).
+async fn run_dashboard_cmd(profile: &str, args: DashboardArgs, headless: bool) -> ExitCode {
+    if args.insecure {
+        eprintln!(
+            "hermes {} --insecure: not available in this build: this build binds loopback only and never disables authentication. Nothing was changed.",
+            if headless { "serve" } else { "dashboard" }
+        );
+        return ExitCode::FAILURE;
+    }
+    let bind_env = match dashboard_bind_env(args.host.as_deref(), args.port) {
+        Ok(value) => value,
+        Err((code, line)) => {
+            eprintln!("{line}");
+            return ExitCode::from(code);
+        }
+    };
+    if args.status || args.stop {
+        let paths = match cli_command_paths(profile) {
+            Ok(paths) => paths,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let verb = if headless { "serve" } else { "dashboard" };
+        return match live_gateway_pid(&paths.root) {
+            Some(pid) => {
+                if args.status {
+                    println!(
+                        "{verb}: running (pid {pid}, home {}; the dashboard shares the gateway daemon process in this build)",
+                        paths.root.display()
+                    );
+                    ExitCode::SUCCESS
+                } else if stop_live_gateway(pid) {
+                    println!(
+                        "{verb}: stopped (pid {pid}; the shared gateway daemon was stopped too)"
+                    );
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!(
+                        "{verb}: pid {pid} did not exit after SIGTERM and SIGKILL; it is still running."
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+            None => {
+                if args.status {
+                    println!(
+                        "{verb}: not running (home {}; no live gateway.pid record)",
+                        paths.root.display()
+                    );
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!(
+                        "{verb}: not running (home {}; no live gateway.pid record). Nothing was changed.",
+                        paths.root.display()
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        };
+    }
+    if let Some(value) = &bind_env {
+        // SAFETY: runs once on the dispatch thread before the
+        // gateway spawns any task that reads the environment.
+        unsafe { std::env::set_var("PORT_DASHBOARD", value) };
+        // Port 0 is ephemeral: the daemon's bind line reports the
+        // real URL once bound; never print a `:0` URL as if usable.
+        if value.rsplit(':').next() != Some("0") {
+            println!("Hermes dashboard: http://{value}/");
+        }
+    } else if let Some(url) = dashboard_url_hint() {
+        println!("Hermes dashboard: {url}");
+    }
+    apply_rust_home_defaults(profile);
+    hermes_daemon::run_gateway().await
+}
+
 fn dashboard_url_hint() -> Option<String> {
     let raw = std::env::var("PORT_DASHBOARD").ok()?;
     let port: u16 = raw.trim().parse().ok()?;
@@ -4837,6 +7756,20 @@ struct LegacyRequest {
     list_tools: bool,
     save_trajectories: bool,
     save_sample: bool,
+    /// `-t/--toolsets` names (validated in `main`); merged into the
+    /// legacy enabled-toolsets filter.
+    toolsets: Option<String>,
+    /// Canonical `--provider` override (legacy wire is OpenAI-only:
+    /// non-OpenAI providers refuse inside `run_legacy`).
+    provider: Option<String>,
+    /// `--reasoning` override applied over the legacy agent config.
+    reasoning: Option<String>,
+    /// Preloaded skill bodies for a fresh session's first turn.
+    skill_bodies: Vec<(String, String)>,
+    /// Resumed session id (`-r`/`-c`), already resolved in `main`.
+    session_id: Option<String>,
+    /// `--yolo` bit applied to the context approvals at boot.
+    yolo: bool,
 }
 
 /// Probe registry with every tool group the CLI can register, used
@@ -4933,8 +7866,16 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // `-t/--toolsets` joins the legacy enabled-toolsets filter
+    // (both name toolsets; unknown names already errored in main).
+    let enabled_merged: Option<String> = match (&request.enabled_toolsets, &request.toolsets) {
+        (Some(a), Some(b)) => Some(format!("{a},{b}")),
+        (Some(a), None) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    };
     let filters = ToolsetFilters::from_raw(
-        request.enabled_toolsets.as_deref(),
+        enabled_merged.as_deref(),
         request.disabled_toolsets.as_deref(),
     );
     if request.list_tools {
@@ -4970,12 +7911,50 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
+    // The legacy runner speaks the OpenAI wire only; a non-OpenAI
+    // `--provider` override refuses here instead of silently
+    // routing the qualified model to the wrong endpoint.
+    if let Some(provider) = &request.provider
+        && provider != "openai"
+        && provider != "auto"
+    {
+        eprintln!(
+            "error: --provider '{provider}' is not available on the legacy single-query path in this build (supported: openai, auto; use `chat` for other providers). Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
     let resolver = HomeResolver::<ProcessEnv>::process();
-    let ctx = match build_chat_context(&resolver, profile) {
+    let mut ctx = match build_chat_context(&resolver, profile) {
         Ok(ctx) => ctx,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
+        }
+    };
+    if request.yolo {
+        ctx.approvals.set_yolo(true);
+    }
+    if let Some(session_id) = &request.session_id {
+        ctx.session_id = session_id.clone();
+    }
+    // Preloaded skills ride a fresh session's first (only) turn.
+    let prompt = if request.skill_bodies.is_empty() {
+        prompt
+    } else {
+        let fresh = ctx
+            .store
+            .load_messages(&SessionId::new(ctx.session_id.clone()))
+            .await
+            .map(|messages| messages.is_empty())
+            .unwrap_or(true);
+        if fresh {
+            let mut block = String::new();
+            for (name, body) in &request.skill_bodies {
+                block.push_str(&format!("## Preloaded skill: {name}\n\n{body}\n\n"));
+            }
+            format!("{block}{prompt}")
+        } else {
+            prompt
         }
     };
     // Logs follow the context home (which may be the .hermes-rs
@@ -5022,6 +8001,9 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     };
     let mut agent_cfg = AgentConfig::new(ctx.model.clone());
     opts.apply_to_agent_config(&mut agent_cfg, &providers);
+    if let Some(reasoning) = &request.reasoning {
+        agent_cfg.reasoning_effort = Some(reasoning.clone());
+    }
     let model_name = agent_cfg.model.clone();
 
     // Legacy runner: no prompt surface, so the gate wraps with a
@@ -5164,6 +8146,143 @@ pub(crate) fn cron_add_job(
         .map_err(|e| (false, e.to_string()))
 }
 
+/// CLI-create variant of [`cron_add_job`] carrying the two extra
+/// store columns the CLI surface pins (`tz`, `grace_minutes`).
+/// Same strict prompt scan and open-failure split as the core.
+#[allow(clippy::too_many_arguments)]
+fn cron_add_job_full(
+    home: &Path,
+    schedule: hermes_cron::Schedule,
+    prompt: &str,
+    name: Option<String>,
+    platform: String,
+    target: String,
+    enabled: bool,
+    repeat_times: Option<i64>,
+    skills: Vec<String>,
+    tz: String,
+    grace_minutes: Option<i64>,
+) -> Result<hermes_cron::Job, (bool, String)> {
+    if let Err(blocked) = hermes_cron::scan_cron_prompt(prompt) {
+        return Err((false, blocked));
+    }
+    let store =
+        hermes_cron::CronStore::open(&home.join("cron.db")).map_err(|e| (true, e.to_string()))?;
+    let mut job = hermes_cron::NewJob::prompt(schedule, prompt);
+    job.name = name.filter(|n| !n.trim().is_empty());
+    job.platform = platform;
+    job.target = target;
+    job.enabled = enabled;
+    job.repeat_times = repeat_times;
+    job.skills = skills;
+    job.tz = tz;
+    job.grace_minutes = grace_minutes;
+    store
+        .create_job(&job, &jiff::ZonedDateTime::now())
+        .map_err(|e| (false, e.to_string()))
+}
+
+/// Cron create/edit pin flags this build cannot honor (bundled
+/// so the refusal check stays one small struct, not ten args).
+#[derive(Clone, Copy)]
+struct CronPinFlags<'a> {
+    model: &'a Option<String>,
+    provider: &'a Option<String>,
+    reasoning_effort: &'a Option<String>,
+    script: &'a Option<String>,
+    no_agent: bool,
+    agent: bool,
+    monitor_script: &'a Option<String>,
+    monitor_url: &'a Option<String>,
+    workdir: &'a Option<String>,
+}
+
+/// First refused cron create/edit pin, in a fixed order. The
+/// store has no model/provider/reasoning columns in this build
+/// and the runner executes prompt jobs only, so these pins must
+/// refuse at the surface — never store a job that would silently
+/// ignore them or no-op at fire time.
+fn cron_pin_refusal(surface: &str, pins: &CronPinFlags<'_>) -> Option<String> {
+    let CronPinFlags {
+        model,
+        provider,
+        reasoning_effort,
+        script,
+        no_agent,
+        agent,
+        monitor_script,
+        monitor_url,
+        workdir,
+    } = pins;
+    let pins: [(&str, bool, &str); 9] = [
+        (
+            "--script",
+            script.is_some(),
+            "script jobs are not wired in this build (the runner executes prompt jobs only)",
+        ),
+        (
+            "--no-agent",
+            *no_agent,
+            "no-agent script execution is not wired in this build (the runner executes prompt jobs only)",
+        ),
+        (
+            "--agent",
+            *agent,
+            "jobs are always LLM-driven in this build; --agent only matters with --no-agent/--script, which are not wired",
+        ),
+        (
+            "--monitor-script",
+            monitor_script.is_some(),
+            "monitor jobs are not wired in this build (the runner executes prompt jobs only)",
+        ),
+        (
+            "--monitor-url",
+            monitor_url.is_some(),
+            "monitor jobs are not wired in this build (the runner executes prompt jobs only)",
+        ),
+        (
+            "--workdir",
+            workdir.is_some(),
+            "per-job working directories are not wired in this build (jobs run in the profile context)",
+        ),
+        (
+            "--model",
+            model.is_some(),
+            "the cron store has no model column in this build, so a model pin cannot be honored",
+        ),
+        (
+            "--provider",
+            provider.is_some(),
+            "the cron store has no provider column in this build, so a provider pin cannot be honored",
+        ),
+        (
+            "--reasoning-effort",
+            reasoning_effort.is_some(),
+            "the cron store has no reasoning-effort column in this build, so a reasoning pin cannot be honored",
+        ),
+    ];
+    pins.into_iter()
+        .find(|(_, present, _)| *present)
+        .map(|(flag, _, reason)| {
+            format!("hermes cron {surface} {flag}: not available in this build: {reason}. Nothing was changed.")
+        })
+}
+
+/// Parse an edit `--grace-minutes` raw value: empty clears to the
+/// computed window (`Some(None)`), a number in 0..=1440 sets it.
+fn parse_edit_grace(raw: &str) -> Result<Option<Option<i64>>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(None));
+    }
+    match trimmed.parse::<i64>() {
+        Ok(n) if (0..=1440).contains(&n) => Ok(Some(Some(n))),
+        _ => Err(format!(
+            "Invalid --grace-minutes value '{raw}': expected an integer in 0-1440 or empty to clear. Nothing was changed."
+        )),
+    }
+}
+
 /// Shared cron mutation core (TUI `/cron` verbs and CLI
 /// `hermes cron pause|resume|delete`): exists-gated, id
 /// resolved, one store call. `Ok` carries the exact success
@@ -5233,6 +8352,11 @@ pub(crate) struct CronEditSpec {
     pub skills_add: Vec<String>,
     pub skills_remove: Vec<String>,
     pub clear_skills: bool,
+    /// IANA zone pin (`--timezone`); `None` keeps the stored zone.
+    pub tz: Option<String>,
+    /// Grace override: `Some(Some(n))` sets minutes,
+    /// `Some(None)` clears back to the computed window.
+    pub grace_minutes: Option<Option<i64>>,
 }
 
 impl CronEditSpec {
@@ -5248,6 +8372,8 @@ impl CronEditSpec {
             || self.clear_skills
             || !self.skills_add.is_empty()
             || !self.skills_remove.is_empty()
+            || self.tz.is_some()
+            || self.grace_minutes.is_some()
     }
 }
 
@@ -5288,6 +8414,8 @@ pub(crate) fn cron_update_job(
         payload: spec.prompt.clone(),
         repeat_times: spec.repeat.map(Some),
         enabled: spec.paused.map(|paused| !paused),
+        tz: spec.tz.clone(),
+        grace_minutes: spec.grace_minutes,
         ..hermes_cron::JobPatch::default()
     };
     if let Some((platform, target)) = &spec.deliver {
@@ -5295,11 +8423,19 @@ pub(crate) fn cron_update_job(
         patch.target = Some(target.clone());
     }
     if let Some(schedule_text) = &spec.schedule_text {
-        let tz = hermes_cron::schedule::resolve_zone(&job.tz)
+        // A replacement schedule reads in the job's NEW zone when
+        // `--timezone` rides along, else its stored zone.
+        let zone_name = spec.tz.as_deref().unwrap_or(job.tz.as_str());
+        let tz = hermes_cron::schedule::resolve_zone(zone_name)
             .map_err(|e| format!("Cannot edit job: {e}. Nothing was changed."))?;
         let schedule = hermes_cron::parse_schedule_str(schedule_text, &tz, &now)
             .map_err(|e| format!("Cannot edit job: {e}. Nothing was changed."))?;
         patch.schedule = Some(schedule);
+    } else if let Some(tz_name) = &spec.tz {
+        // Validate the new zone even without a schedule change so
+        // a bad zone refuses before anything is written.
+        hermes_cron::schedule::resolve_zone(tz_name)
+            .map_err(|e| format!("Cannot edit job: {e}. Nothing was changed."))?;
     }
     if spec.clear_skills {
         patch.skills = Some(Vec::new());
@@ -5365,7 +8501,15 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Re
 /// the `backups/` subtree are never published; stale live
 /// `state.db` sidecars are removed after the database rename so
 /// the old WAL cannot replay onto the restored database.
-fn publish_staged_import(profile_home: &Path, staging_dir: &Path) -> Result<usize, String> {
+/// Root-level files `--keep-host` preserves from the live
+/// profile instead of overwriting with the backup's copies.
+const KEEP_HOST_FILES: [&str; 3] = ["config.yaml", ".env", "auth.json"];
+
+fn publish_staged_import(
+    profile_home: &Path,
+    staging_dir: &Path,
+    keep_host: bool,
+) -> Result<usize, String> {
     let mut members: Vec<PathBuf> = Vec::new();
     collect_relative_files(staging_dir, staging_dir, &mut members)?;
     let publishable: Vec<PathBuf> = members
@@ -5373,6 +8517,18 @@ fn publish_staged_import(profile_home: &Path, staging_dir: &Path) -> Result<usiz
         .filter(|rel| {
             let first = rel.components().next().map(|c| c.as_os_str());
             if first == Some(std::ffi::OsStr::new("backups")) {
+                return false;
+            }
+            // `--keep-host`: the host's own root files win over the
+            // backup's (only when the host file actually exists —
+            // a host with no config still receives the backup's).
+            if keep_host
+                && rel.parent().is_none_or(|p| p.as_os_str().is_empty())
+                && KEEP_HOST_FILES
+                    .iter()
+                    .any(|name| rel.as_os_str() == std::ffi::OsStr::new(name))
+                && profile_home.join(rel).is_file()
+            {
                 return false;
             }
             let name = rel
@@ -5462,7 +8618,47 @@ fn publish_staged_import(profile_home: &Path, staging_dir: &Path) -> Result<usiz
 /// paths divert first, and this command opens no store). Without
 /// `--force` staging is the whole job; with it, a confirmation
 /// prompt gates the live publish.
+/// `--routines-paused` after publish: pause every enabled job in
+/// the restored profile's own cron store. Returns the count
+/// paused (0 when the backup brought no cron store).
+fn pause_all_restored_cron_jobs(home: &Path) -> usize {
+    let db = home.join("cron.db");
+    if !db.is_file() {
+        return 0;
+    }
+    let Ok(store) = hermes_cron::CronStore::open(&db) else {
+        return 0;
+    };
+    let Ok(jobs) = store.list_jobs() else {
+        return 0;
+    };
+    let now = jiff::ZonedDateTime::now();
+    let mut paused = 0usize;
+    for job in &jobs {
+        if job.enabled && store.pause_job(&job.id, &now).is_ok() {
+            paused += 1;
+        }
+    }
+    paused
+}
+
 fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
+    // Publish-filter refusals fire before the zip is even read:
+    // `--messaging-off` has no staging surface in this build, and
+    // `--routines-paused` is only defined with `--keep-host`
+    // (upstream grammar). `--keep-host` itself filters at publish.
+    if args.messaging_off {
+        eprintln!(
+            "hermes import --messaging-off: not available in this build: backup staging carries no messaging-bot toggle surface to switch off, so the backup's messaging settings would import unchanged. Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
+    if args.routines_paused && !args.keep_host {
+        eprintln!(
+            "error: --routines-paused requires --keep-host (it pauses the backup's jobs on a keep-host publish). Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
     let paths = match cli_command_paths(profile) {
         Ok(paths) => paths,
         Err(e) => {
@@ -5483,6 +8679,17 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
             "Backup import complete: {count} file(s) restored to {} (staging only — live profile files were not overwritten; rerun with --force to publish into the live profile).",
             staging.display()
         );
+        if args.keep_host {
+            println!(
+                "note: --keep-host applies at publish (--force): {} will be kept from this host instead of the backup's copies.",
+                KEEP_HOST_FILES.join(", ")
+            );
+        }
+        if args.routines_paused {
+            println!(
+                "note: --routines-paused applies at publish (--force): every cron job in the backup will arrive paused."
+            );
+        }
         return ExitCode::SUCCESS;
     }
     print!(
@@ -5498,12 +8705,46 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
         println!("Aborted. Live profile untouched.");
         return ExitCode::SUCCESS;
     }
-    match publish_staged_import(&home, &staging) {
+    let kept_host_files: Vec<&str> = if args.keep_host {
+        KEEP_HOST_FILES
+            .iter()
+            .copied()
+            .filter(|name| home.join(name).is_file())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    match publish_staged_import(&home, &staging, args.keep_host) {
         Ok(published) => {
             println!(
                 "Backup publish complete: {published} file(s) published into {}. Restart any running Hermes processes to pick up the restored profile.",
                 home.display()
             );
+            if args.keep_host {
+                if kept_host_files.is_empty() {
+                    println!(
+                        "note: --keep-host: no host {} existed to preserve; the backup's copies were published.",
+                        KEEP_HOST_FILES.join(", ")
+                    );
+                } else {
+                    println!(
+                        "note: --keep-host: kept this host's {} (backup copies were not published).",
+                        kept_host_files.join(", ")
+                    );
+                }
+            }
+            if args.routines_paused {
+                let paused = pause_all_restored_cron_jobs(&home);
+                if paused > 0 {
+                    println!(
+                        "note: --routines-paused: paused {paused} scheduled job(s) from the restored backup."
+                    );
+                } else {
+                    println!(
+                        "note: --routines-paused: the restored profile has no enabled cron jobs to pause."
+                    );
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -5638,6 +8879,35 @@ fn split_cron_deliver(deliver: Option<&str>) -> Result<(String, String), String>
 /// the prompt is required (clap collects the words, the
 /// parser refuses a schedule with no prompt text).
 fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
+    if let Some(line) = cron_pin_refusal(
+        "create",
+        &CronPinFlags {
+            model: &args.model,
+            provider: &args.provider,
+            reasoning_effort: &args.reasoning_effort,
+            script: &args.script,
+            no_agent: args.no_agent,
+            agent: false,
+            monitor_script: &args.monitor_script,
+            monitor_url: &args.monitor_url,
+            workdir: &args.workdir,
+        },
+    ) {
+        eprintln!("{line}");
+        return ExitCode::FAILURE;
+    }
+    // Validate the zone pin before schedule parsing or any store
+    // access, so a bad zone changes nothing.
+    let tz_name = match &args.timezone {
+        Some(value) => match hermes_cron::schedule::resolve_zone(value) {
+            Ok(zone) => zone.iana_name().unwrap_or("UTC").to_owned(),
+            Err(e) => {
+                eprintln!("Invalid --timezone value '{value}': {e}. Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => "UTC".to_owned(),
+    };
     let rest = args.parts.join(" ");
     let (schedule, prompt) = match tui::parse_cron_schedule_arg(&rest) {
         Ok(parsed) => parsed,
@@ -5660,7 +8930,7 @@ fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
             }
         },
     };
-    match cron_add_job(
+    match cron_add_job_full(
         home,
         schedule,
         &prompt,
@@ -5670,6 +8940,8 @@ fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
         !args.paused,
         args.repeat.map(|n| n as i64),
         flatten_skill_args(&args.skill),
+        tz_name,
+        args.grace_minutes.map(|n| n as i64),
     ) {
         Ok(created) => {
             println!(
@@ -5774,7 +9046,8 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
             return ExitCode::FAILURE;
         }
     };
-    let runner = cron_turn_runner_for(&ctx, 0).expect("depth 0 always has a runner");
+    let runner = cron_turn_runner_for(&ctx, 0, &ChatOverrides::default())
+        .expect("depth 0 always has a runner");
     let extra = args.prompt.join(" ");
     let extra = if extra.trim().is_empty() {
         None
@@ -5824,6 +9097,49 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
 /// `hermes cron edit <id> [flags]`: patch through the shared
 /// `cron_update_job` core (TUI `/cron edit` uses the same core).
 fn run_cron_edit(home: &Path, args: CronEditArgs) -> ExitCode {
+    if let Some(line) = cron_pin_refusal(
+        "edit",
+        &CronPinFlags {
+            model: &args.model,
+            provider: &args.provider,
+            reasoning_effort: &args.reasoning_effort,
+            script: &args.script,
+            no_agent: args.no_agent,
+            agent: args.agent,
+            monitor_script: &args.monitor_script,
+            monitor_url: &args.monitor_url,
+            workdir: &args.workdir,
+        },
+    ) {
+        eprintln!("{line}");
+        return ExitCode::FAILURE;
+    }
+    let tz_pin = match &args.timezone {
+        Some(value) if value.trim().is_empty() => {
+            eprintln!(
+                "error: --timezone '' (clearing the zone pin) is not available in this build: jobs always carry a concrete zone. Nothing was changed."
+            );
+            return ExitCode::FAILURE;
+        }
+        Some(value) => match hermes_cron::schedule::resolve_zone(value) {
+            Ok(zone) => Some(zone.iana_name().unwrap_or("UTC").to_owned()),
+            Err(e) => {
+                eprintln!("Invalid --timezone value '{value}': {e}. Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let grace_pin = match &args.grace_minutes {
+        Some(raw) => match parse_edit_grace(raw) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let replace = flatten_skill_args(&args.skill);
     let add = flatten_skill_args(&args.add_skill);
     let remove = flatten_skill_args(&args.remove_skill);
@@ -5867,10 +9183,12 @@ fn run_cron_edit(home: &Path, args: CronEditArgs) -> ExitCode {
         skills_add: add,
         skills_remove: remove,
         clear_skills: args.clear_skills,
+        tz: tz_pin,
+        grace_minutes: grace_pin,
     };
     if !spec.any_field() {
         eprintln!(
-            "Usage: hermes cron edit <id> [--prompt TEXT|--schedule SCHED|--name NAME|--deliver TARGET|--repeat N|--pause|--resume|--skill NAME|--clear-skills|--add-skill NAME|--remove-skill NAME]"
+            "Usage: hermes cron edit <id> [--prompt TEXT|--schedule SCHED|--name NAME|--deliver TARGET|--repeat N|--pause|--resume|--skill NAME|--clear-skills|--add-skill NAME|--remove-skill NAME|--timezone ZONE|--grace-minutes MINUTES]"
         );
         return ExitCode::FAILURE;
     }
@@ -5969,6 +9287,40 @@ fn run_model(profile: &str, args: ModelArgs) -> ExitCode {
 /// through the wizard transaction; every other section stays
 /// in the TUI wizard and says so.
 fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
+    // Wizard-mode flags with no backing operation refuse by name
+    // before any write (fixed order: reset, portal, quick,
+    // reconfigure). `--non-interactive` is honored below: it
+    // prints the status summary or applies `setup model`.
+    let setup_refusals: [(&str, bool, &str); 4] = [
+        (
+            "--reset",
+            args.reset,
+            "configuration reset has no backing operation in this build (change values with `hermes setup model <MODEL>` or edit config.yaml)",
+        ),
+        (
+            "--portal",
+            args.portal,
+            "the Nous Portal OAuth setup flow is not wired in this build",
+        ),
+        (
+            "--quick",
+            args.quick,
+            "the interactive wizard (quick or full) lives only in the TUI (`hermes tui`, then `/setup`) in this build",
+        ),
+        (
+            "--reconfigure",
+            args.reconfigure,
+            "the full setup wizard lives only in the TUI (`hermes tui`, then `/setup`) in this build; use `setup model <MODEL>` or `setup --non-interactive` here",
+        ),
+    ];
+    for (flag, present, reason) in setup_refusals {
+        if present {
+            eprintln!(
+                "hermes setup {flag}: not available in this build: {reason}. Nothing was changed."
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     let paths = match cli_command_paths(profile) {
         Ok(paths) => paths,
         Err(e) => {
@@ -5990,6 +9342,11 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
                         println!("display.tool_progress: {}", draft.tool_progress.trim());
                     }
                     println!("Run `hermes tui` and /setup to change these interactively.");
+                    if args.non_interactive {
+                        println!(
+                            "setup --non-interactive: printed the current configuration; no changes made."
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -6057,6 +9414,65 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
     }
 }
 
+/// Shared TUI launch for the `tui` subcommand and `--tui` chat
+/// selection. Session flags the TUI turn path cannot honor here
+/// (`--toolsets`/`--skills`/`--query`) refuse by name; model,
+/// provider (folded), reasoning, max-turns, yolo, and resume
+/// apply through the context they already read.
+async fn run_tui_subcommand(
+    profile: &str,
+    raw: &RawChatFlags,
+    resolved: &ResolvedChatFlags,
+) -> ExitCode {
+    let refused: Option<&'static str> = if raw.toolsets.is_some() {
+        Some("--toolsets")
+    } else if !raw.skills.is_empty() {
+        Some("--skills")
+    } else if raw.query.is_some() {
+        Some("--query")
+    } else {
+        None
+    };
+    if let Some(flag) = refused {
+        eprintln!(
+            "error: {flag} is not wired for the tui surface in this build (use `chat` for {flag}). Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
+    let resolver = HomeResolver::<ProcessEnv>::process();
+    let mut ctx = match build_chat_context(&resolver, profile) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    apply_chat_overrides(&mut ctx, raw, resolved);
+    if let Some(provider) = &resolved.provider
+        && provider != "auto"
+    {
+        eprintln!(
+            "note: --provider {provider} applies via the folded model name on the tui surface; a model.provider pin in config still selects the wire in tui turn submission."
+        );
+    }
+    // Live-price warm-up: refresh the models.dev disk
+    // cache in the background (TTL/backoff-gated inside);
+    // the expensive-model guard reads the cache file
+    // synchronously and never waits on the network.
+    let price_home = ctx.profile_home.clone();
+    tokio::spawn(async move {
+        let _ = refresh_models_dev_cache(&price_home, MODELS_DEV_URL).await;
+    });
+    match tui::run(&ctx).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(tui::RunError::NotTty) => ExitCode::from(2),
+        Err(tui::RunError::Failed(e)) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -6078,24 +9494,172 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // 2b. Unknown-command prescan (see `prescan_unknown_command`):
+    // one honest line + exit 1, before clap or any home work.
+    if let Some(head) = prescan_unknown_command(raw) {
+        eprintln!("{}", unknown_command_notice(&head));
+        return ExitCode::FAILURE;
+    }
+
     // 3. Clap parse. clap exits the process itself on --help/errors.
-    let cli = match Cli::try_parse_from(&args) {
+    let mut cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    // Refused-flag family (top-level or chat surface): one honest
+    // line + exit 1 naming the flag, before any profile work.
+    let chat_peek: Option<&ChatArgs> = match &cli.command {
+        Some(Command::Chat(c)) => Some(c),
+        _ => None,
+    };
+    if let Some(flag) = refused_flag(&cli, chat_peek) {
+        eprintln!(
+            "error: {flag} is not available in this build: {}. Nothing was changed.",
+            refused_flag_reason(flag)
+        );
+        return ExitCode::FAILURE;
+    }
+
     let profile = prescanned
-        .or(cli.profile)
+        .or_else(|| cli.profile.clone())
         .unwrap_or_else(|| hermes_home::DEFAULT_PROFILE.to_owned());
     if let Err(e) = validate_profile_name(&profile) {
         eprintln!("error: {e}");
         return ExitCode::from(2);
     }
 
+    // Snapshot the chat frontend flags before the catch-all below
+    // mutably takes `cli.command` (a live `chat_peek` borrow would
+    // conflict with that take).
+    let chat_tui_flag = chat_peek.is_some_and(|c| c.tui);
+    let chat_cli_flag = chat_peek.is_some_and(|c| c.cli_flag);
+
+    // Unknown-command catch-all: one honest line + exit 1 for
+    // command attempts; bare legacy prompts captured here are
+    // handed back to the legacy runner below as prompt words.
+    if let Some(Command::Unknown(tokens)) =
+        cli.command.take_if(|c| matches!(c, Command::Unknown(_)))
+    {
+        let legacy_flags_present = cli.oneshot.is_some()
+            || cli.query.is_some()
+            || cli.list_tools
+            || cli.model.is_some()
+            || cli.provider.is_some()
+            || cli.reasoning.is_some()
+            || cli.toolsets.is_some()
+            || !cli.skills.is_empty()
+            || cli.yolo
+            || cli.resume.is_some()
+            || cli.continue_last.is_some()
+            || cli.tui
+            || cli.cli_flag
+            || cli.api_key.is_some()
+            || cli.base_url.is_some()
+            || cli.enabled_toolsets.is_some()
+            || cli.disabled_toolsets.is_some()
+            || cli.save_trajectories
+            || cli.save_sample
+            || cli.verbose
+            || !cli.prompt.is_empty();
+        if unknown_tokens_are_unavailable(&tokens, legacy_flags_present) {
+            let head = tokens.first().cloned().unwrap_or_default();
+            eprintln!("{}", unknown_command_notice(&head));
+            return ExitCode::FAILURE;
+        }
+        cli.prompt = tokens;
+    }
+
+    let command_is_tui = matches!(cli.command, Some(Command::Tui));
+    let command_is_chat = matches!(cli.command, Some(Command::Chat(_)));
+    let no_command = cli.command.is_none();
+    // Frontend selection: `--tui` (either surface) launches the TUI
+    // in place of the classic REPL; `--cli` asserts the REPL. Both
+    // conflict honestly with the opposing explicit surface.
+    let raw_tui = cli.tui || chat_tui_flag;
+    let raw_cli_flag = cli.cli_flag || chat_cli_flag;
+    if raw_tui && raw_cli_flag {
+        eprintln!("error: --tui and --cli cannot be combined. Nothing was changed.");
+        return ExitCode::from(2);
+    }
+    if cli.cli_flag && command_is_tui {
+        eprintln!("error: --cli cannot be combined with the tui subcommand. Nothing was changed.");
+        return ExitCode::from(2);
+    }
+    if raw_tui {
+        let conflict: Option<&'static str> = if no_command || command_is_chat || command_is_tui {
+            None
+        } else {
+            Some(match &cli.command {
+                Some(Command::Gateway(_)) => "gateway",
+                Some(Command::Dashboard(_)) => "dashboard",
+                Some(Command::Serve(_)) => "serve",
+                Some(Command::TuiGateway) => "tui-gateway",
+                Some(Command::Acp(_)) => "acp",
+                Some(Command::Cron(_)) => "cron",
+                Some(Command::Import(_)) => "import",
+                Some(Command::Doctor(_)) => "doctor",
+                Some(Command::Model(_)) => "model",
+                Some(Command::Setup(_)) => "setup",
+                Some(Command::Update(_)) => "update",
+                Some(Command::RestartServices(_)) => "restart-services",
+                Some(Command::Unknown(_)) | None => "chat",
+                Some(Command::Chat(_)) | Some(Command::Tui) => "chat",
+            })
+        };
+        if let Some(name) = conflict {
+            eprintln!(
+                "error: --tui cannot be combined with the {name} subcommand. Nothing was changed."
+            );
+            return ExitCode::from(2);
+        }
+    }
+    // Chat-session flags on a non-chat subcommand would otherwise
+    // be silently ignored; refuse by name instead.
+    if !(no_command || command_is_chat || command_is_tui)
+        && let Some(flag) = RawChatFlags::first_top_level_flag(&cli)
+    {
+        eprintln!(
+            "error: {flag} applies to chat sessions, not to this subcommand in this build; run it with `chat` (or no subcommand). Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // Validate/resolve merged chat flags once, before any profile
+    // database opens (chat family only: bare, `chat`, `tui`, and
+    // the legacy runner reached from bare invocations).
+    let chat_family = no_command || command_is_chat || command_is_tui;
+    let (raw_flags, resolved_flags) = if chat_family {
+        let mut raw = RawChatFlags::from_cli(&cli);
+        if let Some(Command::Chat(chat)) = &cli.command {
+            raw.merge_chat(chat);
+        }
+        let resolved = match validate_chat_flags(&raw, &profile) {
+            Ok(resolved) => resolved,
+            Err((code, line)) => {
+                eprintln!("{line}");
+                return ExitCode::from(code);
+            }
+        };
+        if let Some(dir) = &resolved.in_dir
+            && let Err(e) = std::env::set_current_dir(dir)
+        {
+            eprintln!(
+                "error: --in {}: cannot change into it ({e}). Nothing was changed.",
+                dir.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        (raw, resolved)
+    } else {
+        (RawChatFlags::default(), ResolvedChatFlags::default())
+    };
+
     // Legacy single-query runner: no subcommand, no --oneshot, and at
     // least one legacy flag or positional prompt word (`agent/legacy_cli.py`).
     // Bare invocation keeps the chat default below (full-CLI parity).
     let legacy_requested = cli.command.is_none()
         && cli.oneshot.is_none()
+        && !raw_tui
         && (!cli.prompt.is_empty()
             || cli.query.is_some()
             || cli.list_tools
@@ -6103,6 +9667,7 @@ async fn main() -> ExitCode {
             || cli.api_key.is_some()
             || cli.base_url.is_some()
             || cli.enabled_toolsets.is_some()
+            || cli.toolsets.is_some()
             || cli.disabled_toolsets.is_some()
             || cli.save_trajectories
             || cli.save_sample
@@ -6115,7 +9680,7 @@ async fn main() -> ExitCode {
                 model: cli.model.clone(),
                 api_key: cli.api_key.clone(),
                 base_url: cli.base_url.clone(),
-                max_turns: cli.max_turns,
+                max_turns: cli.max_turns.unwrap_or(legacy_query::DEFAULT_MAX_TURNS),
                 verbose: cli.verbose,
                 log_prefix_chars: cli.log_prefix_chars,
             },
@@ -6124,63 +9689,139 @@ async fn main() -> ExitCode {
             list_tools: cli.list_tools,
             save_trajectories: cli.save_trajectories,
             save_sample: cli.save_sample,
+            toolsets: raw_flags.toolsets.clone(),
+            provider: resolved_flags.provider.clone(),
+            reasoning: raw_flags.reasoning.clone(),
+            skill_bodies: resolved_flags.skill_bodies.clone(),
+            session_id: resolved_flags.session_id.clone(),
+            yolo: raw_flags.yolo,
         };
         return run_legacy(&profile, request).await;
     }
 
     // No subcommand means chat; a top-level --oneshot implies chat too.
+    // The synthesized ChatArgs carries the top-level prompt/query/
+    // oneshot words (merged session flags already live in
+    // `raw_flags`/`resolved_flags`).
     let command = cli.command.unwrap_or(Command::Chat(ChatArgs {
         oneshot: cli.oneshot.clone(),
+        prompt: cli.prompt.clone(),
+        query: cli.query.clone(),
+        ..ChatArgs::default()
     }));
     match command {
         Command::Chat(chat) => {
-            let resolver = HomeResolver::<ProcessEnv>::process();
-            let ctx = match build_chat_context(&resolver, &profile) {
-                Ok(ctx) => ctx,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            if let Some(prompt) = chat.oneshot {
-                match run_one_turn(&ctx, &prompt).await {
-                    Ok(text) => {
-                        println!("{text}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        ExitCode::FAILURE
-                    }
-                }
+            if raw_flags.tui {
+                run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await
             } else {
-                match run_repl(&ctx).await {
-                    Ok(()) => ExitCode::SUCCESS,
+                // Mode resolution: an explicit --oneshot value wins;
+                // bare --oneshot joins the following prompt words;
+                // --query runs once (seeding the REPL on a TTY);
+                // bare positional words are a single-turn query.
+                // Resolved before the context (and its store) opens,
+                // so a prompt-less --oneshot changes nothing.
+                let oneshot_prompt: Option<String> = match &chat.oneshot {
+                    Some(value) => {
+                        let mut parts: Vec<&str> = Vec::new();
+                        if !value.is_empty() {
+                            parts.push(value.as_str());
+                        }
+                        parts.extend(chat.prompt.iter().map(String::as_str));
+                        let joined = parts.join(" ");
+                        if joined.trim().is_empty() {
+                            eprintln!(
+                                "error: --oneshot needs a prompt: pass --oneshot <PROMPT>, or bare --oneshot followed by prompt words"
+                            );
+                            return ExitCode::from(2);
+                        }
+                        if raw_flags.query.is_some() {
+                            eprintln!(
+                                "error: --query and --oneshot cannot be combined; pass the prompt once"
+                            );
+                            return ExitCode::from(2);
+                        }
+                        Some(joined)
+                    }
+                    None => None,
+                };
+                let resolver = HomeResolver::<ProcessEnv>::process();
+                let mut ctx = match build_chat_context(&resolver, &profile) {
+                    Ok(ctx) => ctx,
                     Err(e) => {
                         eprintln!("error: {e}");
-                        ExitCode::FAILURE
+                        return ExitCode::FAILURE;
+                    }
+                };
+                apply_chat_overrides(&mut ctx, &raw_flags, &resolved_flags);
+                let overrides = resolved_flags.overrides();
+                if let Some(prompt) = oneshot_prompt {
+                    match run_one_turn(&ctx, &prompt, &overrides).await {
+                        Ok(text) => {
+                            println!("{text}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                } else if let Some(query) = &raw_flags.query {
+                    match run_one_turn(&ctx, query, &overrides).await {
+                        Ok(text) => {
+                            println!("{text}");
+                            if std::io::stdin().is_terminal() {
+                                // Seeded interactive session: the
+                                // query was submitted as turn one and
+                                // the classic REPL continues.
+                                match run_repl(&ctx, &overrides).await {
+                                    Ok(()) => ExitCode::SUCCESS,
+                                    Err(e) => {
+                                        eprintln!("error: {e}");
+                                        ExitCode::FAILURE
+                                    }
+                                }
+                            } else {
+                                ExitCode::SUCCESS
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                } else if !chat.prompt.is_empty() {
+                    let prompt = chat.prompt.join(" ");
+                    match run_one_turn(&ctx, &prompt, &overrides).await {
+                        Ok(text) => {
+                            println!("{text}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                } else {
+                    match run_repl(&ctx, &overrides).await {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            ExitCode::FAILURE
+                        }
                     }
                 }
             }
         }
-        Command::Doctor => match run_doctor(&profile) {
-            Ok(()) => ExitCode::SUCCESS,
+        Command::Doctor(args) => match run_doctor(&profile, &args).await {
+            Ok(code) => code,
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::FAILURE
             }
         },
-        Command::Gateway => {
-            apply_rust_home_defaults(&profile);
-            hermes_daemon::run_gateway().await
-        }
-        Command::Dashboard => {
-            if let Some(url) = dashboard_url_hint() {
-                println!("Hermes dashboard: {url}");
-            }
-            apply_rust_home_defaults(&profile);
-            hermes_daemon::run_gateway().await
-        }
+        Command::Gateway(args) => run_gateway_cmd(&profile, args).await,
+        Command::Dashboard(args) => run_dashboard_cmd(&profile, args, false).await,
+        Command::Serve(args) => run_dashboard_cmd(&profile, args, true).await,
         Command::TuiGateway => {
             match hermes_tui_gateway::run(hermes_tui_gateway::state::AppState::with_echo()).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -6190,32 +9831,7 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Command::Tui => {
-            let resolver = HomeResolver::<ProcessEnv>::process();
-            let ctx = match build_chat_context(&resolver, &profile) {
-                Ok(ctx) => ctx,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            // Live-price warm-up: refresh the models.dev disk
-            // cache in the background (TTL/backoff-gated inside);
-            // the expensive-model guard reads the cache file
-            // synchronously and never waits on the network.
-            let price_home = ctx.profile_home.clone();
-            tokio::spawn(async move {
-                let _ = refresh_models_dev_cache(&price_home, MODELS_DEV_URL).await;
-            });
-            match tui::run(&ctx).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(tui::RunError::NotTty) => ExitCode::from(2),
-                Err(tui::RunError::Failed(e)) => {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Command::Tui => run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await,
         Command::Acp(args) => run_acp(&args).await,
         Command::Update(args) => run_update(&args, &profile),
         Command::RestartServices(args) => run_restart_services(&args),
@@ -6223,6 +9839,14 @@ async fn main() -> ExitCode {
         Command::Import(args) => run_import(&profile, args),
         Command::Model(args) => run_model(&profile, args),
         Command::Setup(args) => run_setup(&profile, args),
+        // Unreachable: the catch-all is resolved before this match
+        // (refused or folded back into the legacy prompt). Stay
+        // honest if that invariant ever breaks.
+        Command::Unknown(tokens) => {
+            let head = tokens.first().cloned().unwrap_or_default();
+            eprintln!("{}", unknown_command_notice(&head));
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -6390,6 +10014,23 @@ fn wait_pid_exit(pid: u32, timeout: std::time::Duration) -> bool {
 }
 
 fn run_update(args: &UpdateArgs, profile: &str) -> ExitCode {
+    // Branch/channel targeting and prompt acceptance have no
+    // updater surface in this build (targets are checkpoint tags;
+    // the apply path never prompts) — refuse by name, exit 1,
+    // before any check/apply work.
+    let update_refusals: [(&str, bool); 3] = [
+        ("--branch", args.branch.is_some()),
+        ("--channel", args.channel.is_some()),
+        ("--yes", args.yes),
+    ];
+    for (flag, present) in update_refusals {
+        if present {
+            eprintln!(
+                "hermes-agent update {flag}: not available in this build: this updater targets checkpoint tags only and never prompts, so {flag} has nothing to act on. Nothing was changed."
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     if args.check {
         return run_update_check();
     }
@@ -6980,6 +10621,35 @@ mod tests {
         // 2024-02-29 00:00 UTC = epoch 1709164800 = day 19782.
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn unknown_command_prescan_classifies_heads() {
+        let words = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Command attempts refuse; legacy prompts and real
+        // subcommands defer to clap.
+        assert_eq!(
+            prescan_unknown_command(&words(&["bogus"])).as_deref(),
+            Some("bogus")
+        );
+        assert_eq!(
+            prescan_unknown_command(&words(&["skills", "search", "x"])).as_deref(),
+            Some("skills")
+        );
+        assert_eq!(
+            prescan_unknown_command(&words(&["-p", "coder", "bogus"])).as_deref(),
+            Some("bogus")
+        );
+        assert_eq!(
+            prescan_unknown_command(&words(&["hello", "wide", "world"])),
+            None
+        );
+        assert_eq!(prescan_unknown_command(&words(&["-q", "hello"])), None);
+        assert_eq!(prescan_unknown_command(&words(&["--oneshot", "hi"])), None);
+        assert_eq!(prescan_unknown_command(&words(&["--help"])), None);
+        assert_eq!(prescan_unknown_command(&words(&["doctor"])), None);
+        assert_eq!(prescan_unknown_command(&words(&["--", "bogus"])), None);
+        assert_eq!(prescan_unknown_command(&words(&["--bogus-flag"])), None);
     }
 
     #[test]
@@ -8021,7 +11691,9 @@ mod tests {
             &serde_json::json!({"action": "add"}),
         );
         assert_eq!(bad["success"], false);
-        let registry = cli_tool_registry(&[], home).expect("registry");
+        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let registry =
+            cli_tool_registry(&[], home, store, "memory-test-session").expect("registry");
         assert!(
             registry
                 .definitions()
@@ -8392,7 +12064,7 @@ mod tests {
         std::fs::write(staging.join("state.db-wal"), b"staged wal").expect("staged wal");
         std::fs::write(staging.join("backups/old.zip"), b"nested").expect("nested member");
 
-        let published = publish_staged_import(&home, &staging).expect("publish");
+        let published = publish_staged_import(&home, &staging, false).expect("publish");
         assert_eq!(published, 2, "state.db + config.yaml only");
         assert_eq!(
             std::fs::read_to_string(home.join("config.yaml")).expect("config"),
@@ -8429,7 +12101,7 @@ mod tests {
         .expect("garbage db");
         std::fs::write(staging.join("config.yaml"), "model: staged\n").expect("staged config");
 
-        let err = publish_staged_import(&home, &staging).expect_err("corrupt must refuse");
+        let err = publish_staged_import(&home, &staging, false).expect_err("corrupt must refuse");
         assert!(err.contains("nothing was changed"), "{err}");
         assert_eq!(
             std::fs::read(home.join("state.db")).expect("live db after"),
@@ -8658,14 +12330,18 @@ mod tests {
             reply: Ok("cron reply".to_owned()),
             seen_prompt: std::sync::Mutex::new(None),
         });
+        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
         let registry = cli_tool_registry_with_runner(
             std::slice::from_ref(&skills_root),
             home,
+            store,
+            "cron-test-session",
             Some(runner.clone()),
+            None,
         )
         .expect("registry");
         // Schema exposes only the supported subset (no unsupported
-        // upstream fields, no cancel).
+        // upstream property fields; cancel is an action value).
         let spec = registry
             .describe("cronjob_manage")
             .expect("cronjob_manage registered");
@@ -8848,7 +12524,7 @@ mod tests {
             "{out}"
         );
 
-        // remove + unknown action + cancel honesty.
+        // remove + unknown action + cancel of a removed job.
         let out = registry
             .dispatch(call(
                 serde_json::json!({"action": "remove", "job_id": "nightly"}),
@@ -8865,12 +12541,12 @@ mod tests {
             .await
             .expect("dispatch");
         let out = tool_payload(&out);
-        assert_eq!(out["success"], false);
+        assert_eq!(out["success"], false, "{out}");
         assert!(
             out["error"]
                 .as_str()
                 .expect("error")
-                .contains("not supported"),
+                .contains("no cron job found"),
             "{out}"
         );
         let out = registry
@@ -8890,7 +12566,16 @@ mod tests {
             reply: Err("model unavailable".to_owned()),
             seen_prompt: std::sync::Mutex::new(None),
         });
-        let registry = cli_tool_registry_with_runner(&[], home, Some(runner)).expect("registry");
+        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let registry = cli_tool_registry_with_runner(
+            &[],
+            home,
+            store,
+            "cron-failure-test-session",
+            Some(runner),
+            None,
+        )
+        .expect("registry");
         let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
             name: "cronjob_manage".to_owned(),
             arguments,
@@ -8921,6 +12606,617 @@ mod tests {
         assert_eq!(attempts[0].error.as_deref(), Some("model unavailable"));
     }
 
+    #[tokio::test]
+    async fn session_search_shapes_over_own_profile_db() {
+        use hermes_contracts::SessionPort as _;
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Seed three sessions in the own-profile DB (temp only):
+        // interactive, cron (demoted), subagent (hidden).
+        {
+            let holder = StoreHolder::open_own_db(&home.join("state.db")).expect("seed store");
+            let msg = |role: &str, content: &str, ts: f64| hermes_contracts::MessageRecord {
+                role: role.to_owned(),
+                content: Some(content.to_owned()),
+                tool_name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                timestamp: ts,
+                message_uid: None,
+            };
+            for (sid, source) in [
+                ("search-cli", "cli"),
+                ("search-cron", "cron"),
+                ("search-sub", "subagent"),
+            ] {
+                holder
+                    .ensure_session(hermes_contracts::EnsureSessionRequest {
+                        session_id: hermes_contracts::SessionId::new(sid),
+                        source: source.to_owned(),
+                        parent_session_id: None,
+                        model: Some("test-model".to_owned()),
+                        user_id: None,
+                        session_key: None,
+                    })
+                    .await
+                    .expect("ensure");
+            }
+            holder
+                .append_messages(hermes_contracts::AppendMessagesRequest {
+                    session_id: hermes_contracts::SessionId::new("search-cli"),
+                    messages: vec![
+                        msg("user", "deploy the quixotic widget please", 1000.0),
+                        msg("assistant", "the widget shipped", 1001.0),
+                        msg("tool", "quixotic tool noise", 1002.0),
+                    ],
+                })
+                .await
+                .expect("append cli");
+            holder
+                .append_messages(hermes_contracts::AppendMessagesRequest {
+                    session_id: hermes_contracts::SessionId::new("search-cron"),
+                    messages: vec![msg("user", "quixotic cron briefing", 2000.0)],
+                })
+                .await
+                .expect("append cron");
+            holder
+                .append_messages(hermes_contracts::AppendMessagesRequest {
+                    session_id: hermes_contracts::SessionId::new("search-sub"),
+                    messages: vec![msg("user", "quixotic subagent note", 3000.0)],
+                })
+                .await
+                .expect("append sub");
+        }
+        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let registry =
+            cli_tool_registry_with_runner(&[], home, store.clone(), "search-parent", None, None)
+                .expect("registry");
+        let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
+            name: "session_search".to_owned(),
+            arguments,
+        };
+        let dispatch = |arguments: serde_json::Value| {
+            let registry = registry.clone();
+            async move { tool_payload(&registry.dispatch(call(arguments)).await.expect("dispatch")) }
+        };
+        // Discovery: interactive session first, cron demoted below
+        // it, subagent hidden; snippet carries FTS markers.
+        let out = dispatch(serde_json::json!({"query": "quixotic"})).await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["mode"], "discover", "{out}");
+        let results = out["results"].as_array().expect("results");
+        assert_eq!(results.len(), 2, "{out}");
+        assert_eq!(results[0]["session_id"], "search-cli", "{out}");
+        assert_eq!(results[1]["session_id"], "search-cron", "{out}");
+        assert!(
+            results[0]["snippet"]
+                .as_str()
+                .expect("snippet")
+                .contains(">>>quixotic<<<"),
+            "{out}"
+        );
+        let anchor_id = results[0]["match_message_id"].as_i64().expect("anchor id");
+        // Role filter: tool-only finds the tool row's session only
+        // when the term matches there; assistant text never matches.
+        let out = dispatch(serde_json::json!({"query": "shipped", "role_filter": "tool"})).await;
+        assert_eq!(out["count"], 0, "{out}");
+        let out = dispatch(serde_json::json!({"query": "quixotic", "role_filter": "tool"})).await;
+        assert_eq!(out["count"], 1, "{out}");
+        assert_eq!(out["results"][0]["session_id"], "search-cli", "{out}");
+        // Read shape: whole session with durable ids.
+        let out = dispatch(serde_json::json!({"session_id": "search-cli"})).await;
+        assert_eq!(out["mode"], "read", "{out}");
+        let messages = out["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 3, "{out}");
+        assert_eq!(messages[0]["content"], "deploy the quixotic widget please");
+        assert!(messages[0]["id"].is_number(), "{out}");
+        // Scroll shape around the discovery anchor.
+        let out = dispatch(serde_json::json!({
+            "session_id": "search-cli",
+            "around_message_id": anchor_id,
+            "window": 1,
+        }))
+        .await;
+        assert_eq!(out["mode"], "scroll", "{out}");
+        let window = out["messages"].as_array().expect("window");
+        assert!(
+            window.iter().any(|m| m["anchor"] == true),
+            "anchor flagged: {out}"
+        );
+        // Search-in-session shape.
+        let out = dispatch(serde_json::json!({
+            "session_id": "search-cli",
+            "query": "widget",
+        }))
+        .await;
+        assert_eq!(out["mode"], "search_session", "{out}");
+        assert_eq!(out["count"], 2, "{out}");
+        // Browse: hidden subagent session excluded, cron included.
+        let out = dispatch(serde_json::json!({})).await;
+        assert_eq!(out["mode"], "browse", "{out}");
+        let ids: Vec<&str> = out["results"]
+            .as_array()
+            .expect("browse results")
+            .iter()
+            .map(|r| r["session_id"].as_str().expect("id"))
+            .collect();
+        assert!(ids.contains(&"search-cli"), "{out}");
+        assert!(ids.contains(&"search-cron"), "{out}");
+        assert!(!ids.contains(&"search-sub"), "{out}");
+        // Failure paths: missing session, bad anchor, bad sort,
+        // bad limit type all answer success:false, changing nothing.
+        for args in [
+            serde_json::json!({"session_id": "no-such-session"}),
+            serde_json::json!({"session_id": "search-cli", "around_message_id": 999999}),
+            serde_json::json!({"query": "x", "sort": "sideways"}),
+            serde_json::json!({"query": "x", "limit": "three"}),
+            serde_json::json!({"around_message_id": 1}),
+        ] {
+            let out = dispatch(args.clone()).await;
+            assert_eq!(out["success"], false, "args {args}: {out}");
+        }
+        // Missing store file: honest error, creates nothing.
+        let empty = tempfile::tempdir().expect("tempdir");
+        let out = session_search_tool_payload(empty.path(), &serde_json::json!({}));
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("no session store"),
+            "{out}"
+        );
+        assert!(!empty.path().join("state.db").exists());
+    }
+
+    #[test]
+    fn todo_tool_roundtrip_merge_and_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let store = StoreHolder::open_own_db(&home.join("state.db")).expect("store");
+        // Empty read.
+        let out = todo_tool_payload(&store, "sess-a", &serde_json::json!({}));
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["todos"].as_array().expect("todos").len(), 0);
+        assert_eq!(out["revision"], 0);
+        // Replace write; in_progress lifts ahead of pending.
+        let out = todo_tool_payload(
+            &store,
+            "sess-a",
+            &serde_json::json!({
+                "todos": [
+                    {"id": "1", "content": "first", "status": "pending"},
+                    {"id": "2", "content": "second", "status": "in_progress"},
+                ]
+            }),
+        );
+        assert_eq!(out["success"], true, "{out}");
+        let todos = out["todos"].as_array().expect("todos");
+        assert_eq!(todos[0]["id"], "2", "in_progress lifted first: {out}");
+        assert_eq!(todos[1]["id"], "1", "{out}");
+        assert_eq!(out["revision"], 1, "{out}");
+        assert_eq!(out["summary"]["pending"], 1);
+        assert_eq!(out["summary"]["in_progress"], 1);
+        // Merge: complete item 1, add nested item 3.
+        let out = todo_tool_payload(
+            &store,
+            "sess-a",
+            &serde_json::json!({
+                "merge": true,
+                "todos": [
+                    {"id": "1", "content": "first", "status": "completed"},
+                    {"id": "3", "content": "child", "status": "pending", "parent": "1"},
+                ]
+            }),
+        );
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["revision"], 2, "{out}");
+        let read_back = todo_tool_payload(&store, "sess-a", &serde_json::json!({}));
+        assert_eq!(read_back["todos"], out["todos"], "persisted roundtrip");
+        assert_eq!(read_back["revision"], 2);
+        // Dangling parent sanitizes to a root on write.
+        let out = todo_tool_payload(
+            &store,
+            "sess-a",
+            &serde_json::json!({
+                "todos": [
+                    {"id": "9", "content": "orphan", "status": "pending", "parent": "ghost"},
+                ]
+            }),
+        );
+        assert_eq!(out["success"], true, "{out}");
+        assert!(out["todos"][0].get("parent").is_none(), "{out}");
+        // Validation failure changes nothing.
+        let before = todo_tool_payload(&store, "sess-a", &serde_json::json!({}));
+        let out = todo_tool_payload(
+            &store,
+            "sess-a",
+            &serde_json::json!({
+                "todos": [{"id": "x", "content": "  ", "status": "pending"}]
+            }),
+        );
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("empty or missing content"),
+            "{out}"
+        );
+        let after = todo_tool_payload(&store, "sess-a", &serde_json::json!({}));
+        assert_eq!(after, before, "failed write left the list untouched");
+        // Non-list todos errors; other sessions are isolated.
+        let out = todo_tool_payload(&store, "sess-a", &serde_json::json!({"todos": "nope"}));
+        assert_eq!(out["success"], false, "{out}");
+        let other = todo_tool_payload(&store, "sess-b", &serde_json::json!({}));
+        assert_eq!(other["todos"].as_array().expect("todos").len(), 0);
+        assert_eq!(other["revision"], 0);
+    }
+
+    /// Fake child-turn seam for delegate tests: echoes the prompt.
+    struct FakeDelegateTurn {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_cron::TurnFn for FakeDelegateTurn {
+        async fn run_turn(
+            &self,
+            prompt: &str,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<String, String> {
+            self.seen.lock().expect("seen lock").push(prompt.to_owned());
+            Ok(format!("done: {prompt}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_tool_runs_fake_turn_and_validates() {
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let fake = Arc::new(FakeDelegateTurn {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = hermes_tools::HermesToolRegistry::with_base_dir(home);
+        register_delegate_tool(
+            &registry,
+            home,
+            "parent-session",
+            Some(fake.clone() as Arc<dyn hermes_cron::TurnFn>),
+        )
+        .expect("register delegate");
+        let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
+            name: "delegate_task".to_owned(),
+            arguments,
+        };
+        // Batch of two: goal+context assembly reaches the child.
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "tasks": [
+                    {"goal": "summarize the log", "context": "file is logs/app.log"},
+                    {"goal": "count lines"},
+                ]
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        let results = out["results"].as_array().expect("results");
+        assert_eq!(results.len(), 2, "{out}");
+        assert_eq!(results[0]["state"], "done", "{out}");
+        assert!(
+            results[0]["summary"]
+                .as_str()
+                .expect("summary")
+                .contains("summarize the log"),
+            "{out}"
+        );
+        assert!(
+            results[0]["summary"]
+                .as_str()
+                .expect("summary")
+                .contains("logs/app.log"),
+            "{out}"
+        );
+        assert_eq!(results[1]["state"], "done", "{out}");
+        {
+            let seen = fake.seen.lock().expect("seen lock");
+            assert_eq!(seen.len(), 2);
+            assert!(
+                seen[0].contains("Context:\nfile is logs/app.log"),
+                "{seen:?}"
+            );
+        }
+        // Delegation row persisted done in the owned cron.db.
+        let delegation_id = results[0]["delegation_id"].as_str().expect("id");
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+        let row = store
+            .get_delegation(delegation_id)
+            .expect("get delegation")
+            .expect("row exists");
+        assert_eq!(row.state, hermes_cron::DelegationState::Done);
+        assert_eq!(row.parent_session.as_deref(), Some("parent-session"));
+        drop(store);
+        // Legacy single-goal shape still works.
+        let out = registry
+            .dispatch(call(serde_json::json!({"goal": "legacy task"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["results"][0]["state"], "done", "{out}");
+        // Validation failures change nothing (no new delegations).
+        let delegations_before = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            store.list_delegations().expect("list").len()
+        };
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({"tasks": []}),
+            serde_json::json!({"tasks": [{"goal": "ok"}, {"goal": "  "}]}),
+            serde_json::json!({"tasks": "nope"}),
+        ] {
+            let out = registry
+                .dispatch(call(args.clone()))
+                .await
+                .expect("dispatch");
+            let out = tool_payload(&out);
+            assert_eq!(out["success"], false, "args {args}: {out}");
+        }
+        let too_many: Vec<serde_json::Value> = (0..11)
+            .map(|i| serde_json::json!({"goal": format!("task {i}")}))
+            .collect();
+        let out = registry
+            .dispatch(call(serde_json::json!({"tasks": too_many})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"].as_str().expect("error").contains("at most 10"),
+            "{out}"
+        );
+        let delegations_after = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            store.list_delegations().expect("list").len()
+        };
+        assert_eq!(delegations_after, delegations_before);
+        // Depth bound: no turn seam answers honestly, running nothing.
+        let shallow = hermes_tools::HermesToolRegistry::with_base_dir(home);
+        register_delegate_tool(&shallow, home, "parent-session", None).expect("register delegate");
+        let out = shallow
+            .dispatch(call(serde_json::json!({"goal": "too deep"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("unavailable at this nesting depth"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_code_payload_runs_real_python() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Happy path: stdout captured, exit 0.
+        let out = execute_code_payload_with_timeout(
+            home,
+            &serde_json::json!({"code": "print('hello-exec')"}),
+            30,
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["status"], "success", "{out}");
+        assert!(
+            out["output"]
+                .as_str()
+                .expect("output")
+                .contains("hello-exec"),
+            "{out}"
+        );
+        assert_eq!(out["exit_code"], 0, "{out}");
+        // Workspace cwd: code sees the temp dir as its directory.
+        let out = execute_code_payload_with_timeout(
+            home,
+            &serde_json::json!({"code": "import os; print(os.getcwd())"}),
+            30,
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        let printed = out["output"].as_str().expect("output").trim().to_owned();
+        assert_eq!(
+            std::fs::canonicalize(&printed).expect("canon printed"),
+            std::fs::canonicalize(home).expect("canon home")
+        );
+        // Non-zero exit: stderr captured, success false.
+        let out = execute_code_payload_with_timeout(
+            home,
+            &serde_json::json!({"code": "import sys; sys.stderr.write('oops\\n'); sys.exit(2)"}),
+            30,
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["status"], "error", "{out}");
+        assert_eq!(out["exit_code"], 2, "{out}");
+        assert!(
+            out["stderr"].as_str().expect("stderr").contains("oops"),
+            "{out}"
+        );
+        // Syntax error surfaces on stderr.
+        let out = execute_code_payload_with_timeout(
+            home,
+            &serde_json::json!({"code": "def broken(:"}),
+            30,
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["stderr"]
+                .as_str()
+                .expect("stderr")
+                .contains("SyntaxError"),
+            "{out}"
+        );
+        // Misdirected / invalid args answer upstream redirect errors.
+        let out =
+            execute_code_payload_with_timeout(home, &serde_json::json!({"command": "ls"}), 30)
+                .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("terminal(command="),
+            "{out}"
+        );
+        let out =
+            execute_code_payload_with_timeout(home, &serde_json::json!({"code": 42}), 30).await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("requires Python source as a string"),
+            "{out}"
+        );
+        let out = execute_code_payload_with_timeout(home, &serde_json::json!({}), 30).await;
+        assert_eq!(out["success"], false, "{out}");
+        // Timeout kills the subprocess promptly (1s budget, 10s sleep).
+        let out = execute_code_payload_with_timeout(
+            home,
+            &serde_json::json!({"code": "import time; time.sleep(10)"}),
+            1,
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["status"], "timeout", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("timed out after 1s"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cronjob_tool_cancel_clears_live_claim() {
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let runner = Arc::new(FakeCronRunner {
+            reply: Ok("unused".to_owned()),
+            seen_prompt: std::sync::Mutex::new(None),
+        });
+        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let registry = cli_tool_registry_with_runner(
+            &[],
+            home,
+            store,
+            "cancel-test-session",
+            Some(runner),
+            None,
+        )
+        .expect("registry");
+        let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
+            name: "cronjob_manage".to_owned(),
+            arguments,
+        };
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "create",
+                "schedule": "every 30m",
+                "prompt": "long report"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        let job_id = out["job"]["id"].as_str().expect("job id").to_owned();
+        // Claim the job directly (a live run in another process).
+        let claim = {
+            let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            cron.claim_manual(&job_id, "other-runner", &jiff::ZonedDateTime::now(), 300)
+                .expect("claim")
+                .expect("claim wins")
+        };
+        // Cancel with a reason: claim cleared, attempt cancelled.
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "cancel",
+                "job_id": job_id,
+                "reason": "unit stop"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["cancelled"], true, "{out}");
+        assert_eq!(out["execution_id"], claim.attempt_id, "{out}");
+        {
+            let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            let job = cron.get_job(&job_id).expect("job").expect("job row");
+            assert_eq!(job.claim_token, None, "claim cleared");
+            assert_eq!(job.last_status.as_deref(), Some("cancelled"));
+            assert_eq!(job.state, hermes_cron::JobState::Scheduled);
+            let attempts = cron.list_attempts(&job_id).expect("attempts");
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].status, "failed");
+            assert_eq!(
+                attempts[0].error.as_deref(),
+                Some("cancelled on request: unit stop")
+            );
+        }
+        // Second cancel: nothing live, honest no-op success.
+        let out = registry
+            .dispatch(call(
+                serde_json::json!({"action": "cancel", "job_id": job_id}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["cancelled"], false, "{out}");
+        assert!(
+            out["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("nothing to cancel"),
+            "{out}"
+        );
+        // Failure paths: missing job_id, non-string reason.
+        let out = registry
+            .dispatch(call(serde_json::json!({"action": "cancel"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "cancel",
+                "job_id": job_id,
+                "reason": 42,
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("'reason' must be a string"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn build_job_prompt_preloads_skills_and_rejects_unknown() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -8948,5 +13244,475 @@ mod tests {
         let err =
             build_job_prompt(&job2, std::slice::from_ref(&root), None).expect_err("unknown skill");
         assert!(err.contains("missing-skill"), "{err}");
+    }
+
+    #[test]
+    fn reasoning_level_parser_canonicalizes_and_rejects() {
+        assert_eq!(parse_reasoning_level("HIGH").unwrap(), "high");
+        assert_eq!(parse_reasoning_level(" none ").unwrap(), "none");
+        let err = parse_reasoning_level("bogus").expect_err("unknown level");
+        assert!(err.contains("bogus"), "{err}");
+        assert!(err.contains("xhigh"), "{err}");
+    }
+
+    #[test]
+    fn provider_canonicalization_folds_aliases_and_names_unknown() {
+        assert_eq!(canonical_provider(" Claude ").unwrap(), "anthropic");
+        assert_eq!(canonical_provider("codex").unwrap(), "openai-codex");
+        assert_eq!(canonical_provider("AUTO").unwrap(), "auto");
+        let (code, line) = canonical_provider("bogus").expect_err("unknown provider");
+        assert_eq!(code, 1);
+        assert!(line.contains("--provider 'bogus'"), "{line}");
+        assert!(line.contains("Nothing was changed"), "{line}");
+    }
+
+    #[test]
+    fn folded_model_prefixes_only_non_openai_providers() {
+        assert_eq!(
+            folded_model("gpt-4o-mini", None, Some("anthropic")),
+            "anthropic/gpt-4o-mini"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", None, Some("openai")),
+            "gpt-4o-mini"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", None, Some("auto")),
+            "gpt-4o-mini"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", Some("openai/gpt-4o"), Some("anthropic")),
+            "openai/gpt-4o"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", Some("sonnet"), Some("anthropic")),
+            "anthropic/sonnet"
+        );
+    }
+
+    #[test]
+    fn refused_flags_cover_top_and_chat_surfaces() {
+        let top = Cli::try_parse_from(["hermes-agent", "--safe-mode", "chat"]).expect("parse");
+        let chat_peek = match &top.command {
+            Some(Command::Chat(c)) => Some(c),
+            _ => None,
+        };
+        assert_eq!(refused_flag(&top, chat_peek), Some("--safe-mode"));
+        let nested = Cli::try_parse_from(["hermes-agent", "chat", "--dev", "--oneshot", "hi"])
+            .expect("parse");
+        let nested_peek = match &nested.command {
+            Some(Command::Chat(c)) => Some(c),
+            _ => None,
+        };
+        assert_eq!(refused_flag(&nested, nested_peek), Some("--dev"));
+        let clean =
+            Cli::try_parse_from(["hermes-agent", "chat", "--oneshot", "hi"]).expect("parse");
+        let clean_peek = match &clean.command {
+            Some(Command::Chat(c)) => Some(c),
+            _ => None,
+        };
+        assert_eq!(refused_flag(&clean, clean_peek), None);
+        for flag in [
+            "--dev",
+            "--native",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--safe-mode",
+            "--cpu-profile",
+            "--usage-file",
+            "--pass-session-id",
+            "--checkpoints",
+            "--accept-hooks",
+            "--no-restore-cwd",
+        ] {
+            assert!(
+                !refused_flag_reason(flag).contains("not wired in this build") || flag != "--dev",
+                "{flag} reason must be specific"
+            );
+            assert!(!refused_flag_reason(flag).is_empty(), "{flag}");
+        }
+        assert!(refused_flag_reason("--safe-mode").contains("safe-mode"));
+        assert!(refused_flag_reason("--cpu-profile").contains("CPU profiling"));
+    }
+
+    #[test]
+    fn top_level_m_and_bare_oneshot_parse() {
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "-m",
+            "anthropic/claude-x",
+            "--oneshot",
+            "hi",
+        ])
+        .expect("parse");
+        assert_eq!(cli.model.as_deref(), Some("anthropic/claude-x"));
+        assert_eq!(cli.oneshot.as_deref(), Some("hi"));
+        let bare = Cli::try_parse_from(["hermes-agent", "-z"]).expect("parse");
+        assert_eq!(bare.oneshot.as_deref(), Some(""));
+        let chat = Cli::try_parse_from(["hermes-agent", "chat", "--oneshot", "hello", "world"])
+            .expect("parse");
+        match chat.command {
+            Some(Command::Chat(args)) => {
+                assert_eq!(args.oneshot.as_deref(), Some("hello"));
+                assert_eq!(args.prompt, vec!["world".to_owned()]);
+            }
+            other => panic!("expected Chat, got {other:?}"),
+        }
+        let cont = Cli::try_parse_from(["hermes-agent", "chat", "-c"]).expect("parse");
+        match cont.command {
+            Some(Command::Chat(args)) => assert_eq!(args.continue_last, Some(None)),
+            other => panic!("expected Chat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_chat_flags_rejects_unknown_toolset_provider_and_zero_turns() {
+        let mut raw = RawChatFlags {
+            toolsets: Some("terminal,nosuchset".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = validate_chat_flags(&raw, "default").expect_err("unknown toolset");
+        assert_eq!(code, 2);
+        assert!(line.contains("Unknown toolset: nosuchset"), "{line}");
+        raw = RawChatFlags {
+            provider: Some("bogus".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = validate_chat_flags(&raw, "default").expect_err("unknown provider");
+        assert_eq!(code, 1);
+        assert!(line.contains("'bogus'"), "{line}");
+        raw = RawChatFlags {
+            max_turns: Some(0),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = validate_chat_flags(&raw, "default").expect_err("zero turns");
+        assert_eq!(code, 1);
+        assert!(line.contains("--max-turns 0"), "{line}");
+        // Model + provider fold without touching any profile paths.
+        raw = RawChatFlags {
+            provider: Some("claude".to_owned()),
+            model: Some("sonnet".to_owned()),
+            toolsets: Some("terminal".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let resolved = validate_chat_flags(&raw, "default").expect("valid flags");
+        assert_eq!(resolved.provider.as_deref(), Some("anthropic"));
+        assert_eq!(resolved.model_override.as_deref(), Some("anthropic/sonnet"));
+        assert_eq!(resolved.toolsets, Some(vec!["terminal".to_owned()]));
+    }
+
+    #[test]
+    fn resume_request_and_resolution_over_seeded_store() {
+        use hermes_store::SessionRepo;
+        assert!(matches!(
+            resume_request(&Some("latest".to_owned()), &None),
+            Some(ResumeRequest::Latest)
+        ));
+        assert!(matches!(
+            resume_request(&None, &Some(None)),
+            Some(ResumeRequest::Latest)
+        ));
+        assert!(matches!(
+            resume_request(&None, &Some(Some("Alpha".to_owned()))),
+            Some(ResumeRequest::ByName(_))
+        ));
+        assert!(resume_request(&None, &None).is_none());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        {
+            let holder = StoreHolder::open_own_db(&db).expect("open db");
+            for (id, title, started, cwd) in [
+                (
+                    "s-old",
+                    "Alpha",
+                    100.0f64,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                ("s-new", "Beta", 200.0f64, String::new()),
+            ] {
+                SessionRepo::ensure_session(
+                    &holder,
+                    &EnsureSessionRequest {
+                        session_id: SessionId::new(id),
+                        source: "test".to_owned(),
+                        parent_session_id: None,
+                        model: None,
+                        user_id: None,
+                        session_key: None,
+                    },
+                )
+                .expect("ensure session");
+                let esc = |s: &str| s.replace('\'', "''");
+                holder
+                    .with_connection(|conn| {
+                        conn.execute_batch(&format!(
+                            "UPDATE sessions SET title = '{}', started_at = {}, cwd = '{}' WHERE id = '{}'; \
+                             PRAGMA wal_checkpoint(TRUNCATE);",
+                            esc(title),
+                            started,
+                            esc(&cwd),
+                            esc(id)
+                        ))?;
+                        Ok(())
+                    })
+                    .expect("stamp session row");
+            }
+        }
+        let latest = ResumeRequest::Latest;
+        assert_eq!(
+            resolve_resume_session(&db, &latest, None).expect("latest"),
+            "s-new"
+        );
+        let scoped_dir = std::fs::canonicalize(&ws).expect("canonical ws");
+        assert_eq!(
+            resolve_resume_session(&db, &latest, Some(&scoped_dir)).expect("scoped latest"),
+            "s-old"
+        );
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::ByName("s-old".to_owned()), None)
+                .expect("by id"),
+            "s-old"
+        );
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::ByName("alpha".to_owned()), None)
+                .expect("by title"),
+            "s-old"
+        );
+        let err = resolve_resume_session(&db, &ResumeRequest::ByName("ghost".to_owned()), None)
+            .expect_err("unknown session");
+        assert!(err.contains("ghost"), "{err}");
+        let missing = dir.path().join("nope.db");
+        let err = resolve_resume_session(&missing, &latest, None).expect_err("missing db");
+        assert!(err.contains("no sessions exist yet"), "{err}");
+    }
+
+    #[test]
+    fn preloaded_skill_bodies_load_known_and_name_unknown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let skill_dir = root.join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        std::fs::write(skill_dir.join("SKILL.md"), "demo body").expect("write");
+        let roots = vec![root];
+        let bodies = load_preloaded_skill_bodies(&roots, &["demo,demo".to_owned()])
+            .expect("known skill loads once");
+        assert_eq!(bodies, vec![("demo".to_owned(), "demo body".to_owned())]);
+        let (code, line) =
+            load_preloaded_skill_bodies(&roots, &["ghost".to_owned()]).expect_err("unknown skill");
+        assert_eq!(code, 1);
+        assert!(line.contains("unknown skill 'ghost'"), "{line}");
+    }
+
+    #[test]
+    fn dashboard_bind_env_loopback_only_and_port_forms() {
+        assert_eq!(
+            dashboard_bind_env(Some("127.0.0.1"), Some(0)).expect("loopback v4"),
+            Some("127.0.0.1:0".to_owned())
+        );
+        assert_eq!(
+            dashboard_bind_env(Some("localhost"), Some(8080)).expect("localhost name"),
+            Some("127.0.0.1:8080".to_owned())
+        );
+        assert_eq!(
+            dashboard_bind_env(Some("::1"), Some(8080)).expect("loopback v6"),
+            Some("[::1]:8080".to_owned())
+        );
+        assert_eq!(dashboard_bind_env(None, None).expect("defaults"), None);
+        let (code, line) =
+            dashboard_bind_env(Some("0.0.0.0"), None).expect_err("non-loopback refused");
+        assert_eq!(code, 1);
+        assert!(line.contains("--host '0.0.0.0'"), "{line}");
+        let (code, line) =
+            dashboard_bind_env(Some("example.com"), None).expect_err("hostname refused");
+        assert_eq!(code, 1);
+        assert!(line.contains("not an IP address"), "{line}");
+    }
+
+    #[test]
+    fn gateway_refusal_covers_unbacked_verbs_only() {
+        for verb in [
+            GatewayCommand::Install,
+            GatewayCommand::Uninstall,
+            GatewayCommand::Attach,
+            GatewayCommand::Tickets,
+            GatewayCommand::Enroll,
+            GatewayCommand::Migrate,
+            GatewayCommand::MigrateLegacy,
+            GatewayCommand::Ensure,
+            GatewayCommand::ServiceStatus,
+            GatewayCommand::Setup,
+            GatewayCommand::Proxy,
+        ] {
+            let (name, reason) = gateway_refusal_reason(&verb).expect("refused verb");
+            assert!(!name.is_empty() && !reason.is_empty(), "{name}");
+        }
+        for verb in [
+            GatewayCommand::Run,
+            GatewayCommand::Status,
+            GatewayCommand::Start,
+            GatewayCommand::Stop,
+            GatewayCommand::Restart,
+            GatewayCommand::List,
+        ] {
+            assert!(gateway_refusal_reason(&verb).is_none());
+        }
+        let (name, _) = gateway_refusal_reason(&GatewayCommand::Install).expect("install");
+        assert_eq!(name, "install");
+    }
+
+    #[test]
+    fn cron_pin_refusal_names_first_pin_and_passes_clean() {
+        let none: Option<String> = None;
+        let clean = CronPinFlags {
+            model: &none,
+            provider: &none,
+            reasoning_effort: &none,
+            script: &none,
+            no_agent: false,
+            agent: false,
+            monitor_script: &none,
+            monitor_url: &none,
+            workdir: &none,
+        };
+        assert!(cron_pin_refusal("create", &clean).is_none());
+        let model = Some("gpt-4o".to_owned());
+        let line = cron_pin_refusal(
+            "create",
+            &CronPinFlags {
+                model: &model,
+                ..clean
+            },
+        )
+        .expect("model pin");
+        assert!(line.contains("hermes cron create --model"), "{line}");
+        assert!(line.contains("Nothing was changed"), "{line}");
+        let script = Some("/tmp/x.sh".to_owned());
+        let line = cron_pin_refusal(
+            "edit",
+            &CronPinFlags {
+                model: &model,
+                script: &script,
+                ..clean
+            },
+        )
+        .expect("script pin wins order");
+        assert!(line.contains("--script"), "{line}");
+        let line = cron_pin_refusal(
+            "create",
+            &CronPinFlags {
+                no_agent: true,
+                ..clean
+            },
+        )
+        .expect("no-agent pin");
+        assert!(line.contains("--no-agent"), "{line}");
+    }
+
+    #[test]
+    fn edit_grace_parse_matrix() {
+        assert_eq!(parse_edit_grace("").expect("clear"), Some(None));
+        assert_eq!(parse_edit_grace("0").expect("zero"), Some(Some(0)));
+        assert_eq!(parse_edit_grace("1440").expect("max"), Some(Some(1440)));
+        assert!(parse_edit_grace("1441").is_err());
+        assert!(parse_edit_grace("abc").is_err());
+        assert!(parse_edit_grace("-1").is_err());
+    }
+
+    #[test]
+    fn apply_chat_overrides_sets_yolo_reasoning_turns_model_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx = seed_test_context(dir.path());
+        let raw = RawChatFlags {
+            yolo: true,
+            reasoning: Some("high".to_owned()),
+            max_turns: Some(3),
+            ..RawChatFlags::default()
+        };
+        let resolved = ResolvedChatFlags {
+            model_override: Some("anthropic/sonnet".to_owned()),
+            session_id: Some("sess-1".to_owned()),
+            ..ResolvedChatFlags::default()
+        };
+        apply_chat_overrides(&mut ctx, &raw, &resolved);
+        assert_eq!(ctx.model, "anthropic/sonnet");
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(ctx.max_turns, Some(3));
+        assert_eq!(ctx.session_id, "sess-1");
+        assert!(ctx.approvals.effective_yolo());
+        let cfg = chat_agent_config(&ctx);
+        assert_eq!(cfg.model, "anthropic/sonnet");
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(cfg.max_iterations, 3);
+    }
+
+    #[test]
+    fn first_top_level_flag_names_chat_flags_on_other_commands() {
+        let cli = Cli::try_parse_from(["hermes-agent", "--yolo", "doctor"]).expect("parse");
+        assert_eq!(RawChatFlags::first_top_level_flag(&cli), Some("--yolo"));
+        let cli =
+            Cli::try_parse_from(["hermes-agent", "--model", "gpt-4o", "doctor"]).expect("parse");
+        assert_eq!(RawChatFlags::first_top_level_flag(&cli), Some("--model"));
+        let cli = Cli::try_parse_from(["hermes-agent", "doctor"]).expect("parse");
+        assert_eq!(RawChatFlags::first_top_level_flag(&cli), None);
+    }
+
+    #[test]
+    fn keep_host_publish_preserves_host_files_only_when_hosted() {
+        let staging = tempfile::tempdir().expect("staging");
+        std::fs::write(staging.path().join("config.yaml"), "backup-config").expect("write");
+        std::fs::write(staging.path().join(".env"), "backup-env").expect("write");
+        std::fs::write(staging.path().join("marker.txt"), "from-backup").expect("write");
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(home.path().join("config.yaml"), "host-config").expect("write");
+        let published = publish_staged_import(home.path(), staging.path(), true).expect("publish");
+        assert_eq!(published, 2);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).expect("config"),
+            "host-config"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".env")).expect("env"),
+            "backup-env"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("marker.txt")).expect("marker"),
+            "from-backup"
+        );
+        // Without --keep-host the backup's config wins.
+        let published =
+            publish_staged_import(home.path(), staging.path(), false).expect("publish plain");
+        assert_eq!(published, 3);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).expect("config"),
+            "backup-config"
+        );
+    }
+
+    #[test]
+    fn pause_all_restored_cron_jobs_pauses_only_enabled_jobs() {
+        let home = tempfile::tempdir().expect("home");
+        assert_eq!(pause_all_restored_cron_jobs(home.path()), 0);
+        let store = hermes_cron::CronStore::open(&home.path().join("cron.db")).expect("store");
+        let mut job = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::interval(30).expect("schedule"),
+            "ship it",
+        );
+        job.enabled = true;
+        let created = store
+            .create_job(&job, &jiff::ZonedDateTime::now())
+            .expect("create");
+        drop(store);
+        assert_eq!(pause_all_restored_cron_jobs(home.path()), 1);
+        {
+            let store = hermes_cron::CronStore::open(&home.path().join("cron.db")).expect("reopen");
+            let job = store.get_job(&created.id).expect("get").expect("job");
+            assert!(!job.enabled);
+            // `store` must drop before the next open: CronStore
+            // holds an exclusive writer flock for its lifetime.
+        }
+        assert_eq!(pause_all_restored_cron_jobs(home.path()), 0);
     }
 }

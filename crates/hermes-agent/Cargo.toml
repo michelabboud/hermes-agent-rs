@@ -8,6 +8,18 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 hermes-contracts = { path = "../hermes-contracts" }
 hermes-llm = { path = "../hermes-llm" }
+# Turn factory (wave 10 extraction from hermes-cli): config readers,
+# core tool registry, deny-prompt gate, cron assembly + one-turn run.
+# All first-party path deps, acyclic (none depends on hermes-agent;
+# hermes-daemon -> hermes-agent -> these is the production direction).
+hermes-config = { path = "../hermes-config" }
+hermes-context = { path = "../hermes-context" }
+hermes-cron = { path = "../hermes-cron" }
+hermes-security = { path = "../hermes-security" }
+hermes-skills = { path = "../hermes-skills" }
+hermes-store = { path = "../hermes-store" }
+hermes-tools = { path = "../hermes-tools" }
+hermes-yaml = { path = "../hermes-yaml" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
@@ -16,3 +28,4 @@ tokio-util = "0.7.20"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
+tempfile = "3.27.0"

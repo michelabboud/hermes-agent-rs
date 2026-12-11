@@ -16,6 +16,23 @@ fn run(home: &Path, args: &[&str]) -> Output {
     run_with_stdin(home, args, None)
 }
 
+fn run_with_env(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-agent"));
+    command
+        .args(args)
+        .env("HOME", home)
+        .env("HERMES_HOME", home)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("HERMES_LLM_API_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command.output().expect("run hermes binary")
+}
+
 fn run_with_stdin(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-agent"));
     command
@@ -506,4 +523,522 @@ fn chat_with_piped_stdin_reports_missing_key_and_exits_at_eof() {
     );
     assert!(!stdout(&out).contains("echo:"), "got: {}", stdout(&out));
     assert!(home.path().join("state.db").is_file());
+}
+
+#[test]
+fn unknown_top_level_command_prints_one_honest_line_and_exits_1() {
+    let home = tempfile::tempdir().unwrap();
+    // A bogus single word and an upstream command this build does
+    // not implement both refuse with one honest line (exit 1, no
+    // usage spam, no panic, no home work).
+    for args in [&["boguscmd_xyz"][..], &["skills", "search", "foo"][..]] {
+        let out = run(home.path(), args);
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("is not available in this build"), "{err}");
+        assert!(err.contains("Nothing was changed."), "{err}");
+        assert!(!err.contains("panic"), "{err}");
+        assert!(!err.contains("Usage:"), "no usage spam: {err}");
+    }
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    // --help still lists the real commands and exits 0.
+    let out = run(home.path(), &["--help"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    for name in ["gateway", "cron", "doctor", "model"] {
+        assert!(text.contains(name), "help lists {name}: {text}");
+    }
+    // A bare multi-word legacy prompt still routes to the legacy
+    // chat path (no-key failure), not the honest refusal.
+    let out = run(home.path(), &["hello", "wide", "world"]);
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn refused_flag_family_exits_1_and_changes_nothing() {
+    // Every defined-but-unwired flag refuses by name with exit 1
+    // before any home/profile work (never an accept-and-ignore).
+    let home = tempfile::tempdir().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["--safe-mode", "chat", "--oneshot", "hi"], "--safe-mode"),
+        (&["chat", "--dev", "--oneshot", "hi"], "--dev"),
+        (
+            &["chat", "--oneshot", "hi", "--cpu-profile", "/tmp/x.prof"],
+            "--cpu-profile",
+        ),
+        (
+            &["chat", "--ignore-user-config", "--oneshot", "hi"],
+            "--ignore-user-config",
+        ),
+        (&["--yolo", "doctor"], "--yolo"),
+        (&["dashboard", "--insecure"], "--insecure"),
+        (&["dashboard", "--host", "0.0.0.0"], "--host '0.0.0.0'"),
+        (&["gateway", "install"], "gateway install"),
+        (&["gateway", "proxy"], "gateway proxy"),
+        (&["update", "--branch", "foo", "--check"], "--branch"),
+        (&["update", "--channel", "beta", "--check"], "--channel"),
+        (&["update", "--yes"], "--yes"),
+        (&["setup", "--reset"], "--reset"),
+        (&["setup", "--portal"], "--portal"),
+        (&["setup", "--quick"], "--quick"),
+        (&["setup", "--reconfigure"], "--reconfigure"),
+        (
+            &["import", "nope.zip", "--messaging-off"],
+            "--messaging-off",
+        ),
+        (
+            &["import", "nope.zip", "--routines-paused"],
+            "--routines-paused",
+        ),
+    ];
+    for (args, needle) in cases {
+        let out = run(home.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} must exit 1, stderr: {}",
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        assert!(err.contains(needle), "{args:?} must name {needle}: {err}");
+        assert!(
+            err.contains("Nothing was changed"),
+            "{args:?} must state nothing changed: {err}"
+        );
+    }
+    // No refusal created or modified anything under the temp home.
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    // --non-interactive is honored (prints status, changes nothing).
+    let out = run(home.path(), &["setup", "--non-interactive"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("setup --non-interactive: printed the current configuration"),
+        "got: {}",
+        stdout(&out)
+    );
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn doctor_fix_creates_dirs_and_soul_but_reports_unavailable() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["doctor", "--fix"]);
+    // Backed repairs ran; the unbacked items keep the exit honest.
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("doctor --fix: created"), "got: {text}");
+    assert!(text.contains("SOUL.md (basic template)"), "got: {text}");
+    assert!(
+        text.contains("config drift repair is not available in this build"),
+        "got: {text}"
+    );
+    for dir in ["cron", "sessions", "logs", "skills", "memories"] {
+        assert!(home.path().join(dir).is_dir(), "{dir} must be created");
+    }
+    assert!(home.path().join("SOUL.md").is_file());
+    // Second run: everything backed already exists.
+    let out = run(home.path(), &["doctor", "--fix"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("exists"), "got: {}", stdout(&out));
+    // --ack: unknown id is exit 2 naming the catalog; known persists.
+    let out = run(home.path(), &["doctor", "--ack", "bogus-id"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Unknown advisory ID: 'bogus-id'"),
+        "got: {}",
+        stderr(&out)
+    );
+    let out = run(home.path(), &["doctor", "--ack", "shai-hulud-2026-05"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let config = std::fs::read_to_string(home.path().join("config.yaml")).unwrap();
+    assert!(config.contains("shai-hulud-2026-05"), "got: {config}");
+    assert!(config.contains("acked_advisories"), "got: {config}");
+    // Plain doctor stays read-only and successful.
+    let out = run(home.path(), &["doctor"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn doctor_live_skips_without_key_and_fails_honestly_on_closed_port() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["doctor", "--live"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("live probe:"), "got: {text}");
+    assert!(text.contains("not configured"), "got: {text}");
+    assert!(text.contains("skipped"), "got: {text}");
+    // With a (fake) key in the profile .env and a closed loopback
+    // endpoint, the probe is attempted for real and fails honestly.
+    // The key value must never be printed.
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    std::fs::write(
+        home.path().join(".env"),
+        "OPENAI_API_KEY=dummy-probe-key-not-real\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        format!(
+            "model:\n  provider: openai\n  default: gpt-4o-mini\n  base_url: http://127.0.0.1:{closed_port}/v1\n"
+        ),
+    )
+    .unwrap();
+    let out = run(home.path(), &["doctor", "--live"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("FAILED"), "got: {text}");
+    assert!(
+        !text.contains("dummy-probe-key-not-real") && !stderr(&out).contains("dummy-probe-key"),
+        "key material must never print: {text} {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn chat_flag_validation_errors_name_the_problem_and_change_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let cases: &[(&[&str], i32, &str)] = &[
+        (
+            &["chat", "--oneshot", "hi", "--toolsets", "nosuchset"],
+            2,
+            "Unknown toolset: nosuchset",
+        ),
+        (
+            &["chat", "--oneshot", "hi", "--provider", "bogus"],
+            1,
+            "--provider 'bogus'",
+        ),
+        (
+            &["chat", "--oneshot", "hi", "--skills", "nosuchskill"],
+            1,
+            "unknown skill 'nosuchskill'",
+        ),
+        (
+            &["chat", "--oneshot", "hi", "--resume", "nosuchsession"],
+            1,
+            "nosuchsession",
+        ),
+        (
+            &["chat", "--oneshot", "hi", "--continue"],
+            1,
+            "cannot resume 'latest'",
+        ),
+        (
+            &["chat", "--oneshot", "hi", "--max-turns", "0"],
+            1,
+            "--max-turns 0",
+        ),
+        (&["chat", "--oneshot"], 2, "--oneshot needs a prompt"),
+        (
+            &["chat", "--oneshot", "hi", "--reasoning", "bogus"],
+            2,
+            "invalid reasoning level 'bogus'",
+        ),
+        (
+            &[
+                "chat",
+                "--oneshot",
+                "hi",
+                "--in",
+                "/nonexistent-hermes-dir-xyz",
+            ],
+            1,
+            "--in '/nonexistent-hermes-dir-xyz'",
+        ),
+    ];
+    for (args, code, needle) in cases {
+        let out = run(home.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(*code),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains(needle),
+            "{args:?} must name {needle}: {}",
+            stderr(&out)
+        );
+    }
+    // Validation runs before any profile database opens.
+    assert!(
+        !home.path().join("state.db").exists(),
+        "validation failures must not create the store"
+    );
+    // Top-level -m wires the model into the chat turn (the no-key
+    // error names the overridden model), and bare -z takes the
+    // following words as its prompt.
+    let out = run(home.path(), &["-m", "foo-model", "--oneshot", "hi"]);
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("chat with model foo-model"),
+        "got: {}",
+        stderr(&out)
+    );
+    let out = run(home.path(), &["-z", "hello", "world"]);
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
+    // A known skill preloads (turn proceeds to the no-key failure);
+    // an unknown member of the comma list refuses by name instead.
+    std::fs::create_dir_all(home.path().join("skills").join("demo")).unwrap();
+    std::fs::write(
+        home.path().join("skills").join("demo").join("SKILL.md"),
+        "demo body",
+    )
+    .unwrap();
+    let out = run(
+        home.path(),
+        &["chat", "-s", "demo,nosuch", "--oneshot", "hi"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("unknown skill 'nosuch'"),
+        "got: {}",
+        stderr(&out)
+    );
+    let out = run(home.path(), &["chat", "-s", "demo", "--oneshot", "hi"]);
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "known skill must reach the turn: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn cron_pin_refusals_store_nothing_and_tz_grace_roundtrip() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &[
+            "cron", "create", "every", "1h", "say", "hi", "--model", "foo",
+        ][..],
+        &[
+            "cron",
+            "create",
+            "every",
+            "1h",
+            "say",
+            "hi",
+            "--script",
+            "/tmp/x.sh",
+        ][..],
+        &["cron", "create", "every", "1h", "say", "hi", "--no-agent"][..],
+        &[
+            "cron",
+            "create",
+            "every",
+            "1h",
+            "say",
+            "hi",
+            "--monitor-url",
+            "http://x",
+        ][..],
+    ] {
+        let out = run(home.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("Nothing was changed"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert!(
+        !home.path().join("cron.db").exists(),
+        "refused creates must not store anything"
+    );
+    // Real pins round-trip through create + edit.
+    let out = run(
+        home.path(),
+        &[
+            "cron",
+            "create",
+            "every",
+            "1h",
+            "say",
+            "hi",
+            "--paused",
+            "--timezone",
+            "Asia/Hong_Kong",
+            "--grace-minutes",
+            "30",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(home.path(), &["cron", "list", "--all"]);
+    let text = stdout(&out);
+    assert!(text.contains("paused"), "paused pin must show: {text}");
+    let id12 = text
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split_whitespace().next())
+        .expect("job line")
+        .to_owned();
+    let db_path = home.path().join("cron.db");
+    let before = std::fs::read(&db_path).unwrap();
+    let out = run(
+        home.path(),
+        &["cron", "edit", &id12, "--provider", "anthropic"],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("--provider"), "got: {}", stderr(&out));
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        before,
+        "refused edit must leave the store byte-identical"
+    );
+    let out = run(
+        home.path(),
+        &[
+            "cron",
+            "edit",
+            &id12,
+            "--timezone",
+            "Europe/Berlin",
+            "--grace-minutes",
+            "45",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Updated job"),
+        "got: {}",
+        stdout(&out)
+    );
+    let out = run(home.path(), &["cron", "edit", &id12, "--timezone", ""]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--timezone ''"),
+        "got: {}",
+        stderr(&out)
+    );
+    let out = run(home.path(), &["cron", "edit", &id12, "--grace-minutes", ""]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn gateway_and_dashboard_status_verbs_without_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [&["gateway", "status"][..], &["gateway", "list"][..]] {
+        let out = run(home.path(), args);
+        assert!(out.status.success(), "{args:?} stderr: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("not running"),
+            "{args:?} got: {}",
+            stdout(&out)
+        );
+    }
+    for args in [&["gateway", "stop"][..], &["dashboard", "--stop"][..]] {
+        let out = run(home.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("Nothing was changed"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    for args in [
+        &["dashboard", "--status"][..],
+        &["serve", "--status"][..],
+        &["serve", "--host", "127.0.0.1", "--status"][..],
+    ] {
+        let out = run(home.path(), args);
+        assert!(out.status.success(), "{args:?} stderr: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("not running"),
+            "{args:?} got: {}",
+            stdout(&out)
+        );
+    }
+    for verb in [
+        "install",
+        "uninstall",
+        "attach",
+        "tickets",
+        "enroll",
+        "migrate",
+        "migrate-legacy",
+        "ensure",
+        "service-status",
+        "setup",
+        "proxy",
+    ] {
+        let out = run(home.path(), &["gateway", verb]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "gateway {verb} stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains(&format!("gateway {verb}:")),
+            "gateway {verb} must name itself: {}",
+            stderr(&out)
+        );
+    }
+    assert!(!home.path().join("gateway.pid").exists());
+}
+
+#[test]
+fn gateway_start_status_stop_lifecycle_on_ephemeral_ports() {
+    // Real detached-daemon lifecycle on OS-assigned loopback ports
+    // (127.0.0.1:0 via the PORT_* env the daemon binds from).
+    let home = tempfile::tempdir().unwrap();
+    let env: &[(&str, &str)] = &[
+        ("PORT_GATEWAY", "127.0.0.1:0"),
+        ("PORT_DASHBOARD", "127.0.0.1:0"),
+        ("PORT_TUI_WS", "127.0.0.1:0"),
+    ];
+    let start = run_with_env(home.path(), &["gateway", "start"], env);
+    let mut running = String::new();
+    for _ in 0..50 {
+        let out = run(home.path(), &["gateway", "status"]);
+        running = stdout(&out);
+        if running.contains("running (pid") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let dash = run(home.path(), &["dashboard", "--status"]);
+    // Always stop what we started, whatever the asserts below find.
+    let stop = run(home.path(), &["gateway", "stop"]);
+    let after = run(home.path(), &["gateway", "status"]);
+    assert!(start.status.success(), "start stderr: {}", stderr(&start));
+    assert!(
+        stdout(&start).contains("started (pid"),
+        "got: {}",
+        stdout(&start)
+    );
+    assert!(running.contains("running (pid"), "got: {running}");
+    assert!(
+        stdout(&dash).contains("running (pid"),
+        "dashboard status got: {}",
+        stdout(&dash)
+    );
+    assert!(stop.status.success(), "stop stderr: {}", stderr(&stop));
+    assert!(
+        stdout(&after).contains("not running"),
+        "got: {}",
+        stdout(&after)
+    );
 }

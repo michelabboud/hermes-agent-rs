@@ -364,6 +364,16 @@ impl UsageLedger {
         Ok(true)
     }
 
+    /// Drop a skill's record entirely (upstream `forget`, called after a
+    /// hard delete). Returns whether a record was present.
+    pub fn forget(&mut self, name: &str) -> Result<bool, SkillsError> {
+        let removed = self.records.remove(name).is_some();
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
     /// Names carrying `locked: true`, sorted (upstream
     /// `locked_skill_names`).
     pub fn locked_skill_names(&self) -> Vec<String> {

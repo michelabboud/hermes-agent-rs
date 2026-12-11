@@ -27,6 +27,17 @@
 //! `Ok(None)` and moves on. (Python additionally serializes whole
 //! ticks with a per-board lock whose loser reports `skipped_locked`;
 //! here the CAS makes concurrent ticks safe without it.)
+//!
+//! Honest limits vs Python `dispatch_once` (flagged, not silent):
+//! - Caps are NOT enforced: Python's `max_spawn` / host
+//!   `max_in_progress` / `max_in_progress_per_profile` caps and the
+//!   memory-derived default cap have no counterpart here. The only
+//!   bound is [`Dispatcher::max_concurrency`] (`running` + this
+//!   tick's claims); callers needing a cap must bound
+//!   `max_concurrency` themselves (the TUI caller uses 1).
+//! - `dry_run` is NOT supported: there is no dry-run parameter and
+//!   a tick always claims and books for real. Callers must not
+//!   offer a dry-run flag they cannot honor.
 
 use crate::db::KanbanDb;
 use crate::error::KanbanResult;
@@ -181,6 +192,30 @@ pub fn classify_worker_exit(code: Option<i32>, signal: Option<i32>) -> RawExit {
     }
 }
 
+/// Why a completed worker turn that ran no tool may not book
+/// `Done`. Upstream workers end a run by calling the terminal
+/// `kanban_complete` tool (with `kanban_block` for a typed park);
+/// the dispatcher then observes the booked status and books
+/// `Crashed` for a clean exit that never called it (protocol
+/// violation, [`RawExit::CleanExit`]). This build registers no
+/// `kanban_complete` tool for in-process workers — the
+/// dispatcher's `Done` booking IS the terminal step — so the
+/// equivalent gate is tool evidence: a turn that completed
+/// without dispatching a single tool to a real registry shows
+/// no work happened and must never book `Done`.
+pub const DONE_GATE_REFUSAL: &str = "worker turn ended without running any tool; \
+     completion protocol requires tool evidence (never done on a bare reply)";
+
+/// The Done gate for in-process workers (see [`DONE_GATE_REFUSAL`]):
+/// `true` only when the turn completed AND at least one tool
+/// actually dispatched (`tools_ran` = calls that reached a real
+/// registry — daemon workers pass the deny-prompt gate's
+/// dispatched count, the TUI worker counts successful tool
+/// results). A gate-refused/no-op turn fails this by construction.
+pub fn turn_satisfies_done_gate(turn_completed: bool, tools_ran: usize) -> bool {
+    turn_completed && tools_ran > 0
+}
+
 /// Booked exit for a raw exit observed while the task was still
 /// `running`. Exit 0 books `Crashed` (protocol violation — `Done`
 /// requires the terminal completion, never a bare clean exit);
@@ -195,9 +230,16 @@ pub fn booked_exit_for_raw(raw: RawExit) -> ExitClassification {
 }
 
 /// Dispatcher configuration for one board database.
+///
+/// Caps/dry-run honesty (see module docs): Python's spawn/host/
+/// per-profile caps are not enforced — `max_concurrency` is the
+/// only bound — and there is no `dry_run`; [`Dispatcher::tick`]
+/// always books real claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dispatcher {
     /// Max simultaneously `running` tasks this tick may spawn toward.
+    /// This is the ONLY concurrency bound: per-profile/host caps
+    /// from Python are not enforced.
     pub max_concurrency: usize,
     /// Consecutive-failure breaker limit (per-task `max_retries` wins).
     pub failure_limit: i64,

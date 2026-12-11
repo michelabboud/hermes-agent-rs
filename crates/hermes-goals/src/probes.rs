@@ -43,6 +43,23 @@ impl SessionProbe for NeverWaitingProbe {
     fn note_parked(&self, _session_id: &str, _message_count: u64) {}
 }
 
+/// Host pid liveness for wait barriers (mirrors the TUI's
+/// `pid_alive`): Linux uses `/proc/<pid>` existence (never
+/// `kill(pid, 0)`); other hosts cannot observe pids here, so
+/// every positive pid reads alive — fail closed, with the
+/// [`crate::goal_store::MAX_BARRIER_WAIT_SECONDS`] age cap
+/// lifting the barrier.
+pub fn pid_alive_probe(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    if cfg!(target_os = "linux") {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    } else {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

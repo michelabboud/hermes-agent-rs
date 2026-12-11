@@ -38,6 +38,7 @@ pub mod partial;
 pub mod result;
 pub mod retry;
 pub mod truncation;
+pub mod turn_factory;
 
 pub use agent::{Agent, AgentConfig, DEFAULT_MAX_OUTER_ERRORS, TurnObserver, accumulate_events};
 pub use budget::IterationBudget;

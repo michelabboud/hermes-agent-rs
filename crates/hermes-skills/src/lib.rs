@@ -31,6 +31,7 @@ pub mod bundles;
 pub mod curator;
 pub mod discovery;
 pub mod ledger;
+pub mod manage;
 pub mod manifest;
 pub mod tar;
 #[cfg(feature = "watch")]
@@ -57,6 +58,14 @@ pub use discovery::{
     parse_skill_file, slugify,
 };
 pub use ledger::{UsageLedger, UsageRecord};
+pub use manage::{
+    BATCH_MAX_OPS, BATCHABLE_ACTIONS, DEFAULT_SKILL_DESC_LIMIT, ESSENTIAL_SKILLS,
+    MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, MAX_SKILL_CONTENT_CHARS, MAX_SKILL_FILE_BYTES,
+    ManageContext, ManageOp, PATCH_EITHER_OR, PATCH_NEEDS_NEW_STRING, PATCH_NEEDS_OLD_STRING,
+    apply_manage_batch, apply_manage_op, available_skill_files, find_skill,
+    has_traversal_component, op_shape_error, resolve_within_skill_dir, skill_lookup_path_error,
+    validate_file_path,
+};
 pub use manifest::{
     Manifest, dir_hash, file_md5_hex, is_runtime_cache, verify_dir_hash, verify_file_md5,
 };

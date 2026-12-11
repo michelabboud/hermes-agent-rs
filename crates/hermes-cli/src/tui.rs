@@ -10097,56 +10097,12 @@ fn production_loop_judge<'a>(
     }
 }
 
-/// Continue-or-budget-pause tail shared by the Continue and
-/// downgraded-Wait verdicts.
-fn goal_continue_or_pause(
-    store: &hermes_goals::GoalStore<ShimMetaStore>,
-    session_id: &str,
-    state: &hermes_goals::GoalState,
-    reason: &str,
-    now: f64,
-    effect: &mut DriverEffect,
-) {
-    if state.turns_used >= state.max_turns {
-        match store.pause_goal(
-            session_id,
-            &format!(
-                "turn budget exhausted ({}/{})",
-                state.turns_used, state.max_turns
-            ),
-            now,
-        ) {
-            Ok(_) => effect.lines.push(format!(
-                "⏸ Goal paused — {}/{} turns used. Use /goal resume to keep going, or /goal clear to stop.",
-                state.turns_used, state.max_turns
-            )),
-            Err(e) => effect
-                .lines
-                .push(format!("Goal driver stopped: cannot pause goal ({e}).")),
-        }
-        return;
-    }
-    if let Some(prompt) = hermes_goals::next_continuation_prompt(state) {
-        effect.enqueue = Some(prompt);
-        effect.lines.push(format!(
-            "↻ Continuing toward goal ({}/{}): {reason}",
-            state.turns_used, state.max_turns
-        ));
-    }
-}
-
-/// Turn-complete goal hook core (upstream
-/// `evaluate_after_turn` order): parked goals quiesce; the
-/// turn is bumped FIRST, then quality gates run (results
-/// persisted on every path; a failing gate short-circuits the
-/// judge — Continue enqueues the gate-failed prompt within
-/// budget, Pause stops fail-closed), then the judge runs,
-/// counters record (caps auto-pause), and the verdict maps to
-/// done/blocked/wait/continue. A transport failure records
-/// its counter but never enqueues (fail closed; retried next
-/// turn). Store errors stop with a line and no state change
-/// beyond what already landed. Callers guarantee a real,
-/// non-suppressed, non-empty completed turn.
+/// Turn-complete goal hook: delegates to the shared
+/// `hermes_goals::evaluate_after_turn` core (upstream order:
+/// bump, gates, judge, verdict mapping) and renders its effect
+/// as transcript lines plus an enqueued continuation prompt.
+/// Callers guarantee a real, non-suppressed, non-empty completed
+/// turn.
 #[allow(clippy::too_many_arguments)]
 fn goal_after_turn(
     store: &hermes_goals::GoalStore<ShimMetaStore>,
@@ -10159,241 +10115,22 @@ fn goal_after_turn(
     gate_refusal: Option<String>,
     probe: &dyn hermes_goals::SessionProbe,
 ) -> DriverEffect {
-    use hermes_goals::{JudgeOutcome, JudgeVerdict, WaitDirective};
-    let mut effect = DriverEffect::default();
-    let state = match store.get_goal(session_id) {
-        Ok(Some(state)) => state,
-        Ok(None) => return effect,
-        Err(e) => {
-            effect.lines.push(format!(
-                "Goal driver stopped: cannot load goal ({e}). Nothing was changed."
-            ));
-            return effect;
-        }
-    };
-    if !state.is_active() {
-        return effect;
+    let effect = hermes_goals::evaluate_after_turn(
+        store,
+        session_id,
+        reply,
+        now,
+        judge,
+        gate_runner,
+        gate_cwd,
+        gate_refusal,
+        probe,
+        &|pid: i64| pid_alive(pid),
+    );
+    DriverEffect {
+        lines: effect.lines,
+        enqueue: effect.enqueue,
     }
-    if state.goal.trim().is_empty() {
-        effect
-            .lines
-            .push("Goal driver stopped: stored goal text is empty; nothing was judged.".to_owned());
-        return effect;
-    }
-    if state.has_wait_barrier() {
-        match store.is_waiting(session_id, now, pid_alive, probe, || 0) {
-            Ok(true) => return effect,
-            Ok(false) => {}
-            Err(e) => {
-                effect.lines.push(format!(
-                    "Goal driver stopped: cannot check wait barrier ({e})."
-                ));
-                return effect;
-            }
-        }
-    }
-    let bumped = match store.bump_turn(session_id, now) {
-        Ok(state) => state,
-        Err(e) => {
-            effect.lines.push(format!(
-                "Goal driver stopped: cannot count this turn ({e}); the judge was not called."
-            ));
-            return effect;
-        }
-    };
-    if !bumped.gates.is_empty() {
-        use hermes_goals::GateDecision;
-        // Persist-first helper: results land before any enqueue
-        // or pause so a crash cannot lose the attempt count.
-        let persist = |effect: &mut DriverEffect, gates: &[hermes_goals::GoalGate]| -> bool {
-            match store.record_gate_results(session_id, gates) {
-                Ok(_) => true,
-                Err(e) => {
-                    effect.lines.push(format!(
-                        "Goal driver stopped: cannot record gate results ({e})."
-                    ));
-                    false
-                }
-            }
-        };
-        match hermes_goals::check_gates(&bumped, gate_cwd, gate_refusal, gate_runner) {
-            GateDecision::Pass { gates } => {
-                if !persist(&mut effect, &gates) {
-                    return effect;
-                }
-            }
-            GateDecision::Continue {
-                gates,
-                prompt,
-                message,
-                ..
-            } => {
-                if !persist(&mut effect, &gates) {
-                    return effect;
-                }
-                if bumped.turns_used >= bumped.max_turns {
-                    match store.pause_goal(
-                        session_id,
-                        &format!(
-                            "turn budget exhausted ({}/{}); a quality gate is still failing",
-                            bumped.turns_used, bumped.max_turns
-                        ),
-                        now,
-                    ) {
-                        Ok(_) => effect.lines.push(format!(
-                            "⏸ Goal paused — {}/{} turns used (a quality gate is still failing). Use /goal resume to keep going, or /goal clear to stop.",
-                            bumped.turns_used, bumped.max_turns
-                        )),
-                        Err(e) => effect.lines.push(format!(
-                            "Goal driver stopped: cannot pause goal ({e})."
-                        )),
-                    }
-                } else {
-                    effect.enqueue = Some(prompt);
-                    effect.lines.push(message);
-                }
-                return effect;
-            }
-            GateDecision::Pause {
-                gates,
-                paused_reason,
-                message,
-                ..
-            } => {
-                if !persist(&mut effect, &gates) {
-                    return effect;
-                }
-                match store.pause_goal(session_id, &paused_reason, now) {
-                    Ok(_) => effect.lines.push(message),
-                    Err(e) => effect.lines.push(format!(
-                        "Goal driver stopped: cannot pause gated goal ({e})."
-                    )),
-                }
-                return effect;
-            }
-        }
-    }
-    let judged = judge(&bumped, reply);
-    let (outcome, parsed, transport_err) = match &judged {
-        Ok(parsed) => (
-            JudgeOutcome::Parsed {
-                parse_failed: parsed.parse_failed,
-            },
-            Some(parsed.clone()),
-            None,
-        ),
-        Err(error) => (JudgeOutcome::TransportFailed, None, Some(error.clone())),
-    };
-    let record = match store.record_judge_outcome(session_id, outcome, now) {
-        Ok(record) => record,
-        Err(e) => {
-            effect.lines.push(format!(
-                "Goal driver stopped: cannot record judge outcome ({e})."
-            ));
-            return effect;
-        }
-    };
-    if record.paused_by_cap.is_some() {
-        let reason = record
-            .state
-            .paused_reason
-            .clone()
-            .unwrap_or_else(|| "judge failure cap reached".to_owned());
-        effect.lines.push(format!(
-            "⏸ Goal paused — {reason}. Use /goal resume to keep going, or /goal clear to stop."
-        ));
-        return effect;
-    }
-    if let Some(error) = transport_err {
-        effect.lines.push(format!(
-            "Goal judge unreachable — will retry next turn: {error}"
-        ));
-        return effect;
-    }
-    let parsed = parsed.expect("parsed present when there is no transport error");
-    match parsed.verdict {
-        JudgeVerdict::Done => match store.mark_done(session_id, &parsed.reason) {
-            Ok(_) => effect
-                .lines
-                .push(format!("✓ Goal achieved: {}", parsed.reason)),
-            Err(e) => effect
-                .lines
-                .push(format!("Goal driver stopped: cannot mark goal done ({e}).")),
-        },
-        JudgeVerdict::Blocked => match store.pause_goal(
-            session_id,
-            &format!("judged unachievable: {}", parsed.reason),
-            now,
-        ) {
-            Ok(_) => effect.lines.push(format!(
-                "🚫 Goal judged unachievable — paused: {} Re-scope with /goal set, or override with /goal resume.",
-                parsed.reason
-            )),
-            Err(e) => effect
-                .lines
-                .push(format!("Goal driver stopped: cannot pause goal ({e}).")),
-        },
-        JudgeVerdict::Wait(WaitDirective::Session(wait_session)) => {
-            probe.note_parked(&wait_session, 0);
-            match store.wait_on_session(session_id, &wait_session, &parsed.reason, now) {
-                Ok(_) => effect.lines.push(format!(
-                    "⏳ Goal parked (judge) — waiting on session {wait_session}: {}",
-                    parsed.reason
-                )),
-                Err(hermes_goals::GoalsError::InvalidInput(_)) => {
-                    goal_continue_or_pause(
-                        store,
-                        session_id,
-                        &record.state,
-                        &parsed.reason,
-                        now,
-                        &mut effect,
-                    );
-                }
-                Err(e) => effect
-                    .lines
-                    .push(format!("Goal driver stopped: cannot park goal ({e}).")),
-            }
-        }
-        JudgeVerdict::Wait(WaitDirective::Pid(pid)) => {
-            match store.wait_on_pid(session_id, pid, &parsed.reason, now, pid_alive) {
-                Ok(_) => effect.lines.push(format!(
-                    "⏳ Goal parked (judge) — waiting on pid {pid}: {}",
-                    parsed.reason
-                )),
-                Err(hermes_goals::GoalsError::InvalidInput(_)) => {
-                    // Dead/unobservable pid: continuing matches
-                    // upstream (the barrier could never lift).
-                    goal_continue_or_pause(
-                        store,
-                        session_id,
-                        &record.state,
-                        &parsed.reason,
-                        now,
-                        &mut effect,
-                    );
-                }
-                Err(e) => effect
-                    .lines
-                    .push(format!("Goal driver stopped: cannot park goal ({e}).")),
-            }
-        }
-        JudgeVerdict::Wait(WaitDirective::Seconds(secs)) => {
-            match store.wait_for_seconds(session_id, secs, &parsed.reason, now, 0) {
-                Ok(_) => effect.lines.push(format!(
-                    "⏳ Goal parked (judge) — waiting on {secs}s: {}",
-                    parsed.reason
-                )),
-                Err(e) => effect
-                    .lines
-                    .push(format!("Goal driver stopped: cannot park goal ({e}).")),
-            }
-        }
-        JudgeVerdict::Continue => {
-            goal_continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect);
-        }
-    }
-    effect
 }
 
 /// Idle resume check for a parked goal: when the barrier has
@@ -12917,6 +12654,18 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
     }
 }
 
+/// Valid `/approvals` modes (upstream `VALID_APPROVAL_MODES`).
+const APPROVAL_MODES: [&str; 3] = ["manual", "smart", "off"];
+
+/// Honest scope note shared by the `/rollback` arm's output lines:
+/// this build's rollback undoes conversation exchanges, while
+/// upstream restores filesystem checkpoints.
+const ROLLBACK_SCOPE_NOTE: &str = "This undoes conversation exchanges only; filesystem checkpoint restore is not wired in this build (see /undo and /rewind).";
+
+/// Honest scope note for `/memory`: previews are read-only here
+/// because the upstream pending-write approval gate is not wired.
+const MEMORY_GATE_NOTE: &str = "Note: the upstream pending-write approval gate for memory writes is not wired in this build, so /memory here is a read-only preview (no pending writes can be reviewed or approved).";
+
 /// `/help` catalog: grouped by area, listing only behavior
 /// this build wires (deferred commands stay in the explicit
 /// not-in-this-build section). `/help <word>` filters these
@@ -12934,7 +12683,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/branch, /fork [name] — fork this session into a new one",
         "/rewind [N|fork [N]] — rewind to an earlier prompt (edit and resend)",
         "/undo [N] — remove the last N exchanges (prompt restored to composer)",
-        "/rollback [n] — undo the last n exchanges",
+        "/rollback [n] — undo the last n conversation exchanges (filesystem checkpoint restore is not wired in this build; see /undo and /rewind)",
         "/retry — resend the last prompt",
         "/stop — interrupt the running turn",
         "/queue [list|clear|add|edit|rm|move] — queued prompts (Up/Down edits while busy)",
@@ -12950,7 +12699,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/setup — interactive setup wizard (/setup status = checklist)",
         "/config — resolved profile configuration",
         "/personality [text] — show or write SOUL.md",
-        "/yolo [on|off] — YOLO mode toggle; /approvals — approval state (card keys o/s/a/n)",
+        "/yolo [on|off] — YOLO mode toggle; /approvals [manual|smart|off] — approval mode (persistent profile setting; bare shows state, card keys o/s/a/n)",
         "/pause [reason] — emergency stop; /pause off resumes",
         "/reload — rescan tools and skills",
         "/update — run hermes update",
@@ -12966,14 +12715,14 @@ fn help_catalog_lines() -> Vec<String> {
         "/backup [zip [dest] | import <backup.zip>] — snapshot this profile under backups/snapshot-<timestamp>/ (zip = stored-format archive; import stages a stored backup)",
         "/insights [days] — session, message, and token totals",
         "/bundles — installed skill bundles",
-        "/memory — MEMORY.md and USER.md previews",
+        "/memory — MEMORY.md and USER.md previews (read-only in this build; pending-write approval gate not wired)",
         "/prompt [text] — compose a prompt in $EDITOR (alias /compose); /system — show the stored system prompt",
         "/agents — delegated (child) sessions",
         "/busy — running-turn state",
         "Tools and skills:",
-        "/tools — registered tools by toolset",
+        "/tools — registered tools by toolset (enable/disable not wired in this build)",
         "/toolsets — registered toolset names",
-        "/skills — installed skills by category (/help skills lists them)",
+        "/skills — installed skills by category (/help skills lists them; search/browse/inspect over the local catalog)",
         "/plugins — user plugins (read-only list)",
         "/journey — learned skills and memory entries (read-only)",
         "/curator [status|usage|pause|resume|pin|unpin|lock|unlock|run [--dry-run] [--consolidate]|restore|archive|prune|backup|rollback|ledger|purge|list-archived|list-unmanaged] — skill maintenance; run = snapshot + prune pass",
@@ -13484,16 +13233,29 @@ fn handle_tui_command(
             }
         }
         "tools" => {
-            let total: usize = app
-                .tools_by_toolset
-                .iter()
-                .map(|(_, tools)| tools.len())
-                .sum();
-            let mut lines = vec![format!("Tools ({total}):")];
-            for (toolset, tools) in &app.tools_by_toolset {
-                lines.push(format!("{toolset}: {}", tools.join(", ")));
+            // Bare/list (and unknown verbs, upstream parity) shows
+            // the registered tools. enable/disable have no backing
+            // toolset state in this TUI (the registry is fixed at
+            // boot; only the legacy one-shot runner filters
+            // toolsets), so those verbs refuse honestly instead of
+            // listing as if they had applied.
+            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            if verb == "disable" || verb == "enable" {
+                app.push_system(&[format!(
+                    "/tools {verb} is not available in this build: tool enable/disable is not wired into this terminal UI yet. Nothing was changed."
+                )]);
+            } else {
+                let total: usize = app
+                    .tools_by_toolset
+                    .iter()
+                    .map(|(_, tools)| tools.len())
+                    .sum();
+                let mut lines = vec![format!("Tools ({total}):")];
+                for (toolset, tools) in &app.tools_by_toolset {
+                    lines.push(format!("{toolset}: {}", tools.join(", ")));
+                }
+                app.push_system(&lines);
             }
-            app.push_system(&lines);
         }
         "toolsets" => {
             if app.tools_by_toolset.is_empty() {
@@ -13513,17 +13275,7 @@ fn handle_tui_command(
             }
         }
         "skills" => {
-            let skills = scan_skills(&ctx.skills_roots);
-            if skills.is_empty() {
-                app.push_system(&["No skills installed.".to_owned()]);
-            } else {
-                let total: usize = skills.iter().map(|(_, names)| names.len()).sum();
-                let mut lines = vec![format!("Skills ({total}):")];
-                for (category, names) in &skills {
-                    lines.push(format!("{category}: {}", names.join(", ")));
-                }
-                app.push_system(&lines);
-            }
+            skills_command(app, ctx, arg);
         }
         "history" => {
             let preview: usize = arg
@@ -14217,6 +13969,16 @@ fn handle_tui_command(
             }
         }
         "memory" => {
+            // Pending-write review verbs (upstream
+            // `handle_pending_subcommand` over the memory store)
+            // refuse honestly: no approval gate is wired here.
+            let memory_verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            if SKILLS_REVIEW_VERBS.contains(&memory_verb.as_str()) {
+                app.push_system(&[format!(
+                    "/memory {memory_verb} is not available in this build: the pending-write approval gate for memory is not wired into this terminal UI yet. Nothing was changed."
+                )]);
+                return SlashOutcome::Handled;
+            }
             let mut lines: Vec<String> = Vec::new();
             for file in ["MEMORY.md", "USER.md"] {
                 let path = ctx.profile_home.join("memories").join(file);
@@ -14238,6 +14000,7 @@ fn handle_tui_command(
                     Err(_) => lines.push(format!("(no {file} yet — {})", path.display())),
                 }
             }
+            lines.push(MEMORY_GATE_NOTE.to_owned());
             app.push_system(&lines);
         }
         "branch" => {
@@ -14342,12 +14105,14 @@ fn handle_tui_command(
                                 app.push_system(&[format!("Cannot rollback: {e}")]);
                             }
                             None if exchanges == 0 => {
-                                app.push_system(&["Nothing to roll back.".to_owned()]);
+                                app.push_system(&[format!(
+                                    "Nothing to roll back. {ROLLBACK_SCOPE_NOTE}"
+                                )]);
                             }
                             None => {
                                 app.push_system(&[format!(
                                     "Rolled back {exchanges} exchange(s) \
-                                     ({removed_total} rows)."
+                                     ({removed_total} rows). {ROLLBACK_SCOPE_NOTE}"
                                 )]);
                             }
                         }
@@ -14681,9 +14446,14 @@ fn handle_tui_command(
             }
         }
         "reload" => {
-            let tools = super::cli_tool_registry(&ctx.skills_roots, &ctx.profile_home)
-                .map(|registry| super::cli_tool_groups(&registry.definitions()))
-                .unwrap_or_default();
+            let tools = super::cli_tool_registry(
+                &ctx.skills_roots,
+                &ctx.profile_home,
+                ctx.store.clone(),
+                &ctx.session_id,
+            )
+            .map(|registry| super::cli_tool_groups(&registry.definitions()))
+            .unwrap_or_default();
             let skills = scan_skills(&ctx.skills_roots);
             let tool_count: usize = tools.iter().map(|(_, t)| t.len()).sum();
             let skill_count: usize = skills.iter().map(|(_, s)| s.len()).sum();
@@ -15244,7 +15014,15 @@ fn handle_tui_command(
                     &rest,
                 ));
             } else if verb == "dispatch" {
-                if app.is_busy() {
+                if rest
+                    .split_whitespace()
+                    .any(|w| w == "--dry-run" || w == "dry-run" || w == "--dry_run")
+                {
+                    app.push_system(&[
+                        "/kanban dispatch --dry-run is not available in this build: dry-run dispatch is not supported in this terminal UI, so nothing was dispatched. Nothing was changed."
+                            .to_owned(),
+                    ]);
+                } else if app.is_busy() {
                     app.push_system(&[
                         "Kanban dispatch waits for the current turn to finish first. Nothing was changed."
                             .to_owned(),
@@ -15744,28 +15522,13 @@ fn handle_tui_command(
             // Honest notices: the upstream surface exists but its
             // backing is not wired into this TUI, so the arm says so
             // and changes nothing (never an inert fake).
+            // Only the outer arm's names reach this inner match;
+            // each has exactly one notice here. Commands with real
+            // arms (/paste, /image, /btw, /reasoning, /fast,
+            // /palette, /debug, /pause, /footer, /terminal-setup)
+            // must never gain an entry here: a reordering could
+            // otherwise flip them to a notice.
             let notice = match name.as_str() {
-                "paste" => {
-                    "/paste is not available in this build: reading an image from the clipboard is not wired into this terminal UI. Nothing was changed."
-                }
-                "image" => {
-                    "/image is not available in this build: attaching local image files is not wired into this terminal UI. Nothing was changed."
-                }
-                "btw" => {
-                    "/btw is not available in this build: side questions cannot be answered without disturbing this conversation yet. Nothing was changed."
-                }
-                "reasoning" => {
-                    "/reasoning is not available in this build: reasoning effort is not wired into this terminal UI yet (use /verbose for reasoning rows). Nothing was changed."
-                }
-                "fast" => {
-                    "/fast is not available in this build: fast mode service tiers are not wired into this terminal UI yet. Nothing was changed."
-                }
-                "palette" => {
-                    "/palette is not available in this build: the fuzzy command palette is not wired into this terminal UI (try /help). Nothing was changed."
-                }
-                "debug" => {
-                    "/debug is not available in this build: diagnostics reports are not wired into this terminal UI, so nothing was uploaded or changed."
-                }
                 "moa" => {
                     "/moa is not available in this build: Mixture of Agents presets are not wired into this terminal UI yet. Nothing was changed."
                 }
@@ -15780,9 +15543,6 @@ fn handle_tui_command(
                 }
                 "discard" => {
                     "/discard is not available in this build: there is no gateway lost-turn queue in this terminal UI. Nothing was changed."
-                }
-                "pause" => {
-                    "/pause is not available in this build: the global emergency stop is not wired into this build, so work was NOT paused. Nothing was changed."
                 }
                 "start" => {
                     "/start is not available in this build: platform start pings are a gateway surface, not this terminal UI. Nothing was changed."
@@ -15799,9 +15559,6 @@ fn handle_tui_command(
                 "restart" => {
                     "/restart is not available in this build: restarting the gateway is a gateway surface, not this terminal UI. Nothing was changed."
                 }
-                "footer" => {
-                    "/footer is not available in this build: the runtime metadata footer is not rendered by this terminal UI yet. Nothing was changed."
-                }
                 "autoprune" => {
                     "/autoprune is not available in this build: automatic session pruning is not wired into this build. Nothing was changed."
                 }
@@ -15811,9 +15568,9 @@ fn handle_tui_command(
                 "replay-diff" => {
                     "/replay-diff is not available in this build: spawn-tree diffs are not wired into this terminal UI. Nothing was changed."
                 }
-                _ => {
-                    "/terminal-setup is not available in this build: configuring IDE terminal keybindings is not wired into this terminal UI. Nothing was changed."
-                }
+                _ => unreachable!(
+                    "honest-group arm only receives its listed names; a new name needs its own notice arm here"
+                ),
             };
             app.push_system(&[notice.to_owned()]);
         }
@@ -15857,9 +15614,23 @@ fn handle_tui_command(
                         SlashOutcome::BackupImport(path)
                     }
                 }
+                "snapshot" => {
+                    app.push_system(&[
+                        "/backup snapshot is not available in this build: state snapshots are not wired into this terminal UI. Nothing was changed. Use /backup or /backup zip here for a full profile snapshot, /curator backup for a skills snapshot, or `hermes import <backup.zip>` from a terminal to restore one."
+                            .to_owned(),
+                    ]);
+                    SlashOutcome::Handled
+                }
+                "export" => {
+                    app.push_system(&[
+                        "/backup export is not available in this build: profile export archives are not wired into this terminal UI. Nothing was changed. Use /backup zip here for a shareable profile archive, /curator backup for a skills snapshot, or `hermes import <backup.zip>` from a terminal to restore one."
+                            .to_owned(),
+                    ]);
+                    SlashOutcome::Handled
+                }
                 _ => {
                     app.push_system(&[
-                        "Usage: /backup [zip [dest.zip] | import <backup.zip> [--force]]"
+                        "Usage: /backup [zip [dest.zip] | import <backup.zip> [--force]] (snapshot/export are not wired in this terminal UI; see /curator backup)"
                             .to_owned(),
                     ]);
                     SlashOutcome::Handled
@@ -15912,51 +15683,94 @@ fn handle_tui_command(
             _ => app.push_system(&["Usage: /yolo [on|off]".to_owned()]),
         },
         "approvals" => {
-            let sid = hermes_contracts::SessionId::new(effective_session.clone());
-            let status =
-                super::approval::approval_status_snapshot(&ctx.profile_home, &ctx.approvals, &sid);
-            let mut lines = vec![
-                format!("Approvals: mode {}", status.mode_label),
-                format!(
-                    "YOLO: {} (HERMES_YOLO_MODE frozen: {})",
-                    if status.yolo_effective { "on" } else { "off" },
-                    if status.frozen_yolo { "on" } else { "off" }
-                ),
-                format!("Session grants: {} reason key(s)", status.session_grants),
-                format!(
-                    "Command allowlist: {} entr{} in config.yaml",
-                    status.allowlist_count,
-                    if status.allowlist_count == 1 {
-                        "y"
-                    } else {
-                        "ies"
+            // Bare /approvals (and `status`/`show`) reports state;
+            // `/approvals <mode>` and `/approvals set-mode <mode>`
+            // persist `approvals.mode` (upstream
+            // `approval_mode.run_approval_mode_command`). The gate
+            // re-reads config per dispatch, so a saved mode applies
+            // to the next gated command with no session reset.
+            let tokens: Vec<String> = arg.split_whitespace().map(|w| w.to_lowercase()).collect();
+            if !matches!(
+                tokens.first().map(|s| s.as_str()),
+                None | Some("status" | "show")
+            ) {
+                let mode = match tokens.len() {
+                    1 if APPROVAL_MODES.contains(&tokens[0].as_str()) => Some(tokens[0].clone()),
+                    2 if tokens[0] == "set-mode"
+                        && APPROVAL_MODES.contains(&tokens[1].as_str()) =>
+                    {
+                        Some(tokens[1].clone())
                     }
-                ),
-                format!("Approval timeout: {:?}", status.timeout),
-            ];
-            if status.mode_label == "smart" {
-                match &ctx.smart_judge_label {
-                    Some(label) => {
-                        lines.push(format!("Smart judge: {label}"));
+                    _ => None,
+                };
+                match mode {
+                    Some(mode) => {
+                        match write_config_patch(
+                            &ctx.profile_home,
+                            "approvals",
+                            "mode",
+                            serde_json::json!(mode),
+                        ) {
+                            Ok(()) => app.push_system(&[format!(
+                                "Approval mode: {mode} (persistent profile setting)."
+                            )]),
+                            Err(e) => app.push_system(&[format!(
+                                "Cannot save approval mode: {e}. Nothing was changed."
+                            )]),
+                        }
                     }
-                    None => {
-                        lines.push(
-                            "Smart judge: unavailable — smart prompts like manual".to_owned(),
-                        );
-                    }
+                    None => app.push_system(&["Usage: /approvals [manual|smart|off]".to_owned()]),
                 }
-                lines.push(format!(
-                    "Denial breaker: {} consecutive denials",
-                    status.breaker_threshold
-                ));
-            }
-            if status.malformed {
-                lines.push(
+            } else {
+                let sid = hermes_contracts::SessionId::new(effective_session.clone());
+                let status = super::approval::approval_status_snapshot(
+                    &ctx.profile_home,
+                    &ctx.approvals,
+                    &sid,
+                );
+                let mut lines = vec![
+                    format!("Approvals: mode {}", status.mode_label),
+                    format!(
+                        "YOLO: {} (HERMES_YOLO_MODE frozen: {})",
+                        if status.yolo_effective { "on" } else { "off" },
+                        if status.frozen_yolo { "on" } else { "off" }
+                    ),
+                    format!("Session grants: {} reason key(s)", status.session_grants),
+                    format!(
+                        "Command allowlist: {} entr{} in config.yaml",
+                        status.allowlist_count,
+                        if status.allowlist_count == 1 {
+                            "y"
+                        } else {
+                            "ies"
+                        }
+                    ),
+                    format!("Approval timeout: {:?}", status.timeout),
+                ];
+                if status.mode_label == "smart" {
+                    match &ctx.smart_judge_label {
+                        Some(label) => {
+                            lines.push(format!("Smart judge: {label}"));
+                        }
+                        None => {
+                            lines.push(
+                                "Smart judge: unavailable — smart prompts like manual".to_owned(),
+                            );
+                        }
+                    }
+                    lines.push(format!(
+                        "Denial breaker: {} consecutive denials",
+                        status.breaker_threshold
+                    ));
+                }
+                if status.malformed {
+                    lines.push(
                     "Warning: profile config.yaml does not parse; approvals are failing closed (unattended deny)."
                         .to_owned(),
                 );
+                }
+                app.push_system(&lines);
             }
-            app.push_system(&lines);
         }
         "approve" => {
             // Typed answer (gateway parity): bare /approve is
@@ -16114,6 +15928,183 @@ fn scan_skills(roots: &[std::path::PathBuf]) -> Vec<(String, Vec<String>)> {
         .into_iter()
         .map(|(category, skills)| (category, skills.into_iter().collect()))
         .collect()
+}
+
+/// `/skills` verbs that mutate installed skills or the hub in
+/// upstream (`hermes_cli/skills_hub.py` `_SLASH_ACTIONS` minus the
+/// read-only discovery verbs): no backing surface exists here, so
+/// each refuses with an honest notice instead of listing as if it
+/// had run.
+const SKILLS_MUTATING_VERBS: [&str; 9] = [
+    "install",
+    "uninstall",
+    "update",
+    "audit",
+    "publish",
+    "snapshot",
+    "tap",
+    "reset",
+    "check",
+];
+
+/// `/skills` review verbs (upstream write-approval interception in
+/// `cli_commands_mixin._handle_skills_command`): the pending-write
+/// approval gate is not wired in this build.
+const SKILLS_REVIEW_VERBS: [&str; 9] = [
+    "pending", "approve", "apply", "reject", "deny", "drop", "diff", "approval", "mode",
+];
+
+/// `/skills` command body: bare/list shows installed skills by
+/// category (the scan panel); browse/search/inspect run for real
+/// over the same local discovery scan the skills index uses
+/// ([`curator_entries`] over `ctx.skills_roots`). Hub-registry and
+/// mutating verbs refuse honestly — search/browse here cover the
+/// local catalog only and say so.
+fn skills_command(app: &mut App, ctx: &ChatContext, arg: &str) {
+    let mut words = arg.split_whitespace();
+    let verb = words.next().unwrap_or("").to_lowercase();
+    let rest: Vec<String> = words.map(str::to_owned).collect();
+    match verb.as_str() {
+        "" | "list" => {
+            let skills = scan_skills(&ctx.skills_roots);
+            if skills.is_empty() {
+                app.push_system(&["No skills installed.".to_owned()]);
+            } else {
+                let total: usize = skills.iter().map(|(_, names)| names.len()).sum();
+                let mut lines = vec![format!("Skills ({total}):")];
+                for (category, names) in &skills {
+                    lines.push(format!("{category}: {}", names.join(", ")));
+                }
+                app.push_system(&lines);
+            }
+        }
+        "browse" => match curator_entries(ctx) {
+            Ok(entries) if entries.is_empty() => {
+                app.push_system(&["No skills installed.".to_owned()]);
+            }
+            Ok(entries) => {
+                let mut lines = vec![
+                    format!("Installed skills (local catalog, {}):", entries.len()),
+                    "Hub registry browsing is not wired in this build; this lists locally installed skills only."
+                        .to_owned(),
+                ];
+                for entry in &entries {
+                    let desc = clip_chars(entry.description.trim(), 120);
+                    lines.push(format!("- {}: {desc}", entry.name));
+                }
+                app.push_system(&lines);
+            }
+            Err(e) => app.push_system(&[format!(
+                "Cannot scan installed skills: {e}. Nothing was changed."
+            )]),
+        },
+        "search" => {
+            let query = rest.join(" ");
+            if query.trim().is_empty() {
+                app.push_system(&["Usage: /skills search <query>".to_owned()]);
+                return;
+            }
+            let needle = query.trim().to_lowercase();
+            match curator_entries(ctx) {
+                Ok(entries) => {
+                    let hits: Vec<&hermes_skills::SkillEntry> = entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.name.to_lowercase().contains(&needle)
+                                || entry.description.to_lowercase().contains(&needle)
+                                || entry.category.to_lowercase().contains(&needle)
+                        })
+                        .collect();
+                    if hits.is_empty() {
+                        app.push_system(&[format!(
+                            "No installed skills match '{query}'. Nothing was changed."
+                        )]);
+                    } else {
+                        let mut lines = vec![
+                            format!(
+                                "Installed skills matching '{query}' ({}):",
+                                hits.len()
+                            ),
+                            "Searches the local installed catalog only; hub registry search is not wired in this build."
+                                .to_owned(),
+                        ];
+                        for entry in hits {
+                            let desc = clip_chars(entry.description.trim(), 120);
+                            lines.push(format!("- {}: {desc}", entry.name));
+                        }
+                        app.push_system(&lines);
+                    }
+                }
+                Err(e) => app.push_system(&[format!(
+                    "Cannot scan installed skills: {e}. Nothing was changed."
+                )]),
+            }
+        }
+        "inspect" => {
+            let Some(identifier) = rest.first() else {
+                app.push_system(&["Usage: /skills inspect <identifier>".to_owned()]);
+                return;
+            };
+            match curator_entries(ctx) {
+                Ok(entries) => match curator_find_entry(&entries, identifier) {
+                    Some(entry) => {
+                        let description = entry.description.trim();
+                        let category = if entry.category.is_empty() {
+                            "general"
+                        } else {
+                            entry.category.as_str()
+                        };
+                        app.push_system(&[
+                            format!("Skill: {}", entry.name),
+                            format!(
+                                "Description: {}",
+                                if description.is_empty() {
+                                    "(no description)"
+                                } else {
+                                    description
+                                }
+                            ),
+                            format!("Category: {category}"),
+                            format!("Source: {:?}", entry.tier),
+                            format!("Path: {}", entry.path.display()),
+                        ]);
+                    }
+                    None => app.push_system(&[format!(
+                        "No installed skill named '{identifier}'. Nothing was changed."
+                    )]),
+                },
+                Err(e) => app.push_system(&[format!(
+                    "Cannot scan installed skills: {e}. Nothing was changed."
+                )]),
+            }
+        }
+        "help" | "--help" | "-h" => {
+            app.push_system(&[
+                "Usage: /skills [list|browse|search <query>|inspect <identifier>]".to_owned(),
+                "/skills install, audit, pending and other hub/review verbs are not wired in this build (honest notice per verb)."
+                    .to_owned(),
+            ]);
+        }
+        _ if SKILLS_REVIEW_VERBS.contains(&verb.as_str()) => {
+            app.push_system(&[format!(
+                "/skills {verb} is not available in this build: the pending-write approval review for skills is not wired into this terminal UI yet. Nothing was changed."
+            )]);
+        }
+        _ if SKILLS_MUTATING_VERBS.contains(&verb.as_str())
+            || verb == "list-modified"
+            || verb == "modified" =>
+        {
+            app.push_system(&[format!(
+                "/skills {verb} is not available in this build: skill {verb} is not wired into this terminal UI yet. Nothing was changed."
+            )]);
+        }
+        _ => {
+            app.push_system(&[
+                format!("Unknown /skills action: {verb}. Nothing was changed."),
+                "Usage: /skills [list|browse|search <query>|inspect <identifier>]".to_owned(),
+            ]);
+        }
+    }
 }
 
 /// Dispatch one slash line through [`handle_tui_command`] and act
@@ -17653,6 +17644,26 @@ fn atomic_write_text(path: &std::path::Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// Tool-evidence observer for kanban worker turns: counts
+/// successful tool results this turn. The Done gate
+/// (`hermes_kanban::turn_satisfies_done_gate`) requires at
+/// least one — a bare text reply never books done.
+struct KanbanToolEvidence {
+    successful_results: std::sync::atomic::AtomicUsize,
+}
+
+impl hermes_agent::TurnObserver for KanbanToolEvidence {
+    fn on_text_delta(&self, _fragment: &str) {}
+    fn on_tool_call_start(&self, _name: &str) {}
+    fn on_tool_call_args(&self, _name: &str, _fragment: &str) {}
+    fn on_tool_result(&self, _name: &str, is_error: bool, _preview: &str) {
+        if !is_error {
+            self.successful_results
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// One TUI-owned kanban dispatcher tick (concurrency 1): claim
 /// ready tasks and run each as a real agent turn in its own
 /// `kanban-<task-id>` session on a cloned context (approvals
@@ -17660,9 +17671,11 @@ fn atomic_write_text(path: &std::path::Path, text: &str) -> Result<(), String> {
 /// Booking (complete/fail/block/requeue) is the kernel
 /// dispatcher's, applied for real. Runs on the blocking pool;
 /// the worker builds a current-thread runtime per task because
-/// `WorkerFn` is synchronous. Documented deviation: no
-/// terminal-tool/branch enforcement on worker turns yet, and no
-/// daemon-owned tick loop (this TUI tick is the only caller).
+/// `WorkerFn` is synchronous. Done gate: terminal booking
+/// requires successful tool evidence from the turn (never done
+/// on a bare reply; a no-tool completion books `crashed` as a
+/// protocol violation). This tick stays manual/concurrency 1;
+/// the daemon owns the unattended 60 s loop.
 fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
     let db_path = ctx.profile_home.join("kanban.db");
     let db = hermes_kanban::KanbanDb::open(&db_path)
@@ -17676,6 +17689,12 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
             wctx.title,
             wctx.body.as_deref().unwrap_or("")
         );
+        let prompt = format!(
+            "{prompt}\n\nCompletion protocol: do the work with your tools;              your final reply alone does not complete the task. The dispatcher              books done only when your turn actually ran tools — a text-only              reply is booked as a protocol violation. When finished, summarize              what was done and show the evidence in your final reply; if blocked,              say so clearly and do not claim work you did not do."
+        );
+        let evidence = std::sync::Arc::new(KanbanToolEvidence {
+            successful_results: std::sync::atomic::AtomicUsize::new(0),
+        });
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -17692,14 +17711,28 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
             &task_ctx,
             &prompt,
             &[],
-            None,
+            Some(evidence.clone() as std::sync::Arc<dyn hermes_agent::TurnObserver>),
             None,
             None,
         )) {
-            Ok((reply, _)) => hermes_kanban::WorkerOutcome::Done {
-                result: Some(reply),
-                summary: None,
-                observed_pr_head_sha: None,
+            Ok((reply, _))
+                if hermes_kanban::turn_satisfies_done_gate(
+                    true,
+                    evidence
+                        .successful_results
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                ) =>
+            {
+                hermes_kanban::WorkerOutcome::Done {
+                    result: Some(reply),
+                    summary: None,
+                    observed_pr_head_sha: None,
+                }
+            }
+            Ok(_) => hermes_kanban::WorkerOutcome::Crashed {
+                error: hermes_kanban::DONE_GATE_REFUSAL.to_owned(),
+                exit_code: None,
+                signal: None,
             },
             Err(e) => hermes_kanban::WorkerOutcome::Failed {
                 error: e,
@@ -17715,7 +17748,7 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
         .tick(&db, &worker, hermes_kanban::now_unix())
         .map_err(|e| e.to_string())?;
     Ok(format!(
-        "Kanban dispatch tick (TUI-owned, concurrency 1): claimed {}, done {}, failed {}, blocked {}, crashed {}, rate-limited {}.",
+        "Kanban dispatch tick (TUI-owned, concurrency 1): claimed {}, done {}, failed {}, blocked {}, crashed {}, rate-limited {}. Caps are not enforced in this build (this TUI tick runs at concurrency 1; per-profile and host caps are not wired).",
         result.claimed,
         result.done,
         result.failed,
@@ -18826,9 +18859,14 @@ async fn run_loop<W: Write>(
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
     app.model_name = ctx.model.clone();
-    let tools_by_toolset = super::cli_tool_registry(&ctx.skills_roots, &ctx.profile_home)
-        .map(|registry| super::cli_tool_groups(&registry.definitions()))
-        .unwrap_or_default();
+    let tools_by_toolset = super::cli_tool_registry(
+        &ctx.skills_roots,
+        &ctx.profile_home,
+        ctx.store.clone(),
+        &ctx.session_id,
+    )
+    .map(|registry| super::cli_tool_groups(&registry.definitions()))
+    .unwrap_or_default();
     app.set_banner_data(
         tools_by_toolset,
         scan_skills(&ctx.skills_roots),
@@ -22172,6 +22210,226 @@ mod tests {
     }
 
     #[test]
+    fn approvals_set_mode_persists_preserving_config_and_refuses_invalid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "custom_key: keepme\napprovals:\n  mode: manual\n  timeout: 42\n",
+        )
+        .expect("write config");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/approvals set-mode smart");
+        assert!(
+            joined(&app).contains("Approval mode: smart (persistent profile setting)."),
+            "{}",
+            joined(&app)
+        );
+        let config = std::fs::read_to_string(dir.path().join("config.yaml")).expect("config");
+        assert!(config.contains("keepme"), "{config}");
+        assert!(config.contains("mode: smart"), "{config}");
+        assert!(config.contains("timeout: 42"), "{config}");
+        // Bare-mode form persists too; bare status then reads it back.
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/approvals off");
+        assert!(
+            joined(&app).contains("Approval mode: off (persistent profile setting)."),
+            "{}",
+            joined(&app)
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/approvals");
+        assert!(
+            joined(&app).contains("Approvals: mode off"),
+            "{}",
+            joined(&app)
+        );
+        // Invalid modes name the choices and change nothing.
+        let before = std::fs::read_to_string(dir.path().join("config.yaml")).expect("config");
+        for cmd in ["/approvals set-mode bogus", "/approvals bogus"] {
+            let mut app = App::new("default");
+            run_cmd(&mut app, &ctx, cmd);
+            assert!(
+                joined(&app).contains("Usage: /approvals [manual|smart|off]"),
+                "{cmd}: {}",
+                joined(&app)
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.yaml")).expect("config"),
+            before
+        );
+        // Malformed config: honest save failure, file untouched.
+        std::fs::write(dir.path().join("config.yaml"), "approvals: [unclosed\n")
+            .expect("malformed config");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/approvals smart");
+        let text = joined(&app);
+        assert!(text.contains("Cannot save approval mode:"), "{text}");
+        assert!(text.contains("Nothing was changed."), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.yaml")).expect("config"),
+            "approvals: [unclosed\n"
+        );
+    }
+
+    #[test]
+    fn skills_hub_readonly_verbs_run_over_local_catalog_mutating_refuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skill_dir = home.join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill for searching\n---\n# demo\nbody\n",
+        )
+        .expect("skill file");
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![home.join("skills")];
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/skills inspect demo");
+        let text = joined(&app);
+        assert!(text.contains("Skill: demo"), "{text}");
+        assert!(text.contains("Demo skill for searching"), "{text}");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/skills inspect missing");
+        assert!(
+            joined(&app).contains("No installed skill named 'missing'"),
+            "{}",
+            joined(&app)
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/skills search searching");
+        let text = joined(&app);
+        assert!(text.contains("- demo:"), "{text}");
+        assert!(text.contains("local installed catalog only"), "{text}");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/skills browse");
+        let text = joined(&app);
+        assert!(
+            text.contains("Installed skills (local catalog, 1):"),
+            "{text}"
+        );
+        assert!(text.contains("- demo:"), "{text}");
+        for cmd in [
+            "/skills install demo",
+            "/skills audit demo",
+            "/skills pending",
+            "/skills approve demo",
+        ] {
+            let mut app = App::new("default");
+            run_cmd(&mut app, &ctx, cmd);
+            let text = joined(&app);
+            assert!(
+                text.contains("is not available in this build"),
+                "{cmd}: {text}"
+            );
+            assert!(text.contains("Nothing was changed."), "{cmd}: {text}");
+        }
+    }
+
+    #[test]
+    fn tools_backup_memory_rollback_and_kanban_dry_run_honest_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/tools disable terminal");
+        assert!(
+            joined(&app).contains(
+                "tool enable/disable is not wired into this terminal UI yet. Nothing was changed."
+            ),
+            "{}",
+            joined(&app)
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/tools enable terminal");
+        assert!(
+            joined(&app).contains("/tools enable is not available in this build"),
+            "{}",
+            joined(&app)
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/backup snapshot");
+        let text = joined(&app);
+        assert!(
+            text.contains("/backup snapshot is not available in this build"),
+            "{text}"
+        );
+        assert!(text.contains("/curator backup"), "{text}");
+        assert!(text.contains("hermes import <backup.zip>"), "{text}");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/backup export");
+        assert!(
+            joined(&app).contains("/backup export is not available in this build"),
+            "{}",
+            joined(&app)
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/memory");
+        assert!(
+            joined(&app).contains(
+                "pending-write approval gate for memory writes is not wired in this build"
+            ),
+            "{}",
+            joined(&app)
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/memory pending");
+        assert!(
+            joined(&app).contains("/memory pending is not available in this build"),
+            "{}",
+            joined(&app)
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/rollback");
+        let text = joined(&app);
+        assert!(text.contains("Nothing to roll back."), "{text}");
+        assert!(
+            text.contains("filesystem checkpoint restore is not wired in this build"),
+            "{text}"
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/help");
+        assert!(
+            joined(&app).contains(
+                "/rollback [n] — undo the last n conversation exchanges (filesystem checkpoint restore is not wired in this build; see /undo and /rewind)"
+            ),
+            "{}",
+            joined(&app)
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/kanban dispatch --dry-run");
+        let text = joined(&app);
+        assert!(
+            text.contains(
+                "dry-run dispatch is not supported in this terminal UI, so nothing was dispatched. Nothing was changed."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn rollback_success_line_names_exchange_scope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        seed_exchanges(&ctx, "test-session", &[("first prompt", "first reply")]);
+        let mut app = App::new("default");
+        submit(&mut app, "first prompt");
+        app.append_reply("first reply");
+        run_cmd(&mut app, &ctx, "/rollback");
+        let text = joined(&app);
+        assert!(text.contains("Rolled back 1 exchange(s)"), "{text}");
+        assert!(
+            text.contains("filesystem checkpoint restore is not wired in this build"),
+            "{text}"
+        );
+        assert_eq!(
+            store_user_texts(dir.path(), "test-session"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn info_commands_report_real_local_facts() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx(dir.path());
@@ -25091,6 +25349,10 @@ mod tests {
         let line = kanban_dispatch_tick(&ctx).expect("tick runs");
         assert!(line.contains("claimed 1"), "{line}");
         assert!(line.contains("failed 1"), "{line}");
+        assert!(
+            line.contains("Caps are not enforced in this build"),
+            "{line}"
+        );
         let db = hermes_kanban::KanbanDb::open(&dir.path().join("kanban.db")).expect("reopen");
         let after = db.get_task(&task.id).expect("load").expect("task");
         assert_ne!(

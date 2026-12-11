@@ -1,6 +1,8 @@
 //! Terminal-tool approval gate: a decorating [`ToolRegistry`] that
-//! classifies `terminal` commands through `hermes-security` floors
-//! before the inner registry ever sees them.
+//! classifies `terminal` commands — and `execute_code` Python
+//! source, through the same shared gated path — through
+//! `hermes-security` floors before the inner registry ever sees
+//! them, so execute_code cannot bypass terminal approvals.
 //!
 //! Non-terminal tools delegate untouched. Terminal calls without a
 //! usable `command` argument also delegate, so the inner terminal
@@ -2335,6 +2337,24 @@ impl ToolRegistry for GatedRegistry {
         ) {
             return self.dispatch_write(call).await;
         }
+        if call.name == hermes_tools::EXECUTE_CODE_NAME {
+            // execute_code runs arbitrary Python: gate its code
+            // through the exact terminal path (same classifier,
+            // policy snapshot, grants, guardian, and prompt race)
+            // so it can never bypass terminal approvals. Missing/
+            // empty code delegates so the tool emits its own
+            // validation error verbatim.
+            let Some(code) = call
+                .arguments
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .filter(|c| !c.trim().is_empty())
+            else {
+                return self.dispatch_terminal_inner(call).await;
+            };
+            let code = code.to_owned();
+            return self.dispatch_gated_command(call, code).await;
+        }
         if call.name != hermes_tools::TERMINAL_NAME {
             return self.inner.dispatch(call).await;
         }
@@ -2349,6 +2369,22 @@ impl ToolRegistry for GatedRegistry {
             return self.dispatch_terminal_inner(call).await;
         };
         let command = command.to_owned();
+        self.dispatch_gated_command(call, command).await
+    }
+}
+
+impl GatedRegistry {
+    /// The shared terminal gate over one command string: lock
+    /// hard-deny, classification, session grants, policy floors,
+    /// smart guardian, then the raced prompt. `terminal` calls
+    /// arrive with their `command`; `execute_code` calls arrive
+    /// with their Python source as the gated text. Approved calls
+    /// dispatch untouched via [`Self::dispatch_terminal_inner`].
+    async fn dispatch_gated_command(
+        &self,
+        call: ToolCall,
+        command: String,
+    ) -> ContractsResult<serde_json::Value> {
         let snapshot = build_policy_snapshot(&self.profile_home, &self.state);
         // Lock hard-deny before classification: a locked-skill
         // write refuses even under yolo/allowlist/grants.
@@ -2726,6 +2762,53 @@ mod tests {
         assert_eq!(out["content"], "ran");
         assert_eq!(spy.count(), 1);
         assert_eq!(prompt.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn execute_code_gates_like_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        // Safe code dispatches without prompting.
+        let out = reg
+            .dispatch(ToolCall {
+                name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
+                arguments: serde_json::json!({"code": "print('hello')"}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 1);
+        assert_eq!(prompt.count(), 0);
+        // Hardline code is denied by the floor before dispatch.
+        let out = reg
+            .dispatch(ToolCall {
+                name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
+                arguments: serde_json::json!({"code": "rm -rf /"}),
+            })
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).contains("BLOCKED"),
+            "hardline code blocked: {out}"
+        );
+        assert_eq!(spy.count(), 1, "blocked code never dispatched");
+        // Missing code delegates untouched (tool validation error).
+        let out = reg
+            .dispatch(ToolCall {
+                name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
+                arguments: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 2);
     }
 
     #[tokio::test]

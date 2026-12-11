@@ -42,7 +42,23 @@
 //! - `Cancelled` books as a free requeue with a `cancelled` run
 //!   outcome; Python has no cancelled worker outcome.
 //! - Concurrent ticks are CAS-safe without Python's per-board
-//!   dispatch lock / `skipped_locked` bucket.
+//!   dispatch lock / `skipped_locked` bucket (the daemon driver
+//!   layers the flock + `skipped_locked` skip on top; this crate's
+//!   `tick` itself takes no lock).
+//! - Dispatcher caps are NOT enforced inside this crate: Python's
+//!   `max_spawn`, host `max_in_progress`,
+//!   `max_in_progress_per_profile`, and memory-derived caps have no
+//!   counterpart; only [`Dispatcher::max_concurrency`] bounds a
+//!   tick (the TUI caller uses 1; the daemon driver maps
+//!   `kanban.max_in_progress_per_profile` onto it per board).
+//!   `dry_run` is likewise unsupported — a tick always claims and
+//!   books for real; callers that parse a dry-run request refuse
+//!   it before ticking.
+//! - In-process workers book `done` through [`WorkerOutcome::Done`]
+//!   instead of calling an upstream-style `kanban_complete` tool
+//!   (none is registered in this build). The equivalent terminal
+//!   gate is [`turn_satisfies_done_gate`]: never `Done` on a bare
+//!   reply — the turn must have run tools.
 //! - Comments, assign/edit/archive/delete/unlink/reclaim, triage
 //!   specify, and atomic decompose are kernel-backed (see
 //!   [`kernel`]); attachments, notify subscriptions, swarm graph
@@ -59,9 +75,10 @@ pub mod types;
 
 pub use db::{KanbanDb, now_unix};
 pub use dispatch::{
-    Dispatcher, ExitClassification, RATE_LIMIT_EXIT_CODE, RawExit, TERMINAL_PROVIDER_EXIT_CODE,
-    TickResult, WorkerContext, WorkerFn, WorkerOutcome, booked_exit_for_raw, classify_exit_code,
-    classify_outcome, classify_worker_exit,
+    DONE_GATE_REFUSAL, Dispatcher, ExitClassification, RATE_LIMIT_EXIT_CODE, RawExit,
+    TERMINAL_PROVIDER_EXIT_CODE, TickResult, WorkerContext, WorkerFn, WorkerOutcome,
+    booked_exit_for_raw, classify_exit_code, classify_outcome, classify_worker_exit,
+    turn_satisfies_done_gate,
 };
 pub use error::{KanbanError, KanbanResult};
 pub use kernel::{

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -43,6 +43,18 @@ pub struct RuntimeState {
     dashboard_session_token: String,
     gateway_state: Mutex<String>,
     platforms: Mutex<BTreeMap<String, String>>,
+    /// True only while the cron ticker task is actually spawned
+    /// (set by `serve_daemon` after a successful spawn; the
+    /// dashboard reports it as `scheduler_active` verbatim).
+    scheduler_active: AtomicBool,
+    /// Python-live root diverted from at startup, when the
+    /// effective home fell back to `~/.hermes-rs` (the Python DB
+    /// is never opened; only its config/.env/skills may be read).
+    python_root: Mutex<Option<PathBuf>>,
+    /// Test seam: injected cron turn port for the dashboard
+    /// trigger and ticker paths (production builds the real
+    /// agent-turn port; tests substitute a fake).
+    cron_turn_port: Mutex<Option<std::sync::Arc<dyn hermes_cron::CronTurnPort>>>,
     inflight: AtomicUsize,
     received: AtomicUsize,
     completed: AtomicUsize,
@@ -59,6 +71,9 @@ impl RuntimeState {
             dashboard_session_token: generate_dashboard_token(),
             gateway_state: Mutex::new(STATE_STARTING.to_owned()),
             platforms: Mutex::new(BTreeMap::new()),
+            scheduler_active: AtomicBool::new(false),
+            python_root: Mutex::new(None),
+            cron_turn_port: Mutex::new(None),
             inflight: AtomicUsize::new(0),
             received: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
@@ -105,6 +120,50 @@ impl RuntimeState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(platform.to_owned(), state.to_owned());
+    }
+
+    /// Whether the cron ticker task is running in this process.
+    pub fn scheduler_active(&self) -> bool {
+        self.scheduler_active.load(Ordering::SeqCst)
+    }
+
+    /// Record whether the cron ticker is running (set only after
+    /// the ticker task is actually spawned by `serve_daemon`).
+    pub fn set_scheduler_active(&self, active: bool) {
+        self.scheduler_active.store(active, Ordering::SeqCst);
+    }
+
+    /// Python-live root diverted from at startup, if any.
+    pub fn python_root(&self) -> Option<PathBuf> {
+        self.python_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Record the Python-live root this process diverted from.
+    pub fn set_python_root(&self, root: Option<PathBuf>) {
+        *self
+            .python_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = root;
+    }
+
+    /// Injected cron turn port (test seam), when one was set.
+    pub fn cron_turn_port(&self) -> Option<std::sync::Arc<dyn hermes_cron::CronTurnPort>> {
+        self.cron_turn_port
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Inject a cron turn port (tests; production leaves unset
+    /// and the dashboard/ticker build the real agent-turn port).
+    pub fn set_cron_turn_port(&self, port: std::sync::Arc<dyn hermes_cron::CronTurnPort>) {
+        *self
+            .cron_turn_port
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(port);
     }
 
     /// Snapshot of the platform state map.

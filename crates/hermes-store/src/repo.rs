@@ -119,7 +119,7 @@ pub(crate) fn encode_content(content: &Option<String>) -> Option<String> {
 /// reserved-prefix string that is not valid JSON reads back raw.
 /// Structured stored content (written by other paths as parts JSON)
 /// surfaces as its JSON text — the contract carries text only.
-fn decode_content(stored: Option<String>) -> Option<String> {
+pub(crate) fn decode_content(stored: Option<String>) -> Option<String> {
     let text = stored?;
     let Some(rest) = text.strip_prefix(CONTENT_JSON_PREFIX) else {
         return Some(text);

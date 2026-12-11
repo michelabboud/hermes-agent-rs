@@ -47,7 +47,11 @@ pub use prompt_scan::{
     strip_invisible_unicode,
 };
 pub use schedule::{Schedule, parse_duration_minutes, parse_schedule_str};
-pub use scheduler::{DueJob, Scheduler, TickOutcome};
+pub use scheduler::{
+    AgentCronRunner, CRON_HEARTBEAT_INTERVAL_SECS, CronTurnPort, DueJob, ManualRunOutcome,
+    ManualRunRefusal, Scheduler, SettledTurn, TICK_INTERVAL_SECS, TickOutcome, TurnDueJob,
+    TurnTickOutcome, cron_failure_evidence, is_silent_response,
+};
 pub use store::{
     Attempt, ClaimedJob, CronStore, DelegationRecord, DelegationState, Job, JobPatch, JobState,
     NewJob, canonical_skill_names,

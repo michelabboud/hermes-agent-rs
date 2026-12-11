@@ -1,0 +1,757 @@
+//! Honest 501 stubs for dashboard route groups this build does not
+//! serve yet (wave-10 W2).
+//!
+//! Every handler here mirrors the `not_implemented` shape in
+//! `dashboard_api_files.rs` exactly: HTTP 501 with
+//! `{ "detail": "<group> is not available in this build", "error":
+//! "not_implemented" }`. Handlers take no state and perform no I/O,
+//! so a stubbed call can never mutate a profile store, create a
+//! file, or claim work happened. Whole groups register a prefix
+//! (`/api/<group>` plus `/api/<group>/{*path}`) so a future real
+//! handler slots in by replacing the stub registration; subroutes
+//! under groups that already have real handlers register their
+//! exact upstream paths only, never shadowing a real sibling.
+//!
+//! Upstream shapes (Python `hermes_cli/web_routers/`): `audio.py`,
+//! `cloud.py`, `desktop_plugins.py`, `display.py` (websocket),
+//! `webapp.py` (`/api/host-terminal` websocket, `/api/webapp/*`),
+//! `webapp_access.py`, `status.py` (`/api/learning/*`, `/api/ssh/*`,
+//! `/api/host/identity`), `linear.py`, `ui_preferences.py`,
+//! `chat_ws.py` (`/api/console` websocket), `sessions.py`
+//! (search/export/prune/timeline/import), `profiles.py` subroutes,
+//! `local_models.py` lifecycle, `ops.py`/`transfer.py`
+//! (backup chunk/download, import, transfer), `cron.py`
+//! (runs/cancel/fire/blueprints), `messaging.py` catalog install,
+//! `messaging_relay.py`, and `gateway_connections_reach.py`
+//! (oauth/ssh). Page routes (`/webapp/*`) are deliberately not
+//! registered here: the SPA fallback in `http.rs` keeps serving
+//! them.
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
+
+use crate::dashboard_api::DashboardState;
+
+fn not_implemented(detail: &'static str) -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({ "detail": detail, "error": "not_implemented" })),
+    )
+        .into_response()
+}
+
+// ---- whole route groups -------------------------------------------------------
+
+const AUDIO_UNAVAILABLE: &str = "audio is not available in this build";
+/// `/api/audio/*` — upstream `web_routers/audio.py` (transcribe,
+/// speak, voice-live, TTS/STT leases, streaming sockets).
+pub async fn audio_unavailable() -> Response {
+    not_implemented(AUDIO_UNAVAILABLE)
+}
+
+const CLOUD_UNAVAILABLE: &str = "cloud is not available in this build";
+/// `/api/cloud/*` — upstream `web_routers/cloud.py`.
+pub async fn cloud_unavailable() -> Response {
+    not_implemented(CLOUD_UNAVAILABLE)
+}
+
+const DESKTOP_PLUGINS_UNAVAILABLE: &str = "desktop-plugins is not available in this build";
+/// `/api/desktop-plugins/*` — upstream `web_routers/desktop_plugins.py`.
+pub async fn desktop_plugins_unavailable() -> Response {
+    not_implemented(DESKTOP_PLUGINS_UNAVAILABLE)
+}
+
+const DISPLAY_UNAVAILABLE: &str = "display is not available in this build";
+/// `/api/display/*` — upstream `web_routers/display.py` websocket.
+pub async fn display_unavailable() -> Response {
+    not_implemented(DISPLAY_UNAVAILABLE)
+}
+
+const HOST_TERMINAL_UNAVAILABLE: &str = "host-terminal is not available in this build";
+/// `/api/host-terminal` — upstream `web_routers/webapp.py` websocket.
+pub async fn host_terminal_unavailable() -> Response {
+    not_implemented(HOST_TERMINAL_UNAVAILABLE)
+}
+
+const CONSOLE_UNAVAILABLE: &str = "console is not available in this build";
+/// `/api/console` — upstream `web_routers/chat_ws.py` websocket.
+pub async fn console_unavailable() -> Response {
+    not_implemented(CONSOLE_UNAVAILABLE)
+}
+
+const HOST_UNAVAILABLE: &str = "host is not available in this build";
+/// `/api/host/*` — upstream `web_routers/status.py` `/api/host/identity`.
+pub async fn host_unavailable() -> Response {
+    not_implemented(HOST_UNAVAILABLE)
+}
+
+const LEARNING_UNAVAILABLE: &str = "learning is not available in this build";
+/// `/api/learning/*` — upstream `web_routers/status.py`.
+pub async fn learning_unavailable() -> Response {
+    not_implemented(LEARNING_UNAVAILABLE)
+}
+
+const LINEAR_UNAVAILABLE: &str = "linear is not available in this build";
+/// `/api/linear/*` — upstream `web_routers/linear.py`.
+pub async fn linear_unavailable() -> Response {
+    not_implemented(LINEAR_UNAVAILABLE)
+}
+
+const SSH_UNAVAILABLE: &str = "ssh is not available in this build";
+/// `/api/ssh/*` — upstream `web_routers/status.py` `/api/ssh/ownership`.
+pub async fn ssh_unavailable() -> Response {
+    not_implemented(SSH_UNAVAILABLE)
+}
+
+const UI_PREFERENCES_UNAVAILABLE: &str = "ui-preferences is not available in this build";
+/// `/api/ui-preferences` — upstream `web_routers/ui_preferences.py`.
+pub async fn ui_preferences_unavailable() -> Response {
+    not_implemented(UI_PREFERENCES_UNAVAILABLE)
+}
+
+const WEBAPP_UNAVAILABLE: &str = "webapp is not available in this build";
+/// `/api/webapp/*` — upstream `web_routers/webapp.py` ticket routes.
+/// Page routes under `/webapp/*` are not API routes and stay with
+/// the SPA fallback.
+pub async fn webapp_unavailable() -> Response {
+    not_implemented(WEBAPP_UNAVAILABLE)
+}
+
+const WEBAPP_ACCESS_UNAVAILABLE: &str = "webapp-access is not available in this build";
+/// `/api/webapp-access/*` — upstream `web_routers/webapp_access.py`.
+pub async fn webapp_access_unavailable() -> Response {
+    not_implemented(WEBAPP_ACCESS_UNAVAILABLE)
+}
+
+// ---- sessions subroutes ---------------------------------------------------------
+//
+// Upstream `web_routers/sessions.py` search needs an ID-match lane,
+// FTS5 content hits, a title lane, and compression-lineage dedup;
+// `hermes-store` exposes the FTS content lane only
+// (`ReadOnlyStore::search_messages`), so none of the five is
+// trivially real yet and all five stay honest 501s.
+
+const SESSION_SEARCH_UNAVAILABLE: &str = "session search is not available in this build";
+/// `GET /api/sessions/search` — upstream `sessions.py` search router.
+pub async fn session_search_unavailable() -> Response {
+    not_implemented(SESSION_SEARCH_UNAVAILABLE)
+}
+
+const SESSION_EXPORT_UNAVAILABLE: &str = "session export is not available in this build";
+/// `GET /api/sessions/{id}/export` — upstream `sessions.py`.
+pub async fn session_export_unavailable() -> Response {
+    not_implemented(SESSION_EXPORT_UNAVAILABLE)
+}
+
+const SESSION_PRUNE_UNAVAILABLE: &str = "session prune is not available in this build";
+/// `POST /api/sessions/prune` — upstream `sessions.py`.
+pub async fn session_prune_unavailable() -> Response {
+    not_implemented(SESSION_PRUNE_UNAVAILABLE)
+}
+
+const SESSION_TIMELINE_UNAVAILABLE: &str = "session timeline is not available in this build";
+/// `GET /api/sessions/{id}/timeline` — upstream `sessions.py`.
+pub async fn session_timeline_unavailable() -> Response {
+    not_implemented(SESSION_TIMELINE_UNAVAILABLE)
+}
+
+const SESSION_IMPORT_UNAVAILABLE: &str = "session import is not available in this build";
+/// `POST /api/sessions/import` — upstream `sessions.py`.
+pub async fn session_import_unavailable() -> Response {
+    not_implemented(SESSION_IMPORT_UNAVAILABLE)
+}
+
+// ---- profiles subroutes -----------------------------------------------------------
+
+const PROFILES_UNAVAILABLE: &str = "profiles is not available in this build";
+/// `/api/profiles/{name}...` and `/api/profiles/import` — upstream
+/// `web_routers/profiles.py` subroutes beyond list/create/active,
+/// which stay real in `dashboard_api.rs`.
+pub async fn profiles_unavailable() -> Response {
+    not_implemented(PROFILES_UNAVAILABLE)
+}
+
+// ---- local-models lifecycle ---------------------------------------------------------
+
+const LOCAL_MODELS_UNAVAILABLE: &str = "local-models is not available in this build";
+/// `/api/local-models/{*path}` — upstream `web_routers/local_models.py`
+/// lifecycle (download, server, activate, jobs, search, sideload).
+/// The real `GET /api/local-models` list stays in
+/// `dashboard_api_models.rs`.
+pub async fn local_models_unavailable() -> Response {
+    not_implemented(LOCAL_MODELS_UNAVAILABLE)
+}
+
+// ---- ops backup / import / transfer ---------------------------------------------------
+
+const OPS_BACKUP_CHUNK_UNAVAILABLE: &str = "ops backup chunk is not available in this build";
+/// `GET /api/ops/backup/chunk` — upstream `web_routers/transfer.py`.
+pub async fn ops_backup_chunk_unavailable() -> Response {
+    not_implemented(OPS_BACKUP_CHUNK_UNAVAILABLE)
+}
+
+const OPS_BACKUP_DOWNLOAD_UNAVAILABLE: &str = "ops backup download is not available in this build";
+/// `GET /api/ops/backup/download` — upstream `web_routers/ops.py`.
+pub async fn ops_backup_download_unavailable() -> Response {
+    not_implemented(OPS_BACKUP_DOWNLOAD_UNAVAILABLE)
+}
+
+const OPS_IMPORT_UNAVAILABLE: &str = "ops import is not available in this build";
+/// `/api/ops/import` and `/api/ops/import-upload` — upstream
+/// `web_routers/ops.py`.
+pub async fn ops_import_unavailable() -> Response {
+    not_implemented(OPS_IMPORT_UNAVAILABLE)
+}
+
+const OPS_TRANSFER_UNAVAILABLE: &str = "ops transfer is not available in this build";
+/// `/api/ops/transfer/chunk` and `/api/ops/transfer/restore` —
+/// upstream `web_routers/transfer.py`.
+pub async fn ops_transfer_unavailable() -> Response {
+    not_implemented(OPS_TRANSFER_UNAVAILABLE)
+}
+
+// ---- cron subroutes -------------------------------------------------------------------
+
+const CRON_RUNS_UNAVAILABLE: &str = "cron job runs is not available in this build";
+/// `GET /api/cron/jobs/{id}/runs` — upstream `web_routers/cron.py`.
+pub async fn cron_runs_unavailable() -> Response {
+    not_implemented(CRON_RUNS_UNAVAILABLE)
+}
+
+const CRON_CANCEL_UNAVAILABLE: &str = "cron cancel is not available in this build";
+/// `POST /api/cron/jobs/{id}/cancel` — upstream `web_routers/cron.py`.
+pub async fn cron_cancel_unavailable() -> Response {
+    not_implemented(CRON_CANCEL_UNAVAILABLE)
+}
+
+const CRON_FIRE_UNAVAILABLE: &str = "cron fire is not available in this build";
+/// `POST /api/cron/fire` — upstream `web_routers/cron.py`.
+pub async fn cron_fire_unavailable() -> Response {
+    not_implemented(CRON_FIRE_UNAVAILABLE)
+}
+
+const CRON_BLUEPRINTS_UNAVAILABLE: &str = "cron blueprints is not available in this build";
+/// `/api/cron/blueprints` and `/api/cron/blueprints/instantiate` —
+/// upstream `web_routers/cron.py`.
+pub async fn cron_blueprints_unavailable() -> Response {
+    not_implemented(CRON_BLUEPRINTS_UNAVAILABLE)
+}
+
+// ---- messaging relay / catalog install --------------------------------------------------
+
+const MESSAGING_RELAY_UNAVAILABLE: &str = "messaging relay is not available in this build";
+/// `/api/messaging/relay/*` — upstream
+/// `web_routers/messaging_relay.py`.
+pub async fn messaging_relay_unavailable() -> Response {
+    not_implemented(MESSAGING_RELAY_UNAVAILABLE)
+}
+
+const MESSAGING_CATALOG_INSTALL_UNAVAILABLE: &str =
+    "messaging catalog install is not available in this build";
+/// `POST /api/messaging/catalog/{name}/install` — upstream
+/// `web_routers/messaging.py`.
+pub async fn messaging_catalog_install_unavailable() -> Response {
+    not_implemented(MESSAGING_CATALOG_INSTALL_UNAVAILABLE)
+}
+
+// ---- gateway-connections oauth / ssh ------------------------------------------------------
+
+const GATEWAY_CONNECTIONS_OAUTH_UNAVAILABLE: &str =
+    "gateway-connections oauth is not available in this build";
+/// `/api/gateway-connections/{id}/oauth*` — upstream
+/// `web_routers/gateway_connections_reach.py`.
+pub async fn gateway_connections_oauth_unavailable() -> Response {
+    not_implemented(GATEWAY_CONNECTIONS_OAUTH_UNAVAILABLE)
+}
+
+const GATEWAY_CONNECTIONS_SSH_UNAVAILABLE: &str =
+    "gateway-connections ssh is not available in this build";
+/// `/api/gateway-connections/{id}/ssh` — upstream
+/// `web_routers/gateway_connections_reach.py`.
+pub async fn gateway_connections_ssh_unavailable() -> Response {
+    not_implemented(GATEWAY_CONNECTIONS_SSH_UNAVAILABLE)
+}
+
+// ---- route registration ----------------------------------------------------------------
+
+/// All wave-10 W2 stub routes (merged into the dashboard router by
+/// the integrator alongside the real API routers, before the SPA
+/// fallback). Whole groups use prefix wildcards so future real
+/// handlers replace the stub at the same prefix; subroutes under
+/// groups with real handlers use exact upstream paths only.
+pub fn routes() -> axum::Router<DashboardState> {
+    use axum::routing::{any, patch};
+    axum::Router::new()
+        // Whole route groups (no real handler exists under these
+        // prefixes in this build).
+        .route("/api/audio", any(audio_unavailable))
+        .route("/api/audio/{*path}", any(audio_unavailable))
+        .route("/api/cloud", any(cloud_unavailable))
+        .route("/api/cloud/{*path}", any(cloud_unavailable))
+        .route("/api/desktop-plugins", any(desktop_plugins_unavailable))
+        .route(
+            "/api/desktop-plugins/{*path}",
+            any(desktop_plugins_unavailable),
+        )
+        .route("/api/display", any(display_unavailable))
+        .route("/api/display/{*path}", any(display_unavailable))
+        .route("/api/host-terminal", any(host_terminal_unavailable))
+        .route("/api/host-terminal/{*path}", any(host_terminal_unavailable))
+        .route("/api/console", any(console_unavailable))
+        .route("/api/console/{*path}", any(console_unavailable))
+        .route("/api/host", any(host_unavailable))
+        .route("/api/host/{*path}", any(host_unavailable))
+        .route("/api/learning", any(learning_unavailable))
+        .route("/api/learning/{*path}", any(learning_unavailable))
+        .route("/api/linear", any(linear_unavailable))
+        .route("/api/linear/{*path}", any(linear_unavailable))
+        .route("/api/ssh", any(ssh_unavailable))
+        .route("/api/ssh/{*path}", any(ssh_unavailable))
+        .route("/api/ui-preferences", any(ui_preferences_unavailable))
+        .route(
+            "/api/ui-preferences/{*path}",
+            any(ui_preferences_unavailable),
+        )
+        .route("/api/webapp", any(webapp_unavailable))
+        .route("/api/webapp/{*path}", any(webapp_unavailable))
+        .route("/api/webapp-access", any(webapp_access_unavailable))
+        .route("/api/webapp-access/{*path}", any(webapp_access_unavailable))
+        // Sessions subroutes (exact paths; the real list/detail/
+        // stats/messages routes in `dashboard_api.rs` are untouched).
+        .route("/api/sessions/search", any(session_search_unavailable))
+        .route("/api/sessions/import", any(session_import_unavailable))
+        .route("/api/sessions/prune", any(session_prune_unavailable))
+        .route("/api/sessions/{id}/export", any(session_export_unavailable))
+        .route(
+            "/api/sessions/{id}/timeline",
+            any(session_timeline_unavailable),
+        )
+        // Profiles subroutes beyond list/create/active.
+        .route("/api/profiles/import", any(profiles_unavailable))
+        .route(
+            "/api/profiles/{name}",
+            patch(profiles_unavailable).delete(profiles_unavailable),
+        )
+        .route(
+            "/api/profiles/{name}/setup-command",
+            any(profiles_unavailable),
+        )
+        .route(
+            "/api/profiles/{name}/open-terminal",
+            any(profiles_unavailable),
+        )
+        .route("/api/profiles/{name}/soul", any(profiles_unavailable))
+        .route(
+            "/api/profiles/{name}/description",
+            any(profiles_unavailable),
+        )
+        .route("/api/profiles/{name}/model", any(profiles_unavailable))
+        .route(
+            "/api/profiles/{name}/describe-auto",
+            any(profiles_unavailable),
+        )
+        .route("/api/profiles/{name}/export", any(profiles_unavailable))
+        .route(
+            "/api/profiles/{name}/export/download",
+            any(profiles_unavailable),
+        )
+        .route(
+            "/api/profiles/{name}/desktop-overlay",
+            any(profiles_unavailable),
+        )
+        // Local-models lifecycle beyond the real list route.
+        .route("/api/local-models/{*path}", any(local_models_unavailable))
+        // Ops backup chunk/download, import, transfer.
+        .route("/api/ops/backup/chunk", any(ops_backup_chunk_unavailable))
+        .route(
+            "/api/ops/backup/download",
+            any(ops_backup_download_unavailable),
+        )
+        .route("/api/ops/import", any(ops_import_unavailable))
+        .route("/api/ops/import-upload", any(ops_import_unavailable))
+        .route("/api/ops/transfer/chunk", any(ops_transfer_unavailable))
+        .route("/api/ops/transfer/restore", any(ops_transfer_unavailable))
+        // Cron runs/cancel/fire/blueprints.
+        .route("/api/cron/jobs/{id}/runs", any(cron_runs_unavailable))
+        .route("/api/cron/jobs/{id}/cancel", any(cron_cancel_unavailable))
+        .route("/api/cron/fire", any(cron_fire_unavailable))
+        .route("/api/cron/blueprints", any(cron_blueprints_unavailable))
+        .route(
+            "/api/cron/blueprints/instantiate",
+            any(cron_blueprints_unavailable),
+        )
+        // Messaging relay + catalog install.
+        .route("/api/messaging/relay", any(messaging_relay_unavailable))
+        .route(
+            "/api/messaging/relay/{*path}",
+            any(messaging_relay_unavailable),
+        )
+        .route(
+            "/api/messaging/catalog/{name}/install",
+            any(messaging_catalog_install_unavailable),
+        )
+        // Gateway-connections oauth / ssh (reach surface).
+        .route(
+            "/api/gateway-connections/{connection_id}/oauth",
+            any(gateway_connections_oauth_unavailable),
+        )
+        .route(
+            "/api/gateway-connections/{connection_id}/oauth/start",
+            any(gateway_connections_oauth_unavailable),
+        )
+        .route(
+            "/api/gateway-connections/{connection_id}/oauth/complete",
+            any(gateway_connections_oauth_unavailable),
+        )
+        .route(
+            "/api/gateway-connections/{connection_id}/ssh",
+            any(gateway_connections_ssh_unavailable),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::RuntimeState;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn body_json(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        (status, serde_json::from_slice(&bytes).expect("json body"))
+    }
+
+    fn test_state(home: &Path) -> DashboardState {
+        Arc::new(RuntimeState::new(4242, home.to_path_buf()))
+    }
+
+    /// Bind a router on an ephemeral loopback port (never a
+    /// reserved permanent port), mirroring `http.rs` tests.
+    async fn serve_on_ephemeral(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral");
+        let addr: SocketAddr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest client")
+    }
+
+    /// Recursive snapshot of a tempdir home (relative path to file
+    /// bytes; directories as empty markers) so a test can prove a
+    /// barrage of stub calls mutated nothing on disk.
+    fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(_) => return,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("under root")
+                    .display()
+                    .to_string();
+                if path.is_dir() {
+                    out.insert(format!("{rel}/"), Vec::new());
+                    walk(&path, root, out);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    out.insert(rel, bytes);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[tokio::test]
+    async fn every_stub_handler_is_501_and_names_its_group() {
+        let cases: Vec<(&str, Response)> = vec![
+            ("audio", audio_unavailable().await),
+            ("cloud", cloud_unavailable().await),
+            ("desktop-plugins", desktop_plugins_unavailable().await),
+            ("display", display_unavailable().await),
+            ("host-terminal", host_terminal_unavailable().await),
+            ("console", console_unavailable().await),
+            ("host", host_unavailable().await),
+            ("learning", learning_unavailable().await),
+            ("linear", linear_unavailable().await),
+            ("ssh", ssh_unavailable().await),
+            ("ui-preferences", ui_preferences_unavailable().await),
+            ("webapp", webapp_unavailable().await),
+            ("webapp-access", webapp_access_unavailable().await),
+            ("session search", session_search_unavailable().await),
+            ("session export", session_export_unavailable().await),
+            ("session prune", session_prune_unavailable().await),
+            ("session timeline", session_timeline_unavailable().await),
+            ("session import", session_import_unavailable().await),
+            ("profiles", profiles_unavailable().await),
+            ("local-models", local_models_unavailable().await),
+            ("ops backup chunk", ops_backup_chunk_unavailable().await),
+            (
+                "ops backup download",
+                ops_backup_download_unavailable().await,
+            ),
+            ("ops import", ops_import_unavailable().await),
+            ("ops transfer", ops_transfer_unavailable().await),
+            ("cron job runs", cron_runs_unavailable().await),
+            ("cron cancel", cron_cancel_unavailable().await),
+            ("cron fire", cron_fire_unavailable().await),
+            ("cron blueprints", cron_blueprints_unavailable().await),
+            ("messaging relay", messaging_relay_unavailable().await),
+            (
+                "messaging catalog install",
+                messaging_catalog_install_unavailable().await,
+            ),
+            (
+                "gateway-connections oauth",
+                gateway_connections_oauth_unavailable().await,
+            ),
+            (
+                "gateway-connections ssh",
+                gateway_connections_ssh_unavailable().await,
+            ),
+        ];
+        assert_eq!(cases.len(), 32, "one direct case per stub handler");
+        for (group, resp) in cases {
+            let (status, body) = body_json(resp).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{group}");
+            assert_eq!(body["error"], "not_implemented", "{group}");
+            let detail = body["detail"].as_str().expect("detail string");
+            assert_eq!(
+                detail,
+                format!("{group} is not available in this build"),
+                "{group}"
+            );
+        }
+    }
+
+    /// HTTP barrage through the full dashboard router: every
+    /// stubbed group and subroute answers 501 naming its group,
+    /// no file in the seeded tempdir home changes, and real
+    /// routes plus the SPA fallback still serve afterwards.
+    #[tokio::test]
+    async fn stubbed_routes_over_http_501_and_leave_store_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir home");
+        let home = dir.path();
+        std::fs::write(home.join("config.yaml"), "{}\n").expect("seed config");
+        std::fs::create_dir_all(home.join("profiles").join("work")).expect("seed profile");
+        std::fs::write(
+            home.join("profiles").join("work").join("config.yaml"),
+            "{}\n",
+        )
+        .expect("seed work config");
+        // Sentinel bytes stand in for the profile's own store file:
+        // stub handlers must never open, create, or modify it.
+        std::fs::write(home.join("state.db"), b"own-profile-store-sentinel")
+            .expect("seed store sentinel");
+        let before = snapshot(home);
+
+        let state = test_state(home);
+        let base = serve_on_ephemeral(crate::http::dashboard_router(state)).await;
+        let client = http_client();
+
+        // (method, path, expected detail) — one probe per stubbed
+        // group or subroute family, upstream method where one exists.
+        let probes: Vec<(&str, String, &str)> = vec![
+            ("POST", "/api/audio/transcribe".into(), "audio"),
+            ("GET", "/api/audio/voice-config".into(), "audio"),
+            ("POST", "/api/audio/speak".into(), "audio"),
+            ("GET", "/api/cloud/machines".into(), "cloud"),
+            ("POST", "/api/cloud/machines/refresh".into(), "cloud"),
+            ("GET", "/api/desktop-plugins/list".into(), "desktop-plugins"),
+            ("GET", "/api/display/ws".into(), "display"),
+            ("GET", "/api/host-terminal".into(), "host-terminal"),
+            ("GET", "/api/console".into(), "console"),
+            ("GET", "/api/host/identity".into(), "host"),
+            ("GET", "/api/learning/graph".into(), "learning"),
+            ("GET", "/api/linear/issue".into(), "linear"),
+            ("GET", "/api/ssh/ownership".into(), "ssh"),
+            ("GET", "/api/ui-preferences".into(), "ui-preferences"),
+            ("PATCH", "/api/ui-preferences".into(), "ui-preferences"),
+            ("POST", "/api/webapp/window-ticket".into(), "webapp"),
+            ("GET", "/api/webapp-access/status".into(), "webapp-access"),
+            (
+                "GET",
+                "/api/sessions/search?q=needle".into(),
+                "session search",
+            ),
+            ("GET", "/api/sessions/abc/export".into(), "session export"),
+            ("POST", "/api/sessions/prune".into(), "session prune"),
+            (
+                "GET",
+                "/api/sessions/abc/timeline".into(),
+                "session timeline",
+            ),
+            ("POST", "/api/sessions/import".into(), "session import"),
+            ("GET", "/api/profiles/work/soul".into(), "profiles"),
+            ("PUT", "/api/profiles/work/soul".into(), "profiles"),
+            ("PUT", "/api/profiles/work/description".into(), "profiles"),
+            ("POST", "/api/profiles/work/export".into(), "profiles"),
+            ("POST", "/api/profiles/import".into(), "profiles"),
+            ("PATCH", "/api/profiles/work".into(), "profiles"),
+            ("DELETE", "/api/profiles/work".into(), "profiles"),
+            ("POST", "/api/local-models/download".into(), "local-models"),
+            ("POST", "/api/local-models/server".into(), "local-models"),
+            ("POST", "/api/local-models/activate".into(), "local-models"),
+            ("GET", "/api/local-models/jobs".into(), "local-models"),
+            ("GET", "/api/local-models/status".into(), "local-models"),
+            ("GET", "/api/ops/backup/chunk".into(), "ops backup chunk"),
+            (
+                "GET",
+                "/api/ops/backup/download".into(),
+                "ops backup download",
+            ),
+            ("POST", "/api/ops/import".into(), "ops import"),
+            ("POST", "/api/ops/import-upload".into(), "ops import"),
+            ("POST", "/api/ops/transfer/chunk".into(), "ops transfer"),
+            ("POST", "/api/ops/transfer/restore".into(), "ops transfer"),
+            ("GET", "/api/cron/jobs/job1/runs".into(), "cron job runs"),
+            ("POST", "/api/cron/jobs/job1/cancel".into(), "cron cancel"),
+            ("POST", "/api/cron/fire".into(), "cron fire"),
+            ("GET", "/api/cron/blueprints".into(), "cron blueprints"),
+            (
+                "POST",
+                "/api/cron/blueprints/instantiate".into(),
+                "cron blueprints",
+            ),
+            ("GET", "/api/messaging/relay".into(), "messaging relay"),
+            (
+                "POST",
+                "/api/messaging/relay/telegram/link".into(),
+                "messaging relay",
+            ),
+            (
+                "POST",
+                "/api/messaging/catalog/whatsapp/install".into(),
+                "messaging catalog install",
+            ),
+            (
+                "GET",
+                "/api/gateway-connections/conn1/oauth".into(),
+                "gateway-connections oauth",
+            ),
+            (
+                "POST",
+                "/api/gateway-connections/conn1/oauth/start".into(),
+                "gateway-connections oauth",
+            ),
+            (
+                "POST",
+                "/api/gateway-connections/conn1/ssh".into(),
+                "gateway-connections ssh",
+            ),
+        ];
+        for (method, path, group) in &probes {
+            let req = match *method {
+                "GET" => client.get(format!("{base}{path}")),
+                "POST" => client.post(format!("{base}{path}")).json(&json!({})),
+                "PUT" => client.put(format!("{base}{path}")).json(&json!({})),
+                "PATCH" => client.patch(format!("{base}{path}")).json(&json!({})),
+                "DELETE" => client.delete(format!("{base}{path}")),
+                other => panic!("unsupported probe method {other}"),
+            };
+            let resp = req.send().await.expect("stub probe responds");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::NOT_IMPLEMENTED,
+                "{method} {path}"
+            );
+            let body: Value = resp.json().await.expect("501 json body");
+            assert_eq!(body["error"], "not_implemented", "{method} {path}");
+            assert_eq!(
+                body["detail"],
+                format!("{group} is not available in this build"),
+                "{method} {path}"
+            );
+        }
+
+        // No stub call created or modified anything under home.
+        assert_eq!(snapshot(home), before, "stub barrage mutated the home");
+
+        // Real routes are unaffected by the stub registrations:
+        // static siblings still win over stub captures, the real
+        // local-models list still serves, and unknown API paths
+        // stay JSON 404s.
+        for path in [
+            "/api/status",
+            "/api/profiles",
+            "/api/profiles/active",
+            "/api/sessions",
+            "/api/sessions/stats",
+            "/api/local-models",
+            "/api/cron/jobs",
+            "/api/messaging/platforms",
+            "/api/ops/doctor",
+        ] {
+            let resp = client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .expect("real route responds");
+            assert_ne!(
+                resp.status(),
+                reqwest::StatusCode::NOT_IMPLEMENTED,
+                "real route shadowed by a stub: GET {path}"
+            );
+            assert_ne!(
+                resp.status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "real route lost behind stubs: GET {path}"
+            );
+        }
+        let missing = client
+            .get(format!("{base}/api/does-not-exist"))
+            .send()
+            .await
+            .expect("unknown api responds");
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let missing_json: Value = missing.json().await.expect("404 json body");
+        assert_eq!(missing_json["error"], "not_found");
+
+        // Page routes keep the SPA fallback (never a stub 501):
+        // a client route and the `/webapp/*` page family both
+        // serve the SPA document.
+        for path in ["/sessions", "/webapp/launch", "/webapp/window"] {
+            let resp = client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .expect("page route responds");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "page route must keep SPA serving: GET {path}"
+            );
+            let body = resp.text().await.expect("page body");
+            assert!(
+                body.contains("Hermes Agent - Dashboard"),
+                "SPA shell for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn stub_router_constructs_without_state() {
+        let _router: axum::Router = routes().with_state(test_state(Path::new("/tmp")));
+    }
+}

@@ -24,6 +24,17 @@ fd-lock = "4.0.4"
 hermes-config = { path = "../hermes-config" }
 hermes-contracts = { path = "../hermes-contracts" }
 hermes-cron = { path = "../hermes-cron" }
+# Cron ticker production turn port (wave 10): the extracted
+# turn factory in hermes-agent (transport construction + core
+# registry + deny-prompt gate + one-turn runner). Acyclic:
+# daemon -> agent -> tools/store/security/cron.
+hermes-agent = { path = "../hermes-agent" }
+# Kanban daemon driver + goals/loop watcher (wave 10): the
+# dispatcher/kernel and the goal/loop state machines the
+# unattended drivers tick. Acyclic: daemon -> kanban/goals.
+hermes-kanban = { path = "../hermes-kanban" }
+hermes-llm = { path = "../hermes-llm" }
+hermes-goals = { path = "../hermes-goals" }
 hermes-gateway = { path = "../hermes-gateway" }
 hermes-home = { path = "../hermes-home" }
 base64 = "0.23.1"

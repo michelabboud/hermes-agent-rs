@@ -255,6 +255,7 @@ pub fn dashboard_router(state: HttpState) -> Router {
         .merge(crate::dashboard_api_migrate::routes())
         .merge(crate::dashboard_api_oauth::routes())
         .merge(crate::dashboard_api_targets::routes())
+        .merge(crate::dashboard_api_stubs::routes())
         .fallback(dashboard_spa)
         .with_state(state)
 }
