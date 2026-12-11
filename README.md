@@ -45,6 +45,7 @@ Upstream Hermes Agent remains under its own MIT License (copyright Nous Research
 | Wave 3: gateway and surfaces (platform adapters, tui-gateway, ACP, daemon/dashboard) | Done (`checkpoint/0.5.0`, 888 tests green) |
 | Wave 4: extensions and media (browser, MCP/plugins, LSP, goals/loops, kanban, bots) | Done (`checkpoint/0.6.0`, 1260 tests green) |
 | Wave 5: productize (update pipeline, installer/packaging, live voice, evals, CI) | Done (`checkpoint/0.7.0`, 1532 tests green) |
+| TUI parity: classic startup panel, slash surface, streaming, overlays, queue/steer, compress | Done (`checkpoint/0.19.14`, PTY probe 34/34) |
 
 Known open items are tracked in [unresolved gaps](docs/04-unresolved-gaps.md). Highlights: the YAML engine pick is a
 Wave-0 coordinator decision (serde-saphyr behind an adapter is the plan recommendation), a few crate checks are marked

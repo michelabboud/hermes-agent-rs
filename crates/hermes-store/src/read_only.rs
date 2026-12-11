@@ -363,6 +363,208 @@ mod tests {
     }
 
     #[test]
+    fn compress_middle_soft_deletes_middle_and_recounts() {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("compress-session");
+        let _ = holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        let msg = |role: &str, content: &str| MessageRecord {
+            role: role.to_owned(),
+            content: Some(content.to_owned()),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: 0.0,
+            message_uid: None,
+        };
+        // The carrier row carries tool fields so the rewrite must clear them.
+        let mut carrier = msg("user", "u1");
+        carrier.tool_name = Some("lookup".to_owned());
+        carrier.tool_call_id = Some("call-1".to_owned());
+        carrier.tool_calls = Some(serde_json::json!([{"id": "call-1"}]));
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![
+                    msg("system", "seed"),
+                    carrier,
+                    msg("assistant", "a1"),
+                    msg("user", "u2"),
+                    msg("assistant", "a2"),
+                    msg("user", "u3"),
+                    msg("assistant", "a3"),
+                ],
+            })
+            .expect("append");
+        let dropped = holder
+            .compress_middle(&sid, 2, "SUMMARY")
+            .expect("compress");
+        assert_eq!(dropped, 3, "a1 + u2 + a2");
+        assert_eq!(
+            holder
+                .compress_middle(&sid, 2, "SUMMARY2")
+                .expect("compress again"),
+            0,
+            "shortened history has nothing left to drop"
+        );
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let live = reader.load_messages(&sid).expect("load");
+        let shape: Vec<(&str, Option<&str>)> = live
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_deref()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("system", Some("seed")),
+                ("user", Some("SUMMARY")),
+                ("user", Some("u3")),
+                ("assistant", Some("a3")),
+            ],
+            "system + carrier summary + last 2"
+        );
+        assert_eq!(live[1].tool_name, None, "carrier tool_name cleared");
+        assert_eq!(live[1].tool_call_id, None, "carrier tool_call_id cleared");
+        assert_eq!(live[1].tool_calls, None, "carrier tool_calls cleared");
+        let summary = reader.list_sessions().expect("list");
+        let row = summary
+            .iter()
+            .find(|s| s.id == "compress-session")
+            .expect("summary row");
+        assert_eq!(row.messages, 4, "recounted after compress");
+        let (inactive, msg_count, tool_count): (i64, i64, i64) = reader
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT \
+                       (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 0), \
+                       (SELECT COALESCE(message_count, 0) FROM sessions WHERE id = ?1), \
+                       (SELECT COALESCE(tool_call_count, 0) FROM sessions WHERE id = ?1)",
+                    rusqlite::params!["compress-session"],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .expect("raw counts");
+        assert_eq!(
+            (inactive, msg_count, tool_count),
+            (3, 4, 0),
+            "3 rows deactivated, session counts recounted"
+        );
+    }
+
+    #[test]
+    fn compress_middle_rewrites_carrier_deactivates_middle_and_recounts() {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("compress-session");
+        let _ = holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        let msg = |role: &str, content: &str| MessageRecord {
+            role: role.to_owned(),
+            content: Some(content.to_owned()),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: 0.0,
+            message_uid: None,
+        };
+        // The carrier (first user row) carries tool fields so the
+        // rewrite-to-summary must clear them.
+        let mut carrier = msg("user", "first");
+        carrier.tool_name = Some("read_file".to_owned());
+        carrier.tool_calls = Some(serde_json::json!([{"id": "call-1"}]));
+        carrier.tool_call_id = Some("call-1".to_owned());
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![
+                    msg("system", "seed"),
+                    carrier,
+                    msg("assistant", "reply1"),
+                    msg("user", "second"),
+                    msg("assistant", "reply2"),
+                    msg("user", "third"),
+                    msg("assistant", "reply3"),
+                ],
+            })
+            .expect("append");
+        let dropped = holder
+            .compress_middle(&sid, 2, "SUMMARY")
+            .expect("compress");
+        assert_eq!(dropped, 3, "reply1 + second + reply2 deactivated");
+        // Second call: live len 4 <= keep_last 2 + carrier 1 + 1.
+        assert_eq!(holder.compress_middle(&sid, 2, "AGAIN").expect("again"), 0);
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let live = reader.load_messages(&sid).expect("load");
+        let shape: Vec<(&str, Option<&str>)> = live
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_deref()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("system", Some("seed")),
+                ("user", Some("SUMMARY")),
+                ("user", Some("third")),
+                ("assistant", Some("reply3")),
+            ]
+        );
+        assert_eq!(live[1].tool_name, None);
+        assert_eq!(live[1].tool_calls, None);
+        assert_eq!(live[1].tool_call_id, None);
+        let inactive: i64 = reader
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 0",
+                    rusqlite::params!["compress-session"],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("count inactive");
+        assert_eq!(inactive, 3);
+        let summary = reader.list_sessions().expect("list");
+        let row = summary
+            .iter()
+            .find(|s| s.id == "compress-session")
+            .expect("summary row");
+        assert_eq!(row.messages, 4, "recounted after compress");
+        let tool_calls: i64 = reader
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COALESCE(tool_call_count, 0) FROM sessions WHERE id = ?1",
+                    rusqlite::params!["compress-session"],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("tool count");
+        assert_eq!(tool_calls, 0, "recounted after compress");
+    }
+
+    #[test]
     fn missing_file_is_not_found_not_created() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let missing = dir.path().join("nope.db");

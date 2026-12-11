@@ -102,7 +102,7 @@ fn invalid_input(message: impl Into<String>) -> StoreError {
 
 /// Encode contract content for the `content` column (Python
 /// `_encode_content`, string branch).
-fn encode_content(content: &Option<String>) -> Option<String> {
+pub(crate) fn encode_content(content: &Option<String>) -> Option<String> {
     content.as_ref().map(|text| {
         if text.starts_with(CONTENT_JSON_PREFIX) {
             format!(

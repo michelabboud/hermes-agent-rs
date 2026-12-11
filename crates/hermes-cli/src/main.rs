@@ -746,7 +746,14 @@ async fn seed_system_once(
         })
         .await
         .map_err(|e| e.to_string())?;
+    // SOUL.md is the profile's identity text (written by
+    // `/personality`); capped so a huge file cannot flood the
+    // prompt. Missing file leaves the default identity fallback.
+    let identity: String = std::fs::read_to_string(ctx.profile_home.join("SOUL.md"))
+        .map(|text| text.trim().chars().take(4000).collect())
+        .unwrap_or_default();
     let facts = PromptFacts {
+        identity,
         version: REPO_VERSION.trim().to_owned(),
         home_display: ctx.profile_home.display().to_string(),
         profile_name: ctx.profile_name.clone(),

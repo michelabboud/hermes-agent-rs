@@ -383,6 +383,94 @@ impl StoreHolder {
         })
     }
 
+    /// Compress the middle of one session (the TUI `/compress` verb):
+    /// rewrite the first non-system live row into a `user` carrier
+    /// holding `summary` and soft-delete the live rows between the
+    /// carrier and the last `keep_last` live rows, then recount the
+    /// session. Returns how many rows were deactivated (0 when the
+    /// live window has nothing droppable or no non-system row; the
+    /// carrier is untouched then). The session row stays appendable.
+    pub fn compress_middle(
+        &self,
+        session_id: &SessionId,
+        keep_last: usize,
+        summary: &str,
+    ) -> StoreResult<usize> {
+        if summary.trim().is_empty() {
+            return Err(StoreError::Contracts(ContractsError::InvalidInput(
+                "compress_middle: summary must not be empty".to_owned(),
+            )));
+        }
+        if keep_last == 0 {
+            return Err(StoreError::Contracts(ContractsError::InvalidInput(
+                "compress_middle: keep_last must be at least 1".to_owned(),
+            )));
+        }
+        let id = session_id.as_str().to_owned();
+        let summary = crate::repo::encode_content(&Some(summary.to_owned()))
+            .expect("encode_content of Some is Some");
+        self.run_write::<usize>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+            let active: Vec<(i64, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, role FROM messages \
+                     WHERE session_id = ?1 AND active = 1 ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map([&id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                out
+            };
+            let Some(carrier_idx) = active.iter().position(|(_, role)| role != "system") else {
+                return Ok(0);
+            };
+            if active.len()
+                <= keep_last
+                    .saturating_add(carrier_idx)
+                    .saturating_add(1)
+            {
+                return Ok(0);
+            }
+            let mut tail_start = active.len().saturating_sub(keep_last);
+            // Keep the tail tool-call aligned: never open on orphan
+            // `tool` rows whose assistant row was dropped.
+            while tail_start > carrier_idx + 1 && active[tail_start].1 == "tool" {
+                tail_start -= 1;
+            }
+            if tail_start <= carrier_idx + 1 {
+                return Ok(0);
+            }
+            let carrier_id = active[carrier_idx].0;
+            let tail_id = active[tail_start].0;
+            conn.execute(
+                "UPDATE messages SET role = 'user', content = ?1, tool_name = NULL, \
+                 tool_calls = NULL, tool_call_id = NULL, api_content = NULL, \
+                 _compressed_summary = 1 WHERE id = ?2",
+                rusqlite::params![summary, carrier_id],
+            )?;
+            let dropped = conn.execute(
+                "UPDATE messages SET active = 0 \
+                 WHERE session_id = ?1 AND id > ?2 AND id < ?3 AND active = 1",
+                rusqlite::params![id, carrier_id, tail_id],
+            )?;
+            let (message_count, tool_count): (i64, i64) = conn.query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND role = 'tool')",
+                rusqlite::params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            conn.execute(
+                "UPDATE sessions SET message_count = ?1, tool_call_count = ?2 WHERE id = ?3",
+                rusqlite::params![message_count, tool_count, id],
+            )?;
+            Ok(dropped)
+        })
+    }
+
     /// Current `schema_version` row value.
     pub fn schema_version(&self) -> StoreResult<i64> {
         self.with_connection(|conn| {

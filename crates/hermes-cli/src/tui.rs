@@ -22,6 +22,7 @@
 //! `System:`/`Plain:` lines (plus the banner sentinel) into
 //! styled, wrapped rows.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
@@ -284,6 +285,13 @@ pub struct App {
     verbose: bool,
     /// `/timestamps`: `[HH:MM]` prefixes on new transcript rows.
     show_timestamps: bool,
+    /// Drafts submitted with Enter while a turn runs, drained one
+    /// per turn completion by the runner (`/queue` lists them).
+    queue: VecDeque<String>,
+    /// `/details`: live pending tool rows show their args tail.
+    show_tool_args: bool,
+    /// `/statusbar`: the bottom status bar renders.
+    show_statusbar: bool,
 }
 
 /// One live turn row: streamed assistant text, or a tool call.
@@ -325,6 +333,9 @@ impl App {
             overlay: None,
             verbose: false,
             show_timestamps: false,
+            queue: VecDeque::new(),
+            show_tool_args: true,
+            show_statusbar: true,
         }
     }
 
@@ -498,6 +509,78 @@ impl App {
         }
         self.live_rows.clear();
         self.clamp_scroll();
+    }
+
+    /// Begin one user turn in the UI: record the prompt, push the
+    /// `You:` row, and enter the busy state. Callers guarantee the
+    /// previous turn has finished (idle Enter, queue drain, retry,
+    /// steer resubmit all funnel through here).
+    pub fn begin_turn(&mut self, text: &str) {
+        self.last_user_text = text.to_owned();
+        let stamped = self.stamp(text);
+        self.transcript.push(format!("You: {stamped}"));
+        self.busy = true;
+        self.busy_since = Some(Instant::now());
+        self.scroll_offset = 0;
+        self.prompt_count += 1;
+    }
+
+    /// Number of drafts waiting in the submit queue.
+    pub fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Pop the oldest queued draft (the runner drains one per
+    /// completed turn).
+    pub fn dequeue_queued(&mut self) -> Option<String> {
+        self.queue.pop_front()
+    }
+
+    /// Drop every queued draft; returns how many were removed.
+    pub fn clear_queue(&mut self) -> usize {
+        let removed = self.queue.len();
+        self.queue.clear();
+        removed
+    }
+
+    /// `/queue` listing lines (numbered, FIFO order).
+    pub fn queue_lines(&self) -> Vec<String> {
+        if self.queue.is_empty() {
+            return vec!["Queue is empty.".to_owned()];
+        }
+        let mut lines = vec![format!("Queued ({}):", self.queue.len())];
+        for (index, text) in self.queue.iter().enumerate() {
+            lines.push(format!("{}. {text}", index + 1));
+        }
+        lines
+    }
+
+    /// Trim the transcript back `n` exchanges: truncate at the
+    /// nth-from-last `You:` row (stamped rows included), clearing
+    /// live rows. Returns how many exchanges were actually trimmed
+    /// (0 when the transcript holds no `You:` row).
+    pub fn trim_exchanges_back(&mut self, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let you_rows: Vec<usize> = self
+            .transcript
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with("You:"))
+            .map(|(index, _)| index)
+            .collect();
+        if you_rows.is_empty() {
+            self.live_rows.clear();
+            self.clamp_scroll();
+            return 0;
+        }
+        let trimmed = n.min(you_rows.len());
+        let pos = you_rows[you_rows.len() - trimmed];
+        self.transcript.truncate(pos);
+        self.live_rows.clear();
+        self.clamp_scroll();
+        trimmed
     }
 
     /// Append a finished assistant reply and mark the turn done.
@@ -692,13 +775,34 @@ impl App {
             }
             KeyCode::Enter => {
                 if self.busy {
-                    // Only `/stop` submits mid-turn (interrupt); other
-                    // drafts wait for the turn to finish.
+                    // `/stop` submits mid-turn (interrupt, unchanged);
+                    // turnless local commands that must act now
+                    // (`/steer`, `/queue`, `/busy`, `/details`,
+                    // `/statusbar`, `/copy`) also pass through to the
+                    // runner without becoming turns. Every other
+                    // draft queues FIFO and drains after this turn.
                     if self.input.trim() == "/stop" {
                         self.input.clear();
                         self.cursor = 0;
                         return Action::Submit("/stop".to_owned());
                     }
+                    if self.input.trim().is_empty() {
+                        return Action::None;
+                    }
+                    let draft = self.input.clone();
+                    let first = draft.split_whitespace().next().unwrap_or("");
+                    let slash_name = first.trim_start_matches('/').to_lowercase();
+                    let passthrough = draft.trim_start().starts_with('/')
+                        && matches!(
+                            slash_name.as_str(),
+                            "steer" | "queue" | "busy" | "details" | "statusbar" | "copy"
+                        );
+                    self.input.clear();
+                    self.cursor = 0;
+                    if passthrough {
+                        return Action::Submit(draft);
+                    }
+                    self.queue.push_back(draft);
                     return Action::None;
                 }
                 if self.input.trim().is_empty() {
@@ -712,13 +816,7 @@ impl App {
                     // they never become model turns and never set busy.
                     return Action::Submit(text);
                 }
-                self.last_user_text = text.clone();
-                let stamped = self.stamp(&text);
-                self.transcript.push(format!("You: {stamped}"));
-                self.busy = true;
-                self.busy_since = Some(Instant::now());
-                self.scroll_offset = 0;
-                self.prompt_count += 1;
+                self.begin_turn(&text);
                 Action::Submit(text)
             }
             KeyCode::Backspace => {
@@ -1929,7 +2027,11 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                             None => (
                                 "⚡ ",
                                 Style::default().fg(ACCENT),
-                                format!(" {args}"),
+                                if app.show_tool_args {
+                                    format!(" {args}")
+                                } else {
+                                    String::new()
+                                },
                                 Style::default().fg(MUTED),
                             ),
                             Some((false, preview)) => (
@@ -2120,15 +2222,18 @@ fn draw_overlay(frame: &mut ratatui::Frame, overlay: &Overlay) {
 fn render(app: &App, frame: &mut ratatui::Frame) {
     // Classic zone order (screenshot): transcript (flex), rule,
     // composer input row, rule, status bar.
+    let mut zone_constraints = vec![
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ];
+    if app.show_statusbar {
+        zone_constraints.push(Constraint::Length(1));
+        zone_constraints.push(Constraint::Length(1));
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
+        .constraints(zone_constraints)
         .split(frame.area());
 
     // Transcript: flush-left flex area, bottom-pinned by rows.
@@ -2149,11 +2254,13 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         Style::default().fg(BORDER),
     ));
     frame.render_widget(Paragraph::new(rule.clone()), chunks[1]);
-    frame.render_widget(Paragraph::new(rule), chunks[3]);
-    frame.render_widget(
-        Paragraph::new(status_line(app, chunks[4].width as usize)),
-        chunks[4],
-    );
+    if app.show_statusbar {
+        frame.render_widget(Paragraph::new(rule), chunks[3]);
+        frame.render_widget(
+            Paragraph::new(status_line(app, chunks[4].width as usize)),
+            chunks[4],
+        );
+    }
 
     // Composer: borderless single row, flush left. Prompt glyph
     // ❯ in prompt color (profile-prefixed when non-default; $ in
@@ -2184,8 +2291,14 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     let mut spans = vec![Span::styled(prompt_display, prompt_style)];
     let mut cursor_x = composer_inner.x + prompt_width;
     if app.input().is_empty() {
+        let queued_placeholder;
         let placeholder = if app.is_busy() && has_turns(app) {
-            BUSY_PLACEHOLDER
+            if app.queue_len() == 0 {
+                BUSY_PLACEHOLDER
+            } else {
+                queued_placeholder = format!("{BUSY_PLACEHOLDER} · {} queued", app.queue_len());
+                &queued_placeholder
+            }
         } else {
             app.placeholder()
         };
@@ -2270,6 +2383,115 @@ enum SlashOutcome {
     Update,
     /// Cancel the running turn (`/stop`).
     Interrupt,
+    /// Steer the running turn (or prompt when idle) (`/steer`).
+    Steer(String),
+    /// Copy this text to the clipboard via OSC 52 (`/copy`).
+    Copy(String),
+    /// Compress the stored middle history (`/compress`).
+    Compress,
+}
+
+/// A `/steer` captured mid-turn: the turn is cancelled and its
+/// exchange is undone/resubmitted combined once the cancelled
+/// result arrives.
+struct PendingSteer {
+    original: String,
+    instruction: String,
+}
+
+/// How one dispatched slash line ended in the runner.
+enum SlashDispatch {
+    Quit,
+    TurnStarted,
+    Turnless,
+}
+
+/// Standard-alphabet base64 with padding (RFC 4648), hand-written
+/// so `/copy` needs no new dependency.
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let second = *chunk.get(1).unwrap_or(&0);
+        let third = *chunk.get(2).unwrap_or(&0);
+        let triple = ((chunk[0] as u32) << 16) | ((second as u32) << 8) | third as u32;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Last assistant block in the transcript: first line strips the
+/// `Assistant: ` prefix, continuations stay raw, and the block
+/// stops at the next `You:`/`Error:`/`System:` row or banner.
+fn last_assistant_block(transcript: &[String]) -> Option<String> {
+    let start = transcript
+        .iter()
+        .rposition(|line| line.starts_with("Assistant:"))?;
+    let first = &transcript[start];
+    let head = first
+        .strip_prefix("Assistant: ")
+        .or_else(|| first.strip_prefix("Assistant:"))
+        .unwrap_or(first.as_str());
+    let mut lines = vec![head.to_owned()];
+    for line in &transcript[start + 1..] {
+        if line.starts_with("You:")
+            || line.starts_with("Error:")
+            || line.starts_with("System:")
+            || line == BANNER_LINE
+        {
+            break;
+        }
+        lines.push(line.clone());
+    }
+    let text = lines.join("\n");
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Clip text to `max` chars with an ellipsis tail.
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let head: String = text.chars().take(max).collect();
+        format!("{}…", head.trim_end())
+    }
+}
+
+/// Resolve a captured steer into its resubmit text: undo the
+/// in-flight exchange in the store, trim its UI rows, and combine
+/// the original prompt with the steering instruction.
+fn resolve_steer(
+    app: &mut App,
+    ctx: &ChatContext,
+    session_override: &Option<String>,
+    steer: PendingSteer,
+) -> String {
+    let effective = session_override
+        .clone()
+        .unwrap_or_else(|| ctx.session_id.clone());
+    let _ = ctx
+        .store
+        .undo_last_exchange(&hermes_contracts::SessionId::new(effective));
+    if steer.original.trim().is_empty() {
+        steer.instruction
+    } else {
+        app.trim_last_exchange(&steer.original);
+        format!(
+            "{}\n\nSteering instruction: {}",
+            steer.original, steer.instruction
+        )
+    }
 }
 
 /// Fresh session id for `/new` (time-derived, no registry needed).
@@ -2539,6 +2761,21 @@ fn handle_tui_command(
                 "/retry — resend the last prompt".to_owned(),
                 "/undo — remove the last exchange".to_owned(),
                 "/stop — interrupt the running turn".to_owned(),
+                "/queue [clear] — list or clear queued prompts".to_owned(),
+                "/steer <instruction> — steer the running turn (sends as a prompt when idle)"
+                    .to_owned(),
+                "/copy — copy the last reply to the clipboard".to_owned(),
+                "/compress — summarize older stored messages".to_owned(),
+                "/setup — profile setup checklist".to_owned(),
+                "/agents — delegated (child) sessions".to_owned(),
+                "/busy — running-turn state".to_owned(),
+                "/details — toggle live tool-call arguments".to_owned(),
+                "/statusbar — toggle the status bar".to_owned(),
+                "/memory — MEMORY.md and USER.md previews".to_owned(),
+                "/branch — git branch and dirty count".to_owned(),
+                "/rollback [n] — undo the last n exchanges".to_owned(),
+                "/replay — re-append stored messages to the transcript".to_owned(),
+                "/prompt — show the stored system prompt".to_owned(),
                 "/verbose — toggle reasoning rows".to_owned(),
                 "/timestamps — toggle [HH:MM] row prefixes".to_owned(),
                 "/usage — session messages and context estimate".to_owned(),
@@ -2953,6 +3190,426 @@ fn handle_tui_command(
             }
             app.push_system(&["Nothing is running.".to_owned()]);
         }
+        "queue" => {
+            if arg.is_empty() {
+                app.push_system(&app.queue_lines());
+            } else if arg.eq_ignore_ascii_case("clear") {
+                let removed = app.clear_queue();
+                app.push_system(&[format!("Cleared {removed} queued prompt(s).")]);
+            } else {
+                app.push_system(&["Usage: /queue [clear]".to_owned()]);
+            }
+        }
+        "steer" => {
+            if arg.is_empty() {
+                app.push_system(&["Usage: /steer <instruction>".to_owned()]);
+            } else {
+                return SlashOutcome::Steer(arg.to_owned());
+            }
+        }
+        "copy" => match last_assistant_block(app.transcript()) {
+            Some(text) => return SlashOutcome::Copy(text),
+            None => app.push_system(&["Nothing to copy yet.".to_owned()]),
+        },
+        "compress" => {
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else {
+                return SlashOutcome::Compress;
+            }
+        }
+        "setup" => {
+            let home = &ctx.profile_home;
+            let config_path = home.join("config.yaml");
+            let db_path = home.join("state.db");
+            let key_names: Vec<&str> = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"]
+                .into_iter()
+                .filter(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+                .collect();
+            let key_state = if key_names.is_empty() {
+                "not configured".to_owned()
+            } else {
+                format!("configured ({})", key_names.join(", "))
+            };
+            let window = match app.context_length {
+                Some(n) => format_context_length(n),
+                None => "unknown".to_owned(),
+            };
+            let skills_total: usize = app
+                .skills_by_category
+                .iter()
+                .map(|(_, skills)| skills.len())
+                .sum();
+            let tools_total: usize = app
+                .tools_by_toolset
+                .iter()
+                .map(|(_, tools)| tools.len())
+                .sum();
+            let present = |path: &std::path::Path| {
+                if path.exists() { "present" } else { "missing" }
+            };
+            let mut lines = vec![
+                "Setup checklist:".to_owned(),
+                format!(
+                    "Profile {}: {} ([{}])",
+                    ctx.profile_name,
+                    home.display(),
+                    present(home)
+                ),
+                format!(
+                    "Config {}: [{}]",
+                    config_path.display(),
+                    present(&config_path)
+                ),
+                format!("Model: {effective_model} (context {window})"),
+                format!("API key: {key_state}"),
+                format!("Skills: {skills_total} installed across roots"),
+                format!("Tools: {tools_total} registered"),
+                format!("State DB {}: [{}]", db_path.display(), present(&db_path)),
+            ];
+            if !config_path.exists() {
+                lines.push(format!(
+                    "Next: create {} (model/provider settings), then restart.",
+                    config_path.display()
+                ));
+            }
+            if key_names.is_empty() {
+                lines.push(format!(
+                    "Next: set OPENAI_API_KEY in {} or your shell environment.",
+                    home.join(".env").display()
+                ));
+            }
+            if !db_path.exists() {
+                lines.push("Next: send any chat message to create the state database.".to_owned());
+            }
+            lines.push("Next: /config for details, /model to switch models.".to_owned());
+            app.push_system(&lines);
+        }
+        "agents" => {
+            match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+                Ok(store) => {
+                    let queried = store.with_connection(|conn| {
+                        let mut stmt = conn.prepare(
+                            "SELECT id, COALESCE(parent_session_id, ''), \
+                             COALESCE(source, ''), COALESCE(message_count, 0), \
+                             COALESCE(model, ''), COALESCE(title, ''), \
+                             COALESCE(started_at, 0) \
+                             FROM sessions \
+                             WHERE parent_session_id IS NOT NULL \
+                             AND parent_session_id <> '' \
+                             ORDER BY started_at DESC LIMIT 10",
+                        )?;
+                        let rows = stmt.query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, i64>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, String>(5)?,
+                                row.get::<_, i64>(6)?,
+                            ))
+                        })?;
+                        let mut out = Vec::new();
+                        for row in rows {
+                            out.push(row?);
+                        }
+                        Ok(out)
+                    });
+                    match queried {
+                        Ok(agents) if agents.is_empty() => {
+                            app.push_system(&["No delegated agents.".to_owned()]);
+                        }
+                        Ok(agents) => {
+                            let mut lines = vec!["Delegated agents:".to_owned()];
+                            for (id, parent, source, messages, model, title, _started) in agents {
+                                let current = if id == effective_session {
+                                    " <- current"
+                                } else {
+                                    ""
+                                };
+                                lines.push(format!(
+                                    "{id} — parent {parent} [{source}] {messages} msgs \
+                                     model={model} title={title}{current}"
+                                ));
+                            }
+                            app.push_system(&lines);
+                        }
+                        Err(e) => app.push_system(&[format!("Cannot list agents: {e}")]),
+                    }
+                }
+                Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+            }
+        }
+        "busy" => {
+            if app.is_busy() {
+                app.push_system(&[format!(
+                    "Busy: turn running ({} elapsed, {} queued).",
+                    fmt_duration(app.busy_elapsed().unwrap_or_default()),
+                    app.queue_len()
+                )]);
+            } else {
+                app.push_system(&[format!(
+                    "Idle: no turn running ({} queued).",
+                    app.queue_len()
+                )]);
+            }
+        }
+        "details" => {
+            app.show_tool_args = !app.show_tool_args;
+            app.push_system(&[format!(
+                "Tool args {}.",
+                if app.show_tool_args {
+                    "shown"
+                } else {
+                    "hidden"
+                }
+            )]);
+        }
+        "statusbar" => {
+            app.show_statusbar = !app.show_statusbar;
+            app.push_system(&[format!(
+                "Status bar {}.",
+                if app.show_statusbar { "on" } else { "off" }
+            )]);
+        }
+        "memory" => {
+            let mut lines: Vec<String> = Vec::new();
+            for file in ["MEMORY.md", "USER.md"] {
+                let path = ctx.profile_home.join("memories").join(file);
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        lines.push(format!("{}:", path.display()));
+                        let body: Vec<String> = text.lines().take(8).map(str::to_owned).collect();
+                        if body.is_empty() {
+                            lines.push("(empty)".to_owned());
+                        } else {
+                            lines.extend(body);
+                        }
+                    }
+                    Err(_) => lines.push(format!("(no {file} yet — {})", path.display())),
+                }
+            }
+            app.push_system(&lines);
+        }
+        "branch" => {
+            let output = std::process::Command::new("git")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output();
+            match output {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    app.push_system(&["git not found on PATH.".to_owned()]);
+                }
+                Err(e) => {
+                    app.push_system(&[format!("Cannot run git: {e}")]);
+                }
+                Ok(out) if !out.status.success() => {
+                    app.push_system(&[format!("Not a git repository (cwd {}).", cwd_label())]);
+                }
+                Ok(out) => {
+                    let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    let short = std::process::Command::new("git")
+                        .args(["rev-parse", "--short", "HEAD"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                        .unwrap_or_default();
+                    let dirty = std::process::Command::new("git")
+                        .args(["status", "--porcelain"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .filter(|line| !line.is_empty())
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    let head = if branch == "HEAD" {
+                        format!("Detached HEAD: {short}")
+                    } else if short.is_empty() {
+                        format!("Branch: {branch}")
+                    } else {
+                        format!("Branch: {branch} ({short})")
+                    };
+                    let tree = if dirty == 0 {
+                        "Working tree: clean.".to_owned()
+                    } else {
+                        format!("Working tree: dirty ({dirty} changes).")
+                    };
+                    app.push_system(&[head, tree]);
+                }
+            }
+        }
+        "rollback" => {
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else {
+                let parsed = arg.split_whitespace().next().map(str::parse::<usize>);
+                match parsed {
+                    Some(Err(_)) => {
+                        app.push_system(&["Usage: /rollback [n]".to_owned()]);
+                    }
+                    Some(Ok(0)) => {
+                        app.push_system(&["Usage: /rollback [n]".to_owned()]);
+                    }
+                    _ => {
+                        let count = parsed.and_then(Result::ok).unwrap_or(1).clamp(1, 10);
+                        let sid = hermes_contracts::SessionId::new(effective_session.clone());
+                        let mut removed_total = 0usize;
+                        let mut exchanges = 0usize;
+                        let mut failure: Option<String> = None;
+                        for _ in 0..count {
+                            match ctx.store.undo_last_exchange(&sid) {
+                                Ok(0) => break,
+                                Ok(removed) => {
+                                    removed_total += removed;
+                                    exchanges += 1;
+                                }
+                                Err(e) => {
+                                    failure = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        if exchanges > 0 {
+                            app.trim_exchanges_back(exchanges);
+                        }
+                        match failure {
+                            Some(e) => {
+                                app.push_system(&[format!("Cannot rollback: {e}")]);
+                            }
+                            None if exchanges == 0 => {
+                                app.push_system(&["Nothing to roll back.".to_owned()]);
+                            }
+                            None => {
+                                app.push_system(&[format!(
+                                    "Rolled back {exchanges} exchange(s) \
+                                     ({removed_total} rows)."
+                                )]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "replay" => {
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else {
+                match hermes_store::ReadOnlyStore::open_read_only(
+                    &ctx.profile_home.join("state.db"),
+                ) {
+                    Ok(store) => match store
+                        .load_messages(&hermes_contracts::SessionId::new(effective_session.clone()))
+                    {
+                        Ok(messages) if messages.is_empty() => {
+                            app.push_system(&["No messages to replay.".to_owned()]);
+                        }
+                        Ok(messages) => {
+                            app.push_system(&[format!(
+                                "— replay: {effective_session} ({} messages) —",
+                                messages.len()
+                            )]);
+                            for message in &messages {
+                                let content = message.content.as_deref().unwrap_or("");
+                                match message.role.as_str() {
+                                    "system" => {}
+                                    "user" => {
+                                        let mut lines = content.lines();
+                                        match lines.next() {
+                                            Some(first) => {
+                                                let stamped = app.stamp(first);
+                                                app.append_line(format!("You: {stamped}"));
+                                            }
+                                            None => app.append_line("You:".to_owned()),
+                                        }
+                                        for line in lines {
+                                            app.append_line(line);
+                                        }
+                                    }
+                                    "assistant" => {
+                                        if content.is_empty()
+                                            && message
+                                                .tool_calls
+                                                .as_ref()
+                                                .and_then(serde_json::Value::as_array)
+                                                .is_some_and(|calls| !calls.is_empty())
+                                        {
+                                            app.append_line("Assistant: (tool call)".to_owned());
+                                        } else {
+                                            let mut lines = content.lines();
+                                            match lines.next() {
+                                                Some(first) => {
+                                                    let stamped = app.stamp(first);
+                                                    app.append_line(format!(
+                                                        "Assistant: {stamped}"
+                                                    ));
+                                                }
+                                                None => app.append_line("Assistant:".to_owned()),
+                                            }
+                                            for line in lines {
+                                                app.append_line(line);
+                                            }
+                                        }
+                                    }
+                                    "tool" => {
+                                        let name = message.tool_name.as_deref().unwrap_or("tool");
+                                        app.append_line(format!("System: {name}: {content}"));
+                                    }
+                                    other => {
+                                        app.append_line(format!("System: {other}: {content}"));
+                                    }
+                                }
+                            }
+                            app.scroll_offset = 0;
+                        }
+                        Err(e) => app.push_system(&[format!("Cannot load history: {e}")]),
+                    },
+                    Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+                }
+            }
+        }
+        "prompt" => {
+            match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+                Ok(store) => match store
+                    .load_messages(&hermes_contracts::SessionId::new(effective_session.clone()))
+                {
+                    Ok(messages) => match messages.iter().find(|m| m.role == "system") {
+                        Some(system) => {
+                            let content = system.content.as_deref().unwrap_or("");
+                            let total_chars = content.chars().count();
+                            let total_lines = content.lines().count();
+                            let mut lines = vec![format!("System prompt ({total_chars} chars):")];
+                            lines.extend(content.lines().take(30).map(str::to_owned));
+                            if total_lines > 30 {
+                                lines.push(format!(
+                                    "… ({} more lines; {total_chars} chars total)",
+                                    total_lines - 30
+                                ));
+                            }
+                            app.push_system(&lines);
+                        }
+                        None => app.push_system(&[
+                            "No system prompt recorded for this session.".to_owned()
+                        ]),
+                    },
+                    Err(e) => app.push_system(&[format!("Cannot load history: {e}")]),
+                },
+                Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+            }
+        }
         "verbose" => {
             app.verbose = !app.verbose;
             app.push_system(&[format!(
@@ -3127,6 +3784,254 @@ fn scan_skills(roots: &[std::path::PathBuf]) -> Vec<(String, Vec<String>)> {
         .into_iter()
         .map(|(category, skills)| (category, skills.into_iter().collect()))
         .collect()
+}
+
+/// Dispatch one slash line through [`handle_tui_command`] and act
+/// on its outcome in the runner (shared by the key-submit arm and
+/// the queue drain at loop top).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_slash<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    app: &mut App,
+    ctx: &ChatContext,
+    text: &str,
+    session_override: &mut Option<String>,
+    model_override: &mut Option<String>,
+    turn_tx: &mpsc::Sender<Result<(String, Option<usize>), String>>,
+    live_tx: &mpsc::Sender<LiveEvent>,
+    notice_tx: &mpsc::Sender<String>,
+    current_cancel: &mut Option<hermes_agent::CancellationToken>,
+    pending_steer: &mut Option<PendingSteer>,
+    needs_clear: &mut bool,
+) -> SlashDispatch {
+    match handle_tui_command(app, ctx, text, session_override, model_override) {
+        SlashOutcome::Quit => SlashDispatch::Quit,
+        SlashOutcome::Handled => SlashDispatch::Turnless,
+        SlashOutcome::Retry(retry_text) => {
+            // Python retry: undo the last exchange (store + UI), resend.
+            let effective = session_override
+                .clone()
+                .unwrap_or_else(|| ctx.session_id.clone());
+            let _ = ctx
+                .store
+                .undo_last_exchange(&hermes_contracts::SessionId::new(effective));
+            app.trim_last_exchange(&retry_text);
+            app.begin_turn(&retry_text);
+            *current_cancel = Some(spawn_turn(
+                turn_tx,
+                live_tx,
+                ctx,
+                session_override,
+                model_override,
+                &retry_text,
+            ));
+            SlashDispatch::TurnStarted
+        }
+        SlashOutcome::Redraw => {
+            *needs_clear = true;
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::Connect(id) => {
+            let tx = notice_tx.clone();
+            let home = ctx.profile_home.clone();
+            let profile = ctx.profile_name.clone();
+            tokio::spawn(async move {
+                run_device_login(home, profile, id, tx).await;
+            });
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::Update => {
+            let tx = notice_tx.clone();
+            let profile = ctx.profile_name.clone();
+            tokio::spawn(async move {
+                run_update_task(tx, profile).await;
+            });
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::Interrupt => {
+            *pending_steer = None;
+            if let Some(token) = current_cancel.take() {
+                token.cancel();
+            }
+            app.push_system(&["[turn interrupted]".to_owned()]);
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::Steer(instruction) => {
+            if app.is_busy() {
+                match pending_steer.as_mut() {
+                    Some(pending) => {
+                        pending.instruction = format!("{}\n\n{}", pending.instruction, instruction);
+                    }
+                    None => {
+                        *pending_steer = Some(PendingSteer {
+                            original: app.last_user_text.clone(),
+                            instruction,
+                        });
+                        if let Some(token) = current_cancel.take() {
+                            token.cancel();
+                        }
+                        app.push_system(&["[steering]".to_owned()]);
+                    }
+                }
+                SlashDispatch::Turnless
+            } else {
+                app.begin_turn(&instruction);
+                *current_cancel = Some(spawn_turn(
+                    turn_tx,
+                    live_tx,
+                    ctx,
+                    session_override,
+                    model_override,
+                    &instruction,
+                ));
+                SlashDispatch::TurnStarted
+            }
+        }
+        SlashOutcome::Copy(text) => {
+            let sequence = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+            let written = terminal
+                .backend_mut()
+                .write_all(sequence.as_bytes())
+                .and_then(|()| terminal.backend_mut().flush());
+            match written {
+                Ok(()) => app.push_system(&[format!(
+                    "Copied {} chars to clipboard.",
+                    text.chars().count()
+                )]),
+                Err(e) => {
+                    app.push_system(&[format!("Cannot copy to clipboard: {e}")]);
+                }
+            }
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::Compress => {
+            let tx = notice_tx.clone();
+            let mut task_ctx = clone_context(ctx);
+            task_ctx.session_id = session_override
+                .clone()
+                .unwrap_or_else(|| ctx.session_id.clone());
+            if let Some(model) = model_override {
+                task_ctx.model = model.clone();
+            }
+            tokio::spawn(async move {
+                run_compress_task(task_ctx, tx).await;
+            });
+            SlashDispatch::Turnless
+        }
+    }
+}
+
+/// Trailing live rows kept verbatim by `/compress`.
+const COMPRESS_KEEP_LAST: usize = 6;
+
+/// `/compress`: summarize the stored middle history (`messages[1..
+/// len-6]`, clipped) with the effective model and persist it via
+/// `StoreHolder::compress_middle`. Every failure path sends one
+/// notice and leaves the stored history unchanged.
+async fn run_compress_task(ctx: ChatContext, tx: mpsc::Sender<String>) {
+    let session_id = hermes_contracts::SessionId::new(ctx.session_id.clone());
+    let reader =
+        match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+            Ok(reader) => reader,
+            Err(e) => {
+                let _ = tx
+                    .send(format!("Compression failed: cannot read session: {e}"))
+                    .await;
+                return;
+            }
+        };
+    let messages = match reader.load_messages(&session_id) {
+        Ok(messages) => messages,
+        Err(e) => {
+            let _ = tx
+                .send(format!("Compression failed: cannot read session: {e}"))
+                .await;
+            return;
+        }
+    };
+    let Some(carrier_idx) = messages.iter().position(|m| m.role != "system") else {
+        let _ = tx.send("Nothing to compress yet.".to_owned()).await;
+        return;
+    };
+    let mut tail_start = messages.len().saturating_sub(COMPRESS_KEEP_LAST);
+    while tail_start > carrier_idx + 1 && messages[tail_start].role == "tool" {
+        tail_start -= 1;
+    }
+    if tail_start <= carrier_idx + 1 {
+        let _ = tx
+            .send(format!(
+                "Nothing to compress: only {} messages stored.",
+                messages.len()
+            ))
+            .await;
+        return;
+    }
+    // Include the carrier row itself: its text is overwritten by the
+    // summary, so it must be part of what gets summarized.
+    let mut excerpt = String::new();
+    for message in &messages[carrier_idx..tail_start] {
+        excerpt.push_str(&format!(
+            "{}: {}\n\n",
+            message.role,
+            clip_chars(message.content.as_deref().unwrap_or(""), 2_000)
+        ));
+    }
+    let prompt = format!(
+        "Summarize the following conversation excerpt so the conversation can \
+         continue: preserve facts, decisions, file paths, and the user's \
+         requests; be concise.\n\n{}",
+        excerpt.trim()
+    );
+    let model = ctx.model.clone();
+    let transport = match super::make_transport(&model, &ctx.profile_home) {
+        Ok(transport) => transport,
+        Err(e) => {
+            let _ = tx.send(format!("Compression failed: {e}")).await;
+            return;
+        }
+    };
+    let request = hermes_llm::NormalizedRequest::new(
+        model,
+        vec![serde_json::json!({"role": "user", "content": prompt})],
+    );
+    let response = match transport.complete(&request).await {
+        Ok(response) => response,
+        Err(e) => {
+            let _ = tx.send(format!("Compression failed: {e}")).await;
+            return;
+        }
+    };
+    let summary = response.text.trim();
+    if summary.is_empty() {
+        let _ = tx
+            .send(
+                "Compression failed: model returned an empty summary; \
+                 history unchanged."
+                    .to_owned(),
+            )
+            .await;
+        return;
+    }
+    let carrier = format!("[Context compressed]\n{summary}");
+    match ctx
+        .store
+        .compress_middle(&session_id, COMPRESS_KEEP_LAST, &carrier)
+    {
+        Ok(0) => {
+            let _ = tx.send("Nothing to compress.".to_owned()).await;
+        }
+        Ok(dropped) => {
+            let _ = tx
+                .send(format!(
+                    "Compressed {dropped} messages into a summary \
+                     (kept last {COMPRESS_KEEP_LAST})."
+                ))
+                .await;
+        }
+        Err(e) => {
+            let _ = tx.send(format!("Compression failed: {e}")).await;
+        }
+    }
 }
 
 /// `/connect` device-code login: start via the daemon's in-process
@@ -3313,6 +4218,10 @@ async fn run_loop<W: Write>(
     // base context; the base itself never changes.
     let mut session_override: Option<String> = None;
     let mut model_override: Option<String> = None;
+    // Steer resubmit waiting for the cancelled turn's result, and
+    // the queued/steered text the loop-top drain dispatches next.
+    let mut pending_steer: Option<PendingSteer> = None;
+    let mut pending_submit: Option<String> = None;
 
     let mut outcome: Result<(), RunError> = Ok(());
     // Redraw only on events: keys, turn results, resizes, and --
@@ -3326,6 +4235,67 @@ async fn run_loop<W: Write>(
         if outcome.is_err() {
             break;
         }
+        // Loop-top drain: while idle with no overlay open, resolve
+        // a captured steer first (priority over the queue), then
+        // dispatch queued texts one turn per completed turn.
+        // Turnless slashes keep draining; a started turn (or an
+        // overlay opening) pauses the drain. Non-slash texts begin
+        // their turn here because `handle_key` only begins turns
+        // for idle Enter.
+        loop {
+            if app.is_busy() || app.overlay.is_some() {
+                break;
+            }
+            if let Some(steer) = pending_steer.take() {
+                pending_submit = Some(resolve_steer(&mut app, ctx, &session_override, steer));
+            }
+            if pending_submit.is_none() {
+                pending_submit = app.dequeue_queued();
+            }
+            let Some(text) = pending_submit.take() else {
+                break;
+            };
+            let trimmed = text.trim();
+            if trimmed.starts_with('/') {
+                match dispatch_slash(
+                    terminal,
+                    &mut app,
+                    ctx,
+                    trimmed,
+                    &mut session_override,
+                    &mut model_override,
+                    &turn_tx,
+                    &live_tx,
+                    &notice_tx,
+                    &mut current_cancel,
+                    &mut pending_steer,
+                    &mut needs_clear,
+                ) {
+                    SlashDispatch::Quit => break 'outer,
+                    SlashDispatch::TurnStarted => break,
+                    SlashDispatch::Turnless => continue,
+                }
+            } else {
+                app.begin_turn(&text);
+                current_cancel = Some(spawn_turn(
+                    &turn_tx,
+                    &live_tx,
+                    ctx,
+                    &session_override,
+                    &model_override,
+                    &text,
+                ));
+                break;
+            }
+        }
+        if needs_clear {
+            let _ = terminal.clear();
+            needs_clear = false;
+            if let Err(e) = terminal.draw(|frame| render(&app, frame)) {
+                outcome = Err(RunError::Failed(e.to_string()));
+                break;
+            }
+        }
         tokio::select! {
             biased;
             maybe_key = key_rx.recv() => {
@@ -3337,6 +4307,7 @@ async fn run_loop<W: Write>(
                             Action::Quit => break 'outer,
                             Action::None => {}
                             Action::Interrupt => {
+                                pending_steer = None;
                                 if let Some(token) = current_cancel.take() {
                                     token.cancel();
                                 }
@@ -3390,70 +4361,23 @@ async fn run_loop<W: Write>(
                             Action::Submit(text) => {
                                 let trimmed = text.trim();
                                 if trimmed.starts_with('/') {
-                                    match handle_tui_command(
+                                    match dispatch_slash(
+                                        terminal,
                                         &mut app,
                                         ctx,
                                         trimmed,
                                         &mut session_override,
                                         &mut model_override,
+                                        &turn_tx,
+                                        &live_tx,
+                                        &notice_tx,
+                                        &mut current_cancel,
+                                        &mut pending_steer,
+                                        &mut needs_clear,
                                     ) {
-                                        SlashOutcome::Quit => break 'outer,
-                                        SlashOutcome::Handled => {}
-                                        SlashOutcome::Retry(retry_text) => {
-                                            // Python retry: undo the last
-                                            // exchange (store + UI), resend.
-                                            let eff = session_override
-                                                .clone()
-                                                .unwrap_or_else(|| {
-                                                    ctx.session_id.clone()
-                                                });
-                                            let _ = ctx.store.undo_last_exchange(
-                                                &hermes_contracts::SessionId::new(eff),
-                                            );
-                                            app.trim_last_exchange(&retry_text);
-                                            let stamped = app.stamp(&retry_text);
-                                            app.transcript
-                                                .push(format!("You: {stamped}"));
-                                            app.busy = true;
-                                            app.busy_since = Some(Instant::now());
-                                            app.scroll_offset = 0;
-                                            app.prompt_count += 1;
-                                            current_cancel = Some(spawn_turn(
-                                                &turn_tx,
-                                                &live_tx,
-                                                ctx,
-                                                &session_override,
-                                                &model_override,
-                                                &retry_text,
-                                            ));
-                                        }
-                                        SlashOutcome::Redraw => needs_clear = true,
-                                        SlashOutcome::Connect(id) => {
-                                            let tx = notice_tx.clone();
-                                            let home = ctx.profile_home.clone();
-                                            let profile = ctx.profile_name.clone();
-                                            tokio::spawn(async move {
-                                                run_device_login(home, profile, id, tx)
-                                                    .await;
-                                            });
-                                        }
-                                        SlashOutcome::Update => {
-                                            let tx = notice_tx.clone();
-                                            let profile = ctx.profile_name.clone();
-                                            tokio::spawn(
-                                                async move {
-                                                    run_update_task(tx, profile).await
-                                                },
-                                            );
-                                        }
-                                        SlashOutcome::Interrupt => {
-                                            if let Some(token) = current_cancel.take() {
-                                                token.cancel();
-                                            }
-                                            app.push_system(&[
-                                                "[turn interrupted]".to_owned()
-                                            ]);
-                                        }
+                                        SlashDispatch::Quit => break 'outer,
+                                        SlashDispatch::TurnStarted
+                                        | SlashDispatch::Turnless => {}
                                     }
                                 } else {
                                     current_cancel = Some(spawn_turn(
@@ -3474,12 +4398,25 @@ async fn run_loop<W: Write>(
                 current_cancel = None;
                 match maybe_turn {
                     Some(Ok((reply, used))) => {
-                        app.append_reply(&reply);
-                        if used.is_some() {
-                            app.ctx_used = used;
+                        if pending_steer.is_some() {
+                            // Steered turn: suppress the cancelled
+                            // reply; the loop-top drain undoes and
+                            // resubmits the combined prompt.
+                            app.finish_turn();
+                        } else {
+                            app.append_reply(&reply);
+                            if used.is_some() {
+                                app.ctx_used = used;
+                            }
                         }
                     }
-                    Some(Err(error)) => app.append_error(&error),
+                    Some(Err(error)) => {
+                        if pending_steer.is_some() {
+                            app.finish_turn();
+                        } else {
+                            app.append_error(&error);
+                        }
+                    }
                     // The sender half is held for the whole loop, so
                     // a closed channel means the loop cannot go on.
                     None => break 'outer,
@@ -3642,6 +4579,9 @@ mod tests {
 
     #[test]
     fn submit_blocked_while_busy() {
+        // Enter while busy no longer submits a turn: the draft is
+        // queued FIFO (input cleared, no transcript row yet) for
+        // the runner to drain after the running turn finishes.
         let mut app = App::new("default");
         type_str(&mut app, "first");
         assert_eq!(
@@ -3650,8 +4590,59 @@ mod tests {
         );
         type_str(&mut app, "second");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
-        assert_eq!(app.input(), "second");
+        assert_eq!(app.input(), "");
+        assert_eq!(app.queue_len(), 1);
+        assert_eq!(app.dequeue_queued(), Some("second".to_owned()));
         assert_eq!(app.transcript(), ["You: first"]);
+    }
+
+    #[test]
+    fn busy_enter_queues_fifo_and_passthrough_commands_submit() {
+        let mut app = App::new("default");
+        type_str(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.is_busy());
+        // Ordinary drafts queue in order without touching the
+        // transcript or the prompt counter.
+        type_str(&mut app, "queued-one");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        type_str(&mut app, "queued-two");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input(), "");
+        assert_eq!(app.transcript(), ["You: first"]);
+        assert_eq!(app.prompt_count, 1);
+        assert_eq!(
+            app.queue_lines(),
+            ["Queued (2):", "1. queued-one", "2. queued-two"]
+        );
+        // Turnless commands that must act mid-turn submit instead
+        // of queueing (and are not added to the queue).
+        for command in ["/steer hold on", "/queue", "/busy", "/details"] {
+            type_str(&mut app, command);
+            assert_eq!(
+                app.handle_key(key(KeyCode::Enter)),
+                Action::Submit(command.to_owned()),
+                "{command} must pass through while busy"
+            );
+            assert_eq!(app.queue_len(), 2, "{command} must not queue");
+        }
+        // FIFO drain, then clear reports the removed count.
+        assert_eq!(app.dequeue_queued(), Some("queued-one".to_owned()));
+        assert_eq!(app.clear_queue(), 1);
+        assert_eq!(app.queue_len(), 0);
+        assert_eq!(app.dequeue_queued(), None);
+        assert_eq!(app.queue_lines(), ["Queue is empty."]);
+    }
+
+    #[test]
+    fn busy_enter_whitespace_queues_nothing() {
+        let mut app = App::new("default");
+        type_str(&mut app, "first");
+        app.handle_key(key(KeyCode::Enter));
+        type_str(&mut app, "   ");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.queue_len(), 0);
+        assert_eq!(app.input(), "   ");
     }
 
     #[test]
@@ -3701,15 +4692,19 @@ mod tests {
         type_str(&mut app, "hi");
         app.handle_key(key(KeyCode::Enter));
         assert!(app.is_busy());
+        // Other drafts queue (input cleared) instead of submitting
+        // or waiting in the composer.
         type_str(&mut app, "later");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
-        app.input.clear();
-        app.cursor = 0;
+        assert_eq!(app.input(), "");
+        assert_eq!(app.queue_len(), 1);
+        // `/stop` still submits mid-turn and is never queued.
         type_str(&mut app, "/stop");
         assert_eq!(
             app.handle_key(key(KeyCode::Enter)),
             Action::Submit("/stop".to_owned())
         );
+        assert_eq!(app.queue_len(), 1);
     }
 
     #[test]
@@ -4276,6 +5271,136 @@ mod tests {
             Action::Submit(_)
         ));
         assert_eq!(app.last_user_text, "again please");
+    }
+
+    #[test]
+    fn trim_exchanges_back_truncates_at_nth_from_last_you_row() {
+        let mut app = App::new("default");
+        for (prompt, reply) in [("one", "r1"), ("two", "r2"), ("three", "r3")] {
+            type_str(&mut app, prompt);
+            app.handle_key(key(KeyCode::Enter));
+            app.append_reply(reply);
+        }
+        assert_eq!(app.trim_exchanges_back(1), 1);
+        assert!(app.transcript().iter().any(|l| l == "You: two"));
+        assert!(!app.transcript().iter().any(|l| l == "You: three"));
+        assert_eq!(app.trim_exchanges_back(2), 2);
+        assert!(app.transcript().is_empty());
+        assert_eq!(app.trim_exchanges_back(1), 0);
+        assert_eq!(app.trim_exchanges_back(0), 0);
+    }
+
+    #[test]
+    fn trim_exchanges_back_handles_stamped_rows() {
+        let mut app = App::new("default");
+        app.show_timestamps = true;
+        type_str(&mut app, "alpha");
+        app.handle_key(key(KeyCode::Enter));
+        app.append_reply("r-alpha");
+        type_str(&mut app, "beta");
+        app.handle_key(key(KeyCode::Enter));
+        app.append_reply("r-beta");
+        assert_eq!(app.trim_exchanges_back(1), 1);
+        assert!(
+            app.transcript()
+                .iter()
+                .any(|l| l.starts_with("You: [") && l.ends_with("] alpha")),
+            "{:?}",
+            app.transcript()
+        );
+        assert!(
+            !app.transcript()
+                .iter()
+                .any(|l| l.starts_with("You:") && l.ends_with("] beta")),
+            "{:?}",
+            app.transcript()
+        );
+    }
+
+    #[test]
+    fn last_assistant_block_extracts_first_line_and_continuations() {
+        let transcript: Vec<String> = [
+            "Plain: welcome",
+            "You: first question",
+            "Assistant: hello there",
+            "second line raw",
+            "third line",
+            "You: next question",
+            "Assistant: latest reply",
+            "continuation here",
+            "System: a notice",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(
+            last_assistant_block(&transcript).as_deref(),
+            Some("latest reply\ncontinuation here")
+        );
+        // Stamped first lines keep their stamp after the prefix strip.
+        let stamped = vec![
+            "Assistant: [09:41] stamped reply".to_owned(),
+            "tail".to_owned(),
+        ];
+        assert_eq!(
+            last_assistant_block(&stamped).as_deref(),
+            Some("[09:41] stamped reply\ntail")
+        );
+        // No assistant block, and an empty one, both read as nothing.
+        assert_eq!(last_assistant_block(&[]), None);
+        assert_eq!(last_assistant_block(&["You: only".to_owned()]), None);
+        assert_eq!(last_assistant_block(&["Assistant:".to_owned()]), None);
+        // Error rows also terminate the block.
+        let errored = vec![
+            "Assistant: partial".to_owned(),
+            "Error: boom".to_owned(),
+            "ignored".to_owned(),
+        ];
+        assert_eq!(last_assistant_block(&errored).as_deref(), Some("partial"));
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(base64_encode("hé".as_bytes()), "aMOp");
+        assert_eq!(base64_encode(b"\xff\xfe"), "//4=");
+    }
+
+    #[test]
+    fn details_toggle_hides_pending_tool_args_tail() {
+        let mut app = App::new("default");
+        type_str(&mut app, "hi");
+        app.handle_key(key(KeyCode::Enter));
+        app.on_live(LiveEvent::ToolStart("read_file".to_owned()));
+        app.on_live(LiveEvent::ToolArgs(
+            "read_file".to_owned(),
+            "{\"path\":\"x\"}".to_owned(),
+        ));
+        // Default preserves the pre-toggle rendering: args shown.
+        let shown = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(shown.contains("{\"path\":\"x\"}"), "{shown}");
+        app.show_tool_args = false;
+        let hidden = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(!hidden.contains("{\"path\":\"x\"}"), "{hidden}");
+        assert!(hidden.contains("read_file"), "{hidden}");
+    }
+
+    #[test]
+    fn statusbar_toggle_hides_bar_and_grows_transcript() {
+        let mut app = app_with_banner();
+        let shown = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(shown.contains('☤'), "{shown}");
+        app.show_statusbar = false;
+        let hidden = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(!hidden.contains('☤'), "{hidden}");
+        // Composer moves to the last row when the bottom rule and
+        // status bar are omitted.
+        let last_row = row_text(&render_terminal(&app, 80, 24), 23);
+        assert!(last_row.contains('❯'), "{last_row}");
     }
 
     #[test]
