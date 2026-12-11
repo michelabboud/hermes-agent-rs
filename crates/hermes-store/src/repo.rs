@@ -75,7 +75,7 @@ pub trait LineageRepo: Send + Sync {
 
 /// `state_meta` key prefix fencing a deleted session id from recreation
 /// (Python `RETIRED_PREFIX`).
-const RETIRED_PREFIX: &str = "gateway.retired_session.v1.";
+pub(crate) const RETIRED_PREFIX: &str = "gateway.retired_session.v1.";
 
 /// Reserved stored-content prefix for structured content (Python
 /// `_CONTENT_JSON_PREFIX`). Contract content is always text, so only
@@ -305,6 +305,56 @@ pub(crate) fn load_messages_on_conn(
             tool_call_id,
             timestamp,
             message_uid,
+        });
+    }
+    Ok(out)
+}
+
+/// Load a session's live user turns (rewind targets) on an already-open
+/// connection (shared by the writer holder and the read-only door):
+/// active, non-carrier `user` rows in id order, with `through_row_id`
+/// naming the newest active row before each turn (`None` for the first
+/// turn, whose fork-through is a plain new session).
+pub(crate) fn load_user_turns_on_conn(
+    conn: &Connection,
+    session_id: &SessionId,
+) -> StoreResult<Vec<crate::read_only::UserTurnTarget>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, content FROM messages WHERE session_id = ?1 AND role = 'user' \
+         AND active = 1 AND _compressed_summary = 0 ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([session_id.as_str()], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut turns: Vec<(i64, Option<String>)> = Vec::new();
+    for row in rows {
+        turns.push(row?);
+    }
+    drop(stmt);
+    let mut active_stmt = conn
+        .prepare("SELECT id FROM messages WHERE session_id = ?1 AND active = 1 ORDER BY id ASC")?;
+    let active_rows = active_stmt.query_map([session_id.as_str()], |row| row.get::<_, i64>(0))?;
+    let mut active_ids: Vec<i64> = Vec::new();
+    for row in active_rows {
+        active_ids.push(row?);
+    }
+    drop(active_stmt);
+    let mut out = Vec::with_capacity(turns.len());
+    for (index, (row_id, content)) in turns.into_iter().enumerate() {
+        let through_row_id = if index == 0 {
+            None
+        } else {
+            let predecessor = active_ids.partition_point(|id| *id < row_id);
+            predecessor
+                .checked_sub(1)
+                .and_then(|i| active_ids.get(i))
+                .copied()
+        };
+        out.push(crate::read_only::UserTurnTarget {
+            row_id,
+            text: decode_content(content).unwrap_or_default(),
+            turn: index + 1,
+            through_row_id,
         });
     }
     Ok(out)

@@ -463,6 +463,13 @@ struct ChatContext {
     /// keeps the chat path's unbounded default. Resolved once at
     /// boot (the setup wizard's value applies on the next launch).
     max_turns: Option<usize>,
+    /// `agent.reasoning_effort` (canonical word or `none`); `None`
+    /// when unset/unknown in config.
+    reasoning_effort: Option<String>,
+    /// `agent.service_tier` (`priority|ultrafast`); `None` omitted.
+    service_tier: Option<String>,
+    /// `display.runtime_footer.enabled` (default false).
+    runtime_footer_enabled: bool,
 }
 
 fn build_chat_context(
@@ -507,6 +514,9 @@ fn build_chat_context(
         skills_roots,
         approvals: Arc::new(approval::ApprovalState::from_env()),
         max_turns: config_max_turns_at(&paths.profile_home),
+        reasoning_effort: config_reasoning_effort_at(&paths.profile_home),
+        service_tier: config_service_tier_at(&paths.profile_home),
+        runtime_footer_enabled: config_runtime_footer_at(&paths.profile_home),
     })
 }
 
@@ -533,6 +543,66 @@ fn config_base_url_at(home: &Path) -> Option<String> {
     (!base.is_empty()).then(|| base.to_owned())
 }
 
+/// Canonical reasoning-effort words (upstream `VALID_REASONING_EFFORTS`
+/// plus `none`); unknown config values read as unset.
+const VALID_REASONING_EFFORTS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+fn config_reasoning_effort_at(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    match value.get("agent")?.get("reasoning_effort")? {
+        serde_json::Value::Bool(false) => Some("none".to_owned()),
+        serde_json::Value::String(s) => {
+            let word = s.trim().to_lowercase();
+            VALID_REASONING_EFFORTS
+                .contains(&word.as_str())
+                .then_some(word)
+        }
+        _ => None,
+    }
+}
+
+fn config_service_tier_at(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    let tier = value.get("agent")?.get("service_tier")?.as_str()?.trim();
+    matches!(tier, "priority" | "ultrafast").then(|| tier.to_owned())
+}
+
+fn config_runtime_footer_at(home: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(home.join("config.yaml")) else {
+        return false;
+    };
+    let Ok(value) = hermes_yaml::parse_yaml_to_value(&text) else {
+        return false;
+    };
+    value
+        .get("display")
+        .and_then(|d| d.get("runtime_footer"))
+        .and_then(|f| f.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn config_terminal_backend_at(home: &Path) -> String {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok();
+    let value = text
+        .as_deref()
+        .and_then(|t| hermes_yaml::parse_yaml_to_value(t).ok());
+    value
+        .and_then(|v| {
+            v.get("terminal")?
+                .get("backend")?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "local".to_owned())
+}
+
 /// Chat-path agent config: the model plus the configured
 /// `agent.max_turns` cap when the profile sets one.
 fn chat_agent_config(ctx: &ChatContext) -> AgentConfig {
@@ -540,6 +610,8 @@ fn chat_agent_config(ctx: &ChatContext) -> AgentConfig {
     if let Some(max_turns) = ctx.max_turns {
         config.max_iterations = max_turns;
     }
+    config.reasoning_effort = ctx.reasoning_effort.clone();
+    config.service_tier = ctx.service_tier.clone();
     config
 }
 
@@ -907,10 +979,118 @@ async fn seed_system_once(
     Ok(())
 }
 
+/// Emergency-stop sentinel file name (upstream `agent/estop.py`).
+pub(crate) const ESTOP_SENTINEL_NAME: &str = "ESTOP";
+
+/// Candidate sentinel paths: the profile home plus the fleet root
+/// when the profile sits under `<root>/profiles/<name>`.
+pub(crate) fn estop_sentinel_paths(profile_home: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![profile_home.join(ESTOP_SENTINEL_NAME)];
+    if let Some(profiles_dir) = profile_home.parent()
+        && profiles_dir.file_name().is_some_and(|n| n == "profiles")
+        && let Some(root) = profiles_dir.parent()
+    {
+        let root_path = root.join(ESTOP_SENTINEL_NAME);
+        if !paths.contains(&root_path) {
+            paths.push(root_path);
+        }
+    }
+    paths
+}
+
+/// Whether the emergency stop is engaged; a stat error on an
+/// existing candidate fails safe to engaged (upstream parity).
+pub(crate) fn estop_is_engaged(profile_home: &Path) -> bool {
+    estop_sentinel_paths(profile_home)
+        .iter()
+        .any(|path| match std::fs::metadata(path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => path.exists(),
+        })
+}
+
+/// Reason recorded in the sentinel, when readable JSON.
+pub(crate) fn estop_reason(profile_home: &Path) -> Option<String> {
+    for path in estop_sentinel_paths(profile_home) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                && let Some(reason) = value.get("reason").and_then(serde_json::Value::as_str)
+                && !reason.is_empty()
+            {
+                return Some(reason.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Exact paused notice shown when a new turn is refused.
+pub(crate) fn estop_paused_notice(profile_home: &Path) -> String {
+    match estop_reason(profile_home) {
+        Some(reason) => format!(
+            "Hermes is paused ({reason}). New work is on hold; run /pause off to pick things back up."
+        ),
+        None => "Hermes is paused. New work is on hold; run /pause off to pick things back up."
+            .to_owned(),
+    }
+}
+
+/// Engage the emergency stop: write the JSON sentinel (reason +
+/// engaged_at) to every candidate, touching on write failure.
+pub(crate) fn estop_engage(profile_home: &Path, reason: &str) -> Result<(), String> {
+    let engaged_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let body = format!(
+        "{{\n  \"reason\": {},\n  \"engaged_at\": {engaged_at}\n}}\n",
+        serde_json::to_string(reason).unwrap_or_else(|_| "\"\"".to_owned())
+    );
+    let mut first_err: Option<String> = None;
+    for path in estop_sentinel_paths(profile_home) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&path, &body) {
+            // Still mark engaged with an empty sentinel.
+            let _ = std::fs::write(&path, "");
+            if first_err.is_none() {
+                first_err = Some(e.to_string());
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Disengage everywhere; true when any sentinel was removed.
+pub(crate) fn estop_disengage(profile_home: &Path) -> bool {
+    let mut removed = false;
+    for path in estop_sentinel_paths(profile_home) {
+        if std::fs::remove_file(&path).is_ok() {
+            removed = true;
+        }
+    }
+    removed
+}
+
 /// The CLI turn registry: the real file tools plus the terminal
 /// tool (Python's default toolsets include both; set
 /// `HERMES_NO_TERMINAL_TOOL=1` to omit the terminal).
-fn cli_tool_registry(skills_roots: &[PathBuf]) -> Result<Arc<HermesToolRegistry>, String> {
+fn terminal_tool_allowed(backend: &str) -> bool {
+    backend.trim().eq_ignore_ascii_case("local")
+}
+
+static TERMINAL_BACKEND_NOTICE: std::sync::Once = std::sync::Once::new();
+
+fn cli_tool_registry(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+) -> Result<Arc<HermesToolRegistry>, String> {
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
     registry.register_file_tools().map_err(|e| e.to_string())?;
@@ -920,10 +1100,123 @@ fn cli_tool_registry(skills_roots: &[PathBuf]) -> Result<Arc<HermesToolRegistry>
     registry
         .register_skill_view(skills_roots.to_vec())
         .map_err(|e| e.to_string())?;
+    register_memory_tool(&registry, profile_home).map_err(|e| e.to_string())?;
+    let backend = config_terminal_backend_at(profile_home);
     if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() != Ok("1") {
-        registry.register_terminal().map_err(|e| e.to_string())?;
+        if terminal_tool_allowed(&backend) {
+            registry.register_terminal().map_err(|e| e.to_string())?;
+        } else {
+            TERMINAL_BACKEND_NOTICE.call_once(|| {
+                eprintln!(
+                    "notice: terminal.backend is '{backend}', not 'local'; the terminal tool is not registered in this build (fail closed)."
+                );
+            });
+        }
     }
     Ok(registry)
+}
+
+/// Register the real `memory` tool (add/remove/patch over
+/// `MemoryStore`, fresh load per call so disk stays truth).
+fn register_memory_tool(
+    registry: &HermesToolRegistry,
+    profile_home: &Path,
+) -> hermes_contracts::ContractsResult<()> {
+    let memories_dir = profile_home.join("memories");
+    let spec = hermes_contracts::ToolSpec {
+        name: "memory".to_owned(),
+        description: "Add, patch, or remove a curated memory entry. target 'memory' = your personal notes; 'user' = who the user is. action add needs content; remove/patch need old_text (a substring of the entry).".to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "remove", "patch"]},
+                "target": {"type": "string", "enum": ["memory", "user"], "default": "memory"},
+                "content": {"type": "string"},
+                "old_text": {"type": "string"}
+            },
+            "required": ["action"]
+        }),
+    };
+    let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
+        let dir = memories_dir.clone();
+        async move { Ok(memory_tool_payload(&dir, &args)) }
+    });
+    registry.register_with_handler(spec, handler)
+}
+
+fn memory_tool_payload(dir: &Path, args: &serde_json::Value) -> serde_json::Value {
+    use hermes_context::{MemoryCaps, MemoryStore};
+    let action = args
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let target = match args.get("target").and_then(serde_json::Value::as_str) {
+        Some("user") => MemoryTarget::User,
+        _ => MemoryTarget::Memory,
+    };
+    let content = args
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let old_text = args
+        .get("old_text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let caps = MemoryCaps::for_target(target);
+    let path = dir.join(target.file_name());
+    let mut store = MemoryStore::file_backed(target, caps, &path);
+    if let Err(e) = store.load() {
+        return serde_json::json!({"success": false, "error": format!("memory load failed: {e}")});
+    }
+    let result = match action {
+        "add" => {
+            if content.is_empty() {
+                return serde_json::json!({"success": false, "error": "Content is required for 'add' action."});
+            }
+            store
+                .add(content)
+                .map(|outcome| serde_json::json!({"success": true, "added": outcome.added}))
+        }
+        "remove" => {
+            if old_text.is_empty() {
+                return serde_json::json!({"success": false, "error": "'remove' needs old_text."});
+            }
+            store
+                .remove(old_text)
+                .map(|_| serde_json::json!({"success": true}))
+        }
+        "patch" => {
+            if old_text.is_empty() || content.is_empty() {
+                return serde_json::json!({"success": false, "error": "'patch' needs old_text and content."});
+            }
+            let Some(entry) = store
+                .entries()
+                .iter()
+                .find(|e| e.contains(old_text))
+                .cloned()
+            else {
+                return serde_json::json!({"success": false, "error": format!("No entry matched '{old_text}'.")});
+            };
+            let patched = entry.replacen(old_text, content, 1);
+            match store.remove(old_text).and_then(|_| store.add(&patched)) {
+                Ok(_) => Ok(serde_json::json!({"success": true})),
+                Err(e) => Err(e),
+            }
+        }
+        _ => {
+            return serde_json::json!({"success": false, "error": format!("unknown memory action '{action}'")});
+        }
+    };
+    match result {
+        Ok(payload) => {
+            let mut payload = payload;
+            payload["entries"] = serde_json::json!(store.entries());
+            payload
+        }
+        Err(e) => serde_json::json!({"success": false, "error": e.to_string()}),
+    }
 }
 
 /// Group registered tool definitions by Python toolset name for the
@@ -962,11 +1255,13 @@ fn gated_registry(
     prompt: Arc<dyn hermes_security::ApprovalPrompt>,
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Arc<dyn hermes_contracts::ToolRegistry> {
+    let base_dir = inner.base_dir().to_path_buf();
     Arc::new(approval::GatedRegistry::new(
         inner,
         prompt,
         ctx.approvals.clone(),
         ctx.profile_home.clone(),
+        base_dir,
         SessionId::new(ctx.session_id.clone()),
         cancel,
     ))
@@ -981,10 +1276,11 @@ async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, Stri
     run_turn_with(
         ctx,
         user_text,
+        &[],
         make_transport(&ctx.model, &ctx.profile_home)?,
         gated_registry(
             ctx,
-            cli_tool_registry(&ctx.skills_roots)?,
+            cli_tool_registry(&ctx.skills_roots, &ctx.profile_home)?,
             Arc::new(hermes_security::DenyPrompt),
             None,
         ),
@@ -1002,11 +1298,15 @@ async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, Stri
 async fn run_one_turn_with_usage(
     ctx: &ChatContext,
     user_text: &str,
+    images: &[PathBuf],
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
 ) -> Result<(String, Option<usize>), String> {
-    let concrete = cli_tool_registry(&ctx.skills_roots)?;
+    if estop_is_engaged(&ctx.profile_home) {
+        return Err(estop_paused_notice(&ctx.profile_home));
+    }
+    let concrete = cli_tool_registry(&ctx.skills_roots, &ctx.profile_home)?;
     let registry: Arc<dyn hermes_contracts::ToolRegistry> = match approval_prompt {
         Some(prompt) => gated_registry(ctx, concrete, prompt, cancel.clone()),
         None => concrete,
@@ -1014,6 +1314,7 @@ async fn run_one_turn_with_usage(
     let reply = run_turn_with(
         ctx,
         user_text,
+        images,
         make_transport(&ctx.model, &ctx.profile_home)?,
         registry,
         chat_agent_config(ctx),
@@ -1033,9 +1334,11 @@ async fn run_one_turn_with_usage(
 
 /// One turn with caller-built transport/registry/config (chat path
 /// defaults above; the legacy runner path applies flag overrides).
+#[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
 async fn run_turn_with(
     ctx: &ChatContext,
     user_text: &str,
+    images: &[PathBuf],
     transport: Arc<dyn Transport>,
     registry: Arc<dyn hermes_contracts::ToolRegistry>,
     agent_cfg: AgentConfig,
@@ -1053,7 +1356,7 @@ async fn run_turn_with(
         agent = agent.with_cancel_token(token);
     }
     let result = agent
-        .run_conversation(&session_id, user_text)
+        .run_conversation_with_images(&session_id, user_text, images)
         .await
         .map_err(|e| e.to_string())?;
     result
@@ -1390,6 +1693,7 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     let outcome = run_turn_with(
         &ctx,
         &prompt,
+        &[],
         transport,
         gated_registry(
             &ctx,
@@ -2457,6 +2761,9 @@ mod tests {
             skills_roots: Vec::new(),
             approvals: Arc::new(approval::ApprovalState::default()),
             max_turns: None,
+            reasoning_effort: None,
+            service_tier: None,
+            runtime_footer_enabled: false,
         }
     }
 
@@ -2593,5 +2900,95 @@ mod tests {
         assert_eq!(systems.len(), 1);
         assert!(!systems[0].contains("seed memory marker"), "{}", systems[0]);
         assert!(!systems[0].contains("seed user marker"), "{}", systems[0]);
+    }
+
+    #[test]
+    fn config_readers_reasoning_tier_footer_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "agent:\n  reasoning_effort: HIGH\n  service_tier: priority\nterminal:\n  backend: docker\ndisplay:\n  runtime_footer:\n    enabled: true\n",
+        )
+        .expect("config");
+        assert_eq!(config_reasoning_effort_at(home).as_deref(), Some("high"));
+        assert_eq!(config_service_tier_at(home).as_deref(), Some("priority"));
+        assert!(config_runtime_footer_at(home));
+        assert_eq!(config_terminal_backend_at(home), "docker");
+        assert!(!terminal_tool_allowed("docker"));
+        assert!(terminal_tool_allowed("local"));
+        std::fs::write(
+            home.join("config.yaml"),
+            "agent:\n  reasoning_effort: bogus\n  service_tier: bogus\n",
+        )
+        .expect("config2");
+        assert_eq!(config_reasoning_effort_at(home), None);
+        assert_eq!(config_service_tier_at(home), None);
+        assert!(!config_runtime_footer_at(home));
+        assert_eq!(config_terminal_backend_at(home), "local");
+    }
+
+    #[test]
+    fn estop_engage_disengage_and_fleet_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profiles").join("alice");
+        std::fs::create_dir_all(&profile).expect("profile");
+        assert!(!estop_is_engaged(&profile));
+        estop_engage(&profile, "test halt").expect("engage");
+        assert!(estop_is_engaged(&profile));
+        assert!(dir.path().join("ESTOP").exists());
+        assert_eq!(estop_reason(&profile).as_deref(), Some("test halt"));
+        estop_disengage(&profile);
+        assert!(!estop_is_engaged(&profile));
+        // Empty sentinel still counts as engaged.
+        std::fs::write(profile.join("ESTOP"), "").expect("touch");
+        assert!(estop_is_engaged(&profile));
+        assert!(estop_paused_notice(&profile).starts_with("Hermes is paused."));
+    }
+
+    #[tokio::test]
+    async fn paused_turn_is_refused_before_transport() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        estop_engage(home, "halt").expect("engage");
+        let ctx = seed_test_context(home);
+        let err = run_one_turn_with_usage(&ctx, "hello", &[], None, None, None)
+            .await
+            .expect_err("paused must refuse");
+        assert!(err.contains("Hermes is paused (halt)."), "{err}");
+    }
+
+    #[test]
+    fn memory_tool_payload_add_patch_remove() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let add = memory_tool_payload(
+            &home.join("memories"),
+            &serde_json::json!({"action": "add", "content": "fact one"}),
+        );
+        assert_eq!(add["success"], true);
+        let patch = memory_tool_payload(
+            &home.join("memories"),
+            &serde_json::json!({"action": "patch", "old_text": "fact", "content": "note"}),
+        );
+        assert_eq!(patch["success"], true);
+        assert_eq!(patch["entries"][0], "note one");
+        let removed = memory_tool_payload(
+            &home.join("memories"),
+            &serde_json::json!({"action": "remove", "old_text": "note"}),
+        );
+        assert_eq!(removed["success"], true);
+        let bad = memory_tool_payload(
+            &home.join("memories"),
+            &serde_json::json!({"action": "add"}),
+        );
+        assert_eq!(bad["success"], false);
+        let registry = cli_tool_registry(&[], home).expect("registry");
+        assert!(
+            registry
+                .definitions()
+                .iter()
+                .any(|d| d["function"]["name"] == "memory")
+        );
     }
 }

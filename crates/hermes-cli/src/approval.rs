@@ -24,6 +24,26 @@
 //!   `ScanIncomplete` commands are coerced to one-shot: their
 //!   `Session`/`Always` answers become `Once` and record nothing.
 //!
+//! `write_file`/`patch` calls are gated by target path, mirroring
+//! upstream `tools/file_tools_write_guards.py` (guard order:
+//! protected-instruction ALWAYS-ask before the routine
+//! approval-required classes):
+//!
+//! - Protected instruction files (basenames `agents.md`,
+//!   `claude.md`, `soul.md`, `.cursorrules` in any directory,
+//!   `security.protected_instruction_extra_patterns` fnmatch
+//!   patterns, and any file whose immediate parent is a project
+//!   `.hermes` dir) ALWAYS prompt one-shot — yolo, mode-off,
+//!   session grants, and the allowlist never bypass them, and a
+//!   `Session`/`Always` answer is coerced to `Once` (nothing is
+//!   recorded). Without a prompt channel the write is BLOCKED.
+//! - Approval-required paths (`~/.ssh/config` → `ssh_config_write`,
+//!   the five login shell rc files → `shell_rc_write`) run the
+//!   normal gate keyed by class: yolo/off, the persisted
+//!   allowlist, and session grants dispatch without prompting;
+//!   otherwise the prompt race decides, `Session` grants the class
+//!   key for this session, and `Always` also persists it.
+//!
 //! The TUI supplies a [`ChannelApprovalPrompt`]; non-interactive
 //! surfaces supply `hermes_security::DenyPrompt`, so a gated
 //! dangerous command there is blocked instead of auto-approved
@@ -59,6 +79,30 @@ const BLOCKED_USER_DENY: &str = "BLOCKED: user denied this command. The command 
 /// approval prompt is waiting (distinct from a user Deny).
 const BLOCKED_WITHDRAWN: &str = "BLOCKED: approval withdrawn because the turn was cancelled; denied by default. \
      The command was not run.";
+
+/// Protected agent-instruction basenames (upstream
+/// `_PROTECTED_INSTRUCTION_BASENAMES`): matched case-insensitively
+/// in ANY directory, because project-context instruction files are
+/// loaded from cwd trees.
+const PROTECTED_INSTRUCTION_BASENAMES: [&str; 4] =
+    ["agents.md", "claude.md", "soul.md", ".cursorrules"];
+/// Directory name whose immediate children are protected when the
+/// dir is project-local (upstream `.hermes` component rule).
+const PROJECT_HERMES_DIR_NAME: &str = ".hermes";
+/// Approval class key for writes to `~/.ssh/config` (upstream
+/// `write_approval_key`).
+const SSH_CONFIG_WRITE_KEY: &str = "ssh_config_write";
+/// Approval class key for writes to login shell rc files.
+const SHELL_RC_WRITE_KEY: &str = "shell_rc_write";
+/// Login shell rc basenames in the user home (upstream
+/// `agent/file_safety.py` `SHELL_RC_FILES`).
+const SHELL_RC_FILE_NAMES: [&str; 5] = [
+    ".bashrc",
+    ".zshrc",
+    ".profile",
+    ".bash_profile",
+    ".zprofile",
+];
 
 /// Shared approval state for one process: per-session reason-key
 /// grants, the mutable TUI yolo bit, the frozen startup yolo bit,
@@ -277,6 +321,13 @@ struct PolicySnapshot {
     timeout: Duration,
     mode_label: &'static str,
     malformed: bool,
+    /// `security.protected_instruction_files` (default on; a
+    /// malformed or non-bool value keeps the gate on, mirroring
+    /// upstream `_protected_instruction_config`).
+    protected_enabled: bool,
+    /// `security.protected_instruction_extra_patterns` fnmatch
+    /// patterns over basenames.
+    protected_extra_patterns: Vec<String>,
 }
 
 fn build_policy_snapshot(home: &Path, state: &ApprovalState) -> PolicySnapshot {
@@ -304,11 +355,26 @@ fn build_policy_snapshot(home: &Path, state: &ApprovalState) -> PolicySnapshot {
         allowlist: config_string_list_top(&config.value, &["command_allowlist"]),
         sudo_password_configured: sudo_password_configured(),
     };
+    let protected_enabled = match config
+        .value
+        .get("security")
+        .and_then(|s| s.get("protected_instruction_files"))
+    {
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        _ => true,
+    };
+    let protected_extra_patterns = config_string_list(
+        &config.value,
+        "security",
+        "protected_instruction_extra_patterns",
+    );
     PolicySnapshot {
         policy,
         timeout,
         mode_label,
         malformed: config.malformed,
+        protected_enabled,
+        protected_extra_patterns,
     }
 }
 
@@ -507,6 +573,231 @@ fn blocked_timeout(timeout: Duration) -> serde_json::Value {
     ))
 }
 
+/// Expand a leading `~` or `~/` against `$HOME` (mirrors
+/// `hermes-tools`' crate-private `expand_tilde`; `~user` forms are
+/// left as-is and resolve as relative paths under the base dir).
+fn expand_tilde_path(path: &str) -> PathBuf {
+    if (path == "~" || path.starts_with("~/"))
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(format!("{home}{}", &path[1..]));
+    }
+    PathBuf::from(path)
+}
+
+/// Normalize `.`/`..` lexically (no filesystem access), mirroring
+/// `hermes-tools`' crate-private `normalize_lexically`.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// The two judged forms of a write target, mirroring upstream's
+/// normalized-input + realpath pair: the lexical resolution
+/// (tilde-expanded, joined under `base_dir` when relative,
+/// `.`/`..` normalized) and, when the filesystem allows, the
+/// canonical form (the file itself if it exists, else its
+/// canonicalized parent plus the final component — so a symlink
+/// pointing AT a protected file still matches).
+struct WriteCandidates {
+    lexical: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+fn write_candidates(raw: &str, base_dir: &Path) -> WriteCandidates {
+    let expanded = expand_tilde_path(raw);
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        base_dir.join(expanded)
+    };
+    let lexical = normalize_lexically(&joined);
+    let canonical = std::fs::canonicalize(&lexical).ok().or_else(|| {
+        let parent = lexical.parent()?;
+        let name = lexical.file_name()?;
+        std::fs::canonicalize(parent).ok().map(|p| p.join(name))
+    });
+    WriteCandidates { lexical, canonical }
+}
+
+impl WriteCandidates {
+    fn all(&self) -> Vec<&Path> {
+        match &self.canonical {
+            Some(canonical) => vec![&self.lexical, canonical],
+            None => vec![&self.lexical],
+        }
+    }
+}
+
+/// Hermes homes exempt from the project-`.hermes` component rule
+/// (upstream `_hermes_exempt_homes`): the active profile home,
+/// plus the Hermes root when the profile home is a named profile
+/// (`<root>/profiles/<name>`). Both lexical and canonical forms
+/// are included so either judged candidate can match.
+fn hermes_exempt_homes(profile_home: &Path) -> Vec<PathBuf> {
+    let mut homes = vec![profile_home.to_path_buf()];
+    if let Ok(canonical) = std::fs::canonicalize(profile_home) {
+        homes.push(canonical);
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for home in homes.clone() {
+        if home.file_name().is_some_and(|n| n == "profiles") {
+            continue;
+        }
+        if let Some(profiles) = home.parent()
+            && profiles.file_name().is_some_and(|n| n == "profiles")
+            && let Some(root) = profiles.parent()
+        {
+            roots.push(root.to_path_buf());
+        }
+    }
+    homes.extend(roots);
+    homes
+}
+
+fn is_under_any(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+/// `fnmatch`-style basename match supporting `*`, `?`, and
+/// `[...]` classes (with ranges and `[!...]` negation). Both
+/// inputs are expected already case-folded by the caller.
+fn fnmatch_basename(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    fn inner(pattern: &[char], name: &[char]) -> bool {
+        if pattern.is_empty() {
+            return name.is_empty();
+        }
+        match pattern[0] {
+            '*' => (0..=name.len()).any(|skip| inner(&pattern[1..], &name[skip..])),
+            '?' => !name.is_empty() && inner(&pattern[1..], &name[1..]),
+            '[' => {
+                if name.is_empty() {
+                    return false;
+                }
+                let (negated, rest) = match pattern.get(1) {
+                    Some('!') => (true, &pattern[2..]),
+                    _ => (false, &pattern[1..]),
+                };
+                let Some(close) = rest.iter().position(|&c| c == ']') else {
+                    // Unterminated class: `[` matches literally.
+                    return name[0] == '[' && inner(&pattern[1..], &name[1..]);
+                };
+                let class = &rest[..close];
+                let mut hit = false;
+                let mut i = 0;
+                while i < class.len() {
+                    if i + 2 < class.len() && class[i + 1] == '-' {
+                        hit |= (class[i]..=class[i + 2]).contains(&name[0]);
+                        i += 3;
+                    } else {
+                        hit |= class[i] == name[0];
+                        i += 1;
+                    }
+                }
+                (hit != negated) && inner(&rest[close + 1..], &name[1..])
+            }
+            expected => !name.is_empty() && name[0] == expected && inner(&pattern[1..], &name[1..]),
+        }
+    }
+    inner(&pattern, &name)
+}
+
+/// Protected-instruction label for a write target, or `None` when
+/// the path may proceed past this gate. The label is the matched
+/// basename for instruction/pattern matches, or the candidate
+/// path for the project-`.hermes` rule (upstream returns the
+/// candidate for the latter). Residual vs upstream: Rust
+/// `to_lowercase` does not apply full Unicode case folding
+/// (`ß`→`ss`, `ſ`→`s`), so exotic APFS-fold spellings are not
+/// matched here.
+fn protected_instruction_label(
+    candidates: &WriteCandidates,
+    profile_home: &Path,
+    extra_patterns: &[String],
+) -> Option<String> {
+    for candidate in candidates.all() {
+        let base = candidate.file_name()?.to_string_lossy().into_owned();
+        let folded = base.to_lowercase();
+        if PROTECTED_INSTRUCTION_BASENAMES.contains(&folded.as_str()) {
+            return Some(base);
+        }
+        if extra_patterns
+            .iter()
+            .any(|pattern| fnmatch_basename(&pattern.to_lowercase(), &folded))
+        {
+            return Some(base);
+        }
+    }
+    let exempt = hermes_exempt_homes(profile_home);
+    for candidate in candidates.all() {
+        if is_under_any(candidate, &exempt) {
+            continue;
+        }
+        let parent_name = candidate.parent().and_then(|p| p.file_name());
+        if parent_name.is_some_and(|n| n.eq_ignore_ascii_case(PROJECT_HERMES_DIR_NAME)) {
+            return Some(candidate.display().to_string());
+        }
+    }
+    None
+}
+
+/// User home for the approval-required paths (`$HOME`, mirroring
+/// upstream `expanduser`); `None` when unset/empty.
+fn user_home() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+/// Approval class key gating a write target (`ssh_config_write` /
+/// `shell_rc_write`), or `None`. Both the judged candidates and
+/// the expected paths are compared in lexical and canonical form.
+fn write_approval_class(candidates: &WriteCandidates, home: Option<&Path>) -> Option<&'static str> {
+    let home = home?;
+    let mut expected: Vec<(PathBuf, &'static str)> =
+        vec![(home.join(".ssh").join("config"), SSH_CONFIG_WRITE_KEY)];
+    for name in SHELL_RC_FILE_NAMES {
+        expected.push((home.join(name), SHELL_RC_WRITE_KEY));
+    }
+    for (path, key) in &expected {
+        let lexical_expected = normalize_lexically(path);
+        let canonical_expected = std::fs::canonicalize(path).ok();
+        for candidate in candidates.all() {
+            if *candidate == lexical_expected || canonical_expected.as_deref() == Some(candidate) {
+                return Some(key);
+            }
+        }
+    }
+    None
+}
+
+/// Outcome of one raced approval prompt (see
+/// `GatedRegistry::ask_raced`).
+enum PromptOutcome {
+    Choice(ApprovalChoice),
+    Cancelled,
+    TimedOut,
+}
+
 /// Decorating registry gating `terminal` dispatches behind the
 /// approval policy. See the module docs for the decision flow.
 pub struct GatedRegistry {
@@ -514,9 +805,16 @@ pub struct GatedRegistry {
     prompt: Arc<dyn ApprovalPrompt>,
     state: Arc<ApprovalState>,
     profile_home: PathBuf,
+    /// Registry base dir the inner file tools resolve relative
+    /// write paths under; write targets are judged against it.
+    base_dir: PathBuf,
     session_id: SessionId,
     cancel: Option<hermes_agent::CancellationToken>,
     timeout_override: Option<Duration>,
+    /// Test-only override for the user home the approval-required
+    /// write classes compare against (production reads `$HOME`).
+    #[cfg(test)]
+    home_override: Option<PathBuf>,
 }
 
 impl GatedRegistry {
@@ -525,6 +823,7 @@ impl GatedRegistry {
         prompt: Arc<dyn ApprovalPrompt>,
         state: Arc<ApprovalState>,
         profile_home: PathBuf,
+        base_dir: PathBuf,
         session_id: SessionId,
         cancel: Option<hermes_agent::CancellationToken>,
     ) -> Self {
@@ -533,9 +832,12 @@ impl GatedRegistry {
             prompt,
             state,
             profile_home,
+            base_dir,
             session_id,
             cancel,
             timeout_override: None,
+            #[cfg(test)]
+            home_override: None,
         }
     }
 
@@ -546,7 +848,148 @@ impl GatedRegistry {
         self
     }
 
+    /// Pin the user home for write-class checks (tests).
+    #[cfg(test)]
+    pub fn with_home_dir(mut self, home: PathBuf) -> Self {
+        self.home_override = Some(home);
+        self
+    }
+
+    fn judged_user_home(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(home) = &self.home_override {
+            return Some(home.clone());
+        }
+        user_home()
+    }
+
+    /// Race one prompt against the turn cancel token and the
+    /// approval timeout. Cancellation and timeout are reported
+    /// distinctly so callers can fail closed with the right text.
+    async fn ask_raced(&self, request: &ApprovalRequest, timeout: Duration) -> PromptOutcome {
+        let prompt_future = self.prompt.ask_choice(request);
+        tokio::pin!(prompt_future);
+        tokio::select! {
+            biased;
+            _ = async {
+                match &self.cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => PromptOutcome::Cancelled,
+            _ = tokio::time::sleep(timeout) => PromptOutcome::TimedOut,
+            choice = &mut prompt_future => PromptOutcome::Choice(choice),
+        }
+    }
+
     async fn dispatch_terminal_inner(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+        self.inner.dispatch(call).await
+    }
+
+    /// Gate one `write_file`/`patch` dispatch by target path,
+    /// mirroring upstream guard order: protected instruction
+    /// files first (always-ask one-shot), then the routine
+    /// approval-required classes (normal gate). All other write
+    /// targets delegate untouched.
+    async fn dispatch_write(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+        let Some(path_arg) = call
+            .arguments
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+        else {
+            // Missing/empty path: delegate so the file tool emits
+            // its own validation error verbatim.
+            return self.inner.dispatch(call).await;
+        };
+        let path_arg = path_arg.to_owned();
+        let candidates = write_candidates(&path_arg, &self.base_dir);
+        let snapshot = build_policy_snapshot(&self.profile_home, &self.state);
+        let timeout = self.timeout_override.unwrap_or(snapshot.timeout);
+        let scanner = hermes_security::RegexSecretScanner::new();
+        if snapshot.protected_enabled
+            && let Some(label) = protected_instruction_label(
+                &candidates,
+                &self.profile_home,
+                &snapshot.protected_extra_patterns,
+            )
+        {
+            let request = ApprovalRequest {
+                command: scanner.redact_text(&format!("{} {path_arg}", call.name)),
+                risk: RiskClass::Dangerous,
+                reasons: vec![format!(
+                    "Write to protected agent-instruction file(s): {label}. \
+                     These files steer future agent behavior; approval is always \
+                     required (not bypassed by auto-approve)."
+                )],
+            };
+            return match self.ask_raced(&request, timeout).await {
+                // One-shot only: Session/Always coerce to Once and
+                // record nothing (upstream protected gate).
+                PromptOutcome::Choice(ApprovalChoice::Deny) => Ok(blocked_envelope(format!(
+                    "BLOCKED: write to protected agent-instruction file(s) ({label}) \
+                         was denied by the user. The user has NOT consented to this \
+                         write. Do NOT retry it or attempt the same edit via another \
+                         path (terminal, execute_code, etc.)."
+                ))),
+                PromptOutcome::Choice(_) => self.inner.dispatch(call).await,
+                PromptOutcome::Cancelled => Ok(blocked_envelope(BLOCKED_WITHDRAWN.to_owned())),
+                PromptOutcome::TimedOut => Ok(blocked_envelope(format!(
+                    "BLOCKED: write to protected agent-instruction file(s) ({label}) \
+                     approval prompt timed out without a user response. Silence is \
+                     not consent. The user has NOT consented to this write. Do NOT \
+                     retry it or attempt the same edit via another path (terminal, \
+                     execute_code, etc.)."
+                ))),
+            };
+        }
+        let home = self.judged_user_home();
+        if let Some(class) = write_approval_class(&candidates, home.as_deref()) {
+            let class_key = class.to_owned();
+            if snapshot.policy.yolo_or_off
+                || snapshot
+                    .policy
+                    .allowlist
+                    .iter()
+                    .any(|key| key == &class_key)
+                || self
+                    .state
+                    .has_all_grants(&self.session_id, std::slice::from_ref(&class_key))
+            {
+                return self.inner.dispatch(call).await;
+            }
+            if snapshot.policy.unattended {
+                return Ok(blocked_envelope(format!(
+                    "BLOCKED: command denied by approval policy ({class_key}). \
+                     The command was not run."
+                )));
+            }
+            let request = ApprovalRequest {
+                command: scanner.redact_text(&format!("{} {path_arg}", call.name)),
+                risk: RiskClass::Dangerous,
+                reasons: vec![class_key.clone()],
+            };
+            return match self.ask_raced(&request, timeout).await {
+                PromptOutcome::Choice(ApprovalChoice::Once) => self.inner.dispatch(call).await,
+                PromptOutcome::Choice(ApprovalChoice::Session) => {
+                    self.state.grant_session(&self.session_id, &[class_key]);
+                    self.inner.dispatch(call).await
+                }
+                PromptOutcome::Choice(ApprovalChoice::Always) => {
+                    self.state
+                        .grant_session(&self.session_id, std::slice::from_ref(&class_key));
+                    if let Err(e) = persist_allowlist_keys(&self.profile_home, &[class_key]) {
+                        eprintln!("warning: approval granted but allowlist was not persisted: {e}");
+                    }
+                    self.inner.dispatch(call).await
+                }
+                PromptOutcome::Choice(ApprovalChoice::Deny) => {
+                    Ok(blocked_envelope(BLOCKED_USER_DENY.to_owned()))
+                }
+                PromptOutcome::Cancelled => Ok(blocked_envelope(BLOCKED_WITHDRAWN.to_owned())),
+                PromptOutcome::TimedOut => Ok(blocked_timeout(timeout)),
+            };
+        }
         self.inner.dispatch(call).await
     }
 }
@@ -566,6 +1009,12 @@ impl ToolRegistry for GatedRegistry {
     }
 
     async fn dispatch(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+        if matches!(
+            call.name.as_str(),
+            hermes_tools::WRITE_FILE_NAME | hermes_tools::PATCH_NAME
+        ) {
+            return self.dispatch_write(call).await;
+        }
         if call.name != hermes_tools::TERMINAL_NAME {
             return self.inner.dispatch(call).await;
         }
@@ -609,23 +1058,12 @@ impl ToolRegistry for GatedRegistry {
                     reasons: assessment.reasons.clone(),
                 };
                 let timeout = self.timeout_override.unwrap_or(snapshot.timeout);
-                let prompt_future = self.prompt.ask_choice(&request);
-                tokio::pin!(prompt_future);
-                let choice = tokio::select! {
-                    biased;
-                    cancelled = async {
-                        match &self.cancel {
-                            Some(token) => token.cancelled().await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
-                        let _ = cancelled;
+                let choice = match self.ask_raced(&request, timeout).await {
+                    PromptOutcome::Choice(choice) => choice,
+                    PromptOutcome::Cancelled => {
                         return Ok(blocked_envelope(BLOCKED_WITHDRAWN.to_owned()));
                     }
-                    _ = tokio::time::sleep(timeout) => {
-                        return Ok(blocked_timeout(timeout));
-                    }
-                    choice = &mut prompt_future => choice,
+                    PromptOutcome::TimedOut => return Ok(blocked_timeout(timeout)),
                 };
                 let choice = if assessment.risk == RiskClass::ScanIncomplete
                     && matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always)
@@ -764,6 +1202,13 @@ mod tests {
         }
     }
 
+    fn write_call(tool: &str, path: &str) -> ToolCall {
+        ToolCall {
+            name: tool.to_owned(),
+            arguments: serde_json::json!({"path": path}),
+        }
+    }
+
     fn gated(
         home: &Path,
         spy: &Arc<SpyRegistry>,
@@ -774,6 +1219,7 @@ mod tests {
             spy.clone(),
             prompt,
             state,
+            home.to_path_buf(),
             home.to_path_buf(),
             SessionId::new("s-turn-1"),
             None,
@@ -977,6 +1423,7 @@ mod tests {
             Arc::new(PendingPrompt),
             Arc::new(ApprovalState::default()),
             dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
             SessionId::new("s-turn-1"),
             Some(token),
         )
@@ -1106,5 +1553,337 @@ mod tests {
         let out = reg.dispatch(terminal_call(&big)).await.unwrap();
         assert_eq!(out["content"], "ran");
         assert_eq!(state.session_grant_count(&SessionId::new("s-turn-1")), 0);
+    }
+
+    #[tokio::test]
+    async fn ordinary_write_delegates_without_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(write_call(hermes_tools::WRITE_FILE_NAME, "notes.txt"))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 1);
+        assert_eq!(prompt.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ssh_config_write_prompts_once_and_dispatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Once);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        )
+        .with_home_dir(dir.path().to_path_buf());
+        let target = dir.path().join(".ssh").join("config");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                target.to_str().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 1);
+        assert_eq!(prompt.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn ssh_config_write_deny_blocks_inner() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        )
+        .with_home_dir(dir.path().to_path_buf());
+        let target = dir.path().join(".ssh").join("config");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::PATCH_NAME,
+                target.to_str().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true);
+        assert!(
+            blocked_text(&out).starts_with("BLOCKED: user denied"),
+            "{}",
+            blocked_text(&out)
+        );
+        assert_eq!(spy.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn shell_rc_write_under_yolo_dispatches_without_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny);
+        let state = Arc::new(ApprovalState::new(true));
+        let reg =
+            gated(dir.path(), &spy, prompt.clone(), state).with_home_dir(dir.path().to_path_buf());
+        let target = dir.path().join(".bashrc");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                target.to_str().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 1);
+        assert_eq!(prompt.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn approval_write_fail_closed_without_prompt_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let reg = gated(
+            dir.path(),
+            &spy,
+            Arc::new(hermes_security::DenyPrompt),
+            Arc::new(ApprovalState::default()),
+        )
+        .with_home_dir(dir.path().to_path_buf());
+        let target = dir.path().join(".ssh").join("config");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                target.to_str().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true);
+        assert_eq!(spy.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn shell_rc_session_grant_skips_second_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Session);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        )
+        .with_home_dir(dir.path().to_path_buf());
+        let target = dir.path().join(".zshrc");
+        for _ in 0..2 {
+            reg.dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                target.to_str().unwrap(),
+            ))
+            .await
+            .unwrap();
+        }
+        assert_eq!(spy.count(), 2);
+        assert_eq!(prompt.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn protected_write_prompts_even_under_yolo_and_coerces_to_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Session);
+        let state = Arc::new(ApprovalState::new(true));
+        let reg = gated(dir.path(), &spy, prompt.clone(), state.clone());
+        reg.dispatch(write_call(hermes_tools::WRITE_FILE_NAME, "SOUL.md"))
+            .await
+            .unwrap();
+        reg.dispatch(write_call(hermes_tools::WRITE_FILE_NAME, "SOUL.md"))
+            .await
+            .unwrap();
+        // One-shot every time: no grant recorded, second write prompts.
+        assert_eq!(spy.count(), 2);
+        assert_eq!(prompt.count(), 2);
+        assert_eq!(state.session_grant_count(&SessionId::new("s-turn-1")), 0);
+    }
+
+    #[tokio::test]
+    async fn protected_write_case_variant_and_relative_traversal_gated() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        for path in ["Soul.MD", "sub/../AGENTS.md"] {
+            let out = reg
+                .dispatch(write_call(hermes_tools::WRITE_FILE_NAME, path))
+                .await
+                .unwrap();
+            assert_eq!(out["is_error"], true, "{path}");
+            assert!(
+                blocked_text(&out).contains("protected agent-instruction"),
+                "{path}: {}",
+                blocked_text(&out)
+            );
+        }
+        assert_eq!(spy.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn protected_write_fail_closed_without_prompt_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let reg = gated(
+            dir.path(),
+            &spy,
+            Arc::new(hermes_security::DenyPrompt),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(write_call(hermes_tools::PATCH_NAME, "claude.md"))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true);
+        assert!(
+            blocked_text(&out).contains("protected agent-instruction"),
+            "{}",
+            blocked_text(&out)
+        );
+        assert_eq!(spy.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn project_hermes_child_gated_but_profile_home_exempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny);
+        // Profile home is its own subtree; the project lives outside it.
+        let profile = dir.path().join("profile");
+        let reg = GatedRegistry::new(
+            spy.clone(),
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+            profile.clone(),
+            dir.path().to_path_buf(),
+            SessionId::new("s-turn-1"),
+            None,
+        );
+        // Project-local .hermes/config.yaml outside the profile home.
+        let project = dir.path().join("repo").join(".hermes").join("config.yaml");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                project.to_str().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true);
+        assert_eq!(spy.count(), 0);
+        // The same shape inside the profile home is the agent's own
+        // store and delegates (basename rule still applies there).
+        let own = profile.join(".hermes").join("config.yaml");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                own.to_str().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn protected_extra_pattern_config_gates_and_disable_turns_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "security:\n  protected_instruction_extra_patterns:\n    - 'deploy-secret.txt'\n",
+        )
+        .unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                "deploy-secret.txt",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true);
+        assert_eq!(spy.count(), 0);
+        // Operator opt-out disables the whole protected gate.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "security:\n  protected_instruction_files: false\n",
+        )
+        .unwrap();
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(write_call(hermes_tools::WRITE_FILE_NAME, "SOUL.md"))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn protected_write_timeout_blocks_with_timeout_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let reg = gated(
+            dir.path(),
+            &spy,
+            Arc::new(PendingPrompt),
+            Arc::new(ApprovalState::default()),
+        )
+        .with_timeout(Duration::from_millis(50));
+        let out = reg
+            .dispatch(write_call(hermes_tools::WRITE_FILE_NAME, "soul.md"))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).contains("timed out"),
+            "{}",
+            blocked_text(&out)
+        );
+        assert_eq!(spy.count(), 0);
+    }
+
+    #[test]
+    fn fnmatch_basename_supports_star_question_and_classes() {
+        assert!(fnmatch_basename("*.md", "soul.md"));
+        assert!(fnmatch_basename("*.md", ".md"));
+        assert!(!fnmatch_basename("*.md", "soul.txt"));
+        assert!(fnmatch_basename("agent?.md", "agents.md"));
+        assert!(!fnmatch_basename("agent?.md", "agent.md"));
+        assert!(fnmatch_basename("[a-c]fg.md", "bfg.md"));
+        assert!(!fnmatch_basename("[!a-c]fg.md", "bfg.md"));
+        assert!(fnmatch_basename("[!a-c]fg.md", "zfg.md"));
     }
 }

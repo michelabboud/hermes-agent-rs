@@ -221,6 +221,18 @@ impl CodexTransport {
         if let Some(cap) = self.config.max_output_tokens {
             body["max_output_tokens"] = json!(cap);
         }
+        if let Some(effort) = &req.reasoning_effort {
+            body["reasoning"] = if effort == "none" {
+                json!({"effort": "none"})
+            } else {
+                json!({"effort": effort, "summary": "auto"})
+            };
+        }
+        if let Some(tier) = &req.service_tier
+            && !tier.is_empty()
+        {
+            body["service_tier"] = json!(tier);
+        }
         if stream {
             body["stream"] = json!(true);
         }
@@ -1635,6 +1647,26 @@ mod tests {
             Some(SecretString::from("unit-test-key")),
             Some("gpt-5-codex".into()),
         ))
+    }
+
+    #[test]
+    fn build_wire_reasoning_and_tier() {
+        let transport = transport();
+        let base = NormalizedRequest::new("gpt-5-codex", sample_messages());
+        let (body, _) = transport.build_wire(&base, false).unwrap();
+        assert!(body.get("reasoning").is_none(), "{body}");
+        assert!(body.get("service_tier").is_none(), "{body}");
+        let req = base
+            .clone()
+            .with_reasoning_effort(Some("high".into()))
+            .with_service_tier(Some("priority".into()));
+        let (body, _) = transport.build_wire(&req, false).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert_eq!(body["service_tier"], "priority");
+        let req = base.with_reasoning_effort(Some("none".into()));
+        let (body, _) = transport.build_wire(&req, false).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "none");
     }
 
     #[test]

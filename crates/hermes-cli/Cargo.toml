@@ -39,6 +39,11 @@ serde_json = "1.0.157"
 async-trait = "0.1.92"
 ratatui = "=0.30.2"
 crossterm = "=0.29.0"
+# Production (not just tests): the TUI's /cron mutation verbs
+# pass a now-Zoned to CronStore. Same already-locked, vetted
+# version as the dev-dependency below (workspace-wide via
+# hermes-cron/hermes-kanban; no new crate or version).
+jiff = "=1.1.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"

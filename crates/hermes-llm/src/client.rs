@@ -144,6 +144,18 @@ impl OpenAiChatTransport {
         if !req.tools.is_empty() {
             body["tools"] = Value::Array(req.tools.clone());
         }
+        if let Some(effort) = &req.reasoning_effort {
+            body["extra_body"] = if effort == "none" {
+                json!({"reasoning": {"enabled": false}})
+            } else {
+                json!({"reasoning": {"enabled": true, "effort": effort}})
+            };
+        }
+        if let Some(tier) = &req.service_tier
+            && !tier.is_empty()
+        {
+            body["service_tier"] = json!(tier);
+        }
         Ok(body)
     }
 
@@ -388,6 +400,27 @@ mod tests {
 
         let err = parse_complete_body(&json!({"choices": []})).unwrap_err();
         assert!(matches!(err, TransportError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn build_body_reasoning_and_tier_omit_when_unset() {
+        let transport =
+            OpenAiChatTransport::new(OpenAiChatConfig::new("http://127.0.0.1:0/v1", None, None));
+        let base = NormalizedRequest::new("m", vec![json!({"role": "user", "content": "hi"})]);
+        let body = transport.build_body(&base, false).unwrap();
+        assert!(body.get("extra_body").is_none(), "{body}");
+        assert!(body.get("service_tier").is_none(), "{body}");
+        let req = base
+            .clone()
+            .with_reasoning_effort(Some("high".into()))
+            .with_service_tier(Some("priority".into()));
+        let body = transport.build_body(&req, false).unwrap();
+        assert_eq!(body["extra_body"]["reasoning"]["effort"], "high");
+        assert_eq!(body["extra_body"]["reasoning"]["enabled"], true);
+        assert_eq!(body["service_tier"], "priority");
+        let req = base.with_reasoning_effort(Some("none".into()));
+        let body = transport.build_body(&req, false).unwrap();
+        assert_eq!(body["extra_body"]["reasoning"]["enabled"], false);
     }
 
     #[test]

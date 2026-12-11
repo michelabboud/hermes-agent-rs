@@ -17,7 +17,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use hermes_contracts::{ContractsError, MessageRecord, SessionId, SessionRecord};
 
 use crate::holder::is_python_live_db_path;
-use crate::repo::{count_empty_on_conn, load_messages_on_conn, load_session_on_conn};
+use crate::repo::{
+    count_empty_on_conn, load_messages_on_conn, load_session_on_conn, load_user_turns_on_conn,
+};
 use crate::search::{MessageSearchFilter, MessageSearchHit, SearchSort, search_on_conn};
 use crate::{StoreError, StoreResult};
 
@@ -35,6 +37,23 @@ pub struct SessionSummary {
     pub source: String,
     /// Live message count (`sessions.message_count`).
     pub messages: u64,
+}
+
+/// One live user turn a rewind can target (`/rewind` picker rows):
+/// the row's durable id, its decoded text, its 1-based position among
+/// the session's live user turns, and the fork-through cut before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserTurnTarget {
+    /// `messages.id` of the `user` row.
+    pub row_id: i64,
+    /// Decoded message text.
+    pub text: String,
+    /// 1-based turn number among live non-carrier user rows.
+    pub turn: usize,
+    /// Newest active row id before this turn (pass to
+    /// `StoreHolder::fork_session` as `through_message_id`); `None`
+    /// for the first turn.
+    pub through_row_id: Option<i64>,
 }
 
 /// Read-only view of one owned `state.db` file.
@@ -115,6 +134,13 @@ impl ReadOnlyStore {
     /// Load a session's live messages in transcript (id) order.
     pub fn load_messages(&self, session_id: &SessionId) -> StoreResult<Vec<MessageRecord>> {
         load_messages_on_conn(&self.conn, session_id)
+    }
+
+    /// Load a session's live user turns in transcript (id) order
+    /// (rewind targets; compressed-summary carriers and inactive rows
+    /// excluded). A session with no such rows loads as empty.
+    pub fn load_user_turns(&self, session_id: &SessionId) -> StoreResult<Vec<UserTurnTarget>> {
+        load_user_turns_on_conn(&self.conn, session_id)
     }
 
     /// List every session (id order) with its message count.
@@ -562,6 +588,668 @@ mod tests {
             })
             .expect("tool count");
         assert_eq!(tool_calls, 0, "recounted after compress");
+    }
+
+    /// TempDir-backed holder seeded with
+    /// `[system, user, assistant(tool_calls), tool, user, assistant]`.
+    fn seeded_holder() -> (tempfile::TempDir, PathBuf, crate::StoreHolder, SessionId) {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("seed-session");
+        holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: Some("test-model".to_owned()),
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        let msg = |role: &str, content: &str| MessageRecord {
+            role: role.to_owned(),
+            content: Some(content.to_owned()),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: 0.0,
+            message_uid: None,
+        };
+        let mut assistant = msg("assistant", "a1");
+        assistant.tool_calls = Some(serde_json::json!([{"id": "call-1", "name": "read_file"}]));
+        let mut tool = msg("tool", "toolout");
+        tool.tool_name = Some("read_file".to_owned());
+        tool.tool_call_id = Some("call-1".to_owned());
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![
+                    msg("system", "seed"),
+                    msg("user", "first-question"),
+                    assistant,
+                    tool,
+                    msg("user", "second-question"),
+                    msg("assistant", "a2"),
+                ],
+            })
+            .expect("append");
+        (dir, db, holder, sid)
+    }
+
+    fn live_ids(holder: &crate::StoreHolder, sid: &SessionId) -> Vec<i64> {
+        holder
+            .with_connection(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY id ASC")?;
+                let rows = stmt.query_map([sid.as_str()], |row| row.get::<_, i64>(0))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .expect("live ids")
+    }
+
+    fn session_counts(reader: &ReadOnlyStore, sid: &str) -> (i64, i64, i64) {
+        reader
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COALESCE(message_count, 0), COALESCE(tool_call_count, 0), \
+                     COALESCE(rewind_count, 0) FROM sessions WHERE id = ?1",
+                    [sid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .expect("session counts")
+    }
+
+    #[test]
+    fn fork_session_copies_rows_parent_link_and_counts() {
+        let (_dir, db, holder, sid) = seeded_holder();
+        holder
+            .set_session_title(&sid, "Seed Chat")
+            .expect("set title");
+        holder
+            .set_session_model_config_key(&sid, "yolo_mode", serde_json::Value::Bool(true))
+            .expect("set model config");
+        let child = SessionId::new("fork-1");
+        let record = holder.fork_session(&sid, &child, None, None).expect("fork");
+        assert!(record.created);
+        assert_eq!(record.session_id, child);
+        assert_eq!(record.parent_session_id, Some(sid.clone()));
+        assert_eq!(record.source, "tui");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let parent_rows = reader.load_messages(&sid).expect("parent rows");
+        let child_rows = reader.load_messages(&child).expect("child rows");
+        assert_eq!(child_rows.len(), 6);
+        assert_eq!(child_rows, parent_rows, "rows copied verbatim");
+        assert_eq!(child_rows[2].tool_calls, parent_rows[2].tool_calls);
+        assert_eq!(child_rows[3].tool_name.as_deref(), Some("read_file"));
+        assert_eq!(child_rows[3].tool_call_id.as_deref(), Some("call-1"));
+        let child_record = reader
+            .load_session(&child)
+            .expect("child record")
+            .expect("child present");
+        assert_eq!(child_record.parent_session_id, Some(sid.clone()));
+        assert_eq!(child_record.source, "tui");
+        assert_eq!(
+            reader.session_title("fork-1").expect("child title"),
+            Some("Seed Chat #2".to_owned())
+        );
+        assert_eq!(session_counts(&reader, "fork-1"), (6, 1, 0));
+        assert_eq!(
+            session_counts(&reader, "seed-session").0,
+            6,
+            "parent untouched"
+        );
+        let (model, config): (Option<String>, Option<String>) = reader
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT model, model_config FROM sessions WHERE id = 'fork-1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .expect("child row");
+        assert_eq!(model.as_deref(), Some("test-model"));
+        let config: serde_json::Value =
+            serde_json::from_str(&config.expect("child config")).expect("config json");
+        assert_eq!(config["_branched_from"], serde_json::json!("seed-session"));
+        assert_eq!(config["yolo_mode"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn fork_session_through_copies_prefix_only() {
+        let (_dir, db, holder, sid) = seeded_holder();
+        let ids = live_ids(&holder, &sid);
+        let child = SessionId::new("fork-prefix");
+        holder
+            .fork_session(&sid, &child, None, Some(ids[2]))
+            .expect("fork through assistant row");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let rows = reader.load_messages(&child).expect("child rows");
+        let shape: Vec<(&str, Option<&str>)> = rows
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_deref()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("system", Some("seed")),
+                ("user", Some("first-question")),
+                ("assistant", Some("a1")),
+            ],
+            "only rows up to the through row are copied"
+        );
+        assert_eq!(session_counts(&reader, "fork-prefix"), (3, 0, 0));
+    }
+
+    #[test]
+    fn fork_session_copies_active_rows_only() {
+        let (_dir, db, holder, sid) = seeded_holder();
+        let ids = live_ids(&holder, &sid);
+        assert_eq!(
+            holder.undo_to_message(&sid, ids[4]).expect("undo"),
+            2,
+            "second exchange deactivated before the fork"
+        );
+        let child = SessionId::new("fork-active");
+        holder.fork_session(&sid, &child, None, None).expect("fork");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let rows = reader.load_messages(&child).expect("child rows");
+        let contents: Vec<Option<&str>> = rows.iter().map(|m| m.content.as_deref()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                Some("seed"),
+                Some("first-question"),
+                Some("a1"),
+                Some("toolout")
+            ],
+            "inactive tail rows are not copied"
+        );
+        assert_eq!(session_counts(&reader, "fork-active"), (4, 1, 0));
+    }
+
+    #[test]
+    fn fork_session_of_compressed_parent_keeps_carrier_verbatim() {
+        use crate::repo::MessageRepo;
+        use hermes_contracts::{AppendMessagesRequest, MessageRecord};
+        let (_dir, db, holder, sid) = seeded_holder();
+        assert_eq!(
+            holder
+                .compress_middle(&sid, 2, "SUMMARY")
+                .expect("compress"),
+            2,
+            "assistant + tool rows folded into the carrier"
+        );
+        let child = SessionId::new("fork-compressed");
+        holder.fork_session(&sid, &child, None, None).expect("fork");
+        // A fork of a compressed tip stays appendable (the child is a
+        // fresh row, never compression-closed).
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: child.clone(),
+                messages: vec![MessageRecord {
+                    role: "user".to_owned(),
+                    content: Some("after fork".to_owned()),
+                    tool_name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    timestamp: 0.0,
+                    message_uid: None,
+                }],
+            })
+            .expect("append to fork child");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let parent_rows = reader.load_messages(&sid).expect("parent rows");
+        let child_rows = reader.load_messages(&child).expect("child rows");
+        assert_eq!(child_rows.len(), parent_rows.len() + 1);
+        assert_eq!(child_rows[..parent_rows.len()], parent_rows[..]);
+        assert_eq!(child_rows[1].content.as_deref(), Some("SUMMARY"));
+        let carriers: i64 = reader
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id = 'fork-compressed' \
+                     AND _compressed_summary = 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("carrier count");
+        assert_eq!(carriers, 1, "carrier flag copied verbatim");
+        assert_eq!(session_counts(&reader, "fork-compressed"), (5, 0, 0));
+    }
+
+    #[test]
+    fn fork_session_of_system_only_parent() {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("sys-only");
+        holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![MessageRecord {
+                    role: "system".to_owned(),
+                    content: Some("seed".to_owned()),
+                    tool_name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    timestamp: 0.0,
+                    message_uid: None,
+                }],
+            })
+            .expect("append");
+        let child = SessionId::new("sys-fork");
+        holder.fork_session(&sid, &child, None, None).expect("fork");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let rows = reader.load_messages(&child).expect("child rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, "system");
+        assert_eq!(session_counts(&reader, "sys-fork"), (1, 0, 0));
+    }
+
+    #[test]
+    fn fork_session_title_lineage_and_errors() {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        fn conflict_text(err: &StoreError) -> Option<&str> {
+            match err {
+                StoreError::Contracts(ContractsError::Conflict(text)) => Some(text.as_str()),
+                _ => None,
+            }
+        }
+        let (_dir, db, holder, sid) = seeded_holder();
+        holder
+            .set_session_title(&sid, "Lineage Chat")
+            .expect("set title");
+        // Auto lineage: the unnumbered original counts as #1.
+        holder
+            .fork_session(&sid, &SessionId::new("fork-a"), None, None)
+            .expect("fork a");
+        holder
+            .fork_session(&sid, &SessionId::new("fork-b"), None, None)
+            .expect("fork b");
+        holder
+            .fork_session(&sid, &SessionId::new("fork-c"), Some("Custom Name"), None)
+            .expect("fork c");
+        // Duplicate explicit title refuses.
+        let err = holder
+            .fork_session(&sid, &SessionId::new("fork-d"), Some("Custom Name"), None)
+            .expect_err("duplicate title must refuse");
+        assert!(
+            conflict_text(&err).is_some_and(|text| text.contains("already in use")),
+            "expected title conflict, got {err:?}"
+        );
+        // Missing parent refuses NotFound (mirrors set_session_title).
+        let err = holder
+            .fork_session(
+                &SessionId::new("nope"),
+                &SessionId::new("fork-x"),
+                None,
+                None,
+            )
+            .expect_err("missing parent must refuse");
+        assert!(
+            matches!(
+                err,
+                StoreError::Contracts(ContractsError::NotFound {
+                    kind: "session",
+                    ..
+                })
+            ),
+            "expected session NotFound, got {err:?}"
+        );
+        // Existing and empty child ids refuse.
+        let err = holder
+            .fork_session(&sid, &SessionId::new("fork-a"), None, None)
+            .expect_err("existing child id must refuse");
+        assert!(
+            matches!(err, StoreError::Contracts(ContractsError::Conflict(_))),
+            "expected Conflict, got {err:?}"
+        );
+        let err = holder
+            .fork_session(&sid, &SessionId::new(""), None, None)
+            .expect_err("empty child id must refuse");
+        assert!(
+            matches!(err, StoreError::Contracts(ContractsError::InvalidInput(_))),
+            "expected InvalidInput, got {err:?}"
+        );
+        let err = holder
+            .fork_session(&sid, &SessionId::new("fork-blank"), Some("  "), None)
+            .expect_err("blank title must refuse");
+        assert!(
+            matches!(err, StoreError::Contracts(ContractsError::InvalidInput(_))),
+            "expected InvalidInput, got {err:?}"
+        );
+        // A through row outside the parent refuses.
+        let err = holder
+            .fork_session(&sid, &SessionId::new("fork-y"), None, Some(999_999))
+            .expect_err("missing through row must refuse");
+        assert!(
+            matches!(err, StoreError::Contracts(ContractsError::InvalidInput(_))),
+            "expected InvalidInput, got {err:?}"
+        );
+        let other = SessionId::new("other-session");
+        holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: other.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure other");
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: other.clone(),
+                messages: vec![MessageRecord {
+                    role: "user".to_owned(),
+                    content: Some("elsewhere".to_owned()),
+                    tool_name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    timestamp: 0.0,
+                    message_uid: None,
+                }],
+            })
+            .expect("append other");
+        let foreign_row = live_ids(&holder, &other)[0];
+        let err = holder
+            .fork_session(&sid, &SessionId::new("fork-z"), None, Some(foreign_row))
+            .expect_err("foreign through row must refuse");
+        assert!(
+            matches!(err, StoreError::Contracts(ContractsError::InvalidInput(_))),
+            "expected InvalidInput, got {err:?}"
+        );
+        // A retired child id refuses reuse.
+        holder
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO state_meta (key, value) VALUES (?1, '1')",
+                    ["gateway.retired_session.v1.retired-id".to_owned()],
+                )?;
+                Ok(())
+            })
+            .expect("stamp retired id");
+        let err = holder
+            .fork_session(&sid, &SessionId::new("retired-id"), None, None)
+            .expect_err("retired child id must refuse");
+        assert!(
+            conflict_text(&err).is_some_and(|text| text.contains("was deleted")),
+            "expected retired conflict, got {err:?}"
+        );
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        assert_eq!(
+            reader.session_title("fork-a").expect("title a"),
+            Some("Lineage Chat #2".to_owned())
+        );
+        assert_eq!(
+            reader.session_title("fork-b").expect("title b"),
+            Some("Lineage Chat #3".to_owned())
+        );
+        assert_eq!(
+            reader.session_title("fork-c").expect("title c"),
+            Some("Custom Name".to_owned())
+        );
+        assert_eq!(
+            reader.session_title("fork-d").expect("title d"),
+            None,
+            "refused fork landed no child row"
+        );
+    }
+
+    #[test]
+    fn undo_to_message_cuts_from_middle_user_and_recounts() {
+        let (_dir, db, holder, sid) = seeded_holder();
+        let ids = live_ids(&holder, &sid);
+        assert_eq!(
+            holder.undo_to_message(&sid, ids[4]).expect("undo"),
+            2,
+            "second user + its assistant"
+        );
+        assert_eq!(
+            holder.undo_to_message(&sid, ids[4]).expect("undo again"),
+            0,
+            "already-inactive target changes nothing"
+        );
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let live = reader.load_messages(&sid).expect("load");
+        let contents: Vec<Option<&str>> = live.iter().map(|m| m.content.as_deref()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                Some("seed"),
+                Some("first-question"),
+                Some("a1"),
+                Some("toolout")
+            ]
+        );
+        assert_eq!(
+            session_counts(&reader, "seed-session"),
+            (4, 1, 1),
+            "message/tool counts recounted, rewind_count bumped once"
+        );
+    }
+
+    #[test]
+    fn undo_to_message_rejects_bad_targets() {
+        use crate::repo::MessageRepo;
+        fn invalid_text(err: &StoreError) -> Option<&str> {
+            match err {
+                StoreError::Contracts(ContractsError::InvalidInput(text)) => Some(text.as_str()),
+                _ => None,
+            }
+        }
+        let (_dir, db, holder, sid) = seeded_holder();
+        let ids = live_ids(&holder, &sid);
+        // Non-user target refuses.
+        let err = holder
+            .undo_to_message(&sid, ids[2])
+            .expect_err("assistant target must refuse");
+        assert!(
+            invalid_text(&err).is_some_and(|text| text.contains("must be a 'user' message")),
+            "expected user-role refusal, got {err:?}"
+        );
+        // Target outside the session refuses.
+        let err = holder
+            .undo_to_message(&sid, 999_999)
+            .expect_err("missing target must refuse");
+        assert!(
+            invalid_text(&err).is_some_and(|text| text.contains("not found in session")),
+            "expected not-found refusal, got {err:?}"
+        );
+        // Missing session refuses NotFound.
+        let err = holder
+            .undo_to_message(&SessionId::new("nope"), ids[1])
+            .expect_err("missing session must refuse");
+        assert!(
+            matches!(
+                err,
+                StoreError::Contracts(ContractsError::NotFound {
+                    kind: "session",
+                    ..
+                })
+            ),
+            "expected session NotFound, got {err:?}"
+        );
+        // Nothing was cut by the refusals above.
+        assert_eq!(holder.load_messages(&sid).expect("load").len(), 6);
+        // Cutting at the first user turn leaves only the system seed.
+        assert_eq!(holder.undo_to_message(&sid, ids[1]).expect("undo first"), 5);
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let live = reader.load_messages(&sid).expect("load");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].role, "system");
+        assert_eq!(session_counts(&reader, "seed-session"), (1, 0, 1));
+    }
+
+    #[test]
+    fn undo_to_message_refuses_carrier_target() {
+        use crate::repo::MessageRepo;
+        let (_dir, _db, holder, sid) = seeded_holder();
+        let ids = live_ids(&holder, &sid);
+        assert_eq!(
+            holder
+                .compress_middle(&sid, 2, "SUMMARY")
+                .expect("compress"),
+            2
+        );
+        let err = holder
+            .undo_to_message(&sid, ids[1])
+            .expect_err("carrier target must refuse");
+        match &err {
+            StoreError::Contracts(ContractsError::InvalidInput(text)) => {
+                assert!(
+                    text.contains("compressed summary carrier"),
+                    "expected carrier refusal, got {text:?}"
+                );
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert_eq!(
+            holder.load_messages(&sid).expect("load").len(),
+            4,
+            "refusal changed nothing"
+        );
+    }
+
+    #[test]
+    fn load_user_turns_numbers_turns_and_through_ids() {
+        let (_dir, db, holder, sid) = seeded_holder();
+        let ids = live_ids(&holder, &sid);
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let turns = reader.load_user_turns(&sid).expect("turns");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].row_id, ids[1]);
+        assert_eq!(turns[0].turn, 1);
+        assert_eq!(turns[0].text, "first-question");
+        assert_eq!(turns[0].through_row_id, None);
+        assert_eq!(turns[1].row_id, ids[4]);
+        assert_eq!(turns[1].turn, 2);
+        assert_eq!(turns[1].text, "second-question");
+        assert_eq!(
+            turns[1].through_row_id,
+            Some(ids[3]),
+            "newest active row before the second turn (the tool row)"
+        );
+        assert!(
+            reader
+                .load_user_turns(&SessionId::new("nope"))
+                .expect("missing session turns")
+                .is_empty()
+        );
+        drop(reader);
+        // Inactive rows drop out of the turn list after a rewind cut.
+        let holder = crate::StoreHolder::open_own_db(&db).expect("reopen");
+        assert_eq!(holder.undo_to_message(&sid, ids[4]).expect("undo"), 2);
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("reopen read-only");
+        let turns = reader.load_user_turns(&sid).expect("turns after undo");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "first-question");
+        assert_eq!(turns[0].turn, 1);
+    }
+
+    #[test]
+    fn load_user_turns_excludes_carrier_rows() {
+        let (_dir, db, holder, sid) = seeded_holder();
+        let ids = live_ids(&holder, &sid);
+        assert_eq!(
+            holder
+                .compress_middle(&sid, 2, "SUMMARY")
+                .expect("compress"),
+            2
+        );
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let turns = reader.load_user_turns(&sid).expect("turns");
+        assert_eq!(turns.len(), 1, "the carrier row is not a rewind target");
+        assert_eq!(turns[0].row_id, ids[4]);
+        assert_eq!(turns[0].text, "second-question");
+        assert_eq!(turns[0].turn, 1);
+        assert_eq!(turns[0].through_row_id, None);
+    }
+
+    #[test]
+    fn load_user_turns_decodes_reserved_prefix_content() {
+        use crate::repo::{MessageRepo, SessionRepo};
+        use hermes_contracts::{AppendMessagesRequest, EnsureSessionRequest, MessageRecord};
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = crate::StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("decode-session");
+        holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        let literal = "\u{0}json:literal";
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![
+                    MessageRecord {
+                        role: "user".to_owned(),
+                        content: Some(literal.to_owned()),
+                        tool_name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        timestamp: 0.0,
+                        message_uid: None,
+                    },
+                    MessageRecord {
+                        role: "assistant".to_owned(),
+                        content: Some("ok".to_owned()),
+                        tool_name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        timestamp: 0.0,
+                        message_uid: None,
+                    },
+                ],
+            })
+            .expect("append");
+        drop(holder);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
+        let turns = reader.load_user_turns(&sid).expect("turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].text, literal,
+            "reserved-prefix content round-trips"
+        );
     }
 
     #[test]

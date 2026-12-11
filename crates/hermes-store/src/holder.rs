@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hermes_contracts::{ContractsError, SessionId};
+use hermes_contracts::{ContractsError, SessionId, SessionRecord};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::schema::{
@@ -46,6 +46,9 @@ const FTS_STORAGE_VERSION_KEY: &str = "fts_storage_version";
 const FTS_REBUILD_MARKERS: [&str; 2] = ["fts_rebuild_high_water", "fts_rebuild_progress"];
 /// Provenance/backfill markers a fresh Python store stamps alongside v35.
 const FRESH_META_KEYS: [&str; 2] = ["message_uid_backfill", "legacy_refusal_repair"];
+/// `model_config` marker stamp on a fork child naming its parent session
+/// (the `$._branched_from` key the empty-sweep SQL reads).
+const BRANCHED_FROM_KEY: &str = "_branched_from";
 
 /// Routine write patience in seconds (Python `_WRITE_PATIENCE_S`).
 pub(crate) const WRITE_PATIENCE_S: f64 = 20.0;
@@ -540,6 +543,288 @@ impl StoreHolder {
         })
     }
 
+    /// Soft-delete one user message and every live row after it,
+    /// recount the session, and bump `rewind_count` — the `/rewind`
+    /// cut to a chosen prompt (Python `rewind_to_message`). Returns how
+    /// many live rows were deactivated. An already-inactive target
+    /// returns 0 and changes nothing. A missing session errors
+    /// `NotFound`; a target outside the session, a non-`user` target,
+    /// or a compressed-summary carrier target errors `InvalidInput`
+    /// (fail closed: rewinding onto the carrier would orphan the
+    /// summary it carries).
+    pub fn undo_to_message(
+        &self,
+        session_id: &SessionId,
+        target_message_id: i64,
+    ) -> StoreResult<usize> {
+        let id = session_id.as_str().to_owned();
+        self.run_write::<usize>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+            let session_row: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sessions WHERE id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if session_row.is_none() {
+                return Err(StoreError::Contracts(ContractsError::NotFound {
+                    kind: "session",
+                    id: id.clone(),
+                }));
+            }
+            let target: Option<(String, i64, i64)> = conn
+                .query_row(
+                    "SELECT role, active, _compressed_summary FROM messages \
+                     WHERE id = ?1 AND session_id = ?2",
+                    rusqlite::params![target_message_id, id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((role, active, compressed)) = target else {
+                return Err(StoreError::Contracts(ContractsError::InvalidInput(format!(
+                    "message {target_message_id} not found in session {id}"
+                ))));
+            };
+            if role != "user" {
+                return Err(StoreError::Contracts(ContractsError::InvalidInput(format!(
+                    "rewind target must be a 'user' message \
+                     (got role='{role}', id={target_message_id})"
+                ))));
+            }
+            if compressed != 0 {
+                return Err(StoreError::Contracts(ContractsError::InvalidInput(
+                    "rewind target is a compressed summary carrier; use /undo instead"
+                        .to_owned(),
+                )));
+            }
+            if active != 1 {
+                return Ok(0);
+            }
+            let removed = conn.execute(
+                "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id >= ?2 AND active = 1",
+                rusqlite::params![id, target_message_id],
+            )?;
+            let (message_count, tool_count): (i64, i64) = conn.query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND role = 'tool')",
+                rusqlite::params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            conn.execute(
+                "UPDATE sessions SET message_count = ?1, tool_call_count = ?2, \
+                 rewind_count = COALESCE(rewind_count, 0) + 1 WHERE id = ?3",
+                rusqlite::params![message_count, tool_count, id],
+            )?;
+            Ok(removed)
+        })
+    }
+
+    /// Fork `parent_id` into a new session `new_id` (caller-minted, as
+    /// with `ensure_session` — e.g. [`SessionId::fresh`]): copy the
+    /// parent's live rows verbatim (`through_message_id` caps the copy
+    /// at that row when set) into a child row carrying the parent's
+    /// source, model, and system prompt, `parent_session_id` set, and
+    /// `model_config` merged with the `_branched_from` marker. The
+    /// child title is `title` when given, else the next title in the
+    /// parent's lineage (`"Chat"` -> `"Chat #2"`; an untitled parent
+    /// yields an untitled child). The parent row and rows are left
+    /// untouched. Errors `NotFound` for a missing parent, and
+    /// `Conflict` when `new_id` exists, is retired, or the title is
+    /// already in use.
+    pub fn fork_session(
+        &self,
+        parent_id: &SessionId,
+        new_id: &SessionId,
+        title: Option<&str>,
+        through_message_id: Option<i64>,
+    ) -> StoreResult<SessionRecord> {
+        if new_id.as_str().is_empty() {
+            return Err(StoreError::Contracts(ContractsError::InvalidInput(
+                "fork_session: new_id must be non-empty".to_owned(),
+            )));
+        }
+        if title.is_some_and(|text| text.trim().is_empty()) {
+            return Err(StoreError::Contracts(ContractsError::InvalidInput(
+                "fork_session: title must not be empty".to_owned(),
+            )));
+        }
+        let parent = parent_id.as_str().to_owned();
+        let child = new_id.as_str().to_owned();
+        let title = title.map(str::to_owned);
+        self.run_write::<SessionRecord>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+            let parent_row: Option<ForkParent> = conn
+                .query_row(
+                    "SELECT source, created_source, user_id, session_key, model, \
+                     model_config, system_prompt, system_prompt_hash, title \
+                     FROM sessions WHERE id = ?1",
+                    [&parent],
+                    |row| {
+                        Ok(ForkParent {
+                            source: row.get(0)?,
+                            created_source: row.get(1)?,
+                            user_id: row.get(2)?,
+                            session_key: row.get(3)?,
+                            model: row.get(4)?,
+                            model_config: row.get(5)?,
+                            system_prompt: row.get(6)?,
+                            system_prompt_hash: row.get(7)?,
+                            title: row.get(8)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(ForkParent {
+                source,
+                created_source,
+                user_id,
+                session_key,
+                model,
+                model_config,
+                system_prompt,
+                system_prompt_hash,
+                title: parent_title,
+            }) = parent_row
+            else {
+                return Err(StoreError::Contracts(ContractsError::NotFound {
+                    kind: "session",
+                    id: parent.clone(),
+                }));
+            };
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sessions WHERE id = ?1",
+                    [&child],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_some() {
+                return Err(StoreError::Contracts(ContractsError::Conflict(format!(
+                    "session {child} already exists"
+                ))));
+            }
+            let retired: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM state_meta WHERE key = ?1",
+                    [format!("{}{child}", crate::repo::RETIRED_PREFIX)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if retired.is_some() {
+                return Err(StoreError::Contracts(ContractsError::Conflict(format!(
+                    "session {child} was deleted; its id cannot be reused"
+                ))));
+            }
+            if let Some(through) = through_message_id {
+                let through_row: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2",
+                        rusqlite::params![through, parent],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if through_row.is_none() {
+                    return Err(StoreError::Contracts(ContractsError::InvalidInput(format!(
+                        "through message {through} not found in session {parent}"
+                    ))));
+                }
+            }
+            let child_title: Option<String> = match &title {
+                Some(text) => {
+                    let duplicate: Option<i64> = conn
+                        .query_row(
+                            "SELECT 1 FROM sessions WHERE title = ?1",
+                            [text],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if duplicate.is_some() {
+                        return Err(StoreError::Contracts(ContractsError::Conflict(format!(
+                            "Title '{text}' is already in use"
+                        ))));
+                    }
+                    Some(text.clone())
+                }
+                None => match parent_title.as_deref() {
+                    Some(text) if !text.is_empty() => {
+                        Some(next_title_in_lineage(conn, text)?)
+                    }
+                    _ => None,
+                },
+            };
+            let mut object: serde_json::Map<String, serde_json::Value> = model_config
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            object.insert(
+                BRANCHED_FROM_KEY.to_owned(),
+                serde_json::Value::String(parent.clone()),
+            );
+            let merged_config = serde_json::Value::Object(object).to_string();
+            conn.execute(
+                "INSERT INTO sessions (id, source, created_source, user_id, session_key, \
+                 parent_session_id, model, model_config, system_prompt, \
+                 system_prompt_hash, started_at, title) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                rusqlite::params![
+                    child,
+                    source,
+                    created_source,
+                    user_id,
+                    session_key,
+                    parent,
+                    model,
+                    merged_config,
+                    system_prompt,
+                    system_prompt_hash,
+                    now_epoch(),
+                    child_title,
+                ],
+            )?;
+            // Verbatim copy (the `INSERT_MESSAGE_SQL` column set, so the
+            // `display_order` trigger assigns child-local order):
+            // `append_messages` cannot be reused here — it binds the
+            // reasoning/api columns NULL and refuses closed parents.
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content, tool_call_id, \
+                 tool_calls, tool_name, effect_disposition, timestamp, token_count, \
+                 finish_reason, reasoning, reasoning_content, reasoning_details, \
+                 codex_reasoning_items, codex_message_items, platform_message_id, \
+                 observed, _compressed_summary, active, api_content, display_kind, \
+                 display_metadata, display_identity, message_uid, \
+                 absorbed_message_uids, tool_call_uids, tool_call_uid) \
+                 SELECT ?1, role, content, tool_call_id, tool_calls, tool_name, \
+                 effect_disposition, timestamp, token_count, finish_reason, reasoning, \
+                 reasoning_content, reasoning_details, codex_reasoning_items, \
+                 codex_message_items, platform_message_id, observed, \
+                 _compressed_summary, active, api_content, display_kind, \
+                 display_metadata, display_identity, message_uid, \
+                 absorbed_message_uids, tool_call_uids, tool_call_uid \
+                 FROM messages WHERE session_id = ?2 AND active = 1 \
+                 AND (?3 IS NULL OR id <= ?3) ORDER BY id ASC",
+                rusqlite::params![child, parent, through_message_id],
+            )?;
+            let (message_count, tool_count): (i64, i64) = conn.query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
+                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND role = 'tool')",
+                rusqlite::params![child],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            conn.execute(
+                "UPDATE sessions SET message_count = ?1, tool_call_count = ?2 WHERE id = ?3",
+                rusqlite::params![message_count, tool_count, child],
+            )?;
+            Ok(SessionRecord {
+                session_id: SessionId::new(child.clone()),
+                source,
+                parent_session_id: Some(SessionId::new(parent.clone())),
+                created: true,
+            })
+        })
+    }
+
     /// Current `schema_version` row value.
     pub fn schema_version(&self) -> StoreResult<i64> {
         self.with_connection(|conn| {
@@ -550,6 +835,66 @@ impl StoreHolder {
             )
         })
     }
+}
+
+/// Parent session columns a fork child inherits.
+struct ForkParent {
+    source: String,
+    created_source: Option<String>,
+    user_id: Option<String>,
+    session_key: Option<String>,
+    model: Option<String>,
+    model_config: Option<String>,
+    system_prompt: Option<String>,
+    system_prompt_hash: Option<String>,
+    title: Option<String>,
+}
+
+/// Current epoch seconds as the store keeps them (`REAL` floats).
+fn now_epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// `(base, number)` when `title` ends in `" #<digits>"` (Python
+/// `_NUMBERED_TITLE_RE`, greedy-free last suffix only).
+fn numbered_title_suffix(title: &str) -> Option<(&str, i64)> {
+    let hash = title.rfind(" #")?;
+    let digits = &title[hash + 2..];
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: i64 = digits.parse().ok()?;
+    Some((&title[..hash], number))
+}
+
+/// Next title in a lineage seen by `conn` (Python
+/// `next_title_in_lineage`): strip any `" #N"` suffix, then increment
+/// the highest existing number (the unnumbered original counts as #1).
+fn next_title_in_lineage(conn: &Connection, parent_title: &str) -> StoreResult<String> {
+    let base = numbered_title_suffix(parent_title).map_or(parent_title, |(base, _)| base);
+    let mut stmt = conn.prepare("SELECT title FROM sessions WHERE title IS NOT NULL")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut highest: Option<i64> = None;
+    for row in rows {
+        let title = row?;
+        let number = if title == base {
+            Some(1)
+        } else {
+            numbered_title_suffix(&title)
+                .filter(|(candidate, _)| *candidate == base)
+                .map(|(_, number)| number)
+        };
+        if let Some(number) = number {
+            highest = Some(highest.map_or(number, |best| best.max(number)));
+        }
+    }
+    Ok(match highest {
+        None => base.to_owned(),
+        Some(highest) => format!("{base} #{}", highest + 1),
+    })
 }
 
 /// Take the exclusive writer lock without ever blocking silently or

@@ -29,6 +29,15 @@ pub struct NormalizedRequest {
     /// sends `stream: false`. The flag records the caller's original
     /// intent for logging/routing symmetry with the Python kwargs.
     pub stream: bool,
+    /// Reasoning effort word (`minimal|low|medium|high|xhigh|max|ultra`),
+    /// `Some("none")` for disabled, `None` for unset (field omitted on
+    /// the wire). Canonicalized by callers; transports never error on
+    /// an unknown/unsupported value — they omit or pass through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Service tier (`priority|ultrafast`), `None` omits the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 impl NormalizedRequest {
@@ -39,6 +48,8 @@ impl NormalizedRequest {
             messages,
             tools: Vec::new(),
             stream: false,
+            reasoning_effort: None,
+            service_tier: None,
         }
     }
 
@@ -51,6 +62,18 @@ impl NormalizedRequest {
     /// Mark streaming intent.
     pub fn with_stream(mut self, stream: bool) -> Self {
         self.stream = stream;
+        self
+    }
+
+    /// Set reasoning effort (`Some("none")` disables; `None` unsets).
+    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort;
+        self
+    }
+
+    /// Set service tier (`None` omits it on the wire).
+    pub fn with_service_tier(mut self, tier: Option<String>) -> Self {
+        self.service_tier = tier;
         self
     }
 }

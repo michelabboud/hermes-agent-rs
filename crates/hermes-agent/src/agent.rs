@@ -123,6 +123,11 @@ pub struct AgentConfig {
     pub compact_head: usize,
     /// Trailing working messages kept by overflow compaction.
     pub compact_tail: usize,
+    /// Reasoning effort for every request (`None` = unset, omitted;
+    /// `Some("none")` = disabled).
+    pub reasoning_effort: Option<String>,
+    /// Service tier for every request (`None` = omitted on the wire).
+    pub service_tier: Option<String>,
 }
 
 impl AgentConfig {
@@ -142,6 +147,8 @@ impl AgentConfig {
             max_stop_gate_holds: DEFAULT_MAX_STOP_GATE_HOLDS,
             compact_head: DEFAULT_COMPACT_HEAD,
             compact_tail: DEFAULT_COMPACT_TAIL,
+            reasoning_effort: None,
+            service_tier: None,
         }
     }
 }
@@ -344,6 +351,22 @@ impl Agent {
         session_id: &SessionId,
         user_message: &str,
     ) -> AgentResult<TurnResult> {
+        self.run_conversation_with_images(session_id, user_message, &[])
+            .await
+    }
+
+    /// Like [`Self::run_conversation`] with transient native image
+    /// parts on the sending turn. The persisted user row keeps
+    /// caption text plus `@image:<path>` refs (the store contract is
+    /// text-only); unreadable/oversize images are skipped on the
+    /// wire with a stderr warning, refs still persisted.
+    pub async fn run_conversation_with_images(
+        &self,
+        session_id: &SessionId,
+        user_message: &str,
+        images: &[std::path::PathBuf],
+    ) -> AgentResult<TurnResult> {
+        let persisted_text = persisted_user_text(user_message, images);
         // Persist-before-execute fence: session row + user message are
         // durable before the first model call below.
         self.session
@@ -359,7 +382,7 @@ impl Agent {
         self.session
             .append_messages(AppendMessagesRequest {
                 session_id: session_id.clone(),
-                messages: vec![user_record(user_message)],
+                messages: vec![user_record(&persisted_text)],
             })
             .await?;
 
@@ -370,8 +393,20 @@ impl Agent {
         let mut messages: Vec<serde_json::Value> =
             match self.session.load_messages(session_id).await {
                 Ok(records) if !records.is_empty() => records.iter().map(record_to_json).collect(),
-                _ => vec![user_json(user_message)],
+                _ => vec![user_json(&persisted_text)],
             };
+        if !images.is_empty()
+            && let Some(last) = messages.last_mut()
+        {
+            let (parts, skipped) = build_image_content_parts(user_message, images);
+            for path in &skipped {
+                eprintln!(
+                    "warning: attached image skipped (unreadable or too large): {}",
+                    path.display()
+                );
+            }
+            last["content"] = parts;
+        }
         // Transports consume OpenAI-shaped tool definitions
         // (`{type: "function", function: {name, description,
         // parameters}}`) — the same shape as
@@ -450,6 +485,8 @@ impl Agent {
                     messages: messages.clone(),
                     tools: tools_for_api.clone(),
                     stream: self.config.stream,
+                    reasoning_effort: self.config.reasoning_effort.clone(),
+                    service_tier: self.config.service_tier.clone(),
                 };
                 match self.call_model(&req).await {
                     ModelOutcome::Ok {
@@ -1011,6 +1048,124 @@ fn now_epoch_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Max bytes for one attached image on the wire (upstream
+/// `_ATTACH_BYTES_MAX_BYTES`); oversize files are skipped.
+pub const IMAGE_ATTACH_MAX_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Default caption when an image-only turn sends no text.
+pub const DEFAULT_IMAGE_CAPTION: &str = "What do you see in this image?";
+
+fn persisted_user_text(caption: &str, images: &[std::path::PathBuf]) -> String {
+    if images.is_empty() {
+        return caption.to_owned();
+    }
+    let mut text = caption.to_owned();
+    for path in images {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("@image:{}", path.display()));
+    }
+    text
+}
+
+fn sniff_image_mime(path: &std::path::Path, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(b"BM") {
+        return "image/bmp";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+fn base64_encode_agent(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let triple = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Build OpenAI-shaped content parts for one image turn; returns
+/// the parts value and the skipped paths (unreadable or oversize).
+pub fn build_image_content_parts(
+    caption: &str,
+    images: &[std::path::PathBuf],
+) -> (serde_json::Value, Vec<std::path::PathBuf>) {
+    let caption = if caption.trim().is_empty() {
+        DEFAULT_IMAGE_CAPTION.to_owned()
+    } else {
+        caption.to_owned()
+    };
+    let mut hints = String::new();
+    let mut url_parts = Vec::new();
+    let mut skipped = Vec::new();
+    for path in images {
+        let too_large = std::fs::metadata(path)
+            .map(|m| m.len() > IMAGE_ATTACH_MAX_BYTES)
+            .unwrap_or(true);
+        let bytes = if too_large {
+            Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+        } else {
+            std::fs::read(path)
+        };
+        match bytes {
+            Ok(bytes) if !bytes.is_empty() => {
+                let mime = sniff_image_mime(path, &bytes);
+                hints.push_str(&format!("\n[Image attached at: {}]", path.display()));
+                url_parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{mime};base64,{}", base64_encode_agent(&bytes))},
+                }));
+            }
+            _ => skipped.push(path.clone()),
+        }
+    }
+    let mut parts = vec![serde_json::json!({
+        "type": "text",
+        "text": format!("{caption}{hints}"),
+    })];
+    parts.extend(url_parts);
+    (serde_json::Value::Array(parts), skipped)
+}
+
 fn user_record(text: &str) -> MessageRecord {
     MessageRecord {
         role: "user".to_owned(),
@@ -1250,5 +1405,41 @@ mod tests {
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].id, "late");
         assert_eq!(response.tool_calls[0].arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn image_parts_sniff_skip_and_persisted_refs() {
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-agent-img-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let png = dir.join("shot.dat");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nabc").expect("png bytes");
+        let (parts, skipped) = build_image_content_parts("look", std::slice::from_ref(&png));
+        assert!(skipped.is_empty());
+        let arr = parts.as_array().expect("parts array");
+        assert_eq!(arr[0]["type"], "text");
+        assert!(
+            arr[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[Image attached at:")
+        );
+        let url = arr[1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/png;base64,iVBOR"), "{url}");
+        let (parts, skipped) = build_image_content_parts("", &[dir.join("missing.png")]);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(parts.as_array().unwrap()[0]["text"], DEFAULT_IMAGE_CAPTION);
+        assert_eq!(
+            persisted_user_text("cap", std::slice::from_ref(&png)),
+            format!("cap\n@image:{}", png.display())
+        );
+        assert_eq!(persisted_user_text("cap", &[]), "cap");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

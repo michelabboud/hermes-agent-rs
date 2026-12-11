@@ -204,6 +204,20 @@ impl AnthropicTransport {
         if stream {
             body["stream"] = json!(true);
         }
+        match req.reasoning_effort.as_deref() {
+            Some("none") => {
+                body["thinking"] = json!({"type": "disabled"});
+            }
+            Some(effort) if !effort.is_empty() => {
+                let mapped = if effort == "xhigh" { "max" } else { effort };
+                body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+                body["output_config"] = json!({"effort": mapped});
+            }
+            _ => {}
+        }
+        if req.service_tier.as_deref() == Some("priority") {
+            body["speed"] = json!("fast");
+        }
         Ok(body)
     }
 
@@ -212,8 +226,11 @@ impl AnthropicTransport {
             .client
             .post(self.config.endpoint())
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body);
+            .header("anthropic-version", ANTHROPIC_VERSION);
+        if body.get("speed").and_then(Value::as_str) == Some("fast") {
+            request = request.header("anthropic-beta", "fast-mode-2026-02-01");
+        }
+        let mut request = request.json(&body);
         if let Some(key) = &self.config.api_key {
             request = request.header("x-api-key", key.expose_secret());
         }
@@ -1659,6 +1676,29 @@ mod tests {
             Some(SecretString::from("unit-test-key")),
             Some("claude-sonnet-4-5".into()),
         ))
+    }
+
+    #[test]
+    fn build_body_thinking_and_fast_speed() {
+        let transport = transport();
+        let base = NormalizedRequest::new(
+            "claude-sonnet-4-5",
+            vec![json!({"role": "user", "content": "hi"})],
+        );
+        let body = transport.build_body(&base, false).unwrap();
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("speed").is_none(), "{body}");
+        let req = base
+            .clone()
+            .with_reasoning_effort(Some("xhigh".into()))
+            .with_service_tier(Some("priority".into()));
+        let body = transport.build_body(&req, false).unwrap();
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "max");
+        assert_eq!(body["speed"], "fast");
+        let req = base.with_reasoning_effort(Some("none".into()));
+        let body = transport.build_body(&req, false).unwrap();
+        assert_eq!(body["thinking"]["type"], "disabled");
     }
 
     #[test]

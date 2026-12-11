@@ -110,8 +110,6 @@ const LOGO_ART: [&str; 6] = [
     "██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║   ",
     "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝   ",
 ];
-const LOGO_ROW_COLORS: [Color; 6] = [PRIMARY, PRIMARY, ACCENT, ACCENT, BORDER, BORDER];
-
 /// Exact Python caduceus hero art (15 rows; `banner.py`
 /// `HERMES_CADUCEUS`), left column of the startup panel.
 const CADUCEUS_ART: [&str; 15] = [
@@ -130,10 +128,6 @@ const CADUCEUS_ART: [&str; 15] = [
     "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠁⢰⡆⠈⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
     "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠳⠈⣡⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
     "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
-];
-const CADUCEUS_ROW_COLORS: [Color; 15] = [
-    BORDER, BORDER, ACCENT, ACCENT, PRIMARY, PRIMARY, ACCENT, ACCENT, BORDER, BORDER, BANNER_DIM,
-    BANNER_DIM, BANNER_DIM, BANNER_DIM, BANNER_DIM,
 ];
 const CADUCEUS_WIDTH: usize = 30;
 
@@ -284,44 +278,453 @@ pub enum Action {
     /// The setup wizard reached its Review step confirmed: the
     /// runner applies the draft transaction (writes + notices).
     SetupConfirm,
+    /// Shift+Tab: toggle YOLO through the same persist-then-flip
+    /// path as `/yolo` (upstream Ink `key.shift && key.tab`).
+    ToggleYolo,
+    /// Ctrl-K: force-send the front queued draft now (upstream
+    /// Ink `dequeue(true)` + immediate dispatch).
+    ForceSend(String),
 }
 
-/// Runtime TUI palette subset a `/skin` can repaint: picker box,
-/// setup box, rules-adjacent accents, and the composer prompt.
-/// The `default` skin's hexes reproduce the compile-time gold
-/// palette exactly, so default rendering is unchanged.
+/// Runtime TUI palette a `/skin` repaints across surfaces
+/// (banner, transcript gutters, pickers, status bar, composer).
+/// Field names mirror upstream `skin_engine` color keys; the
+/// historic `title`/`accent`/`border` fields are `banner_title`/
+/// `banner_accent`/`banner_border`. Built-in skins merge over
+/// [`SkinPalette::DEFAULT`] per key (upstream `_build_skin_config`
+/// semantics); user skins do the same from their `colors` map.
+/// `completion_menu_meta_*` have no upstream default-skin value;
+/// they fall back to the same skin's `completion_menu_*` colors.
+/// Deferred (explicit TODO, never faked): `light_colors`/
+/// `dark_colors` polarity selection (no terminal-bg detection),
+/// spinner faces/verbs/wings, branding strings, and banner art
+/// swaps — those surfaces keep this build's built-in values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SkinPalette {
     title: Color,
     accent: Color,
     border: Color,
     prompt: Color,
+    banner_dim: Color,
+    banner_text: Color,
+    ui_accent: Color,
+    ui_label: Color,
+    ui_ok: Color,
+    ui_error: Color,
+    ui_warn: Color,
+    input_rule: Color,
+    response_border: Color,
+    status_bar_bg: Color,
+    status_bar_text: Color,
+    status_bar_strong: Color,
+    status_bar_dim: Color,
+    status_bar_good: Color,
+    status_bar_warn: Color,
+    status_bar_bad: Color,
+    status_bar_critical: Color,
+    session_label: Color,
+    session_border: Color,
+    completion_menu_bg: Color,
+    completion_menu_current_bg: Color,
+    completion_menu_meta_bg: Color,
+    completion_menu_meta_current_bg: Color,
+    selection_bg: Color,
+    shell_dollar: Color,
+    voice_status_bg: Color,
+    tool_prefix: &'static str,
 }
 
 impl SkinPalette {
-    /// The built-in `default` skin (upstream hexes, which match
-    /// the `theme` consts: title `#FFD700`, accent `#FFBF00`,
-    /// border `#CD7F32`, prompt `#FFF8DC`).
+    /// The built-in `default` skin (upstream hexes verbatim;
+    /// most match the `theme` consts, `ui_label`/`session_border`
+    /// use the upstream skin values `#DAA520`/`#8B8682`).
     const DEFAULT: SkinPalette = SkinPalette {
-        title: PRIMARY,
-        accent: ACCENT,
-        border: BORDER,
-        prompt: PROMPT,
+        title: Color::Rgb(0xFF, 0xD7, 0x00),
+        accent: Color::Rgb(0xFF, 0xBF, 0x00),
+        border: Color::Rgb(0xCD, 0x7F, 0x32),
+        prompt: Color::Rgb(0xFF, 0xF8, 0xDC),
+        banner_dim: Color::Rgb(0xB8, 0x86, 0x0B),
+        banner_text: Color::Rgb(0xFF, 0xF8, 0xDC),
+        ui_accent: Color::Rgb(0xFF, 0xBF, 0x00),
+        ui_label: Color::Rgb(0xDA, 0xA5, 0x20),
+        ui_ok: Color::Rgb(0x4C, 0xAF, 0x50),
+        ui_error: Color::Rgb(0xEF, 0x53, 0x50),
+        ui_warn: Color::Rgb(0xFF, 0xA7, 0x26),
+        input_rule: Color::Rgb(0xCD, 0x7F, 0x32),
+        response_border: Color::Rgb(0xFF, 0xD7, 0x00),
+        status_bar_bg: Color::Rgb(0x1A, 0x1A, 0x2E),
+        status_bar_text: Color::Rgb(0xC0, 0xC0, 0xC0),
+        status_bar_strong: Color::Rgb(0xFF, 0xD7, 0x00),
+        status_bar_dim: Color::Rgb(0x8A, 0x7A, 0x4A),
+        status_bar_good: Color::Rgb(0x8F, 0xBC, 0x8F),
+        status_bar_warn: Color::Rgb(0xFF, 0xD7, 0x00),
+        status_bar_bad: Color::Rgb(0xFF, 0x8C, 0x00),
+        status_bar_critical: Color::Rgb(0xFF, 0x6B, 0x6B),
+        session_label: Color::Rgb(0xDA, 0xA5, 0x20),
+        session_border: Color::Rgb(0x8B, 0x86, 0x82),
+        completion_menu_bg: Color::Rgb(0x1A, 0x1A, 0x2E),
+        completion_menu_current_bg: Color::Rgb(0x33, 0x33, 0x55),
+        completion_menu_meta_bg: Color::Rgb(0x1A, 0x1A, 0x2E),
+        completion_menu_meta_current_bg: Color::Rgb(0x33, 0x33, 0x55),
+        selection_bg: Color::Rgb(0x3A, 0x3A, 0x55),
+        shell_dollar: Color::Rgb(0x4D, 0xAB, 0xF7),
+        voice_status_bg: Color::Rgb(0x1A, 0x1A, 0x2E),
+        tool_prefix: "┊",
     };
 }
 
-/// Built-in skins as `(name, title, accent, border, prompt)` hex
-/// values copied from upstream `skin_engine._BUILTIN_SKINS`.
-const BUILTIN_SKINS: &[(&str, &str, &str, &str, &str)] = &[
-    ("default", "#FFD700", "#FFBF00", "#CD7F32", "#FFF8DC"),
-    ("ares", "#C7A96B", "#DD4A3A", "#A93333", "#F1E6CF"),
-    ("mono", "#E6EDF3", "#AAAAAA", "#5E5E5E", "#C9D1D9"),
-    ("slate", "#7EB8F6", "#8EA8FF", "#4169E1", "#C9D1D9"),
-    ("daylight", "#0F172A", "#1D4ED8", "#2563EB", "#111827"),
-    ("warm-lightmode", "#5C3D11", "#8B4513", "#8B6914", "#2C1810"),
-    ("poseidon", "#A9DFFF", "#5DB8F5", "#2A6FB9", "#EAF7FF"),
-    ("sisyphus", "#F5F5F5", "#E7E7E7", "#B7B7B7", "#F5F5F5"),
-    ("charizard", "#FFD39A", "#F29C38", "#C75B1D", "#FFF0D4"),
+/// Apply one upstream color key to a palette (unknown keys and
+/// the meta-pair fallback are handled by callers).
+fn palette_set(palette: &mut SkinPalette, key: &str, color: Color) {
+    match key {
+        "banner_title" => palette.title = color,
+        "banner_accent" => palette.accent = color,
+        "banner_border" => palette.border = color,
+        "banner_dim" => palette.banner_dim = color,
+        "banner_text" => palette.banner_text = color,
+        "ui_accent" => palette.ui_accent = color,
+        "ui_label" => palette.ui_label = color,
+        "ui_ok" => palette.ui_ok = color,
+        "ui_error" => palette.ui_error = color,
+        "ui_warn" => palette.ui_warn = color,
+        "prompt" => palette.prompt = color,
+        "input_rule" => palette.input_rule = color,
+        "response_border" => palette.response_border = color,
+        "status_bar_bg" => palette.status_bar_bg = color,
+        "status_bar_text" => palette.status_bar_text = color,
+        "status_bar_strong" => palette.status_bar_strong = color,
+        "status_bar_dim" => palette.status_bar_dim = color,
+        "status_bar_good" => palette.status_bar_good = color,
+        "status_bar_warn" => palette.status_bar_warn = color,
+        "status_bar_bad" => palette.status_bar_bad = color,
+        "status_bar_critical" => palette.status_bar_critical = color,
+        "session_label" => palette.session_label = color,
+        "session_border" => palette.session_border = color,
+        "completion_menu_bg" => palette.completion_menu_bg = color,
+        "completion_menu_current_bg" => palette.completion_menu_current_bg = color,
+        "completion_menu_meta_bg" => palette.completion_menu_meta_bg = color,
+        "completion_menu_meta_current_bg" => palette.completion_menu_meta_current_bg = color,
+        "selection_bg" => palette.selection_bg = color,
+        "shell_dollar" => palette.shell_dollar = color,
+        "voice_status_bg" => palette.voice_status_bg = color,
+        _ => {}
+    }
+}
+
+/// Every upstream color key a palette carries (merge order for
+/// built-in and user skins).
+const SKIN_COLOR_KEYS: &[&str] = &[
+    "banner_title",
+    "banner_accent",
+    "banner_border",
+    "banner_dim",
+    "banner_text",
+    "ui_accent",
+    "ui_label",
+    "ui_ok",
+    "ui_error",
+    "ui_warn",
+    "prompt",
+    "input_rule",
+    "response_border",
+    "status_bar_bg",
+    "status_bar_text",
+    "status_bar_strong",
+    "status_bar_dim",
+    "status_bar_good",
+    "status_bar_warn",
+    "status_bar_bad",
+    "status_bar_critical",
+    "session_label",
+    "session_border",
+    "completion_menu_bg",
+    "completion_menu_current_bg",
+    "completion_menu_meta_bg",
+    "completion_menu_meta_current_bg",
+    "selection_bg",
+    "shell_dollar",
+    "voice_status_bg",
+];
+
+/// Built-in skins as `(name, tool_prefix, color overrides over
+/// the default palette)` copied from upstream
+/// `skin_engine._BUILTIN_SKINS` (colors only).
+type SkinOverrideRow = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+const BUILTIN_SKINS: &[SkinOverrideRow] = &[
+    ("default", "┊", &[]),
+    (
+        "ares",
+        "╎",
+        &[
+            ("banner_title", "#C7A96B"),
+            ("banner_accent", "#DD4A3A"),
+            ("banner_border", "#A93333"),
+            ("banner_dim", "#905151"),
+            ("banner_text", "#F1E6CF"),
+            ("ui_accent", "#DD4A3A"),
+            ("ui_label", "#C7A96B"),
+            ("prompt", "#F1E6CF"),
+            ("input_rule", "#A93333"),
+            ("response_border", "#C7A96B"),
+            ("status_bar_bg", "#2A1212"),
+            ("status_bar_text", "#F1E6CF"),
+            ("status_bar_strong", "#C7A96B"),
+            ("status_bar_dim", "#756054"),
+            ("status_bar_good", "#7BC96F"),
+            ("status_bar_warn", "#C7A96B"),
+            ("status_bar_bad", "#DD4A3A"),
+            ("status_bar_critical", "#EF5350"),
+            ("session_label", "#C7A96B"),
+            ("session_border", "#6E584B"),
+            ("completion_menu_bg", "#2A1212"),
+            ("completion_menu_current_bg", "#5C221D"),
+            ("selection_bg", "#692620"),
+            ("shell_dollar", "#DD4A3A"),
+            ("voice_status_bg", "#2A1212"),
+        ],
+    ),
+    (
+        "mono",
+        "┊",
+        &[
+            ("banner_title", "#E6EDF3"),
+            ("banner_accent", "#AAAAAA"),
+            ("banner_border", "#5E5E5E"),
+            ("banner_dim", "#606060"),
+            ("banner_text", "#C9D1D9"),
+            ("ui_accent", "#AAAAAA"),
+            ("ui_label", "#888888"),
+            ("ui_ok", "#888888"),
+            ("ui_error", "#CCCCCC"),
+            ("ui_warn", "#999999"),
+            ("prompt", "#C9D1D9"),
+            ("input_rule", "#606060"),
+            ("response_border", "#AAAAAA"),
+            ("status_bar_bg", "#1F1F1F"),
+            ("status_bar_text", "#C9D1D9"),
+            ("status_bar_strong", "#E6EDF3"),
+            ("status_bar_dim", "#777777"),
+            ("status_bar_good", "#B5B5B5"),
+            ("status_bar_warn", "#AAAAAA"),
+            ("status_bar_bad", "#D0D0D0"),
+            ("status_bar_critical", "#F0F0F0"),
+            ("session_label", "#888888"),
+            ("session_border", "#5E5E5E"),
+            ("completion_menu_bg", "#1F1F1F"),
+            ("completion_menu_current_bg", "#464646"),
+            ("selection_bg", "#505050"),
+            ("shell_dollar", "#AAAAAA"),
+            ("voice_status_bg", "#1F1F1F"),
+        ],
+    ),
+    (
+        "slate",
+        "┊",
+        &[
+            ("banner_title", "#7EB8F6"),
+            ("banner_accent", "#8EA8FF"),
+            ("banner_border", "#4169E1"),
+            ("banner_dim", "#545E6B"),
+            ("banner_text", "#C9D1D9"),
+            ("ui_accent", "#7EB8F6"),
+            ("ui_label", "#8EA8FF"),
+            ("ui_ok", "#63D0A6"),
+            ("ui_error", "#F7A072"),
+            ("ui_warn", "#E6A855"),
+            ("prompt", "#C9D1D9"),
+            ("input_rule", "#4169E1"),
+            ("response_border", "#7EB8F6"),
+            ("status_bar_bg", "#151C2F"),
+            ("status_bar_text", "#C9D1D9"),
+            ("status_bar_strong", "#7EB8F6"),
+            ("status_bar_dim", "#5D6672"),
+            ("status_bar_good", "#63D0A6"),
+            ("status_bar_warn", "#E6A855"),
+            ("status_bar_bad", "#F7A072"),
+            ("status_bar_critical", "#FF7A7A"),
+            ("session_label", "#7EB8F6"),
+            ("session_border", "#545E6B"),
+            ("completion_menu_bg", "#151C2F"),
+            ("completion_menu_current_bg", "#324867"),
+            ("selection_bg", "#3A5375"),
+            ("shell_dollar", "#7EB8F6"),
+            ("voice_status_bg", "#151C2F"),
+        ],
+    ),
+    (
+        "daylight",
+        "│",
+        &[
+            ("banner_title", "#0F172A"),
+            ("banner_accent", "#1D4ED8"),
+            ("banner_border", "#2563EB"),
+            ("banner_dim", "#475569"),
+            ("banner_text", "#111827"),
+            ("ui_accent", "#2563EB"),
+            ("ui_label", "#0F766E"),
+            ("ui_ok", "#15803D"),
+            ("ui_error", "#B91C1C"),
+            ("ui_warn", "#B45309"),
+            ("prompt", "#111827"),
+            ("input_rule", "#6E94BE"),
+            ("response_border", "#2563EB"),
+            ("status_bar_bg", "#E5EDF8"),
+            ("status_bar_text", "#111827"),
+            ("status_bar_strong", "#2563EB"),
+            ("status_bar_dim", "#838890"),
+            ("status_bar_good", "#15803D"),
+            ("status_bar_warn", "#B45309"),
+            ("status_bar_bad", "#B45309"),
+            ("status_bar_critical", "#B91C1C"),
+            ("session_label", "#1D4ED8"),
+            ("session_border", "#64748B"),
+            ("completion_menu_bg", "#F8FAFC"),
+            ("completion_menu_current_bg", "#DBEAFE"),
+            ("completion_menu_meta_bg", "#EEF2FF"),
+            ("completion_menu_meta_current_bg", "#BFDBFE"),
+            ("selection_bg", "#D3E0FB"),
+            ("shell_dollar", "#2563EB"),
+            ("voice_status_bg", "#E5EDF8"),
+        ],
+    ),
+    (
+        "warm-lightmode",
+        "┊",
+        &[
+            ("banner_title", "#5C3D11"),
+            ("banner_accent", "#8B4513"),
+            ("banner_border", "#8B6914"),
+            ("banner_dim", "#8B7355"),
+            ("banner_text", "#2C1810"),
+            ("ui_accent", "#8B4513"),
+            ("ui_label", "#5C3D11"),
+            ("ui_ok", "#2E7D32"),
+            ("ui_error", "#C62828"),
+            ("ui_warn", "#E65100"),
+            ("prompt", "#2C1810"),
+            ("input_rule", "#8B6914"),
+            ("response_border", "#8B6914"),
+            ("status_bar_bg", "#F5F0E8"),
+            ("status_bar_text", "#2C1810"),
+            ("status_bar_strong", "#8B4513"),
+            ("status_bar_dim", "#8A8F98"),
+            ("status_bar_good", "#2E7D32"),
+            ("status_bar_warn", "#E65100"),
+            ("status_bar_bad", "#DA4D00"),
+            ("status_bar_critical", "#C62828"),
+            ("session_label", "#5C3D11"),
+            ("session_border", "#A0845C"),
+            ("completion_menu_bg", "#F5EFE0"),
+            ("completion_menu_current_bg", "#E8DCC8"),
+            ("completion_menu_meta_bg", "#F0E8D8"),
+            ("completion_menu_meta_current_bg", "#DFCFB0"),
+            ("selection_bg", "#E8DAD0"),
+            ("shell_dollar", "#8B4513"),
+            ("voice_status_bg", "#F5F0E8"),
+        ],
+    ),
+    (
+        "poseidon",
+        "│",
+        &[
+            ("banner_title", "#A9DFFF"),
+            ("banner_accent", "#5DB8F5"),
+            ("banner_border", "#2A6FB9"),
+            ("banner_dim", "#44638F"),
+            ("banner_text", "#EAF7FF"),
+            ("ui_accent", "#5DB8F5"),
+            ("ui_label", "#A9DFFF"),
+            ("prompt", "#EAF7FF"),
+            ("input_rule", "#2A6FB9"),
+            ("response_border", "#5DB8F5"),
+            ("status_bar_bg", "#0F2440"),
+            ("status_bar_text", "#EAF7FF"),
+            ("status_bar_strong", "#A9DFFF"),
+            ("status_bar_dim", "#52708A"),
+            ("status_bar_good", "#6ED7B0"),
+            ("status_bar_warn", "#5DB8F5"),
+            ("status_bar_bad", "#3576BC"),
+            ("status_bar_critical", "#D94F4F"),
+            ("session_label", "#A9DFFF"),
+            ("session_border", "#496884"),
+            ("completion_menu_bg", "#0F2440"),
+            ("completion_menu_current_bg", "#254D73"),
+            ("selection_bg", "#2A587F"),
+            ("shell_dollar", "#5DB8F5"),
+            ("voice_status_bg", "#0F2440"),
+        ],
+    ),
+    (
+        "sisyphus",
+        "│",
+        &[
+            ("banner_title", "#F5F5F5"),
+            ("banner_accent", "#E7E7E7"),
+            ("banner_border", "#B7B7B7"),
+            ("banner_dim", "#5C5C5C"),
+            ("banner_text", "#D3D3D3"),
+            ("ui_accent", "#E7E7E7"),
+            ("ui_label", "#D3D3D3"),
+            ("ui_ok", "#919191"),
+            ("ui_error", "#E7E7E7"),
+            ("ui_warn", "#B7B7B7"),
+            ("prompt", "#D3D3D3"),
+            ("input_rule", "#656565"),
+            ("response_border", "#B7B7B7"),
+            ("status_bar_bg", "#202020"),
+            ("status_bar_text", "#D3D3D3"),
+            ("status_bar_strong", "#F5F5F5"),
+            ("status_bar_dim", "#6D6D6D"),
+            ("status_bar_good", "#B7B7B7"),
+            ("status_bar_warn", "#D3D3D3"),
+            ("status_bar_bad", "#E7E7E7"),
+            ("status_bar_critical", "#F5F5F5"),
+            ("session_label", "#919191"),
+            ("session_border", "#656565"),
+            ("completion_menu_bg", "#202020"),
+            ("completion_menu_current_bg", "#585858"),
+            ("selection_bg", "#666666"),
+            ("shell_dollar", "#E7E7E7"),
+            ("voice_status_bg", "#202020"),
+        ],
+    ),
+    (
+        "charizard",
+        "│",
+        &[
+            ("banner_title", "#FFD39A"),
+            ("banner_accent", "#F29C38"),
+            ("banner_border", "#C75B1D"),
+            ("banner_dim", "#C58A45"),
+            ("banner_text", "#FFF0D4"),
+            ("ui_accent", "#F29C38"),
+            ("ui_label", "#FFD39A"),
+            ("prompt", "#FFF0D4"),
+            ("input_rule", "#C75B1D"),
+            ("response_border", "#F29C38"),
+            ("status_bar_bg", "#2B160E"),
+            ("status_bar_text", "#FFF0D4"),
+            ("status_bar_strong", "#FFD39A"),
+            ("status_bar_dim", "#826144"),
+            ("status_bar_good", "#6BCB77"),
+            ("status_bar_warn", "#F29C38"),
+            ("status_bar_bad", "#E2832B"),
+            ("status_bar_critical", "#EF5350"),
+            ("session_label", "#FFD39A"),
+            ("session_border", "#7B593A"),
+            ("completion_menu_bg", "#0B0503"),
+            ("completion_menu_current_bg", "#4A1B07"),
+            ("completion_menu_meta_bg", "#120806"),
+            ("completion_menu_meta_current_bg", "#5A260D"),
+            ("selection_bg", "#5A260D"),
+            ("shell_dollar", "#F29C38"),
+            ("voice_status_bg", "#2B160E"),
+        ],
+    ),
 ];
 
 /// Parse a `#RRGGBB` hex color; anything else is `None`.
@@ -336,15 +739,18 @@ fn hex_color(text: &str) -> Option<Color> {
     Some(Color::Rgb(r, g, b))
 }
 
-/// Palette for a built-in skin name.
+/// Palette for a built-in skin name: the default palette with
+/// the skin's per-key overrides merged over it.
 fn builtin_skin_palette(name: &str) -> Option<SkinPalette> {
     let row = BUILTIN_SKINS.iter().find(|(n, ..)| *n == name)?;
-    Some(SkinPalette {
-        title: hex_color(row.1)?,
-        accent: hex_color(row.2)?,
-        border: hex_color(row.3)?,
-        prompt: hex_color(row.4)?,
-    })
+    let mut palette = SkinPalette::DEFAULT;
+    for (key, hex) in row.2 {
+        if let Some(color) = hex_color(hex) {
+            palette_set(&mut palette, key, color);
+        }
+    }
+    palette.tool_prefix = row.1;
+    Some(palette)
 }
 
 /// User skin names from `<profile>/skins/*.yaml` (file stems,
@@ -366,8 +772,10 @@ fn user_skin_names(home: &std::path::Path) -> Vec<String> {
 }
 
 /// Palette for `name`: built-ins first, then a user skin file
-/// whose `colors` carry any of the four repaint keys (missing
-/// keys fall back to the default palette's value).
+/// whose `colors` override any palette key (missing/invalid
+/// keys fall back to the default palette's value, mirroring
+/// upstream's merged-over-default build). A user `tool_prefix`
+/// string contributes its first character as the tool gutter.
 fn skin_palette_for(home: &std::path::Path, name: &str) -> Option<SkinPalette> {
     if let Some(palette) = builtin_skin_palette(name) {
         return Some(palette);
@@ -376,20 +784,26 @@ fn skin_palette_for(home: &std::path::Path, name: &str) -> Option<SkinPalette> {
     let text = std::fs::read_to_string(&path).ok()?;
     let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
     let colors = value.get("colors")?;
-    let pick = |key: &str, fallback: Color| -> Color {
-        colors
-            .get(key)
+    let mut palette = SkinPalette::DEFAULT;
+    for key in SKIN_COLOR_KEYS {
+        if let Some(color) = colors
+            .get(*key)
             .and_then(serde_json::Value::as_str)
             .and_then(hex_color)
-            .unwrap_or(fallback)
-    };
-    let default = SkinPalette::DEFAULT;
-    Some(SkinPalette {
-        title: pick("banner_title", default.title),
-        accent: pick("banner_accent", default.accent),
-        border: pick("banner_border", default.border),
-        prompt: pick("prompt", default.prompt),
-    })
+        {
+            palette_set(&mut palette, key, color);
+        }
+    }
+    if let Some(prefix) = value.get("tool_prefix").and_then(serde_json::Value::as_str)
+        && prefix.chars().next().is_some()
+    {
+        palette.tool_prefix = match prefix.chars().next().expect("non-empty checked") {
+            '╎' => "╎",
+            '│' => "│",
+            _ => "┊",
+        };
+    }
+    Some(palette)
 }
 
 /// All skin names `/skin` accepts (built-ins, then user files).
@@ -492,6 +906,351 @@ pub(crate) enum OverlayKind {
     Model,
     Session,
     Provider,
+    Palette,
+    /// `/rewind` prompt picker (values are store row ids).
+    Rewind,
+    /// `/rewind fork` picker (values are fork-through row ids).
+    Fork,
+    /// Destructive-action confirmation (`/clear` rotate).
+    Confirm,
+}
+
+/// `/details` visibility mode (upstream `details.ts` MODES).
+/// `Collapsed` has no folded-row renderer in this TUI yet, so
+/// requests for it are honest notices, never silently aliased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetailsMode {
+    Hidden,
+    Collapsed,
+    Expanded,
+}
+
+impl DetailsMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DetailsMode::Hidden => "hidden",
+            DetailsMode::Collapsed => "collapsed",
+            DetailsMode::Expanded => "expanded",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_lowercase().as_str() {
+            "hidden" => Some(DetailsMode::Hidden),
+            "collapsed" => Some(DetailsMode::Collapsed),
+            "expanded" => Some(DetailsMode::Expanded),
+            _ => None,
+        }
+    }
+
+    /// Next mode in MODES order (`nextDetailsMode` cycle).
+    pub fn next(&self) -> Self {
+        match self {
+            DetailsMode::Hidden => DetailsMode::Collapsed,
+            DetailsMode::Collapsed => DetailsMode::Expanded,
+            DetailsMode::Expanded => DetailsMode::Hidden,
+        }
+    }
+}
+
+/// `/statusbar` placement (upstream `core.ts` statusbar arm:
+/// `on` means top, bare/`toggle` flips off↔top).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusBarMode {
+    Off,
+    Top,
+    Bottom,
+}
+
+impl StatusBarMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StatusBarMode::Off => "off",
+            StatusBarMode::Top => "top",
+            StatusBarMode::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_lowercase().as_str() {
+            "off" => Some(StatusBarMode::Off),
+            "top" | "on" => Some(StatusBarMode::Top),
+            "bottom" => Some(StatusBarMode::Bottom),
+            _ => None,
+        }
+    }
+}
+
+/// `/statusbar indicator` spinner style (upstream `display.ts`
+/// indicator handler). Frame tables are this build's own;
+/// `kaomoji` is the historic default face set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndicatorStyle {
+    Ascii,
+    Emoji,
+    Kaomoji,
+    Unicode,
+}
+
+impl IndicatorStyle {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IndicatorStyle::Ascii => "ascii",
+            IndicatorStyle::Emoji => "emoji",
+            IndicatorStyle::Kaomoji => "kaomoji",
+            IndicatorStyle::Unicode => "unicode",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_lowercase().as_str() {
+            "ascii" => Some(IndicatorStyle::Ascii),
+            "emoji" => Some(IndicatorStyle::Emoji),
+            "kaomoji" => Some(IndicatorStyle::Kaomoji),
+            "unicode" => Some(IndicatorStyle::Unicode),
+            _ => None,
+        }
+    }
+}
+
+/// ASCII spinner frames for `/statusbar indicator ascii`.
+const ASCII_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+/// Emoji spinner frames for `/statusbar indicator emoji`.
+const EMOJI_FRAMES: [&str; 4] = ["🌀", "✨", "💫", "⭐"];
+/// Braille spinner frames for `/statusbar indicator unicode`
+/// (verb suppressed, upstream `showVerb=false` semantics).
+const UNICODE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Mouse tracking modes (upstream `normalizeMouseTracking`):
+/// `Wheel`/`Buttons` ask for subset tracking; this build's
+/// terminal layer only has full capture, so those modes enable
+/// full capture and say so honestly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseTrackingMode {
+    Off,
+    Wheel,
+    Buttons,
+    All,
+}
+
+impl MouseTrackingMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MouseTrackingMode::Off => "off",
+            MouseTrackingMode::Wheel => "wheel",
+            MouseTrackingMode::Buttons => "buttons",
+            MouseTrackingMode::All => "all",
+        }
+    }
+
+    pub fn from_config_str(word: &str) -> Option<Self> {
+        match word.trim().to_lowercase().as_str() {
+            "off" | "false" | "no" | "0" => Some(MouseTrackingMode::Off),
+            "wheel" | "scroll" => Some(MouseTrackingMode::Wheel),
+            "buttons" | "button" | "click" => Some(MouseTrackingMode::Buttons),
+            "all" | "on" | "any" | "full" => Some(MouseTrackingMode::All),
+            _ => None,
+        }
+    }
+}
+
+/// Normalize one `display.mouse_tracking` config value exactly
+/// (upstream `useConfigSync`/`agent_factory`): `false`/0 → off;
+/// `true`/null/numbers → all; known string aliases map to their
+/// preset; any other string → all.
+fn normalize_mouse_tracking_value(value: &serde_json::Value) -> MouseTrackingMode {
+    match value {
+        serde_json::Value::Bool(false) => MouseTrackingMode::Off,
+        serde_json::Value::Number(n) if n.as_i64() == Some(0) => MouseTrackingMode::Off,
+        serde_json::Value::String(text) => {
+            MouseTrackingMode::from_config_str(text).unwrap_or(MouseTrackingMode::All)
+        }
+        _ => MouseTrackingMode::All,
+    }
+}
+
+/// Parse an env toggle the upstream way (`parseToggle`): known
+/// truthy/falsy words only; anything else is `None` (fall
+/// through to the next precedence layer).
+fn parse_toggle_env(word: &str) -> Option<bool> {
+    match word.trim().to_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// An armed `/rewind` edit: nothing is cut until the edited
+/// prompt is submitted, at which point the store truncates at
+/// `row_id` after revalidating the target text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingRewind {
+    row_id: i64,
+    expected_text: String,
+    session_id: String,
+    turn: usize,
+}
+
+/// Live battery reading: percent and whether on AC power.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatteryReading {
+    pub pct: u8,
+    pub plugged: bool,
+}
+
+/// Battery cache TTL (upstream `_CACHE_TTL_SECONDS = 8`).
+const BATTERY_CACHE_TTL: Duration = Duration::from_secs(8);
+/// Double-Enter window (upstream `DOUBLE_ENTER_MS = 450`).
+const DOUBLE_ENTER_MS: u64 = 450;
+/// Queued-prompt preview rows (upstream `QUEUE_WINDOW = 3`).
+const QUEUE_WINDOW: usize = 3;
+
+/// `display.tool_progress` gating for live tool rows (`/verbose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolProgress {
+    Off,
+    New,
+    All,
+    Verbose,
+    Log,
+}
+
+impl ToolProgress {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ToolProgress::Off => "off",
+            ToolProgress::New => "new",
+            ToolProgress::All => "all",
+            ToolProgress::Verbose => "verbose",
+            ToolProgress::Log => "log",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_lowercase().as_str() {
+            "off" => Some(ToolProgress::Off),
+            "new" => Some(ToolProgress::New),
+            "all" => Some(ToolProgress::All),
+            "verbose" => Some(ToolProgress::Verbose),
+            "log" => Some(ToolProgress::Log),
+            _ => None,
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            ToolProgress::Off => ToolProgress::New,
+            ToolProgress::New => ToolProgress::All,
+            ToolProgress::All => ToolProgress::Verbose,
+            ToolProgress::Verbose => ToolProgress::Log,
+            ToolProgress::Log => ToolProgress::Off,
+        }
+    }
+
+    /// Reasoning rows show only in the fuller modes.
+    fn shows_reasoning(&self) -> bool {
+        matches!(
+            self,
+            ToolProgress::All | ToolProgress::Verbose | ToolProgress::Log
+        )
+    }
+}
+
+/// Slash command names offered by the fuzzy palette (`/palette`,
+/// Ctrl+P). Static: the same surface `/help` lists.
+pub(crate) const SLASH_COMMANDS: &[&str] = &[
+    "help",
+    "status",
+    "whoami",
+    "profile",
+    "context",
+    "version",
+    "model",
+    "providers",
+    "connectors",
+    "connect",
+    "new",
+    "list",
+    "resume",
+    "title",
+    "history",
+    "tools",
+    "skills",
+    "config",
+    "logs",
+    "save",
+    "retry",
+    "undo",
+    "stop",
+    "queue",
+    "steer",
+    "copy",
+    "compress",
+    "setup",
+    "agents",
+    "busy",
+    "details",
+    "statusbar",
+    "memory",
+    "branch",
+    "fork",
+    "rewind",
+    "git",
+    "clear",
+    "goal",
+    "loop",
+    "curator",
+    "diff",
+    "rollback",
+    "replay",
+    "prompt",
+    "verbose",
+    "timestamps",
+    "usage",
+    "journey",
+    "plugins",
+    "platforms",
+    "billing",
+    "theme",
+    "skin",
+    "mouse",
+    "reload",
+    "personality",
+    "plan",
+    "cron",
+    "kanban",
+    "insights",
+    "bundles",
+    "worktree",
+    "paste",
+    "image",
+    "btw",
+    "reasoning",
+    "fast",
+    "footer",
+    "pause",
+    "palette",
+    "debug",
+    "yolo",
+    "approvals",
+    "approve",
+    "deny",
+    "login",
+    "exit",
+    "quit",
+];
+
+fn palette_overlay(filter: &str) -> Overlay {
+    Overlay {
+        kind: OverlayKind::Palette,
+        title: "Command palette".to_owned(),
+        items: SLASH_COMMANDS
+            .iter()
+            .map(|name| ((*name).to_owned(), format!("/{name}")))
+            .collect(),
+        selected: 0,
+        filter: filter.to_owned(),
+    }
 }
 
 /// Modal picker state: filterable list, `↑↓` + Enter, Esc closes.
@@ -563,6 +1322,18 @@ pub struct App {
     overlay: Option<Overlay>,
     /// `/verbose`: reasoning rows render while a turn streams.
     verbose: bool,
+    /// `display.tool_progress` mode; `verbose` bool mirrors the
+    /// reasoning-visible modes for the existing renderer gate.
+    tool_progress: ToolProgress,
+    /// Session `/reasoning` override: outer `None` inherits config,
+    /// `Some(None)` is an explicit off.
+    reasoning_override: Option<Option<String>>,
+    /// Session `/fast` override, same shape as `reasoning_override`.
+    service_tier_override: Option<Option<String>>,
+    /// `display.runtime_footer.enabled` mirror (`/footer` toggles).
+    runtime_footer_enabled: bool,
+    /// Staged `/image` + `/paste` attachments for the next turn.
+    attached_images: Vec<std::path::PathBuf>,
     /// `/timestamps`: `[HH:MM]` prefixes on new transcript rows.
     show_timestamps: bool,
     /// Drafts submitted with Enter while a turn runs, drained one
@@ -570,8 +1341,38 @@ pub struct App {
     queue: VecDeque<String>,
     /// `/details`: live pending tool rows show their args tail.
     show_tool_args: bool,
-    /// `/statusbar`: the bottom status bar renders.
+    /// `/details` overall mode (section overrides win where set).
+    details_mode: DetailsMode,
+    /// `/details thinking <mode>` override; `None` follows the
+    /// overall mode and then `/verbose`.
+    details_thinking: Option<DetailsMode>,
+    /// `/statusbar`: the bottom status bar renders (`mode != Off`
+    /// mirror kept for existing gates/tests).
     show_statusbar: bool,
+    /// `/statusbar` placement (top/bottom/off).
+    statusbar_mode: StatusBarMode,
+    /// `/statusbar battery`: show the battery segment when a
+    /// battery reading exists on this machine.
+    battery_enabled: bool,
+    /// Battery reading cache (`(read_at, reading)`); `None`
+    /// reading means no battery was detected.
+    battery_cache: RefCell<Option<(Instant, Option<BatteryReading>)>>,
+    /// `/statusbar indicator` spinner style.
+    indicator: IndicatorStyle,
+    /// `/verbose focus`: live tool rows are hidden while set.
+    focus_view: bool,
+    /// Tool-progress mode stashed when focus turned on, so
+    /// turning focus off restores it.
+    focus_stash: Option<ToolProgress>,
+    /// Armed `/rewind` edit awaiting its resubmit.
+    pending_rewind: Option<PendingRewind>,
+    /// Last empty-Enter press time (double-Enter dispatch).
+    last_empty_enter: Option<Instant>,
+    /// Normalized mouse tracking mode (`/mouse` presets).
+    mouse_mode: MouseTrackingMode,
+    /// Wizard picker row geometry for mouse clicks (same
+    /// contract as `overlay_hits`).
+    setup_hits: RefCell<Vec<OverlayHit>>,
     /// Queue index loaded into the composer for editing
     /// (Up/Down cycles queued drafts; Esc cancels, Ctrl-X
     /// deletes). While set, the runner pauses queue draining.
@@ -613,10 +1414,7 @@ impl PendingApproval {
 /// Approval-card body lines (shared by the card renderer and tests):
 /// redacted command, reason keys, and the choice keys.
 fn approval_card_lines_for(request: &ApprovalRequest) -> Vec<String> {
-    let mut lines = vec![
-        "Approval needed — terminal command:".to_owned(),
-        request.command.clone(),
-    ];
+    let mut lines = vec!["Approval needed:".to_owned(), request.command.clone()];
     for reason in &request.reasons {
         lines.push(format!("  - {reason}"));
     }
@@ -636,25 +1434,87 @@ enum LiveRow {
     },
 }
 
-/// Boot-time mouse default from an env lookup (split out so
-/// tests can pin the precedence without mutating process env):
-/// explicit tracking mode wins (`off`/`none`/`0`/`false`
-/// disable, anything else enables), then the disable flag,
-/// then Termux defaults off; otherwise on.
+/// `HERMES_TUI_NATIVE` env switch (upstream boot layer 1:
+/// native mode disables tracking before every other check).
+const MOUSE_NATIVE_ENV: &str = "HERMES_TUI_NATIVE";
+/// `HERMES_TUI_TERMUX_MODE` opt-out: truthy re-enables tracking
+/// under Termux (upstream `isTermuxTuiMode` override).
+const TERMUX_MODE_ENV: &str = "HERMES_TUI_TERMUX_MODE";
+/// Termux prefix env (present alongside `TERMUX_VERSION`).
+const TERMUX_PREFIX_ENV: &str = "PREFIX";
+
+/// Boot-time mouse mode from an env lookup (split out so tests
+/// can pin the precedence without mutating process env),
+/// mirroring upstream `env.ts` order: `HERMES_TUI_NATIVE`
+/// truthy → off; explicit tracking toggle → on/off; Termux
+/// (unless mode-opted-in) → off; disable flag truthy → off;
+/// otherwise all. Unknown toggle words fall through.
+fn mouse_mode_from_env(get: &dyn Fn(&str) -> Option<String>) -> MouseTrackingMode {
+    if get(MOUSE_NATIVE_ENV).as_deref().and_then(parse_toggle_env) == Some(true) {
+        return MouseTrackingMode::Off;
+    }
+    if let Some(mode) = get(MOUSE_TRACKING_ENV)
+        && let Some(on) = parse_toggle_env(&mode)
+    {
+        return if on {
+            MouseTrackingMode::All
+        } else {
+            MouseTrackingMode::Off
+        };
+    }
+    let termux = get(TERMUX_VERSION_ENV).is_some_and(|v| !v.trim().is_empty())
+        || get(TERMUX_PREFIX_ENV).is_some_and(|v| !v.trim().is_empty());
+    let termux_opt_out = get(TERMUX_MODE_ENV).as_deref().and_then(parse_toggle_env) == Some(true);
+    if termux && !termux_opt_out {
+        return MouseTrackingMode::Off;
+    }
+    if get(MOUSE_DISABLE_ENV).as_deref().and_then(parse_toggle_env) == Some(true) {
+        return MouseTrackingMode::Off;
+    }
+    MouseTrackingMode::All
+}
+
+/// Configured mouse mode from the profile config:
+/// `display.mouse_tracking` when the key exists, else the
+/// legacy `display.tui_mouse` when present (upstream hasOwn
+/// semantics). `None` when neither key exists or the config
+/// does not parse.
+fn mouse_mode_from_config(home: &std::path::Path) -> Option<MouseTrackingMode> {
+    let config = read_profile_config_value(home).ok()?;
+    let display = config.get("display")?.as_object()?;
+    if let Some(value) = display.get("mouse_tracking") {
+        return Some(normalize_mouse_tracking_value(value));
+    }
+    display.get("tui_mouse").map(normalize_mouse_tracking_value)
+}
+
+/// Boot precedence for this build (documented divergence from
+/// upstream's hydration quirk, which lets an absent config key
+/// override the env default): explicit env toggle wins, then a
+/// configured mode, then the env boot defaults.
+fn boot_mouse_mode(
+    home: &std::path::Path,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> MouseTrackingMode {
+    if let Some(mode) = get(MOUSE_TRACKING_ENV)
+        && let Some(on) = parse_toggle_env(&mode)
+    {
+        return if on {
+            MouseTrackingMode::All
+        } else {
+            MouseTrackingMode::Off
+        };
+    }
+    if let Some(mode) = mouse_mode_from_config(home) {
+        return mode;
+    }
+    mouse_mode_from_env(get)
+}
+
+/// Boot-time mouse default from an env lookup: enabled unless
+/// the env boot mode is `Off`.
 fn mouse_enabled_from(get: &dyn Fn(&str) -> Option<String>) -> bool {
-    if let Some(mode) = get(MOUSE_TRACKING_ENV) {
-        let mode = mode.trim().to_lowercase();
-        if !mode.is_empty() {
-            return !matches!(mode.as_str(), "off" | "none" | "0" | "false");
-        }
-    }
-    if get(MOUSE_DISABLE_ENV).is_some() {
-        return false;
-    }
-    if get(TERMUX_VERSION_ENV).is_some() {
-        return false;
-    }
-    true
+    mouse_mode_from_env(get) != MouseTrackingMode::Off
 }
 
 /// Boot-time mouse default from the process environment.
@@ -711,10 +1571,27 @@ impl App {
             live_rows: Vec::new(),
             overlay: None,
             verbose: false,
+            tool_progress: ToolProgress::All,
+            reasoning_override: None,
+            service_tier_override: None,
+            runtime_footer_enabled: false,
+            attached_images: Vec::new(),
             show_timestamps: false,
             queue: VecDeque::new(),
             show_tool_args: true,
+            details_mode: DetailsMode::Expanded,
+            details_thinking: None,
             show_statusbar: true,
+            statusbar_mode: StatusBarMode::Bottom,
+            battery_enabled: false,
+            battery_cache: RefCell::new(None),
+            indicator: IndicatorStyle::Kaomoji,
+            focus_view: false,
+            focus_stash: None,
+            pending_rewind: None,
+            last_empty_enter: None,
+            mouse_mode: mouse_mode_from_env(&|name| std::env::var(name).ok()),
+            setup_hits: RefCell::new(Vec::new()),
             queue_edit: None,
             setup: None,
             mouse_enabled: mouse_default_enabled(),
@@ -799,7 +1676,41 @@ impl App {
         self.clamp_scroll();
     }
 
+    /// Persist completed tool rows into the transcript before the
+    /// live rows clear (upstream Ink archives the turn's tool
+    /// trail permanently). Only `Tool` rows with a result flush,
+    /// in arrival order, as one sanitized single-line stored row
+    /// each (`Tool: ✓ name — preview`); unfinished tool rows and
+    /// streamed Text/Reasoning rows are dropped (the final reply
+    /// replaces them). Call only at turn-finish boundaries:
+    /// draining here is what makes the direct `finish_turn` sites
+    /// (steered turns) flush too.
+    fn flush_completed_tool_rows(&mut self) {
+        let rows = std::mem::take(&mut self.live_rows);
+        for row in rows {
+            if let LiveRow::Tool {
+                name,
+                result: Some((is_error, preview)),
+                ..
+            } = row
+            {
+                let clean = sanitize_tool_preview(&preview);
+                let glyph = if is_error { '✗' } else { '✓' };
+                let line = if clean.is_empty() {
+                    format!("Tool: {glyph} {name}")
+                } else {
+                    format!("Tool: {glyph} {name} — {clean}")
+                };
+                self.transcript.push(line);
+            }
+        }
+        self.clamp_scroll();
+    }
+
     fn finish_turn(&mut self) {
+        // Completed tool rows survive into the transcript before
+        // the live rows clear (BLOCKED previews included).
+        self.flush_completed_tool_rows();
         // Turn completion clears any open approval card (its reply
         // sender drops with the field, so a still-waiting prompt
         // answers Deny rather than hanging).
@@ -815,6 +1726,19 @@ impl App {
     /// text fragments merge into the trailing text row, argument
     /// fragments append to the matching pending tool row.
     pub fn on_live(&mut self, event: LiveEvent) {
+        // tool_progress gating: Off drops tool rows entirely; New
+        // keeps start/result but never accumulates argument tails.
+        match &event {
+            LiveEvent::ToolStart(_) | LiveEvent::ToolArgs(_, _) | LiveEvent::ToolResult { .. }
+                if self.tool_progress == ToolProgress::Off =>
+            {
+                return;
+            }
+            LiveEvent::ToolArgs(_, _) if self.tool_progress == ToolProgress::New => {
+                return;
+            }
+            _ => {}
+        }
         match event {
             LiveEvent::Text(fragment) => match self.live_rows.last_mut() {
                 Some(LiveRow::Text(text)) => text.push_str(&fragment),
@@ -916,6 +1840,46 @@ impl App {
         self.prompt_count += 1;
     }
 
+    /// Stage one image for the next turn (duplicates kept).
+    pub fn attach_image(&mut self, path: std::path::PathBuf) {
+        self.attached_images.push(path);
+    }
+
+    /// Take every staged image, leaving the composer clean.
+    pub fn take_attached_images(&mut self) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.attached_images)
+    }
+
+    /// Begin a turn carrying staged images: `last_user_text` keeps
+    /// the caption (may be empty); the `You:` row falls back to an
+    /// attachment summary for image-only submits.
+    pub fn begin_turn_with_images(&mut self, caption: &str, images: &[std::path::PathBuf]) {
+        if images.is_empty() {
+            self.begin_turn(caption);
+            return;
+        }
+        self.last_user_text = caption.to_owned();
+        let display = if caption.trim().is_empty() {
+            let names: Vec<String> = images
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string())
+                })
+                .collect();
+            format!("[User attached image: {}]", names.join(", "))
+        } else {
+            caption.to_owned()
+        };
+        let stamped = self.stamp(&display);
+        self.transcript.push(format!("You: {stamped}"));
+        self.busy = true;
+        self.busy_since = Some(Instant::now());
+        self.scroll_offset = 0;
+        self.prompt_count += 1;
+    }
+
     /// Number of drafts waiting in the submit queue.
     pub fn queue_len(&self) -> usize {
         self.queue.len()
@@ -944,6 +1908,22 @@ impl App {
             lines.push(format!("{}. {text}", index + 1));
         }
         lines
+    }
+
+    /// Whether reasoning live rows render: a `/details thinking`
+    /// override wins, then the overall details mode, then the
+    /// `/verbose` mirror. `Collapsed` is never stored by the
+    /// `/details` arm (no folded renderer yet), so it falls
+    /// through to `/verbose`.
+    pub fn reasoning_visible(&self) -> bool {
+        match self.details_thinking {
+            Some(DetailsMode::Hidden) => false,
+            Some(DetailsMode::Expanded) => true,
+            _ => match self.details_mode {
+                DetailsMode::Hidden => false,
+                _ => self.verbose,
+            },
+        }
     }
 
     /// Whether a queued draft is loaded into the composer for
@@ -1060,6 +2040,22 @@ impl App {
         removed
     }
 
+    /// Trim the transcript back to keeping only the first
+    /// `keep` exchanges (the `/rewind` UI half; the store half
+    /// is `StoreHolder::undo_to_message`). Returns how many
+    /// exchanges were trimmed.
+    pub fn trim_to_turn(&mut self, keep: usize) -> usize {
+        let you_rows = self
+            .transcript
+            .iter()
+            .filter(|line| line.starts_with("You:"))
+            .count();
+        if keep >= you_rows {
+            return 0;
+        }
+        self.trim_exchanges_back(you_rows - keep)
+    }
+
     /// Trim the transcript back `n` exchanges: truncate at the
     /// nth-from-last `You:` row (stamped rows included), clearing
     /// live rows. Returns how many exchanges were actually trimmed
@@ -1089,7 +2085,10 @@ impl App {
     }
 
     /// Append a finished assistant reply and mark the turn done.
+    /// Completed tool rows flush first, so the stored order is
+    /// You → Tool rows → Assistant (upstream Ink trail order).
     pub fn append_reply(&mut self, text: &str) {
+        self.flush_completed_tool_rows();
         let mut lines = text.lines();
         match lines.next() {
             Some(first) => {
@@ -1106,7 +2105,9 @@ impl App {
     }
 
     /// Append a turn error line and mark the turn done.
+    /// Completed tool rows flush first, before the Error line.
     pub fn append_error(&mut self, error: &str) {
+        self.flush_completed_tool_rows();
         let stamped = self.stamp(error);
         self.transcript.push(format!("Error: {stamped}"));
         self.finish_turn();
@@ -1559,6 +2560,40 @@ impl App {
                 Action::None
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // Setup wizard picker rows (same first-click-select,
+                // second-click-confirm contract as the overlay):
+                // hits are recorded by `draw_setup` for the Model
+                // and Terminal steps only.
+                if self.setup.is_some() {
+                    let hits = self.setup_hits.borrow().clone();
+                    let Some(&(_, _, _, index)) = hits.iter().find(|(y, x0, x1, _)| {
+                        event.row == *y && event.column >= *x0 && event.column < *x1
+                    }) else {
+                        return Action::None;
+                    };
+                    let (step, selected) = match self.setup.as_ref() {
+                        Some(wizard) => (
+                            wizard.step,
+                            match wizard.step {
+                                SetupStep::Model => wizard.model_selected,
+                                SetupStep::Terminal => wizard.terminal_selected,
+                                _ => usize::MAX,
+                            },
+                        ),
+                        None => return Action::None,
+                    };
+                    if index == selected {
+                        return self.setup_advance();
+                    }
+                    if let Some(wizard) = &mut self.setup {
+                        match step {
+                            SetupStep::Model => wizard.model_selected = index,
+                            SetupStep::Terminal => wizard.terminal_selected = index,
+                            _ => {}
+                        }
+                    }
+                    return Action::None;
+                }
                 if !self.overlay.is_some() {
                     return Action::None;
                 }
@@ -1641,8 +2676,36 @@ impl App {
         if self.setup.is_some() {
             return self.handle_setup_key(key);
         }
+        // Shift+Tab toggles YOLO (persist-then-flip in the
+        // runner). The approval card and setup wizard above own
+        // their keys; an open picker does not block the toggle.
+        // Plain Tab is untouched (no completions in this TUI).
+        if matches!(key.code, KeyCode::BackTab | KeyCode::Tab)
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            return Action::ToggleYolo;
+        }
         if self.overlay.is_some() {
             return self.handle_overlay_key(key);
+        }
+        // Ctrl-K force-sends the front queued draft immediately
+        // (busy: interrupt-and-resubmit in the runner; idle:
+        // dispatch now). With an empty queue it is swallowed.
+        if matches!(key.code, KeyCode::Char('k' | 'K'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return match self.queue.pop_front() {
+                Some(front) => {
+                    self.queue_edit = None;
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.last_empty_enter = None;
+                    Action::ForceSend(front)
+                }
+                None => Action::None,
+            };
         }
         // Queue editing owns Esc/Ctrl-X/Up/Down/Enter while a
         // queued draft is loaded; other keys fall through to
@@ -1676,19 +2739,27 @@ impl App {
                     self.queue_edit = None;
                     self.input.clear();
                     self.cursor = 0;
+                    self.last_empty_enter = None;
                     if self.busy {
-                        if text.trim_start().starts_with('/') {
+                        // Only turnless passthrough slashes dispatch
+                        // mid-turn (same set as the busy Enter arm);
+                        // other edited drafts requeue at the front.
+                        if text.trim_start().starts_with('/')
+                            && busy_passthrough_name(&slash_name_of(&text))
+                        {
                             return Action::Submit(text);
                         }
-                        // Edited prompts promote to the front of
-                        // the queue (next drained after this turn).
                         self.queue.push_front(text);
                         return Action::None;
                     }
                     if text.trim_start().starts_with('/') {
                         return Action::Submit(text);
                     }
-                    self.begin_turn(&text);
+                    // An armed /rewind begins its turn in the runner
+                    // (after the store cut), not here.
+                    if self.pending_rewind.is_none() || text.starts_with('!') {
+                        self.begin_turn(&text);
+                    }
                     return Action::Submit(text);
                 }
                 _ => {}
@@ -1713,6 +2784,10 @@ impl App {
                 self.scroll_offset = 0;
                 Action::None
             }
+            KeyCode::Char('p' | 'P') if ctrl => {
+                self.overlay = Some(palette_overlay(""));
+                Action::None
+            }
             KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => Action::None,
             KeyCode::Esc => {
                 if self.busy {
@@ -1724,37 +2799,34 @@ impl App {
             KeyCode::Enter => {
                 if self.busy {
                     // `/stop` submits mid-turn (interrupt, unchanged);
-                    // turnless local commands that must act now
-                    // (`/steer`, `/queue`, `/busy`, `/details`,
-                    // `/statusbar`, `/copy`) also pass through to the
-                    // runner without becoming turns. Every other
-                    // draft queues FIFO and drains after this turn.
+                    // turnless local commands in the passthrough set
+                    // also dispatch now. Every other draft queues
+                    // FIFO and drains after this turn. A second
+                    // empty Enter within DOUBLE_ENTER_MS interrupts
+                    // (upstream double-tap; the queue drains on
+                    // settle at loop top).
                     if self.input.trim() == "/stop" {
                         self.input.clear();
                         self.cursor = 0;
+                        self.last_empty_enter = None;
                         return Action::Submit("/stop".to_owned());
                     }
                     if self.input.trim().is_empty() {
+                        let now = Instant::now();
+                        let double = self.last_empty_enter.is_some_and(|at| {
+                            at.elapsed() <= Duration::from_millis(DOUBLE_ENTER_MS)
+                        });
+                        self.last_empty_enter = Some(now);
+                        if double {
+                            self.last_empty_enter = None;
+                            return Action::Interrupt;
+                        }
                         return Action::None;
                     }
+                    self.last_empty_enter = None;
                     let draft = self.input.clone();
-                    let first = draft.split_whitespace().next().unwrap_or("");
-                    let slash_name = first.trim_start_matches('/').to_lowercase();
                     let passthrough = draft.trim_start().starts_with('/')
-                        && matches!(
-                            slash_name.as_str(),
-                            "steer"
-                                | "s"
-                                | "queue"
-                                | "q"
-                                | "busy"
-                                | "details"
-                                | "statusbar"
-                                | "copy"
-                                | "yolo"
-                                | "approvals"
-                                | "mouse"
-                        );
+                        && busy_passthrough_name(&slash_name_of(&draft));
                     self.input.clear();
                     self.cursor = 0;
                     if passthrough {
@@ -1763,9 +2835,30 @@ impl App {
                     self.queue.push_back(draft);
                     return Action::None;
                 }
-                if self.input.trim().is_empty() {
+                if self.input.trim().is_empty() && self.attached_images.is_empty() {
+                    // Idle double-Enter with queued drafts dispatches
+                    // the front draft now (upstream parity).
+                    let now = Instant::now();
+                    let double = self
+                        .last_empty_enter
+                        .is_some_and(|at| at.elapsed() <= Duration::from_millis(DOUBLE_ENTER_MS));
+                    self.last_empty_enter = Some(now);
+                    if double && !self.queue.is_empty() {
+                        self.last_empty_enter = None;
+                        self.queue_edit = None;
+                        let front = self.queue.pop_front().expect("non-empty checked");
+                        if front.trim_start().starts_with('/') {
+                            return Action::Submit(front);
+                        }
+                        let images = self.attached_images.clone();
+                        if self.pending_rewind.is_none() || front.starts_with('!') {
+                            self.begin_turn_with_images(&front, &images);
+                        }
+                        return Action::Submit(front);
+                    }
                     return Action::None;
                 }
+                self.last_empty_enter = None;
                 let text = self.input.clone();
                 self.input.clear();
                 self.cursor = 0;
@@ -1774,7 +2867,12 @@ impl App {
                     // they never become model turns and never set busy.
                     return Action::Submit(text);
                 }
-                self.begin_turn(&text);
+                let images = self.attached_images.clone();
+                // An armed /rewind begins its turn in the runner
+                // (after the store cut), not here.
+                if self.pending_rewind.is_none() || text.starts_with('!') {
+                    self.begin_turn_with_images(&text, &images);
+                }
                 Action::Submit(text)
             }
             KeyCode::Backspace => {
@@ -1924,6 +3022,7 @@ impl hermes_agent::TurnObserver for ChannelObserver {
 /// Spawn one chat turn on a cloned context (session/model
 /// overrides applied), reporting `(reply, ctx estimate)`; live
 /// fragments stream through `live_tx`'s observer.
+#[allow(clippy::too_many_arguments)] // runner plumbing bundle, mirrors prior call shape
 fn spawn_turn(
     turn_tx: &mpsc::Sender<Result<(String, Option<usize>), String>>,
     live_tx: &mpsc::Sender<LiveEvent>,
@@ -1931,6 +3030,9 @@ fn spawn_turn(
     ctx: &ChatContext,
     session_override: &Option<String>,
     model_override: &Option<String>,
+    reasoning_override: &Option<Option<String>>,
+    service_tier_override: &Option<Option<String>>,
+    images: &[std::path::PathBuf],
     text: &str,
 ) -> hermes_agent::CancellationToken {
     let tx = turn_tx.clone();
@@ -1956,6 +3058,13 @@ fn spawn_turn(
     if let Some(m) = model_override {
         turn_ctx.model = m.clone();
     }
+    if let Some(effort) = reasoning_override {
+        turn_ctx.reasoning_effort = effort.clone();
+    }
+    if let Some(tier) = service_tier_override {
+        turn_ctx.service_tier = tier.clone();
+    }
+    let images = images.to_vec();
     let approval_prompt: Arc<dyn hermes_security::ApprovalPrompt> = Arc::new(
         super::approval::ChannelApprovalPrompt::new(approval_tx.clone()),
     );
@@ -1964,6 +3073,7 @@ fn spawn_turn(
         let result = super::run_one_turn_with_usage(
             &turn_ctx,
             &text,
+            &images,
             Some(observer),
             Some(turn_cancel),
             Some(approval_prompt),
@@ -1985,6 +3095,9 @@ fn clone_context(ctx: &ChatContext) -> ChatContext {
         skills_roots: ctx.skills_roots.clone(),
         approvals: ctx.approvals.clone(),
         max_turns: ctx.max_turns,
+        reasoning_effort: ctx.reasoning_effort.clone(),
+        service_tier: ctx.service_tier.clone(),
+        runtime_footer_enabled: ctx.runtime_footer_enabled,
     }
 }
 
@@ -2128,8 +3241,17 @@ fn fmt_duration(duration: Duration) -> String {
     }
 }
 
-fn spinner_frame(tick: u64) -> &'static str {
-    KAOMOJI_FACES[((tick / 25) % KAOMOJI_FACES.len() as u64) as usize]
+fn spinner_frame(tick: u64, style: IndicatorStyle) -> &'static str {
+    match style {
+        IndicatorStyle::Kaomoji => {
+            KAOMOJI_FACES[((tick / 25) % KAOMOJI_FACES.len() as u64) as usize]
+        }
+        IndicatorStyle::Ascii => ASCII_FRAMES[((tick / 25) % ASCII_FRAMES.len() as u64) as usize],
+        IndicatorStyle::Emoji => EMOJI_FRAMES[((tick / 25) % EMOJI_FRAMES.len() as u64) as usize],
+        IndicatorStyle::Unicode => {
+            UNICODE_FRAMES[((tick / 10) % UNICODE_FRAMES.len() as u64) as usize]
+        }
+    }
 }
 
 /// Verb rotates every 25 ticks (2500ms at the 100ms cadence).
@@ -2150,12 +3272,63 @@ fn pad_verb(verb: &str) -> String {
 
 fn busy_status_text(app: &App) -> String {
     let elapsed = app.busy_elapsed().unwrap_or_default();
-    format!(
-        "{} {} · {}",
-        spinner_frame(app.tick_count()),
-        pad_verb(verb_for_tick(app.tick_count())),
-        fmt_duration(elapsed)
-    )
+    let frame = spinner_frame(app.tick_count(), app.indicator);
+    if app.indicator == IndicatorStyle::Unicode {
+        // Braille indicator: no verb (upstream showVerb=false).
+        format!("{frame} · {}", fmt_duration(elapsed))
+    } else {
+        format!(
+            "{frame} {} · {}",
+            pad_verb(verb_for_tick(app.tick_count())),
+            fmt_duration(elapsed)
+        )
+    }
+}
+
+/// Read one battery from a power-supply root (injectable for
+/// tests): the first `BAT*` entry with a parseable `capacity`
+/// (clamped 0–100); `Charging`/`Full` status counts as plugged.
+/// `None` when no battery exists under `root`.
+fn battery_reading_at(root: &std::path::Path) -> Option<BatteryReading> {
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("BAT"))
+        })
+        .collect();
+    entries.sort();
+    for dir in entries {
+        let Ok(capacity) = std::fs::read_to_string(dir.join("capacity")) else {
+            continue;
+        };
+        let Ok(pct) = capacity.trim().parse::<i64>() else {
+            continue;
+        };
+        let status = std::fs::read_to_string(dir.join("status"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        return Some(BatteryReading {
+            pct: pct.clamp(0, 100) as u8,
+            plugged: matches!(status.as_str(), "Charging" | "Full"),
+        });
+    }
+    None
+}
+
+/// Cached live battery reading for the status bar (8s TTL,
+/// upstream cache semantics; `render` draws on tick cadence).
+fn battery_reading(app: &App) -> Option<BatteryReading> {
+    if let Some((at, reading)) = *app.battery_cache.borrow()
+        && at.elapsed() < BATTERY_CACHE_TTL
+    {
+        return reading;
+    }
+    let reading = battery_reading_at(std::path::Path::new("/sys/class/power_supply"));
+    *app.battery_cache.borrow_mut() = Some((Instant::now(), reading));
+    reading
 }
 
 /// One styled character; wrapping and inline markdown operate on
@@ -2165,6 +3338,60 @@ type StyledChars = Vec<(char, Style)>;
 
 fn styled_text(text: &str, style: Style) -> StyledChars {
     text.chars().map(|ch| (ch, style)).collect()
+}
+
+/// Collapse a tool-result preview to one stored line: newlines,
+/// tabs, and other control characters become spaces and
+/// whitespace runs collapse to single spaces, so a preview can
+/// never forge a stored `You:` row (which would poison
+/// `trim_last_exchange` anchoring).
+fn sanitize_tool_preview(preview: &str) -> String {
+    let cleaned: String = preview
+        .chars()
+        .map(|ch| {
+            if ch == '\n' || ch == '\r' || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Render the body of a stored `Tool:` row (`✓ name — preview`):
+/// glyph styled OK/ERROR, tool name styled TOOL, preview styled
+/// TEXT on success and ERROR on failure (mirrors the live tool
+/// row styles). Unparseable rows render plainly.
+fn stored_tool_styled(rest: &str, palette: &SkinPalette) -> StyledChars {
+    let Some(glyph) = rest.chars().next() else {
+        return styled_text(rest, Style::default().fg(palette.banner_text));
+    };
+    let (glyph_style, tail_style) = match glyph {
+        '✓' => (
+            Style::default().fg(palette.ui_ok),
+            Style::default().fg(palette.banner_text),
+        ),
+        '✗' => (
+            Style::default().fg(palette.ui_error),
+            Style::default().fg(palette.ui_error),
+        ),
+        _ => (
+            Style::default().fg(palette.banner_dim),
+            Style::default().fg(palette.banner_text),
+        ),
+    };
+    let after = &rest[glyph.len_utf8()..];
+    let after = after.strip_prefix(' ').unwrap_or(after);
+    let mut body = styled_text(&format!("{glyph} "), glyph_style);
+    match after.split_once(" — ") {
+        Some((name, preview)) => {
+            body.extend(styled_text(name, Style::default().fg(palette.ui_accent)));
+            body.extend(styled_text(&format!(" — {preview}"), tail_style));
+        }
+        None => body.extend(styled_text(after, Style::default().fg(TOOL))),
+    }
+    body
 }
 
 fn spans_from_styled(chars: &StyledChars) -> Vec<Span<'static>> {
@@ -2286,7 +3513,7 @@ fn find_seq(chars: &[char], from: usize, needle: &[char]) -> Option<usize> {
 /// _italic_ (word-boundary only), ~~strike~~, ==highlight==, and
 /// [label](url) links. Markers are stripped and replaced with
 /// styles; unmatched markers stay literal.
-fn inline_styled(text: &str, base: Style) -> StyledChars {
+fn inline_styled(text: &str, base: Style, accent_color: Color) -> StyledChars {
     let chars: Vec<char> = text.chars().collect();
     let mut out: StyledChars = Vec::new();
     let mut i = 0usize;
@@ -2295,7 +3522,7 @@ fn inline_styled(text: &str, base: Style) -> StyledChars {
         let boundary = i == 0 || chars[i - 1] == ' ';
         let pair: Option<(usize, Style, usize)> = if ch == '`' {
             find_seq(&chars, i + 1, &['`'])
-                .map(|end| (end, base.fg(ACCENT).add_modifier(Modifier::DIM), 1))
+                .map(|end| (end, base.fg(accent_color).add_modifier(Modifier::DIM), 1))
         } else if ch == '*' && chars.get(i + 1) == Some(&'*') {
             find_seq(&chars, i + 2, &['*', '*'])
                 .map(|end| (end, base.add_modifier(Modifier::BOLD), 2))
@@ -2333,7 +3560,7 @@ fn inline_styled(text: &str, base: Style) -> StyledChars {
         {
             let label: StyledChars = chars[i + 1..close]
                 .iter()
-                .map(|c| (*c, base.fg(ACCENT).add_modifier(Modifier::UNDERLINED)))
+                .map(|c| (*c, base.fg(accent_color).add_modifier(Modifier::UNDERLINED)))
                 .collect();
             if !label.is_empty() {
                 out.extend(label);
@@ -2348,9 +3575,9 @@ fn inline_styled(text: &str, base: Style) -> StyledChars {
 }
 
 /// User body style: label color, with `@word` segments in accent.
-fn user_styled(text: &str) -> StyledChars {
-    let label = Style::default().fg(LABEL);
-    let accent = Style::default().fg(ACCENT);
+fn user_styled(text: &str, palette: &SkinPalette) -> StyledChars {
+    let label = Style::default().fg(palette.ui_label);
+    let accent = Style::default().fg(palette.ui_accent);
     let mut out: StyledChars = Vec::new();
     let mut word_start = true;
     let mut in_at_word = false;
@@ -2372,15 +3599,23 @@ fn user_styled(text: &str) -> StyledChars {
 
 /// Python logo block above the panel: at 95+ columns, with a
 /// blank row after (`banner.py` prints it at `columns >= 95`).
-fn logo_lines(width: usize) -> Vec<Line<'static>> {
+fn logo_lines(width: usize, palette: &SkinPalette) -> Vec<Line<'static>> {
     if width < 95 {
         return Vec::new();
     }
+    let row_colors = [
+        palette.title,
+        palette.title,
+        palette.accent,
+        palette.accent,
+        palette.border,
+        palette.border,
+    ];
     let mut lines: Vec<Line<'static>> = LOGO_ART
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            let mut style = Style::default().fg(LOGO_ROW_COLORS[index]);
+            let mut style = Style::default().fg(row_colors[index]);
             if index < 2 {
                 style = style.add_modifier(Modifier::BOLD);
             }
@@ -2516,9 +3751,29 @@ fn panel_info_lines(app: &App) -> Vec<StyledChars> {
 }
 
 /// Left panel column: blank, caduceus art, blank, info lines.
-fn panel_left_lines(info: &[StyledChars]) -> Vec<StyledChars> {
+/// Art row colors follow the banner pattern
+/// (border, border, accent, accent, title, title, accent,
+/// accent, border, border, then dim rows).
+fn panel_left_lines(info: &[StyledChars], palette: &SkinPalette) -> Vec<StyledChars> {
+    let row_colors = [
+        palette.border,
+        palette.border,
+        palette.accent,
+        palette.accent,
+        palette.title,
+        palette.title,
+        palette.accent,
+        palette.accent,
+        palette.border,
+        palette.border,
+        palette.banner_dim,
+        palette.banner_dim,
+        palette.banner_dim,
+        palette.banner_dim,
+        palette.banner_dim,
+    ];
     let mut lines: Vec<StyledChars> = vec![Vec::new()];
-    for (row, color) in CADUCEUS_ART.iter().zip(CADUCEUS_ROW_COLORS.iter()) {
+    for (row, color) in CADUCEUS_ART.iter().zip(row_colors.iter()) {
         lines.push(styled_text(row, Style::default().fg(*color)));
     }
     lines.push(Vec::new());
@@ -2531,7 +3786,9 @@ fn panel_left_lines(info: &[StyledChars]) -> Vec<StyledChars> {
 fn panel_right_lines(app: &App, right_width: usize) -> Vec<StyledChars> {
     let dim = Style::default().fg(BANNER_DIM);
     let text = Style::default().fg(TEXT);
-    let heading = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let heading = Style::default()
+        .fg(app.skin.ui_accent)
+        .add_modifier(Modifier::BOLD);
     let mut lines: Vec<StyledChars> = Vec::new();
     lines.push(styled_text("Available Tools", heading));
     let total_tools: usize = app
@@ -2600,7 +3857,7 @@ fn panel_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let inner = width.saturating_sub(2);
-    let bar = Style::default().fg(BORDER);
+    let bar = Style::default().fg(app.skin.border);
     let title = banner_title(width);
     let mut lines: Vec<Line<'static>> = Vec::new();
     if title.is_empty() {
@@ -2616,7 +3873,9 @@ fn panel_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             Span::styled(format!("╭{} ", "─".repeat(left)), bar),
             Span::styled(
                 title,
-                Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(app.skin.title)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" {}╮", "─".repeat(right)), bar),
         ]));
@@ -2635,7 +3894,7 @@ fn panel_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut body: Vec<StyledChars> = Vec::new();
     if wide {
         let right_width = content - left_width - 2;
-        let left = panel_left_lines(&info);
+        let left = panel_left_lines(&info, &app.skin);
         let right = panel_right_lines(app, right_width);
         let empty: StyledChars = Vec::new();
         for index in 0..left.len().max(right.len()) {
@@ -2685,10 +3944,11 @@ fn emit_assistant_line(
     text: &str,
     is_first: bool,
     fence: &mut Option<String>,
+    palette: &SkinPalette,
 ) {
     let first_prefix = if is_first { "┊ " } else { "   " };
     let first_style = if is_first {
-        Style::default().fg(BORDER)
+        Style::default().fg(palette.response_border)
     } else {
         Style::default()
     };
@@ -2752,13 +4012,15 @@ fn emit_assistant_line(
     let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
     if hashes > 0 && (trimmed.len() == hashes || trimmed.as_bytes().get(hashes) == Some(&b' ')) {
         let content = trimmed[hashes..].trim_start();
-        let heading = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let heading = Style::default()
+            .fg(palette.ui_accent)
+            .add_modifier(Modifier::BOLD);
         push_wrapped(
             lines,
             first_prefix,
             first_style,
             cont_prefix,
-            inline_styled(content, heading),
+            inline_styled(content, heading, palette.ui_accent),
             width,
             false,
         );
@@ -2795,7 +4057,7 @@ fn emit_assistant_line(
         };
         let mut body = styled_text(&indent, Style::default());
         body.extend(styled_text(marker, Style::default().fg(MUTED)));
-        body.extend(inline_styled(content, body_style));
+        body.extend(inline_styled(content, body_style, palette.ui_accent));
         push_wrapped(
             lines,
             first_prefix,
@@ -2814,7 +4076,11 @@ fn emit_assistant_line(
             &format!("{}. ", &trimmed[..digits]),
             Style::default().fg(MUTED),
         ));
-        body.extend(inline_styled(&trimmed[digits + 2..], body_style));
+        body.extend(inline_styled(
+            &trimmed[digits + 2..],
+            body_style,
+            palette.ui_accent,
+        ));
         push_wrapped(
             lines,
             first_prefix,
@@ -2829,7 +4095,11 @@ fn emit_assistant_line(
     if let Some(rest) = trimmed.strip_prefix('>') {
         let mut body = styled_text(&indent, Style::default());
         body.extend(styled_text("│ ", Style::default().fg(MUTED)));
-        body.extend(inline_styled(rest.trim_start(), body_style));
+        body.extend(inline_styled(
+            rest.trim_start(),
+            body_style,
+            palette.ui_accent,
+        ));
         push_wrapped(
             lines,
             first_prefix,
@@ -2846,7 +4116,7 @@ fn emit_assistant_line(
         first_prefix,
         first_style,
         cont_prefix,
-        inline_styled(text, body_style),
+        inline_styled(text, body_style, palette.ui_accent),
         width,
         false,
     );
@@ -2856,13 +4126,14 @@ fn emit_assistant_line(
 /// gutters, markdown-lite assistant text, turn separators, and
 /// the busy spinner row) before bottom-pinned windowing.
 fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let palette = &app.skin;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut mode = Mode::System;
     let mut fence: Option<String> = None;
     let mut user_seen = 0usize;
     for stored in app.transcript() {
         if stored == BANNER_LINE {
-            lines.extend(logo_lines(width));
+            lines.extend(logo_lines(width, palette));
             lines.extend(panel_lines(app, width));
             mode = Mode::System;
             fence = None;
@@ -2891,15 +4162,17 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 lines.push(Line::raw(String::new()));
                 lines.push(Line::from(Span::styled(
                     "───".to_owned(),
-                    Style::default().fg(BORDER),
+                    Style::default().fg(palette.input_rule),
                 )));
             }
             push_wrapped(
                 &mut lines,
                 "❯ ",
-                Style::default().fg(LABEL).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette.ui_label)
+                    .add_modifier(Modifier::BOLD),
                 "  ",
-                user_styled(text),
+                user_styled(text, palette),
                 width,
                 false,
             );
@@ -2911,9 +4184,9 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             push_wrapped(
                 &mut lines,
                 "· ",
-                Style::default().fg(MUTED),
+                Style::default().fg(palette.banner_dim),
                 "   ",
-                styled_text(error, Style::default().fg(ERROR)),
+                styled_text(error, Style::default().fg(palette.ui_error)),
                 width,
                 false,
             );
@@ -2925,7 +4198,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             push_wrapped(
                 &mut lines,
                 "· ",
-                Style::default().fg(MUTED),
+                Style::default().fg(palette.banner_dim),
                 "   ",
                 styled_text(text, Style::default()),
                 width,
@@ -2938,24 +4211,41 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             .or_else(|| stored.strip_prefix("Assistant:"));
         if let Some(text) = assistant_text {
             mode = Mode::Assistant;
-            emit_assistant_line(&mut lines, width, text, true, &mut fence);
+            emit_assistant_line(&mut lines, width, text, true, &mut fence, palette);
+            continue;
+        }
+        if let Some(rest) = stored.strip_prefix("Tool: ") {
+            mode = Mode::Assistant;
+            fence = None;
+            let gutter = format!("{} ", palette.tool_prefix);
+            push_wrapped(
+                &mut lines,
+                &gutter,
+                Style::default().fg(palette.response_border),
+                "   ",
+                stored_tool_styled(rest, palette),
+                width,
+                false,
+            );
             continue;
         }
         match mode {
-            Mode::Assistant => emit_assistant_line(&mut lines, width, stored, false, &mut fence),
+            Mode::Assistant => {
+                emit_assistant_line(&mut lines, width, stored, false, &mut fence, palette)
+            }
             Mode::User => push_wrapped(
                 &mut lines,
                 "  ",
                 Style::default(),
                 "  ",
-                user_styled(stored),
+                user_styled(stored, palette),
                 width,
                 false,
             ),
             Mode::System => push_wrapped(
                 &mut lines,
                 "· ",
-                Style::default().fg(MUTED),
+                Style::default().fg(palette.banner_dim),
                 "   ",
                 styled_text(stored, Style::default()),
                 width,
@@ -2964,14 +4254,22 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         }
     }
     if app.is_busy() {
-        let has_visible = app
-            .live_rows
-            .iter()
-            .any(|row| !matches!(row, LiveRow::Reasoning(_)) || app.verbose);
+        let reasoning_visible = app.reasoning_visible();
+        let has_visible = app.live_rows.iter().any(|row| match row {
+            LiveRow::Reasoning(_) => reasoning_visible,
+            LiveRow::Tool { .. } => !app.focus_view,
+            LiveRow::Text(_) => true,
+        });
         if !has_visible {
             lines.push(Line::from(vec![
-                Span::styled("┊ ".to_owned(), Style::default().fg(BORDER)),
-                Span::styled(busy_status_text(app), Style::default().fg(MUTED)),
+                Span::styled(
+                    format!("{} ", palette.tool_prefix),
+                    Style::default().fg(palette.response_border),
+                ),
+                Span::styled(
+                    busy_status_text(app),
+                    Style::default().fg(palette.banner_dim),
+                ),
             ]));
         } else {
             // Live rows: streamed text (assistant gutter) and tool
@@ -2979,18 +4277,20 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             for row in &app.live_rows {
                 match row {
                     LiveRow::Reasoning(text) => {
-                        if !app.verbose {
+                        if !reasoning_visible {
                             continue;
                         }
                         for (index, line) in text.lines().enumerate() {
                             let mut body: StyledChars =
-                                styled_text("✦ ", Style::default().fg(MUTED));
+                                styled_text("✦ ", Style::default().fg(palette.banner_dim));
                             body.extend(styled_text(
                                 line,
-                                Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                                Style::default()
+                                    .fg(palette.banner_dim)
+                                    .add_modifier(Modifier::ITALIC),
                             ));
                             let (prefix, style) = if index == 0 {
-                                ("┊ ", Style::default().fg(BORDER))
+                                ("┊ ", Style::default().fg(palette.response_border))
                             } else {
                                 ("   ", Style::default())
                             };
@@ -3000,7 +4300,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                     LiveRow::Text(text) => {
                         for (index, line) in text.lines().enumerate() {
                             let (prefix, style) = if index == 0 {
-                                ("┊ ", Style::default().fg(BORDER))
+                                ("┊ ", Style::default().fg(palette.response_border))
                             } else {
                                 ("   ", Style::default())
                             };
@@ -3009,44 +4309,52 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                                 prefix,
                                 style,
                                 "   ",
-                                inline_styled(line, Style::default().fg(TEXT)),
+                                inline_styled(
+                                    line,
+                                    Style::default().fg(palette.banner_text),
+                                    palette.ui_accent,
+                                ),
                                 width,
                                 false,
                             );
                         }
                     }
                     LiveRow::Tool { name, args, result } => {
+                        if app.focus_view {
+                            continue;
+                        }
                         let (glyph, glyph_style, tail, tail_style) = match result {
                             None => (
                                 "⚡ ",
-                                Style::default().fg(ACCENT),
+                                Style::default().fg(palette.ui_accent),
                                 if app.show_tool_args {
                                     format!(" {args}")
                                 } else {
                                     String::new()
                                 },
-                                Style::default().fg(MUTED),
+                                Style::default().fg(palette.banner_dim),
                             ),
                             Some((false, preview)) => (
                                 "✓ ",
-                                Style::default().fg(OK),
+                                Style::default().fg(palette.ui_ok),
                                 format!(" — {preview}"),
-                                Style::default().fg(TEXT),
+                                Style::default().fg(palette.banner_text),
                             ),
                             Some((true, preview)) => (
                                 "✗ ",
-                                Style::default().fg(ERROR),
+                                Style::default().fg(palette.ui_error),
                                 format!(" — {preview}"),
-                                Style::default().fg(ERROR),
+                                Style::default().fg(palette.ui_error),
                             ),
                         };
                         let mut body: StyledChars = styled_text(glyph, glyph_style);
-                        body.extend(styled_text(name, Style::default().fg(TOOL)));
+                        body.extend(styled_text(name, Style::default().fg(palette.ui_accent)));
                         body.extend(styled_text(&tail, tail_style));
+                        let gutter = format!("{} ", palette.tool_prefix);
                         push_wrapped(
                             &mut lines,
-                            "┊ ",
-                            Style::default().fg(BORDER),
+                            &gutter,
+                            Style::default().fg(palette.response_border),
                             "   ",
                             body,
                             width,
@@ -3071,7 +4379,8 @@ fn has_turns(app: &App) -> bool {
 /// The busy slot carries the rotating face/verb/elapsed instead of
 /// `☤`. Tail segments (bar, idle-since) shed first on narrow rows.
 fn status_line(app: &App, width: usize) -> Line<'static> {
-    let muted = Style::default().fg(MUTED);
+    let muted = Style::default().fg(app.skin.status_bar_text);
+    let strong = Style::default().fg(app.skin.status_bar_strong);
     let slot = if app.is_busy() {
         busy_status_text(app)
     } else {
@@ -3108,10 +4417,14 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             .map(|finished| format!("✓ {}", fmt_duration(finished.elapsed())))
     };
     // Slot and model sit together (`☤ {model}`), no separator.
-    let mut ordered: Vec<String> = vec![
-        format!("{slot} {}", status_model_label(app.model_name())),
-        ctx_seg,
-    ];
+    let strong_seg = format!("{slot} {}", status_model_label(app.model_name()));
+    let mut ordered: Vec<String> = vec![strong_seg.clone(), ctx_seg];
+    if app.battery_enabled
+        && let Some(reading) = battery_reading(app)
+    {
+        let glyph = if reading.plugged { "⚡" } else { "🔋" };
+        ordered.insert(0, format!("{glyph} {}%", reading.pct));
+    }
     if app.yolo {
         ordered.insert(1, "YOLO".to_owned());
     }
@@ -3140,6 +4453,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     }
     // Shed trailing segments (cwd last-kept before idle) until fit.
     let sep = " · ";
+    let sep_style = Style::default().fg(app.skin.status_bar_dim);
     let mut chars: StyledChars = styled_text(" ", muted);
     let mut used = chars.len();
     for (index, segment) in ordered.iter().enumerate() {
@@ -3148,13 +4462,18 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             break;
         }
         if index > 0 {
-            chars.extend(styled_text(sep, muted));
+            chars.extend(styled_text(sep, sep_style));
         }
-        chars.extend(styled_text(segment, muted));
+        let seg_style = if *segment == strong_seg {
+            strong
+        } else {
+            muted
+        };
+        chars.extend(styled_text(segment, seg_style));
         used += seg_len;
     }
     chars.truncate(width.max(1));
-    Line::from(spans_from_styled(&chars))
+    Line::from(spans_from_styled(&chars)).patch_style(Style::default().bg(app.skin.status_bar_bg))
 }
 
 /// Centered picker box over the frame: bordered title, windowed
@@ -3208,7 +4527,7 @@ fn draw_overlay(
     {
         let selected = index == overlay.selected;
         let marker = if selected { "▸ " } else { "  " };
-        let mut style = Style::default().fg(TEXT);
+        let mut style = Style::default().fg(palette.banner_text);
         if selected {
             style = style.add_modifier(Modifier::REVERSED);
         }
@@ -3232,7 +4551,7 @@ fn draw_overlay(
     if filtered.is_empty() {
         lines.push(Line::from(Span::styled(
             "No matches".to_owned(),
-            Style::default().fg(MUTED),
+            Style::default().fg(palette.banner_dim),
         )));
     }
     while lines.len() + 2 < inner_height {
@@ -3240,11 +4559,11 @@ fn draw_overlay(
     }
     lines.push(Line::from(Span::styled(
         format!("Filter: {}▌", overlay.filter),
-        Style::default().fg(MUTED),
+        Style::default().fg(palette.banner_dim),
     )));
     lines.push(Line::from(Span::styled(
         "↑↓ move · Enter select · Esc close · click a row twice to pick".to_owned(),
-        Style::default().fg(MUTED),
+        Style::default().fg(palette.banner_dim),
     )));
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
@@ -3310,7 +4629,12 @@ fn setup_review_lines(wizard: &SetupWizard) -> Vec<String> {
 
 /// Centered wizard box: step title, picker rows or masked text
 /// buffer, review lines on the final step, error + hint footer.
-fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPalette) {
+fn draw_setup(
+    frame: &mut ratatui::Frame,
+    wizard: &SetupWizard,
+    palette: &SkinPalette,
+    hits: &RefCell<Vec<OverlayHit>>,
+) {
     let area = frame.area();
     let width = 64u16
         .min(area.width.saturating_sub(4))
@@ -3337,11 +4661,22 @@ fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPa
         ));
     let inner_height = height.saturating_sub(2) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
+    // Picker-step click geometry (clipped to the inner box so
+    // rows below the fold stay keyboard-only, never mis-hit).
+    let mut hits_now: Vec<OverlayHit> = Vec::new();
     match wizard.step {
         SetupStep::Model => {
             let values = setup_model_values();
             let base = model_basename(&wizard.draft.model);
             for (index, value) in values.iter().enumerate() {
+                if index < inner_height {
+                    hits_now.push((
+                        rect.y + 1 + index as u16,
+                        rect.x,
+                        rect.x + rect.width,
+                        index,
+                    ));
+                }
                 let selected = index == wizard.model_selected;
                 let label = match *value {
                     SETUP_MODEL_CUSTOM => "Custom OpenAI-compatible model…".to_owned(),
@@ -3352,7 +4687,7 @@ fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPa
                     }
                 };
                 let marker = if selected { "▸ " } else { "  " };
-                let mut style = Style::default().fg(TEXT);
+                let mut style = Style::default().fg(palette.banner_text);
                 if selected {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
@@ -3360,7 +4695,7 @@ fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPa
             }
             lines.push(Line::from(Span::styled(
                 "Sign in for other providers any time with /connect.".to_owned(),
-                Style::default().fg(MUTED),
+                Style::default().fg(palette.banner_dim),
             )));
         }
         SetupStep::Terminal => {
@@ -3368,9 +4703,17 @@ fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPa
                 .iter()
                 .enumerate()
             {
+                if index < inner_height {
+                    hits_now.push((
+                        rect.y + 1 + index as u16,
+                        rect.x,
+                        rect.x + rect.width,
+                        index,
+                    ));
+                }
                 let selected = index == wizard.terminal_selected;
                 let marker = if selected { "▸ " } else { "  " };
-                let mut style = Style::default().fg(TEXT);
+                let mut style = Style::default().fg(palette.banner_text);
                 if selected {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
@@ -3378,23 +4721,26 @@ fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPa
             }
             lines.push(Line::from(Span::styled(
                 "Writes terminal.backend and mirrors TERMINAL_ENV in .env.".to_owned(),
-                Style::default().fg(MUTED),
+                Style::default().fg(palette.banner_dim),
             )));
         }
         SetupStep::Deferred => {
             lines.push(Line::from(Span::styled(
                 "Messaging platforms, tool toggles, and voice are not wizard steps yet.".to_owned(),
-                Style::default().fg(TEXT),
+                Style::default().fg(palette.banner_text),
             )));
             lines.push(Line::from(Span::styled(
                 "Use /providers and /connect for sign-in, /tools and /plugins to inspect."
                     .to_owned(),
-                Style::default().fg(MUTED),
+                Style::default().fg(palette.banner_dim),
             )));
         }
         SetupStep::Review => {
             for line in setup_review_lines(wizard) {
-                lines.push(Line::from(Span::styled(line, Style::default().fg(TEXT))));
+                lines.push(Line::from(Span::styled(
+                    line,
+                    Style::default().fg(palette.banner_text),
+                )));
             }
         }
         text_step => {
@@ -3411,7 +4757,7 @@ fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPa
             };
             lines.push(Line::from(Span::styled(
                 prompt.to_owned(),
-                Style::default().fg(MUTED),
+                Style::default().fg(palette.banner_dim),
             )));
             let shown = if text_step == SetupStep::ApiKey {
                 "•".repeat(wizard.text.chars().count())
@@ -3423,13 +4769,13 @@ fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPa
                 if already {
                     lines.push(Line::from(Span::styled(
                         "A key is already configured (OPENAI_API_KEY).".to_owned(),
-                        Style::default().fg(MUTED),
+                        Style::default().fg(palette.banner_dim),
                     )));
                 }
             }
             lines.push(Line::from(Span::styled(
                 format!("{shown}▌"),
-                Style::default().fg(TEXT),
+                Style::default().fg(palette.banner_text),
             )));
         }
     }
@@ -3439,35 +4785,122 @@ fn draw_setup(frame: &mut ratatui::Frame, wizard: &SetupWizard, palette: &SkinPa
     if let Some(error) = &wizard.error {
         lines.push(Line::from(Span::styled(
             error.clone(),
-            Style::default().fg(ERROR),
+            Style::default().fg(palette.ui_error),
         )));
     }
     lines.push(Line::from(Span::styled(
         "Enter/→ next · ← back · Esc cancel (no changes saved)".to_owned(),
-        Style::default().fg(MUTED),
+        Style::default().fg(palette.banner_dim),
     )));
+    *hits.borrow_mut() = hits_now;
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
-fn render(app: &App, frame: &mut ratatui::Frame) {
-    // Classic zone order (screenshot): transcript (flex), rule,
-    // composer input row, rule, status bar.
-    let mut zone_constraints = vec![
-        Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ];
-    if app.show_statusbar {
-        zone_constraints.push(Constraint::Length(1));
-        zone_constraints.push(Constraint::Length(1));
+/// Queued-prompt preview zone lines (above the composer rule):
+/// header plus a [`QUEUE_WINDOW`]-row window centered on the
+/// edit index, with lead/tail truncation markers. Empty queue
+/// renders no zone at all.
+fn queue_preview_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let total = app.queue_len();
+    if total == 0 {
+        return Vec::new();
     }
+    let dim = Style::default().fg(app.skin.banner_dim);
+    let edit = app.queue_edit_index();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let header = if edit.is_some() {
+        format!("Queued ({total}) — editing")
+    } else {
+        format!("Queued ({total})")
+    };
+    lines.push(Line::from(Span::styled(header, dim)));
+    let start = match edit {
+        Some(index) => index
+            .saturating_sub(1)
+            .min(total.saturating_sub(QUEUE_WINDOW)),
+        None => 0,
+    };
+    if start > 0 {
+        lines.push(Line::from(Span::styled("…".to_owned(), dim)));
+    }
+    let shown = QUEUE_WINDOW.min(total - start);
+    for (offset, text) in app.queue.iter().skip(start).take(shown).enumerate() {
+        let index = start + offset;
+        let marker = if edit == Some(index) { "▸" } else { " " };
+        let compact = text.replace('\n', " ");
+        let budget = width.saturating_sub(8);
+        let label = format!("{marker} {}. {}", index + 1, clip_chars(&compact, budget));
+        let style = if edit == Some(index) {
+            Style::default()
+                .fg(app.skin.banner_text)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(app.skin.banner_text)
+        };
+        lines.push(Line::from(Span::styled(label, style)));
+    }
+    let remaining = total - (start + shown);
+    if remaining > 0 {
+        lines.push(Line::from(Span::styled(format!("+{remaining} more"), dim)));
+    }
+    lines
+}
+
+fn render(app: &App, frame: &mut ratatui::Frame) {
+    // Zone order: [status rule+bar (top mode)], transcript
+    // (flex), [queue preview], rule, [image badge], composer,
+    // [rule+status bar (bottom mode)].
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Zone {
+        StatusRule,
+        Status,
+        Transcript,
+        Queue,
+        Rule,
+        Badge,
+        Composer,
+    }
+    let has_badge = !app.attached_images.is_empty();
+    let queue_lines = queue_preview_lines(app, frame.area().width as usize);
+    let mut zones: Vec<(Zone, Constraint)> = Vec::new();
+    if app.statusbar_mode == StatusBarMode::Top {
+        zones.push((Zone::StatusRule, Constraint::Length(1)));
+        zones.push((Zone::Status, Constraint::Length(1)));
+    }
+    zones.push((Zone::Transcript, Constraint::Min(0)));
+    if !queue_lines.is_empty() {
+        zones.push((Zone::Queue, Constraint::Length(queue_lines.len() as u16)));
+    }
+    zones.push((Zone::Rule, Constraint::Length(1)));
+    if has_badge {
+        zones.push((Zone::Badge, Constraint::Length(1)));
+    }
+    zones.push((Zone::Composer, Constraint::Length(1)));
+    if app.statusbar_mode == StatusBarMode::Bottom {
+        zones.push((Zone::StatusRule, Constraint::Length(1)));
+        zones.push((Zone::Status, Constraint::Length(1)));
+    }
+    let constraints: Vec<Constraint> = zones.iter().map(|(_, c)| *c).collect();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(zone_constraints)
+        .constraints(constraints)
         .split(frame.area());
+    let rect_of = |zone: Zone| -> Rect {
+        let index = zones
+            .iter()
+            .position(|(z, _)| *z == zone)
+            .expect("zone was inserted above");
+        chunks[index]
+    };
+    let rule_at = |rect: Rect| {
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(rect.width as usize),
+            Style::default().fg(app.skin.input_rule),
+        )))
+    };
 
     // Transcript: flush-left flex area, bottom-pinned by rows.
-    let inner = chunks[0];
+    let inner = rect_of(Zone::Transcript);
     let all_lines = transcript_lines(app, inner.width as usize);
     let visible: Vec<Line<'static>> = if all_lines.is_empty() || inner.height == 0 {
         Vec::new()
@@ -3479,16 +4912,38 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     };
     frame.render_widget(Paragraph::new(visible), inner);
 
-    let rule = Line::from(Span::styled(
-        "─".repeat(chunks[1].width as usize),
-        Style::default().fg(BORDER),
-    ));
-    frame.render_widget(Paragraph::new(rule.clone()), chunks[1]);
-    if app.show_statusbar {
-        frame.render_widget(Paragraph::new(rule), chunks[3]);
+    if app.statusbar_mode == StatusBarMode::Top {
+        let rule_rect = rect_of(Zone::StatusRule);
+        frame.render_widget(rule_at(rule_rect), rule_rect);
+        let status_rect = rect_of(Zone::Status);
         frame.render_widget(
-            Paragraph::new(status_line(app, chunks[4].width as usize)),
-            chunks[4],
+            Paragraph::new(status_line(app, status_rect.width as usize)),
+            status_rect,
+        );
+    }
+    if !queue_lines.is_empty() {
+        frame.render_widget(Paragraph::new(queue_lines), rect_of(Zone::Queue));
+    }
+    let rule_rect = rect_of(Zone::Rule);
+    frame.render_widget(rule_at(rule_rect), rule_rect);
+    if has_badge {
+        let badge_rect = rect_of(Zone::Badge);
+        let badge = attached_badge_line(&app.attached_images, badge_rect.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                badge,
+                Style::default().fg(app.skin.ui_accent),
+            ))),
+            badge_rect,
+        );
+    }
+    if app.statusbar_mode == StatusBarMode::Bottom {
+        let status_rule_rect = rect_of(Zone::StatusRule);
+        frame.render_widget(rule_at(status_rule_rect), status_rule_rect);
+        let status_rect = rect_of(Zone::Status);
+        frame.render_widget(
+            Paragraph::new(status_line(app, status_rect.width as usize)),
+            status_rect,
         );
     }
 
@@ -3498,7 +4953,7 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     // show the placeholder rotation, or the busy interrupt hint
     // once the first turn has happened; the placeholder's first
     // char is drawn as a reverse chip under the cursor.
-    let input_area = chunks[2];
+    let input_area = rect_of(Zone::Composer);
     let composer_inner = input_area;
     let shell = app.input().starts_with('!');
     let prompt_text = if shell {
@@ -3510,7 +4965,7 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     };
     let prompt_style = if shell {
         Style::default()
-            .fg(SHELL_DOLLAR)
+            .fg(app.skin.shell_dollar)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default()
@@ -3538,11 +4993,11 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         if let Some(first) = chars.next() {
             spans.push(Span::styled(
                 first.to_string(),
-                Style::default().fg(Color::Black).bg(MUTED),
+                Style::default().fg(Color::Black).bg(app.skin.banner_dim),
             ));
             spans.push(Span::styled(
                 chars.collect::<String>(),
-                Style::default().fg(MUTED),
+                Style::default().fg(app.skin.banner_dim),
             ));
         }
     } else {
@@ -3564,7 +5019,7 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         frame.set_cursor_position((cursor_x.min(max_x), input_area.y));
     }
     if let Some(wizard) = &app.setup {
-        draw_setup(frame, wizard, &app.skin);
+        draw_setup(frame, wizard, &app.skin, &app.setup_hits);
     } else if let Some(overlay) = &app.overlay {
         draw_overlay(frame, overlay, &app.skin, &app.overlay_hits);
     }
@@ -3600,14 +5055,16 @@ fn draw_approval_card(
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ERROR))
+        .border_style(Style::default().fg(palette.ui_error))
         .title(Span::styled(
             " Approval needed ",
-            Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette.ui_error)
+                .add_modifier(Modifier::BOLD),
         ));
     let body: Vec<Line<'static>> = lines
         .into_iter()
-        .map(|line| Line::from(Span::styled(line, Style::default().fg(palette.title))))
+        .map(|line| Line::from(Span::styled(line, Style::default().fg(palette.banner_text))))
         .collect();
     frame.render_widget(Paragraph::new(body).block(block), rect);
 }
@@ -3630,7 +5087,8 @@ pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
         let _ = crossterm::terminal::disable_raw_mode();
         return Err(RunError::Failed(e.to_string()));
     }
-    if mouse_default_enabled()
+    let boot_mouse = boot_mouse_mode(&ctx.profile_home, &|name| std::env::var(name).ok());
+    if boot_mouse != MouseTrackingMode::Off
         && let Err(e) = crossterm::execute!(stdout, EnableMouseCapture)
     {
         let _ = crossterm::terminal::disable_raw_mode();
@@ -3673,12 +5131,39 @@ enum SlashOutcome {
     Steer(String),
     /// Copy this text to the clipboard via OSC 52 (`/copy`).
     Copy(String),
-    /// Compress the stored middle history (`/compress`).
-    Compress,
-    /// Enable or disable mouse capture (`/mouse on|off`).
-    MouseToggle(bool),
+    /// Compress the stored middle history (`/compress`),
+    /// optionally with a focus instruction and a keep-rows
+    /// override computed from `here [N]`.
+    Compress {
+        focus: Option<String>,
+        keep_rows: Option<usize>,
+    },
+    /// Set mouse tracking mode (`/mouse <preset>`; the runner
+    /// persists `display.mouse_tracking` then flips capture).
+    MouseMode(MouseTrackingMode),
     /// Change YOLO mode now (`Some` forces, `None` toggles).
     ToggleYolo(Option<bool>),
+    /// Answer a side question off-turn (`/btw <question>`).
+    Btw(String),
+    /// Attach a clipboard image in the background (`/paste`).
+    Paste,
+}
+
+/// Notice-channel prefix carrying a clipboard-attached image path
+/// (keeps the shared `String` channel; the runner decodes it).
+const NOTICE_IMAGE_PREFIX: &str = "\u{1}IMG:";
+
+/// Apply one background notice line to the app.
+fn apply_notice(app: &mut App, line: &str) {
+    if let Some(path) = line.strip_prefix(NOTICE_IMAGE_PREFIX) {
+        app.attach_image(std::path::PathBuf::from(path));
+        app.push_system(&[format!(
+            "📎 Image #{} attached from clipboard",
+            app.attached_images.len()
+        )]);
+    } else {
+        app.push_system(&[line.to_owned()]);
+    }
 }
 
 /// A `/steer` captured mid-turn: the turn is cancelled and its
@@ -3721,31 +5206,190 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Last assistant block in the transcript: first line strips the
-/// `Assistant: ` prefix, continuations stay raw, and the block
-/// stops at the next `You:`/`Error:`/`System:` row or banner.
-fn last_assistant_block(transcript: &[String]) -> Option<String> {
-    let start = transcript
-        .iter()
-        .rposition(|line| line.starts_with("Assistant:"))?;
-    let first = &transcript[start];
-    let head = first
-        .strip_prefix("Assistant: ")
-        .or_else(|| first.strip_prefix("Assistant:"))
-        .unwrap_or(first.as_str());
-    let mut lines = vec![head.to_owned()];
-    for line in &transcript[start + 1..] {
-        if line.starts_with("You:")
-            || line.starts_with("Error:")
-            || line.starts_with("System:")
-            || line == BANNER_LINE
-        {
-            break;
+/// Every assistant block in the transcript in order: each
+/// `Assistant:` row starts a block (prefix stripped),
+/// continuations stay raw, and blocks stop at the next
+/// `You:`/`Error:`/`System:` row or banner. Empty blocks are
+/// dropped (`/copy` nth-from-first semantics).
+fn assistant_blocks(transcript: &[String]) -> Vec<String> {
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut current: Option<Vec<String>> = None;
+    for line in transcript {
+        if line == BANNER_LINE {
+            if let Some(done) = current.take() {
+                blocks.push(done);
+            }
+            continue;
         }
-        lines.push(line.clone());
+        if let Some(head) = line
+            .strip_prefix("Assistant: ")
+            .or_else(|| line.strip_prefix("Assistant:"))
+        {
+            if let Some(done) = current.take() {
+                blocks.push(done);
+            }
+            current = Some(vec![head.to_owned()]);
+            continue;
+        }
+        if line.starts_with("You:") || line.starts_with("Error:") || line.starts_with("System:") {
+            if let Some(done) = current.take() {
+                blocks.push(done);
+            }
+            continue;
+        }
+        if let Some(block) = &mut current {
+            block.push(line.clone());
+        }
     }
-    let text = lines.join("\n");
-    if text.is_empty() { None } else { Some(text) }
+    if let Some(done) = current {
+        blocks.push(done);
+    }
+    blocks
+        .into_iter()
+        .map(|lines| lines.join("\n"))
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// Last assistant block in the transcript, if any.
+fn last_assistant_block(transcript: &[String]) -> Option<String> {
+    assistant_blocks(transcript).into_iter().last()
+}
+
+/// Undo up to `count` exchanges in the store and trim the UI
+/// to match (`/undo` and `/rollback` share this loop).
+/// Returns `(exchanges_removed, rows_removed, failure)`.
+fn undo_exchanges(
+    app: &mut App,
+    ctx: &ChatContext,
+    effective_session: &str,
+    count: usize,
+) -> (usize, usize, Option<String>) {
+    let sid = hermes_contracts::SessionId::new(effective_session.to_owned());
+    let mut exchanges = 0usize;
+    let mut removed_total = 0usize;
+    let mut failure: Option<String> = None;
+    for _ in 0..count {
+        match ctx.store.undo_last_exchange(&sid) {
+            Ok(0) => break,
+            Ok(removed) => {
+                removed_total += removed;
+                exchanges += 1;
+            }
+            Err(e) => {
+                failure = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    if exchanges > 0 {
+        app.trim_exchanges_back(exchanges);
+    }
+    (exchanges, removed_total, failure)
+}
+
+/// Text `/undo [N]` prefills the composer with: the oldest of
+/// the N user prompts about to be removed (store first, then
+/// the transcript's `You:` rows).
+fn undo_prefill_text(
+    app: &App,
+    ctx: &ChatContext,
+    effective_session: &str,
+    n: usize,
+) -> Option<String> {
+    if n == 0 {
+        return None;
+    }
+    if let Ok(store) =
+        hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+        && let Ok(messages) = store.load_messages(&hermes_contracts::SessionId::new(
+            effective_session.to_owned(),
+        ))
+    {
+        let users: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        if !users.is_empty() {
+            let index = users.len() - n.min(users.len());
+            return Some(users[index].to_owned());
+        }
+    }
+    let you_rows: Vec<&String> = app
+        .transcript()
+        .iter()
+        .filter(|line| line.starts_with("You:"))
+        .collect();
+    if you_rows.is_empty() {
+        return None;
+    }
+    let row = you_rows[you_rows.len() - n.min(you_rows.len())];
+    let body = row
+        .strip_prefix("You: ")
+        .or_else(|| row.strip_prefix("You:"))
+        .unwrap_or(row.as_str());
+    let body = if let Some(stamped) = body.strip_prefix('[')
+        && let Some(close) = stamped.find("] ")
+    {
+        &stamped[close + 2..]
+    } else {
+        body
+    };
+    Some(body.to_owned())
+}
+
+/// Runtime footer (upstream `gateway/runtime_footer.py` defaults):
+/// model (vendor prefix dropped), context %, `~`-relative cwd,
+/// joined with ` · `, skipping missing fields.
+fn format_runtime_footer(
+    model: &str,
+    used: Option<usize>,
+    context_length: Option<usize>,
+    cwd: &std::path::Path,
+) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    let model_label = model.rsplit('/').next().unwrap_or(model).trim();
+    if !model_label.is_empty() {
+        fields.push(model_label.to_owned());
+    }
+    if let (Some(used), Some(max)) = (used, context_length)
+        && max > 0
+    {
+        let pct = ((used as f64 / max as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as usize;
+        fields.push(format!("ctx {pct}%"));
+    }
+    let cwd_text = cwd.display().to_string();
+    if !cwd_text.is_empty() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let shown = if !home.is_empty() && cwd_text.starts_with(&home) {
+            format!("~{}", &cwd_text[home.len()..])
+        } else {
+            cwd_text
+        };
+        fields.push(shown);
+    }
+    fields.join(" · ")
+}
+
+/// Display-only footer append (never persisted: the store row was
+/// written by the agent before the reply returned).
+fn attach_runtime_footer(
+    reply: &str,
+    model: &str,
+    used: Option<usize>,
+    context_length: Option<usize>,
+    _elapsed: Option<Duration>,
+) -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let footer = format_runtime_footer(model, used, context_length, &cwd);
+    if footer.is_empty() {
+        reply.to_owned()
+    } else {
+        format!("{reply}\n\n{footer}")
+    }
 }
 
 /// Clip text to `max` chars with an ellipsis tail.
@@ -3756,6 +5400,147 @@ fn clip_chars(text: &str, max: usize) -> String {
         let head: String = text.chars().take(max).collect();
         format!("{}…", head.trim_end())
     }
+}
+
+/// `/details` status lines (upstream `details_mode <mode>`
+/// plus the section overrides this build honors).
+fn details_status_lines(app: &App) -> Vec<String> {
+    vec![
+        format!("details_mode {}", app.details_mode.as_str()),
+        format!(
+            "thinking: {}, tools: {}",
+            app.details_thinking
+                .map(|mode| mode.as_str())
+                .unwrap_or("inherit"),
+            if app.show_tool_args {
+                "expanded"
+            } else {
+                "hidden"
+            }
+        ),
+    ]
+}
+
+/// Apply an overall `/details` mode. `Collapsed` returns the
+/// honest not-wired notice and changes nothing (this TUI has
+/// no folded-row renderer yet).
+fn apply_details_overall(app: &mut App, mode: DetailsMode) -> Option<String> {
+    match mode {
+        DetailsMode::Collapsed => Some(
+            "/details collapsed rendering is not wired in this build yet (no folded rows here). Nothing was changed."
+                .to_owned(),
+        ),
+        DetailsMode::Hidden => {
+            app.details_mode = DetailsMode::Hidden;
+            app.show_tool_args = false;
+            None
+        }
+        DetailsMode::Expanded => {
+            app.details_mode = DetailsMode::Expanded;
+            app.show_tool_args = true;
+            None
+        }
+    }
+}
+
+/// Apply one `/details` section mode (`thinking`/`tools` only;
+/// other sections are refused by the caller arm).
+fn apply_details_section(app: &mut App, section: &str, mode: DetailsMode) -> Option<String> {
+    if mode == DetailsMode::Collapsed {
+        return Some(format!(
+            "/details {section} collapsed rendering is not wired in this build yet. Nothing was changed."
+        ));
+    }
+    match section {
+        "thinking" => {
+            app.details_thinking = Some(mode);
+        }
+        "tools" => {
+            app.show_tool_args = mode == DetailsMode::Expanded;
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Apply a `/statusbar` placement and persist it (applied
+/// even when the save fails, with the failure stated —
+/// mirroring the `/verbose` arm).
+fn set_statusbar_mode(app: &mut App, ctx: &ChatContext, mode: StatusBarMode) {
+    app.statusbar_mode = mode;
+    app.show_statusbar = mode != StatusBarMode::Off;
+    let label = match mode {
+        StatusBarMode::Off => "off",
+        StatusBarMode::Top => "on (top)",
+        StatusBarMode::Bottom => "bottom",
+    };
+    match write_config_patch(
+        &ctx.profile_home,
+        "display",
+        "statusbar",
+        serde_json::json!(mode.as_str()),
+    ) {
+        Ok(()) => app.push_system(&[format!("Status bar {label}.")]),
+        Err(e) => app.push_system(&[format!(
+            "Status bar {label}, but the setting was not saved to config: {e}"
+        )]),
+    }
+}
+
+/// Slash names that dispatch immediately while a turn runs
+/// (upstream registry `busy_policy = dispatch` subset whose
+/// Rust arms are turnless: display-state or read-only). Every
+/// other draft queues FIFO; `/model` deliberately stays queued
+/// (deferred apply at the next turn start, upstream parity).
+fn busy_passthrough_name(name: &str) -> bool {
+    matches!(
+        name,
+        "steer"
+            | "s"
+            | "queue"
+            | "q"
+            | "busy"
+            | "details"
+            | "statusbar"
+            | "copy"
+            | "yolo"
+            | "approvals"
+            | "approve"
+            | "deny"
+            | "mouse"
+            | "btw"
+            | "image"
+            | "paste"
+            | "palette"
+            | "pause"
+            | "reasoning"
+            | "fast"
+            | "footer"
+            | "verbose"
+            | "debug"
+            | "help"
+            | "status"
+            | "context"
+            | "version"
+            | "profile"
+            | "whoami"
+            | "timestamps"
+            | "tools"
+            | "toolsets"
+            | "skills"
+            | "history"
+            | "usage"
+    )
+}
+
+/// Extract the lowercase slash name from a draft (`/name ...`).
+fn slash_name_of(draft: &str) -> String {
+    draft
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_lowercase()
 }
 
 /// Resolve a captured steer into its resubmit text: undo the
@@ -3782,6 +5567,122 @@ fn resolve_steer(
             steer.original, steer.instruction
         )
     }
+}
+
+/// Outcome of submitting a prompt while a `/rewind` edit is
+/// armed (see [`apply_pending_rewind`]).
+enum RewindOutcome {
+    /// Store cut landed; caller begins the turn and spawns it.
+    Started,
+    /// Handled without a turn (draft restored to the composer).
+    Handled,
+    /// No rewind was armed; normal submit flow applies.
+    NotPending,
+}
+
+/// Runner interception for an armed `/rewind` edit: revalidate
+/// the picked prompt against the store, cut the store (and the
+/// UI transcript) at that row, and let the caller resubmit the
+/// edited text. Slash/empty/`!` submits cancel the arm and fall
+/// through to the normal flow (`NotPending`). Validation and
+/// store failures restore the edited draft and keep the arm.
+fn apply_pending_rewind(
+    app: &mut App,
+    ctx: &ChatContext,
+    session_override: &Option<String>,
+    edited: &str,
+) -> RewindOutcome {
+    let Some(pending) = app.pending_rewind.clone() else {
+        return RewindOutcome::NotPending;
+    };
+    if edited.trim().is_empty() || edited.starts_with('/') || edited.starts_with('!') {
+        app.pending_rewind = None;
+        return RewindOutcome::NotPending;
+    }
+    let effective = session_override
+        .clone()
+        .unwrap_or_else(|| ctx.session_id.clone());
+    if pending.session_id != effective {
+        app.pending_rewind = None;
+        return RewindOutcome::NotPending;
+    }
+    let restore = |app: &mut App, line: String| {
+        app.input = edited.to_owned();
+        app.cursor = app.input.len();
+        app.push_system(&[line]);
+        RewindOutcome::Handled
+    };
+    match load_user_turns_for(ctx, &effective) {
+        Ok(turns) => {
+            let intact = turns
+                .iter()
+                .any(|t| t.row_id == pending.row_id && t.text == pending.expected_text);
+            if !intact {
+                return restore(
+                    app,
+                    "Rewind target changed since you picked it — your edit is back in the composer (press Enter to retry, /rewind to pick again)."
+                        .to_owned(),
+                );
+            }
+        }
+        Err(e) => {
+            return restore(
+                app,
+                format!("Cannot rewind: {e} — your edit is back in the composer."),
+            );
+        }
+    }
+    let sid = hermes_contracts::SessionId::new(effective);
+    match ctx.store.undo_to_message(&sid, pending.row_id) {
+        Ok(_) => {
+            app.pending_rewind = None;
+            app.trim_to_turn(pending.turn.saturating_sub(1));
+            RewindOutcome::Started
+        }
+        Err(e) => restore(
+            app,
+            format!("Cannot rewind: {e} — your edit is back in the composer."),
+        ),
+    }
+}
+
+/// Prepare a Ctrl-K force-send resubmit: undo the cancelled
+/// turn's exchange (store + UI) when the store's last user row
+/// is still that turn's prompt, then return the forced text
+/// for the drain to begin/spawn. Slash texts pass through.
+fn force_resubmit_text(
+    app: &mut App,
+    ctx: &ChatContext,
+    session_override: &Option<String>,
+    text: &str,
+) -> String {
+    if text.trim_start().starts_with('/') {
+        return text.to_owned();
+    }
+    let original = app.last_user_text.clone();
+    if !original.is_empty() {
+        let effective = session_override
+            .clone()
+            .unwrap_or_else(|| ctx.session_id.clone());
+        let sid = hermes_contracts::SessionId::new(effective.clone());
+        let intact =
+            hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+                .and_then(|store| store.load_messages(&sid))
+                .map(|messages| {
+                    messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "user")
+                        .and_then(|m| m.content.as_deref())
+                        == Some(original.as_str())
+                })
+                .unwrap_or(false);
+        if intact {
+            let _ = ctx.store.undo_last_exchange(&sid);
+        }
+        app.trim_last_exchange(&original);
+    }
+    text.to_owned()
 }
 
 /// Fresh session id for `/new` (time-derived, no registry needed).
@@ -3981,6 +5882,17 @@ fn render_save(
     }
 }
 
+/// Rotate the UI into session `arg` (shared switch body):
+/// override + app id + cleared transcript/retry state.
+fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: &str) {
+    *session_override = Some(arg.to_owned());
+    app.session_id = arg.to_owned();
+    app.transcript.clear();
+    app.scroll_offset = 0;
+    app.last_user_text.clear();
+    app.pending_rewind = None;
+}
+
 /// Shared `/resume` body (command arm and the session picker).
 fn resume_session(
     app: &mut App,
@@ -3993,10 +5905,7 @@ fn resume_session(
             Ok(sessions) => match sessions.iter().find(|s| s.id == arg) {
                 Some(found) => {
                     let n = found.messages;
-                    *session_override = Some(arg.to_owned());
-                    app.session_id = arg.to_owned();
-                    app.transcript.clear();
-                    app.scroll_offset = 0;
+                    switch_ui_session(app, session_override, arg);
                     app.push_system(&[format!("Resumed session {arg} ({n} messages).")]);
                 }
                 None => {
@@ -4115,6 +6024,599 @@ fn write_config_patch(
     let emitted = hermes_yaml::emit_yaml(&root)
         .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
     atomic_write_file(&home.join("config.yaml"), &emitted, 0o644)
+}
+
+/// Strip `--global`/`--session` words (case-insensitive) from a
+/// slash argument; returns (rest, is_global).
+fn split_scope_flags(arg: &str) -> (String, bool) {
+    let mut global = false;
+    let mut words = Vec::new();
+    for word in arg.split_whitespace() {
+        match word.to_ascii_lowercase().as_str() {
+            "--global" => global = true,
+            "--session" => {}
+            _ => words.push(word),
+        }
+    }
+    (words.join(" "), global)
+}
+
+/// Parsed `/model` arguments (upstream `parse_model_flags`
+/// grammar subset): bool flags `--global`/`--session`/
+/// `--refresh`/`--once`, value flags `--provider`/`--reasoning`/
+/// `--runtime` (a trailing value flag with no following token
+/// stays in the model text).
+#[derive(Debug, Default, PartialEq)]
+struct ModelArgs {
+    target: Option<String>,
+    global: bool,
+    session_flag: bool,
+    provider: Option<String>,
+    once: bool,
+    refresh: bool,
+    runtime: Option<String>,
+    reasoning: Option<String>,
+}
+
+/// Parse `/model` args; `Err` carries the exact usage line.
+fn parse_model_args(arg: &str) -> Result<ModelArgs, String> {
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+    let mut parsed = ModelArgs::default();
+    let mut words: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        match token {
+            "--global" => parsed.global = true,
+            "--session" => parsed.session_flag = true,
+            "--refresh" => parsed.refresh = true,
+            "--once" => parsed.once = true,
+            "--provider" | "--reasoning" | "--runtime" => {
+                if i + 1 < tokens.len() {
+                    let value = tokens[i + 1].to_owned();
+                    match token {
+                        "--provider" => parsed.provider = Some(value),
+                        "--reasoning" => parsed.reasoning = Some(value),
+                        _ => parsed.runtime = Some(value),
+                    }
+                    i += 1;
+                } else {
+                    words.push(token);
+                }
+            }
+            _ => words.push(token),
+        }
+        i += 1;
+    }
+    if !words.is_empty() {
+        parsed.target = Some(words.join(" "));
+    }
+    let any_flag = parsed.global
+        || parsed.session_flag
+        || parsed.once
+        || parsed.refresh
+        || parsed.provider.is_some()
+        || parsed.runtime.is_some()
+        || parsed.reasoning.is_some();
+    if parsed.once && parsed.global {
+        return Err(
+            "/model --once cannot be combined with --global. Nothing was changed.".to_owned(),
+        );
+    }
+    if parsed.once && parsed.target.is_none() {
+        return Err("/model --once needs a model name. Nothing was changed.".to_owned());
+    }
+    if parsed.target.as_deref() == Some("reset") && any_flag {
+        return Err("/model reset cannot be combined with flags. Nothing was changed.".to_owned());
+    }
+    Ok(parsed)
+}
+
+/// Persist `model.default` and/or `model.provider` in one
+/// atomic config write (the `/model --global` path).
+fn write_model_config(
+    home: &std::path::Path,
+    default: Option<&str>,
+    provider: Option<&str>,
+) -> Result<(), String> {
+    let mut root = read_profile_config_value(home)?;
+    if let Some(model) = default {
+        config_set_nested(&mut root, "model", "default", serde_json::json!(model));
+    }
+    if let Some(provider) = provider {
+        config_set_nested(&mut root, "model", "provider", serde_json::json!(provider));
+    }
+    let emitted = hermes_yaml::emit_yaml(&root)
+        .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
+    atomic_write_file(&home.join("config.yaml"), &emitted, 0o644)
+}
+
+/// Three-level config patch (`a.b.key`), same atomic write path
+/// as [`write_config_patch`] (which only reaches two levels).
+fn write_config_patch3(
+    home: &std::path::Path,
+    a: &str,
+    b: &str,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let mut root = read_profile_config_value(home)?;
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    let map = root.as_object_mut().expect("object ensured above");
+    let outer = map
+        .entry(a.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    if !outer.is_object() {
+        *outer = serde_json::json!({});
+    }
+    let inner = outer.as_object_mut().expect("object ensured above");
+    let nested = inner
+        .entry(b.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    if !nested.is_object() {
+        *nested = serde_json::json!({});
+    }
+    nested
+        .as_object_mut()
+        .expect("object ensured above")
+        .insert(key.to_owned(), value);
+    let emitted = hermes_yaml::emit_yaml(&root)
+        .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
+    atomic_write_file(&home.join("config.yaml"), &emitted, 0o644)
+}
+
+/// Extensions accepted by `/image` (upstream `_IMAGE_EXTENSIONS`).
+const IMAGE_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".svg", ".ico",
+];
+
+/// Split an `/image` argument into (quoted path token, remainder)
+/// when it starts with a quote; otherwise (whole arg, "").
+fn split_image_path_arg(arg: &str) -> (String, String) {
+    let trimmed = arg.trim();
+    if trimmed.len() >= 2 && (trimmed.starts_with('"') || trimmed.starts_with('\'')) {
+        let quote = trimmed.chars().next().expect("quote present");
+        if let Some(end) = trimmed[1..].find(quote) {
+            return (
+                trimmed[1..1 + end].to_owned(),
+                trimmed[1 + end + quote.len_utf8()..].trim().to_owned(),
+            );
+        }
+    }
+    (trimmed.to_owned(), String::new())
+}
+
+/// Resolve an attachment path token against `home`/`cwd`:
+/// `file://` strip, `~` expansion, `$VAR` expansion (unknown kept
+/// literal), relative join, canonicalize. `None` when not a file.
+fn resolve_attachment_path(
+    token: &str,
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let mut text = token.trim().to_owned();
+    if let Some(rest) = text.strip_prefix("file://") {
+        text = rest.replace("%20", " ");
+    }
+    if text == "~" {
+        text = home.display().to_string();
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        text = format!("{}/{rest}", home.display());
+    }
+    // $VAR / ${VAR} expansion, unknown kept literal.
+    let mut expanded = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '$' {
+            let mut name = String::new();
+            let braced = chars.peek() == Some(&'{');
+            if braced {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '}' {
+                        break;
+                    }
+                    name.push(next);
+                }
+            } else {
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphanumeric() || next == '_' {
+                        name.push(next);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            match std::env::var(&name) {
+                Ok(value) if !name.is_empty() => expanded.push_str(&value),
+                _ => {
+                    expanded.push('$');
+                    if braced {
+                        expanded.push('{');
+                        expanded.push_str(&name);
+                        expanded.push('}');
+                    } else {
+                        expanded.push_str(&name);
+                    }
+                }
+            }
+        } else {
+            expanded.push(ch);
+        }
+    }
+    let path = std::path::PathBuf::from(expanded);
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    };
+    let canonical = joined.canonicalize().ok()?;
+    canonical.is_file().then_some(canonical)
+}
+
+/// Compact composer badge for staged images at a given width.
+fn attached_badge_line(images: &[std::path::PathBuf], width: usize) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = images
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect();
+    if width < 52 {
+        return format!("[📎 {}]", clip_chars(&names[0], 20));
+    }
+    if width < 80 {
+        let extra = if names.len() > 1 {
+            format!(" [+{}]", names.len() - 1)
+        } else {
+            String::new()
+        };
+        return format!("[📎 {}]{extra}", names[0]);
+    }
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("📎 Image #{} {name}", i + 1))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// Local `/debug` report lines: version, config key names only,
+/// per-log error counts. Never uploads, never log text.
+fn debug_report_lines(home: &std::path::Path, version: &str) -> Vec<String> {
+    let mut lines = vec![
+        "Hermes debug report (local only)".to_owned(),
+        format!("Version: {version}"),
+    ];
+    match read_profile_config_value(home) {
+        Ok(root) => {
+            let keys: Vec<String> = root
+                .as_object()
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default();
+            if keys.is_empty() {
+                lines.push("Config keys: (none)".to_owned());
+            } else {
+                lines.push(format!("Config keys: {}", keys.join(", ")));
+            }
+        }
+        Err(e) => lines.push(format!("Config keys: cannot read config ({e})")),
+    }
+    let logs_dir = home.join("logs");
+    let mut log_files: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "log") {
+                log_files.push(path);
+            }
+        }
+    }
+    log_files.sort();
+    if log_files.is_empty() {
+        lines.push("Log errors: no log files found".to_owned());
+    } else {
+        for path in &log_files {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let errors = std::fs::read_to_string(path)
+                .map(|text| {
+                    text.lines()
+                        .filter(|line| line.contains("ERROR") || line.contains("Error:"))
+                        .count()
+                })
+                .unwrap_or(0);
+            lines.push(format!("Log errors in {name}: {errors}"));
+        }
+    }
+    lines.push("Nothing was uploaded; this report stayed on this machine.".to_owned());
+    lines
+}
+
+/// Side-question fork prompt (upstream `agent/side_question.py`).
+const BTW_FORK_PROMPT: &str = "Answer ONLY the side question below. You are answering from a snapshot of the conversation so far; the main work continues separately. Do NOT call any tools. If the answer is not in the conversation, say so plainly instead of guessing. Be concise.";
+
+/// Max preview chars in a `/btw` header line.
+const BTW_PREVIEW_CHARS: usize = 60;
+
+/// Trim trailing rows until the last is assistant text without
+/// tool calls (upstream `trim_snapshot_for_fork`).
+fn trim_snapshot_for_fork(messages: &mut Vec<serde_json::Value>) {
+    while let Some(last) = messages.last() {
+        let is_plain_assistant = last.get("role").and_then(serde_json::Value::as_str)
+            == Some("assistant")
+            && last
+                .get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|calls| calls.is_empty());
+        if is_plain_assistant && messages.len() > 1 {
+            break;
+        }
+        if is_plain_assistant {
+            break;
+        }
+        messages.pop();
+    }
+}
+
+enum BtwOutcome {
+    Answered(String),
+    NoAnswer,
+    NoHistory,
+    Failed(String),
+}
+
+/// Pure core of `/btw`, testable with a fake transport: the final
+/// user message carries the fork prompt + question, no tools.
+async fn answer_side_question_with(
+    transport: &dyn hermes_llm::Transport,
+    model: &str,
+    snapshot: &[serde_json::Value],
+    question: &str,
+) -> BtwOutcome {
+    if snapshot
+        .iter()
+        .all(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("system"))
+    {
+        return BtwOutcome::NoHistory;
+    }
+    let mut messages = snapshot.to_vec();
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": format!("{BTW_FORK_PROMPT}\n\nSide question: {question}"),
+    }));
+    let req = hermes_llm::NormalizedRequest::new(model, messages);
+    match transport.complete(&req).await {
+        Ok(response) => {
+            let text = response.text.trim().to_owned();
+            if text.is_empty() {
+                BtwOutcome::NoAnswer
+            } else {
+                BtwOutcome::Answered(text)
+            }
+        }
+        Err(e) => BtwOutcome::Failed(e.to_string()),
+    }
+}
+
+/// `/btw` background task: RO snapshot, tool-less completion,
+/// notice lines only — the store is never written.
+async fn run_btw_task(ctx: ChatContext, question: String, tx: mpsc::Sender<String>) {
+    let preview = clip_chars(&question, BTW_PREVIEW_CHARS);
+    let session_id = hermes_contracts::SessionId::new(ctx.session_id.clone());
+    let records =
+        match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+            Ok(reader) => match reader.load_messages(&session_id) {
+                Ok(records) => records,
+                Err(e) => {
+                    let _ = tx.send(format!("❌ /btw failed: \"{preview}\"\n{e}")).await;
+                    return;
+                }
+            },
+            Err(e) => {
+                let _ = tx.send(format!("❌ /btw failed: \"{preview}\"\n{e}")).await;
+                return;
+            }
+        };
+    let mut snapshot: Vec<serde_json::Value> = records
+        .iter()
+        .map(|record| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("role".to_owned(), serde_json::json!(record.role));
+            if let Some(content) = &record.content {
+                obj.insert("content".to_owned(), serde_json::json!(content));
+            }
+            if let Some(tool_calls) = &record.tool_calls {
+                obj.insert("tool_calls".to_owned(), tool_calls.clone());
+            }
+            if let Some(tool_call_id) = &record.tool_call_id {
+                obj.insert("tool_call_id".to_owned(), serde_json::json!(tool_call_id));
+            }
+            if let Some(tool_name) = &record.tool_name {
+                obj.insert("name".to_owned(), serde_json::json!(tool_name));
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect();
+    trim_snapshot_for_fork(&mut snapshot);
+    let transport = match super::make_transport(&ctx.model, &ctx.profile_home) {
+        Ok(transport) => transport,
+        Err(e) => {
+            let _ = tx.send(format!("❌ /btw failed: \"{preview}\"\n{e}")).await;
+            return;
+        }
+    };
+    let outcome =
+        answer_side_question_with(transport.as_ref(), &ctx.model, &snapshot, &question).await;
+    let line = match outcome {
+        BtwOutcome::Answered(text) => format!("💬 /btw: \"{preview}\"\n\n{text}"),
+        BtwOutcome::NoAnswer => format!("💬 /btw: \"{preview}\"\n(No answer generated)"),
+        BtwOutcome::NoHistory => {
+            "No conversation yet — send your question as a normal message instead.".to_owned()
+        }
+        BtwOutcome::Failed(e) => format!("❌ /btw failed: \"{preview}\"\n{e}"),
+    };
+    let _ = tx.send(line).await;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PasteOutcome {
+    Attached,
+    NoTool,
+    NoImage,
+    ExtractFailed,
+}
+
+/// Preferred Wayland clipboard image mimes, upstream order.
+const WAYLAND_IMAGE_MIME_PREFERENCE: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/bmp",
+    "image/gif",
+    "image/webp",
+];
+
+fn pick_wayland_mime(types: &[String]) -> Option<&'static str> {
+    WAYLAND_IMAGE_MIME_PREFERENCE
+        .iter()
+        .copied()
+        .find(|mime| types.iter().any(|t| t.trim() == *mime))
+}
+
+fn find_on_path(program: &str) -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(unix)]
+async fn run_clip_command(
+    program: &std::path::Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(bool, Vec<u8>)> {
+    let output = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new(program).args(args).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    Some((output.status.success(), output.stdout))
+}
+
+/// Save the clipboard image to `dest` with explicit tool paths
+/// (testable without PATH mutation). Linux backends only.
+#[cfg(unix)]
+async fn save_clipboard_image_with(
+    dest: &std::path::Path,
+    wl_paste: Option<&std::path::Path>,
+    xclip: Option<&std::path::Path>,
+    wayland: bool,
+) -> PasteOutcome {
+    if wayland && let Some(wl) = wl_paste {
+        let Some((ok, stdout)) =
+            run_clip_command(wl, &["--list-types"], Duration::from_secs(3)).await
+        else {
+            return PasteOutcome::ExtractFailed;
+        };
+        if !ok {
+            return PasteOutcome::NoImage;
+        }
+        let text = String::from_utf8_lossy(&stdout);
+        let types: Vec<String> = text.lines().map(trimmed_owned).collect();
+        let has_image = types.iter().any(|t| t.starts_with("image/"));
+        if !has_image {
+            return PasteOutcome::NoImage;
+        }
+        let Some(mime) = pick_wayland_mime(&types) else {
+            return PasteOutcome::ExtractFailed;
+        };
+        return match run_clip_command(wl, &["--type", mime], Duration::from_secs(5)).await {
+            Some((true, bytes)) if !bytes.is_empty() => match std::fs::write(dest, &bytes) {
+                Ok(()) => PasteOutcome::Attached,
+                Err(_) => PasteOutcome::ExtractFailed,
+            },
+            _ => PasteOutcome::ExtractFailed,
+        };
+    }
+    if let Some(xclip) = xclip {
+        let Some((ok, stdout)) = run_clip_command(
+            xclip,
+            &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+            Duration::from_secs(3),
+        )
+        .await
+        else {
+            return PasteOutcome::NoTool;
+        };
+        if !ok || !String::from_utf8_lossy(&stdout).contains("image/png") {
+            return PasteOutcome::NoImage;
+        }
+        return match run_clip_command(
+            xclip,
+            &["-selection", "clipboard", "-t", "image/png", "-o"],
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Some((true, bytes)) if !bytes.is_empty() => match std::fs::write(dest, &bytes) {
+                Ok(()) => PasteOutcome::Attached,
+                Err(_) => PasteOutcome::ExtractFailed,
+            },
+            _ => PasteOutcome::ExtractFailed,
+        };
+    }
+    PasteOutcome::NoTool
+}
+
+fn trimmed_owned(text: &str) -> String {
+    text.trim().to_owned()
+}
+
+/// `/paste` background task (Linux): probes wl-paste (Wayland) or
+/// xclip (X11); honest notices when no tool/image is present.
+async fn run_paste_task(home: std::path::PathBuf, tx: mpsc::Sender<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let images_dir = home.join("images");
+        let _ = std::fs::create_dir_all(&images_dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dest = images_dir.join(format!("clip_{stamp}.png"));
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let wl = find_on_path("wl-paste");
+        let xc = find_on_path("xclip");
+        let outcome = save_clipboard_image_with(&dest, wl.as_deref(), xc.as_deref(), wayland).await;
+        let line = match outcome {
+            PasteOutcome::Attached => format!("{NOTICE_IMAGE_PREFIX}{}", dest.display()),
+            PasteOutcome::NoTool => "/paste: no clipboard image tool found — install wl-paste (Wayland) or xclip (X11) to attach clipboard images. Nothing was changed.".to_owned(),
+            PasteOutcome::NoImage => "(._.) No image found in clipboard".to_owned(),
+            PasteOutcome::ExtractFailed => {
+                "(>_<) Clipboard has an image but extraction failed".to_owned()
+            }
+        };
+        let _ = tx.send(line).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = home;
+        let _ = tx
+            .send("/paste is not available on this platform: clipboard images are only wired for Linux (wl-paste/xclip) in this build. Nothing was changed.".to_owned())
+            .await;
+    }
 }
 
 /// Encode one `.env` value, double-quoting when it carries
@@ -4533,12 +7035,14 @@ fn retired_notice_target(name: &str) -> Option<&'static str> {
 }
 
 /// Live alias -> canonical arm name. Only aliases whose target
-/// arm exists in this TUI are mapped; `fork`/`compose` stay
-/// unmapped because their upstream targets are not the local
-/// arms with those names (`/branch` is git here, `/prompt`
-/// prints rather than composes).
+/// arm exists in this TUI are mapped; `compose` stays unmapped
+/// because its upstream target is not the local `/prompt` arm
+/// (which prints rather than composes). `fork` maps onto
+/// `branch` (upstream canonical name; the git summary moved
+/// to `/git`).
 fn canonical_slash_alias(name: &str) -> &str {
     match name {
+        "fork" => "branch",
         "reset" => "new",
         "compact" => "compress",
         "sb" => "statusbar",
@@ -5004,6 +7508,156 @@ fn cron_state_label(state: hermes_cron::JobState) -> &'static str {
     }
 }
 
+/// Resolve a `/cron` id token: exact id wins, else a unique id
+/// prefix; ambiguous/missing tokens are honest errors.
+fn cron_resolve_id(store: &hermes_cron::CronStore, token: &str) -> Result<String, String> {
+    if store.get_job(token).map_err(|e| e.to_string())?.is_some() {
+        return Ok(token.to_owned());
+    }
+    let matches: Vec<String> = store
+        .list_jobs()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|job| job.id)
+        .filter(|id| id.starts_with(token))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().expect("len checked")),
+        0 => Err(format!("No such job {token}.")),
+        _ => Err(format!(
+            "Ambiguous job prefix {token}; matches: {}",
+            matches
+                .iter()
+                .map(|id| id.chars().take(8).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// `/cron add <schedule> <prompt>`: schedule is a 5-field cron
+/// expression or `every <interval>` (whole minutes). Opens the
+/// store for writing (the explicit create verb bootstraps it).
+fn cron_add(app: &mut App, ctx: &ChatContext, rest: &str) {
+    let usage = "Usage: /cron add <5-field cron|every <interval>> <prompt>";
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.is_empty() {
+        app.push_system(&[usage.to_owned()]);
+        return;
+    }
+    let (schedule, prompt): (hermes_cron::Schedule, String) = if tokens[0]
+        .eq_ignore_ascii_case("every")
+    {
+        if tokens.len() < 3 {
+            app.push_system(&[usage.to_owned()]);
+            return;
+        }
+        match parse_interval_token(tokens[1])
+            .filter(|s| s % 60 == 0 && *s >= 60)
+            .and_then(|seconds| hermes_cron::Schedule::interval((seconds / 60) as i64).ok())
+        {
+            Some(schedule) => (schedule, tokens[2..].join(" ")),
+            None => {
+                app.push_system(&[format!(
+                        "Cannot parse interval {} (use whole minutes: 30m, 90min, 2h, 1d). Nothing was changed.",
+                        tokens[1]
+                    )]);
+                return;
+            }
+        }
+    } else {
+        if tokens.len() < 6 {
+            app.push_system(&[usage.to_owned()]);
+            return;
+        }
+        match hermes_cron::Schedule::cron(tokens[..5].join(" ")) {
+            Ok(schedule) => (schedule, tokens[5..].join(" ")),
+            Err(e) => {
+                app.push_system(&[format!("Cannot add job: {e}. Nothing was changed.")]);
+                return;
+            }
+        }
+    };
+    let store = match hermes_cron::CronStore::open(&ctx.profile_home.join("cron.db")) {
+        Ok(store) => store,
+        Err(e) => {
+            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
+            return;
+        }
+    };
+    let now = jiff::ZonedDateTime::now();
+    let job = hermes_cron::NewJob::prompt(schedule, prompt.clone());
+    match store.create_job(&job, &now) {
+        Ok(created) => app.push_system(&[format!(
+            "Added job {} ({}): {}",
+            created.id.chars().take(8).collect::<String>(),
+            cron_schedule_label(&created.schedule),
+            clip_chars(&prompt, 60)
+        )]),
+        Err(e) => app.push_system(&[format!("Cannot add job: {e}. Nothing was changed.")]),
+    }
+}
+
+/// `/cron pause|resume|delete <id>`: exists-gated (store and
+/// job must already exist; reads/misses never mutate).
+fn cron_mutate(app: &mut App, ctx: &ChatContext, action: &str, rest: &str) {
+    let canonical = if action == "remove" || action == "rm" {
+        "delete"
+    } else {
+        action
+    };
+    let token = rest.split_whitespace().next().unwrap_or("");
+    if token.is_empty() {
+        app.push_system(&[format!("Usage: /cron {canonical} <id>")]);
+        return;
+    }
+    let db_path = ctx.profile_home.join("cron.db");
+    if !db_path.is_file() {
+        app.push_system(&["No scheduled jobs yet. Nothing was changed.".to_owned()]);
+        return;
+    }
+    let store = match hermes_cron::CronStore::open(&db_path) {
+        Ok(store) => store,
+        Err(e) => {
+            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
+            return;
+        }
+    };
+    let id = match cron_resolve_id(&store, token) {
+        Ok(id) => id,
+        Err(e) => {
+            app.push_system(&[e]);
+            return;
+        }
+    };
+    let short: String = id.chars().take(8).collect();
+    let now = jiff::ZonedDateTime::now();
+    let line = match canonical {
+        "pause" => match store.pause_job(&id, &now) {
+            Ok(job) => format!(
+                "Paused job {short} ({}): {}",
+                cron_state_label(job.state),
+                clip_chars(&job.payload, 60)
+            ),
+            Err(e) => format!("Cannot pause job: {e}. Nothing was changed."),
+        },
+        "resume" => match store.resume_job(&id, &now) {
+            Ok(job) => format!(
+                "Resumed job {short} ({}): {}",
+                cron_state_label(job.state),
+                clip_chars(&job.payload, 60)
+            ),
+            Err(e) => format!("Cannot resume job: {e}. Nothing was changed."),
+        },
+        _ => match store.delete_job(&id) {
+            Ok(true) => format!("Deleted job {short}."),
+            Ok(false) => format!("No such job {token}."),
+            Err(e) => format!("Cannot delete job: {e}. Nothing was changed."),
+        },
+    };
+    app.push_system(&[line]);
+}
+
 /// `/cron` read lines: opens the profile's `cron.db` only when it
 /// already exists (never creates one on read) and lists its jobs.
 /// Mutations stay honest sub-notices in the arm.
@@ -5289,6 +7943,1107 @@ fn worktree_list_lines(cwd: &std::path::Path) -> Vec<String> {
     }
 }
 
+/// `state_meta` read for goal/loop records (single-statement
+/// reads on the holder connection; the TUI is the only writer
+/// of these keys in this build — cross-process CAS is the
+/// deferred store-adapter slice, TODO).
+fn state_meta_get(ctx: &ChatContext, key: &str) -> Result<Option<String>, String> {
+    let key = key.to_owned();
+    ctx.store
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare("SELECT value FROM state_meta WHERE key = ?1")?;
+            let mut rows = stmt.query([key.as_str()])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(row.get::<_, String>(0)?)),
+                None => Ok(None),
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// `state_meta` upsert for goal/loop records.
+fn state_meta_set(ctx: &ChatContext, key: &str, value: &str) -> Result<(), String> {
+    let key = key.to_owned();
+    let value = value.to_owned();
+    ctx.store
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO state_meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [key.as_str(), value.as_str()],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// `state_meta` delete for goal/loop records.
+fn state_meta_delete(ctx: &ChatContext, key: &str) -> Result<(), String> {
+    let key = key.to_owned();
+    ctx.store
+        .with_connection(|conn| {
+            conn.execute("DELETE FROM state_meta WHERE key = ?1", [key.as_str()])?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Unix seconds now (goal/loop record timestamps).
+fn now_epoch_s() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Default `/goal` turn budget (upstream `goals.py` default 20).
+const GOAL_DEFAULT_MAX_TURNS: u64 = 20;
+/// Default `/loop` tick budget (upstream `DEFAULT_MAX_TICKS`).
+const LOOP_DEFAULT_MAX_TICKS: u64 = 100;
+/// Minimum `/loop` interval in seconds (upstream settings floor).
+const LOOP_MIN_INTERVAL_SECONDS: u64 = 30;
+/// Driver-deferred line shared by `/goal` and `/loop` status.
+const AUTO_DRIVE_DEFERRED_LINE: &str = "Auto-continue driver is not wired in this build — the record is tracked here but turns are not driven automatically.";
+
+/// Load + parse one JSON record from `state_meta`.
+/// `Ok(None)` = absent; `Ok(Some(null))` = present but corrupt.
+fn meta_record(ctx: &ChatContext, key: &str) -> Result<Option<Option<serde_json::Value>>, String> {
+    match state_meta_get(ctx, key)? {
+        None => Ok(None),
+        Some(text) => Ok(Some(serde_json::from_str(&text).ok())),
+    }
+}
+
+/// `/goal` command body (minimal-real slice): status/set/
+/// pause/resume/clear/subgoals persisted in `state_meta`
+/// under `goal:<session>`. The auto-continue driver (judge +
+/// continuation turns) is deferred with an honest line —
+/// gates/wait/draft refuse in the arm below.
+fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: &str) {
+    let key = format!("goal:{effective_session}");
+    let load = |app: &mut App| -> Option<serde_json::Value> {
+        match meta_record(ctx, &key) {
+            Ok(Some(Some(value))) => Some(value),
+            Ok(Some(None)) => {
+                app.push_system(&[format!(
+                    "Goal record is unreadable (corrupt state_meta row {key}). Nothing was changed."
+                )]);
+                None
+            }
+            Ok(None) => {
+                app.push_system(&["No goal set. Usage: /goal <text> to set one.".to_owned()]);
+                None
+            }
+            Err(e) => {
+                app.push_system(&[format!("Cannot read goal: {e}")]);
+                None
+            }
+        }
+    };
+    let save = |app: &mut App, value: &serde_json::Value, line: String| match state_meta_set(
+        ctx,
+        &key,
+        &value.to_string(),
+    ) {
+        Ok(()) => app.push_system(&[line]),
+        Err(e) => app.push_system(&[format!("Cannot save goal: {e}. Nothing was changed.")]),
+    };
+    let status_of = |value: &serde_json::Value| {
+        value
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("active")
+            .to_owned()
+    };
+    let mut parts = arg.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or("").to_lowercase();
+    let rest = parts.next().map(str::trim).unwrap_or("");
+    match verb.as_str() {
+        "" | "status" | "show" => {
+            if let Some(value) = load(app) {
+                let text = value
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let turns_used = value
+                    .get("turns_used")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let max_turns = value
+                    .get("max_turns")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(GOAL_DEFAULT_MAX_TURNS);
+                let subs = value
+                    .get("subgoals")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let mut lines = vec![
+                    format!(
+                        "Goal ({}): {}",
+                        status_of(&value),
+                        clip_chars(&text.replace('\n', " "), 200)
+                    ),
+                    format!("Turns: {turns_used}/{max_turns} · subgoals: {subs}"),
+                ];
+                if let Some(reason) = value
+                    .get("pause_reason")
+                    .and_then(serde_json::Value::as_str)
+                    && !reason.is_empty()
+                {
+                    lines.push(format!("Paused: {reason}"));
+                }
+                lines.push(AUTO_DRIVE_DEFERRED_LINE.to_owned());
+                app.push_system(&lines);
+            }
+        }
+        "pause" => {
+            if let Some(mut value) = load(app) {
+                if status_of(&value) != "active" {
+                    app.push_system(&[format!("Goal is already {}.", status_of(&value))]);
+                } else {
+                    value["status"] = serde_json::json!("paused");
+                    value["pause_reason"] = serde_json::json!("paused via /goal pause");
+                    value["updated_at"] = serde_json::json!(now_epoch_s());
+                    save(app, &value, "Goal paused.".to_owned());
+                }
+            }
+        }
+        "resume" | "continue" | "unpause" => {
+            if let Some(mut value) = load(app) {
+                match status_of(&value).as_str() {
+                    "paused" => {
+                        value["status"] = serde_json::json!("active");
+                        value["pause_reason"] = serde_json::Value::Null;
+                        value["turns_used"] = serde_json::json!(0);
+                        value["updated_at"] = serde_json::json!(now_epoch_s());
+                        save(
+                            app,
+                            &value,
+                            format!(
+                                "Goal resumed (turn budget reset to {}). {AUTO_DRIVE_DEFERRED_LINE}",
+                                value
+                                    .get("max_turns")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(GOAL_DEFAULT_MAX_TURNS)
+                            ),
+                        );
+                    }
+                    "active" => app.push_system(&["Goal is already active.".to_owned()]),
+                    other => app.push_system(&[format!(
+                        "Goal is {other}; set a new one with /goal <text>."
+                    )]),
+                }
+            }
+        }
+        "clear" | "stop" | "done" => {
+            if load(app).is_some() {
+                match state_meta_delete(ctx, &key) {
+                    Ok(()) => app.push_system(&["Goal cleared.".to_owned()]),
+                    Err(e) => app.push_system(&[format!("Cannot clear goal: {e}")]),
+                }
+            }
+        }
+        "unwait" => {
+            if load(app).is_some() {
+                app.push_system(&["Goal is not waiting.".to_owned()]);
+            }
+        }
+        "subgoals" => {
+            if let Some(value) = load(app) {
+                let subs: Vec<String> = value
+                    .get("subgoals")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if subs.is_empty() {
+                    app.push_system(&["No subgoals. Add one with /goal add <text>.".to_owned()]);
+                } else {
+                    let mut lines = vec![format!("Subgoals ({}):", subs.len())];
+                    for (i, sub) in subs.iter().enumerate() {
+                        lines.push(format!("{}. {sub}", i + 1));
+                    }
+                    app.push_system(&lines);
+                }
+            }
+        }
+        "add" => {
+            if rest.is_empty() {
+                app.push_system(&["Usage: /goal add <subgoal text>".to_owned()]);
+            } else if let Some(mut value) = load(app) {
+                let subs = value
+                    .get_mut("subgoals")
+                    .and_then(serde_json::Value::as_array_mut);
+                match subs {
+                    Some(list) => {
+                        list.push(serde_json::json!(rest));
+                        let n = list.len();
+                        value["updated_at"] = serde_json::json!(now_epoch_s());
+                        save(app, &value, format!("Subgoal {n} added."));
+                    }
+                    None => app.push_system(&[
+                        "Goal record is unreadable (no subgoals list). Nothing was changed."
+                            .to_owned(),
+                    ]),
+                }
+            }
+        }
+        "remove" => {
+            if let Some(mut value) = load(app) {
+                if rest.eq_ignore_ascii_case("all") {
+                    value["subgoals"] = serde_json::json!([]);
+                    value["updated_at"] = serde_json::json!(now_epoch_s());
+                    save(app, &value, "All subgoals removed.".to_owned());
+                } else {
+                    match rest.parse::<usize>() {
+                        Ok(n) if n >= 1 => {
+                            let subs = value
+                                .get_mut("subgoals")
+                                .and_then(serde_json::Value::as_array_mut);
+                            match subs {
+                                Some(list) if n <= list.len() => {
+                                    list.remove(n - 1);
+                                    value["updated_at"] = serde_json::json!(now_epoch_s());
+                                    save(app, &value, format!("Subgoal {n} removed."));
+                                }
+                                _ => app.push_system(&[format!("No subgoal {n}.")]),
+                            }
+                        }
+                        _ => app.push_system(&["Usage: /goal remove <n|all>".to_owned()]),
+                    }
+                }
+            }
+        }
+        "gate" => {
+            app.push_system(&["/goal gate needs the continuation driver (not wired in this build); nothing was changed.".to_owned()]);
+        }
+        "wait" => {
+            app.push_system(&["/goal wait needs the continuation driver (not wired in this build); nothing was parked.".to_owned()]);
+        }
+        "draft" => {
+            app.push_system(&["/goal draft needs the auxiliary drafter model (not wired in this build); nothing was changed.".to_owned()]);
+        }
+        "--" => {
+            if rest.is_empty() {
+                app.push_system(&["Usage: /goal -- <text>".to_owned()]);
+            } else {
+                set_goal(app, ctx, &key, rest);
+            }
+        }
+        _ => {
+            // Bare text sets the goal (verbatim, control words
+            // included after `--`).
+            let text = arg.trim();
+            if text.is_empty() {
+                app.push_system(&["No goal set. Usage: /goal <text> to set one.".to_owned()]);
+            } else {
+                set_goal(app, ctx, &key, text);
+            }
+        }
+    }
+}
+
+/// Create/replace the goal record for one session.
+fn set_goal(app: &mut App, ctx: &ChatContext, key: &str, text: &str) {
+    let now = now_epoch_s();
+    let value = serde_json::json!({
+        "v": 1,
+        "text": text,
+        "status": "active",
+        "max_turns": GOAL_DEFAULT_MAX_TURNS,
+        "turns_used": 0,
+        "subgoals": [],
+        "created_at": now,
+        "updated_at": now,
+        "pause_reason": null,
+    });
+    match state_meta_set(ctx, key, &value.to_string()) {
+        Ok(()) => app.push_system(&[
+            format!(
+                "Goal set ({GOAL_DEFAULT_MAX_TURNS} turns max): {}",
+                clip_chars(&text.replace('\n', " "), 80)
+            ),
+            AUTO_DRIVE_DEFERRED_LINE.to_owned(),
+        ]),
+        Err(e) => app.push_system(&[format!("Cannot save goal: {e}. Nothing was changed.")]),
+    }
+}
+
+/// Parse a `/loop` interval token (`30m`, `90min`, `1.5h`,
+/// `1d`, `45s`, bare integer = minutes) into seconds.
+fn parse_interval_token(word: &str) -> Option<u64> {
+    let lower = word.trim().to_lowercase();
+    let (number, multiplier) = if let Some(n) = lower.strip_suffix("min") {
+        (n, 60.0)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 60.0)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n, 3600.0)
+    } else if let Some(n) = lower.strip_suffix('d') {
+        (n, 86_400.0)
+    } else if let Some(n) = lower.strip_suffix('s') {
+        (n, 1.0)
+    } else {
+        (lower.as_str(), 60.0)
+    };
+    let value: f64 = number.parse().ok()?;
+    if value <= 0.0 || !value.is_finite() {
+        return None;
+    }
+    Some((value * multiplier).round() as u64)
+}
+
+/// Parsed `/loop` set arguments.
+struct LoopArgs {
+    prompt: String,
+    interval_seconds: Option<u64>,
+    max_ticks: u64,
+    until: Option<String>,
+    later: bool,
+}
+
+/// Parse `/loop` set args (upstream `parse_loop_args` subset).
+fn parse_loop_args(arg: &str) -> Result<LoopArgs, String> {
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+    let mut interval_seconds: Option<u64> = None;
+    let mut max_ticks = LOOP_DEFAULT_MAX_TICKS;
+    let mut until: Option<String> = None;
+    let mut later = false;
+    let mut prompt_words: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "--forever" => max_ticks = 0,
+            "--later" => later = true,
+            "--times" => {
+                let n = tokens
+                    .get(i + 1)
+                    .and_then(|w| w.parse::<u64>().ok())
+                    .filter(|n| *n > 0);
+                match n {
+                    Some(n) => {
+                        max_ticks = n;
+                        i += 1;
+                    }
+                    None => {
+                        return Err(
+                            "Usage: /loop [every <interval>] <prompt> [--times N|--until <text>|--forever|--later]"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            "--until" => {
+                if i + 1 >= tokens.len() {
+                    return Err(
+                        "Usage: /loop [every <interval>] <prompt> [--times N|--until <text>|--forever|--later]"
+                            .to_owned(),
+                    );
+                }
+                until = Some(tokens[i + 1..].join(" "));
+                break;
+            }
+            _ => prompt_words.push(tokens[i]),
+        }
+        i += 1;
+    }
+    if prompt_words
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("every"))
+    {
+        prompt_words.remove(0);
+        if let Some(first) = prompt_words.first()
+            && prompt_words.len() > 1
+            && let Some(seconds) = parse_interval_token(first)
+        {
+            interval_seconds = Some(seconds.max(LOOP_MIN_INTERVAL_SECONDS));
+            prompt_words.remove(0);
+        }
+    } else if prompt_words.len() > 1
+        && let Some(first) = prompt_words.first()
+        && let Some(seconds) = parse_interval_token(first)
+        && first.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        interval_seconds = Some(seconds.max(LOOP_MIN_INTERVAL_SECONDS));
+        prompt_words.remove(0);
+    }
+    let prompt = prompt_words.join(" ");
+    if prompt.is_empty() {
+        return Err(
+            "Usage: /loop [every <interval>] <prompt> [--times N|--until <text>|--forever|--later]"
+                .to_owned(),
+        );
+    }
+    Ok(LoopArgs {
+        prompt,
+        interval_seconds,
+        max_ticks,
+        until,
+        later,
+    })
+}
+
+/// `/loop` command body (minimal-real slice): status/set/
+/// pause/resume/clear persisted in `state_meta` under
+/// `loop:<session>`. The tick driver is deferred with an
+/// honest line (see [`AUTO_DRIVE_DEFERRED_LINE`]).
+fn loop_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: &str) {
+    let key = format!("loop:{effective_session}");
+    let load = |app: &mut App| -> Option<serde_json::Value> {
+        match meta_record(ctx, &key) {
+            Ok(Some(Some(value))) => Some(value),
+            Ok(Some(None)) => {
+                app.push_system(&[format!(
+                    "Loop record is unreadable (corrupt state_meta row {key}). Nothing was changed."
+                )]);
+                None
+            }
+            Ok(None) => {
+                app.push_system(&["No loop set.".to_owned()]);
+                None
+            }
+            Err(e) => {
+                app.push_system(&[format!("Cannot read loop: {e}")]);
+                None
+            }
+        }
+    };
+    let save = |app: &mut App, value: &serde_json::Value, line: String| match state_meta_set(
+        ctx,
+        &key,
+        &value.to_string(),
+    ) {
+        Ok(()) => app.push_system(&[line]),
+        Err(e) => app.push_system(&[format!("Cannot save loop: {e}. Nothing was changed.")]),
+    };
+    let status_of = |value: &serde_json::Value| {
+        value
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("active")
+            .to_owned()
+    };
+    let mut parts = arg.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or("").to_lowercase();
+    match verb.as_str() {
+        "" | "status" => {
+            if let Some(value) = load(app) {
+                let prompt = value
+                    .get("prompt")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let cadence = match value.get("cadence") {
+                    Some(c)
+                        if c.get("kind").and_then(serde_json::Value::as_str)
+                            == Some("interval") =>
+                    {
+                        format!(
+                            "every {}s",
+                            c.get("seconds")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0)
+                        )
+                    }
+                    _ => "self-paced".to_owned(),
+                };
+                let ticks_done = value
+                    .get("ticks_done")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let max_ticks = value
+                    .get("max_ticks")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(LOOP_DEFAULT_MAX_TICKS);
+                let max_label = if max_ticks == 0 {
+                    "unbounded".to_owned()
+                } else {
+                    max_ticks.to_string()
+                };
+                let mut lines = vec![
+                    format!(
+                        "Loop ({}): {}",
+                        status_of(&value),
+                        clip_chars(&prompt.replace('\n', " "), 200)
+                    ),
+                    format!("Cadence: {cadence} · ticks: {ticks_done}/{max_label}"),
+                ];
+                if let Some(until) = value.get("until").and_then(serde_json::Value::as_str)
+                    && !until.is_empty()
+                {
+                    lines.push(format!("Until: {until}"));
+                }
+                if value.get("later").and_then(serde_json::Value::as_bool) == Some(true) {
+                    lines.push("Starts later (deferred start recorded).".to_owned());
+                }
+                lines.push(AUTO_DRIVE_DEFERRED_LINE.to_owned());
+                app.push_system(&lines);
+            }
+        }
+        "pause" => {
+            if let Some(mut value) = load(app) {
+                if status_of(&value) != "active" {
+                    app.push_system(&[format!("Loop is already {}.", status_of(&value))]);
+                } else {
+                    value["status"] = serde_json::json!("paused");
+                    value["updated_at"] = serde_json::json!(now_epoch_s());
+                    save(app, &value, "Loop paused.".to_owned());
+                }
+            }
+        }
+        "resume" => {
+            if let Some(mut value) = load(app) {
+                match status_of(&value).as_str() {
+                    "paused" => {
+                        value["status"] = serde_json::json!("active");
+                        value["updated_at"] = serde_json::json!(now_epoch_s());
+                        save(
+                            app,
+                            &value,
+                            format!("Loop resumed. {AUTO_DRIVE_DEFERRED_LINE}"),
+                        );
+                    }
+                    "active" => app.push_system(&["Loop is already active.".to_owned()]),
+                    other => app.push_system(&[format!(
+                        "Loop is {other}; set a new one with /loop <prompt>."
+                    )]),
+                }
+            }
+        }
+        "stop" | "clear" | "cancel" | "off" => {
+            if load(app).is_some() {
+                match state_meta_delete(ctx, &key) {
+                    Ok(()) => app.push_system(&["Loop cleared.".to_owned()]),
+                    Err(e) => app.push_system(&[format!("Cannot clear loop: {e}")]),
+                }
+            }
+        }
+        "help" => {
+            app.push_system(&[
+                "Usage: /loop [every <interval>] <prompt> [--times N|--until <text>|--forever|--later]".to_owned(),
+                "Controls: status, pause, resume, stop. Intervals: 30m, 90min, 1.5h, 1d (bare number = minutes).".to_owned(),
+            ]);
+        }
+        _ => match parse_loop_args(arg) {
+            Err(e) => app.push_system(&[e]),
+            Ok(parsed) => {
+                if parsed.prompt.trim_start().starts_with('/') {
+                    app.push_system(&[
+                        "/loop cannot drive slash commands in this build. Nothing was changed."
+                            .to_owned(),
+                    ]);
+                } else {
+                    let now = now_epoch_s();
+                    let cadence = match parsed.interval_seconds {
+                        Some(seconds) => {
+                            serde_json::json!({"kind": "interval", "seconds": seconds})
+                        }
+                        None => serde_json::json!({"kind": "self_paced"}),
+                    };
+                    let cadence_label = match parsed.interval_seconds {
+                        Some(seconds) => format!("every {seconds}s"),
+                        None => "self-paced".to_owned(),
+                    };
+                    let ticks_label = if parsed.max_ticks == 0 {
+                        "unbounded ticks".to_owned()
+                    } else if parsed.max_ticks == LOOP_DEFAULT_MAX_TICKS {
+                        format!("{LOOP_DEFAULT_MAX_TICKS} ticks max")
+                    } else {
+                        format!("{} ticks max", parsed.max_ticks)
+                    };
+                    let value = serde_json::json!({
+                        "v": 1,
+                        "prompt": parsed.prompt,
+                        "status": "active",
+                        "cadence": cadence,
+                        "max_ticks": parsed.max_ticks,
+                        "until": parsed.until,
+                        "later": parsed.later,
+                        "ticks_done": 0,
+                        "created_at": now,
+                        "updated_at": now,
+                    });
+                    match state_meta_set(ctx, &key, &value.to_string()) {
+                        Ok(()) => app.push_system(&[
+                            format!(
+                                "Loop set ({cadence_label}, {ticks_label}): {}",
+                                clip_chars(&parsed.prompt.replace('\n', " "), 80)
+                            ),
+                            AUTO_DRIVE_DEFERRED_LINE.to_owned(),
+                        ]),
+                        Err(e) => app
+                            .push_system(&[format!("Cannot save loop: {e}. Nothing was changed.")]),
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Default curator config values (upstream `agent/curator.py`).
+const CURATOR_DEFAULT_INTERVAL_HOURS: u64 = 168;
+/// Default stale threshold in days.
+const CURATOR_DEFAULT_STALE_DAYS: u64 = 14;
+/// Default archive threshold in days.
+const CURATOR_DEFAULT_ARCHIVE_DAYS: u64 = 30;
+
+/// Parse `YYYY-MM-DDTHH:MM:SS` (optional trailing `Z`) to epoch
+/// seconds (days-from-civil; no clock crate needed).
+fn iso_to_epoch(text: &str) -> Option<i64> {
+    let text = text.trim().trim_end_matches('Z');
+    let (date, time) = text.split_once('T')?;
+    let mut dparts = date.split('-');
+    let year: i64 = dparts.next()?.parse().ok()?;
+    let month: u32 = dparts.next()?.parse().ok()?;
+    let day: u32 = dparts.next()?.parse().ok()?;
+    if dparts.next().is_some() {
+        return None;
+    }
+    let mut tparts = time.split(':');
+    let hour: i64 = tparts.next()?.parse().ok()?;
+    let minute: i64 = tparts.next()?.parse().ok()?;
+    let second: i64 = tparts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    // Howard Hinnant's days_from_civil.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Load `<profile>/skills/.curator_state`; returns
+/// `(state_object, unreadable)`. Missing/corrupt state reads
+/// as defaults (corrupt also flags `unreadable`).
+fn curator_load_state(home: &std::path::Path) -> (serde_json::Value, bool) {
+    let path = home.join("skills").join(".curator_state");
+    let default = serde_json::json!({
+        "paused": false, "runs": 0, "last_run_at": null, "summary": null,
+    });
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value @ serde_json::Value::Object(_)) => (value, false),
+            _ => (default, true),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (default, false),
+        Err(_) => (default, true),
+    }
+}
+
+/// Curator config `(enabled, interval_hours, stale_days,
+/// archive_days, consolidate)` with upstream defaults.
+fn curator_config(home: &std::path::Path) -> (bool, u64, u64, u64, bool) {
+    let config = read_profile_config_value(home).unwrap_or_else(|_| serde_json::json!({}));
+    let section = config
+        .get("curator")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let enabled = section
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let bounded = |key: &str, fallback: u64| {
+        section
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n >= 1)
+            .unwrap_or(fallback)
+    };
+    (
+        enabled,
+        bounded("interval_hours", CURATOR_DEFAULT_INTERVAL_HOURS),
+        bounded("stale_after_days", CURATOR_DEFAULT_STALE_DAYS),
+        bounded("archive_after_days", CURATOR_DEFAULT_ARCHIVE_DAYS),
+        section
+            .get("consolidate")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    )
+}
+
+/// `/curator` status/usage/list-unmanaged lines (read-only).
+fn curator_status_lines(ctx: &ChatContext, usage_only: bool) -> Vec<String> {
+    let home = &ctx.profile_home;
+    let (state, unreadable) = curator_load_state(home);
+    let (enabled, interval_h, stale_d, archive_d, consolidate) = curator_config(home);
+    let paused = state
+        .get("paused")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let ledger_path = home.join("skills").join(".usage.json");
+    let ledger = if ledger_path.is_file() {
+        match hermes_skills::UsageLedger::load(&ledger_path) {
+            Ok(ledger) => Some(Ok(ledger)),
+            Err(e) => Some(Err(e.to_string())),
+        }
+    } else {
+        None
+    };
+    let mut managed_active = 0u64;
+    let mut managed_stale = 0u64;
+    let mut managed_archived = 0u64;
+    let mut pinned_names: Vec<String> = Vec::new();
+    let mut total_events = 0u64;
+    let mut tracked = 0u64;
+    let mut agent_names: Vec<String> = Vec::new();
+    let mut ledger_error: Option<String> = None;
+    if let Some(result) = &ledger {
+        match result {
+            Ok(ledger) => {
+                tracked = ledger.all().len() as u64;
+                let now = now_epoch_s();
+                for (name, rec) in ledger.all() {
+                    total_events += rec.activity_count();
+                    if rec.pinned {
+                        pinned_names.push(name.clone());
+                    }
+                    if rec.created_by.as_deref() == Some("agent") {
+                        agent_names.push(name.clone());
+                        let archived = rec.archived_at.is_some() || rec.state == "archived";
+                        if archived {
+                            managed_archived += 1;
+                            continue;
+                        }
+                        let last = [
+                            rec.last_used_at.as_deref(),
+                            rec.last_viewed_at.as_deref(),
+                            rec.last_patched_at.as_deref(),
+                            rec.created_at.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(iso_to_epoch)
+                        .max();
+                        let is_stale =
+                            last.is_some_and(|at| now - at as f64 > stale_d as f64 * 86_400.0);
+                        if is_stale {
+                            managed_stale += 1;
+                        } else {
+                            managed_active += 1;
+                        }
+                    }
+                }
+            }
+            Err(e) => ledger_error = Some(e.clone()),
+        }
+    }
+    pinned_names.sort();
+    if usage_only {
+        let mut lines = vec![format!(
+            "Skill usage: {tracked} tracked skill(s), {total_events} total event(s), {} pinned.",
+            pinned_names.len()
+        )];
+        if let Some(e) = &ledger_error {
+            lines.push(format!(
+                "Usage ledger unreadable ({e}); the file was left untouched."
+            ));
+        }
+        return lines;
+    }
+    let header = if paused {
+        "Curator: PAUSED"
+    } else if !enabled {
+        "Curator: DISABLED (config)"
+    } else {
+        "Curator: ENABLED"
+    };
+    let runs = state
+        .get("runs")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let last_run = state
+        .get("last_run_at")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("never");
+    let mut lines = vec![
+        header.to_owned(),
+        format!("Runs: {runs} · last run: {last_run} · interval: {interval_h}h"),
+        format!(
+            "Stale after {stale_d}d · archive after {archive_d}d · consolidate: {}",
+            if consolidate { "on" } else { "off" }
+        ),
+    ];
+    if unreadable {
+        lines
+            .push("(state unreadable — showing defaults; the file was left untouched.)".to_owned());
+    }
+    if let Some(e) = &ledger_error {
+        lines.push(format!(
+            "Usage ledger unreadable ({e}); the file was left untouched."
+        ));
+    }
+    lines.push(format!(
+        "Skills (agent-curated): {managed_active} active, {managed_stale} stale, {managed_archived} archived, {} pinned",
+        pinned_names.len()
+    ));
+    if !pinned_names.is_empty() {
+        lines.push(format!("Pinned: {}", pinned_names.join(", ")));
+    }
+    // Unmanaged = discovered skills with no agent-curated ledger
+    // record (this build has no provenance marker beyond the
+    // ledger's created_by; labeled honestly).
+    let discovered: Vec<String> = scan_skills(&ctx.skills_roots)
+        .into_iter()
+        .flat_map(|(_, names)| names)
+        .collect();
+    let unmanaged: Vec<&String> = discovered
+        .iter()
+        .filter(|name| !agent_names.contains(name))
+        .collect();
+    lines.push(format!(
+        "Unmanaged (no provenance marker): {}",
+        unmanaged.len()
+    ));
+    lines
+}
+
+/// `/curator` command body (status slice): status/usage/
+/// list-unmanaged read real ledger + state; pause/resume/pin
+/// write the real files; transition verbs refuse honestly
+/// (their backing machinery is not wired — see each notice).
+fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
+    let mut parts = arg.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or("").to_lowercase();
+    let rest = parts.next().map(str::trim).unwrap_or("");
+    let home = &ctx.profile_home;
+    match verb.as_str() {
+        "" | "status" => app.push_system(&curator_status_lines(ctx, false)),
+        "usage" => app.push_system(&curator_status_lines(ctx, true)),
+        "list-unmanaged" => {
+            let (state, _) = curator_load_state(home);
+            let _ = state;
+            let ledger_path = home.join("skills").join(".usage.json");
+            let mut agent_names: Vec<String> = Vec::new();
+            if ledger_path.is_file()
+                && let Ok(ledger) = hermes_skills::UsageLedger::load(&ledger_path)
+            {
+                agent_names = ledger
+                    .all()
+                    .iter()
+                    .filter(|(_, rec)| rec.created_by.as_deref() == Some("agent"))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+            }
+            let mut unmanaged: Vec<String> = scan_skills(&ctx.skills_roots)
+                .into_iter()
+                .flat_map(|(_, names)| names)
+                .filter(|name| !agent_names.contains(name))
+                .collect();
+            unmanaged.sort();
+            if unmanaged.is_empty() {
+                app.push_system(&["No unmanaged skills.".to_owned()]);
+            } else {
+                let shown = unmanaged.len().min(20);
+                let mut lines = vec![format!("Unmanaged skills ({}):", unmanaged.len())];
+                lines.extend(unmanaged.iter().take(shown).cloned());
+                if unmanaged.len() > shown {
+                    lines.push(format!("… (+{} more)", unmanaged.len() - shown));
+                }
+                app.push_system(&lines);
+            }
+        }
+        "pause" | "resume" => {
+            let paused = verb == "pause";
+            let (mut state, unreadable) = curator_load_state(home);
+            if unreadable {
+                app.push_system(&[
+                    "Curator state file is unreadable; nothing was changed.".to_owned()
+                ]);
+                return;
+            }
+            state["paused"] = serde_json::json!(paused);
+            let path = home.join("skills").join(".curator_state");
+            match std::fs::create_dir_all(path.parent().expect("skills dir")).and_then(|()| {
+                atomic_write_file(
+                    &path,
+                    &format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&state).unwrap_or_default()
+                    ),
+                    0o644,
+                )
+                .map_err(std::io::Error::other)
+            }) {
+                Ok(()) => app.push_system(&[format!(
+                    "Curator {}.",
+                    if paused { "paused" } else { "resumed" }
+                )]),
+                Err(e) => app.push_system(&[format!(
+                    "Cannot update curator state: {e}. Nothing was changed."
+                )]),
+            }
+        }
+        "pin" | "unpin" => {
+            let pinned = verb == "pin";
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if name.is_empty() {
+                app.push_system(&[format!("Usage: /curator {verb} <skill>").to_owned()]);
+                return;
+            }
+            let ledger_path = home.join("skills").join(".usage.json");
+            let outcome = (|| -> Result<String, String> {
+                let text = std::fs::read_to_string(&ledger_path)
+                    .map_err(|e| format!("cannot read usage ledger: {e}"))?;
+                let mut root: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("usage ledger does not parse: {e}"))?;
+                let record = root
+                    .get_mut(name)
+                    .and_then(serde_json::Value::as_object_mut)
+                    .ok_or_else(|| format!("No usage record for {name}; nothing was changed."))?;
+                if record.get("created_by").and_then(serde_json::Value::as_str) != Some("agent") {
+                    return Err(format!(
+                        "{name} is not agent-curated; pinning only applies to agent-created skills. Nothing was changed."
+                    ));
+                }
+                record.insert("pinned".to_owned(), serde_json::json!(pinned));
+                atomic_write_file(
+                    &ledger_path,
+                    &format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&root).unwrap_or_default()
+                    ),
+                    0o644,
+                )?;
+                Ok(format!(
+                    "{} {name}.",
+                    if pinned { "Pinned" } else { "Unpinned" }
+                ))
+            })();
+            match outcome {
+                Ok(line) => app.push_system(&[line]),
+                Err(e) => app.push_system(&[e]),
+            }
+        }
+        "run" => {
+            app.push_system(&["/curator run is not available in this build: automatic skill transitions and consolidation are not wired. Nothing was changed.".to_owned()]);
+        }
+        "lock" | "unlock" => {
+            app.push_system(&[format!("/curator {verb} is not available in this build: skill locking is not enforced on write paths here. Nothing was changed.")]);
+        }
+        "adopt" => {
+            app.push_system(&["/curator adopt is not available in this build: bulk adoption needs a confirmation surface this terminal UI does not have yet. Nothing was changed.".to_owned()]);
+        }
+        "restore" | "archive" | "prune" => {
+            app.push_system(&[format!("/curator {verb} is not available in this build: skill archive moves are not wired. Nothing was changed.")]);
+        }
+        "backup" | "rollback" | "ledger" | "purge" | "list-archived" => {
+            app.push_system(&[format!("/curator {verb} is not available in this build: curator snapshots are not wired. Nothing was changed.")]);
+        }
+        _ => {
+            app.push_system(&["Usage: /curator [status|usage|pause|resume|pin <skill>|unpin <skill>|list-unmanaged]".to_owned()]);
+        }
+    }
+}
+
+/// `/help` catalog: grouped by area, listing only behavior
+/// this build wires (deferred commands stay in the explicit
+/// not-in-this-build section). `/help <word>` filters these
+/// lines; `/help skills` lists installed skills instead.
+fn help_catalog_lines() -> Vec<String> {
+    [
+        "Commands by area (/help <word> filters; /help skills lists skills):",
+        "Session:",
+        "/help — this list",
+        "/new — start a new session",
+        "/clear — start a new session (confirmed; current session is kept)",
+        "/list — list sessions in this profile",
+        "/resume <session-id> — switch to an existing session",
+        "/title [name] — show or set the session title",
+        "/branch, /fork [name] — fork this session into a new one",
+        "/rewind [N|fork [N]] — rewind to an earlier prompt (edit and resend)",
+        "/undo [N] — remove the last N exchanges (prompt restored to composer)",
+        "/rollback [n] — undo the last n exchanges",
+        "/retry — resend the last prompt",
+        "/stop — interrupt the running turn",
+        "/queue [list|clear|add|edit|rm|move] — queued prompts (Up/Down edits while busy)",
+        "/steer <instruction> — steer the running turn (sends as a prompt when idle)",
+        "/history — this session's messages",
+        "/replay — re-append stored messages to the transcript",
+        "/goal [status|<text>|pause|resume|clear|add|remove] — standing goal (tracked; auto-continue not wired)",
+        "/loop [status|pause|resume|stop|<prompt>] — recurring loop (tracked; driver not wired)",
+        "Configuration:",
+        "/model — list models; /model <name> [--global|--session] [--provider <slug>] switches model",
+        "/providers, /connectors — list providers and login state",
+        "/connect <id> — device-code sign-in for a provider",
+        "/setup — interactive setup wizard (/setup status = checklist)",
+        "/config — resolved profile configuration",
+        "/personality [text] — show or write SOUL.md",
+        "/yolo [on|off] — YOLO mode toggle; /approvals — approval state (card keys o/s/a/n)",
+        "/pause [reason] — emergency stop; /pause off resumes",
+        "/reload — rescan tools and skills",
+        "/update — run hermes update",
+        "Info:",
+        "/status — profile, model, session, working directory",
+        "/whoami — profile identity summary",
+        "/profile — profile paths and skills roots",
+        "/context — stored messages and context estimate",
+        "/version — build version",
+        "/usage — session messages and context estimate",
+        "/logs [n] — recent log lines",
+        "/save [json|md|html] [file] [redact] — export conversation",
+        "/insights [days] — session, message, and token totals",
+        "/bundles — installed skill bundles",
+        "/memory — MEMORY.md and USER.md previews",
+        "/prompt — show the stored system prompt",
+        "/agents — delegated (child) sessions",
+        "/busy — running-turn state",
+        "Tools and skills:",
+        "/tools — registered tools by toolset",
+        "/toolsets — registered toolset names",
+        "/skills — installed skills by category (/help skills lists them)",
+        "/plugins — user plugins (read-only list)",
+        "/journey — learned skills and memory entries (read-only)",
+        "/curator [status|usage|pause|resume|pin <skill>] — skill maintenance state",
+        "/cron [list|add|pause|resume|delete] — scheduled jobs",
+        "/kanban [list|show <id>|create <title>] — board tasks",
+        "/image <path> — attach an image for the next turn; /paste — attach a clipboard image",
+        "/btw <question> — side question from a conversation snapshot",
+        "/learn [request] — distill a reusable skill (sent as a prompt turn)",
+        "/init [notes] — generate or update AGENTS.md (sent as a prompt turn)",
+        "/plan [task] — plan-mode prompt, no execution (sent as a prompt turn)",
+        "Display:",
+        "/verbose [all|tools|off|focus] — reasoning/tool row visibility",
+        "/reasoning [level|show|hide] [--global] — reasoning effort; /fast [fast|normal|ultrafast] [--global] — service tier",
+        "/footer [on|off|status] — runtime metadata footer on replies",
+        "/details [hidden|expanded|cycle] — live row visibility (thinking/tools sections)",
+        "/statusbar [on|off|top|bottom|battery|indicator] — status bar placement and segments",
+        "/timestamps [on|off|status] — [HH:MM] row prefixes",
+        "/skin [name] — TUI skin (banner, gutters, status bar, pickers)",
+        "/theme [name] — dashboard theme (does not repaint this TUI)",
+        "/mouse [on|off|wheel|buttons|all|status] — mouse tracking mode",
+        "/palette — fuzzy command palette (also Ctrl+P)",
+        "/debug [local] — local diagnostics report (nothing uploaded)",
+        "/copy [n] — copy a reply to the clipboard (bare = last, n = nth)",
+        "/compress [focus|here [N]|--preview] — summarize older stored messages",
+        "/git — git branch and dirty count",
+        "/diff — git diffstat for the working directory",
+        "/worktree [list] — git worktrees (creation not wired)",
+        "/platforms — gateway running state (read-only)",
+        "/billing — Nous portal sign-in state (balances not available)",
+        "/fortune [random|daily] — a fortune (daily is stable per session and day)",
+        "/redraw — force a full redraw",
+        "Not in this build:",
+        "/wake, /suggestions, /blueprint — not available in this build (notice only)",
+        "/login, /moa, /refine, /review, /backup, /handoff — not available in this build (notice only)",
+        "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff, /terminal-setup — not available in this build (notice only)",
+        "/pet, /bg, /voice, /browser — not available in this build (notice only)",
+        "Exit:",
+        "/exit, /quit — leave the TUI",
+        "Keys: Ctrl+C copy-line/interrupt/quit · Esc interrupt/close · Ctrl+U clear draft · Ctrl+L redraw · Ctrl+P palette · Shift+Tab YOLO · Ctrl+K force-send queued prompt · Ctrl+X queue-edit mode (Up/Down moves) · PgUp/PgDn scroll",
+        "Unknown /commands are rejected here (try /help); anything else is sent to the model.",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 /// Dispatch one `/…` line locally. Slash lines never reach the
 /// model: known commands act here, unknown ones say so.
 fn handle_tui_command(
@@ -5318,96 +9073,62 @@ fn handle_tui_command(
     let name = canonical_slash_alias(&name).to_owned();
     match name.as_str() {
         "help" => {
-            app.push_system(&[
-                "Commands:".to_owned(),
-                "/help — this list".to_owned(),
-                "/status — profile, model, session, working directory".to_owned(),
-                "/whoami — profile identity summary".to_owned(),
-                "/profile — profile paths and skills roots".to_owned(),
-                "/context — stored messages and context estimate".to_owned(),
-                "/version — build version".to_owned(),
-                "/model — list models; /model <name> switches model".to_owned(),
-                "/providers, /connectors — list providers and login state".to_owned(),
-                "/connect <id> — device-code sign-in for a provider".to_owned(),
-                "/new — start a new session".to_owned(),
-                "/list — list sessions in this profile".to_owned(),
-                "/resume <session-id> — switch to an existing session".to_owned(),
-                "/title [name] — show or set the session title".to_owned(),
-                "/history — this session's messages".to_owned(),
-                "/tools — registered tools by toolset".to_owned(),
-                "/skills — installed skills by category".to_owned(),
-                "/config — resolved profile configuration".to_owned(),
-                "/logs [n] — recent log lines".to_owned(),
-                "/save [json|md|html] [file] [redact] — export conversation".to_owned(),
-                "/retry — resend the last prompt".to_owned(),
-                "/undo — remove the last exchange".to_owned(),
-                "/stop — interrupt the running turn".to_owned(),
-                "/queue [list|clear|add|edit|rm|move] — queued prompts (Up/Down edits while busy)"
-                    .to_owned(),
-                "/steer <instruction> — steer the running turn (sends as a prompt when idle)"
-                    .to_owned(),
-                "/copy — copy the last reply to the clipboard".to_owned(),
-                "/compress — summarize older stored messages".to_owned(),
-                "/setup — interactive setup wizard (/setup status = checklist)".to_owned(),
-                "/agents — delegated (child) sessions".to_owned(),
-                "/busy — running-turn state".to_owned(),
-                "/details — toggle live tool-call arguments".to_owned(),
-                "/statusbar — toggle the status bar".to_owned(),
-                "/memory — MEMORY.md and USER.md previews".to_owned(),
-                "/branch — git branch and dirty count".to_owned(),
-                "/diff — git diffstat for the working directory".to_owned(),
-                "/rollback [n] — undo the last n exchanges".to_owned(),
-                "/replay — re-append stored messages to the transcript".to_owned(),
-                "/prompt — show the stored system prompt".to_owned(),
-                "/verbose — toggle reasoning rows".to_owned(),
-                "/timestamps — toggle [HH:MM] row prefixes".to_owned(),
-                "/usage — session messages and context estimate".to_owned(),
-                "/journey — learned skills and memory entries (read-only)".to_owned(),
-                "/plugins — user plugins (read-only list)".to_owned(),
-                "/platforms — gateway running state (read-only)".to_owned(),
-                "/billing — Nous portal sign-in state (balances not available)".to_owned(),
-                "/theme [name] — dashboard theme (does not repaint this TUI)".to_owned(),
-                "/skin [name] — TUI skin for accents, prompt, and pickers".to_owned(),
-                "/mouse [on|off|status] — mouse capture toggle".to_owned(),
-                "/reload — rescan tools and skills".to_owned(),
-                "/personality [text] — show or write SOUL.md".to_owned(),
-                "/update — run hermes update".to_owned(),
-                "/redraw — force a full redraw".to_owned(),
-                "/clear — clear the transcript".to_owned(),
-                "/fortune [random|daily] — a fortune (daily is stable per session and day)"
-                    .to_owned(),
-                "/toolsets — registered toolset names".to_owned(),
-                "/learn [request] — distill a reusable skill (sent as a prompt turn)"
-                    .to_owned(),
-                "/init [notes] — generate or update AGENTS.md (sent as a prompt turn)"
-                    .to_owned(),
-                "/plan [task] — plan-mode prompt, no execution (sent as a prompt turn)"
-                    .to_owned(),
-                "/cron — scheduled jobs in this profile (read-only)".to_owned(),
-                "/kanban [list|show <id>|stats] — board tasks (read-only)".to_owned(),
-                "/insights [days] — session, message, and token totals".to_owned(),
-                "/bundles — installed skill bundles".to_owned(),
-                "/worktree [list] — git worktrees (creation not wired)".to_owned(),
-                "/paste, /image, /btw, /reasoning, /fast, /wake, /suggestions, /blueprint, /curator — not available in this build (notice only)"
-                    .to_owned(),
-                "/palette, /login, /debug, /goal, /loop, /moa, /refine, /review, /backup, /handoff — not available in this build (notice only)"
-                    .to_owned(),
-                "/discard, /pause, /start, /topic, /sethome, /mute, /restart, /footer, /autoprune, /mcp, /rewind, /replay-diff, /terminal-setup — not available in this build (notice only)"
-                    .to_owned(),
-                "/pet, /bg, /voice, /browser — not available in this build (notice only)"
-                    .to_owned(),
-                "/yolo [on|off] — YOLO mode toggle; /approvals — approval state (card keys o/s/a/n)"
-                    .to_owned(),
-                "/exit, /quit — leave the TUI".to_owned(),
-                "Unknown /commands are rejected here (try /help); anything else is sent to the model."
-                    .to_owned(),
-            ]);
+            let query = arg.trim().to_lowercase();
+            if query == "skills" {
+                let groups = scan_skills(&ctx.skills_roots);
+                let count: usize = groups.iter().map(|(_, names)| names.len()).sum();
+                let mut lines = vec![format!("Installed skills ({count}):")];
+                for (category, names) in &groups {
+                    if !names.is_empty() {
+                        lines.push(format!("{category}: {}", names.join(", ")));
+                    }
+                }
+                if count == 0 {
+                    lines.push("No skills installed in the scanned roots.".to_owned());
+                }
+                app.push_system(&lines);
+            } else if query.is_empty() {
+                app.push_system(&help_catalog_lines());
+            } else {
+                let hits: Vec<String> = help_catalog_lines()
+                    .into_iter()
+                    .filter(|line| line.to_lowercase().contains(&query))
+                    .collect();
+                if hits.is_empty() {
+                    app.push_system(&[
+                        format!("No commands matching '{query}'."),
+                        "Try /help for the full list.".to_owned(),
+                    ]);
+                } else {
+                    app.push_system(&hits);
+                }
+            }
         }
         "exit" | "quit" => return SlashOutcome::Quit,
         "clear" => {
-            app.transcript.clear();
-            app.scroll_offset = 0;
-            app.push_system(&["Transcript cleared.".to_owned()]);
+            // Upstream /clear starts a new session (the current
+            // one is kept in the store). Confirm first when the
+            // transcript holds conversation; an empty transcript
+            // rotates silently.
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else if app.transcript().iter().any(|line| line.starts_with("You:")) {
+                app.overlay = Some(Overlay {
+                    kind: OverlayKind::Confirm,
+                    title: "Clear and start a new session?".to_owned(),
+                    items: vec![
+                        (
+                            "confirm".to_owned(),
+                            "Start new session (current session is kept)".to_owned(),
+                        ),
+                        ("cancel".to_owned(), "Cancel".to_owned()),
+                    ],
+                    selected: 0,
+                    filter: String::new(),
+                });
+            } else {
+                rotate_fresh_session(app, session_override);
+            }
         }
         "status" => {
             let cwd = std::env::current_dir()
@@ -5425,10 +9146,40 @@ fn handle_tui_command(
                 lines.push(format!("Title: {title}"));
             }
             lines.push(format!("Working directory: {cwd}"));
+            if crate::estop_is_engaged(&ctx.profile_home) {
+                lines.push(format!(
+                    "Paused: {}",
+                    crate::estop_paused_notice(&ctx.profile_home)
+                ));
+            }
             app.push_system(&lines);
         }
-        "model" => {
-            if arg.is_empty() {
+        "model" => match parse_model_args(arg) {
+            Err(e) => app.push_system(&[e]),
+            Ok(parsed) if parsed.refresh => {
+                app.push_system(&[
+                    "Model list is built in; nothing to refresh. Nothing was changed.".to_owned(),
+                ]);
+            }
+            Ok(parsed) if parsed.runtime.is_some() => {
+                app.push_system(&[format!(
+                        "/model --runtime {} is not available in this build: the Codex app-server runtime is not wired into this terminal UI. Nothing was changed.",
+                        parsed.runtime.as_deref().unwrap_or("")
+                    )]);
+            }
+            Ok(parsed) if parsed.once => {
+                app.push_system(&[
+                        "/model --once is not available in this build yet: use a plain /model switch for this session. Nothing was changed."
+                            .to_owned(),
+                    ]);
+            }
+            Ok(parsed)
+                if parsed.target.is_none()
+                    && parsed.provider.is_none()
+                    && parsed.reasoning.is_none()
+                    && !parsed.global
+                    && !parsed.session_flag =>
+            {
                 let current_base = model_basename(&effective_model);
                 let items: Vec<(String, String)> = super::KNOWN_MODELS
                     .iter()
@@ -5458,19 +9209,74 @@ fn handle_tui_command(
                     selected,
                     filter: String::new(),
                 });
-            } else {
-                *model_override = Some(arg.to_owned());
-                app.model_name = arg.to_owned();
-                app.push_system(&[format!("Model switched to {arg} for this session.")]);
             }
-        }
+            Ok(parsed) if parsed.target.is_none() => {
+                app.push_system(&[
+                        "Usage: /model [<name>] [--global|--session] [--provider <slug>] [--refresh|--once|--runtime <runtime>|--reasoning <level>]"
+                            .to_owned(),
+                    ]);
+            }
+            Ok(parsed) if parsed.target.as_deref() == Some("reset") => {
+                *model_override = None;
+                app.model_name = ctx.model.clone();
+                app.push_system(&[format!(
+                    "Model reset to {} (config default) for this session.",
+                    ctx.model
+                )]);
+            }
+            Ok(parsed) => {
+                let target = parsed.target.clone().expect("checked above");
+                let effective_switch = match &parsed.provider {
+                    Some(provider) if !target.starts_with(&format!("{provider}/")) => {
+                        format!("{provider}/{target}")
+                    }
+                    _ => target.clone(),
+                };
+                let mut lines: Vec<String> = Vec::new();
+                if let Some(level) = &parsed.reasoning {
+                    lines.push(format!(
+                            "/model --reasoning {level} is not available in this build: reasoning effort is set with /reasoning. The model switch below still applies."
+                        ));
+                }
+                if parsed.global {
+                    let default_value = target.as_str();
+                    match write_model_config(
+                        &ctx.profile_home,
+                        Some(default_value),
+                        parsed.provider.as_deref(),
+                    ) {
+                        Ok(()) => {
+                            *model_override = Some(effective_switch.clone());
+                            app.model_name = effective_switch.clone();
+                            lines.push(format!(
+                                    "Model switched to {effective_switch} (saved). Applied to this session now; new sessions read it from config."
+                                ));
+                        }
+                        Err(e) => lines.push(format!(
+                            "Cannot save model default: {e}. Nothing was changed."
+                        )),
+                    }
+                } else {
+                    *model_override = Some(effective_switch.clone());
+                    app.model_name = effective_switch.clone();
+                    lines.push(format!(
+                        "Model switched to {effective_switch} for this session."
+                    ));
+                }
+                app.push_system(&lines);
+            }
+        },
         "new" => {
-            let id = fresh_session_id();
-            *session_override = Some(id.clone());
-            app.session_id = id.clone();
-            app.transcript.clear();
-            app.scroll_offset = 0;
-            app.push_system(&[format!("New session: {id}")]);
+            // Mid-turn rotation would strand the running turn's
+            // reply in the new transcript; refuse until idle
+            // (upstream keeps the old session running in the
+            // switcher — a per-session turn registry this build
+            // does not have; TODO).
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else {
+                rotate_fresh_session(app, session_override);
+            }
         }
         "list" => {
             match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
@@ -5496,7 +9302,9 @@ fn handle_tui_command(
             }
         }
         "resume" => {
-            if arg.is_empty() {
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else if arg.is_empty() {
                 match hermes_store::ReadOnlyStore::open_read_only(
                     &ctx.profile_home.join("state.db"),
                 ) {
@@ -5809,7 +9617,36 @@ fn handle_tui_command(
         }
         "retry" => {
             if app.last_user_text.is_empty() {
-                app.push_system(&["Nothing to retry yet.".to_owned()]);
+                // Post-/resume the in-memory prompt is gone;
+                // fall back to the store's last user row.
+                match hermes_store::ReadOnlyStore::open_read_only(
+                    &ctx.profile_home.join("state.db"),
+                ) {
+                    Ok(store) => match store
+                        .load_messages(&hermes_contracts::SessionId::new(effective_session.clone()))
+                    {
+                        Ok(messages) => {
+                            let last_user = messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == "user")
+                                .and_then(|m| m.content.as_deref());
+                            match last_user {
+                                Some(text) if text.starts_with("\u{0}json:") => {
+                                    app.push_system(&["/retry: the last prompt is stored in a form this build cannot replay safely. Nothing was changed.".to_owned()]);
+                                }
+                                Some(text) if !text.trim().is_empty() => {
+                                    let text = text.to_owned();
+                                    app.last_user_text = text.clone();
+                                    return SlashOutcome::Retry(text);
+                                }
+                                _ => app.push_system(&["Nothing to retry yet.".to_owned()]),
+                            }
+                        }
+                        Err(e) => app.push_system(&[format!("Cannot load last prompt: {e}")]),
+                    },
+                    Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+                }
             } else {
                 return SlashOutcome::Retry(app.last_user_text.clone());
             }
@@ -5924,15 +9761,54 @@ fn handle_tui_command(
                 return SlashOutcome::Steer(arg.to_owned());
             }
         }
-        "copy" => match last_assistant_block(app.transcript()) {
-            Some(text) => return SlashOutcome::Copy(text),
-            None => app.push_system(&["Nothing to copy yet.".to_owned()]),
-        },
+        "copy" => {
+            // Bare copies the last reply; [n] copies the nth
+            // assistant block from the first (clamped to last).
+            let blocks = assistant_blocks(app.transcript());
+            let word = arg.split_whitespace().next();
+            let target: Option<String> = match word {
+                None => last_assistant_block(app.transcript()),
+                Some(token) => match token.parse::<usize>() {
+                    Err(_) => {
+                        app.push_system(&["Usage: /copy [n]".to_owned()]);
+                        return SlashOutcome::Handled;
+                    }
+                    Ok(0) => None,
+                    Ok(n) => {
+                        if blocks.is_empty() {
+                            None
+                        } else {
+                            Some(blocks[n.min(blocks.len()) - 1].clone())
+                        }
+                    }
+                },
+            };
+            match target {
+                Some(text) => return SlashOutcome::Copy(text),
+                None => app.push_system(&["Nothing to copy yet.".to_owned()]),
+            }
+        }
         "compress" => {
             if app.is_busy() {
                 app.push_system(&["Wait for the turn to finish first.".to_owned()]);
             } else {
-                return SlashOutcome::Compress;
+                let parsed = parse_compress_args(arg);
+                if parsed.aggressive {
+                    app.push_system(&["/compress --aggressive is not available in this build: aggressive compression is not wired. Nothing was changed.".to_owned()]);
+                } else if parsed.preview {
+                    app.push_system(&compress_preview_lines(ctx, &effective_session, &parsed));
+                } else {
+                    let keep_rows = parsed.keep_exchanges.map(|n| {
+                        match load_messages_for(ctx, &effective_session) {
+                            Ok(messages) => keep_rows_for_exchanges(&messages, n),
+                            Err(_) => COMPRESS_KEEP_LAST,
+                        }
+                    });
+                    return SlashOutcome::Compress {
+                        focus: parsed.focus,
+                        keep_rows,
+                    };
+                }
             }
         }
         "setup" => {
@@ -6100,22 +9976,153 @@ fn handle_tui_command(
             }
         }
         "details" => {
-            app.show_tool_args = !app.show_tool_args;
-            app.push_system(&[format!(
-                "Tool args {}.",
-                if app.show_tool_args {
-                    "shown"
-                } else {
-                    "hidden"
+            let words: Vec<String> = arg.split_whitespace().map(|w| w.to_lowercase()).collect();
+            match words.first().map(|s| s.as_str()) {
+                None => app.push_system(&details_status_lines(app)),
+                Some("cycle") => {
+                    let next = app.details_mode.next();
+                    match apply_details_overall(app, next) {
+                        Some(notice) => app.push_system(&[notice]),
+                        None => app.push_system(&details_status_lines(app)),
+                    }
                 }
-            )]);
+                Some("reset") => {
+                    app.details_mode = DetailsMode::Expanded;
+                    app.details_thinking = None;
+                    app.show_tool_args = true;
+                    app.push_system(&details_status_lines(app));
+                }
+                Some(section @ ("thinking" | "tools")) => {
+                    match words.get(1).map(|s| s.as_str()) {
+                        None | Some("status") => app.push_system(&details_status_lines(app)),
+                        Some("reset") => {
+                            if section == "thinking" {
+                                app.details_thinking = None;
+                            } else {
+                                app.show_tool_args = true;
+                            }
+                            app.push_system(&details_status_lines(app));
+                        }
+                        Some(word) => match DetailsMode::parse(word) {
+                            Some(mode) => match apply_details_section(app, section, mode) {
+                                Some(notice) => app.push_system(&[notice]),
+                                None => app.push_system(&details_status_lines(app)),
+                            },
+                            None => app.push_system(&[
+                                "Usage: /details [hidden|collapsed|expanded|cycle] [thinking|tools <mode|reset>]"
+                                    .to_owned(),
+                            ]),
+                        },
+                    }
+                }
+                Some(section @ ("subagents" | "activity")) => {
+                    app.push_system(&[format!(
+                        "/details {section} is not available in this build: this terminal UI has no such live rows. Nothing was changed."
+                    )]);
+                }
+                Some(word) => match DetailsMode::parse(word) {
+                    Some(mode) => match apply_details_overall(app, mode) {
+                        Some(notice) => app.push_system(&[notice]),
+                        None => app.push_system(&details_status_lines(app)),
+                    },
+                    None => app.push_system(&[
+                        "Usage: /details [hidden|collapsed|expanded|cycle] [thinking|tools <mode|reset>]"
+                            .to_owned(),
+                    ]),
+                },
+            }
         }
         "statusbar" => {
-            app.show_statusbar = !app.show_statusbar;
-            app.push_system(&[format!(
-                "Status bar {}.",
-                if app.show_statusbar { "on" } else { "off" }
-            )]);
+            let words: Vec<String> = arg.split_whitespace().map(|w| w.to_lowercase()).collect();
+            match words.first().map(|s| s.as_str()) {
+                None | Some("toggle") => {
+                    let mode = match app.statusbar_mode {
+                        StatusBarMode::Off => StatusBarMode::Top,
+                        StatusBarMode::Top | StatusBarMode::Bottom => StatusBarMode::Off,
+                    };
+                    set_statusbar_mode(app, ctx, mode);
+                }
+                Some("battery") => {
+                    let sub = words.get(1).map(|s| s.as_str()).unwrap_or("status");
+                    match sub {
+                        "status" | "show" | "?" => {
+                            let reading = battery_reading_at(std::path::Path::new(
+                                "/sys/class/power_supply",
+                            ));
+                            let detail = match reading {
+                                Some(r) => format!(
+                                    "{}%{}",
+                                    r.pct,
+                                    if r.plugged { " (charging)" } else { "" }
+                                ),
+                                None => "no battery detected on this machine (no /sys/class/power_supply/BAT* capacity)".to_owned(),
+                            };
+                            app.push_system(&[format!(
+                                "Battery segment {} — {detail}.",
+                                if app.battery_enabled { "on" } else { "off" }
+                            )]);
+                        }
+                        "on" | "true" | "1" | "off" | "false" | "0" => {
+                            let enabled = matches!(sub, "on" | "true" | "1");
+                            app.battery_enabled = enabled;
+                            match write_config_patch(
+                                &ctx.profile_home,
+                                "display",
+                                "battery",
+                                serde_json::json!(enabled),
+                            ) {
+                                Ok(()) => app.push_system(&[format!(
+                                    "Battery segment {}.",
+                                    if enabled { "on" } else { "off" }
+                                )]),
+                                Err(e) => app.push_system(&[format!(
+                                    "Battery segment {}, but the setting was not saved to config: {e}",
+                                    if enabled { "on" } else { "off" }
+                                )]),
+                            }
+                        }
+                        _ => app.push_system(&["Usage: /statusbar battery [on|off|status]".to_owned()]),
+                    }
+                }
+                Some("indicator") => {
+                    match words.get(1).map(|s| s.as_str()) {
+                        None | Some("status") | Some("show") | Some("?") => {
+                            app.push_system(&[format!("Indicator: {}.", app.indicator.as_str())]);
+                        }
+                        Some(word) => match IndicatorStyle::parse(word) {
+                            Some(style) => {
+                                app.indicator = style;
+                                match write_config_patch(
+                                    &ctx.profile_home,
+                                    "display",
+                                    "indicator",
+                                    serde_json::json!(style.as_str()),
+                                ) {
+                                    Ok(()) => app.push_system(&[format!(
+                                        "Indicator {}.",
+                                        style.as_str()
+                                    )]),
+                                    Err(e) => app.push_system(&[format!(
+                                        "Indicator {}, but the setting was not saved to config: {e}",
+                                        style.as_str()
+                                    )]),
+                                }
+                            }
+                            None => app.push_system(&[
+                                "Usage: /statusbar indicator [ascii|emoji|kaomoji|unicode|status]"
+                                    .to_owned(),
+                            ]),
+                        },
+                    }
+                }
+                Some(word) => match StatusBarMode::parse(word) {
+                    Some(mode) => set_statusbar_mode(app, ctx, mode),
+                    None => app.push_system(&[
+                        "Usage: /statusbar [on|off|top|bottom|toggle|battery [on|off|status]|indicator [ascii|emoji|kaomoji|unicode|status]]"
+                            .to_owned(),
+                    ]),
+                },
+            }
         }
         "memory" => {
             let mut lines: Vec<String> = Vec::new();
@@ -6142,6 +10149,27 @@ fn handle_tui_command(
             app.push_system(&lines);
         }
         "branch" => {
+            // Session fork (upstream canonical; alias `fork`).
+            // The git branch summary lives on `/git`.
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else {
+                let title = if arg.trim().is_empty() {
+                    None
+                } else {
+                    Some(arg.trim())
+                };
+                fork_and_switch(app, ctx, session_override, &effective_session, title, None);
+            }
+        }
+        "rewind" => {
+            if app.is_busy() {
+                app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+            } else {
+                handle_rewind_command(app, ctx, session_override, arg, &effective_session);
+            }
+        }
+        "git" => {
             let output = std::process::Command::new("git")
                 .args(["rev-parse", "--abbrev-ref", "HEAD"])
                 .stdin(std::process::Stdio::null())
@@ -6215,26 +10243,8 @@ fn handle_tui_command(
                     }
                     _ => {
                         let count = parsed.and_then(Result::ok).unwrap_or(1).clamp(1, 10);
-                        let sid = hermes_contracts::SessionId::new(effective_session.clone());
-                        let mut removed_total = 0usize;
-                        let mut exchanges = 0usize;
-                        let mut failure: Option<String> = None;
-                        for _ in 0..count {
-                            match ctx.store.undo_last_exchange(&sid) {
-                                Ok(0) => break,
-                                Ok(removed) => {
-                                    removed_total += removed;
-                                    exchanges += 1;
-                                }
-                                Err(e) => {
-                                    failure = Some(e.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                        if exchanges > 0 {
-                            app.trim_exchanges_back(exchanges);
-                        }
+                        let (exchanges, removed_total, failure) =
+                            undo_exchanges(app, ctx, &effective_session, count);
                         match failure {
                             Some(e) => {
                                 app.push_system(&[format!("Cannot rollback: {e}")]);
@@ -6360,22 +10370,134 @@ fn handle_tui_command(
             }
         }
         "verbose" => {
-            app.verbose = !app.verbose;
-            app.push_system(&[format!(
-                "Verbose {}.",
-                if app.verbose {
-                    "on (reasoning rows shown while streaming)"
-                } else {
-                    "off"
+            let sub_words: Vec<String> = arg.split_whitespace().map(|w| w.to_lowercase()).collect();
+            match sub_words.first().map(|s| s.as_str()) {
+                Some("density") => {
+                    app.push_system(&["/verbose density is not available in this build: compact density rendering is not wired into this terminal UI. Nothing was changed.".to_owned()]);
+                    return SlashOutcome::Handled;
                 }
-            )]);
+                Some("details") => {
+                    app.push_system(&details_status_lines(app));
+                    return SlashOutcome::Handled;
+                }
+                Some("focus") => {
+                    let sub = sub_words.get(1).map(|s| s.as_str()).unwrap_or("status");
+                    match sub {
+                        "status" | "show" | "?" => {
+                            app.push_system(&[format!(
+                                "Focus view {}.",
+                                if app.focus_view { "on" } else { "off" }
+                            )]);
+                        }
+                        "on" | "true" | "1" => {
+                            if !app.focus_view {
+                                app.focus_stash = Some(app.tool_progress);
+                                app.focus_view = true;
+                            }
+                            match write_config_patch(
+                                &ctx.profile_home,
+                                "display",
+                                "focus",
+                                serde_json::json!(true),
+                            ) {
+                                Ok(()) => app.push_system(&["Focus view on (live tool rows hidden while streaming).".to_owned()]),
+                                Err(e) => app.push_system(&[format!("Focus view on (live tool rows hidden while streaming), but the setting was not saved to config: {e}")]),
+                            }
+                        }
+                        "off" | "false" | "0" => {
+                            if let Some(stashed) = app.focus_stash.take() {
+                                app.tool_progress = stashed;
+                                app.verbose = stashed.shows_reasoning();
+                            }
+                            app.focus_view = false;
+                            match write_config_patch(
+                                &ctx.profile_home,
+                                "display",
+                                "focus",
+                                serde_json::json!(false),
+                            ) {
+                                Ok(()) => app.push_system(&["Focus view off.".to_owned()]),
+                                Err(e) => app.push_system(&[format!(
+                                    "Focus view off, but the setting was not saved to config: {e}"
+                                )]),
+                            }
+                        }
+                        _ => app.push_system(&["Usage: /verbose focus [on|off|status]".to_owned()]),
+                    }
+                    return SlashOutcome::Handled;
+                }
+                _ => {}
+            }
+            let word = arg.trim().to_lowercase();
+            let mode = if word.is_empty() {
+                // Bare /verbose cycles (upstream _toggle_verbose order
+                // extended with the wizard's `log` value).
+                match app.tool_progress {
+                    ToolProgress::All if app.verbose => ToolProgress::Verbose,
+                    ToolProgress::All => ToolProgress::Off,
+                    current => current.next(),
+                }
+            } else if word == "on" || word == "true" || word == "1" {
+                ToolProgress::All
+            } else if let Some(parsed) = ToolProgress::parse(&word) {
+                parsed
+            } else {
+                app.push_system(&["Usage: /verbose [off|new|all|verbose|log|on]".to_owned()]);
+                return SlashOutcome::Handled;
+            };
+            app.tool_progress = mode;
+            app.verbose = mode.shows_reasoning();
+            match write_config_patch(
+                &ctx.profile_home,
+                "display",
+                "tool_progress",
+                serde_json::json!(mode.as_str()),
+            ) {
+                Ok(()) => app.push_system(&[format!(
+                    "Verbose {} (tool progress {}).",
+                    if app.verbose {
+                        "on (reasoning rows shown while streaming)"
+                    } else {
+                        "off"
+                    },
+                    mode.as_str()
+                )]),
+                Err(e) => app.push_system(&[format!(
+                    "Verbose {} (tool progress {}), but the setting was not saved to config: {e}",
+                    if app.verbose { "on" } else { "off" },
+                    mode.as_str()
+                )]),
+            }
         }
         "timestamps" => {
-            app.show_timestamps = !app.show_timestamps;
-            app.push_system(&[format!(
-                "Timestamps {}.",
-                if app.show_timestamps { "on" } else { "off" }
-            )]);
+            let word = arg.trim().to_lowercase();
+            let apply = |app: &mut App, on: bool| {
+                app.show_timestamps = on;
+                match write_config_patch(
+                    &ctx.profile_home,
+                    "display",
+                    "timestamps",
+                    serde_json::json!(on),
+                ) {
+                    Ok(()) => {
+                        app.push_system(&[format!("Timestamps {}.", if on { "on" } else { "off" })])
+                    }
+                    Err(e) => app.push_system(&[format!(
+                        "Timestamps {}, but the setting was not saved to config: {e}",
+                        if on { "on" } else { "off" }
+                    )]),
+                }
+            };
+            match word.as_str() {
+                "" | "toggle" => apply(app, !app.show_timestamps),
+                "on" | "true" | "1" => apply(app, true),
+                "off" | "false" | "0" => apply(app, false),
+                "status" | "?" => app.push_system(&[format!(
+                    "Timestamps {}.",
+                    if app.show_timestamps { "on" } else { "off" }
+                )]),
+                _ => app.push_system(&["Usage: /timestamps [on|off|status]".to_owned()]),
+            }
         }
         "usage" => {
             let count =
@@ -6416,22 +10538,46 @@ fn handle_tui_command(
         "undo" => {
             if app.is_busy() {
                 app.push_system(&["Wait for the turn to finish first.".to_owned()]);
-            } else if app.last_user_text.is_empty() {
-                app.push_system(&["Nothing to undo.".to_owned()]);
             } else {
-                let sid = hermes_contracts::SessionId::new(effective_session.clone());
-                match ctx.store.undo_last_exchange(&sid) {
-                    Ok(removed) => {
-                        let text = app.last_user_text.clone();
-                        app.trim_last_exchange(&text);
-                        app.push_system(&[format!("Undid last exchange ({removed} rows).")]);
+                let parsed = arg.split_whitespace().next().map(str::parse::<usize>);
+                match parsed {
+                    Some(Err(_)) | Some(Ok(0)) => {
+                        app.push_system(&["Usage: /undo [N]".to_owned()]);
                     }
-                    Err(e) => app.push_system(&[format!("Cannot undo: {e}")]),
+                    _ => {
+                        let count = parsed.and_then(Result::ok).unwrap_or(1).clamp(1, 10);
+                        let prefill = undo_prefill_text(app, ctx, &effective_session, count);
+                        let (exchanges, removed, failure) =
+                            undo_exchanges(app, ctx, &effective_session, count);
+                        match failure {
+                            Some(e) => {
+                                app.push_system(&[format!("Cannot undo: {e}")]);
+                            }
+                            None if exchanges == 0 => {
+                                app.push_system(&["Nothing to undo.".to_owned()]);
+                            }
+                            None => {
+                                if let Some(text) = prefill {
+                                    app.input = text;
+                                    app.cursor = app.input.len();
+                                }
+                                if exchanges == 1 {
+                                    app.push_system(&[format!(
+                                        "Undid last exchange ({removed} rows)."
+                                    )]);
+                                } else {
+                                    app.push_system(&[format!(
+                                        "Undid {exchanges} exchange(s) ({removed} rows)."
+                                    )]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         "reload" => {
-            let tools = super::cli_tool_registry(&ctx.skills_roots)
+            let tools = super::cli_tool_registry(&ctx.skills_roots, &ctx.profile_home)
                 .map(|registry| super::cli_tool_groups(&registry.definitions()))
                 .unwrap_or_default();
             let skills = scan_skills(&ctx.skills_roots);
@@ -6646,7 +10792,7 @@ fn handle_tui_command(
                 app.push_system(&[
                     format!("TUI skin: {} (active)", app.skin_name),
                     format!("Skins: {}", markers.join(", ")),
-                    "Applies to this TUI's picker/setup accents, rules, and composer prompt."
+                    "Applies to this TUI's banner, transcript gutters, status bar, pickers, setup, and composer prompt."
                         .to_owned(),
                 ]);
             } else {
@@ -6658,7 +10804,7 @@ fn handle_tui_command(
                                 app.skin_name = wanted.to_owned();
                                 app.skin = palette;
                                 app.push_system(&[format!(
-                                    "Skin set to {wanted} (applies to this TUI's accents, rules, prompt, and pickers)."
+                                    "Skin set to {wanted} (applies to this TUI's banner, gutters, status bar, pickers, setup, and prompt)."
                                 )]);
                             }
                             Err(e) => app.push_system(&[format!("Cannot set skin: {e}")]),
@@ -6941,27 +11087,66 @@ fn handle_tui_command(
             }
         }
         "cron" => {
-            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            let mut parts = arg.splitn(2, char::is_whitespace);
+            let verb = parts.next().unwrap_or("").to_lowercase();
+            let rest = parts.next().map(str::trim).unwrap_or("");
             match verb.as_str() {
                 "" | "list" | "ls" | "overview" => {
                     app.push_system(&cron_lines(&ctx.profile_home));
                 }
-                "add" | "create" | "edit" | "pause" | "resume" | "run" | "remove" | "delete"
-                | "rm" => {
+                "add" | "create" => cron_add(app, ctx, rest),
+                "pause" | "resume" | "delete" | "remove" | "rm" => {
+                    cron_mutate(app, ctx, &verb, rest);
+                }
+                "run" | "edit" => {
                     app.push_system(&[format!(
-                        "/cron {verb} is not available in this build: scheduled-job changes are not wired into this terminal UI (use /cron to list jobs). Nothing was changed."
+                        "/cron {verb} is not wired in this build: scheduled turns are not driven from the terminal UI. Nothing was changed."
                     )]);
                 }
                 _ => {
                     app.push_system(&[
-                        "Usage: /cron [list] — scheduled jobs are read-only in this build."
+                        "Usage: /cron [list|add <schedule> <prompt>|pause <id>|resume <id>|delete <id>|run <id>|edit <id>]"
                             .to_owned(),
                     ]);
                 }
             }
         }
         "kanban" => {
-            app.push_system(&kanban_lines(&ctx.profile_home, arg));
+            let mut parts = arg.splitn(2, char::is_whitespace);
+            let verb = parts.next().unwrap_or("").to_lowercase();
+            let rest = parts.next().map(str::trim).unwrap_or("").to_owned();
+            if verb == "create" {
+                let title = rest.trim();
+                if title.is_empty() {
+                    app.push_system(&["Usage: /kanban create <title>".to_owned()]);
+                } else {
+                    let db_path = ctx.profile_home.join("kanban.db");
+                    match hermes_kanban::KanbanDb::open(&db_path) {
+                        Ok(db) => {
+                            let spec = hermes_kanban::CreateTask {
+                                title: title.to_owned(),
+                                created_by: Some("tui".to_owned()),
+                                ..Default::default()
+                            };
+                            match db.create_task(&spec, hermes_kanban::now_unix()) {
+                                Ok(task) => app.push_system(&[format!(
+                                    "Created kanban task {}: {}",
+                                    task.id,
+                                    clip_chars(title, 80)
+                                )]),
+                                Err(e) => app.push_system(&[format!(
+                                    "Cannot create task: {e}. Nothing was changed."
+                                )]),
+                            }
+                        }
+                        Err(e) => app.push_system(&[format!(
+                            "Cannot open kanban board: {e}. Nothing was changed."
+                        )]),
+                    }
+                }
+            } else {
+                app.push_system(&kanban_lines(&ctx.profile_home, arg));
+            }
         }
         "insights" => {
             app.push_system(&insights_lines(&ctx.profile_home, arg));
@@ -7000,11 +11185,316 @@ fn handle_tui_command(
                 }
             }
         }
-        "paste" | "image" | "btw" | "reasoning" | "fast" | "wake" | "suggestions" | "suggest"
-        | "blueprint" | "bp" | "curator" | "palette" | "login" | "debug" | "goal" | "loop"
-        | "moa" | "refine" | "review" | "backup" | "handoff" | "discard" | "pause" | "start"
-        | "topic" | "sethome" | "mute" | "restart" | "footer" | "autoprune" | "mcp" | "rewind"
-        | "replay-diff" | "terminal-setup" => {
+        "reasoning" => {
+            let (rest, global) = split_scope_flags(arg);
+            let word = rest.trim().to_lowercase();
+            let current = app
+                .reasoning_override
+                .clone()
+                .unwrap_or_else(|| ctx.reasoning_effort.clone());
+            match word.as_str() {
+                "" | "status" => {
+                    app.push_system(&[format!(
+                        "Reasoning effort: {} (display {}).",
+                        current.as_deref().unwrap_or("(unset)"),
+                        if app.verbose { "on" } else { "off" }
+                    )]);
+                }
+                "show" | "on" => {
+                    app.verbose = true;
+                    app.push_system(&["Reasoning display on.".to_owned()]);
+                }
+                "hide" | "off" => {
+                    app.verbose = false;
+                    app.push_system(&["Reasoning display off.".to_owned()]);
+                }
+                "full" | "all" | "clamp" | "collapse" | "short" => {
+                    app.push_system(&["/reasoning full/clamp recap is not wired in this build yet. Nothing was changed.".to_owned()]);
+                }
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
+                    let value = if word == "none" {
+                        Some(None)
+                    } else {
+                        Some(Some(word.clone()))
+                    };
+                    if global {
+                        let stored = if word == "none" {
+                            "none"
+                        } else {
+                            word.as_str()
+                        };
+                        match write_config_patch(
+                            &ctx.profile_home,
+                            "agent",
+                            "reasoning_effort",
+                            serde_json::json!(stored),
+                        ) {
+                            Ok(()) => {
+                                app.reasoning_override = value;
+                                app.push_system(&[format!(
+                                    "Reasoning effort set to {word} (saved). Applied to this session now; new sessions read it from config."
+                                )]);
+                            }
+                            Err(e) => app.push_system(&[format!(
+                                "Cannot save reasoning effort: {e}. Nothing was changed."
+                            )]),
+                        }
+                    } else {
+                        app.reasoning_override = value;
+                        app.push_system(&[format!(
+                            "Reasoning effort set to {word} for this session."
+                        )]);
+                    }
+                }
+                _ => {
+                    app.push_system(&["Usage: /reasoning [none|minimal|low|medium|high|xhigh|max|ultra|show|hide] [--global|--session]".to_owned()]);
+                }
+            }
+        }
+        "fast" => {
+            let (rest, global) = split_scope_flags(arg);
+            let word = rest.trim().to_lowercase();
+            let current = app
+                .service_tier_override
+                .clone()
+                .unwrap_or_else(|| ctx.service_tier.clone());
+            match word.as_str() {
+                "" | "status" => {
+                    app.push_system(&[format!(
+                        "Fast tier: {}.",
+                        current.as_deref().unwrap_or("normal")
+                    )]);
+                }
+                "fast" | "on" | "priority" => {
+                    if global {
+                        match write_config_patch(
+                            &ctx.profile_home,
+                            "agent",
+                            "service_tier",
+                            serde_json::json!("priority"),
+                        ) {
+                            Ok(()) => {
+                                app.service_tier_override = Some(Some("priority".to_owned()));
+                                app.push_system(&["Fast tier set to priority (saved).".to_owned()]);
+                            }
+                            Err(e) => app.push_system(&[format!(
+                                "Cannot save fast tier: {e}. Nothing was changed."
+                            )]),
+                        }
+                    } else {
+                        app.service_tier_override = Some(Some("priority".to_owned()));
+                        app.push_system(
+                            &["Fast tier set to priority for this session.".to_owned()],
+                        );
+                    }
+                }
+                "normal" | "off" => {
+                    if global {
+                        match write_config_patch(
+                            &ctx.profile_home,
+                            "agent",
+                            "service_tier",
+                            serde_json::json!(""),
+                        ) {
+                            Ok(()) => {
+                                app.service_tier_override = Some(None);
+                                app.push_system(&["Fast tier set to normal (saved).".to_owned()]);
+                            }
+                            Err(e) => app.push_system(&[format!(
+                                "Cannot save fast tier: {e}. Nothing was changed."
+                            )]),
+                        }
+                    } else {
+                        app.service_tier_override = Some(None);
+                        app.push_system(&["Fast tier set to normal for this session.".to_owned()]);
+                    }
+                }
+                "ultrafast" | "ultra" => {
+                    if global {
+                        match write_config_patch(
+                            &ctx.profile_home,
+                            "agent",
+                            "service_tier",
+                            serde_json::json!("ultrafast"),
+                        ) {
+                            Ok(()) => {
+                                app.service_tier_override = Some(Some("ultrafast".to_owned()));
+                                app.push_system(
+                                    &["Fast tier set to ultrafast (saved).".to_owned()],
+                                );
+                            }
+                            Err(e) => app.push_system(&[format!(
+                                "Cannot save fast tier: {e}. Nothing was changed."
+                            )]),
+                        }
+                    } else {
+                        app.service_tier_override = Some(Some("ultrafast".to_owned()));
+                        app.push_system(&[
+                            "Fast tier set to ultrafast for this session.".to_owned()
+                        ]);
+                    }
+                }
+                "auto" | "cold" => {
+                    app.push_system(&["/fast auto/cold time windows are not wired in this build yet. Nothing was changed.".to_owned()]);
+                }
+                _ => {
+                    app.push_system(&[
+                        "Usage: /fast [fast|normal|ultrafast] [--global|--session]".to_owned()
+                    ]);
+                }
+            }
+        }
+        "footer" => {
+            let word = arg.trim().to_lowercase();
+            let fields = "model, context_pct, cwd";
+            let apply = |app: &mut App, enabled: bool| match write_config_patch3(
+                &ctx.profile_home,
+                "display",
+                "runtime_footer",
+                "enabled",
+                serde_json::json!(enabled),
+            ) {
+                Ok(()) => {
+                    app.runtime_footer_enabled = enabled;
+                    app.push_system(&[format!(
+                        "Runtime footer {}. Fields: {fields}.",
+                        if enabled { "on" } else { "off" }
+                    )]);
+                }
+                Err(e) => app.push_system(&[format!(
+                    "Cannot save runtime footer setting: {e}. Nothing was changed."
+                )]),
+            };
+            match word.as_str() {
+                "" => apply(app, !app.runtime_footer_enabled),
+                "on" | "enable" | "true" | "1" => apply(app, true),
+                "off" | "disable" | "false" | "0" => apply(app, false),
+                "status" | "?" => {
+                    app.push_system(&[format!(
+                        "Runtime footer {} (fields: {fields}).",
+                        if app.runtime_footer_enabled {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    )]);
+                }
+                _ => {
+                    app.push_system(&["Usage: /footer [on|off|status]".to_owned()]);
+                }
+            }
+        }
+        "btw" => {
+            if arg.trim().is_empty() {
+                app.push_system(&[
+                    "Usage: /btw <question>".to_owned(),
+                    "Example: /btw which file was that error in?".to_owned(),
+                    "Answers a quick question about this conversation without interrupting it."
+                        .to_owned(),
+                    "(For an independent background task, use /bg <prompt>.)".to_owned(),
+                ]);
+            } else {
+                return SlashOutcome::Btw(arg.trim().to_owned());
+            }
+        }
+        "image" => {
+            if arg.trim().is_empty() {
+                app.push_system(
+                    &["Usage: /image <path> e.g. /image /path/to/image.png".to_owned()],
+                );
+            } else {
+                let (token, remainder) = split_image_path_arg(arg);
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                match resolve_attachment_path(&token, &ctx.profile_home, &cwd) {
+                    None => {
+                        app.push_system(&[format!("(>_<) File not found: {token}")]);
+                    }
+                    Some(resolved) => {
+                        let ext = resolved
+                            .extension()
+                            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                            .unwrap_or_default();
+                        let file_name = resolved
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| resolved.display().to_string());
+                        if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+                            app.push_system(&[format!(
+                                "(._.) Not a supported image file: {file_name}"
+                            )]);
+                        } else {
+                            app.attach_image(resolved);
+                            app.push_system(&[format!("📎 Attached image: {file_name}")]);
+                            if !remainder.is_empty() {
+                                app.push_system(&[format!(
+                                    "Now type your prompt (or use --image in single-query mode): {remainder}"
+                                )]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "paste" => {
+            if arg.trim().is_empty() {
+                return SlashOutcome::Paste;
+            }
+            app.push_system(&["Usage: /paste".to_owned()]);
+        }
+        "palette" => {
+            app.overlay = Some(palette_overlay(arg.trim()));
+        }
+        "debug" => {
+            let word = arg.trim().to_lowercase();
+            let mut lines = debug_report_lines(&ctx.profile_home, env!("CARGO_PKG_VERSION"));
+            if word == "upload" || word == "nous upload" {
+                lines.push("/debug upload is not available in this build: sharing links are not wired, so nothing was uploaded.".to_owned());
+            } else if !word.is_empty() && word != "local" {
+                lines.push(format!(
+                    "Usage: /debug [upload|nous upload|local] (unknown argument '{word}' ignored)"
+                ));
+            }
+            app.push_system(&lines);
+        }
+        "pause" => {
+            let word = arg.trim();
+            let lower = word.to_lowercase();
+            if matches!(lower.as_str(), "off" | "resume" | "stop" | "disengage") {
+                if crate::estop_disengage(&ctx.profile_home) {
+                    app.push_system(&["Hermes resumed. New work is no longer on hold.".to_owned()]);
+                } else {
+                    app.push_system(&["Hermes is not paused.".to_owned()]);
+                }
+            } else if crate::estop_is_engaged(&ctx.profile_home) && word.is_empty() {
+                app.push_system(&[format!(
+                    "Already paused. {}",
+                    crate::estop_paused_notice(&ctx.profile_home)
+                )]);
+            } else {
+                let reason = if word.is_empty() {
+                    "paused via /pause"
+                } else {
+                    word
+                };
+                match crate::estop_engage(&ctx.profile_home, reason) {
+                    Ok(()) => app.push_system(&[crate::estop_paused_notice(&ctx.profile_home)]),
+                    Err(e) => app
+                        .push_system(&[format!("Cannot pause Hermes: {e}. Nothing was changed.")]),
+                }
+            }
+        }
+        "goal" => {
+            goal_command(app, ctx, arg, &effective_session);
+        }
+        "loop" => {
+            loop_command(app, ctx, arg, &effective_session);
+        }
+        "curator" => {
+            curator_command(app, ctx, arg);
+        }
+        "wake" | "suggestions" | "suggest" | "blueprint" | "bp" | "login" | "moa" | "refine"
+        | "review" | "backup" | "handoff" | "discard" | "start" | "topic" | "sethome" | "mute"
+        | "restart" | "autoprune" | "mcp" | "replay-diff" | "terminal-setup" => {
             // Honest notices: the upstream surface exists but its
             // backing is not wired into this TUI, so the arm says so
             // and changes nothing (never an inert fake).
@@ -7039,9 +11529,6 @@ fn handle_tui_command(
                 "bp" => {
                     "/bp is not available in this build: automation blueprints are not available in this build yet. Nothing was changed."
                 }
-                "curator" => {
-                    "/curator is not available in this build: background skill maintenance status is not wired into this terminal UI. Nothing was changed."
-                }
                 "palette" => {
                     "/palette is not available in this build: the fuzzy command palette is not wired into this terminal UI (try /help). Nothing was changed."
                 }
@@ -7050,12 +11537,6 @@ fn handle_tui_command(
                 }
                 "debug" => {
                     "/debug is not available in this build: diagnostics reports are not wired into this terminal UI, so nothing was uploaded or changed."
-                }
-                "goal" => {
-                    "/goal is not available in this build: standing goals are not wired into this terminal UI yet. Nothing was changed."
-                }
-                "loop" => {
-                    "/loop is not available in this build: recurring in-session loops are not wired into this terminal UI yet. Nothing was changed."
                 }
                 "moa" => {
                     "/moa is not available in this build: Mixture of Agents presets are not wired into this terminal UI yet. Nothing was changed."
@@ -7101,9 +11582,6 @@ fn handle_tui_command(
                 }
                 "mcp" => {
                     "/mcp is not available in this build: the interactive MCP server picker is not wired into this terminal UI. Nothing was changed."
-                }
-                "rewind" => {
-                    "/rewind is not available in this build: rewinding to an earlier prompt is not wired yet (try /undo or /rollback). Nothing was changed."
                 }
                 "replay-diff" => {
                     "/replay-diff is not available in this build: spawn-tree diffs are not wired into this terminal UI. Nothing was changed."
@@ -7190,13 +11668,53 @@ fn handle_tui_command(
             }
             app.push_system(&lines);
         }
-        "approve" | "deny" => {
-            // Typed answers stay honest notices: approvals are
-            // answered on the overlay card (o/s/a/n), never queued.
-            app.push_system(&[format!(
-                "/{name} is not available in this build: approvals are answered on the approval card (o/s/a/n keys), not by typed commands, so nothing was {}.",
-                if name == "approve" { "approved" } else { "denied" }
-            )]);
+        "approve" => {
+            // Typed answer (gateway parity): bare /approve is
+            // Once, session/ses grant the session, always/
+            // permanent/permanently persist — upstream
+            // `_APPROVE_CHOICE_BY_ARG`. Only an OPEN card can be
+            // answered; with none open this stays an honest
+            // notice and nothing is queued.
+            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            let choice = match verb.as_str() {
+                "" | "once" => Some(ApprovalChoice::Once),
+                "session" | "ses" => Some(ApprovalChoice::Session),
+                "always" | "permanent" | "permanently" => Some(ApprovalChoice::Always),
+                _ => None,
+            };
+            match choice {
+                Some(choice) if app.pending_approval.is_some() => {
+                    app.answer_approval(choice);
+                    let shown = if verb.is_empty() {
+                        "once"
+                    } else {
+                        verb.as_str()
+                    };
+                    app.push_system(&[format!("Approval answered on the card: {shown}.")]);
+                }
+                Some(_) => {
+                    app.push_system(&["/approve: no approval pending — nothing to approve. \
+                     Approvals are answered on the approval card (o/s/a/n keys) \
+                     while a card is open; typed commands do not queue answers."
+                        .to_owned()])
+                }
+                None => app.push_system(&["Usage: /approve [once|session|always]".to_owned()]),
+            }
+        }
+        "deny" => {
+            if app.pending_approval.is_some() {
+                // TODO: a typed deny reason (upstream relays it to
+                // the agent, capped at 280 chars) is not relayed —
+                // ApprovalChoice has no reason channel. The deny
+                // itself is real.
+                app.answer_approval(ApprovalChoice::Deny);
+                app.push_system(&["Approval answered on the card: denied.".to_owned()]);
+            } else {
+                app.push_system(&["/deny: no approval pending — nothing to deny. \
+                     Approvals are answered on the approval card (o/s/a/n keys) \
+                     while a card is open; typed commands do not queue answers."
+                    .to_owned()]);
+            }
         }
         "mouse" => {
             let verb = arg
@@ -7205,22 +11723,35 @@ fn handle_tui_command(
                 .unwrap_or("status")
                 .to_lowercase();
             match verb.as_str() {
-                "on" => return SlashOutcome::MouseToggle(true),
-                "off" => return SlashOutcome::MouseToggle(false),
+                "on" | "all" | "any" | "full" => {
+                    return SlashOutcome::MouseMode(MouseTrackingMode::All);
+                }
+                "off" => return SlashOutcome::MouseMode(MouseTrackingMode::Off),
+                "wheel" | "scroll" => {
+                    return SlashOutcome::MouseMode(MouseTrackingMode::Wheel);
+                }
+                "buttons" | "button" | "click" => {
+                    return SlashOutcome::MouseMode(MouseTrackingMode::Buttons);
+                }
+                "toggle" => {
+                    let next = if app.mouse_mode == MouseTrackingMode::Off {
+                        MouseTrackingMode::All
+                    } else {
+                        MouseTrackingMode::Off
+                    };
+                    return SlashOutcome::MouseMode(next);
+                }
                 "" | "status" => {
                     app.push_system(&[format!(
-                        "Mouse tracking {} (toggle with /mouse on|off).",
+                        "Mouse tracking {} ({}). Toggle with /mouse on|off|wheel|buttons.",
+                        app.mouse_mode.as_str(),
                         if app.mouse_enabled { "on" } else { "off" }
                     )]);
                 }
-                _ => app.push_system(&["Usage: /mouse [on|off|status]".to_owned()]),
+                _ => app.push_system(&[
+                    "Usage: /mouse [on|off|toggle|wheel|buttons|all|status]".to_owned()
+                ]),
             }
-        }
-        "fork" => {
-            app.push_system(&[
-                "/fork is not available in this build: session forking is not wired yet. Nothing was forked."
-                    .to_owned(),
-            ]);
         }
         "compose" => {
             app.push_system(&[
@@ -7305,6 +11836,12 @@ fn dispatch_slash<W: Write>(
     pending_steer: &mut Option<PendingSteer>,
     needs_clear: &mut bool,
 ) -> SlashDispatch {
+    // Any slash submit cancels an armed /rewind edit (the
+    // /rewind arm itself re-arms after this point).
+    let slash_name = slash_name_of(text);
+    if slash_name != "rewind" {
+        app.pending_rewind = None;
+    }
     match handle_tui_command(app, ctx, text, session_override, model_override) {
         SlashOutcome::Quit => SlashDispatch::Quit,
         SlashOutcome::Handled => SlashDispatch::Turnless,
@@ -7325,6 +11862,9 @@ fn dispatch_slash<W: Write>(
                 ctx,
                 session_override,
                 model_override,
+                &app.reasoning_override,
+                &app.service_tier_override,
+                &[],
                 &retry_text,
             ));
             SlashDispatch::TurnStarted
@@ -7377,7 +11917,8 @@ fn dispatch_slash<W: Write>(
                 }
                 SlashDispatch::Turnless
             } else {
-                app.begin_turn(&instruction);
+                let images = app.take_attached_images();
+                app.begin_turn_with_images(&instruction, &images);
                 *current_cancel = Some(spawn_turn(
                     turn_tx,
                     live_tx,
@@ -7385,6 +11926,9 @@ fn dispatch_slash<W: Write>(
                     ctx,
                     session_override,
                     model_override,
+                    &app.reasoning_override,
+                    &app.service_tier_override,
+                    &images,
                     &instruction,
                 ));
                 SlashDispatch::TurnStarted
@@ -7407,7 +11951,7 @@ fn dispatch_slash<W: Write>(
             }
             SlashDispatch::Turnless
         }
-        SlashOutcome::Compress => {
+        SlashOutcome::Compress { focus, keep_rows } => {
             let tx = notice_tx.clone();
             let mut task_ctx = clone_context(ctx);
             task_ctx.session_id = session_override
@@ -7417,35 +11961,81 @@ fn dispatch_slash<W: Write>(
                 task_ctx.model = model.clone();
             }
             tokio::spawn(async move {
-                run_compress_task(task_ctx, tx).await;
+                run_compress_task(task_ctx, focus, keep_rows, tx).await;
             });
             SlashDispatch::Turnless
         }
-        SlashOutcome::MouseToggle(on) => {
-            let result = {
-                let backend = terminal.backend_mut();
-                if on {
-                    crossterm::execute!(backend, EnableMouseCapture)
-                } else {
-                    crossterm::execute!(backend, DisableMouseCapture)
-                }
-            };
-            match result {
-                Ok(()) => {
-                    app.mouse_enabled = on;
+        SlashOutcome::MouseMode(mode) => {
+            // Persist first (skin precedent): a failed save
+            // changes nothing. Wheel/buttons enable full
+            // capture in this build (no subset tracking) and
+            // the status line says so.
+            match write_config_patch(
+                &ctx.profile_home,
+                "display",
+                "mouse_tracking",
+                serde_json::json!(mode.as_str()),
+            ) {
+                Err(e) => {
                     app.push_system(&[format!(
-                        "Mouse tracking {}.",
-                        if on { "on" } else { "off" }
+                        "Cannot change mouse tracking: {e}. Nothing was changed."
                     )]);
                 }
-                Err(e) => {
-                    app.push_system(&[format!("Cannot change mouse tracking: {e}")]);
+                Ok(()) => {
+                    let backend = terminal.backend_mut();
+                    let result = if mode == MouseTrackingMode::Off {
+                        crossterm::execute!(backend, DisableMouseCapture)
+                    } else {
+                        crossterm::execute!(backend, EnableMouseCapture)
+                    };
+                    match result {
+                        Ok(()) => {
+                            app.mouse_mode = mode;
+                            app.mouse_enabled = mode != MouseTrackingMode::Off;
+                            let note = match mode {
+                                MouseTrackingMode::Wheel | MouseTrackingMode::Buttons => {
+                                    " (full tracking enabled in this build)"
+                                }
+                                _ => "",
+                            };
+                            app.push_system(&[format!("Mouse tracking {}{note}.", mode.as_str())]);
+                        }
+                        Err(e) => {
+                            app.push_system(&[format!("Cannot change mouse tracking: {e}")]);
+                        }
+                    }
                 }
             }
             SlashDispatch::Turnless
         }
         SlashOutcome::ToggleYolo(target) => {
             apply_yolo_toggle(app, ctx, session_override, target);
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::Btw(question) => {
+            let preview = clip_chars(&question, BTW_PREVIEW_CHARS);
+            app.push_system(&[format!(
+                "💬 Side question: \"{preview}\"\nAnswering from a snapshot of this conversation — the current work continues."
+            )]);
+            let tx = notice_tx.clone();
+            let mut task_ctx = clone_context(ctx);
+            task_ctx.session_id = session_override
+                .clone()
+                .unwrap_or_else(|| ctx.session_id.clone());
+            if let Some(model) = model_override {
+                task_ctx.model = model.clone();
+            }
+            tokio::spawn(async move {
+                run_btw_task(task_ctx, question, tx).await;
+            });
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::Paste => {
+            let tx = notice_tx.clone();
+            let home = ctx.profile_home.clone();
+            tokio::spawn(async move {
+                run_paste_task(home, tx).await;
+            });
             SlashDispatch::Turnless
         }
     }
@@ -7531,17 +12121,489 @@ fn apply_overlay_select(
                 }
             }
         }
+        OverlayKind::Palette => {
+            app.input = format!("/{value} ");
+            app.cursor = app.input.len();
+        }
+        OverlayKind::Rewind => {
+            let effective = session_override
+                .clone()
+                .unwrap_or_else(|| ctx.session_id.clone());
+            match value.parse::<i64>() {
+                Ok(row_id) => match load_user_turns_for(ctx, &effective) {
+                    Ok(turns) => match turns.iter().find(|t| t.row_id == row_id) {
+                        Some(target) => {
+                            arm_rewind_edit(app, target, &effective);
+                        }
+                        None => app.push_system(&[
+                            "That prompt is no longer available to rewind to.".to_owned(),
+                        ]),
+                    },
+                    Err(e) => app.push_system(&[format!("Cannot rewind: {e}")]),
+                },
+                Err(_) => app.push_system(&["Invalid rewind target.".to_owned()]),
+            }
+        }
+        OverlayKind::Fork => {
+            let effective = session_override
+                .clone()
+                .unwrap_or_else(|| ctx.session_id.clone());
+            match value.parse::<i64>() {
+                Ok(through) => match load_user_turns_for(ctx, &effective) {
+                    Ok(turns) => match turns.iter().find(|t| t.through_row_id == Some(through)) {
+                        Some(target) => {
+                            let prefill = target.text.clone();
+                            let n = target.turn;
+                            if fork_and_switch(
+                                app,
+                                ctx,
+                                session_override,
+                                &effective,
+                                None,
+                                Some(through),
+                            ) {
+                                app.input = prefill;
+                                app.cursor = app.input.len();
+                                app.push_system(&[format!(
+                                    "Forked from prompt {n} of {effective}."
+                                )]);
+                            }
+                        }
+                        None => {
+                            app.push_system(&["That fork point is no longer available.".to_owned()])
+                        }
+                    },
+                    Err(e) => app.push_system(&[format!("Cannot fork: {e}")]),
+                },
+                Err(_) => app.push_system(&["Invalid fork point.".to_owned()]),
+            }
+        }
+        OverlayKind::Confirm => {
+            if value == "confirm" {
+                rotate_fresh_session(app, session_override);
+            }
+        }
+    }
+}
+
+/// Load live user turns for `sid` through the read-only door.
+fn load_user_turns_for(
+    ctx: &ChatContext,
+    sid: &str,
+) -> Result<Vec<hermes_store::read_only::UserTurnTarget>, String> {
+    let store = hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+        .map_err(|e| format!("Cannot open session store: {e}"))?;
+    store
+        .load_user_turns(&hermes_contracts::SessionId::new(sid.to_owned()))
+        .map_err(|e| format!("Cannot load prompts: {e}"))
+}
+
+/// Arm a `/rewind` edit: prefill the composer with the target
+/// prompt and remember the durable row. Nothing is cut until
+/// the edited prompt is submitted (runner interception).
+fn arm_rewind_edit(
+    app: &mut App,
+    target: &hermes_store::read_only::UserTurnTarget,
+    session_id: &str,
+) {
+    app.input = target.text.clone();
+    app.cursor = app.input.len();
+    app.pending_rewind = Some(PendingRewind {
+        row_id: target.row_id,
+        expected_text: target.text.clone(),
+        session_id: session_id.to_owned(),
+        turn: target.turn,
+    });
+    app.push_system(&[format!(
+        "Rewinding to prompt {} — edit and press Enter to resend from there (history after it is removed on send).",
+        target.turn
+    )]);
+}
+
+/// Rotate to a fresh session id (shared by `/new` and the
+/// `/clear` confirm): override + app id + cleared transcript.
+fn rotate_fresh_session(app: &mut App, session_override: &mut Option<String>) {
+    let id = fresh_session_id();
+    *session_override = Some(id.clone());
+    app.session_id = id.clone();
+    app.transcript.clear();
+    app.scroll_offset = 0;
+    app.last_user_text.clear();
+    app.pending_rewind = None;
+    app.push_system(&[format!("New session: {id}")]);
+}
+
+/// Fork `parent` via the store and switch the UI into the
+/// child. Returns success; failures push an honest line and
+/// leave the current session untouched.
+fn fork_and_switch(
+    app: &mut App,
+    ctx: &ChatContext,
+    session_override: &mut Option<String>,
+    parent: &str,
+    title: Option<&str>,
+    through: Option<i64>,
+) -> bool {
+    // Refuse empty forks (classic parity): a parent with no
+    // live messages (or no row yet) has nothing to branch.
+    let sid = hermes_contracts::SessionId::new(parent.to_owned());
+    match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
+        Ok(store) => match store.list_sessions() {
+            Ok(sessions) => {
+                let count = sessions
+                    .iter()
+                    .find(|s| s.id == parent)
+                    .map(|s| s.messages)
+                    .unwrap_or(0);
+                if count == 0 {
+                    app.push_system(&[
+                        "Nothing to fork yet — this session has no messages.".to_owned()
+                    ]);
+                    return false;
+                }
+            }
+            Err(e) => {
+                app.push_system(&[format!("Cannot fork: {e}")]);
+                return false;
+            }
+        },
+        Err(e) => {
+            app.push_system(&[format!("Cannot open session store: {e}")]);
+            return false;
+        }
+    }
+    let child_id = hermes_contracts::SessionId::new(fresh_session_id());
+    match ctx.store.fork_session(&sid, &child_id, title, through) {
+        Ok(record) => {
+            let child = child_id.as_str().to_owned();
+            let label = title.map(str::to_owned).unwrap_or_else(|| child.clone());
+            let _ = record;
+            *session_override = Some(child.clone());
+            app.session_id = child.clone();
+            app.transcript.clear();
+            app.scroll_offset = 0;
+            app.last_user_text.clear();
+            app.pending_rewind = None;
+            app.push_system(&[
+                format!("Branched into {label} ({child})."),
+                format!("Original session: {parent}"),
+            ]);
+            true
+        }
+        Err(e) => {
+            app.push_system(&[format!("Cannot fork: {e}")]);
+            false
+        }
+    }
+}
+
+/// `/rewind` command body: bare opens the prompt picker,
+/// `N` arms an edit at prompt N, `fork [N]` branches at a
+/// prompt (fork-from-first is a plain fresh-session rotation
+/// with the prompt prefilled, upstream Ink parity). Busy
+/// refusal lives in the caller arm.
+fn handle_rewind_command(
+    app: &mut App,
+    ctx: &ChatContext,
+    session_override: &mut Option<String>,
+    arg: &str,
+    effective_session: &str,
+) {
+    let turns = match load_user_turns_for(ctx, effective_session) {
+        Ok(turns) => turns,
+        Err(e) => {
+            app.push_system(&[e]);
+            return;
+        }
+    };
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+    match tokens.first().map(|t| t.to_lowercase()).as_deref() {
+        Some("fork") => {
+            if turns.is_empty() {
+                app.push_system(&["No prompts to fork from yet.".to_owned()]);
+                return;
+            }
+            match tokens.get(1) {
+                None => {
+                    let items: Vec<(String, String)> = turns
+                        .iter()
+                        .rev()
+                        .filter(|t| t.through_row_id.is_some())
+                        .map(|t| {
+                            (
+                                t.through_row_id.expect("filtered above").to_string(),
+                                format!("Prompt {}: {}", t.turn, clip_chars(&t.text, 60)),
+                            )
+                        })
+                        .collect();
+                    if items.is_empty() {
+                        // Only the first prompt exists: forking
+                        // from it is a plain fresh session.
+                        let prefill = turns[0].text.clone();
+                        rotate_fresh_session(app, session_override);
+                        app.input = prefill;
+                        app.cursor = app.input.len();
+                        app.push_system(&[format!(
+                            "Forked from prompt 1 of {effective_session} into {}.",
+                            app.session_id
+                        )]);
+                    } else {
+                        app.overlay = Some(Overlay {
+                            kind: OverlayKind::Fork,
+                            title: "Fork from prompt".to_owned(),
+                            items,
+                            selected: 0,
+                            filter: String::new(),
+                        });
+                    }
+                }
+                Some(word) => match word.parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= turns.len() => {
+                        let target = &turns[n - 1];
+                        if n == 1 {
+                            let prefill = target.text.clone();
+                            rotate_fresh_session(app, session_override);
+                            app.input = prefill;
+                            app.cursor = app.input.len();
+                            app.push_system(&[format!(
+                                "Forked from prompt 1 of {effective_session} into {}.",
+                                app.session_id
+                            )]);
+                        } else {
+                            let prefill = target.text.clone();
+                            let through = target.through_row_id;
+                            if fork_and_switch(
+                                app,
+                                ctx,
+                                session_override,
+                                effective_session,
+                                None,
+                                through,
+                            ) {
+                                app.input = prefill;
+                                app.cursor = app.input.len();
+                                app.push_system(&[format!(
+                                    "Forked from prompt {n} of {effective_session} into {}.",
+                                    app.session_id
+                                )]);
+                            }
+                        }
+                    }
+                    _ => app.push_system(&[format!(
+                        "Usage: /rewind fork <1..={}> ({} prompt(s) in this session).",
+                        turns.len(),
+                        turns.len()
+                    )]),
+                },
+            }
+        }
+        None => {
+            if turns.is_empty() {
+                app.push_system(&["No prompts to rewind to yet.".to_owned()]);
+            } else {
+                app.overlay = Some(Overlay {
+                    kind: OverlayKind::Rewind,
+                    title: "Rewind to prompt".to_owned(),
+                    items: turns
+                        .iter()
+                        .rev()
+                        .map(|t| {
+                            (
+                                t.row_id.to_string(),
+                                format!("{}: {}", t.turn, clip_chars(&t.text, 80)),
+                            )
+                        })
+                        .collect(),
+                    selected: 0,
+                    filter: String::new(),
+                });
+            }
+        }
+        Some(word) => match word.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= turns.len() => {
+                arm_rewind_edit(app, &turns[n - 1], effective_session);
+            }
+            _ => app.push_system(&[format!(
+                "Usage: /rewind [N|fork [N]] — N is 1..={} ({} prompt(s) here).",
+                turns.len(),
+                turns.len()
+            )]),
+        },
     }
 }
 
 /// Trailing live rows kept verbatim by `/compress`.
 const COMPRESS_KEEP_LAST: usize = 6;
 
-/// `/compress`: summarize the stored middle history (`messages[1..
-/// len-6]`, clipped) with the effective model and persist it via
+/// Parsed `/compress` arguments (upstream
+/// `parse_compress_args` subset): flags anywhere, `here [N]` /
+/// `up-to-here` / `--keep [N]` keep N exchanges (default 2,
+/// clamped 1..=100 at conversion), remaining words are focus.
+#[derive(Debug, Default, PartialEq)]
+struct CompressArgs {
+    focus: Option<String>,
+    keep_exchanges: Option<usize>,
+    preview: bool,
+    aggressive: bool,
+}
+
+/// Exchanges kept by a bare `/compress here`.
+const COMPRESS_DEFAULT_KEEP_EXCHANGES: usize = 2;
+/// Hard cap on `here [N]` exchanges (upstream MAX 100).
+const COMPRESS_MAX_KEEP_EXCHANGES: usize = 100;
+
+fn parse_compress_args(arg: &str) -> CompressArgs {
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+    let mut parsed = CompressArgs::default();
+    let mut focus_words: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        let lower = token.to_lowercase();
+        match lower.as_str() {
+            "--preview" => parsed.preview = true,
+            "--aggressive" => parsed.aggressive = true,
+            "here" | "up-to-here" => {
+                let next = tokens.get(i + 1).and_then(|w| w.parse::<usize>().ok());
+                parsed.keep_exchanges = Some(next.unwrap_or(COMPRESS_DEFAULT_KEEP_EXCHANGES));
+                if next.is_some() {
+                    i += 1;
+                }
+            }
+            "--keep" => {
+                let next = tokens.get(i + 1).and_then(|w| w.parse::<usize>().ok());
+                parsed.keep_exchanges = Some(next.unwrap_or(COMPRESS_DEFAULT_KEEP_EXCHANGES));
+                if next.is_some() {
+                    i += 1;
+                }
+            }
+            _ => {
+                if let Some(value) = lower.strip_prefix("--keep=")
+                    && let Ok(n) = value.parse::<usize>()
+                {
+                    parsed.keep_exchanges = Some(n);
+                } else {
+                    focus_words.push(token);
+                }
+            }
+        }
+        i += 1;
+    }
+    if !focus_words.is_empty() {
+        parsed.focus = Some(focus_words.join(" "));
+    }
+    parsed
+}
+
+/// The compression window `(carrier_idx, tail_start)` for
+/// `keep_rows` kept rows, with the tail backed off past tool
+/// rows (shared by the task and `--preview` so they agree).
+fn compress_window(
+    messages: &[hermes_contracts::MessageRecord],
+    keep_rows: usize,
+) -> Option<(usize, usize)> {
+    let carrier_idx = messages.iter().position(|m| m.role != "system")?;
+    let mut tail_start = messages.len().saturating_sub(keep_rows.max(1));
+    while tail_start > carrier_idx + 1 && messages[tail_start].role == "tool" {
+        tail_start -= 1;
+    }
+    if tail_start <= carrier_idx + 1 {
+        None
+    } else {
+        Some((carrier_idx, tail_start))
+    }
+}
+
+/// Rows to keep for `here [N]`: from the Nth-from-last user
+/// row to the end (clamped); degenerate histories fall back to
+/// the bare-`/compress` keep count.
+fn keep_rows_for_exchanges(
+    messages: &[hermes_contracts::MessageRecord],
+    exchanges: usize,
+) -> usize {
+    let user_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "user")
+        .map(|(index, _)| index)
+        .collect();
+    if user_positions.is_empty() {
+        return COMPRESS_KEEP_LAST;
+    }
+    let n = exchanges.clamp(1, COMPRESS_MAX_KEEP_EXCHANGES);
+    let start = user_positions[user_positions.len() - n.min(user_positions.len())];
+    (messages.len() - start).max(1)
+}
+
+/// Load one session's messages through the read-only door.
+fn load_messages_for(
+    ctx: &ChatContext,
+    sid: &str,
+) -> Result<Vec<hermes_contracts::MessageRecord>, String> {
+    let store = hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+        .map_err(|e| format!("Cannot open session store: {e}"))?;
+    store
+        .load_messages(&hermes_contracts::SessionId::new(sid.to_owned()))
+        .map_err(|e| format!("Cannot load session: {e}"))
+}
+
+/// `/compress --preview`: read-only range report (no transport
+/// call, no store write — asserted by tests).
+fn compress_preview_lines(
+    ctx: &ChatContext,
+    effective_session: &str,
+    parsed: &CompressArgs,
+) -> Vec<String> {
+    let messages = match load_messages_for(ctx, effective_session) {
+        Ok(messages) => messages,
+        Err(e) => return vec![e],
+    };
+    let keep_rows = match parsed.keep_exchanges {
+        Some(n) => keep_rows_for_exchanges(&messages, n),
+        None => COMPRESS_KEEP_LAST,
+    };
+    match compress_window(&messages, keep_rows) {
+        None => vec![
+            "Preview — no changes made.".to_owned(),
+            format!(
+                "Nothing to compress: only {} messages stored.",
+                messages.len()
+            ),
+        ],
+        Some((carrier_idx, tail_start)) => {
+            let head = tail_start - carrier_idx;
+            let carrier_text = messages[carrier_idx]
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .replace('\n', " ");
+            let mut lines = vec![
+                "Preview — no changes made.".to_owned(),
+                format!(
+                    "Would compress {head} of {} message(s) (kept last {keep_rows}).",
+                    messages.len()
+                ),
+                format!("Carrier excerpt: {}", clip_chars(&carrier_text, 120)),
+            ];
+            if let Some(focus) = &parsed.focus {
+                lines.push(format!("Focus: {focus}"));
+            }
+            lines.push("Run again without --preview to compress.".to_owned());
+            lines
+        }
+    }
+}
+
+/// `/compress`: summarize the stored middle history (clipped)
+/// with the effective model and persist it via
 /// `StoreHolder::compress_middle`. Every failure path sends one
 /// notice and leaves the stored history unchanged.
-async fn run_compress_task(ctx: ChatContext, tx: mpsc::Sender<String>) {
+async fn run_compress_task(
+    ctx: ChatContext,
+    focus: Option<String>,
+    keep_rows: Option<usize>,
+    tx: mpsc::Sender<String>,
+) {
     let session_id = hermes_contracts::SessionId::new(ctx.session_id.clone());
     let reader =
         match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
@@ -7562,15 +12624,8 @@ async fn run_compress_task(ctx: ChatContext, tx: mpsc::Sender<String>) {
             return;
         }
     };
-    let Some(carrier_idx) = messages.iter().position(|m| m.role != "system") else {
-        let _ = tx.send("Nothing to compress yet.".to_owned()).await;
-        return;
-    };
-    let mut tail_start = messages.len().saturating_sub(COMPRESS_KEEP_LAST);
-    while tail_start > carrier_idx + 1 && messages[tail_start].role == "tool" {
-        tail_start -= 1;
-    }
-    if tail_start <= carrier_idx + 1 {
+    let keep = keep_rows.unwrap_or(COMPRESS_KEEP_LAST);
+    let Some((carrier_idx, tail_start)) = compress_window(&messages, keep) else {
         let _ = tx
             .send(format!(
                 "Nothing to compress: only {} messages stored.",
@@ -7578,7 +12633,7 @@ async fn run_compress_task(ctx: ChatContext, tx: mpsc::Sender<String>) {
             ))
             .await;
         return;
-    }
+    };
     // Include the carrier row itself: its text is overwritten by the
     // summary, so it must be part of what gets summarized.
     let mut excerpt = String::new();
@@ -7589,12 +12644,15 @@ async fn run_compress_task(ctx: ChatContext, tx: mpsc::Sender<String>) {
             clip_chars(message.content.as_deref().unwrap_or(""), 2_000)
         ));
     }
-    let prompt = format!(
+    let mut prompt = format!(
         "Summarize the following conversation excerpt so the conversation can \
          continue: preserve facts, decisions, file paths, and the user's \
          requests; be concise.\n\n{}",
         excerpt.trim()
     );
+    if let Some(focus) = &focus {
+        prompt.push_str(&format!("\n\nFocus: {focus}"));
+    }
     let model = ctx.model.clone();
     let transport = match super::make_transport(&model, &ctx.profile_home) {
         Ok(transport) => transport,
@@ -7626,10 +12684,7 @@ async fn run_compress_task(ctx: ChatContext, tx: mpsc::Sender<String>) {
         return;
     }
     let carrier = format!("[Context compressed]\n{summary}");
-    match ctx
-        .store
-        .compress_middle(&session_id, COMPRESS_KEEP_LAST, &carrier)
-    {
+    match ctx.store.compress_middle(&session_id, keep, &carrier) {
         Ok(0) => {
             let _ = tx.send("Nothing to compress.".to_owned()).await;
         }
@@ -7637,7 +12692,7 @@ async fn run_compress_task(ctx: ChatContext, tx: mpsc::Sender<String>) {
             let _ = tx
                 .send(format!(
                     "Compressed {dropped} messages into a summary \
-                     (kept last {COMPRESS_KEEP_LAST})."
+                     (kept last {keep})."
                 ))
                 .await;
         }
@@ -7794,7 +12849,7 @@ async fn run_loop<W: Write>(
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
     app.model_name = ctx.model.clone();
-    let tools_by_toolset = super::cli_tool_registry(&ctx.skills_roots)
+    let tools_by_toolset = super::cli_tool_registry(&ctx.skills_roots, &ctx.profile_home)
         .map(|registry| super::cli_tool_groups(&registry.definitions()))
         .unwrap_or_default();
     app.set_banner_data(
@@ -7822,6 +12877,19 @@ async fn run_loop<W: Write>(
         ctx.approvals.set_yolo(saved);
     }
     app.yolo = ctx.approvals.effective_yolo();
+    // Boot mouse mode: env toggle > profile config > env
+    // defaults (the capture itself was armed in `run`).
+    let boot_mouse = boot_mouse_mode(&ctx.profile_home, &|name| std::env::var(name).ok());
+    app.mouse_mode = boot_mouse;
+    app.mouse_enabled = boot_mouse != MouseTrackingMode::Off;
+    app.runtime_footer_enabled = ctx.runtime_footer_enabled;
+    if let Ok(config) = read_profile_config_value(&ctx.profile_home)
+        && let Some(saved) = config_get_str(&config, "display", "tool_progress")
+        && let Some(mode) = ToolProgress::parse(&saved)
+    {
+        app.tool_progress = mode;
+        app.verbose = mode.shows_reasoning();
+    }
     // First transcript block: expanded by the renderer into the
     // logo plus startup panel. It scrolls away naturally as turns
     // append below it; welcome/tip lines sit under the panel.
@@ -7858,6 +12926,10 @@ async fn run_loop<W: Write>(
     // Steer resubmit waiting for the cancelled turn's result, and
     // the queued/steered text the loop-top drain dispatches next.
     let mut pending_steer: Option<PendingSteer> = None;
+    // Ctrl-K force-send text waiting for the cancelled turn's
+    // result to arrive (its reply is suppressed, then the
+    // drain resubmits this text).
+    let mut force_pending: Option<String> = None;
     let mut pending_submit: Option<String> = None;
 
     let mut outcome: Result<(), RunError> = Ok(());
@@ -7890,6 +12962,16 @@ async fn run_loop<W: Write>(
             if let Some(steer) = pending_steer.take() {
                 pending_submit = Some(resolve_steer(&mut app, ctx, &session_override, steer));
             }
+            if pending_submit.is_none()
+                && let Some(forced) = force_pending.take()
+            {
+                pending_submit = Some(force_resubmit_text(
+                    &mut app,
+                    ctx,
+                    &session_override,
+                    &forced,
+                ));
+            }
             if pending_submit.is_none() {
                 pending_submit = app.dequeue_queued();
             }
@@ -7918,18 +13000,27 @@ async fn run_loop<W: Write>(
                     SlashDispatch::Turnless => continue,
                 }
             } else {
-                app.begin_turn(&text);
-                current_cancel = Some(spawn_turn(
-                    &turn_tx,
-                    &live_tx,
-                    &approval_tx,
-                    ctx,
-                    &session_override,
-                    &model_override,
-                    &text,
-                ));
-                app.yolo = ctx.approvals.effective_yolo();
-                break;
+                let images = app.take_attached_images();
+                match apply_pending_rewind(&mut app, ctx, &session_override, &text) {
+                    RewindOutcome::Handled => break,
+                    RewindOutcome::Started | RewindOutcome::NotPending => {
+                        app.begin_turn_with_images(&text, &images);
+                        current_cancel = Some(spawn_turn(
+                            &turn_tx,
+                            &live_tx,
+                            &approval_tx,
+                            ctx,
+                            &session_override,
+                            &model_override,
+                            &app.reasoning_override,
+                            &app.service_tier_override,
+                            &images,
+                            &text,
+                        ));
+                        app.yolo = ctx.approvals.effective_yolo();
+                        break;
+                    }
+                }
             }
         }
         if needs_clear {
@@ -7987,6 +13078,57 @@ async fn run_loop<W: Write>(
                                     app.model_name = model;
                                 }
                             }
+                            Action::ToggleYolo => {
+                                apply_yolo_toggle(&mut app, ctx, &session_override, None);
+                            }
+                            Action::ForceSend(text) => {
+                                // Ctrl-K discards any armed rewind
+                                // edit (its composer draft is gone).
+                                app.pending_rewind = None;
+                                if app.is_busy() {
+                                    pending_steer = None;
+                                    force_pending = Some(text);
+                                    if let Some(token) = current_cancel.take() {
+                                        token.cancel();
+                                    }
+                                    app.push_system(&["[force-sending queued prompt]".to_owned()]);
+                                } else if text.trim_start().starts_with('/') {
+                                    match dispatch_slash(
+                                        terminal,
+                                        &mut app,
+                                        ctx,
+                                        text.trim(),
+                                        &mut session_override,
+                                        &mut model_override,
+                                        &turn_tx,
+                                        &live_tx,
+                                        &approval_tx,
+                                        &notice_tx,
+                                        &mut current_cancel,
+                                        &mut pending_steer,
+                                        &mut needs_clear,
+                                    ) {
+                                        SlashDispatch::Quit => break 'outer,
+                                        SlashDispatch::TurnStarted | SlashDispatch::Turnless => {}
+                                    }
+                                } else {
+                                    let images = app.take_attached_images();
+                                    app.begin_turn_with_images(&text, &images);
+                                    current_cancel = Some(spawn_turn(
+                                        &turn_tx,
+                                        &live_tx,
+                                        &approval_tx,
+                                        ctx,
+                                        &session_override,
+                                        &model_override,
+                                        &app.reasoning_override,
+                                        &app.service_tier_override,
+                                        &images,
+                                        &text,
+                                    ));
+                                    app.yolo = ctx.approvals.effective_yolo();
+                                }
+                            }
                             Action::Submit(text) => {
                                 let trimmed = text.trim();
                                 if trimmed.starts_with('/') {
@@ -8010,16 +13152,48 @@ async fn run_loop<W: Write>(
                                         | SlashDispatch::Turnless => {}
                                     }
                                 } else {
-                                    current_cancel = Some(spawn_turn(
-                                        &turn_tx,
-                                        &live_tx,
-                                        &approval_tx,
+                                    let images = app.take_attached_images();
+                                    match apply_pending_rewind(
+                                        &mut app,
                                         ctx,
                                         &session_override,
-                                        &model_override,
                                         &text,
-                                    ));
-                                    app.yolo = ctx.approvals.effective_yolo();
+                                    ) {
+                                        RewindOutcome::Handled => {}
+                                        RewindOutcome::Started => {
+                                            app.begin_turn_with_images(&text, &images);
+                                            current_cancel = Some(spawn_turn(
+                                                &turn_tx,
+                                                &live_tx,
+                                                &approval_tx,
+                                                ctx,
+                                                &session_override,
+                                                &model_override,
+                                                &app.reasoning_override,
+                                                &app.service_tier_override,
+                                                &images,
+                                                &text,
+                                            ));
+                                            app.yolo = ctx.approvals.effective_yolo();
+                                        }
+                                        // handle_key already began this
+                                        // turn (no rewind was armed).
+                                        RewindOutcome::NotPending => {
+                                            current_cancel = Some(spawn_turn(
+                                                &turn_tx,
+                                                &live_tx,
+                                                &approval_tx,
+                                                ctx,
+                                                &session_override,
+                                                &model_override,
+                                                &app.reasoning_override,
+                                                &app.service_tier_override,
+                                                &images,
+                                                &text,
+                                            ));
+                                            app.yolo = ctx.approvals.effective_yolo();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -8032,20 +13206,32 @@ async fn run_loop<W: Write>(
                 current_cancel = None;
                 match maybe_turn {
                     Some(Ok((reply, used))) => {
-                        if pending_steer.is_some() {
-                            // Steered turn: suppress the cancelled
-                            // reply; the loop-top drain undoes and
-                            // resubmits the combined prompt.
+                        if pending_steer.is_some() || force_pending.is_some() {
+                            // Steered/force-sent turn: suppress the
+                            // cancelled reply; the loop-top drain
+                            // undoes and resubmits.
                             app.finish_turn();
                         } else {
-                            app.append_reply(&reply);
+                            let display_reply =
+                                if app.runtime_footer_enabled {
+                                    attach_runtime_footer(
+                                        &reply,
+                                        &app.model_name,
+                                        used,
+                                        app.context_length,
+                                        app.busy_elapsed(),
+                                    )
+                                } else {
+                                    reply.clone()
+                                };
+                            app.append_reply(&display_reply);
                             if used.is_some() {
                                 app.ctx_used = used;
                             }
                         }
                     }
                     Some(Err(error)) => {
-                        if pending_steer.is_some() {
+                        if pending_steer.is_some() || force_pending.is_some() {
                             app.finish_turn();
                         } else {
                             app.append_error(&error);
@@ -8063,7 +13249,7 @@ async fn run_loop<W: Write>(
             }
             maybe_notice = notice_rx.recv() => {
                 if let Some(line) = maybe_notice {
-                    app.push_system(&[line]);
+                    apply_notice(&mut app, &line);
                 }
             }
             maybe_approval = approval_rx.recv() => {
@@ -8687,8 +13873,14 @@ mod tests {
         let text = buffer_text(&terminal);
         assert!(text.contains("❯ hello there"), "{text}");
         assert!(text.contains("┊ hi back"), "{text}");
-        assert_eq!(first_fg(&terminal, "❯"), Some(LABEL));
-        assert_eq!(first_fg(&terminal, "┊"), Some(BORDER));
+        assert_eq!(
+            first_fg(&terminal, "❯"),
+            Some(SkinPalette::DEFAULT.ui_label)
+        );
+        assert_eq!(
+            first_fg(&terminal, "┊"),
+            Some(SkinPalette::DEFAULT.response_border)
+        );
         // No literal legacy role words are rendered.
         assert!(!text.contains("You:"), "{text}");
         assert!(!text.contains("Assistant:"), "{text}");
@@ -9033,6 +14225,7 @@ mod tests {
         let mut app = app_with_banner();
         let shown = buffer_text(&render_terminal(&app, 80, 24));
         assert!(shown.contains('☤'), "{shown}");
+        app.statusbar_mode = StatusBarMode::Off;
         app.show_statusbar = false;
         let hidden = buffer_text(&render_terminal(&app, 80, 24));
         assert!(!hidden.contains('☤'), "{hidden}");
@@ -9088,6 +14281,9 @@ mod tests {
             skills_roots: Vec::new(),
             approvals: Arc::new(crate::approval::ApprovalState::default()),
             max_turns: None,
+            reasoning_effort: None,
+            service_tier: None,
+            runtime_footer_enabled: false,
         }
     }
 
@@ -9125,7 +14321,10 @@ mod tests {
         );
         assert!(text.contains("/providers, /connectors"), "{text}");
         assert!(text.contains("/setup — interactive setup wizard"), "{text}");
-        assert!(text.contains("/mouse [on|off|status]"), "{text}");
+        assert!(
+            text.contains("/mouse [on|off|wheel|buttons|all|status]"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -9171,10 +14370,24 @@ mod tests {
             "{}",
             joined(&app)
         );
-        // Bare /details remains the live toggle arm in this TUI.
+        // Bare /details is the status line (upstream); modes
+        // apply through the word forms.
         let before = app.show_tool_args;
         run_cmd(&mut app, &ctx, "/details");
-        assert_eq!(app.show_tool_args, !before);
+        assert_eq!(app.show_tool_args, before);
+        assert!(
+            joined(&app).contains("details_mode expanded"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/details hidden");
+        assert!(!app.show_tool_args);
+        run_cmd(&mut app, &ctx, "/details collapsed");
+        assert!(
+            joined(&app).contains("collapsed rendering is not wired"),
+            "{}",
+            joined(&app)
+        );
     }
 
     #[test]
@@ -9620,17 +14833,44 @@ mod tests {
         assert!(mouse_enabled_from(&none));
         let disabled = |name: &str| (name == MOUSE_DISABLE_ENV).then(|| "1".to_owned());
         assert!(!mouse_enabled_from(&disabled));
+        // Only a truthy disable value counts (parseToggle).
+        let disable_word = |name: &str| (name == MOUSE_DISABLE_ENV).then(|| "sometimes".to_owned());
+        assert!(mouse_enabled_from(&disable_word));
         let tracking_off = |name: &str| (name == MOUSE_TRACKING_ENV).then(|| "off".to_owned());
         assert!(!mouse_enabled_from(&tracking_off));
-        // Explicit tracking mode wins over the disable flag.
+        // A known tracking toggle wins over the disable flag;
+        // an unknown word ("all") falls through to it.
         let tracking_wins = |name: &str| match name {
-            MOUSE_TRACKING_ENV => Some("all".to_owned()),
+            MOUSE_TRACKING_ENV => Some("on".to_owned()),
             MOUSE_DISABLE_ENV => Some("1".to_owned()),
             _ => None,
         };
         assert!(mouse_enabled_from(&tracking_wins));
+        let tracking_unknown = |name: &str| match name {
+            MOUSE_TRACKING_ENV => Some("all".to_owned()),
+            MOUSE_DISABLE_ENV => Some("1".to_owned()),
+            _ => None,
+        };
+        assert!(!mouse_enabled_from(&tracking_unknown));
+        // Native mode beats every other layer.
+        let native = |name: &str| match name {
+            MOUSE_NATIVE_ENV => Some("true".to_owned()),
+            MOUSE_TRACKING_ENV => Some("on".to_owned()),
+            _ => None,
+        };
+        assert!(!mouse_enabled_from(&native));
         let termux = |name: &str| (name == TERMUX_VERSION_ENV).then(|| "1".to_owned());
         assert!(!mouse_enabled_from(&termux));
+        // Empty Termux version falls through; the mode opt-out
+        // re-enables tracking under Termux.
+        let termux_empty = |name: &str| (name == TERMUX_VERSION_ENV).then(String::new);
+        assert!(mouse_enabled_from(&termux_empty));
+        let termux_opt_out = |name: &str| match name {
+            TERMUX_VERSION_ENV => Some("1".to_owned()),
+            TERMUX_MODE_ENV => Some("on".to_owned()),
+            _ => None,
+        };
+        assert!(mouse_enabled_from(&termux_opt_out));
     }
 
     #[test]
@@ -9641,21 +14881,21 @@ mod tests {
         app.mouse_enabled = true;
         run_cmd(&mut app, &ctx, "/mouse status");
         assert!(
-            joined(&app).contains("Mouse tracking on"),
+            joined(&app).contains("Mouse tracking all (on)"),
             "{}",
             joined(&app)
         );
         assert!(matches!(
             run_cmd(&mut app, &ctx, "/mouse off"),
-            SlashOutcome::MouseToggle(false)
+            SlashOutcome::MouseMode(MouseTrackingMode::Off)
         ));
         assert!(matches!(
             run_cmd(&mut app, &ctx, "/mouse on"),
-            SlashOutcome::MouseToggle(true)
+            SlashOutcome::MouseMode(MouseTrackingMode::All)
         ));
         run_cmd(&mut app, &ctx, "/mouse bogus");
         assert!(
-            joined(&app).contains("Usage: /mouse [on|off|status]"),
+            joined(&app).contains("Usage: /mouse [on|off|toggle|wheel|buttons|all|status]"),
             "{}",
             joined(&app)
         );
@@ -9781,7 +15021,7 @@ mod tests {
         );
         run_cmd(&mut app, &ctx, "/fork");
         assert!(
-            joined(&app).contains("Nothing was forked."),
+            joined(&app).contains("Nothing to fork yet — this session has no messages."),
             "{}",
             joined(&app)
         );
@@ -9882,6 +15122,241 @@ mod tests {
         app.begin_turn("do the thing");
         app.finish_turn();
         assert!(app.pending_approval.is_none());
+    }
+
+    #[test]
+    fn shift_tab_toggles_yolo_action_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let sid = hermes_contracts::SessionId::new("test-session");
+        use hermes_store::SessionRepo as _;
+        ctx.store
+            .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "cli".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure session");
+        let mut app = App::new("default");
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.handle_key(shift_tab), Action::ToggleYolo);
+        // Plain Tab (no Shift) never toggles.
+        assert_ne!(app.handle_key(key(KeyCode::Tab)), Action::ToggleYolo);
+        assert_ne!(app.handle_key(key(KeyCode::BackTab)), Action::ToggleYolo);
+        // The runner arm applies the same persist-then-flip path
+        // as /yolo.
+        apply_yolo_toggle(&mut app, &ctx, &None, None);
+        assert!(app.yolo);
+        let cfg = ctx
+            .store
+            .get_session_model_config(&sid)
+            .expect("read config")
+            .expect("config object");
+        assert_eq!(cfg["yolo_mode"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn shift_tab_swallowed_by_card_and_setup() {
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let (mut app, mut rx) = app_with_card();
+        assert_eq!(app.handle_key(shift_tab), Action::None);
+        assert!(app.pending_approval.is_some(), "card stays open");
+        assert!(rx.try_recv().is_err(), "no answer sent");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = App::new("default");
+        app.setup = Some(SetupWizard {
+            step: SetupStep::ApiKey,
+            draft: SetupDraft {
+                model: "gpt-4o".to_owned(),
+                custom_model: false,
+                base_url: String::new(),
+                api_key: None,
+                terminal: "local".to_owned(),
+                max_turns: String::new(),
+                compression: String::new(),
+                tool_progress: String::new(),
+            },
+            home: dir.path().to_path_buf(),
+            text: String::new(),
+            model_selected: 0,
+            terminal_selected: 0,
+            error: None,
+        });
+        assert_ne!(app.handle_key(shift_tab), Action::ToggleYolo);
+        assert!(app.setup.is_some(), "wizard stays open");
+    }
+
+    #[test]
+    fn typed_approve_and_deny_answer_open_card() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let (mut app, rx) = app_with_card();
+        run_cmd(&mut app, &ctx, "/approve");
+        assert!(app.pending_approval.is_none());
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Once
+        );
+        assert!(
+            joined(&app).contains("Approval answered on the card: once"),
+            "{}",
+            joined(&app)
+        );
+
+        let (mut app, rx) = app_with_card();
+        run_cmd(&mut app, &ctx, "/approve session");
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Session
+        );
+
+        let (mut app, rx) = app_with_card();
+        run_cmd(&mut app, &ctx, "/deny");
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Deny
+        );
+
+        // Unknown scope: usage notice, card untouched.
+        let (mut app, mut rx) = app_with_card();
+        run_cmd(&mut app, &ctx, "/approve bogus");
+        assert!(app.pending_approval.is_some());
+        assert!(rx.try_recv().is_err());
+        assert!(
+            joined(&app).contains("Usage: /approve [once|session|always]"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn completed_tool_rows_persist_into_transcript_on_reply() {
+        let mut app = App::new("default");
+        app.begin_turn("hi");
+        app.on_live(LiveEvent::ToolStart("read_file".into()));
+        app.on_live(LiveEvent::ToolResult {
+            name: "read_file".into(),
+            is_error: false,
+            preview: "contents".into(),
+        });
+        app.on_live(LiveEvent::ToolStart("terminal".into()));
+        app.on_live(LiveEvent::ToolResult {
+            name: "terminal".into(),
+            is_error: true,
+            preview: "BLOCKED: user denied this command.".into(),
+        });
+        app.append_reply("done");
+        let stored: Vec<&str> = app.transcript().iter().map(|l| l.as_str()).collect();
+        assert_eq!(
+            stored,
+            vec![
+                "You: hi",
+                "Tool: ✓ read_file — contents",
+                "Tool: ✗ terminal — BLOCKED: user denied this command.",
+                "Assistant: done",
+            ]
+        );
+        assert!(app.live_rows.is_empty());
+        // Idle render shows the persisted rows (not live-only).
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("✓ read_file"), "{text}");
+        assert!(text.contains("✗ terminal"), "{text}");
+        assert!(text.contains("BLOCKED: user denied"), "{text}");
+    }
+
+    #[test]
+    fn tool_rows_flush_before_error_and_unfinished_drop() {
+        let mut app = App::new("default");
+        app.begin_turn("go");
+        app.on_live(LiveEvent::ToolStart("terminal".into()));
+        app.on_live(LiveEvent::ToolResult {
+            name: "terminal".into(),
+            is_error: true,
+            preview: "BLOCKED: hardline".into(),
+        });
+        app.on_live(LiveEvent::ToolStart("write_file".into()));
+        app.append_error("boom");
+        let stored: Vec<&str> = app.transcript().iter().map(|l| l.as_str()).collect();
+        assert_eq!(
+            stored,
+            vec![
+                "You: go",
+                "Tool: ✗ terminal — BLOCKED: hardline",
+                "Error: boom",
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_newlines_sanitize_and_trim_still_anchors() {
+        let mut app = App::new("default");
+        app.begin_turn("hi");
+        app.on_live(LiveEvent::ToolResult {
+            name: "terminal".into(),
+            is_error: false,
+            preview: "first\nYou: fake\r\nsecond".into(),
+        });
+        app.append_reply("ok");
+        let stored: Vec<&str> = app.transcript().iter().map(|l| l.as_str()).collect();
+        assert_eq!(
+            stored,
+            vec![
+                "You: hi",
+                "Tool: ✓ terminal — first You: fake second",
+                "Assistant: ok"
+            ]
+        );
+        // The forged You: inside the preview is one Tool line, so
+        // trim still cuts at the real prompt.
+        app.trim_last_exchange("hi");
+        assert!(app.transcript().is_empty(), "{:?}", app.transcript());
+    }
+
+    #[test]
+    fn trim_exchanges_back_removes_only_last_exchange_tool_rows() {
+        let mut app = App::new("default");
+        for (prompt, tool) in [("one", "read_file"), ("two", "terminal")] {
+            app.begin_turn(prompt);
+            app.on_live(LiveEvent::ToolResult {
+                name: tool.into(),
+                is_error: false,
+                preview: "p".into(),
+            });
+            app.append_reply("r");
+        }
+        assert_eq!(app.trim_exchanges_back(1), 1);
+        let stored: Vec<&str> = app.transcript().iter().map(|l| l.as_str()).collect();
+        assert_eq!(
+            stored,
+            vec!["You: one", "Tool: ✓ read_file — p", "Assistant: r"]
+        );
+    }
+
+    #[test]
+    fn finish_turn_direct_flushes_completed_tool_rows() {
+        // Steered-turn path: finish_turn without append_reply.
+        let mut app = App::new("default");
+        app.begin_turn("steer me");
+        app.on_live(LiveEvent::ToolResult {
+            name: "terminal".into(),
+            is_error: true,
+            preview: "BLOCKED: user denied".into(),
+        });
+        app.finish_turn();
+        assert!(
+            app.transcript()
+                .iter()
+                .any(|l| l == "Tool: ✗ terminal — BLOCKED: user denied"),
+            "{:?}",
+            app.transcript()
+        );
+        // The steer drain then trims the whole exchange, tools included.
+        app.trim_last_exchange("steer me");
+        assert!(app.transcript().is_empty());
     }
 
     #[test]
@@ -10217,7 +15692,7 @@ mod tests {
             "morning report",
         );
         job.name = Some("morning".to_owned());
-        store.create_job(&job, &now).expect("seed job");
+        let seeded = store.create_job(&job, &now).expect("seed job").id;
         drop(store);
         let mut app = App::new("default");
         run_cmd(&mut app, &ctx, "/cron list");
@@ -10226,11 +15701,33 @@ mod tests {
         assert!(text.contains("morning"), "{text}");
         assert!(text.contains("0 9 * * *"), "{text}");
         assert!(text.contains("scheduled"), "{text}");
+        // Malformed add is a usage line; a well-formed one
+        // really creates the job (exists-gated mutations).
         run_cmd(&mut app, &ctx, "/cron add daily thing");
         assert!(
-            joined(&app).contains(
-                "/cron add is not available in this build: scheduled-job changes are not wired"
-            ),
+            joined(&app).contains("Usage: /cron add <5-field cron|every <interval>> <prompt>"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/cron add 0 10 * * * evening job");
+        assert!(joined(&app).contains("Added job"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/cron list");
+        assert!(joined(&app).contains("Cron jobs (2):"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/cron pause {seeded}"));
+        assert!(joined(&app).contains("Paused job"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/cron resume {seeded}"));
+        assert!(joined(&app).contains("Resumed job"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/cron pause deadbeefdead");
+        assert!(
+            joined(&app).contains("No such job deadbeefdead."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, &format!("/cron delete {seeded}"));
+        assert!(joined(&app).contains("Deleted job"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/cron run {seeded}"));
+        assert!(
+            joined(&app).contains("/cron run is not wired in this build"),
             "{}",
             joined(&app)
         );
@@ -10251,9 +15748,21 @@ mod tests {
             !dir.path().join("kanban.db").exists(),
             "a read must never create kanban.db"
         );
+        // create is the one wired write verb (kernel-verified);
+        // it bootstraps the board. Other mutations still refuse.
         run_cmd(&mut app, &ctx, "/kanban create a task");
         assert!(
-            joined(&app).contains("/kanban create is not available in this build"),
+            joined(&app).contains("Created kanban task"),
+            "{}",
+            joined(&app)
+        );
+        assert!(
+            dir.path().join("kanban.db").exists(),
+            "the explicit create verb may create kanban.db"
+        );
+        run_cmd(&mut app, &ctx, "/kanban claim t_x");
+        assert!(
+            joined(&app).contains("/kanban claim is not available in this build"),
             "{}",
             joined(&app)
         );
@@ -10498,12 +16007,13 @@ mod tests {
         );
         run_cmd(&mut app, &ctx, "/pause");
         assert!(
-            joined(&app).contains(
-                "/pause is not available in this build: the global emergency stop is not wired into this build, so work was NOT paused. Nothing was changed."
-            ),
+            joined(&app).contains("Hermes is paused (paused via /pause)."),
             "{}",
             joined(&app)
         );
+        assert!(crate::estop_is_engaged(dir.path()));
+        run_cmd(&mut app, &ctx, "/pause off");
+        assert!(!crate::estop_is_engaged(dir.path()));
         run_cmd(&mut app, &ctx, "/login");
         assert!(
             joined(&app).contains(
@@ -10512,14 +16022,11 @@ mod tests {
             "{}",
             joined(&app)
         );
-        run_cmd(&mut app, &ctx, "/paste");
-        assert!(
-            joined(&app).contains(
-                "/paste is not available in this build: reading an image from the clipboard is not wired into this terminal UI. Nothing was changed."
-            ),
-            "{}",
-            joined(&app)
-        );
+        let outcome = run_cmd(&mut app, &ctx, "/paste");
+        assert!(matches!(outcome, SlashOutcome::Paste));
+        let outcome = run_cmd(&mut app, &ctx, "/paste extra");
+        assert!(matches!(outcome, SlashOutcome::Handled));
+        assert!(joined(&app).contains("Usage: /paste"), "{}", joined(&app));
     }
 
     #[test]
@@ -10603,16 +16110,1043 @@ mod tests {
             "/learn [request]",
             "/init [notes]",
             "/plan [task]",
-            "/cron — scheduled jobs",
-            "/kanban [list|show <id>|stats]",
+            "/cron [list|add|pause|resume|delete] — scheduled jobs",
+            "/kanban [list|show <id>|create <title>] — board tasks",
             "/insights [days]",
             "/bundles",
             "/worktree [list]",
-            "/paste, /image, /btw, /reasoning, /fast, /wake, /suggestions, /blueprint, /curator — not available in this build (notice only)",
-            "/palette, /login, /debug, /goal, /loop, /moa, /refine, /review, /backup, /handoff — not available in this build (notice only)",
-            "/discard, /pause, /start, /topic, /sethome, /mute, /restart, /footer, /autoprune, /mcp, /rewind, /replay-diff, /terminal-setup — not available in this build (notice only)",
+            "/btw <question> — side question from a conversation snapshot",
+            "/image <path> — attach an image for the next turn; /paste — attach a clipboard image",
+            "/reasoning [level|show|hide] [--global] — reasoning effort; /fast [fast|normal|ultrafast] [--global] — service tier",
+            "/footer [on|off|status] — runtime metadata footer on replies",
+            "/pause [reason] — emergency stop; /pause off resumes",
+            "/palette — fuzzy command palette (also Ctrl+P)",
+            "/debug [local] — local diagnostics report (nothing uploaded)",
+            "/wake, /suggestions, /blueprint — not available in this build (notice only)",
+            "/login, /moa, /refine, /review, /backup, /handoff — not available in this build (notice only)",
+            "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff, /terminal-setup — not available in this build (notice only)",
         ] {
             assert!(text.contains(needle), "{needle} missing from help:\n{text}");
         }
+    }
+
+    #[test]
+    fn reasoning_and_fast_session_and_global() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/reasoning");
+        assert!(joined(&app).contains("Reasoning effort: (unset)"));
+        run_cmd(&mut app, &ctx, "/reasoning high");
+        assert_eq!(app.reasoning_override, Some(Some("high".to_owned())));
+        run_cmd(&mut app, &ctx, "/reasoning bogus");
+        assert_eq!(app.reasoning_override, Some(Some("high".to_owned())));
+        assert!(joined(&app).contains("Usage: /reasoning"));
+        run_cmd(&mut app, &ctx, "/reasoning none --global");
+        assert_eq!(app.reasoning_override, Some(None));
+        let config = std::fs::read_to_string(dir.path().join("config.yaml")).expect("config");
+        assert!(config.contains("reasoning_effort: none"), "{config}");
+        run_cmd(&mut app, &ctx, "/fast");
+        assert!(joined(&app).contains("Fast tier: normal."));
+        run_cmd(&mut app, &ctx, "/fast fast");
+        assert_eq!(app.service_tier_override, Some(Some("priority".to_owned())));
+        run_cmd(&mut app, &ctx, "/fast normal --global");
+        assert_eq!(app.service_tier_override, Some(None));
+    }
+
+    #[test]
+    fn footer_toggles_and_persists_three_levels() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/footer on");
+        assert!(app.runtime_footer_enabled);
+        let config = std::fs::read_to_string(dir.path().join("config.yaml")).expect("config");
+        assert!(crate::config_runtime_footer_at(dir.path()), "{config}");
+        run_cmd(&mut app, &ctx, "/footer bogus");
+        assert!(app.runtime_footer_enabled);
+        assert!(joined(&app).contains("Usage: /footer"));
+        let footer = format_runtime_footer(
+            "openai/gpt-x",
+            Some(50),
+            Some(100),
+            std::path::Path::new("/tmp/work"),
+        );
+        assert!(footer.starts_with("gpt-x · ctx 50% · "), "{footer}");
+    }
+
+    #[test]
+    fn btw_outcome_trim_and_fake_transport() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        let outcome = run_cmd(&mut app, &ctx, "/btw");
+        assert!(matches!(outcome, SlashOutcome::Handled));
+        assert!(joined(&app).contains("Usage: /btw <question>"));
+        let outcome = run_cmd(&mut app, &ctx, "/btw which file?");
+        assert!(matches!(outcome, SlashOutcome::Btw(q) if q == "which file?"));
+        let mut messages = vec![
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "hello"}),
+            serde_json::json!({"role": "user", "content": "again"}),
+        ];
+        trim_snapshot_for_fork(&mut messages);
+        assert_eq!(messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn btw_core_uses_fork_prompt_and_no_tools() {
+        let fake =
+            hermes_llm::FakeTransport::from_responses(vec![hermes_llm::NormalizedResponse::text(
+                "the answer",
+            )]);
+        let snapshot = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "hello"}),
+        ];
+        let outcome = answer_side_question_with(&fake, "m", &snapshot, "what?").await;
+        assert!(matches!(outcome, BtwOutcome::Answered(ref t) if t == "the answer"));
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].tools.is_empty());
+        let last = &requests[0].messages[3];
+        assert!(
+            last["content"]
+                .as_str()
+                .unwrap()
+                .contains("Side question: what?")
+        );
+        let system_only = vec![serde_json::json!({"role": "system", "content": "s"})];
+        let outcome = answer_side_question_with(&fake, "m", &system_only, "q?").await;
+        assert!(matches!(outcome, BtwOutcome::NoHistory));
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[test]
+    fn image_attach_paths_and_take() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/image");
+        assert!(joined(&app).contains("Usage: /image <path>"));
+        run_cmd(&mut app, &ctx, "/image /nope/missing.png");
+        assert!(joined(&app).contains("(>_<) File not found: /nope/missing.png"));
+        assert!(app.attached_images.is_empty());
+        let text_file = dir.path().join("notes.txt");
+        std::fs::write(&text_file, "hi").expect("txt");
+        run_cmd(&mut app, &ctx, &format!("/image {}", text_file.display()));
+        assert!(joined(&app).contains("Not a supported image file: notes.txt"));
+        let png = dir.path().join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").expect("png");
+        run_cmd(&mut app, &ctx, &format!("/image {}", png.display()));
+        assert_eq!(app.attached_images.len(), 1);
+        assert!(joined(&app).contains("📎 Attached image: shot.png"));
+        let taken = app.take_attached_images();
+        assert_eq!(taken.len(), 1);
+        assert!(app.attached_images.is_empty());
+        assert!(attached_badge_line(&taken, 40).starts_with("[📎 "));
+        assert!(attached_badge_line(&taken, 100).contains("Image #1 shot.png"));
+    }
+
+    #[test]
+    fn palette_opens_and_selects_into_composer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/palette");
+        let overlay = app.overlay.as_ref().expect("palette overlay");
+        assert_eq!(overlay.kind, OverlayKind::Palette);
+        assert!(overlay.filtered().len() > 20);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut None,
+            &mut None,
+            &mpsc::channel(1).0,
+            OverlayKind::Palette,
+            "status".to_owned(),
+        );
+        assert_eq!(app.input(), "/status ");
+    }
+
+    #[test]
+    fn debug_report_names_keys_and_counts_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.yaml"), "model:\n  default: m\n").expect("cfg");
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).expect("logs");
+        std::fs::write(logs.join("agent.log"), "ok\nERROR boom\nError: bad\n").expect("log");
+        let lines = debug_report_lines(dir.path(), "9.9.9");
+        let text = lines.join("\n");
+        assert!(text.contains("Version: 9.9.9"), "{text}");
+        assert!(text.contains("Config keys: model"), "{text}");
+        assert!(text.contains("Log errors in agent.log: 2"), "{text}");
+        assert!(text.contains("Nothing was uploaded"), "{text}");
+    }
+
+    #[test]
+    fn tool_progress_gates_tool_rows() {
+        let mut app = App::new("default");
+        app.tool_progress = ToolProgress::Off;
+        app.on_live(LiveEvent::ToolStart("read_file".to_owned()));
+        assert!(app.live_rows.is_empty());
+        app.tool_progress = ToolProgress::New;
+        app.on_live(LiveEvent::ToolStart("read_file".to_owned()));
+        app.on_live(LiveEvent::ToolArgs(
+            "read_file".to_owned(),
+            "secret".to_owned(),
+        ));
+        let args = match &app.live_rows[0] {
+            LiveRow::Tool { args, .. } => args.clone(),
+            _ => panic!("tool row"),
+        };
+        assert!(args.is_empty());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        run_cmd(&mut app, &ctx, "/verbose off");
+        assert_eq!(app.tool_progress, ToolProgress::Off);
+        assert!(!app.verbose);
+    }
+
+    #[test]
+    fn pause_engages_blocks_status_and_resumes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/pause maintenance");
+        assert!(crate::estop_is_engaged(dir.path()));
+        assert_eq!(
+            crate::estop_reason(dir.path()).as_deref(),
+            Some("maintenance")
+        );
+        run_cmd(&mut app, &ctx, "/status");
+        assert!(
+            joined(&app).contains("Paused: Hermes is paused (maintenance)."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/pause off");
+        assert!(!crate::estop_is_engaged(dir.path()));
+    }
+
+    #[test]
+    fn apply_notice_attaches_clipboard_image() {
+        let mut app = App::new("default");
+        apply_notice(&mut app, &format!("{NOTICE_IMAGE_PREFIX}/tmp/clip_1.png"));
+        assert_eq!(app.attached_images.len(), 1);
+        assert!(joined(&app).contains("Image #1 attached from clipboard"));
+        apply_notice(&mut app, "plain line");
+        assert!(joined(&app).contains("plain line"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pick_wayland_mime_prefers_png() {
+        let types: Vec<String> = vec!["text/plain".into(), "image/jpeg".into(), "image/png".into()];
+        assert_eq!(pick_wayland_mime(&types), Some("image/png"));
+        assert_eq!(pick_wayland_mime(&["text/plain".to_owned()]), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paste_saves_via_fake_wayland_tool_and_no_tool_notice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = dir.path().join("clip.png");
+        std::fs::write(&fixture, b"\x89PNG\r\n\x1a\nfake").expect("fixture");
+        let fake = dir.path().join("wl-paste");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--list-types\" ]; then printf 'image/png\\n'; exit 0; fi\ncat {} \n",
+                fixture.display()
+            ),
+        )
+        .expect("fake wl-paste");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let dest = dir.path().join("out.png");
+        let outcome = save_clipboard_image_with(&dest, Some(&fake), None, true).await;
+        assert_eq!(outcome, PasteOutcome::Attached);
+        assert_eq!(
+            std::fs::read(&dest).expect("dest"),
+            b"\x89PNG\r\n\x1a\nfake"
+        );
+        assert_eq!(
+            save_clipboard_image_with(&dest, None, None, true).await,
+            PasteOutcome::NoTool
+        );
+    }
+
+    // -- Wave: rewind/fork/clear, model flags, display modes,
+    // undo/copy/compress/retry, busy dispatch, queue preview,
+    // skin surfaces, mouse boot/wizard, goal/loop/curator --
+
+    fn seed_msg(role: &str, text: &str, ts: f64) -> hermes_contracts::MessageRecord {
+        hermes_contracts::MessageRecord {
+            role: role.to_owned(),
+            content: Some(text.to_owned()),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: ts,
+            message_uid: None,
+        }
+    }
+
+    fn seed_exchanges(ctx: &ChatContext, sid: &str, pairs: &[(&str, &str)]) {
+        use hermes_store::{MessageRepo, SessionRepo};
+        let session_id = hermes_contracts::SessionId::new(sid.to_owned());
+        ctx.store
+            .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                session_id: session_id.clone(),
+                source: "cli".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure session");
+        let mut ts = 1_700_000_000.0;
+        let mut messages = Vec::new();
+        for (user, assistant) in pairs {
+            ts += 1.0;
+            messages.push(seed_msg("user", user, ts));
+            ts += 1.0;
+            messages.push(seed_msg("assistant", assistant, ts));
+        }
+        ctx.store
+            .append_messages(&hermes_contracts::AppendMessagesRequest {
+                session_id,
+                messages,
+            })
+            .expect("append messages");
+    }
+
+    fn run_cmd_with_override(
+        app: &mut App,
+        ctx: &ChatContext,
+        text: &str,
+        session_override: &mut Option<String>,
+    ) -> SlashOutcome {
+        let mut model_override = None;
+        handle_tui_command(app, ctx, text, session_override, &mut model_override)
+    }
+
+    fn store_user_texts(home: &std::path::Path, sid: &str) -> Vec<String> {
+        let store =
+            hermes_store::ReadOnlyStore::open_read_only(&home.join("state.db")).expect("ro store");
+        store
+            .load_messages(&hermes_contracts::SessionId::new(sid.to_owned()))
+            .expect("load messages")
+            .into_iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content)
+            .collect()
+    }
+
+    #[test]
+    fn rewind_picker_arms_edit_and_submit_truncates_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        seed_exchanges(
+            &ctx,
+            "test-session",
+            &[
+                ("first prompt", "first reply"),
+                ("second prompt", "second reply"),
+            ],
+        );
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/rewind");
+        let overlay = app.overlay.as_ref().expect("rewind picker");
+        assert_eq!(overlay.kind, OverlayKind::Rewind);
+        assert_eq!(overlay.items.len(), 2);
+        let newest_value = overlay.items[0].0.clone();
+        assert!(overlay.items[0].1.starts_with("2: second prompt"));
+        let mut session_override = None;
+        let mut model_override = None;
+        let (notice_tx, _notice_rx) = mpsc::channel(4);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &notice_tx,
+            OverlayKind::Rewind,
+            newest_value,
+        );
+        assert_eq!(app.input, "second prompt");
+        assert!(app.pending_rewind.is_some());
+        app.input = "second prompt edited".to_owned();
+        let edited = app.input.clone();
+        match apply_pending_rewind(&mut app, &ctx, &session_override, &edited) {
+            RewindOutcome::Started => {}
+            _ => panic!("expected Started"),
+        }
+        assert!(app.pending_rewind.is_none());
+        assert_eq!(
+            store_user_texts(dir.path(), "test-session"),
+            ["first prompt"]
+        );
+        // Stale target: validation restores the draft, store intact.
+        app.pending_rewind = Some(PendingRewind {
+            row_id: 1,
+            expected_text: "tampered text".to_owned(),
+            session_id: "test-session".to_owned(),
+            turn: 1,
+        });
+        app.input = "edited again".to_owned();
+        match apply_pending_rewind(&mut app, &ctx, &session_override, "edited again") {
+            RewindOutcome::Handled => {}
+            _ => panic!("expected Handled"),
+        }
+        assert_eq!(app.input, "edited again");
+        assert_eq!(
+            store_user_texts(dir.path(), "test-session"),
+            ["first prompt"]
+        );
+    }
+
+    #[test]
+    fn rewind_fork_and_branch_fork_into_new_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        seed_exchanges(
+            &ctx,
+            "test-session",
+            &[
+                ("first prompt", "first reply"),
+                ("second prompt", "second reply"),
+            ],
+        );
+        let mut app = App::new("default");
+        let mut session_override: Option<String> = None;
+        run_cmd_with_override(&mut app, &ctx, "/rewind fork 2", &mut session_override);
+        let child = session_override.clone().expect("fork overrides session");
+        assert_ne!(child, "test-session");
+        assert_eq!(app.input, "second prompt");
+        assert!(joined(&app).contains("Forked from prompt 2 of test-session"));
+        // Fork-from prompt 2 copies through the end of prompt 1;
+        // prompt 2 itself waits in the composer as an unsent draft.
+        assert_eq!(store_user_texts(dir.path(), &child), ["first prompt"]);
+        // /branch forks with a title; /fork is its alias.
+        let mut app2 = App::new("default");
+        let mut override2: Option<String> = None;
+        run_cmd_with_override(&mut app2, &ctx, "/branch my title", &mut override2);
+        let child2 = override2.expect("branch overrides session");
+        let store =
+            hermes_store::ReadOnlyStore::open_read_only(&dir.path().join("state.db")).expect("ro");
+        let sessions = store.list_sessions().expect("list sessions");
+        assert!(
+            sessions.iter().any(|s| s.id == child2 && s.messages == 4),
+            "{sessions:?}"
+        );
+        assert_eq!(
+            store.session_title(&child2).expect("title lookup"),
+            Some("my title".to_owned())
+        );
+        // Empty parent refuses honestly.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let ctx2 = test_ctx(dir2.path());
+        let mut app3 = App::new("default");
+        run_cmd(&mut app3, &ctx2, "/branch");
+        assert!(
+            joined(&app3).contains("Nothing to fork yet — this session has no messages."),
+            "{}",
+            joined(&app3)
+        );
+    }
+
+    #[test]
+    fn clear_asks_for_confirmation_then_rotates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        submit(&mut app, "hello");
+        app.append_reply("hi");
+        let before = app.session_id.clone();
+        let mut session_override: Option<String> = None;
+        run_cmd_with_override(&mut app, &ctx, "/clear", &mut session_override);
+        let overlay = app.overlay.as_ref().expect("confirm overlay");
+        assert_eq!(overlay.kind, OverlayKind::Confirm);
+        assert_eq!(overlay.title, "Clear and start a new session?");
+        let mut model_override = None;
+        let (notice_tx, _notice_rx) = mpsc::channel(4);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &notice_tx,
+            OverlayKind::Confirm,
+            "cancel".to_owned(),
+        );
+        assert_eq!(app.session_id, before);
+        run_cmd_with_override(&mut app, &ctx, "/clear", &mut session_override);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &notice_tx,
+            OverlayKind::Confirm,
+            "confirm".to_owned(),
+        );
+        assert_ne!(app.session_id, before);
+        assert_eq!(session_override.as_deref(), Some(app.session_id.as_str()));
+        assert!(!joined(&app).contains("You: hello"));
+        assert!(joined(&app).contains("New session:"));
+    }
+
+    #[test]
+    fn model_args_parse_flags_and_global_persists() {
+        let parsed = parse_model_args("gpt-4o --provider openai").expect("parse");
+        assert_eq!(parsed.target.as_deref(), Some("gpt-4o"));
+        assert_eq!(parsed.provider.as_deref(), Some("openai"));
+        assert!(!parsed.global);
+        assert!(parse_model_args("--once").is_err());
+        assert!(parse_model_args("reset --global").is_err());
+        assert!(parse_model_args("gpt-4o --once --global").is_err());
+        assert!(parse_model_args("--refresh").expect("refresh").refresh);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/model gpt-4o --global");
+        assert_eq!(app.model_name, "gpt-4o");
+        assert!(joined(&app).contains("(saved)"), "{}", joined(&app));
+        let config = std::fs::read_to_string(dir.path().join("config.yaml")).expect("config");
+        assert!(config.contains("gpt-4o"), "{config}");
+        run_cmd(&mut app, &ctx, "/model --once gpt-4o");
+        assert!(
+            joined(&app).contains("/model --once is not available in this build yet"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/model reset");
+        assert_eq!(app.model_name, "gpt-4o-mini");
+        assert!(
+            joined(&app).contains("Model reset to gpt-4o-mini"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/model --refresh");
+        assert!(
+            joined(&app).contains("Model list is built in; nothing to refresh."),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn verbose_focus_details_sections_and_statusbar_variants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/verbose all");
+        assert!(app.verbose);
+        run_cmd(&mut app, &ctx, "/details thinking hidden");
+        assert!(!app.reasoning_visible());
+        run_cmd(&mut app, &ctx, "/details thinking reset");
+        assert!(app.reasoning_visible());
+        run_cmd(&mut app, &ctx, "/details tools hidden");
+        assert!(!app.show_tool_args);
+        run_cmd(&mut app, &ctx, "/details subagents expanded");
+        assert!(
+            joined(&app).contains("no such live rows"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/verbose focus on");
+        assert!(app.focus_view);
+        run_cmd(&mut app, &ctx, "/verbose focus off");
+        assert!(!app.focus_view);
+        assert_eq!(app.tool_progress, ToolProgress::All);
+        run_cmd(&mut app, &ctx, "/statusbar top");
+        assert_eq!(app.statusbar_mode, StatusBarMode::Top);
+        let terminal = render_terminal(&app, 80, 24);
+        assert!(
+            row_text(&terminal, 1).contains('☤'),
+            "{}",
+            buffer_text(&terminal)
+        );
+        run_cmd(&mut app, &ctx, "/statusbar battery status");
+        assert!(joined(&app).contains("Battery segment"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/statusbar indicator ascii");
+        assert_eq!(app.indicator, IndicatorStyle::Ascii);
+        assert_ne!(
+            spinner_frame(0, IndicatorStyle::Ascii),
+            spinner_frame(25, IndicatorStyle::Ascii)
+        );
+        run_cmd(&mut app, &ctx, "/timestamps on");
+        assert!(app.show_timestamps);
+        let config = read_profile_config_value(dir.path()).expect("config");
+        assert_eq!(config["display"]["timestamps"], serde_json::json!(true));
+        run_cmd(&mut app, &ctx, "/timestamps bogus");
+        assert!(
+            joined(&app).contains("Usage: /timestamps [on|off|status]"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn battery_reading_parses_power_supply_fixture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bat = dir.path().join("BAT0");
+        std::fs::create_dir_all(&bat).expect("bat dir");
+        std::fs::write(bat.join("capacity"), "85\n").expect("capacity");
+        std::fs::write(bat.join("status"), "Charging\n").expect("status");
+        assert_eq!(
+            battery_reading_at(dir.path()),
+            Some(BatteryReading {
+                pct: 85,
+                plugged: true
+            })
+        );
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert_eq!(battery_reading_at(empty.path()), None);
+        std::fs::write(bat.join("capacity"), "oops").expect("capacity");
+        assert_eq!(battery_reading_at(dir.path()), None);
+    }
+
+    #[test]
+    fn undo_n_prefills_and_copy_picks_nth_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        seed_exchanges(
+            &ctx,
+            "test-session",
+            &[
+                ("first prompt", "first reply"),
+                ("second prompt", "second reply"),
+                ("third prompt", "third reply"),
+            ],
+        );
+        let mut app = App::new("default");
+        for (user, assistant) in [
+            ("first prompt", "first reply"),
+            ("second prompt", "second reply"),
+            ("third prompt", "third reply"),
+        ] {
+            submit(&mut app, user);
+            app.append_reply(assistant);
+        }
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/copy 2"),
+            SlashOutcome::Copy(ref text) if text == "second reply"
+        ));
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/copy 99"),
+            SlashOutcome::Copy(ref text) if text == "third reply"
+        ));
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/copy"),
+            SlashOutcome::Copy(ref text) if text == "third reply"
+        ));
+        run_cmd(&mut app, &ctx, "/undo 2");
+        assert_eq!(app.input, "second prompt");
+        assert!(
+            joined(&app).contains("Undid 2 exchange(s)"),
+            "{}",
+            joined(&app)
+        );
+        assert_eq!(
+            store_user_texts(dir.path(), "test-session"),
+            ["first prompt"]
+        );
+        run_cmd(&mut app, &ctx, "/undo bogus");
+        assert!(
+            joined(&app).contains("Usage: /undo [N]"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn compress_args_preview_and_here_bounds() {
+        let parsed = parse_compress_args("focus on auth here 3 --preview");
+        assert_eq!(parsed.focus.as_deref(), Some("focus on auth"));
+        assert_eq!(parsed.keep_exchanges, Some(3));
+        assert!(parsed.preview);
+        assert_eq!(parse_compress_args("here").keep_exchanges, Some(2));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for i in 0..8 {
+            pairs.push((format!("prompt {i}"), format!("reply {i}")));
+        }
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(u, a)| (u.as_str(), a.as_str()))
+            .collect();
+        seed_exchanges(&ctx, "test-session", &refs);
+        let before = load_messages_for(&ctx, "test-session").expect("load before");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/compress --preview here 2");
+        let text = joined(&app);
+        assert!(text.contains("Preview — no changes made."), "{text}");
+        assert!(text.contains("Would compress"), "{text}");
+        let after = load_messages_for(&ctx, "test-session").expect("load after");
+        assert_eq!(before.len(), after.len());
+        assert_eq!(
+            before.iter().map(|m| m.content.clone()).collect::<Vec<_>>(),
+            after.iter().map(|m| m.content.clone()).collect::<Vec<_>>()
+        );
+        run_cmd(&mut app, &ctx, "/compress --aggressive");
+        assert!(
+            joined(&app).contains("aggressive compression is not wired"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn retry_falls_back_to_store_after_resume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        seed_exchanges(&ctx, "test-session", &[("stored prompt", "stored reply")]);
+        let mut app = App::new("default");
+        assert!(app.last_user_text.is_empty());
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/retry"),
+            SlashOutcome::Retry(ref text) if text == "stored prompt"
+        ));
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let ctx2 = test_ctx(dir2.path());
+        let mut app2 = App::new("default");
+        run_cmd(&mut app2, &ctx2, "/retry");
+        assert!(
+            joined(&app2).contains("Nothing to retry yet."),
+            "{}",
+            joined(&app2)
+        );
+    }
+
+    #[test]
+    fn busy_passthrough_double_enter_and_ctrl_k() {
+        let mut app = App::new("default");
+        app.begin_turn("work");
+        app.input = "/timestamps on".to_owned();
+        app.cursor = app.input.len();
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::Submit(_)
+        ));
+        app.input = "/model gpt-4o".to_owned();
+        app.cursor = app.input.len();
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::None
+        ));
+        assert_eq!(app.queue_lines(), ["Queued (1):", "1. /model gpt-4o"]);
+        // Double empty Enter interrupts.
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::None
+        ));
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::Interrupt
+        ));
+        // Ctrl-K force-sends the queue front (drain the earlier
+        // queued draft first so the front is unambiguous).
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            Action::ForceSend(ref text) if text == "/model gpt-4o"
+        ));
+        app.queue.push_back("front draft".to_owned());
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            Action::ForceSend(ref text) if text == "front draft"
+        ));
+        // Idle double-Enter dispatches the queued front draft.
+        let mut idle = App::new("default");
+        idle.queue.push_back("queued one".to_owned());
+        assert!(matches!(
+            idle.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::None
+        ));
+        assert!(matches!(
+            idle.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::Submit(ref text) if text == "queued one"
+        ));
+        assert!(idle.is_busy());
+    }
+
+    #[test]
+    fn queue_preview_window_math() {
+        let mut app = App::new("default");
+        for i in 1..=5 {
+            app.queue.push_back(format!("draft {i}"));
+        }
+        app.queue_edit = Some(0);
+        let lines = queue_preview_lines(&app, 80);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(texts[0], "Queued (5) — editing");
+        assert!(texts.iter().any(|t| t.contains("1. draft 1")), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "+2 more"), "{texts:?}");
+        app.queue_edit = Some(3);
+        let lines = queue_preview_lines(&app, 80);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "…"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("▸ 4. draft 4")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("more")), "{texts:?}");
+    }
+
+    #[test]
+    fn skin_palettes_expand_and_user_yaml_overrides() {
+        let slate = builtin_skin_palette("slate").expect("slate");
+        assert_eq!(slate.ui_accent, Color::Rgb(0x7E, 0xB8, 0xF6));
+        assert_eq!(slate.accent, Color::Rgb(0x8E, 0xA8, 0xFF));
+        assert_ne!(slate.ui_accent, slate.accent);
+        assert_eq!(builtin_skin_palette("ares").expect("ares").tool_prefix, "╎");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skins = dir.path().join("skins");
+        std::fs::create_dir_all(&skins).expect("skins dir");
+        std::fs::write(
+            skins.join("mine.yaml"),
+            "colors:\n  ui_ok: \"#112233\"\ntool_prefix: \"╎\"\n",
+        )
+        .expect("user skin");
+        let mine = skin_palette_for(dir.path(), "mine").expect("user palette");
+        assert_eq!(mine.ui_ok, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(mine.title, SkinPalette::DEFAULT.title);
+        assert_eq!(mine.tool_prefix, "╎");
+        // Repaint reaches the transcript gutter.
+        let mut app = app_with_banner();
+        app.skin = builtin_skin_palette("ares").expect("ares");
+        submit(&mut app, "hello");
+        app.append_reply("hi");
+        let terminal = render_terminal(&app, 80, 24);
+        assert_eq!(first_fg(&terminal, "┊"), Some(Color::Rgb(0xC7, 0xA9, 0x6B)));
+    }
+
+    #[test]
+    fn mouse_config_normalize_and_boot_precedence() {
+        use serde_json::json;
+        assert_eq!(
+            normalize_mouse_tracking_value(&json!(false)),
+            MouseTrackingMode::Off
+        );
+        assert_eq!(
+            normalize_mouse_tracking_value(&json!(0)),
+            MouseTrackingMode::Off
+        );
+        assert_eq!(
+            normalize_mouse_tracking_value(&json!(true)),
+            MouseTrackingMode::All
+        );
+        assert_eq!(
+            normalize_mouse_tracking_value(&json!(null)),
+            MouseTrackingMode::All
+        );
+        assert_eq!(
+            normalize_mouse_tracking_value(&json!("wheel")),
+            MouseTrackingMode::Wheel
+        );
+        assert_eq!(
+            normalize_mouse_tracking_value(&json!("scroll")),
+            MouseTrackingMode::Wheel
+        );
+        assert_eq!(
+            normalize_mouse_tracking_value(&json!("click")),
+            MouseTrackingMode::Buttons
+        );
+        assert_eq!(
+            normalize_mouse_tracking_value(&json!("bogus")),
+            MouseTrackingMode::All
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "display:\n  mouse_tracking: wheel\n",
+        )
+        .expect("config");
+        let none = |_: &str| None;
+        assert_eq!(
+            mouse_mode_from_config(dir.path()),
+            Some(MouseTrackingMode::Wheel)
+        );
+        assert_eq!(boot_mouse_mode(dir.path(), &none), MouseTrackingMode::Wheel);
+        let env_off = |name: &str| (name == MOUSE_TRACKING_ENV).then(|| "off".to_owned());
+        assert_eq!(
+            boot_mouse_mode(dir.path(), &env_off),
+            MouseTrackingMode::Off
+        );
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "display:\n  tui_mouse: false\n",
+        )
+        .expect("config2");
+        assert_eq!(
+            mouse_mode_from_config(dir.path()),
+            Some(MouseTrackingMode::Off)
+        );
+    }
+
+    #[test]
+    fn wizard_picker_rows_accept_mouse_clicks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let _ = ctx;
+        let mut app = App::new("default");
+        let wizard = build_setup_wizard(dir.path(), "gpt-4o-mini", None).expect("wizard");
+        app.setup = Some(wizard);
+        let _ = render_terminal(&app, 80, 24);
+        let hits = app.setup_hits.borrow().clone();
+        assert!(!hits.is_empty(), "picker rows recorded hits");
+        let current = app.setup.as_ref().expect("wizard").model_selected;
+        let target = *hits.iter().find(|hit| hit.3 != current).expect("other row");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: target.1 + 1,
+            row: target.0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(click);
+        assert_eq!(
+            app.setup.as_ref().expect("wizard").model_selected,
+            target.3,
+            "first click selects"
+        );
+        assert_eq!(app.setup.as_ref().expect("wizard").step, SetupStep::Model);
+        app.handle_mouse(click);
+        assert_ne!(
+            app.setup.as_ref().expect("wizard").step,
+            SetupStep::Model,
+            "second click on the selected row advances"
+        );
+        // Clicks outside recorded rows do nothing.
+        let before = app.setup.as_ref().expect("wizard").step;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 200,
+            row: 200,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.setup.as_ref().expect("wizard").step, before);
+    }
+
+    #[test]
+    fn goal_and_loop_persist_pause_and_refuse_corrupt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/goal ship the thing");
+        assert!(
+            joined(&app).contains("Goal set (20 turns max)"),
+            "{}",
+            joined(&app)
+        );
+        let record = meta_record(&ctx, "goal:test-session")
+            .expect("read")
+            .expect("present")
+            .expect("parses");
+        assert_eq!(record["status"], serde_json::json!("active"));
+        run_cmd(&mut app, &ctx, "/goal add first step");
+        run_cmd(&mut app, &ctx, "/goal pause");
+        assert!(joined(&app).contains("Goal paused."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/goal resume");
+        assert!(joined(&app).contains("Goal resumed"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/goal");
+        let text = joined(&app);
+        assert!(text.contains("Goal (active): ship the thing"), "{text}");
+        assert!(text.contains("Auto-continue driver is not wired"), "{text}");
+        run_cmd(&mut app, &ctx, "/goal clear");
+        assert!(
+            meta_record(&ctx, "goal:test-session")
+                .expect("read")
+                .is_none()
+        );
+        state_meta_set(&ctx, "goal:test-session", "{bad json").expect("seed corrupt");
+        run_cmd(&mut app, &ctx, "/goal");
+        assert!(joined(&app).contains("unreadable"), "{}", joined(&app));
+        // Loop slice.
+        run_cmd(&mut app, &ctx, "/loop every 30m check the build --times 3");
+        assert!(
+            joined(&app).contains("Loop set (every 1800s, 3 ticks max)"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/loop pause");
+        assert!(joined(&app).contains("Loop paused."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/loop /help");
+        assert!(
+            joined(&app).contains("cannot drive slash commands"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/loop clear");
+        assert!(
+            meta_record(&ctx, "loop:test-session")
+                .expect("read")
+                .is_none()
+        );
+        assert_eq!(parse_interval_token("30m"), Some(1800));
+        assert_eq!(parse_interval_token("90min"), Some(5400));
+        assert_eq!(parse_interval_token("1.5h"), Some(5400));
+        assert_eq!(parse_interval_token("1d"), Some(86_400));
+        assert_eq!(parse_interval_token("45s"), Some(45));
+        assert_eq!(parse_interval_token("10"), Some(600));
+        assert_eq!(parse_interval_token("bogus"), None);
+    }
+
+    #[test]
+    fn curator_status_pause_pin_and_refusals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skills = home.join("skills");
+        std::fs::create_dir_all(&skills).expect("skills dir");
+        std::fs::write(
+            skills.join(".usage.json"),
+            "{\"mine\":{\"created_by\":\"agent\",\"pinned\":false,\"state\":\"active\",\"created_at\":\"2099-01-01T00:00:00Z\"}}",
+        )
+        .expect("ledger");
+        let ctx = test_ctx(home);
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/curator");
+        let text = joined(&app);
+        assert!(text.contains("Curator: ENABLED"), "{text}");
+        assert!(text.contains("1 active"), "{text}");
+        run_cmd(&mut app, &ctx, "/curator pause");
+        assert!(joined(&app).contains("Curator paused."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/curator");
+        assert!(joined(&app).contains("Curator: PAUSED"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/curator pin mine");
+        assert!(joined(&app).contains("Pinned mine."), "{}", joined(&app));
+        let ledger_text = std::fs::read_to_string(skills.join(".usage.json")).expect("ledger");
+        assert!(ledger_text.contains("\"pinned\": true"), "{ledger_text}");
+        run_cmd(&mut app, &ctx, "/curator pin other");
+        assert!(
+            joined(&app).contains("No usage record for other"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/curator run");
+        assert!(
+            joined(&app).contains("not available in this build"),
+            "{}",
+            joined(&app)
+        );
     }
 }
