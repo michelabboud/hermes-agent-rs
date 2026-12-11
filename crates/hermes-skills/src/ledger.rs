@@ -45,6 +45,11 @@ pub struct UsageRecord {
     pub state: String,
     #[serde(default)]
     pub pinned: bool,
+    /// User-declared lock (`hermes curator lock` upstream): autonomous
+    /// passes must not change this skill. Additive JSON field; old
+    /// ledgers without it read as unlocked.
+    #[serde(default)]
+    pub locked: bool,
     #[serde(default)]
     pub archived_at: Option<String>,
     #[serde(default)]
@@ -70,6 +75,7 @@ impl UsageRecord {
             created_at: Some(now_iso),
             state: default_state(),
             pinned: false,
+            locked: false,
             archived_at: None,
             first_seen_at: None,
         }
@@ -78,6 +84,27 @@ impl UsageRecord {
     /// Total use+view+patch events.
     pub fn activity_count(&self) -> u64 {
         self.use_count + self.view_count + self.patch_count
+    }
+
+    /// Newest use/view/patch timestamp (upstream
+    /// `latest_activity_at`); `created_at` excluded so never-active
+    /// skills stay distinguishable. Compared by parsed epoch when
+    /// parseable, else lexicographically.
+    pub fn last_activity_at(&self) -> Option<String> {
+        let stamps = [
+            self.last_used_at.as_deref(),
+            self.last_viewed_at.as_deref(),
+            self.last_patched_at.as_deref(),
+        ]
+        .into_iter()
+        .flatten();
+        stamps
+            .max_by(|a, b| {
+                crate::curator::parse_iso_epoch(a)
+                    .cmp(&crate::curator::parse_iso_epoch(b))
+                    .then_with(|| a.cmp(b))
+            })
+            .map(str::to_owned)
     }
 }
 
@@ -90,7 +117,7 @@ pub fn now_iso() -> String {
     format_iso(secs)
 }
 
-fn format_iso(secs: i64) -> String {
+pub(crate) fn format_iso(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     // Civil-from-days (Howard Hinnant's algorithm).
@@ -241,6 +268,110 @@ impl UsageLedger {
         rec.created_by = created_by.map(str::to_string);
         rec.created_at = Some(now);
         self.save()
+    }
+
+    /// Set lifecycle state (`active`/`stale`/`archived`, upstream
+    /// `set_state` minus lifecycle-hook emission — no hook bus in
+    /// this crate). Curation-gated: only agent-created records are
+    /// mutable here; returns whether the write landed. `archived_at`
+    /// is stamped exactly when transitioning to `archived` and
+    /// cleared on `active`; `stale` leaves it untouched.
+    pub fn set_state(
+        &mut self,
+        name: &str,
+        state: &str,
+        now_iso: &str,
+    ) -> Result<bool, SkillsError> {
+        if !matches!(state, "active" | "stale" | "archived") {
+            return Ok(false);
+        }
+        let Some(rec) = self.records.get_mut(name) else {
+            return Ok(false);
+        };
+        if rec.created_by.as_deref() != Some("agent") {
+            return Ok(false);
+        }
+        if rec.state != state {
+            rec.state = state.to_owned();
+            if state != "stale" {
+                rec.archived_at = if state == "archived" {
+                    Some(now_iso.to_owned())
+                } else {
+                    None
+                };
+            }
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Set the pinned flag (upstream `set_pinned`, curation-gated to
+    /// agent-created records). Returns whether the write landed.
+    pub fn set_pinned(&mut self, name: &str, pinned: bool) -> Result<bool, SkillsError> {
+        let Some(rec) = self.records.get_mut(name) else {
+            return Ok(false);
+        };
+        if rec.created_by.as_deref() != Some("agent") {
+            return Ok(false);
+        }
+        rec.pinned = pinned;
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Set the locked flag (upstream `set_locked`; NOT curation-gated
+    /// — any skill may be locked). Creates a baseline record when
+    /// absent (upstream `_mutate` setdefault parity). Returns whether
+    /// the write landed.
+    pub fn set_locked(&mut self, name: &str, locked: bool) -> Result<bool, SkillsError> {
+        let rec = self.entry_mut(name);
+        rec.locked = locked;
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Insert a baseline record anchored now, only when absent
+    /// (upstream `seed_record_if_missing`). Returns whether inserted.
+    pub fn seed_record_if_missing(
+        &mut self,
+        name: &str,
+        now_iso: &str,
+    ) -> Result<bool, SkillsError> {
+        if name.is_empty() || self.records.contains_key(name) {
+            return Ok(false);
+        }
+        let mut rec = UsageRecord::new(now_iso.to_owned());
+        rec.first_seen_at = Some(now_iso.to_owned());
+        self.records.insert(name.to_owned(), rec);
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Start a skill's inactivity clock now, once (upstream
+    /// `reanchor_clock`): `created_at` and `first_seen_at` become
+    /// `now_iso`, and a `stale` record reactivates. Absent records
+    /// are not created. Returns whether the write landed.
+    pub fn reanchor_clock(&mut self, name: &str, now_iso: &str) -> Result<bool, SkillsError> {
+        let Some(rec) = self.records.get_mut(name) else {
+            return Ok(false);
+        };
+        rec.created_at = Some(now_iso.to_owned());
+        rec.first_seen_at = Some(now_iso.to_owned());
+        if rec.state == "stale" {
+            rec.state = "active".to_owned();
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Names carrying `locked: true`, sorted (upstream
+    /// `locked_skill_names`).
+    pub fn locked_skill_names(&self) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|(_, rec)| rec.locked)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Persist the whole map atomically (pretty JSON, sorted keys).

@@ -371,6 +371,7 @@ fn sample_request() -> ApprovalRequest {
         command: "rm -rf build/".to_owned(),
         risk: RiskClass::Dangerous,
         reasons: vec!["recursive delete".to_owned()],
+        smart_denied: false,
     }
 }
 
@@ -386,17 +387,17 @@ async fn ask_choice_default_mapping_from_ask() {
         StaticPrompt(ApprovalDecision::Deny)
             .ask_choice(&sample_request())
             .await,
-        ApprovalChoice::Deny
+        ApprovalChoice::Deny(None)
     );
     assert_eq!(
         StaticPrompt(ApprovalDecision::Ask)
             .ask_choice(&sample_request())
             .await,
-        ApprovalChoice::Deny
+        ApprovalChoice::Deny(None)
     );
     assert_eq!(
         DenyPrompt.ask_choice(&sample_request()).await,
-        ApprovalChoice::Deny
+        ApprovalChoice::Deny(None)
     );
 }
 
@@ -413,7 +414,7 @@ impl ApprovalPrompt for CountingChoicePrompt {
 
     async fn ask_choice(&self, _request: &ApprovalRequest) -> ApprovalChoice {
         *self.calls.lock().unwrap() += 1;
-        self.choice
+        self.choice.clone()
     }
 }
 
@@ -436,7 +437,7 @@ async fn gate_choice_prompts_only_on_ask_and_never_on_hardline() {
     assert_eq!(*prompt.calls.lock().unwrap(), 1);
     assert_eq!(
         run_approval_gate_choice(&prompt, "rm -rf /", &policy).await,
-        ApprovalChoice::Deny
+        ApprovalChoice::Deny(None)
     );
     assert_eq!(*prompt.calls.lock().unwrap(), 1);
     assert_eq!(
@@ -453,7 +454,7 @@ async fn gate_choice_allowlist_hit_never_prompts() {
     };
     let prompt = CountingChoicePrompt {
         calls: std::sync::Mutex::new(0),
-        choice: ApprovalChoice::Deny,
+        choice: ApprovalChoice::Deny(None),
     };
     assert_eq!(
         run_approval_gate_choice(&prompt, "rm -rf build/", &policy).await,

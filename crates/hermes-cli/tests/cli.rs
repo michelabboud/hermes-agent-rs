@@ -148,18 +148,193 @@ fn message_alias_and_top_level_oneshot_both_require_a_key() {
 }
 
 #[test]
-fn stub_subcommands_exit_failure_and_help_exits_zero() {
+fn cron_create_list_pause_resume_delete_roundtrip() {
     let home = tempfile::tempdir().unwrap();
-    for name in ["cron", "model", "setup"] {
-        let out = run(home.path(), &[name]);
-        // Unimplemented subcommands fail loudly (nonzero), never a
-        // success-looking stub; --help still exits zero below.
-        assert!(!out.status.success(), "{name} must exit nonzero");
+    let out = run(
+        home.path(),
+        &["cron", "create", "every", "30m", "nightly", "summary"],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Added job"), "got: {text}");
+    assert!(text.contains("every 30m"), "got: {text}");
+    assert!(text.contains("Next:"), "got: {text}");
+    assert!(home.path().join("cron.db").is_file());
+
+    let out = run(home.path(), &["cron", "list"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Cron jobs (1):"), "got: {text}");
+    assert!(text.contains("every 30m"), "got: {text}");
+    let id12 = text
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split_whitespace().next())
+        .expect("job line")
+        .to_owned();
+
+    let out = run(home.path(), &["cron", "pause", &id12]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("Paused job"), "got: {}", stdout(&out));
+
+    let out = run(home.path(), &["cron", "resume", &id12]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Resumed job"),
+        "got: {}",
+        stdout(&out)
+    );
+
+    let out = run(home.path(), &["cron", "delete", &id12]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Deleted job"),
+        "got: {}",
+        stdout(&out)
+    );
+
+    let out = run(home.path(), &["cron"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("No scheduled jobs."),
+        "got: {}",
+        stdout(&out)
+    );
+
+    // Alias + bare-duration grammar share the same store.
+    let out = run(home.path(), &["cron", "add", "45m", "quick", "check"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("every 45m"), "got: {}", stdout(&out));
+}
+
+#[test]
+fn cron_unavailable_verbs_and_missing_arguments_fail_honestly() {
+    let home = tempfile::tempdir().unwrap();
+    for verb in ["run", "edit"] {
+        let out = run(home.path(), &["cron", verb, "abc123"]);
+        assert!(!out.status.success(), "{verb} must exit nonzero");
         assert!(
-            stdout(&out).contains("not implemented yet"),
-            "{name} got: {}",
+            stderr(&out).contains(&format!("hermes cron {verb}: not available in this build")),
+            "{verb} got: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("Nothing was changed."),
+            "got: {}",
+            stderr(&out)
+        );
+    }
+    // Missing id is a clap usage error (exit 2), like upstream.
+    let out = run(home.path(), &["cron", "pause"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    // A schedule with no prompt refuses and writes nothing.
+    let out = run(home.path(), &["cron", "create", "0", "9", "*", "*", "*"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Usage:") || stderr(&out).contains("Cannot"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(!home.path().join("cron.db").exists());
+}
+
+#[test]
+fn cron_list_on_missing_store_creates_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [&["cron"][..], &["cron", "list"][..]] {
+        let out = run(home.path(), args);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("No scheduled jobs."),
+            "got: {}",
             stdout(&out)
         );
+    }
+    assert!(!home.path().join("cron.db").exists());
+}
+
+#[test]
+fn model_show_set_refresh_and_empty_name() {
+    let home = tempfile::tempdir().unwrap();
+    // Bare model is read-only and lists the built-in catalog.
+    let out = run(home.path(), &["model"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Current model:"), "got: {text}");
+    assert!(text.contains("Known models:"), "got: {text}");
+    assert!(!home.path().join("config.yaml").exists());
+    // A named model saves the profile default.
+    let out = run(home.path(), &["model", "gpt-4o", "--provider", "openai"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Model switched to openai/gpt-4o (saved)."),
+        "got: {}",
+        stdout(&out)
+    );
+    let config = std::fs::read_to_string(home.path().join("config.yaml")).unwrap();
+    assert!(config.contains("gpt-4o"), "got: {config}");
+    let out = run(home.path(), &["model"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Current model: gpt-4o"),
+        "got: {}",
+        stdout(&out)
+    );
+    // Refresh-only is a no-op success with the honest line.
+    let out = run(home.path(), &["model", "--refresh"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Model list is built in; nothing to refresh."),
+        "got: {}",
+        stdout(&out)
+    );
+    // Whitespace-only name is a usage error (exit 2).
+    let out = run(home.path(), &["model", " "]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn setup_summary_model_write_and_unavailable_sections() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.yaml"), "custom_key: keepme\n").unwrap();
+    // Bare setup prints the summary and creates nothing.
+    let out = run(home.path(), &["setup"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("model:"), "got: {text}");
+    assert!(text.contains("terminal:"), "got: {text}");
+    assert!(text.contains("agent.max_turns:"), "got: {text}");
+    assert!(!home.path().join("state.db").exists());
+    // `setup model` applies through the wizard transaction and
+    // preserves unrelated config keys.
+    let out = run(home.path(), &["setup", "model", "gpt-4o"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Setup saved."),
+        "got: {}",
+        stdout(&out)
+    );
+    let config = std::fs::read_to_string(home.path().join("config.yaml")).unwrap();
+    assert!(config.contains("gpt-4o"), "got: {config}");
+    assert!(config.contains("keepme"), "got: {config}");
+    // Missing MODEL is a usage error; other sections say so.
+    let out = run(home.path(), &["setup", "model"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    let out = run(home.path(), &["setup", "tts"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("hermes setup tts: not available in this build"),
+        "got: {}",
+        stderr(&out)
+    );
+    let out = run(home.path(), &["setup", "bogus"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn cron_model_setup_help_exits_zero() {
+    let home = tempfile::tempdir().unwrap();
+    for name in ["cron", "model", "setup"] {
         let out = run(home.path(), &[name, "--help"]);
         assert!(
             out.status.success(),

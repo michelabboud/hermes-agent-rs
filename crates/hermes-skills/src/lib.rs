@@ -26,6 +26,7 @@
 //! [`DiscoveryReport::skipped`] only when no name can be resolved at all.
 
 pub mod bundles;
+pub mod curator;
 pub mod discovery;
 pub mod ledger;
 pub mod manifest;
@@ -36,6 +37,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use bundles::{Bundle, BundleLoad, load_bundle_file, load_bundles, resolve_bundle};
+pub use curator::{
+    TransitionCounts, TransitionOutcome, apply_automatic_transitions, archive_skill_dir,
+};
 pub use discovery::{
     DiscoveryReport, RootTier, SkillEntry, SkillRoot, discover_skills, parse_frontmatter,
     parse_skill_file, slugify,

@@ -30,4 +30,26 @@ pub enum CronError {
     /// The record's current state forbids the requested transition.
     #[error("invalid state for {0}: {1}")]
     InvalidState(String, String),
+    /// The owned suggestions file exists but does not parse. Surfaced as
+    /// an error (never silently emptied/overwritten) so damage stays
+    /// visible and the bytes on disk are preserved — deliberate
+    /// deviation from upstream Python's warn-and-start-empty.
+    #[error("corrupt suggestions file at {path}: {detail}")]
+    CorruptSuggestions {
+        path: std::path::PathBuf,
+        detail: String,
+    },
+    /// A suggestion spec/record is invalid (bad source, missing title,
+    /// skills-bearing spec this build cannot schedule, ...).
+    #[error("invalid suggestion: {0}")]
+    InvalidSuggestion(String),
+    /// Accept created the cron job, but marking the suggestion accepted
+    /// afterwards failed to save; the message is user-facing and names
+    /// the created job so the user can dismiss the stale suggestion
+    /// instead of double-scheduling.
+    #[error("{0}")]
+    AcceptMarkFailed(String),
+    /// Blueprint slot values failed validation (`fill_blueprint`).
+    #[error("invalid blueprint values: {0}")]
+    BlueprintFill(String),
 }

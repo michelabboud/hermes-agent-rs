@@ -79,12 +79,16 @@ pub struct ApprovalRequest {
     pub command: String,
     pub risk: RiskClass,
     pub reasons: Vec<String>,
+    /// True when the smart guardian denied this command and the
+    /// human is being asked to override it (upstream
+    /// `smart_denied`): the answer is one-shot only.
+    pub smart_denied: bool,
 }
 
 /// The user's answer to one approval prompt, with the grant scope
 /// they picked. `Deny` is the fail-closed answer for timeout,
 /// cancellation, closed transports, and explicit refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ApprovalChoice {
     /// Run this one command only.
     Once,
@@ -93,8 +97,40 @@ pub enum ApprovalChoice {
     /// Run it, allow the reason keys for this session, and persist
     /// them to the profile allowlist.
     Always,
-    /// Do not run the command.
-    Deny,
+    /// Do not run the command. Carries the user's optional
+    /// free-text reason (upstream `/deny <reason>` relay, capped
+    /// by [`normalize_deny_reason`]); `None` is a plain refusal.
+    Deny(Option<String>),
+}
+
+/// Cap on a user-supplied deny reason, in characters (upstream
+/// gateway/slash_commands.py `_handle_deny_command` `[:280]`).
+pub const DENY_REASON_MAX_CHARS: usize = 280;
+
+/// Normalize a user-supplied deny reason: trim, truncate to
+/// [`DENY_REASON_MAX_CHARS`] characters, and map an empty result
+/// to `None`. Applied at every ingress that builds a
+/// `Deny(Some(..))` and again when rendering the refusal, so an
+/// over-long or whitespace-only reason can never leak through.
+pub fn normalize_deny_reason(reason: Option<String>) -> Option<String> {
+    let trimmed = reason?.trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        trimmed
+            .chars()
+            .take(DENY_REASON_MAX_CHARS)
+            .collect::<String>(),
+    )
+}
+
+/// The deny reason carried by a choice, if it is a denial with one.
+pub fn deny_reason_of(choice: &ApprovalChoice) -> Option<&str> {
+    match choice {
+        ApprovalChoice::Deny(reason) => reason.as_deref(),
+        _ => None,
+    }
 }
 
 /// Interactive prompt seam. Implementations must fail closed: timeout,
@@ -103,14 +139,23 @@ pub enum ApprovalChoice {
 pub trait ApprovalPrompt: Send + Sync {
     async fn ask(&self, request: &ApprovalRequest) -> ApprovalDecision;
 
+    /// Whether a human can actually answer this prompt (a TUI card
+    /// or gateway surface). The smart guardian consults it: a
+    /// guardian DENY escalates to the human when one is present,
+    /// and blocks immediately when none is. Fail-closed surfaces
+    /// (`DenyPrompt`, unattended runners) keep the default `false`.
+    fn is_interactive(&self) -> bool {
+        false
+    }
+
     /// Choice-aware prompt. The default delegates to
     /// [`ask`](ApprovalPrompt::ask): `Allow` maps to
     /// [`ApprovalChoice::Once`]; `Deny` and `Ask` both map to
-    /// [`ApprovalChoice::Deny`] (an `Ask` answer grants nothing).
+    /// [`ApprovalChoice::Deny(None)`] (an `Ask` answer grants nothing).
     async fn ask_choice(&self, request: &ApprovalRequest) -> ApprovalChoice {
         match self.ask(request).await {
             ApprovalDecision::Allow => ApprovalChoice::Once,
-            ApprovalDecision::Deny | ApprovalDecision::Ask => ApprovalChoice::Deny,
+            ApprovalDecision::Deny | ApprovalDecision::Ask => ApprovalChoice::Deny(None),
         }
     }
 }
@@ -153,12 +198,13 @@ pub async fn run_approval_gate_choice<P: ApprovalPrompt + ?Sized>(
     let decision = decide(command, &assessment, policy);
     match decision {
         ApprovalDecision::Allow => ApprovalChoice::Once,
-        ApprovalDecision::Deny => ApprovalChoice::Deny,
+        ApprovalDecision::Deny => ApprovalChoice::Deny(None),
         ApprovalDecision::Ask => {
             let request = ApprovalRequest {
                 command: RegexSecretScanner::new().redact_text(command),
                 risk: assessment.risk,
                 reasons: assessment.reasons,
+                smart_denied: false,
             };
             prompt.ask_choice(&request).await
         }
@@ -177,7 +223,7 @@ pub async fn run_approval_gate<P: ApprovalPrompt + ?Sized>(
         ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::Always => {
             ApprovalDecision::Allow
         }
-        ApprovalChoice::Deny => ApprovalDecision::Deny,
+        ApprovalChoice::Deny(_) => ApprovalDecision::Deny,
     }
 }
 
@@ -1389,5 +1435,53 @@ pub fn decide(
             }
         }
         _ => ApprovalDecision::Allow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_deny_reason_trims_caps_and_maps_empty_to_none() {
+        assert_eq!(normalize_deny_reason(None), None);
+        assert_eq!(normalize_deny_reason(Some("   ".to_owned())), None);
+        assert_eq!(
+            normalize_deny_reason(Some("  too destructive  ".to_owned())),
+            Some("too destructive".to_owned())
+        );
+        let long = "x".repeat(300);
+        let normalized = normalize_deny_reason(Some(long)).expect("non-empty");
+        assert_eq!(normalized.chars().count(), DENY_REASON_MAX_CHARS);
+        // Multibyte characters cap by char, not by byte.
+        let wide = "é".repeat(300);
+        let normalized = normalize_deny_reason(Some(wide)).expect("non-empty");
+        assert_eq!(normalized.chars().count(), DENY_REASON_MAX_CHARS);
+    }
+
+    #[test]
+    fn deny_reason_of_reads_only_deny_with_reason() {
+        assert_eq!(
+            deny_reason_of(&ApprovalChoice::Deny(Some("why".to_owned()))),
+            Some("why")
+        );
+        assert_eq!(deny_reason_of(&ApprovalChoice::Deny(None)), None);
+        assert_eq!(deny_reason_of(&ApprovalChoice::Once), None);
+    }
+
+    #[tokio::test]
+    async fn deny_prompt_is_not_interactive_and_denies() {
+        let prompt = DenyPrompt;
+        assert!(!prompt.is_interactive());
+        let request = ApprovalRequest {
+            command: "rm -rf build/".to_owned(),
+            risk: RiskClass::Dangerous,
+            reasons: vec!["recursive delete".to_owned()],
+            smart_denied: false,
+        };
+        assert_eq!(
+            prompt.ask_choice(&request).await,
+            ApprovalChoice::Deny(None)
+        );
     }
 }

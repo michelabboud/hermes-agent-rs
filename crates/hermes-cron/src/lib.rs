@@ -25,16 +25,25 @@
 //! sweeps beyond lease expiry, and recurring advancement happens at claim
 //! time (at-most-once) instead of Python's completion-time re-anchor.
 
+pub mod blueprint;
+pub mod blueprint_catalog;
 pub mod delegate;
 pub mod error;
 pub mod schedule;
 pub mod scheduler;
 pub mod store;
+pub mod suggestion_catalog;
+pub mod suggestions;
 
+pub use blueprint::{
+    AutomationBlueprint, BlueprintMatch, BlueprintSlot, BlueprintSpec, SlotKind, fill_blueprint,
+    get_blueprint, humanize_schedule, list_blueprints, match_blueprint, platform_for_deliver,
+};
 pub use delegate::{DelegateRequest, DelegateResult, DelegateRunner, TurnFn};
 pub use error::{CronError, CronResult};
-pub use schedule::Schedule;
+pub use schedule::{Schedule, parse_duration_minutes, parse_schedule_str};
 pub use scheduler::{DueJob, Scheduler, TickOutcome};
 pub use store::{
     Attempt, ClaimedJob, CronStore, DelegationRecord, DelegationState, Job, JobState, NewJob,
 };
+pub use suggestions::{AcceptOutcome, JobSpec, SUGGESTIONS_FILE_NAME, Suggestion, SuggestionStore};

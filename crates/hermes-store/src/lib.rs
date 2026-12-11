@@ -23,6 +23,9 @@
 //!   filter predicates.
 //! - [`ReadOnlyStore::open_read_only`]: the never-create reader door
 //!   (`mode=ro`, errors when the file is absent).
+//! - [`state_meta`]: the `hermes_goals::StateMetaStore` adapter over
+//!   the `state_meta` table (atomic raw-text CAS via `run_write`),
+//!   implemented for [`StoreHolder`], plus the cloneable [`state_meta::StateMetaHolder`] newtype for `GoalStore` call sites.
 //!
 //! Deferred past Wave 1 (documented at each site): the version-gated
 //! data-migration ladder's row backfills, FTS rebuild/stale-detach and
@@ -38,6 +41,7 @@ pub mod reconcile;
 pub mod repo;
 pub mod schema;
 pub mod search;
+pub mod state_meta;
 
 mod error;
 

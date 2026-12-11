@@ -31,6 +31,9 @@ hermes-acp = { path = "../hermes-acp" }
 hermes-providers = { path = "../hermes-providers" }
 hermes-skills = { path = "../hermes-skills" }
 hermes-cron = { path = "../hermes-cron" }
+# Goal/loop state machines (canonical schemas + CAS store trait);
+# first-party path dep, acyclic (goals -> session-rules only).
+hermes-goals = { path = "../hermes-goals" }
 hermes-kanban = { path = "../hermes-kanban" }
 tokio-util = "0.7.20"
 hermes-observe = { path = "../hermes-observe" }

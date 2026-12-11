@@ -7,6 +7,10 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 hermes-contracts = { path = "../hermes-contracts" }
+# First-party path dep (playbook 1.5-exempt): provides the
+# StateMetaStore trait this crate implements in src/state_meta.rs.
+# Acyclic: hermes-goals depends only on hermes-session-rules.
+hermes-goals = { path = "../hermes-goals" }
 rusqlite = { version = "=0.43.0", features = ["bundled", "backup"] }
 fd-lock = "4.0.4"
 serde = { version = "1.0.230", features = ["derive"] }

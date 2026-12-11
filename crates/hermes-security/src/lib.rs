@@ -27,9 +27,10 @@ pub mod credentials;
 pub mod scan;
 
 pub use approval::{
-    ApprovalChoice, ApprovalDecision, ApprovalPolicy, ApprovalPrompt, ApprovalRequest, DenyPrompt,
-    RiskAssessment, RiskClass, StaticPrompt, classify_command, decide, glob_match,
-    has_shell_operator, run_approval_gate, run_approval_gate_choice,
+    ApprovalChoice, ApprovalDecision, ApprovalPolicy, ApprovalPrompt, ApprovalRequest,
+    DENY_REASON_MAX_CHARS, DenyPrompt, RiskAssessment, RiskClass, StaticPrompt, classify_command,
+    decide, deny_reason_of, glob_match, has_shell_operator, normalize_deny_reason,
+    run_approval_gate, run_approval_gate_choice,
 };
 pub use audit::{AuditEntry, AuditError, AuditWriter, read_entries};
 pub use credentials::{CredentialError, CredentialStore, InMemoryCredentialStore};

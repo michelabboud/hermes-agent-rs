@@ -238,3 +238,227 @@ pub fn job_catches_up(
     }
     global_catch_up_missed
 }
+
+/// Accepted schedule forms, listed in the error for anything else
+/// (upstream `parse_schedule` help text, jobs.py).
+const ACCEPTED_SCHEDULE_FORMS: &str = "use a 5-field cron expression \
+('0 9 * * *'), a recurring interval ('30m', 'every 30m', 'every 2h'), \
+a one-shot delay ('in 30m'), or an ISO timestamp ('2026-02-03T14:00:00')";
+
+/// Parse a duration into minutes (upstream `parse_duration`, jobs.py):
+/// `30m` -> 30, `2h` -> 120, `1d` -> 1440, bare `hour` -> 60.
+/// Returns `None` when the shape is not `<digits?><unit>`.
+pub fn parse_duration_minutes(s: &str) -> Option<i64> {
+    let lower = s.trim().to_lowercase();
+    let digits_end = lower
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(lower.len());
+    let (num, unit) = lower.split_at(digits_end);
+    let unit = unit.trim();
+    let multiplier: i64 = match unit {
+        "m" | "min" | "mins" | "minute" | "minutes" => 1,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 60,
+        "d" | "day" | "days" => 1440,
+        _ => return None,
+    };
+    let value: i64 = if num.is_empty() { 1 } else { num.parse().ok()? };
+    value.checked_mul(multiplier)
+}
+
+/// Parse a schedule string into a [`Schedule`] (upstream `parse_schedule`,
+/// jobs.py, restricted to the forms the suggestion/blueprint catalogs
+/// emit): 5-6 field cron, `every <duration>`, bare duration (recurring
+/// interval), `in <duration>` (one-shot at `now + duration`, elapsed),
+/// or an ISO timestamp (one-shot; offset-aware is the instant, naive is
+/// wall clock in `tz`). Natural phrases (`every monday 9am`) are NOT
+/// accepted in this build and fail with the accepted-forms message.
+pub fn parse_schedule_str(s: &str, tz: &TimeZone, now: &Zoned) -> CronResult<Schedule> {
+    let schedule = s.trim();
+    if schedule.is_empty() {
+        return Err(CronError::InvalidSchedule(format!(
+            "empty schedule: {ACCEPTED_SCHEDULE_FORMS}"
+        )));
+    }
+    let lower = schedule.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("every ") {
+        let rest = rest.trim();
+        return parse_duration_minutes(rest)
+            .and_then(|m| Schedule::interval(m).ok())
+            .ok_or_else(|| {
+                CronError::InvalidSchedule(format!(
+                    "invalid schedule {schedule:?}: {ACCEPTED_SCHEDULE_FORMS}"
+                ))
+            });
+    }
+    // Cron expression (5-6 fields of [A-Za-z0-9*,-/]).
+    let parts: Vec<&str> = schedule.split_whitespace().collect();
+    if parts.len() >= 5
+        && parts[..5].iter().all(|p| {
+            p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "*,-/".contains(c))
+        })
+    {
+        return Schedule::cron(schedule);
+    }
+    // ISO timestamp: contains 'T' or starts with a date.
+    let is_iso = schedule.contains('T')
+        || schedule
+            .get(..4)
+            .is_some_and(|y| y.chars().all(|c| c.is_ascii_digit()))
+            && schedule.get(4..5) == Some("-");
+    if is_iso {
+        return parse_iso_once(schedule, tz).ok_or_else(|| {
+            CronError::InvalidSchedule(format!(
+                "invalid timestamp {schedule:?}: {ACCEPTED_SCHEDULE_FORMS}"
+            ))
+        });
+    }
+    if let Some(rest) = lower.strip_prefix("in ") {
+        let minutes = parse_duration_minutes(rest.trim()).ok_or_else(|| {
+            CronError::InvalidSchedule(format!(
+                "invalid duration {rest:?} after 'in ': {ACCEPTED_SCHEDULE_FORMS}"
+            ))
+        })?;
+        if minutes <= 0 {
+            return Err(CronError::InvalidSchedule(format!(
+                "invalid schedule {schedule:?}: {ACCEPTED_SCHEDULE_FORMS}"
+            )));
+        }
+        let ts = now.timestamp().as_second() + minutes * 60;
+        let zoned = zoned_at(ts, tz)?;
+        return Ok(Schedule::once(&zoned));
+    }
+    if let Some(minutes) = parse_duration_minutes(schedule) {
+        return Schedule::interval(minutes);
+    }
+    Err(CronError::InvalidSchedule(format!(
+        "invalid schedule {schedule:?}: {ACCEPTED_SCHEDULE_FORMS}"
+    )))
+}
+
+/// Parse an ISO timestamp to a one-shot. Offset-aware forms parse as
+/// [`Zoned`]; naive forms are wall clock in `tz` (zone appended);
+/// date-only means midnight in `tz`; a space separator is normalized.
+fn parse_iso_once(s: &str, tz: &TimeZone) -> Option<Schedule> {
+    let normalized = s.replacen(' ', "T", 1);
+    // Offset-aware (Z or ±HH:MM): jiff parses it as a Timestamp (a bare
+    // Zoned parse requires a `[Zone]` annotation, which ISO-with-offset
+    // form lacks), so take the instant directly.
+    if let Ok(ts) = normalized.parse::<Timestamp>() {
+        return Some(Schedule::once(&ts.to_zoned_datetime(tz.clone())));
+    }
+    if let Ok(zoned) = normalized.parse::<Zoned>() {
+        return Some(Schedule::once(&zoned));
+    }
+    let zone = tz.iana_name()?;
+    let candidate = if normalized.contains('T') {
+        format!("{normalized}[{zone}]")
+    } else {
+        format!("{normalized}T00:00:00[{zone}]")
+    };
+    let zoned: Zoned = candidate.parse().ok()?;
+    Some(Schedule::once(&zoned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc() -> TimeZone {
+        TimeZone::UTC
+    }
+
+    fn fixed_now() -> Zoned {
+        "2026-01-01T00:00:00+00:00[UTC]"
+            .parse()
+            .expect("now parses")
+    }
+
+    #[test]
+    fn parse_schedule_str_table() {
+        let now = fixed_now();
+        assert_eq!(
+            parse_schedule_str("0 8 * * *", &utc(), &now).expect("cron"),
+            Schedule::Cron {
+                expr: "0 8 * * *".into()
+            }
+        );
+        for (input, minutes) in [
+            ("every 30m", 30),
+            ("30m", 30),
+            ("2h", 120),
+            ("1d", 1440),
+            ("hour", 60),
+            ("90min", 90),
+        ] {
+            assert_eq!(
+                parse_schedule_str(input, &utc(), &now).expect(input),
+                Schedule::Interval { minutes },
+                "{input}"
+            );
+        }
+        assert_eq!(
+            parse_schedule_str("in 30m", &utc(), &now).expect("in 30m"),
+            Schedule::Once {
+                run_at_ts: now.timestamp().as_second() + 1800
+            }
+        );
+        // ISO aware, naive (UTC zone), naive in a named zone, date-only.
+        assert_eq!(
+            parse_schedule_str("2026-02-03T14:00:00Z", &utc(), &now).expect("aware"),
+            Schedule::Once {
+                run_at_ts: 1770127200
+            }
+        );
+        assert_eq!(
+            parse_schedule_str("2026-02-03T14:00:00", &utc(), &now).expect("naive utc"),
+            Schedule::Once {
+                run_at_ts: 1770127200
+            }
+        );
+        let ny = TimeZone::get("America/New_York").expect("zone");
+        assert_eq!(
+            parse_schedule_str("2026-02-03T14:00:00", &ny, &now).expect("naive ny"),
+            // 14:00 EST = 19:00 UTC.
+            Schedule::Once {
+                run_at_ts: 1770127200 + 5 * 3600
+            }
+        );
+        assert_eq!(
+            parse_schedule_str("2026-02-03", &utc(), &now).expect("date only"),
+            Schedule::Once {
+                run_at_ts: 1770076800
+            }
+        );
+    }
+
+    #[test]
+    fn parse_schedule_str_rejects_garbage_and_natural_phrases() {
+        let now = fixed_now();
+        for input in [
+            "",
+            "every monday 9am",
+            "30x",
+            "0 minutes",
+            "2026-13-40T99:99:99Z",
+            "in 0m",
+        ] {
+            assert!(
+                parse_schedule_str(input, &utc(), &now).is_err(),
+                "{input:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_duration_minutes_table() {
+        assert_eq!(parse_duration_minutes("30m"), Some(30));
+        assert_eq!(parse_duration_minutes("2h"), Some(120));
+        assert_eq!(parse_duration_minutes("1d"), Some(1440));
+        assert_eq!(parse_duration_minutes("hour"), Some(60));
+        assert_eq!(parse_duration_minutes("minutes"), Some(1));
+        assert_eq!(parse_duration_minutes("30 x"), None);
+        assert_eq!(parse_duration_minutes("abc"), None);
+        assert_eq!(parse_duration_minutes(""), None);
+    }
+}

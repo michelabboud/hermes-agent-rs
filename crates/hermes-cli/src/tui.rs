@@ -32,11 +32,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use hermes_security::{ApprovalChoice, ApprovalRequest};
+use hermes_security::{ApprovalChoice, ApprovalRequest, normalize_deny_reason};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -869,16 +869,16 @@ impl SetupStep {
 /// In-memory wizard values only; nothing reaches disk until the
 /// Review step confirms the transaction.
 #[derive(Debug, Clone)]
-struct SetupDraft {
-    model: String,
-    custom_model: bool,
-    base_url: String,
+pub(crate) struct SetupDraft {
+    pub(crate) model: String,
+    pub(crate) custom_model: bool,
+    pub(crate) base_url: String,
     /// Entered key (draft-only until confirm; never rendered raw).
-    api_key: Option<String>,
-    terminal: String,
-    max_turns: String,
-    compression: String,
-    tool_progress: String,
+    pub(crate) api_key: Option<String>,
+    pub(crate) terminal: String,
+    pub(crate) max_turns: String,
+    pub(crate) compression: String,
+    pub(crate) tool_progress: String,
 }
 
 /// Interactive `/setup` wizard state (see `handle_setup_key`).
@@ -1341,6 +1341,16 @@ pub struct App {
     queue: VecDeque<String>,
     /// `/details`: live pending tool rows show their args tail.
     show_tool_args: bool,
+    /// `/details tools <mode>` override; `None` follows the
+    /// overall mode (mirrors `details_thinking`).
+    details_tools: Option<DetailsMode>,
+    /// Suppressed-reasoning characters this turn while collapsed.
+    collapsed_reasoning_chars: usize,
+    /// Tool calls started this turn while collapsed.
+    collapsed_tool_calls: usize,
+    /// `/model <name> --once`: model for the next spawned turn
+    /// only; consumed when that turn's result lands.
+    model_once: Option<String>,
     /// `/details` overall mode (section overrides win where set).
     details_mode: DetailsMode,
     /// `/details thinking <mode>` override; `None` follows the
@@ -1400,6 +1410,15 @@ pub struct App {
 pub(crate) struct PendingApproval {
     request: ApprovalRequest,
     reply: Option<oneshot::Sender<ApprovalChoice>>,
+    /// Deny-reason edit mode: entered with `n`; printable keys
+    /// fill `deny_reason`, Enter denies with it, Esc returns to
+    /// the card, Ctrl-C denies without one.
+    deny_editing: bool,
+    deny_reason: String,
+    /// Typed-slash mode: entered with `/` on an empty composer;
+    /// keys edit the composer and Enter submits the typed
+    /// command past the card (R5), Esc cancels back to card keys.
+    typing_command: bool,
 }
 
 impl PendingApproval {
@@ -1407,6 +1426,9 @@ impl PendingApproval {
         Self {
             request,
             reply: Some(reply),
+            deny_editing: false,
+            deny_reason: String::new(),
+            typing_command: false,
         }
     }
 }
@@ -1417,6 +1439,9 @@ fn approval_card_lines_for(request: &ApprovalRequest) -> Vec<String> {
     let mut lines = vec!["Approval needed:".to_owned(), request.command.clone()];
     for reason in &request.reasons {
         lines.push(format!("  - {reason}"));
+    }
+    if request.smart_denied {
+        lines.push("Blocked by the security reviewer — you may override once:".to_owned());
     }
     lines.push("[o]nce  [s]ession  [a]lways  [n]o  (Enter/Esc deny)".to_owned());
     lines
@@ -1579,6 +1604,10 @@ impl App {
             show_timestamps: false,
             queue: VecDeque::new(),
             show_tool_args: true,
+            details_tools: None,
+            collapsed_reasoning_chars: 0,
+            collapsed_tool_calls: 0,
+            model_once: None,
             details_mode: DetailsMode::Expanded,
             details_thinking: None,
             show_statusbar: true,
@@ -1693,6 +1722,7 @@ impl App {
                 result: Some((is_error, preview)),
                 ..
             } = row
+                && !self.collapsed_tools_active()
             {
                 let clean = sanitize_tool_preview(&preview);
                 let glyph = if is_error { '✗' } else { '✓' };
@@ -1711,6 +1741,11 @@ impl App {
         // Completed tool rows survive into the transcript before
         // the live rows clear (BLOCKED previews included).
         self.flush_completed_tool_rows();
+        // Collapsed details: the suppressed rows fold into one
+        // counted summary line instead of flushing individually.
+        if let Some(line) = self.collapsed_summary_line() {
+            self.push_system(&[line]);
+        }
         // Turn completion clears any open approval card (its reply
         // sender drops with the field, so a still-waiting prompt
         // answers Deny rather than hanging).
@@ -1744,15 +1779,25 @@ impl App {
                 Some(LiveRow::Text(text)) => text.push_str(&fragment),
                 _ => self.live_rows.push(LiveRow::Text(fragment)),
             },
-            LiveEvent::Reasoning(fragment) => match self.live_rows.last_mut() {
-                Some(LiveRow::Reasoning(text)) => text.push_str(&fragment),
-                _ => self.live_rows.push(LiveRow::Reasoning(fragment)),
-            },
-            LiveEvent::ToolStart(name) => self.live_rows.push(LiveRow::Tool {
-                name,
-                args: String::new(),
-                result: None,
-            }),
+            LiveEvent::Reasoning(fragment) => {
+                if self.collapsed_reasoning_active() {
+                    self.collapsed_reasoning_chars += fragment.chars().count();
+                }
+                match self.live_rows.last_mut() {
+                    Some(LiveRow::Reasoning(text)) => text.push_str(&fragment),
+                    _ => self.live_rows.push(LiveRow::Reasoning(fragment)),
+                }
+            }
+            LiveEvent::ToolStart(name) => {
+                if self.collapsed_tools_active() {
+                    self.collapsed_tool_calls += 1;
+                }
+                self.live_rows.push(LiveRow::Tool {
+                    name,
+                    args: String::new(),
+                    result: None,
+                })
+            }
             LiveEvent::ToolArgs(name, fragment) => {
                 let pending = self.live_rows.iter_mut().rev().find_map(|row| match row {
                     LiveRow::Tool {
@@ -1831,6 +1876,8 @@ impl App {
     /// previous turn has finished (idle Enter, queue drain, retry,
     /// steer resubmit all funnel through here).
     pub fn begin_turn(&mut self, text: &str) {
+        self.collapsed_reasoning_chars = 0;
+        self.collapsed_tool_calls = 0;
         self.last_user_text = text.to_owned();
         let stamped = self.stamp(text);
         self.transcript.push(format!("You: {stamped}"));
@@ -1858,6 +1905,8 @@ impl App {
             self.begin_turn(caption);
             return;
         }
+        self.collapsed_reasoning_chars = 0;
+        self.collapsed_tool_calls = 0;
         self.last_user_text = caption.to_owned();
         let display = if caption.trim().is_empty() {
             let names: Vec<String> = images
@@ -1917,13 +1966,51 @@ impl App {
     /// through to `/verbose`.
     pub fn reasoning_visible(&self) -> bool {
         match self.details_thinking {
-            Some(DetailsMode::Hidden) => false,
+            Some(DetailsMode::Hidden) | Some(DetailsMode::Collapsed) => false,
             Some(DetailsMode::Expanded) => true,
             _ => match self.details_mode {
-                DetailsMode::Hidden => false,
-                _ => self.verbose,
+                DetailsMode::Expanded => self.verbose,
+                DetailsMode::Hidden | DetailsMode::Collapsed => false,
             },
         }
+    }
+
+    /// Whether reasoning rows fold to the collapsed summary
+    /// this turn (section override wins over the overall mode).
+    fn collapsed_reasoning_active(&self) -> bool {
+        match self.details_thinking {
+            Some(DetailsMode::Collapsed) => true,
+            Some(_) => false,
+            None => self.details_mode == DetailsMode::Collapsed,
+        }
+    }
+
+    /// Whether tool rows fold to the collapsed summary this
+    /// turn (section override wins over the overall mode).
+    fn collapsed_tools_active(&self) -> bool {
+        match self.details_tools {
+            Some(DetailsMode::Collapsed) => true,
+            Some(_) => false,
+            None => self.details_mode == DetailsMode::Collapsed,
+        }
+    }
+
+    /// Take the collapsed counters and render the one-line
+    /// summary (`▸ Thinking (~N tok) · ▸ M tool calls`), if any.
+    fn collapsed_summary_line(&mut self) -> Option<String> {
+        let chars = std::mem::take(&mut self.collapsed_reasoning_chars);
+        let calls = std::mem::take(&mut self.collapsed_tool_calls);
+        let mut parts: Vec<String> = Vec::new();
+        if chars > 0 {
+            parts.push(format!("▸ Thinking (~{} tok)", chars.div_ceil(4)));
+        }
+        if calls > 0 {
+            parts.push(format!(
+                "▸ {calls} tool call{}",
+                if calls == 1 { "" } else { "s" }
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     /// Whether a queued draft is loaded into the composer for
@@ -2642,20 +2729,125 @@ impl App {
         Action::None
     }
 
-    /// Card keys: o/s/a/n choose a scope; Enter/Esc/Ctrl-C deny.
-    /// Esc/Ctrl-C answer the waiting agent with Deny instead of
-    /// interrupting the turn, so the gate replies immediately.
+    /// Card keys: o/s/a/n choose a scope, where `n` first opens
+    /// optional deny-reason editing; Enter/Esc/Ctrl-C deny with no
+    /// reason. Esc/Ctrl-C answer the waiting agent with Deny
+    /// instead of interrupting the turn, so the gate replies
+    /// immediately. `/` on an empty composer opens typed-command
+    /// mode (R5): keys edit the composer and Enter submits past
+    /// the card so typed `/approve`/`/deny` reach the dispatch.
     /// Every other key is swallowed while the card is open.
     fn handle_approval_key(&mut self, key: KeyEvent) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Deny-reason edit: printable keys fill the reason,
+        // Enter submits the denial, Esc cancels back to the card,
+        // Ctrl-C denies without a reason.
+        if self
+            .pending_approval
+            .as_ref()
+            .is_some_and(|p| p.deny_editing)
+        {
+            match key.code {
+                KeyCode::Enter => {
+                    let reason = self
+                        .pending_approval
+                        .as_mut()
+                        .map(|p| std::mem::take(&mut p.deny_reason));
+                    return self
+                        .answer_approval(ApprovalChoice::Deny(normalize_deny_reason(reason)));
+                }
+                KeyCode::Esc => {
+                    if let Some(pending) = &mut self.pending_approval {
+                        pending.deny_editing = false;
+                        pending.deny_reason.clear();
+                    }
+                    return Action::None;
+                }
+                KeyCode::Char('c' | 'C') if ctrl => {
+                    return self.answer_approval(ApprovalChoice::Deny(None));
+                }
+                KeyCode::Backspace => {
+                    if let Some(pending) = &mut self.pending_approval {
+                        pending.deny_reason.pop();
+                    }
+                    return Action::None;
+                }
+                KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                    if let Some(pending) = &mut self.pending_approval {
+                        pending.deny_reason.push(ch);
+                    }
+                    return Action::None;
+                }
+                _ => return Action::None,
+            }
+        }
+        // Typed-command mode: the composer owns the keys; Enter
+        // submits a slash draft past the card, Esc cancels back
+        // to card keys (draft cleared, card untouched).
+        if self
+            .pending_approval
+            .as_ref()
+            .is_some_and(|p| p.typing_command)
+        {
+            match key.code {
+                KeyCode::Enter => {
+                    let text = self.input.trim().to_owned();
+                    if let Some(pending) = &mut self.pending_approval {
+                        pending.typing_command = false;
+                    }
+                    if text.starts_with('/') {
+                        self.input.clear();
+                        self.cursor = 0;
+                        return Action::Submit(text);
+                    }
+                    return Action::None;
+                }
+                KeyCode::Esc => {
+                    if let Some(pending) = &mut self.pending_approval {
+                        pending.typing_command = false;
+                    }
+                    self.input.clear();
+                    self.cursor = 0;
+                    return Action::None;
+                }
+                KeyCode::Backspace => {
+                    if self.cursor > 0 {
+                        let start = self.prev_boundary();
+                        self.input.replace_range(start..self.cursor, "");
+                        self.cursor = start;
+                    }
+                    return Action::None;
+                }
+                KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                    self.input.insert(self.cursor, ch);
+                    self.cursor += ch.len_utf8();
+                    return Action::None;
+                }
+                _ => return Action::None,
+            }
+        }
+        if matches!(key.code, KeyCode::Char('/')) && !ctrl && !alt && self.input.trim().is_empty() {
+            self.input = "/".to_owned();
+            self.cursor = 1;
+            if let Some(pending) = &mut self.pending_approval {
+                pending.typing_command = true;
+            }
+            return Action::None;
+        }
         let choice = match key.code {
             KeyCode::Char('o' | 'O') if !ctrl && !alt => Some(ApprovalChoice::Once),
             KeyCode::Char('s' | 'S') if !ctrl && !alt => Some(ApprovalChoice::Session),
             KeyCode::Char('a' | 'A') if !ctrl && !alt => Some(ApprovalChoice::Always),
-            KeyCode::Char('n' | 'N') if !ctrl && !alt => Some(ApprovalChoice::Deny),
-            KeyCode::Enter | KeyCode::Esc => Some(ApprovalChoice::Deny),
-            KeyCode::Char('c' | 'C') if ctrl => Some(ApprovalChoice::Deny),
+            KeyCode::Char('n' | 'N') if !ctrl && !alt => {
+                if let Some(pending) = &mut self.pending_approval {
+                    pending.deny_editing = true;
+                    pending.deny_reason.clear();
+                }
+                None
+            }
+            KeyCode::Enter | KeyCode::Esc => Some(ApprovalChoice::Deny(None)),
+            KeyCode::Char('c' | 'C') if ctrl => Some(ApprovalChoice::Deny(None)),
             _ => None,
         };
         match choice {
@@ -2958,6 +3150,9 @@ enum InputEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Resize,
+    /// A bracketed-paste payload (imports as text; the
+    /// clipboard-image attach path stays on `/paste`).
+    Paste(String),
 }
 
 /// Restores cooked mode and the normal screen on drop, covering
@@ -2967,7 +3162,12 @@ struct RestoreOnDrop;
 impl Drop for RestoreOnDrop {
     fn drop(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        let _ = crossterm::execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        );
     }
 }
 
@@ -3098,6 +3298,12 @@ fn clone_context(ctx: &ChatContext) -> ChatContext {
         reasoning_effort: ctx.reasoning_effort.clone(),
         service_tier: ctx.service_tier.clone(),
         runtime_footer_enabled: ctx.runtime_footer_enabled,
+        smart_judge: ctx.smart_judge.clone(),
+        smart_judge_label: ctx.smart_judge_label.clone(),
+        goal_judge: ctx.goal_judge.clone(),
+        compression_enabled: ctx.compression_enabled,
+        compression_threshold: ctx.compression_threshold,
+        proactive_cooldown: ctx.proactive_cooldown.clone(),
     }
 }
 
@@ -3120,6 +3326,11 @@ fn produce_keys(tx: mpsc::Sender<InputEvent>, shutdown: Arc<AtomicBool>) {
                 }
                 Ok(Event::Resize(_, _)) => {
                     if tx.blocking_send(InputEvent::Resize).is_err() {
+                        break;
+                    }
+                }
+                Ok(Event::Paste(text)) => {
+                    if tx.blocking_send(InputEvent::Paste(text)).is_err() {
                         break;
                     }
                 }
@@ -3166,7 +3377,7 @@ fn status_model_label(model: &str) -> String {
 }
 
 /// Python `_format_context_length`: `128000` → `128K`, `1048576` → `1M`.
-fn format_context_length(tokens: usize) -> String {
+pub(crate) fn format_context_length(tokens: usize) -> String {
     for (unit, div) in [("M", 1_000_000usize), ("K", 1_000usize)] {
         if tokens >= div {
             let val = tokens as f64 / div as f64;
@@ -4257,7 +4468,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         let reasoning_visible = app.reasoning_visible();
         let has_visible = app.live_rows.iter().any(|row| match row {
             LiveRow::Reasoning(_) => reasoning_visible,
-            LiveRow::Tool { .. } => !app.focus_view,
+            LiveRow::Tool { .. } => !app.focus_view && !app.collapsed_tools_active(),
             LiveRow::Text(_) => true,
         });
         if !has_visible {
@@ -4320,7 +4531,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                         }
                     }
                     LiveRow::Tool { name, args, result } => {
-                        if app.focus_view {
+                        if app.focus_view || app.collapsed_tools_active() {
                             continue;
                         }
                         let (glyph, glyph_style, tail, tail_style) = match result {
@@ -4602,7 +4813,7 @@ fn setup_review_lines(wizard: &SetupWizard) -> Vec<String> {
             }
         ),
         format!(
-            "Compression threshold: {} (saved to config; proactive auto-compaction is not wired in this build — overflow recovery and manual /compress unaffected)",
+            "Compression threshold: {} (saved to config; proactive compression runs before turns over the threshold — overflow recovery and manual /compress unaffected)",
             if wizard.draft.compression.is_empty() {
                 "(kept current)".to_owned()
             } else {
@@ -5035,7 +5246,15 @@ fn draw_approval_card(
     pending: &PendingApproval,
     palette: &SkinPalette,
 ) {
-    let lines = approval_card_lines_for(&pending.request);
+    let mut lines = approval_card_lines_for(&pending.request);
+    if pending.deny_editing {
+        lines.push(format!(
+            "Reason (optional, Enter to deny): {}_",
+            pending.deny_reason
+        ));
+    } else if pending.typing_command {
+        lines.push("Typed command mode: Enter submits, Esc cancels".to_owned());
+    }
     let area = frame.area();
     let height = ((lines.len() + 2) as u16)
         .min(area.height.saturating_sub(2))
@@ -5095,6 +5314,14 @@ pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
         let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
         return Err(RunError::Failed(e.to_string()));
     }
+    // Bracketed paste: pasted text arrives as one `Event::Paste`
+    // instead of a keystroke storm (the composer inserts it
+    // verbatim; newlines no longer submit).
+    if let Err(e) = crossterm::execute!(stdout, EnableBracketedPaste) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        return Err(RunError::Failed(e.to_string()));
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = match Terminal::new(backend) {
         Ok(terminal) => terminal,
@@ -5147,6 +5374,12 @@ enum SlashOutcome {
     Btw(String),
     /// Attach a clipboard image in the background (`/paste`).
     Paste,
+    /// Compose a prompt in `$EDITOR` seeded with this text
+    /// (`/prompt`, `/compose`); the runner suspends the
+    /// terminal, edits, then submits or queues the result.
+    Compose(String),
+    /// Snapshot the profile in the background (`/backup`).
+    Backup,
 }
 
 /// Notice-channel prefix carrying a clipboard-attached image path
@@ -5393,7 +5626,7 @@ fn attach_runtime_footer(
 }
 
 /// Clip text to `max` chars with an ellipsis tail.
-fn clip_chars(text: &str, max: usize) -> String {
+pub(crate) fn clip_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_owned()
     } else {
@@ -5405,6 +5638,18 @@ fn clip_chars(text: &str, max: usize) -> String {
 /// `/details` status lines (upstream `details_mode <mode>`
 /// plus the section overrides this build honors).
 fn details_status_lines(app: &App) -> Vec<String> {
+    let tools_label = match app.details_tools {
+        Some(mode) => mode.as_str(),
+        None => {
+            if app.details_mode == DetailsMode::Collapsed {
+                "collapsed"
+            } else if app.show_tool_args {
+                "expanded"
+            } else {
+                "hidden"
+            }
+        }
+    };
     vec![
         format!("details_mode {}", app.details_mode.as_str()),
         format!(
@@ -5412,24 +5657,21 @@ fn details_status_lines(app: &App) -> Vec<String> {
             app.details_thinking
                 .map(|mode| mode.as_str())
                 .unwrap_or("inherit"),
-            if app.show_tool_args {
-                "expanded"
-            } else {
-                "hidden"
-            }
+            tools_label
         ),
     ]
 }
 
-/// Apply an overall `/details` mode. `Collapsed` returns the
-/// honest not-wired notice and changes nothing (this TUI has
-/// no folded-row renderer yet).
+/// Apply an overall `/details` mode. Collapsed folds live
+/// reasoning/tool rows into a counted summary line at turn
+/// end (see `collapsed_summary_line`); section overrides
+/// still win where set.
 fn apply_details_overall(app: &mut App, mode: DetailsMode) -> Option<String> {
     match mode {
-        DetailsMode::Collapsed => Some(
-            "/details collapsed rendering is not wired in this build yet (no folded rows here). Nothing was changed."
-                .to_owned(),
-        ),
+        DetailsMode::Collapsed => {
+            app.details_mode = DetailsMode::Collapsed;
+            None
+        }
         DetailsMode::Hidden => {
             app.details_mode = DetailsMode::Hidden;
             app.show_tool_args = false;
@@ -5446,16 +5688,12 @@ fn apply_details_overall(app: &mut App, mode: DetailsMode) -> Option<String> {
 /// Apply one `/details` section mode (`thinking`/`tools` only;
 /// other sections are refused by the caller arm).
 fn apply_details_section(app: &mut App, section: &str, mode: DetailsMode) -> Option<String> {
-    if mode == DetailsMode::Collapsed {
-        return Some(format!(
-            "/details {section} collapsed rendering is not wired in this build yet. Nothing was changed."
-        ));
-    }
     match section {
         "thinking" => {
             app.details_thinking = Some(mode);
         }
         "tools" => {
+            app.details_tools = Some(mode);
             app.show_tool_args = mode == DetailsMode::Expanded;
         }
         _ => {}
@@ -6114,7 +6352,7 @@ fn parse_model_args(arg: &str) -> Result<ModelArgs, String> {
 
 /// Persist `model.default` and/or `model.provider` in one
 /// atomic config write (the `/model --global` path).
-fn write_model_config(
+pub(crate) fn write_model_config(
     home: &std::path::Path,
     default: Option<&str>,
     provider: Option<&str>,
@@ -6672,7 +6910,7 @@ fn setup_split_model(model: &str) -> (&str, &str) {
 
 /// Effective model string for a draft (provider-prefixed when
 /// the provider is not OpenAI, mirroring `config_model_at`).
-fn setup_effective_model(draft: &SetupDraft) -> String {
+pub(crate) fn setup_effective_model(draft: &SetupDraft) -> String {
     let (provider, model) = setup_split_model(&draft.model);
     if provider != "openai" {
         format!("{provider}/{model}")
@@ -6751,14 +6989,13 @@ fn build_setup_config(existing: &serde_json::Value, draft: &SetupDraft) -> serde
     root
 }
 
-/// Build the wizard draft pre-filled from disk. Errors when the
-/// config exists but does not parse (the caller refuses to open
-/// the wizard then, writing nothing).
-fn build_setup_wizard(
+/// Build the setup draft from disk values (shared by the
+/// wizard and the CLI `hermes setup` summary/model paths).
+/// Errors when the config exists but does not parse.
+pub(crate) fn current_setup_draft(
     home: &std::path::Path,
     effective_model: &str,
-    section: Option<&str>,
-) -> Result<SetupWizard, String> {
+) -> Result<SetupDraft, String> {
     let config = read_profile_config_value(home)?;
     let configured_model = super::config_model_at(home);
     let first_run = configured_model.is_none();
@@ -6798,16 +7035,28 @@ fn build_setup_wizard(
             _ => None,
         })
         .unwrap_or_else(|| SETUP_DEFAULT_COMPRESSION.to_owned());
-    let draft = SetupDraft {
+    Ok(SetupDraft {
         tool_progress: config_get_str(&config, "display", "tool_progress").unwrap_or_default(),
         model,
         custom_model,
         base_url,
         api_key: None,
-        terminal: terminal.clone(),
-        max_turns: max_turns.clone(),
+        terminal,
+        max_turns,
         compression,
-    };
+    })
+}
+
+/// Build the wizard draft pre-filled from disk. Errors when the
+/// config exists but does not parse (the caller refuses to open
+/// the wizard then, writing nothing).
+fn build_setup_wizard(
+    home: &std::path::Path,
+    effective_model: &str,
+    section: Option<&str>,
+) -> Result<SetupWizard, String> {
+    let draft = current_setup_draft(home, effective_model)?;
+    let base = model_basename(&draft.model).to_owned();
     let model_values = setup_model_values();
     let model_selected = if draft.custom_model {
         model_values
@@ -6820,15 +7069,15 @@ fn build_setup_wizard(
             .position(|value| *value == base)
             .unwrap_or(0)
     };
-    let terminal_items = setup_terminal_items(&terminal);
+    let terminal_items = setup_terminal_items(&draft.terminal);
     let terminal_selected = terminal_items
         .iter()
-        .position(|item| item == &terminal)
+        .position(|item| item == &draft.terminal)
         .unwrap_or(0);
     let (step, text) = match section {
         Some("terminal") => (SetupStep::Terminal, String::new()),
         Some("gateway") | Some("tools") => (SetupStep::Deferred, String::new()),
-        Some("agent") => (SetupStep::MaxTurns, max_turns),
+        Some("agent") => (SetupStep::MaxTurns, draft.max_turns.clone()),
         _ => (SetupStep::Model, String::new()),
     };
     Ok(SetupWizard {
@@ -6842,16 +7091,26 @@ fn build_setup_wizard(
     })
 }
 
-/// Apply the wizard draft transaction: back up both files
+/// Successful setup transaction result (shared core): the
+/// effective model, the backup files actually made, and the
+/// two paths written.
+pub(crate) struct SetupApplyOk {
+    pub(crate) effective_model: String,
+    pub(crate) backups: Vec<PathBuf>,
+    pub(crate) config_path: PathBuf,
+    pub(crate) env_path: PathBuf,
+}
+
+/// Apply one setup draft transaction: back up both files
 /// first, write `.env` then `config.yaml` atomically, and
-/// restore both byte-for-byte when a later write fails. Pushes
-/// the user-facing notices itself and returns the effective
-/// model on success (the runner installs it as the session
-/// model override). The wizard is closed either way.
-fn apply_setup_wizard(app: &mut App) -> Option<String> {
-    let wizard = app.setup.take()?;
-    let home = wizard.home.clone();
-    let draft = &wizard.draft;
+/// restore both byte-for-byte when a later write fails.
+/// `Err` carries the exact user-facing failure line (the
+/// wizard and the CLI both print it verbatim).
+pub(crate) fn apply_setup_draft(
+    home: &std::path::Path,
+    draft: &SetupDraft,
+) -> Result<SetupApplyOk, String> {
+    let home = home.to_path_buf();
     let config_path = home.join("config.yaml");
     let env_path = home.join(".env");
 
@@ -6871,10 +7130,9 @@ fn apply_setup_wizard(app: &mut App) -> Option<String> {
     let existing = match read_profile_config_value(&home) {
         Ok(value) => value,
         Err(e) => {
-            app.push_system(&[format!(
+            return Err(format!(
                 "Setup failed: {e} Nothing was written; re-run /setup."
-            )]);
-            return None;
+            ));
         }
     };
     let patched = build_setup_config(&existing, draft);
@@ -6896,28 +7154,27 @@ fn apply_setup_wizard(app: &mut App) -> Option<String> {
             match std::fs::copy(original, &backup) {
                 Ok(_) => backups.push(((*original).clone(), backup)),
                 Err(e) => {
-                    app.push_system(&[format!(
+                    return Err(format!(
                         "Setup failed: cannot back up {} ({e}). Nothing was written.",
                         original.display()
-                    )]);
-                    return None;
+                    ));
                 }
             }
         }
     }
 
-    let fail_after_write = |app: &mut App,
-                            backups: &[(PathBuf, PathBuf)],
+    let fail_after_write = |backups: &[(PathBuf, PathBuf)],
                             created: &[&PathBuf],
-                            error: String| {
+                            error: String|
+     -> String {
         let failed = restore(backups, created);
         if failed.is_empty() {
-            app.push_system(&[format!("Setup failed ({error}); previous config restored.")]);
+            format!("Setup failed ({error}); previous config restored.")
         } else {
-            app.push_system(&[format!(
+            format!(
                 "Setup failed ({error}); restore FAILED — backups are at {}. Restore them manually.",
                 failed.join(", ")
-            )]);
+            )
         }
     };
 
@@ -6933,13 +7190,11 @@ fn apply_setup_wizard(app: &mut App) -> Option<String> {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => {
-            fail_after_write(
-                app,
+            return Err(fail_after_write(
                 &backups,
                 &[],
                 format!("cannot read {}: {e}", env_path.display()),
-            );
-            return None;
+            ));
         }
     };
     let env_text = edit_env_text(&env_existing, &env_updates);
@@ -6949,8 +7204,7 @@ fn apply_setup_wizard(app: &mut App) -> Option<String> {
         } else {
             vec![&env_path]
         };
-        fail_after_write(app, &backups, &created, e);
-        return None;
+        return Err(fail_after_write(&backups, &created, e));
     }
 
     let write_config = (|| -> Result<(), String> {
@@ -6966,29 +7220,50 @@ fn apply_setup_wizard(app: &mut App) -> Option<String> {
         if !config_existed {
             created.push(&config_path);
         }
-        fail_after_write(app, &backups, &created, e);
-        return None;
+        return Err(fail_after_write(&backups, &created, e));
     }
 
-    let mut lines = vec!["Setup saved.".to_owned()];
-    for (_, backup) in &backups {
-        lines.push(format!(
-            "Previous config backed up to: {}",
-            backup.display()
-        ));
+    Ok(SetupApplyOk {
+        effective_model: setup_effective_model(draft),
+        backups: backups.iter().map(|(_, backup)| backup.clone()).collect(),
+        config_path,
+        env_path,
+    })
+}
+
+/// Apply the wizard draft through the shared transaction and
+/// push the user-facing notices. Returns the effective model
+/// on success (the runner installs it as the session model
+/// override). The wizard is closed either way.
+fn apply_setup_wizard(app: &mut App) -> Option<String> {
+    let wizard = app.setup.take()?;
+    match apply_setup_draft(&wizard.home, &wizard.draft) {
+        Ok(applied) => {
+            let mut lines = vec!["Setup saved.".to_owned()];
+            for backup in &applied.backups {
+                lines.push(format!(
+                    "Previous config backed up to: {}",
+                    backup.display()
+                ));
+            }
+            lines.push(format!(
+                "Wrote {} and {}.",
+                applied.config_path.display(),
+                applied.env_path.display()
+            ));
+            lines.push(format!(
+                "Model {} applies in this session; the API key, base URL, and max turns apply on next TUI launch.",
+                applied.effective_model
+            ));
+            lines.push("Restart the gateway/dashboard to apply outside this TUI.".to_owned());
+            app.push_system(&lines);
+            Some(applied.effective_model)
+        }
+        Err(e) => {
+            app.push_system(&[e]);
+            None
+        }
     }
-    lines.push(format!(
-        "Wrote {} and {}.",
-        config_path.display(),
-        env_path.display()
-    ));
-    lines.push(format!(
-        "Model {} applies in this session; the API key, base URL, and max turns apply on next TUI launch.",
-        setup_effective_model(draft)
-    ));
-    lines.push("Restart the gateway/dashboard to apply outside this TUI.".to_owned());
-    app.push_system(&lines);
-    Some(setup_effective_model(draft))
 }
 
 /// Retired upstream slash names -> their current spelling
@@ -7490,7 +7765,7 @@ fn build_learn_prompt(user_request: &str) -> String {
 }
 
 /// Human label for a stored cron schedule.
-fn cron_schedule_label(schedule: &hermes_cron::Schedule) -> String {
+pub(crate) fn cron_schedule_label(schedule: &hermes_cron::Schedule) -> String {
     match schedule {
         hermes_cron::Schedule::Cron { expr } => expr.clone(),
         hermes_cron::Schedule::Interval { minutes } => format!("every {minutes}m"),
@@ -7499,7 +7774,7 @@ fn cron_schedule_label(schedule: &hermes_cron::Schedule) -> String {
 }
 
 /// Human label for a cron job state.
-fn cron_state_label(state: hermes_cron::JobState) -> &'static str {
+pub(crate) fn cron_state_label(state: hermes_cron::JobState) -> &'static str {
     match state {
         hermes_cron::JobState::Scheduled => "scheduled",
         hermes_cron::JobState::Paused => "paused",
@@ -7510,7 +7785,10 @@ fn cron_state_label(state: hermes_cron::JobState) -> &'static str {
 
 /// Resolve a `/cron` id token: exact id wins, else a unique id
 /// prefix; ambiguous/missing tokens are honest errors.
-fn cron_resolve_id(store: &hermes_cron::CronStore, token: &str) -> Result<String, String> {
+pub(crate) fn cron_resolve_id(
+    store: &hermes_cron::CronStore,
+    token: &str,
+) -> Result<String, String> {
     if store.get_job(token).map_err(|e| e.to_string())?.is_some() {
         return Ok(token.to_owned());
     }
@@ -7535,71 +7813,90 @@ fn cron_resolve_id(store: &hermes_cron::CronStore, token: &str) -> Result<String
     }
 }
 
-/// `/cron add <schedule> <prompt>`: schedule is a 5-field cron
-/// expression or `every <interval>` (whole minutes). Opens the
-/// store for writing (the explicit create verb bootstraps it).
-fn cron_add(app: &mut App, ctx: &ChatContext, rest: &str) {
-    let usage = "Usage: /cron add <5-field cron|every <interval>> <prompt>";
+/// Shared `/cron add` + CLI `hermes cron create` schedule
+/// grammar parser: `every <interval> <prompt>`, a bare
+/// whole-minute duration (`30m <prompt>`, upstream parity),
+/// or a 5-field cron expression followed by the prompt. `Err`
+/// carries the exact user-facing line (usage or refusal) both
+/// surfaces print verbatim.
+pub(crate) fn parse_cron_schedule_arg(
+    rest: &str,
+) -> Result<(hermes_cron::Schedule, String), String> {
+    const USAGE: &str = "Usage: /cron add <5-field cron|every <interval>> <prompt>";
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.is_empty() {
-        app.push_system(&[usage.to_owned()]);
-        return;
+        return Err(USAGE.to_owned());
     }
-    let (schedule, prompt): (hermes_cron::Schedule, String) = if tokens[0]
-        .eq_ignore_ascii_case("every")
-    {
-        if tokens.len() < 3 {
-            app.push_system(&[usage.to_owned()]);
-            return;
-        }
-        match parse_interval_token(tokens[1])
+    let interval_schedule = |word: &str| -> Option<hermes_cron::Schedule> {
+        parse_interval_token(word)
             .filter(|s| s % 60 == 0 && *s >= 60)
             .and_then(|seconds| hermes_cron::Schedule::interval((seconds / 60) as i64).ok())
-        {
-            Some(schedule) => (schedule, tokens[2..].join(" ")),
-            None => {
-                app.push_system(&[format!(
-                        "Cannot parse interval {} (use whole minutes: 30m, 90min, 2h, 1d). Nothing was changed.",
-                        tokens[1]
-                    )]);
-                return;
-            }
-        }
-    } else {
-        if tokens.len() < 6 {
-            app.push_system(&[usage.to_owned()]);
-            return;
-        }
-        match hermes_cron::Schedule::cron(tokens[..5].join(" ")) {
-            Ok(schedule) => (schedule, tokens[5..].join(" ")),
-            Err(e) => {
-                app.push_system(&[format!("Cannot add job: {e}. Nothing was changed.")]);
-                return;
-            }
-        }
     };
-    let store = match hermes_cron::CronStore::open(&ctx.profile_home.join("cron.db")) {
-        Ok(store) => store,
+    if tokens[0].eq_ignore_ascii_case("every") {
+        if tokens.len() < 3 {
+            return Err(USAGE.to_owned());
+        }
+        return match interval_schedule(tokens[1]) {
+            Some(schedule) => Ok((schedule, tokens[2..].join(" "))),
+            None => Err(format!(
+                "Cannot parse interval {} (use whole minutes: 30m, 90min, 2h, 1d). Nothing was changed.",
+                tokens[1]
+            )),
+        };
+    }
+    if tokens.len() >= 2
+        && tokens[0].chars().any(|c| c.is_ascii_alphabetic())
+        && let Some(schedule) = interval_schedule(tokens[0])
+    {
+        return Ok((schedule, tokens[1..].join(" ")));
+    }
+    if tokens.len() < 6 {
+        return Err(USAGE.to_owned());
+    }
+    match hermes_cron::Schedule::cron(tokens[..5].join(" ")) {
+        Ok(schedule) => Ok((schedule, tokens[5..].join(" "))),
+        Err(e) => Err(format!("Cannot add job: {e}. Nothing was changed.")),
+    }
+}
+
+/// `/cron add <schedule> <prompt>`: parses with the shared
+/// grammar and inserts through the shared core (the explicit
+/// create verb bootstraps the store).
+fn cron_add(app: &mut App, ctx: &ChatContext, rest: &str) {
+    let (schedule, prompt) = match parse_cron_schedule_arg(rest) {
+        Ok(parsed) => parsed,
         Err(e) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
+            app.push_system(&[e]);
             return;
         }
     };
-    let now = jiff::ZonedDateTime::now();
-    let job = hermes_cron::NewJob::prompt(schedule, prompt.clone());
-    match store.create_job(&job, &now) {
+    match super::cron_add_job(
+        &ctx.profile_home,
+        schedule,
+        &prompt,
+        None,
+        "local".to_owned(),
+        String::new(),
+        true,
+        None,
+    ) {
         Ok(created) => app.push_system(&[format!(
             "Added job {} ({}): {}",
             created.id.chars().take(8).collect::<String>(),
             cron_schedule_label(&created.schedule),
             clip_chars(&prompt, 60)
         )]),
-        Err(e) => app.push_system(&[format!("Cannot add job: {e}. Nothing was changed.")]),
+        Err((true, e)) => {
+            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")])
+        }
+        Err((false, e)) => app.push_system(&[format!("Cannot add job: {e}. Nothing was changed.")]),
     }
 }
 
 /// `/cron pause|resume|delete <id>`: exists-gated (store and
-/// job must already exist; reads/misses never mutate).
+/// job must already exist; reads/misses never mutate). The
+/// mutation itself is the shared `cron_mutate_job` core; this
+/// arm only adds the usage line for a missing id token.
 fn cron_mutate(app: &mut App, ctx: &ChatContext, action: &str, rest: &str) {
     let canonical = if action == "remove" || action == "rm" {
         "delete"
@@ -7611,51 +7908,46 @@ fn cron_mutate(app: &mut App, ctx: &ChatContext, action: &str, rest: &str) {
         app.push_system(&[format!("Usage: /cron {canonical} <id>")]);
         return;
     }
-    let db_path = ctx.profile_home.join("cron.db");
-    if !db_path.is_file() {
-        app.push_system(&["No scheduled jobs yet. Nothing was changed.".to_owned()]);
-        return;
+    match super::cron_mutate_job(&ctx.profile_home, canonical, token) {
+        Ok(line) => app.push_system(&[line]),
+        Err(e) => app.push_system(&[e]),
     }
-    let store = match hermes_cron::CronStore::open(&db_path) {
-        Ok(store) => store,
-        Err(e) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
-            return;
-        }
-    };
-    let id = match cron_resolve_id(&store, token) {
-        Ok(id) => id,
-        Err(e) => {
-            app.push_system(&[e]);
-            return;
-        }
-    };
-    let short: String = id.chars().take(8).collect();
-    let now = jiff::ZonedDateTime::now();
-    let line = match canonical {
-        "pause" => match store.pause_job(&id, &now) {
-            Ok(job) => format!(
-                "Paused job {short} ({}): {}",
-                cron_state_label(job.state),
-                clip_chars(&job.payload, 60)
-            ),
-            Err(e) => format!("Cannot pause job: {e}. Nothing was changed."),
-        },
-        "resume" => match store.resume_job(&id, &now) {
-            Ok(job) => format!(
-                "Resumed job {short} ({}): {}",
-                cron_state_label(job.state),
-                clip_chars(&job.payload, 60)
-            ),
-            Err(e) => format!("Cannot resume job: {e}. Nothing was changed."),
-        },
-        _ => match store.delete_job(&id) {
-            Ok(true) => format!("Deleted job {short}."),
-            Ok(false) => format!("No such job {token}."),
-            Err(e) => format!("Cannot delete job: {e}. Nothing was changed."),
-        },
-    };
-    app.push_system(&[line]);
+}
+
+/// Format loaded cron jobs for both surfaces: one header plus
+/// one line per job. Without `include_all`, completed and
+/// error jobs are filtered out (the CLI `list` default; the
+/// TUI `/cron` list passes `true` as it always has).
+pub(crate) fn format_cron_lines(jobs: &[hermes_cron::Job], include_all: bool) -> Vec<String> {
+    let visible: Vec<&hermes_cron::Job> = jobs
+        .iter()
+        .filter(|job| {
+            include_all
+                || !matches!(
+                    job.state,
+                    hermes_cron::JobState::Completed | hermes_cron::JobState::Error
+                )
+        })
+        .collect();
+    if visible.is_empty() {
+        return vec!["No scheduled jobs.".to_owned()];
+    }
+    let mut lines = vec![format!("Cron jobs ({}):", visible.len())];
+    for job in &visible {
+        let id_prefix: String = job.id.chars().take(12).collect();
+        let name = job.name.clone().unwrap_or_else(|| "(unnamed)".to_owned());
+        let next = job
+            .next_due_ts
+            .map(|ts| ts.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let last = job.last_status.clone().unwrap_or_else(|| "-".to_owned());
+        lines.push(format!(
+            "{id_prefix} {name} — {}, {}, next: {next}, last: {last}",
+            cron_schedule_label(&job.schedule),
+            cron_state_label(job.state)
+        ));
+    }
+    lines
 }
 
 /// `/cron` read lines: opens the profile's `cron.db` only when it
@@ -7672,25 +7964,540 @@ fn cron_lines(profile_home: &std::path::Path) -> Vec<String> {
     };
     match store.list_jobs() {
         Err(e) => vec![format!("Cannot list cron jobs: {e}")],
-        Ok(jobs) if jobs.is_empty() => vec!["No scheduled jobs.".to_owned()],
-        Ok(jobs) => {
-            let mut lines = vec![format!("Cron jobs ({}):", jobs.len())];
-            for job in &jobs {
-                let id_prefix: String = job.id.chars().take(12).collect();
-                let name = job.name.clone().unwrap_or_else(|| "(unnamed)".to_owned());
-                let next = job
-                    .next_due_ts
-                    .map(|ts| ts.to_string())
-                    .unwrap_or_else(|| "-".to_owned());
-                let last = job.last_status.clone().unwrap_or_else(|| "-".to_owned());
-                lines.push(format!(
-                    "{id_prefix} {name} — {}, {}, next: {next}, last: {last}",
-                    cron_schedule_label(&job.schedule),
-                    cron_state_label(job.state)
-                ));
+        Ok(jobs) => format_cron_lines(&jobs, true),
+    }
+}
+
+/// Split a slash argument into tokens, honoring double quotes and
+/// backslash escapes inside them (upstream `shlex.split` for
+/// `/blueprint` values). An unterminated quote falls back to plain
+/// whitespace splitting (upstream `ValueError` fallback).
+fn split_command_tokens(arg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut started = false;
+    for c in arg.chars() {
+        if escaped {
+            if in_quotes {
+                current.push(c);
+            } else {
+                current.push('\\');
+                current.push(c);
             }
-            lines
+            escaped = false;
+            started = true;
+            continue;
         }
+        match c {
+            '\\' if in_quotes => escaped = true,
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if started || !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            other => {
+                current.push(other);
+                started = true;
+            }
+        }
+    }
+    if in_quotes {
+        return arg.split_whitespace().map(str::to_owned).collect();
+    }
+    if started || !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// One-line rendering of a suggestions-store error. Corrupt files get
+/// the exact `unreadable` wording (the file is never overwritten).
+fn suggestions_error_line(e: &hermes_cron::CronError) -> String {
+    match e {
+        hermes_cron::CronError::CorruptSuggestions { path, detail } => format!(
+            "Suggestions file unreadable ({}): {detail}. Nothing was changed.",
+            path.display()
+        ),
+        other => format!("Cannot read suggestions: {other}. Nothing was changed."),
+    }
+}
+
+/// `/suggestions` command body (upstream `suggestions_cmd` grammar):
+/// list pending, accept/dismiss by ref, seed the catalog, clear
+/// resolved. Zone for naive ISO schedules is UTC (same as `/cron add`).
+fn suggestions_command(app: &mut App, ctx: &ChatContext, arg: &str) {
+    let store = hermes_cron::SuggestionStore::new(hermes_cron::SuggestionStore::path_for_profile(
+        &ctx.profile_home,
+    ));
+    let mut parts = arg.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or("").to_lowercase();
+    let rest = parts.next().map(str::trim).unwrap_or("");
+    let now = jiff::ZonedDateTime::now();
+    match verb.as_str() {
+        "" => {
+            let result = store.list_pending();
+            match result {
+                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
+                Ok(pending) if pending.is_empty() => app.push_system(&[
+                    "No suggested automations right now.".to_owned(),
+                    "Try `/suggestions catalog` to see the curated starter set, or install a blueprint skill to get one."
+                        .to_owned(),
+                ]),
+                Ok(pending) => {
+                    let mut lines = vec![
+                        "Suggested automations — `/suggestions accept N` or `dismiss N`:"
+                            .to_owned(),
+                    ];
+                    for (i, s) in pending.iter().enumerate() {
+                        let sched = if s.job_spec.schedule.is_empty() {
+                            "?".to_owned()
+                        } else {
+                            s.job_spec.schedule.clone()
+                        };
+                        lines.push(format!(
+                            "  {}. {}  [{sched}]  ({})",
+                            i + 1,
+                            s.title,
+                            s.source
+                        ));
+                        if !s.description.trim().is_empty() {
+                            lines.push(format!("     {}", s.description.trim()));
+                        }
+                    }
+                    app.push_system(&lines);
+                }
+            }
+        }
+        "accept" | "add" | "schedule" => {
+            if rest.is_empty() {
+                app.push_system(&["Usage: /suggestions accept <number|id>".to_owned()]);
+                return;
+            }
+            // Pre-check so a miss never bootstraps an empty cron.db.
+            match store.get_suggestion(rest) {
+                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
+                Ok(None) => app.push_system(&[format!(
+                    "No pending suggestion matches '{rest}'. Run /suggestions to list them."
+                )]),
+                Ok(Some(found)) if found.status != hermes_cron::suggestions::STATUS_PENDING => {
+                    app.push_system(&[format!(
+                        "No pending suggestion matches '{rest}'. Run /suggestions to list them."
+                    )]);
+                }
+                Ok(Some(_)) => {
+                    let cron = match hermes_cron::CronStore::open(&ctx.profile_home.join("cron.db"))
+                    {
+                        Ok(store) => store,
+                        Err(e) => {
+                            app.push_system(&[format!(
+                                "Cannot open cron store: {e}. Nothing was changed."
+                            )]);
+                            return;
+                        }
+                    };
+                    match store.accept(rest, &cron, "UTC", &now) {
+                        Ok(Some(outcome)) => {
+                            let name = outcome.job.name.clone().unwrap_or_else(|| "automation".to_owned());
+                            let mut line = format!(
+                                "Scheduled '{name}' ({}).",
+                                cron_schedule_label(&outcome.job.schedule)
+                            );
+                            if outcome.origin_mapped_to_local {
+                                line.push_str(" (deliver: local in this build)");
+                            }
+                            line.push_str(" Manage it with /cron.");
+                            app.push_system(&[line]);
+                        }
+                        Ok(None) => app.push_system(&[format!(
+                            "No pending suggestion matches '{rest}'. Run /suggestions to list them."
+                        )]),
+                        Err(e @ hermes_cron::CronError::AcceptMarkFailed(_)) => {
+                            app.push_system(&[e.to_string()]);
+                        }
+                        Err(e) => app.push_system(&[format!(
+                            "Cannot schedule suggestion: {e}. Nothing was changed."
+                        )]),
+                    }
+                }
+            }
+        }
+        "dismiss" | "no" | "reject" => {
+            if rest.is_empty() {
+                app.push_system(&["Usage: /suggestions dismiss <number|id>".to_owned()]);
+                return;
+            }
+            match store.dismiss(rest, &now) {
+                Ok(true) => {
+                    app.push_system(&["Dismissed. Won't suggest that again.".to_owned()])
+                }
+                Ok(false) => app.push_system(&[format!("No pending suggestion matches '{rest}'.")]),
+                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
+            }
+        }
+        "catalog" => match store.seed_catalog(&now) {
+            Err(e) => app.push_system(&[suggestions_error_line(&e)]),
+            Ok(created) if created.is_empty() => app.push_system(&[
+                "No new catalog automations to add (already offered, dismissed, or your suggestion list is full). Run /suggestions to see pending."
+                    .to_owned(),
+            ]),
+            Ok(created) => {
+                let titles: Vec<&str> = created.iter().map(|c| c.title.as_str()).collect();
+                app.push_system(&[
+                    format!("Added {} suggestion(s): {}.", created.len(), titles.join(", ")),
+                    "Run /suggestions to review.".to_owned(),
+                ]);
+            }
+        },
+        "clear" => match store.clear_resolved(&now) {
+            Ok(n) => app.push_system(&[format!("Cleared {n} resolved suggestion record(s).")]),
+            Err(e) => app.push_system(&[suggestions_error_line(&e)]),
+        },
+        _ => app.push_system(&[
+            "Usage:".to_owned(),
+            "  /suggestions              list pending".to_owned(),
+            "  /suggestions accept N     schedule suggestion N".to_owned(),
+            "  /suggestions dismiss N    dismiss suggestion N".to_owned(),
+            "  /suggestions catalog      add curated starter automations".to_owned(),
+            "  /suggestions clear        housekeeping".to_owned(),
+        ]),
+    }
+}
+
+/// `/blueprint` command body (upstream `blueprint_cmd` grammar minus
+/// the agent-seed turn: this build has no `cronjob` tool for an agent
+/// to create the job with, so `<name>` with no values prints its slot
+/// schema as honest usage instead of a fake conversational wizard).
+/// `<name> slot=value …` fills and creates the job directly;
+/// skills-bearing blueprints refuse honestly (scheduled jobs cannot
+/// load skills in this build yet).
+fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
+    let catalog = hermes_cron::blueprint::list_blueprints();
+    let tokens = split_command_tokens(arg);
+    if tokens.is_empty() {
+        let mut lines = vec![
+            "Automation Blueprints — `/blueprint <name>` shows its slots; pass values inline to create:"
+                .to_owned(),
+        ];
+        for bp in catalog {
+            lines.push(format!("  • {} — {}", bp.key, bp.title));
+            lines.push(format!("    {}", bp.description));
+        }
+        lines.push(
+            "Tip: `/blueprint <name> slot=value …` creates it directly, e.g. `/blueprint morning-brief time=08:00`."
+                .to_owned(),
+        );
+        app.push_system(&lines);
+        return;
+    }
+    let query = tokens[0].clone();
+    let mut values: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for tok in &tokens[1..] {
+        if let Some((k, v)) = tok.split_once('=')
+            && !k.trim().is_empty()
+        {
+            values.insert(k.trim().to_owned(), v.trim().to_owned());
+        }
+    }
+    let bp = match hermes_cron::match_blueprint(&query, catalog) {
+        hermes_cron::BlueprintMatch::One(bp) => bp,
+        hermes_cron::BlueprintMatch::Many(candidates) => {
+            let mut lines = vec![format!("'{query}' matches several blueprints — which one?")];
+            for cand in &candidates {
+                lines.push(format!("  • {} — {}", cand.key, cand.title));
+            }
+            lines.push("Run `/blueprint <name>` with one of the names above.".to_owned());
+            app.push_system(&lines);
+            return;
+        }
+        hermes_cron::BlueprintMatch::None { close } => {
+            let mut line = format!("No automation blueprint matches '{query}'.");
+            if !close.is_empty() {
+                line.push_str(&format!(" Did you mean: {}?", close.join(", ")));
+            }
+            line.push_str(" Run /blueprint to see the catalog.");
+            app.push_system(&[line]);
+            return;
+        }
+    };
+    if values.is_empty() {
+        let mut lines = vec![format!(
+            "Setting up '{}' ({}). Pass the values inline:",
+            bp.title,
+            hermes_cron::humanize_schedule(bp)
+        )];
+        for slot in bp.slots {
+            let mut text = format!("  - {} ({})", slot.label, slot.name);
+            if !slot.options.is_empty() {
+                text.push_str(&format!(" — one of: {}", slot.options.join(", ")));
+            }
+            if let Some(default) = slot.default
+                && !default.is_empty()
+            {
+                text.push_str(&format!(" [default: {default}]"));
+            }
+            if slot.optional {
+                text.push_str(" (optional)");
+            }
+            if !slot.help.is_empty() {
+                text.push_str(&format!(" — {}", slot.help));
+            }
+            lines.push(text);
+        }
+        lines.push(format!(
+            "Example: {}",
+            hermes_cron::blueprint::blueprint_slash_command(bp, &values)
+        ));
+        app.push_system(&lines);
+        return;
+    }
+    let spec = match hermes_cron::fill_blueprint(bp, &values) {
+        Ok(spec) => spec,
+        Err(e) => {
+            app.push_system(&[
+                format!("Can't set up '{}': {e}", bp.title),
+                format!(
+                    "Or run /blueprint {} to see its slot values and pass them inline.",
+                    bp.key
+                ),
+            ]);
+            return;
+        }
+    };
+    if !spec.skills.is_empty() {
+        app.push_system(&[format!(
+            "Can't set up '{}': this blueprint needs skill(s) {}, which scheduled jobs cannot load in this build yet. Nothing was changed.",
+            bp.title,
+            spec.skills.join(", ")
+        )]);
+        return;
+    }
+    let now = jiff::ZonedDateTime::now();
+    let schedule =
+        match hermes_cron::parse_schedule_str(&spec.schedule, &jiff::tz::TimeZone::UTC, &now) {
+            Ok(schedule) => schedule,
+            Err(e) => {
+                app.push_system(&[format!(
+                    "Can't set up '{}': {e}. Nothing was changed.",
+                    bp.title
+                )]);
+                return;
+            }
+        };
+    let store = match hermes_cron::CronStore::open(&ctx.profile_home.join("cron.db")) {
+        Ok(store) => store,
+        Err(e) => {
+            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
+            return;
+        }
+    };
+    let (platform, origin_mapped) = hermes_cron::platform_for_deliver(&spec.deliver);
+    let mut job = hermes_cron::NewJob::prompt(schedule, spec.prompt.clone());
+    job.name = Some(spec.name.clone());
+    job.platform = platform;
+    match store.create_job(&job, &now) {
+        Ok(created) => {
+            let label = cron_schedule_label(&created.schedule);
+            if origin_mapped {
+                app.push_system(&[format!(
+                    "Scheduled '{}' ({label}) (deliver: local in this build; origin delivery is not wired). Manage it with /cron.",
+                    bp.title
+                )]);
+            } else {
+                app.push_system(&[format!(
+                    "Scheduled '{}' ({label}), delivering to {}. Manage it with /cron.",
+                    bp.title, spec.deliver
+                )]);
+            }
+        }
+        Err(e) => app.push_system(&[format!(
+            "Can't set up '{}': {e}. Nothing was changed.",
+            bp.title
+        )]),
+    }
+}
+
+/// `/kanban` mutation lines for the kernel-backed verbs
+/// (claim/complete/block/unblock/promote/link/reclaim): each
+/// is one `KanbanDb` kernel call on the profile board (the
+/// create verb bootstraps like `/kanban create` does). Errors
+/// surface the kernel's typed message; nothing here fakes a
+/// transition the kernel refused.
+fn kanban_mutate_lines(profile_home: &std::path::Path, verb: &str, rest: &str) -> Vec<String> {
+    let db_path = profile_home.join("kanban.db");
+    let db = match hermes_kanban::KanbanDb::open(&db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            return vec![format!(
+                "Cannot open kanban board: {e}. Nothing was changed."
+            )];
+        }
+    };
+    let now = hermes_kanban::now_unix();
+    let first_token = |text: &str| text.split_whitespace().next().unwrap_or("").to_owned();
+    match verb {
+        "claim" => {
+            let id = first_token(rest);
+            if id.is_empty() {
+                return vec!["Usage: /kanban claim <task-id>".to_owned()];
+            }
+            let lock = format!("tui:{}", std::process::id());
+            match db.claim_task(&id, Some(&lock), 0, None, now) {
+                Ok(Some(claim)) => vec![format!(
+                    "Claimed task {} (run {}).",
+                    claim.task_id, claim.run_id
+                )],
+                Ok(None) => vec![format!(
+                    "Cannot claim task {id}: task is not ready (missing, claimed, blocked, or parents incomplete)."
+                )],
+                Err(e) => vec![format!("Cannot claim task {id}: {e}.")],
+            }
+        }
+        "complete" => {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let id = parts.next().unwrap_or("").trim().to_owned();
+            if id.is_empty() {
+                return vec!["Usage: /kanban complete <task-id> [result]".to_owned()];
+            }
+            let result_text = parts.next().map(str::trim).unwrap_or("");
+            let task = match db.get_task(&id) {
+                Ok(Some(task)) => task,
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            };
+            let opts = hermes_kanban::CompleteOpts {
+                result: (!result_text.is_empty()).then(|| result_text.to_owned()),
+                summary: None,
+                expected_run_id: task.current_run_id,
+                force: false,
+                observed_pr_head_sha: None,
+            };
+            match db.complete_task(&id, &opts, now) {
+                Ok(_) => vec![format!("Task {id} completed.")],
+                Err(e) => vec![format!("Cannot complete task {id}: {e}.")],
+            }
+        }
+        "block" => {
+            let mut id = String::new();
+            let mut kind_word: Option<String> = None;
+            let mut reason_words: Vec<&str> = Vec::new();
+            let mut tokens = rest.split_whitespace().peekable();
+            while let Some(token) = tokens.next() {
+                match token {
+                    "--kind" => {
+                        kind_word = tokens.next().map(str::to_owned);
+                    }
+                    "--reason" => {
+                        while let Some(next) = tokens.peek() {
+                            if next.starts_with("--") {
+                                break;
+                            }
+                            reason_words.push(tokens.next().unwrap_or(""));
+                        }
+                    }
+                    _ if id.is_empty() => id = token.to_owned(),
+                    _ => {}
+                }
+            }
+            if id.is_empty() {
+                return vec![
+                    "Usage: /kanban block <task-id> [--kind <kind>] [--reason <text>]".to_owned(),
+                ];
+            }
+            let kind = match kind_word.as_deref() {
+                None => hermes_kanban::BlockKind::Dependency,
+                Some(word) => match hermes_kanban::BlockKind::from_db_str(word) {
+                    Some(kind) => kind,
+                    None => {
+                        return vec!["Usage: /kanban block <task-id> [--kind dependency|needs_input|capability|transient] [--reason <text>]".to_owned()];
+                    }
+                },
+            };
+            let reason = reason_words.join(" ");
+            let task = match db.get_task(&id) {
+                Ok(Some(task)) => task,
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            };
+            match db.block_task(
+                &id,
+                Some(kind),
+                (!reason.is_empty()).then_some(reason.as_str()),
+                task.current_run_id,
+                now,
+            ) {
+                Ok(true) => vec![format!("Task {id} blocked ({}).", kind.as_str())],
+                Ok(false) => vec![format!(
+                    "Task {id} was not blocked (already blocked with a kind, or a claim moved it)."
+                )],
+                Err(e) => vec![format!("Cannot block task {id}: {e}.")],
+            }
+        }
+        "unblock" => {
+            let id = first_token(rest);
+            if id.is_empty() {
+                return vec!["Usage: /kanban unblock <task-id>".to_owned()];
+            }
+            match db.unblock_task(&id, now) {
+                Ok(true) => vec![format!("Task {id} unblocked.")],
+                Ok(false) => vec![format!("Task {id} is not blocked.")],
+                Err(e) => vec![format!("Cannot unblock task {id}: {e}.")],
+            }
+        }
+        "promote" => {
+            let id = first_token(rest);
+            if id.is_empty() {
+                return vec!["Usage: /kanban promote <task-id>".to_owned()];
+            }
+            match db.promote_task(&id, "tui", None, now) {
+                Ok(true) => vec![format!("Task {id} promoted.")],
+                Ok(false) => vec![format!(
+                    "Task {id} cannot be promoted now (not in todo, or parents incomplete)."
+                )],
+                Err(e) => vec![format!("Cannot promote task {id}: {e}.")],
+            }
+        }
+        "link" => {
+            let mut tokens = rest.split_whitespace();
+            let parent = tokens.next().unwrap_or("").to_owned();
+            let child = tokens.next().unwrap_or("").to_owned();
+            if parent.is_empty() || child.is_empty() {
+                return vec!["Usage: /kanban link <parent-id> <child-id>".to_owned()];
+            }
+            match db.link_tasks(&parent, &child) {
+                Ok(true) => vec![format!("Linked {parent} → {child}.")],
+                Ok(false) => vec!["Cannot link: both tasks must exist.".to_owned()],
+                Err(e) => vec![format!("Cannot link tasks: {e}.")],
+            }
+        }
+        "reclaim" => {
+            let id = first_token(rest);
+            if id.is_empty() {
+                return vec!["Usage: /kanban reclaim <task-id>".to_owned()];
+            }
+            let task = match db.get_task(&id) {
+                Ok(Some(task)) => task,
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            };
+            let Some(run_id) = task.current_run_id else {
+                return vec![format!("Task {id} has no live claim to release.")];
+            };
+            match db.release_claim(&id, run_id, "reclaimed", None, now) {
+                Ok(true) => vec![format!("Released claim on task {id}.")],
+                Ok(false) => vec![format!("Task {id} has no live claim to release.")],
+                Err(e) => vec![format!("Cannot reclaim task {id}: {e}.")],
+            }
+        }
+        _ => vec![format!(
+            "/kanban {verb} is not available in this build: board changes are not wired into this terminal UI (use /kanban to list tasks). Nothing was changed."
+        )],
     }
 }
 
@@ -7704,20 +8511,13 @@ fn kanban_lines(profile_home: &std::path::Path, arg: &str) -> Vec<String> {
     const MUTATIONS: &[&str] = &[
         "create",
         "add",
-        "claim",
         "comment",
-        "complete",
         "dispatch",
         "assign",
-        "block",
-        "unblock",
         "delete",
         "remove",
         "edit",
-        "link",
-        "promote",
         "archive",
-        "reclaim",
         "decompose",
     ];
     if MUTATIONS.contains(&verb.as_str()) {
@@ -7730,7 +8530,7 @@ fn kanban_lines(profile_home: &std::path::Path, arg: &str) -> Vec<String> {
         "" | "list" | "ls" | "show" | "stats" | "status"
     ) {
         return vec![
-            "Usage: /kanban [list|show <id>|stats] — the board is read-only in this build."
+            "Usage: /kanban [list|show <id>|stats|create <title>|claim <id>|complete <id> [result]|block <id>|unblock <id>|promote <id>|link <parent> <child>|reclaim <id>]"
                 .to_owned(),
         ];
     }
@@ -7944,9 +8744,9 @@ fn worktree_list_lines(cwd: &std::path::Path) -> Vec<String> {
 }
 
 /// `state_meta` read for goal/loop records (single-statement
-/// reads on the holder connection; the TUI is the only writer
-/// of these keys in this build — cross-process CAS is the
-/// deferred store-adapter slice, TODO).
+/// reads on the holder connection). Test-only since the
+/// canonical stores replaced the wave-6 direct-row readers.
+#[cfg(test)]
 fn state_meta_get(ctx: &ChatContext, key: &str) -> Result<Option<String>, String> {
     let key = key.to_owned();
     ctx.store
@@ -7961,7 +8761,8 @@ fn state_meta_get(ctx: &ChatContext, key: &str) -> Result<Option<String>, String
         .map_err(|e| e.to_string())
 }
 
-/// `state_meta` upsert for goal/loop records.
+/// `state_meta` upsert for goal/loop records (test-only).
+#[cfg(test)]
 fn state_meta_set(ctx: &ChatContext, key: &str, value: &str) -> Result<(), String> {
     let key = key.to_owned();
     let value = value.to_owned();
@@ -7977,17 +8778,6 @@ fn state_meta_set(ctx: &ChatContext, key: &str, value: &str) -> Result<(), Strin
         .map_err(|e| e.to_string())
 }
 
-/// `state_meta` delete for goal/loop records.
-fn state_meta_delete(ctx: &ChatContext, key: &str) -> Result<(), String> {
-    let key = key.to_owned();
-    ctx.store
-        .with_connection(|conn| {
-            conn.execute("DELETE FROM state_meta WHERE key = ?1", [key.as_str()])?;
-            Ok(())
-        })
-        .map_err(|e| e.to_string())
-}
-
 /// Unix seconds now (goal/loop record timestamps).
 fn now_epoch_s() -> f64 {
     std::time::SystemTime::now()
@@ -7996,17 +8786,29 @@ fn now_epoch_s() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Default `/goal` turn budget (upstream `goals.py` default 20).
-const GOAL_DEFAULT_MAX_TURNS: u64 = 20;
-/// Default `/loop` tick budget (upstream `DEFAULT_MAX_TICKS`).
-const LOOP_DEFAULT_MAX_TICKS: u64 = 100;
 /// Minimum `/loop` interval in seconds (upstream settings floor).
 const LOOP_MIN_INTERVAL_SECONDS: u64 = 30;
-/// Driver-deferred line shared by `/goal` and `/loop` status.
-const AUTO_DRIVE_DEFERRED_LINE: &str = "Auto-continue driver is not wired in this build — the record is tracked here but turns are not driven automatically.";
+/// Idle-poll throttle for the parked-goal resume check, in
+/// seconds (upstream `_maybe_resume_parked_goal` 5.0s).
+const GOAL_BARRIER_CHECK_INTERVAL_S: f64 = 5.0;
+/// Idle-poll throttle for the loop due re-check, in seconds
+/// (upstream `_maybe_fire_loop_tick` 2.0s).
+const LOOP_TICK_CHECK_INTERVAL_S: f64 = 2.0;
+/// Consecutive loop until-judge failures (transport error or
+/// parse failure) that pause the loop (runner budget,
+/// `RunConfig::default` judge_fail_budget).
+const LOOP_JUDGE_FAIL_BUDGET: u32 = 5;
+/// Judge prompt truncations (upstream `judge_goal`).
+const JUDGE_GOAL_MAX_CHARS: usize = 2_000;
+const JUDGE_RESPONSE_MAX_CHARS: usize = 4_000;
+const JUDGE_CONTRACT_MAX_CHARS: usize = 2_500;
+const JUDGE_SUBGOALS_MAX_CHARS: usize = 2_000;
 
 /// Load + parse one JSON record from `state_meta`.
 /// `Ok(None)` = absent; `Ok(Some(null))` = present but corrupt.
+/// Test-only since the canonical stores replaced the wave-6
+/// direct-row readers.
+#[cfg(test)]
 fn meta_record(ctx: &ChatContext, key: &str) -> Result<Option<Option<serde_json::Value>>, String> {
     match state_meta_get(ctx, key)? {
         None => Ok(None),
@@ -8014,122 +8816,1061 @@ fn meta_record(ctx: &ChatContext, key: &str) -> Result<Option<Option<serde_json:
     }
 }
 
-/// `/goal` command body (minimal-real slice): status/set/
-/// pause/resume/clear/subgoals persisted in `state_meta`
-/// under `goal:<session>`. The auto-continue driver (judge +
-/// continuation turns) is deferred with an honest line —
-/// gates/wait/draft refuse in the arm below.
-fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: &str) {
-    let key = format!("goal:{effective_session}");
-    let load = |app: &mut App| -> Option<serde_json::Value> {
-        match meta_record(ctx, &key) {
-            Ok(Some(Some(value))) => Some(value),
-            Ok(Some(None)) => {
-                app.push_system(&[format!(
-                    "Goal record is unreadable (corrupt state_meta row {key}). Nothing was changed."
-                )]);
-                None
+/// Wave-6 → canonical `state_meta` translations (R2 Stage B).
+/// Wave-6 goal rows use `text`/`pause_reason`; wave-6 loop
+/// rows use `cadence`/`ticks_done`/`later` and conflate
+/// `--times` into `max_ticks`. Unshimmed, the canonical
+/// codecs decode those rows silently wrong (empty goal text,
+/// zero interval, immediately due). This wrapper translates
+/// the legacy shapes on read; `replace_meta` maps the
+/// translated CAS token back to the stored original text (or
+/// onto an already-canonical row with identical translation),
+/// so the canonical stores' CAS semantics hold unchanged.
+/// The first canonical write persists canonical JSON
+/// (rewrite-on-first-touch; reads never mutate). Corrupt rows
+/// pass through untouched and surface as typed corruption in
+/// the goals layer.
+#[derive(Clone)]
+struct ShimMetaStore {
+    inner: Arc<hermes_store::StoreHolder>,
+}
+
+fn shim_store(ctx: &ChatContext) -> ShimMetaStore {
+    ShimMetaStore {
+        inner: ctx.store.clone(),
+    }
+}
+
+fn goal_store(ctx: &ChatContext) -> hermes_goals::GoalStore<ShimMetaStore> {
+    hermes_goals::GoalStore::new(shim_store(ctx))
+}
+
+fn loop_store(ctx: &ChatContext) -> hermes_goals::LoopStore<ShimMetaStore> {
+    hermes_goals::LoopStore::new(shim_store(ctx))
+}
+
+fn shim_goal_raw(raw: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_owned();
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return raw.to_owned();
+    };
+    let mut changed = false;
+    let goal_present = obj
+        .get("goal")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !goal_present
+        && let Some(text) = obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    {
+        obj.insert("goal".to_owned(), serde_json::json!(text));
+        changed = true;
+    }
+    let paused_present = matches!(
+        obj.get("paused_reason"),
+        Some(serde_json::Value::String(s)) if !s.is_empty()
+    );
+    if !paused_present
+        && let Some(reason) = obj
+            .get("pause_reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+    {
+        obj.insert("paused_reason".to_owned(), serde_json::json!(reason));
+        changed = true;
+    }
+    if obj.remove("text").is_some() {
+        changed = true;
+    }
+    if obj.remove("pause_reason").is_some() {
+        changed = true;
+    }
+    if changed {
+        value.to_string()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn shim_loop_raw(raw: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_owned();
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return raw.to_owned();
+    };
+    let settings = hermes_goals::LoopSettings::default();
+    let mut changed = false;
+    if obj.get("ticks_fired").is_none()
+        && let Some(done) = obj.get("ticks_done").and_then(serde_json::Value::as_i64)
+    {
+        obj.insert("ticks_fired".to_owned(), serde_json::json!(done));
+        obj.remove("ticks_done");
+        changed = true;
+    }
+    if obj.get("mode").is_none() {
+        let cadence = obj.get("cadence").cloned();
+        let kind = cadence
+            .as_ref()
+            .and_then(|c| c.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let mut mode_changed = false;
+        match kind.as_deref() {
+            Some("self_paced") => {
+                obj.insert(
+                    "mode".to_owned(),
+                    serde_json::json!(hermes_goals::LoopMode::SelfPaced.as_str()),
+                );
+                obj.insert(
+                    "current_delay".to_owned(),
+                    serde_json::json!(settings.self_paced_floor_seconds as f64),
+                );
+                mode_changed = true;
             }
+            Some("interval") => {
+                let seconds = cadence
+                    .as_ref()
+                    .and_then(|c| c.get("seconds"))
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0)
+                    .max(settings.min_interval_seconds) as f64;
+                obj.insert(
+                    "mode".to_owned(),
+                    serde_json::json!(hermes_goals::LoopMode::Interval.as_str()),
+                );
+                obj.insert("interval_seconds".to_owned(), serde_json::json!(seconds));
+                obj.insert("current_delay".to_owned(), serde_json::json!(seconds));
+                let created_at = obj
+                    .get("created_at")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                let later = obj
+                    .get("later")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                obj.insert(
+                    "next_due_at".to_owned(),
+                    serde_json::json!(created_at + if later { seconds } else { 0.0 }),
+                );
+                mode_changed = true;
+            }
+            _ => {}
+        }
+        if mode_changed {
+            obj.remove("cadence");
+            obj.remove("later");
+            changed = true;
+        }
+    }
+    if matches!(obj.get("until"), None | Some(serde_json::Value::Null)) {
+        obj.insert("until".to_owned(), serde_json::json!(""));
+        changed = true;
+    }
+    let times = obj
+        .get("times")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let max_ticks = obj
+        .get("max_ticks")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    // Wave-6 conflated --times into max_ticks: only a
+    // sub-default max_ticks can have come from `--times N`
+    // (the `= 100` default case is indistinguishable and
+    // stays times=0 — documented loss in the R2 spec).
+    if times == 0
+        && (1..hermes_goals::LoopSettings::default().default_max_ticks).contains(&max_ticks)
+    {
+        obj.insert("times".to_owned(), serde_json::json!(max_ticks));
+        changed = true;
+    }
+    if changed {
+        value.to_string()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn shim_value_for_key(key: &str, raw: &str) -> String {
+    if key.starts_with(hermes_goals::GOAL_KEY_PREFIX) {
+        shim_goal_raw(raw)
+    } else if key.starts_with(hermes_goals::LOOP_KEY_PREFIX) {
+        shim_loop_raw(raw)
+    } else {
+        raw.to_owned()
+    }
+}
+
+impl hermes_goals::StateMetaStore for ShimMetaStore {
+    fn get_meta(&self, key: &str) -> std::result::Result<Option<String>, hermes_goals::StoreError> {
+        Ok(self
+            .inner
+            .get_state_meta(key)?
+            .map(|raw| shim_value_for_key(key, &raw)))
+    }
+
+    fn set_meta(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> std::result::Result<(), hermes_goals::StoreError> {
+        self.inner.set_state_meta(key, value)
+    }
+
+    fn delete_meta(&self, key: &str) -> std::result::Result<(), hermes_goals::StoreError> {
+        self.inner.delete_state_meta(key)
+    }
+
+    fn replace_meta(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> std::result::Result<bool, hermes_goals::StoreError> {
+        let Some(expected) = expected else {
+            return self.inner.replace_state_meta(key, None, value);
+        };
+        if self.inner.replace_state_meta(key, Some(expected), value)? {
+            return Ok(true);
+        }
+        // The token may be a shim translation of the stored
+        // wave-6 original: land only over that exact original.
+        match self.inner.get_state_meta(key)? {
+            Some(current) if shim_value_for_key(key, &current) == expected => {
+                self.inner.replace_state_meta(key, Some(&current), value)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn list_meta_prefix(
+        &self,
+        prefix: &str,
+    ) -> std::result::Result<Vec<(String, String)>, hermes_goals::StoreError> {
+        Ok(self
+            .inner
+            .list_state_meta_prefix(prefix)?
+            .into_iter()
+            .map(|(key, raw)| {
+                let translated = shim_value_for_key(&key, &raw);
+                (key, translated)
+            })
+            .collect())
+    }
+}
+
+/// Goal judge system prompt (upstream `JUDGE_SYSTEM_PROMPT`,
+/// goals.py — verbatim; the judge replies with one JSON object).
+const JUDGE_SYSTEM_PROMPT: &str = "You are a strict judge evaluating whether an autonomous agent has achieved a user's stated goal. You receive the goal text, the agent's most recent response, and — when present — a list of background processes the agent has running. Decide one of four verdicts.\n\nDONE — the goal is fully satisfied:\n- The response explicitly confirms the goal was completed, OR\n- The response clearly shows the final deliverable was produced.\nDONE requires the deliverable to actually exist. If the response only explains why the goal cannot be reached, the verdict is BLOCKED, not DONE.\n\nBLOCKED — the goal cannot be satisfied as stated:\n- The response explains the goal is genuinely unachievable (impossible, out of scope, no valid path to the deliverable), or refuses to fabricate a deliverable that cannot exist, OR\n- The response explains progress is blocked and the next step needs user input to proceed.\nReturn BLOCKED with the reason describing what is blocking. BLOCKED is a refusal, not a completion — never return BLOCKED for a goal that was achieved.\nWhen the block is an error the agent hit (an HTTP status, an API, sign-in or token failure), quote the error text verbatim in the reason and attribute it only to a provider, service or credential the response itself names. Never infer one the response does not name — an unnamed 401 belongs to the model provider the agent was calling, not to some other service's token.\n\nWAIT — the goal is NOT done, but the next step is to wait for async work to finish rather than act again. Choose this ONLY when the agent's progress is genuinely gated on something running on its own:\n- A background process listed below is still running AND the response shows the agent is waiting on its result (e.g. a CI poller, build, test run, deploy). If the process has a session id, return it in ``wait_on_session`` — that releases when the process exits OR its watch_patterns trigger fires (use this for a long-lived watcher that signals mid-run and may never exit). Otherwise return its pid in ``wait_on_pid`` (releases on exit only).\n- The agent says it is rate-limited / backing off / must wait a fixed period — return seconds in ``wait_for_seconds``.\n- The agent has delegated subagents still running (stated below as active delegations) and the response says it is waiting on them with nothing else dispatchable — return ``wait_for_seconds`` between 600 and 1800. Their results wake the agent on their own; re-poking it now only produces a status recap.\nPicking WAIT parks the loop without burning a turn; it resumes automatically when the pid exits or the time elapses. Do NOT pick WAIT just because work remains — only when re-poking now would be pure busy-work because the agent can't progress until the async thing finishes.\n\nCONTINUE — not done, and there is a concrete next step the agent can take right now. This is the default when in doubt.\n\nReply ONLY with a single JSON object on one line. Shapes:\n{\"verdict\": \"done\", \"reason\": \"<one sentence>\"}\n{\"verdict\": \"blocked\", \"reason\": \"<one sentence>\"}\n{\"verdict\": \"continue\", \"reason\": \"<one sentence>\"}\n{\"verdict\": \"wait\", \"wait_on_session\": \"<id>\", \"reason\": \"<one sentence>\"}\n{\"verdict\": \"wait\", \"wait_on_pid\": <int>, \"reason\": \"<one sentence>\"}\n{\"verdict\": \"wait\", \"wait_for_seconds\": <int>, \"reason\": \"<one sentence>\"}\nThe legacy shape {\"done\": <true|false>, \"reason\": \"...\"} is still accepted (true=done, false=continue).";
+
+fn judge_truncate(text: &str, limit: usize) -> String {
+    if text.is_empty() || text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(limit).collect();
+    format!("{cut}… [truncated]")
+}
+
+fn render_contract_block(contract: &hermes_goals::GoalContract) -> String {
+    let fields: [(&str, &str); 5] = [
+        ("Outcome", &contract.outcome),
+        ("Verification", &contract.verification),
+        ("Constraints", &contract.constraints),
+        ("Boundaries", &contract.boundaries),
+        ("Stop when blocked", &contract.stop_when),
+    ];
+    fields
+        .iter()
+        .filter(|(_, value)| !value.trim().is_empty())
+        .map(|(label, value)| format!("- {label}: {}", value.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_extra_criteria(subgoals: &[String]) -> String {
+    subgoals
+        .iter()
+        .enumerate()
+        .map(|(index, text)| format!("- Extra criterion {}: {}", index + 1, text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_subgoals_block(subgoals: &[String]) -> String {
+    subgoals
+        .iter()
+        .enumerate()
+        .map(|(index, text)| format!("- {}. {}", index + 1, text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn judge_current_time(epoch: f64) -> String {
+    let secs = epoch.max(0.0) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = crate::civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Build the `(system, user)` judge prompts. Prompt priority
+/// is contract > subgoals > plain (upstream `judge_goal`);
+/// with both, subgoals fold into the contract block as extra
+/// criteria. Background-process and delegation blocks are
+/// empty in this build (no registry backs them — documented
+/// P0 deviation, never invented content).
+fn build_goal_judge_prompts(
+    goal_text: &str,
+    response: &str,
+    subgoals: &[String],
+    contract: Option<&hermes_goals::GoalContract>,
+    now: f64,
+) -> (String, String) {
+    let clean_subgoals: Vec<String> = subgoals
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let goal = judge_truncate(goal_text, JUDGE_GOAL_MAX_CHARS);
+    let response = judge_truncate(response, JUDGE_RESPONSE_MAX_CHARS);
+    let current_time = judge_current_time(now);
+    let user = if let Some(contract) = contract.filter(|c| !c.is_empty()) {
+        let mut block = render_contract_block(contract);
+        if !clean_subgoals.is_empty() {
+            block = format!("{block}\n{}", render_extra_criteria(&clean_subgoals));
+        }
+        let block = judge_truncate(&block, JUDGE_CONTRACT_MAX_CHARS);
+        format!(
+            "Goal:\n{goal}\n\nCompletion contract (the authoritative definition of done):\n{block}\n\nAgent's most recent response:\n{response}\n\nCurrent time: {current_time}\n\nDecision rules:\n- The goal is DONE only when the Verification criterion is satisfied AND the response shows concrete evidence of it (a command result, file contents excerpt, test/benchmark output) — not a claim like 'done' or 'all tests pass' without evidence.\n- If any stated Constraint was violated, the goal is NOT done — CONTINUE.\n- If the response shows the agent is waiting on a listed background process to satisfy the Verification criterion (e.g. CI is the verification and it's still running), return WAIT on that process instead of re-poking — re-poking now would be pure busy-work.\n- If the response explains the work is genuinely unachievable or hits the stated Stop condition and needs user input, the goal is NOT done — return BLOCKED with the reason describing the block.\n- Otherwise the goal is NOT done — CONTINUE.\n\nIs the goal satisfied per its completion contract — done, blocked, continue, or wait?"
+        )
+    } else if !clean_subgoals.is_empty() {
+        let block = judge_truncate(
+            &render_subgoals_block(&clean_subgoals),
+            JUDGE_SUBGOALS_MAX_CHARS,
+        );
+        format!(
+            "Goal:\n{goal}\n\nAdditional criteria the user added mid-loop (all must also be satisfied for the goal to be DONE):\n{block}\n\nAgent's most recent response:\n{response}\n\nCurrent time: {current_time}\n\nDecision: For each numbered criterion above, find concrete evidence in the agent's response that the criterion is satisfied. Do not accept generic phrases like 'all requirements met' or 'implying it was done' — require specific evidence (a file contents excerpt, an output line, a command result). If ANY criterion lacks specific evidence in the response, the goal is NOT done — return CONTINUE (or WAIT if blocked on a listed background process).\n\nIs the goal AND every additional criterion satisfied?"
+        )
+    } else {
+        format!(
+            "Goal:\n{goal}\n\nAgent's most recent response:\n{response}\n\nCurrent time: {current_time}\n\nIs the goal satisfied — done, blocked, continue, or wait?"
+        )
+    };
+    (JUDGE_SYSTEM_PROMPT.to_owned(), user)
+}
+
+/// Continuation prompt for the next goal turn (upstream
+/// `next_continuation_prompt`: contract > subgoals > plain).
+fn next_continuation_prompt(state: &hermes_goals::GoalState) -> Option<String> {
+    if !state.is_active() {
+        return None;
+    }
+    if state.has_contract() {
+        let mut block = render_contract_block(&state.contract);
+        if !state.subgoals.is_empty() {
+            block = format!("{block}\n{}", render_extra_criteria(&state.subgoals));
+        }
+        Some(format!(
+            "[Continuing toward your standing goal]\nGoal: {}\n\nCompletion contract:\n{block}\n\nContinue working toward the outcome above. Take the next concrete step. Stay within the stated boundaries and do not violate the constraints. Before claiming the goal is done, satisfy the Verification criterion and show the concrete evidence (command output, file contents, test result). If you hit the stated stop condition or are otherwise blocked and need user input, say so clearly and stop.",
+            state.goal
+        ))
+    } else if !state.subgoals.is_empty() {
+        Some(format!(
+            "[Continuing toward your standing goal]\nGoal: {}\n\nAdditional criteria the user added mid-loop:\n{}\n\nContinue working toward the goal AND all additional criteria. Take the next concrete step. If you believe the goal and every additional criterion are complete, state so explicitly and stop. If you are blocked and need input from the user, say so clearly and stop.",
+            state.goal,
+            render_subgoals_block(&state.subgoals)
+        ))
+    } else {
+        Some(format!(
+            "[Continuing toward your standing goal]\nGoal: {}\n\nContinue working toward this goal. Take the next concrete step. If you believe the goal is complete, state so explicitly and stop. If you are blocked and need input from the user, say so clearly and stop.",
+            state.goal
+        ))
+    }
+}
+
+/// Host pid liveness probe for wait barriers. Linux uses
+/// `/proc/<pid>` existence (never `kill(pid, 0)`); other
+/// hosts cannot observe pids here, so every positive pid
+/// reads alive — fail closed (the barrier age cap lifts it).
+fn pid_alive(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    if cfg!(target_os = "linux") {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    } else {
+        true
+    }
+}
+
+/// One driver evaluation's outcome: transcript lines to show
+/// plus the prompt to enqueue as the next turn, when any.
+#[derive(Debug, Default, PartialEq)]
+struct DriverEffect {
+    lines: Vec<String>,
+    enqueue: Option<String>,
+}
+
+/// Judge seam for the goal driver: grade `(state, reply)` or
+/// fail with a transport-class error string.
+type JudgeCall<'a> =
+    dyn Fn(&hermes_goals::GoalState, &str) -> Result<hermes_goals::ParsedJudge, String> + 'a;
+
+/// Judge seam for loop `--until` grading: `(until_text,
+/// reply)` in, parsed verdict or transport error out.
+type LoopJudgeCall<'a> = dyn Fn(&str, &str) -> Result<hermes_goals::ParsedJudge, String> + 'a;
+
+/// Production goal judge over the context's judge transport:
+/// builds the upstream prompts, completes with the configured
+/// timeout, parses the reply. Runs the async completion via
+/// `block_in_place` (the TUI runtime is multi-thread).
+fn production_goal_judge<'a>(
+    ctx: &'a ChatContext,
+    now: f64,
+) -> impl Fn(&hermes_goals::GoalState, &str) -> Result<hermes_goals::ParsedJudge, String> + 'a {
+    move |state, reply| {
+        let Some(judge) = ctx.goal_judge.as_ref() else {
+            return Err("no goal judge is configured (auxiliary.goal_judge)".to_owned());
+        };
+        let (system, user) = build_goal_judge_prompts(
+            &state.goal,
+            reply,
+            &state.subgoals,
+            Some(&state.contract),
+            now,
+        );
+        let raw = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(judge.complete_text(&system, &user))
+        })?;
+        Ok(hermes_goals::parse_judge_response(&raw))
+    }
+}
+
+/// Production loop `--until` judge (same transport, plain
+/// goal-text prompt with no contract/subgoals).
+fn production_loop_judge<'a>(
+    ctx: &'a ChatContext,
+    now: f64,
+) -> impl Fn(&str, &str) -> Result<hermes_goals::ParsedJudge, String> + 'a {
+    move |goal_text, reply| {
+        let Some(judge) = ctx.goal_judge.as_ref() else {
+            return Err("no goal judge is configured (auxiliary.goal_judge)".to_owned());
+        };
+        let (system, user) = build_goal_judge_prompts(goal_text, reply, &[], None, now);
+        let raw = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(judge.complete_text(&system, &user))
+        })?;
+        Ok(hermes_goals::parse_judge_response(&raw))
+    }
+}
+
+/// Continue-or-budget-pause tail shared by the Continue and
+/// downgraded-Wait verdicts.
+fn goal_continue_or_pause(
+    store: &hermes_goals::GoalStore<ShimMetaStore>,
+    session_id: &str,
+    state: &hermes_goals::GoalState,
+    reason: &str,
+    now: f64,
+    effect: &mut DriverEffect,
+) {
+    if state.turns_used >= state.max_turns {
+        match store.pause_goal(
+            session_id,
+            &format!(
+                "turn budget exhausted ({}/{})",
+                state.turns_used, state.max_turns
+            ),
+            now,
+        ) {
+            Ok(_) => effect.lines.push(format!(
+                "⏸ Goal paused — {}/{} turns used. Use /goal resume to keep going, or /goal clear to stop.",
+                state.turns_used, state.max_turns
+            )),
+            Err(e) => effect
+                .lines
+                .push(format!("Goal driver stopped: cannot pause goal ({e}).")),
+        }
+        return;
+    }
+    if let Some(prompt) = next_continuation_prompt(state) {
+        effect.enqueue = Some(prompt);
+        effect.lines.push(format!(
+            "↻ Continuing toward goal ({}/{}): {reason}",
+            state.turns_used, state.max_turns
+        ));
+    }
+}
+
+/// Turn-complete goal hook core (upstream
+/// `evaluate_after_turn` order): parked goals quiesce; gated
+/// goals pause fail-closed (no gate runner exists in this
+/// build — judging past unverified gates would fake success);
+/// the turn is bumped FIRST, then the judge runs, counters
+/// record (caps auto-pause), and the verdict maps to
+/// done/blocked/wait/continue. A transport failure records
+/// its counter but never enqueues (fail closed; retried next
+/// turn). Store errors stop with a line and no state change
+/// beyond what already landed. Callers guarantee a real,
+/// non-suppressed, non-empty completed turn.
+fn goal_after_turn(
+    store: &hermes_goals::GoalStore<ShimMetaStore>,
+    session_id: &str,
+    reply: &str,
+    now: f64,
+    judge: &JudgeCall<'_>,
+) -> DriverEffect {
+    use hermes_goals::{JudgeOutcome, JudgeVerdict, WaitDirective};
+    let mut effect = DriverEffect::default();
+    let state = match store.get_goal(session_id) {
+        Ok(Some(state)) => state,
+        Ok(None) => return effect,
+        Err(e) => {
+            effect.lines.push(format!(
+                "Goal driver stopped: cannot load goal ({e}). Nothing was changed."
+            ));
+            return effect;
+        }
+    };
+    if !state.is_active() {
+        return effect;
+    }
+    if state.goal.trim().is_empty() {
+        effect
+            .lines
+            .push("Goal driver stopped: stored goal text is empty; nothing was judged.".to_owned());
+        return effect;
+    }
+    if state.has_wait_barrier() {
+        match store.is_waiting(session_id, now, pid_alive, |_| false, || 0) {
+            Ok(true) => return effect,
+            Ok(false) => {}
+            Err(e) => {
+                effect.lines.push(format!(
+                    "Goal driver stopped: cannot check wait barrier ({e})."
+                ));
+                return effect;
+            }
+        }
+    }
+    if !state.gates.is_empty() {
+        match store.pause_goal(
+            session_id,
+            "quality gates are not run by this build's driver; goal paused instead of judging past unverified gates",
+            now,
+        ) {
+            Ok(_) => effect.lines.push(
+                "⏸ Goal paused — quality gates are set but this build does not run them, so the goal was paused instead of judged. Remove the gates or run them manually, then /goal resume."
+                    .to_owned(),
+            ),
+            Err(e) => effect
+                .lines
+                .push(format!("Goal driver stopped: cannot pause gated goal ({e}).")),
+        }
+        return effect;
+    }
+    if let Err(e) = store.bump_turn(session_id, now) {
+        effect.lines.push(format!(
+            "Goal driver stopped: cannot count this turn ({e}); the judge was not called."
+        ));
+        return effect;
+    }
+    let judged = judge(&state, reply);
+    let (outcome, parsed, transport_err) = match &judged {
+        Ok(parsed) => (
+            JudgeOutcome::Parsed {
+                parse_failed: parsed.parse_failed,
+            },
+            Some(parsed.clone()),
+            None,
+        ),
+        Err(error) => (JudgeOutcome::TransportFailed, None, Some(error.clone())),
+    };
+    let record = match store.record_judge_outcome(session_id, outcome, now) {
+        Ok(record) => record,
+        Err(e) => {
+            effect.lines.push(format!(
+                "Goal driver stopped: cannot record judge outcome ({e})."
+            ));
+            return effect;
+        }
+    };
+    if record.paused_by_cap.is_some() {
+        let reason = record
+            .state
+            .paused_reason
+            .clone()
+            .unwrap_or_else(|| "judge failure cap reached".to_owned());
+        effect.lines.push(format!(
+            "⏸ Goal paused — {reason}. Use /goal resume to keep going, or /goal clear to stop."
+        ));
+        return effect;
+    }
+    if let Some(error) = transport_err {
+        effect.lines.push(format!(
+            "Goal judge unreachable — will retry next turn: {error}"
+        ));
+        return effect;
+    }
+    let parsed = parsed.expect("parsed present when there is no transport error");
+    match parsed.verdict {
+        JudgeVerdict::Done => match store.mark_done(session_id, &parsed.reason) {
+            Ok(_) => effect
+                .lines
+                .push(format!("✓ Goal achieved: {}", parsed.reason)),
+            Err(e) => effect
+                .lines
+                .push(format!("Goal driver stopped: cannot mark goal done ({e}).")),
+        },
+        JudgeVerdict::Blocked => match store.pause_goal(
+            session_id,
+            &format!("judged unachievable: {}", parsed.reason),
+            now,
+        ) {
+            Ok(_) => effect.lines.push(format!(
+                "🚫 Goal judged unachievable — paused: {} Re-scope with /goal set, or override with /goal resume.",
+                parsed.reason
+            )),
+            Err(e) => effect
+                .lines
+                .push(format!("Goal driver stopped: cannot pause goal ({e}).")),
+        },
+        JudgeVerdict::Wait(WaitDirective::Session(_)) => {
+            // P0: no process registry backs session barriers,
+            // so the park is refused and the verdict continues
+            // like Continue (budget still caps the spin).
+            goal_continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect);
+        }
+        JudgeVerdict::Wait(WaitDirective::Pid(pid)) => {
+            match store.wait_on_pid(session_id, pid, &parsed.reason, now, pid_alive) {
+                Ok(_) => effect.lines.push(format!(
+                    "⏳ Goal parked (judge) — waiting on pid {pid}: {}",
+                    parsed.reason
+                )),
+                Err(hermes_goals::GoalsError::InvalidInput(_)) => {
+                    // Dead/unobservable pid: continuing matches
+                    // upstream (the barrier could never lift).
+                    goal_continue_or_pause(
+                        store,
+                        session_id,
+                        &record.state,
+                        &parsed.reason,
+                        now,
+                        &mut effect,
+                    );
+                }
+                Err(e) => effect
+                    .lines
+                    .push(format!("Goal driver stopped: cannot park goal ({e}).")),
+            }
+        }
+        JudgeVerdict::Wait(WaitDirective::Seconds(secs)) => {
+            match store.wait_for_seconds(session_id, secs, &parsed.reason, now, 0) {
+                Ok(_) => effect.lines.push(format!(
+                    "⏳ Goal parked (judge) — waiting on {secs}s: {}",
+                    parsed.reason
+                )),
+                Err(e) => effect
+                    .lines
+                    .push(format!("Goal driver stopped: cannot park goal ({e}).")),
+            }
+        }
+        JudgeVerdict::Continue => {
+            goal_continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect);
+        }
+    }
+    effect
+}
+
+/// Idle resume check for a parked goal: when the barrier has
+/// lifted (timer elapsed, pid exit, or the 1800s age cap),
+/// return the continuation prompt to enqueue.
+fn goal_idle_resume(
+    store: &hermes_goals::GoalStore<ShimMetaStore>,
+    session_id: &str,
+    now: f64,
+) -> Option<String> {
+    let state = store.get_goal(session_id).ok()??;
+    if !state.is_active() || !state.has_wait_barrier() {
+        return None;
+    }
+    match store.is_waiting(session_id, now, pid_alive, |_| false, || 0) {
+        Ok(false) => next_continuation_prompt(&state),
+        _ => None,
+    }
+}
+
+/// What an idle loop fire produced: a normal wakeup to spawn
+/// as a turn, or a slash wakeup the caller dispatches (its
+/// completion follows the dispatch outcome).
+enum LoopFireEffect {
+    Fire { wakeup: String, claim: String },
+    Slash { wakeup: String, claim: String },
+}
+
+/// Idle loop tick core (upstream `_maybe_fire_loop_tick`
+/// order): due check → throttle → goal-blocks defer → CAS
+/// claim. Errors defer fail-closed (no tick fires).
+fn loop_idle_fire(
+    loops: &hermes_goals::LoopStore<ShimMetaStore>,
+    goals: &hermes_goals::GoalStore<ShimMetaStore>,
+    session_id: &str,
+    now: f64,
+    last_check: &mut f64,
+) -> Option<LoopFireEffect> {
+    let state = loops.get_loop(session_id).ok()??;
+    if !hermes_goals::LoopStore::<ShimMetaStore>::is_due_state(&state, now) {
+        return None;
+    }
+    if now - *last_check < LOOP_TICK_CHECK_INTERVAL_S {
+        return None;
+    }
+    *last_check = now;
+    match goals.get_goal(session_id) {
+        Ok(Some(goal)) if goal.is_active() => {
+            match goals.is_waiting(session_id, now, pid_alive, |_| false, || 0) {
+                Ok(true) => {}
+                _ => return None,
+            }
+        }
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    let claim = hermes_goals::new_claim_token();
+    let wakeup = loops.fire_tick(session_id, now, &claim).ok()??;
+    if wakeup.trim_start().starts_with('/') {
+        Some(LoopFireEffect::Slash { wakeup, claim })
+    } else {
+        Some(LoopFireEffect::Fire { wakeup, claim })
+    }
+}
+
+/// Turn-complete loop hook core (upstream
+/// `_maybe_complete_loop_tick_after_turn`): only the claim
+/// owner completes; interrupted turns pause instead of
+/// completing; failed turns abandon (retry next due);
+/// otherwise `complete_tick` runs its marker → until-judge →
+/// times → max_ticks → reschedule order. The until-judge
+/// failure streak pauses the loop at the budget (complete_tick
+/// itself fails open on judge error, per its contract).
+/// Non-`--until` loops never call the judge in this build.
+#[allow(clippy::too_many_arguments)]
+fn loop_after_turn(
+    loops: &hermes_goals::LoopStore<ShimMetaStore>,
+    session_id: &str,
+    claim: &str,
+    reply: Option<&str>,
+    interrupted: bool,
+    now: f64,
+    judge: &LoopJudgeCall<'_>,
+    fail_streak: &mut u32,
+) -> DriverEffect {
+    let mut effect = DriverEffect::default();
+    let state = match loops.get_loop(session_id) {
+        Ok(state) => state,
+        Err(e) => {
+            effect
+                .lines
+                .push(format!("Loop driver stopped: cannot load loop ({e})."));
+            return effect;
+        }
+    };
+    let Some(state) = state else {
+        return effect;
+    };
+    if !hermes_goals::LoopStore::<ShimMetaStore>::owns_tick_state(&state, claim) {
+        return effect;
+    }
+    if interrupted {
+        match loops.pause_loop(session_id, "user-interrupted (Ctrl+C)") {
+            Ok(_) => effect.lines.push(
+                "⏸ Loop paused — wakeup turn was interrupted. Use /loop resume to continue, or /loop stop to end it."
+                    .to_owned(),
+            ),
+            Err(e) => effect
+                .lines
+                .push(format!("Loop driver stopped: cannot pause loop ({e}).")),
+        }
+        return effect;
+    }
+    let Some(reply) = reply else {
+        if let Err(e) = loops.abandon_tick(session_id) {
+            effect
+                .lines
+                .push(format!("Loop driver stopped: cannot abandon tick ({e})."));
+        }
+        return effect;
+    };
+    let until_active = !state.until.is_empty();
+    let outcome = if until_active {
+        // Interior cell: the judge seam is `Fn`, the streak is
+        // `FnMut` state written back after the call.
+        let streak = std::cell::Cell::new(*fail_streak);
+        let counting = |goal: &str, response: &str| {
+            let result = judge(goal, response);
+            match &result {
+                Ok(parsed) if !parsed.parse_failed => streak.set(0),
+                _ => streak.set(streak.get().saturating_add(1)),
+            }
+            result
+        };
+        let outcome = loops.complete_tick(session_id, reply, now, Some(&counting));
+        *fail_streak = streak.get();
+        outcome
+    } else {
+        loops.complete_tick(session_id, reply, now, None)
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            effect.lines.push(format!(
+                "Loop driver stopped: cannot complete tick ({e}). Use /loop resume if the loop wedges."
+            ));
+            return effect;
+        }
+    };
+    if outcome.claim_lost {
+        return effect;
+    }
+    if !outcome.message.is_empty() {
+        effect.lines.push(outcome.message.clone());
+    }
+    if outcome.stopped {
+        *fail_streak = 0;
+        return effect;
+    }
+    if until_active && *fail_streak >= LOOP_JUDGE_FAIL_BUDGET {
+        match loops.pause_loop(
+            session_id,
+            &format!("judge failure budget exhausted ({fail_streak} consecutive failures)"),
+        ) {
+            Ok(_) => effect.lines.push(format!(
+                "⏸ Loop paused — judge failure budget exhausted ({fail_streak} consecutive failures). /loop resume to keep going, /loop stop to end it."
+            )),
+            Err(e) => effect
+                .lines
+                .push(format!("Loop driver stopped: cannot pause loop ({e}).")),
+        }
+    }
+    effect
+}
+
+/// Real driver-state line for `/goal status` (replaces the
+/// wave-6 deferred notice).
+fn goal_driver_status_line(ctx: &ChatContext, state: &hermes_goals::GoalState) -> Option<String> {
+    use hermes_goals::GoalStatus;
+    match state.status {
+        GoalStatus::Active => {
+            if state.has_wait_barrier() {
+                let reason = state
+                    .waiting_reason
+                    .clone()
+                    .unwrap_or_else(|| "parked".to_owned());
+                Some(format!(
+                    "Waiting: {reason} (auto-continue resumes when the barrier lifts)."
+                ))
+            } else if !state.gates.is_empty() {
+                Some(
+                    "Quality gates are set: this build pauses the goal at the next turn instead of judging past unverified gates."
+                        .to_owned(),
+                )
+            } else if ctx.goal_judge.is_some() {
+                Some(
+                    "Auto-continue driver on: the goal judge evaluates after each completed turn."
+                        .to_owned(),
+                )
+            } else {
+                Some(
+                    "Auto-continue driver on, but no goal judge is configured (auxiliary.goal_judge): turns are counted, nothing is judged or continued."
+                        .to_owned(),
+                )
+            }
+        }
+        GoalStatus::Paused => {
+            Some("Auto-continue driver paused: resume with /goal resume.".to_owned())
+        }
+        other => Some(format!("Goal is {other}: auto-continue is off.")),
+    }
+}
+
+/// Real driver-state line for `/loop status`.
+fn loop_driver_status_line(state: &hermes_goals::LoopState) -> String {
+    use hermes_goals::LoopStatus;
+    match state.status {
+        LoopStatus::Active if state.awaiting_response => {
+            "Wakeup in flight: the tick driver completes it after the turn.".to_owned()
+        }
+        LoopStatus::Active => "Auto-driver on: due ticks fire while the TUI is idle.".to_owned(),
+        LoopStatus::Paused => "Auto-driver paused: resume with /loop resume.".to_owned(),
+        other => format!("Loop is {other}: auto-driver is off."),
+    }
+}
+
+fn goal_load_error_line(error: &hermes_goals::GoalsError) -> String {
+    match error {
+        hermes_goals::GoalsError::Corrupt { key, .. } => format!(
+            "Goal record is unreadable (corrupt state_meta row {key}). Nothing was changed."
+        ),
+        _ => format!("Cannot read goal: {error}"),
+    }
+}
+
+fn loop_load_error_line(error: &hermes_goals::GoalsError) -> String {
+    match error {
+        hermes_goals::GoalsError::Corrupt { key, .. } => format!(
+            "Loop record is unreadable (corrupt state_meta row {key}). Nothing was changed."
+        ),
+        _ => format!("Cannot read loop: {error}"),
+    }
+}
+
+/// Effective model for the next spawned turn: a `/model
+/// --once` arm wins over the session override (R4 Spec D).
+fn effective_spawn_model(once: &Option<String>, session: &Option<String>) -> Option<String> {
+    once.clone().or_else(|| session.clone())
+}
+
+/// Consume a `--once` arm after its turn's result lands:
+/// clears it and returns the display model to restore (the
+/// session override when present, else the boot model).
+/// `None` when nothing was armed.
+fn consume_once_after_turn(
+    once: &mut Option<String>,
+    session: &Option<String>,
+    base: &str,
+) -> Option<String> {
+    once.take()?;
+    Some(session.clone().unwrap_or_else(|| base.to_owned()))
+}
+
+/// Whether a real (non-slash) user message is already waiting
+/// — driver continuations never jump ahead of one.
+fn queue_has_real_message(app: &App, pending_submit: &Option<String>) -> bool {
+    pending_submit
+        .as_ref()
+        .is_some_and(|text| !text.trim_start().starts_with('/'))
+        || app
+            .queue
+            .iter()
+            .any(|text| !text.trim_start().starts_with('/'))
+}
+
+/// Record a completed turn on the loop row (best-effort:
+/// conflicts and a missing row stay silent; real store errors
+/// surface once per turn). No-op without a loop row.
+fn note_loop_turn(app: &mut App, ctx: &ChatContext, session_id: &str) {
+    let loops = loop_store(ctx);
+    if let Ok(Some(_)) = loops.get_loop(session_id) {
+        match loops.note_turn_completed(session_id) {
+            Ok(()) | Err(hermes_goals::GoalsError::Conflict { .. }) => {}
+            Err(e) => app.push_system(&[format!("Loop driver stopped: cannot record turn ({e}).")]),
+        }
+    }
+}
+
+/// `/goal` command body: status/set/pause/resume/clear/
+/// subgoals over the canonical `GoalStore` (wave-6 rows read
+/// through the shim). Gates/wait/draft keep their honest
+/// refusals — the gate runner and manual wait grammar are
+/// not specced for this build; judge-driven parking is real
+/// (see [`goal_after_turn`]).
+fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: &str) {
+    let store = goal_store(ctx);
+    let load = |app: &mut App| -> Option<hermes_goals::GoalState> {
+        match store.get_goal(effective_session) {
+            Ok(Some(state)) => Some(state),
             Ok(None) => {
                 app.push_system(&["No goal set. Usage: /goal <text> to set one.".to_owned()]);
                 None
             }
             Err(e) => {
-                app.push_system(&[format!("Cannot read goal: {e}")]);
+                app.push_system(&[goal_load_error_line(&e)]);
                 None
             }
         }
     };
-    let save = |app: &mut App, value: &serde_json::Value, line: String| match state_meta_set(
-        ctx,
-        &key,
-        &value.to_string(),
-    ) {
-        Ok(()) => app.push_system(&[line]),
-        Err(e) => app.push_system(&[format!("Cannot save goal: {e}. Nothing was changed.")]),
-    };
-    let status_of = |value: &serde_json::Value| {
-        value
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("active")
-            .to_owned()
+    let save_err = |app: &mut App, e: &hermes_goals::GoalsError| {
+        app.push_system(&[format!("Cannot save goal: {e}. Nothing was changed.")]);
     };
     let mut parts = arg.splitn(2, char::is_whitespace);
     let verb = parts.next().unwrap_or("").to_lowercase();
     let rest = parts.next().map(str::trim).unwrap_or("");
     match verb.as_str() {
         "" | "status" | "show" => {
-            if let Some(value) = load(app) {
-                let text = value
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let turns_used = value
-                    .get("turns_used")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let max_turns = value
-                    .get("max_turns")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(GOAL_DEFAULT_MAX_TURNS);
-                let subs = value
-                    .get("subgoals")
-                    .and_then(serde_json::Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0);
+            if let Some(state) = load(app) {
                 let mut lines = vec![
                     format!(
                         "Goal ({}): {}",
-                        status_of(&value),
-                        clip_chars(&text.replace('\n', " "), 200)
+                        state.status.as_str(),
+                        clip_chars(&state.goal.replace('\n', " "), 200)
                     ),
-                    format!("Turns: {turns_used}/{max_turns} · subgoals: {subs}"),
+                    format!(
+                        "Turns: {}/{} · subgoals: {}",
+                        state.turns_used,
+                        state.max_turns,
+                        state.subgoals.len()
+                    ),
                 ];
-                if let Some(reason) = value
-                    .get("pause_reason")
-                    .and_then(serde_json::Value::as_str)
+                if let Some(reason) = &state.paused_reason
                     && !reason.is_empty()
                 {
                     lines.push(format!("Paused: {reason}"));
                 }
-                lines.push(AUTO_DRIVE_DEFERRED_LINE.to_owned());
+                if let Some(line) = goal_driver_status_line(ctx, &state) {
+                    lines.push(line);
+                }
                 app.push_system(&lines);
             }
         }
         "pause" => {
-            if let Some(mut value) = load(app) {
-                if status_of(&value) != "active" {
-                    app.push_system(&[format!("Goal is already {}.", status_of(&value))]);
+            if let Some(state) = load(app) {
+                if !state.is_active() {
+                    app.push_system(&[format!("Goal is already {}.", state.status.as_str())]);
                 } else {
-                    value["status"] = serde_json::json!("paused");
-                    value["pause_reason"] = serde_json::json!("paused via /goal pause");
-                    value["updated_at"] = serde_json::json!(now_epoch_s());
-                    save(app, &value, "Goal paused.".to_owned());
+                    match store.pause_goal(
+                        effective_session,
+                        "paused via /goal pause",
+                        now_epoch_s(),
+                    ) {
+                        Ok(_) => app.push_system(&["Goal paused.".to_owned()]),
+                        Err(e) => save_err(app, &e),
+                    }
                 }
             }
         }
         "resume" | "continue" | "unpause" => {
-            if let Some(mut value) = load(app) {
-                match status_of(&value).as_str() {
-                    "paused" => {
-                        value["status"] = serde_json::json!("active");
-                        value["pause_reason"] = serde_json::Value::Null;
-                        value["turns_used"] = serde_json::json!(0);
-                        value["updated_at"] = serde_json::json!(now_epoch_s());
-                        save(
-                            app,
-                            &value,
-                            format!(
-                                "Goal resumed (turn budget reset to {}). {AUTO_DRIVE_DEFERRED_LINE}",
-                                value
-                                    .get("max_turns")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .unwrap_or(GOAL_DEFAULT_MAX_TURNS)
-                            ),
-                        );
+            if let Some(state) = load(app) {
+                match state.status {
+                    hermes_goals::GoalStatus::Paused => {
+                        match store.resume_goal(effective_session, true, now_epoch_s()) {
+                            Ok(resumed) => {
+                                let mut lines = vec![format!(
+                                    "Goal resumed (turn budget reset to {}).",
+                                    resumed.max_turns
+                                )];
+                                if let Some(line) = goal_driver_status_line(ctx, &resumed) {
+                                    lines.push(line);
+                                }
+                                app.push_system(&lines);
+                            }
+                            Err(e) => save_err(app, &e),
+                        }
                     }
-                    "active" => app.push_system(&["Goal is already active.".to_owned()]),
+                    hermes_goals::GoalStatus::Active => {
+                        app.push_system(&["Goal is already active.".to_owned()])
+                    }
                     other => app.push_system(&[format!(
                         "Goal is {other}; set a new one with /goal <text>."
                     )]),
@@ -8138,35 +9879,35 @@ fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
         }
         "clear" | "stop" | "done" => {
             if load(app).is_some() {
-                match state_meta_delete(ctx, &key) {
-                    Ok(()) => app.push_system(&["Goal cleared.".to_owned()]),
+                match store.clear_goal(effective_session) {
+                    Ok(_) => app.push_system(&["Goal cleared.".to_owned()]),
+                    Err(hermes_goals::GoalsError::InvalidTransition { .. }) => {
+                        app.push_system(&["Goal is already cleared.".to_owned()])
+                    }
                     Err(e) => app.push_system(&[format!("Cannot clear goal: {e}")]),
                 }
             }
         }
         "unwait" => {
             if load(app).is_some() {
-                app.push_system(&["Goal is not waiting.".to_owned()]);
+                match store.stop_waiting(effective_session) {
+                    Ok(true) => {
+                        app.push_system(&["Goal unparked (wait barrier cleared).".to_owned()])
+                    }
+                    Ok(false) => app.push_system(&["Goal is not waiting.".to_owned()]),
+                    Err(e) => {
+                        app.push_system(&[format!("Cannot clear wait: {e}. Nothing was changed.")])
+                    }
+                }
             }
         }
         "subgoals" => {
-            if let Some(value) = load(app) {
-                let subs: Vec<String> = value
-                    .get("subgoals")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if subs.is_empty() {
+            if let Some(state) = load(app) {
+                if state.subgoals.is_empty() {
                     app.push_system(&["No subgoals. Add one with /goal add <text>.".to_owned()]);
                 } else {
-                    let mut lines = vec![format!("Subgoals ({}):", subs.len())];
-                    for (i, sub) in subs.iter().enumerate() {
+                    let mut lines = vec![format!("Subgoals ({}):", state.subgoals.len())];
+                    for (i, sub) in state.subgoals.iter().enumerate() {
                         lines.push(format!("{}. {sub}", i + 1));
                     }
                     app.push_system(&lines);
@@ -8176,43 +9917,45 @@ fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
         "add" => {
             if rest.is_empty() {
                 app.push_system(&["Usage: /goal add <subgoal text>".to_owned()]);
-            } else if let Some(mut value) = load(app) {
-                let subs = value
-                    .get_mut("subgoals")
-                    .and_then(serde_json::Value::as_array_mut);
-                match subs {
-                    Some(list) => {
-                        list.push(serde_json::json!(rest));
-                        let n = list.len();
-                        value["updated_at"] = serde_json::json!(now_epoch_s());
-                        save(app, &value, format!("Subgoal {n} added."));
+            } else if let Some(state) = load(app) {
+                if !state.status.has_goal() {
+                    app.push_system(&[format!(
+                        "Goal is {}; subgoals need an active or paused goal. Nothing was changed.",
+                        state.status.as_str()
+                    )]);
+                } else {
+                    match store.add_subgoal(effective_session, rest) {
+                        Ok(updated) => {
+                            app.push_system(&[format!("Subgoal {} added.", updated.subgoals.len())])
+                        }
+                        Err(e) => save_err(app, &e),
                     }
-                    None => app.push_system(&[
-                        "Goal record is unreadable (no subgoals list). Nothing was changed."
-                            .to_owned(),
-                    ]),
                 }
             }
         }
         "remove" => {
-            if let Some(mut value) = load(app) {
+            if let Some(state) = load(app) {
                 if rest.eq_ignore_ascii_case("all") {
-                    value["subgoals"] = serde_json::json!([]);
-                    value["updated_at"] = serde_json::json!(now_epoch_s());
-                    save(app, &value, "All subgoals removed.".to_owned());
+                    match store.clear_subgoals(effective_session) {
+                        Ok(_) => app.push_system(&["All subgoals removed.".to_owned()]),
+                        Err(e) => save_err(app, &e),
+                    }
                 } else {
                     match rest.parse::<usize>() {
                         Ok(n) if n >= 1 => {
-                            let subs = value
-                                .get_mut("subgoals")
-                                .and_then(serde_json::Value::as_array_mut);
-                            match subs {
-                                Some(list) if n <= list.len() => {
-                                    list.remove(n - 1);
-                                    value["updated_at"] = serde_json::json!(now_epoch_s());
-                                    save(app, &value, format!("Subgoal {n} removed."));
+                            if !state.status.has_goal() {
+                                app.push_system(&[format!(
+                                    "Goal is {}; subgoals need an active or paused goal. Nothing was changed.",
+                                    state.status.as_str()
+                                )]);
+                            } else {
+                                match store.remove_subgoal(effective_session, n) {
+                                    Ok(_) => app.push_system(&[format!("Subgoal {n} removed.")]),
+                                    Err(hermes_goals::GoalsError::IndexOutOfRange { .. }) => {
+                                        app.push_system(&[format!("No subgoal {n}.")])
+                                    }
+                                    Err(e) => save_err(app, &e),
                                 }
-                                _ => app.push_system(&[format!("No subgoal {n}.")]),
                             }
                         }
                         _ => app.push_system(&["Usage: /goal remove <n|all>".to_owned()]),
@@ -8233,7 +9976,7 @@ fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
             if rest.is_empty() {
                 app.push_system(&["Usage: /goal -- <text>".to_owned()]);
             } else {
-                set_goal(app, ctx, &key, rest);
+                set_goal(app, ctx, effective_session, rest);
             }
         }
         _ => {
@@ -8243,34 +9986,27 @@ fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
             if text.is_empty() {
                 app.push_system(&["No goal set. Usage: /goal <text> to set one.".to_owned()]);
             } else {
-                set_goal(app, ctx, &key, text);
+                set_goal(app, ctx, effective_session, text);
             }
         }
     }
 }
 
-/// Create/replace the goal record for one session.
-fn set_goal(app: &mut App, ctx: &ChatContext, key: &str, text: &str) {
-    let now = now_epoch_s();
-    let value = serde_json::json!({
-        "v": 1,
-        "text": text,
-        "status": "active",
-        "max_turns": GOAL_DEFAULT_MAX_TURNS,
-        "turns_used": 0,
-        "subgoals": [],
-        "created_at": now,
-        "updated_at": now,
-        "pause_reason": null,
-    });
-    match state_meta_set(ctx, key, &value.to_string()) {
-        Ok(()) => app.push_system(&[
-            format!(
-                "Goal set ({GOAL_DEFAULT_MAX_TURNS} turns max): {}",
+/// Create/replace the goal record for one session (canonical
+/// `create_goal`; `max_turns = 0` takes the store default).
+fn set_goal(app: &mut App, ctx: &ChatContext, session_id: &str, text: &str) {
+    match goal_store(ctx).create_goal(session_id, text, 0, now_epoch_s()) {
+        Ok(state) => {
+            let mut lines = vec![format!(
+                "Goal set ({} turns max): {}",
+                state.max_turns,
                 clip_chars(&text.replace('\n', " "), 80)
-            ),
-            AUTO_DRIVE_DEFERRED_LINE.to_owned(),
-        ]),
+            )];
+            if let Some(line) = goal_driver_status_line(ctx, &state) {
+                lines.push(line);
+            }
+            app.push_system(&lines);
+        }
         Err(e) => app.push_system(&[format!("Cannot save goal: {e}. Nothing was changed.")]),
     }
 }
@@ -8303,7 +10039,10 @@ fn parse_interval_token(word: &str) -> Option<u64> {
 struct LoopArgs {
     prompt: String,
     interval_seconds: Option<u64>,
-    max_ticks: u64,
+    /// User fire cap (`--times N`); 0 = unset (the canonical
+    /// fixed backstop applies).
+    times: u64,
+    forever: bool,
     until: Option<String>,
     later: bool,
 }
@@ -8312,14 +10051,15 @@ struct LoopArgs {
 fn parse_loop_args(arg: &str) -> Result<LoopArgs, String> {
     let tokens: Vec<&str> = arg.split_whitespace().collect();
     let mut interval_seconds: Option<u64> = None;
-    let mut max_ticks = LOOP_DEFAULT_MAX_TICKS;
+    let mut times: u64 = 0;
+    let mut forever = false;
     let mut until: Option<String> = None;
     let mut later = false;
     let mut prompt_words: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         match tokens[i] {
-            "--forever" => max_ticks = 0,
+            "--forever" => forever = true,
             "--later" => later = true,
             "--times" => {
                 let n = tokens
@@ -8328,7 +10068,7 @@ fn parse_loop_args(arg: &str) -> Result<LoopArgs, String> {
                     .filter(|n| *n > 0);
                 match n {
                     Some(n) => {
-                        max_ticks = n;
+                        times = n;
                         i += 1;
                     }
                     None => {
@@ -8383,132 +10123,109 @@ fn parse_loop_args(arg: &str) -> Result<LoopArgs, String> {
     Ok(LoopArgs {
         prompt,
         interval_seconds,
-        max_ticks,
+        times,
+        forever,
         until,
         later,
     })
 }
 
-/// `/loop` command body (minimal-real slice): status/set/
-/// pause/resume/clear persisted in `state_meta` under
-/// `loop:<session>`. The tick driver is deferred with an
-/// honest line (see [`AUTO_DRIVE_DEFERRED_LINE`]).
+/// `/loop` command body: status/set/pause/resume/clear over
+/// the canonical `LoopStore` (wave-6 rows read through the
+/// shim). Due ticks fire from the idle driver in `run_loop`.
 fn loop_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: &str) {
-    let key = format!("loop:{effective_session}");
-    let load = |app: &mut App| -> Option<serde_json::Value> {
-        match meta_record(ctx, &key) {
-            Ok(Some(Some(value))) => Some(value),
-            Ok(Some(None)) => {
-                app.push_system(&[format!(
-                    "Loop record is unreadable (corrupt state_meta row {key}). Nothing was changed."
-                )]);
-                None
-            }
+    let store = loop_store(ctx);
+    let load = |app: &mut App| -> Option<hermes_goals::LoopState> {
+        match store.get_loop(effective_session) {
+            Ok(Some(state)) => Some(state),
             Ok(None) => {
                 app.push_system(&["No loop set.".to_owned()]);
                 None
             }
             Err(e) => {
-                app.push_system(&[format!("Cannot read loop: {e}")]);
+                app.push_system(&[loop_load_error_line(&e)]);
                 None
             }
         }
     };
-    let save = |app: &mut App, value: &serde_json::Value, line: String| match state_meta_set(
-        ctx,
-        &key,
-        &value.to_string(),
-    ) {
-        Ok(()) => app.push_system(&[line]),
-        Err(e) => app.push_system(&[format!("Cannot save loop: {e}. Nothing was changed.")]),
-    };
-    let status_of = |value: &serde_json::Value| {
-        value
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("active")
-            .to_owned()
+    let save_err = |app: &mut App, e: &hermes_goals::GoalsError| {
+        app.push_system(&[format!("Cannot save loop: {e}. Nothing was changed.")]);
     };
     let mut parts = arg.splitn(2, char::is_whitespace);
     let verb = parts.next().unwrap_or("").to_lowercase();
     match verb.as_str() {
         "" | "status" => {
-            if let Some(value) = load(app) {
-                let prompt = value
-                    .get("prompt")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let cadence = match value.get("cadence") {
-                    Some(c)
-                        if c.get("kind").and_then(serde_json::Value::as_str)
-                            == Some("interval") =>
-                    {
-                        format!(
-                            "every {}s",
-                            c.get("seconds")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(0)
-                        )
+            if let Some(state) = load(app) {
+                let cadence = match state.mode {
+                    hermes_goals::LoopMode::Interval => {
+                        format!("every {}s", state.interval_seconds as u64)
                     }
-                    _ => "self-paced".to_owned(),
+                    hermes_goals::LoopMode::SelfPaced => "self-paced".to_owned(),
+                    hermes_goals::LoopMode::EveryNTurns => {
+                        format!("every {} turns", state.cadence_every_n_turns)
+                    }
                 };
-                let ticks_done = value
-                    .get("ticks_done")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let max_ticks = value
-                    .get("max_ticks")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(LOOP_DEFAULT_MAX_TICKS);
-                let max_label = if max_ticks == 0 {
+                let max_label = if state.max_ticks == 0 {
                     "unbounded".to_owned()
                 } else {
-                    max_ticks.to_string()
+                    state.max_ticks.to_string()
                 };
                 let mut lines = vec![
                     format!(
                         "Loop ({}): {}",
-                        status_of(&value),
-                        clip_chars(&prompt.replace('\n', " "), 200)
+                        state.status.as_str(),
+                        clip_chars(&state.prompt.replace('\n', " "), 200)
                     ),
-                    format!("Cadence: {cadence} · ticks: {ticks_done}/{max_label}"),
+                    format!(
+                        "Cadence: {cadence} · ticks: {}/{max_label}",
+                        state.ticks_fired
+                    ),
                 ];
-                if let Some(until) = value.get("until").and_then(serde_json::Value::as_str)
-                    && !until.is_empty()
+                if !state.until.is_empty() {
+                    lines.push(format!("Until: {}", state.until));
+                }
+                if let Some(reason) = &state.paused_reason
+                    && !reason.is_empty()
                 {
-                    lines.push(format!("Until: {until}"));
+                    lines.push(format!("Paused: {reason}"));
                 }
-                if value.get("later").and_then(serde_json::Value::as_bool) == Some(true) {
-                    lines.push("Starts later (deferred start recorded).".to_owned());
-                }
-                lines.push(AUTO_DRIVE_DEFERRED_LINE.to_owned());
+                lines.push(loop_driver_status_line(&state));
                 app.push_system(&lines);
             }
         }
         "pause" => {
-            if let Some(mut value) = load(app) {
-                if status_of(&value) != "active" {
-                    app.push_system(&[format!("Loop is already {}.", status_of(&value))]);
+            if let Some(state) = load(app) {
+                if !state.is_active() {
+                    app.push_system(&[format!("Loop is already {}.", state.status.as_str())]);
                 } else {
-                    value["status"] = serde_json::json!("paused");
-                    value["updated_at"] = serde_json::json!(now_epoch_s());
-                    save(app, &value, "Loop paused.".to_owned());
+                    match store.pause_loop(effective_session, "paused via /loop pause") {
+                        Ok(Some(_)) => app.push_system(&["Loop paused.".to_owned()]),
+                        Ok(None) => app
+                            .push_system(&[format!("Loop is already {}.", state.status.as_str())]),
+                        Err(e) => save_err(app, &e),
+                    }
                 }
             }
         }
         "resume" => {
-            if let Some(mut value) = load(app) {
-                match status_of(&value).as_str() {
-                    "paused" => {
-                        value["status"] = serde_json::json!("active");
-                        value["updated_at"] = serde_json::json!(now_epoch_s());
-                        save(
-                            app,
-                            &value,
-                            format!("Loop resumed. {AUTO_DRIVE_DEFERRED_LINE}"),
-                        );
+            if let Some(state) = load(app) {
+                match state.status {
+                    hermes_goals::LoopStatus::Paused => {
+                        match store.resume_loop(effective_session, now_epoch_s()) {
+                            Ok(Some(resumed)) => app.push_system(&[
+                                "Loop resumed.".to_owned(),
+                                loop_driver_status_line(&resumed),
+                            ]),
+                            Ok(None) => app.push_system(&[format!(
+                                "Loop is already {}.",
+                                state.status.as_str()
+                            )]),
+                            Err(e) => save_err(app, &e),
+                        }
                     }
-                    "active" => app.push_system(&["Loop is already active.".to_owned()]),
+                    hermes_goals::LoopStatus::Active => {
+                        app.push_system(&["Loop is already active.".to_owned()])
+                    }
                     other => app.push_system(&[format!(
                         "Loop is {other}; set a new one with /loop <prompt>."
                     )]),
@@ -8517,8 +10234,9 @@ fn loop_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
         }
         "stop" | "clear" | "cancel" | "off" => {
             if load(app).is_some() {
-                match state_meta_delete(ctx, &key) {
-                    Ok(()) => app.push_system(&["Loop cleared.".to_owned()]),
+                match store.clear_loop(effective_session) {
+                    Ok(true) => app.push_system(&["Loop cleared.".to_owned()]),
+                    Ok(false) => app.push_system(&["Loop is already cleared.".to_owned()]),
                     Err(e) => app.push_system(&[format!("Cannot clear loop: {e}")]),
                 }
             }
@@ -8538,46 +10256,42 @@ fn loop_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
                             .to_owned(),
                     ]);
                 } else {
-                    let now = now_epoch_s();
-                    let cadence = match parsed.interval_seconds {
-                        Some(seconds) => {
-                            serde_json::json!({"kind": "interval", "seconds": seconds})
-                        }
-                        None => serde_json::json!({"kind": "self_paced"}),
-                    };
                     let cadence_label = match parsed.interval_seconds {
                         Some(seconds) => format!("every {seconds}s"),
                         None => "self-paced".to_owned(),
                     };
-                    let ticks_label = if parsed.max_ticks == 0 {
-                        "unbounded ticks".to_owned()
-                    } else if parsed.max_ticks == LOOP_DEFAULT_MAX_TICKS {
-                        format!("{LOOP_DEFAULT_MAX_TICKS} ticks max")
-                    } else {
-                        format!("{} ticks max", parsed.max_ticks)
+                    let definition = hermes_goals::LoopDefinition {
+                        prompt: parsed.prompt.clone(),
+                        cadence: match parsed.interval_seconds {
+                            Some(seconds) => {
+                                hermes_goals::LoopCadence::IntervalSeconds(seconds as f64)
+                            }
+                            None => hermes_goals::LoopCadence::SelfPaced,
+                        },
+                        times: parsed.times.min(i64::MAX as u64) as i64,
+                        until: parsed.until.clone().unwrap_or_default(),
+                        forever: parsed.forever,
+                        later: parsed.later,
+                        route: serde_json::Map::new(),
                     };
-                    let value = serde_json::json!({
-                        "v": 1,
-                        "prompt": parsed.prompt,
-                        "status": "active",
-                        "cadence": cadence,
-                        "max_ticks": parsed.max_ticks,
-                        "until": parsed.until,
-                        "later": parsed.later,
-                        "ticks_done": 0,
-                        "created_at": now,
-                        "updated_at": now,
-                    });
-                    match state_meta_set(ctx, &key, &value.to_string()) {
-                        Ok(()) => app.push_system(&[
-                            format!(
-                                "Loop set ({cadence_label}, {ticks_label}): {}",
-                                clip_chars(&parsed.prompt.replace('\n', " "), 80)
-                            ),
-                            AUTO_DRIVE_DEFERRED_LINE.to_owned(),
-                        ]),
-                        Err(e) => app
-                            .push_system(&[format!("Cannot save loop: {e}. Nothing was changed.")]),
+                    match store.set_loop(effective_session, &definition, now_epoch_s()) {
+                        Ok(state) => {
+                            let ticks_label = if parsed.forever {
+                                "unbounded ticks".to_owned()
+                            } else if parsed.times > 0 {
+                                format!("{} runs max", parsed.times)
+                            } else {
+                                format!("{} ticks max", state.max_ticks)
+                            };
+                            app.push_system(&[
+                                format!(
+                                    "Loop set ({cadence_label}, {ticks_label}): {}",
+                                    clip_chars(&parsed.prompt.replace('\n', " "), 80)
+                                ),
+                                loop_driver_status_line(&state),
+                            ]);
+                        }
+                        Err(e) => save_err(app, &e),
                     }
                 }
             }
@@ -8624,8 +10338,13 @@ fn iso_to_epoch(text: &str) -> Option<i64> {
 /// as defaults (corrupt also flags `unreadable`).
 fn curator_load_state(home: &std::path::Path) -> (serde_json::Value, bool) {
     let path = home.join("skills").join(".curator_state");
+    // Upstream key names (agent/curator.py load_state defaults).
+    // Legacy Rust keys (`runs`/`summary`) are still read tolerantly
+    // at the status/run sites and migrated on the next run save.
     let default = serde_json::json!({
-        "paused": false, "runs": 0, "last_run_at": null, "summary": null,
+        "last_run_at": null, "last_run_duration_seconds": null,
+        "last_run_summary": null, "last_run_summary_shown_at": null,
+        "last_report_path": null, "paused": false, "run_count": 0,
     });
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
@@ -8755,7 +10474,8 @@ fn curator_status_lines(ctx: &ChatContext, usage_only: bool) -> Vec<String> {
         "Curator: ENABLED"
     };
     let runs = state
-        .get("runs")
+        .get("run_count")
+        .or_else(|| state.get("runs"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
     let last_run = state
@@ -8804,10 +10524,296 @@ fn curator_status_lines(ctx: &ChatContext, usage_only: bool) -> Vec<String> {
     lines
 }
 
+/// Save `<profile>/skills/.curator_state` atomically (mode `0644`,
+/// matching the pause/resume arm).
+fn curator_save_state(home: &std::path::Path, state: &serde_json::Value) -> Result<(), String> {
+    let path = home.join("skills").join(".curator_state");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    atomic_write_file(
+        &path,
+        &format!(
+            "{}\n",
+            serde_json::to_string_pretty(state).unwrap_or_default()
+        ),
+        0o644,
+    )
+}
+
+/// Skill names referenced by any cron job payload (whole-word match),
+/// treated as pinned by curator transitions (upstream
+/// `_cron_referenced_skills`; Rust jobs carry no structured skills
+/// list, so payload text is the only signal). Best-effort: a missing
+/// or unreadable cron store yields an empty set.
+fn cron_referenced_skill_names(
+    home: &std::path::Path,
+    known: &[String],
+) -> std::collections::HashSet<String> {
+    let db = home.join("cron.db");
+    if !db.is_file() {
+        return std::collections::HashSet::new();
+    }
+    let Ok(store) = hermes_cron::CronStore::open(&db) else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(jobs) = store.list_jobs() else {
+        return std::collections::HashSet::new();
+    };
+    known
+        .iter()
+        .filter(|name| {
+            jobs.iter().any(|job| {
+                job.payload
+                    .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                    .any(|token| token == name.as_str())
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// `/curator run [--dry-run] [--consolidate]`: the deterministic
+/// prune pass (ledger transitions + `.archive` moves + report dir).
+/// LLM consolidation is NOT wired in this build — when requested by
+/// flag or config the prune still runs and the reply says so
+/// honestly. Manual run is synchronous; a paused or disabled curator
+/// refuses without touching anything.
+fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
+    let mut dry_run = false;
+    let mut consolidate_flag = false;
+    for tok in rest.split_whitespace() {
+        match tok {
+            "--dry-run" => dry_run = true,
+            "--consolidate" => consolidate_flag = true,
+            _ => {
+                app.push_system(&["Usage: /curator run [--dry-run] [--consolidate]".to_owned()]);
+                return;
+            }
+        }
+    }
+    let home = &ctx.profile_home;
+    let (enabled, _interval_h, stale_d, archive_d, consolidate_cfg) = curator_config(home);
+    if !enabled {
+        app.push_system(&[
+            "curator: disabled via config; enable with `curator.enabled: true`".to_owned(),
+        ]);
+        return;
+    }
+    let (mut state, unreadable) = curator_load_state(home);
+    if unreadable {
+        app.push_system(&["Curator state file is unreadable; nothing was changed.".to_owned()]);
+        return;
+    }
+    if state.get("paused").and_then(serde_json::Value::as_bool) == Some(true) {
+        app.push_system(&[
+            "Curator: PAUSED — resume with /curator resume. Nothing was changed.".to_owned(),
+        ]);
+        return;
+    }
+    let ledger_path = home.join("skills").join(".usage.json");
+    let mut ledger = match hermes_skills::UsageLedger::load(&ledger_path) {
+        Ok(ledger) => ledger,
+        Err(e) => {
+            app.push_system(&[format!(
+                "Usage ledger unreadable ({e}); the file was left untouched."
+            )]);
+            return;
+        }
+    };
+    let profile_skills = home.join("skills");
+    let roots: Vec<hermes_skills::SkillRoot> = ctx
+        .skills_roots
+        .iter()
+        .map(|root| {
+            hermes_skills::SkillRoot::new(
+                root.clone(),
+                if root == &profile_skills {
+                    hermes_skills::RootTier::Profile
+                } else {
+                    hermes_skills::RootTier::Bundled
+                },
+            )
+        })
+        .collect();
+    let discovered = match hermes_skills::discover_skills(&roots) {
+        Ok(report) => report.entries,
+        Err(e) => {
+            app.push_system(&[format!("Cannot scan skills: {e}. Nothing was changed.")]);
+            return;
+        }
+    };
+    let known_names: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
+    let protected = cron_referenced_skill_names(home, &known_names);
+    let now_epoch = now_epoch_s() as i64;
+    let started = std::time::Instant::now();
+    let outcome = match hermes_skills::apply_automatic_transitions(
+        &mut ledger,
+        &discovered,
+        &protected,
+        &profile_skills,
+        now_epoch,
+        stale_d,
+        archive_d,
+        dry_run,
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            app.push_system(&[format!(
+                "Curator run hit an error: {e}. Transitions applied before the error were saved; check /curator status."
+            )]);
+            return;
+        }
+    };
+    let counts = &outcome.counts;
+    let consolidate_requested = consolidate_flag || consolidate_cfg;
+    if dry_run {
+        let preview = |label: &str, names: &[String]| -> Option<String> {
+            if names.is_empty() {
+                None
+            } else {
+                Some(format!("would {label}: {}", names.join(", ")))
+            }
+        };
+        let mut parts = vec![format!("checked={}", counts.checked)];
+        parts.extend(
+            [
+                preview("mark stale", &outcome.stale_names),
+                preview("archive", &outcome.archived_names),
+                preview("reactivate", &outcome.reactivated_names),
+                preview("reanchor", &outcome.reanchored_names),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        let mut lines = vec![
+            "curator: running DRY-RUN (report only, no mutations)...".to_owned(),
+            format!(
+                "auto (preview): {} — no transitions applied in dry-run.",
+                parts.join(" · ")
+            ),
+        ];
+        for err in &outcome.errors {
+            lines.push(format!("  ! {err}"));
+        }
+        if consolidate_requested {
+            lines.push(
+                "consolidation is not wired in this build; prune-only preview shown. Nothing was changed."
+                    .to_owned(),
+            );
+        }
+        app.push_system(&lines);
+        return;
+    }
+    // Real run: report dir + state bump (upstream run.json/REPORT.md
+    // deterministic subset; the LLM-classified sections need the
+    // unwired consolidation pass).
+    let duration = started.elapsed().as_secs_f64();
+    let zoned_now = jiff::ZonedDateTime::now();
+    let stamp = zoned_now.strftime("%Y%m%d-%H%M%S").to_string();
+    let reports_root = home.join("logs").join("curator");
+    let mut report_dir = reports_root.join(&stamp);
+    let mut suffix = 0u32;
+    while report_dir.exists() {
+        suffix += 1;
+        report_dir = reports_root.join(format!("{stamp}-{suffix}"));
+    }
+    let report_payload = serde_json::json!({
+        "started_at": zoned_now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "duration_seconds": duration,
+        "dry_run": false,
+        "auto_transitions": {
+            "marked_stale": counts.marked_stale,
+            "archived": counts.archived,
+            "reactivated": counts.reactivated,
+            "checked": counts.checked,
+            "seeded": counts.seeded,
+        },
+    });
+    let mut report_md = format!(
+        "# Curator run {stamp}\n\n- checked: {}\n- marked stale: {}\n- archived: {}\n- reactivated: {}\n- seeded/reanchored: {}\n",
+        counts.checked, counts.marked_stale, counts.archived, counts.reactivated, counts.seeded
+    );
+    let list_line = |label: &str, names: &[String], md: &mut String| {
+        if !names.is_empty() {
+            md.push_str(&format!("- {label}: {}\n", names.join(", ")));
+        }
+    };
+    list_line("marked stale", &outcome.stale_names, &mut report_md);
+    list_line("archived", &outcome.archived_names, &mut report_md);
+    list_line("reactivated", &outcome.reactivated_names, &mut report_md);
+    list_line("reanchored", &outcome.reanchored_names, &mut report_md);
+    for err in &outcome.errors {
+        report_md.push_str(&format!("- error: {err}\n"));
+    }
+    let report_write: Result<(), String> = (|| {
+        std::fs::create_dir_all(&report_dir)
+            .map_err(|e| format!("cannot create {}: {e}", report_dir.display()))?;
+        atomic_write_file(
+            &report_dir.join("run.json"),
+            &format!(
+                "{}\n",
+                serde_json::to_string_pretty(&report_payload).unwrap_or_default()
+            ),
+            0o644,
+        )?;
+        atomic_write_file(&report_dir.join("REPORT.md"), &report_md, 0o644)
+    })();
+    // Migrate legacy keys, bump run state.
+    if let Some(obj) = state.as_object_mut() {
+        obj.remove("runs");
+        obj.remove("summary");
+    }
+    let prev_runs = state
+        .get("run_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let summary = format!(
+        "auto: {} marked stale, {} archived, {} reactivated",
+        counts.marked_stale, counts.archived, counts.reactivated
+    );
+    state["run_count"] = serde_json::json!(prev_runs + 1);
+    state["last_run_at"] = serde_json::json!(zoned_now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
+    state["last_run_summary"] = serde_json::json!(summary);
+    state["last_run_duration_seconds"] = serde_json::json!(duration);
+    if report_write.is_ok() {
+        state["last_report_path"] = serde_json::json!(report_dir.display().to_string());
+    }
+    let state_save = curator_save_state(home, &state);
+    let mut lines = vec![match &report_write {
+        Ok(()) => format!(
+            "curator: prune pass complete (report: {}).",
+            report_dir.display()
+        ),
+        Err(e) => format!("curator: prune pass complete (report write failed: {e})."),
+    }];
+    lines.push(format!(
+        "auto: checked={} marked stale={} archived={} reactivated={} seeded={}",
+        counts.checked, counts.marked_stale, counts.archived, counts.reactivated, counts.seeded
+    ));
+    for err in &outcome.errors {
+        lines.push(format!("  ! {err}"));
+    }
+    if let Err(e) = state_save {
+        lines.push(format!(
+            "Cannot update curator state: {e}. Transitions were applied and saved to the ledger, but run state was not updated."
+        ));
+    }
+    if consolidate_requested {
+        lines.push(
+            "consolidation is not wired in this build; ran prune-only. Nothing else was changed."
+                .to_owned(),
+        );
+    }
+    app.push_system(&lines);
+}
+
 /// `/curator` command body (status slice): status/usage/
 /// list-unmanaged read real ledger + state; pause/resume/pin
-/// write the real files; transition verbs refuse honestly
-/// (their backing machinery is not wired — see each notice).
+/// write the real files; `run` performs the deterministic prune
+/// pass; the remaining transition verbs refuse honestly (their
+/// backing machinery is not wired — see each notice).
 fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
     let mut parts = arg.splitn(2, char::is_whitespace);
     let verb = parts.next().unwrap_or("").to_lowercase();
@@ -8889,28 +10895,28 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
             }
             let ledger_path = home.join("skills").join(".usage.json");
             let outcome = (|| -> Result<String, String> {
-                let text = std::fs::read_to_string(&ledger_path)
-                    .map_err(|e| format!("cannot read usage ledger: {e}"))?;
-                let mut root: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|e| format!("usage ledger does not parse: {e}"))?;
-                let record = root
-                    .get_mut(name)
-                    .and_then(serde_json::Value::as_object_mut)
-                    .ok_or_else(|| format!("No usage record for {name}; nothing was changed."))?;
-                if record.get("created_by").and_then(serde_json::Value::as_str) != Some("agent") {
+                let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).map_err(|e| {
+                    format!("Usage ledger unreadable ({e}); the file was left untouched.")
+                })?;
+                match ledger.get(name) {
+                    None => {
+                        return Err(format!("No usage record for {name}; nothing was changed."));
+                    }
+                    Some(rec) if rec.created_by.as_deref() != Some("agent") => {
+                        return Err(format!(
+                            "{name} is not agent-curated; pinning only applies to agent-created skills. Nothing was changed."
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                let landed = ledger.set_pinned(name, pinned).map_err(|e| {
+                    format!("Cannot update usage ledger: {e}. Nothing was changed.")
+                })?;
+                if !landed {
                     return Err(format!(
                         "{name} is not agent-curated; pinning only applies to agent-created skills. Nothing was changed."
                     ));
                 }
-                record.insert("pinned".to_owned(), serde_json::json!(pinned));
-                atomic_write_file(
-                    &ledger_path,
-                    &format!(
-                        "{}\n",
-                        serde_json::to_string_pretty(&root).unwrap_or_default()
-                    ),
-                    0o644,
-                )?;
                 Ok(format!(
                     "{} {name}.",
                     if pinned { "Pinned" } else { "Unpinned" }
@@ -8922,7 +10928,7 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
             }
         }
         "run" => {
-            app.push_system(&["/curator run is not available in this build: automatic skill transitions and consolidation are not wired. Nothing was changed.".to_owned()]);
+            curator_run(app, ctx, rest);
         }
         "lock" | "unlock" => {
             app.push_system(&[format!("/curator {verb} is not available in this build: skill locking is not enforced on write paths here. Nothing was changed.")]);
@@ -8937,7 +10943,7 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
             app.push_system(&[format!("/curator {verb} is not available in this build: curator snapshots are not wired. Nothing was changed.")]);
         }
         _ => {
-            app.push_system(&["Usage: /curator [status|usage|pause|resume|pin <skill>|unpin <skill>|list-unmanaged]".to_owned()]);
+            app.push_system(&["Usage: /curator [status|usage|pause|resume|pin <skill>|unpin <skill>|run [--dry-run] [--consolidate]|list-unmanaged]".to_owned()]);
         }
     }
 }
@@ -8966,10 +10972,10 @@ fn help_catalog_lines() -> Vec<String> {
         "/steer <instruction> — steer the running turn (sends as a prompt when idle)",
         "/history — this session's messages",
         "/replay — re-append stored messages to the transcript",
-        "/goal [status|<text>|pause|resume|clear|add|remove] — standing goal (tracked; auto-continue not wired)",
-        "/loop [status|pause|resume|stop|<prompt>] — recurring loop (tracked; driver not wired)",
+        "/goal [status|<text>|pause|resume|clear|add|remove|unwait] — standing goal; the judge auto-continues after each turn",
+        "/loop [status|pause|resume|stop|<prompt>] — recurring loop; due ticks fire while idle",
         "Configuration:",
-        "/model — list models; /model <name> [--global|--session] [--provider <slug>] switches model",
+        "/model — list models; /model <name> [--global|--session|--once] [--provider <slug>] switches model",
         "/providers, /connectors — list providers and login state",
         "/connect <id> — device-code sign-in for a provider",
         "/setup — interactive setup wizard (/setup status = checklist)",
@@ -8988,10 +10994,11 @@ fn help_catalog_lines() -> Vec<String> {
         "/usage — session messages and context estimate",
         "/logs [n] — recent log lines",
         "/save [json|md|html] [file] [redact] — export conversation",
+        "/backup — snapshot this profile under backups/snapshot-<timestamp>/",
         "/insights [days] — session, message, and token totals",
         "/bundles — installed skill bundles",
         "/memory — MEMORY.md and USER.md previews",
-        "/prompt — show the stored system prompt",
+        "/prompt [text] — compose a prompt in $EDITOR (alias /compose); /system — show the stored system prompt",
         "/agents — delegated (child) sessions",
         "/busy — running-turn state",
         "Tools and skills:",
@@ -9000,9 +11007,11 @@ fn help_catalog_lines() -> Vec<String> {
         "/skills — installed skills by category (/help skills lists them)",
         "/plugins — user plugins (read-only list)",
         "/journey — learned skills and memory entries (read-only)",
-        "/curator [status|usage|pause|resume|pin <skill>] — skill maintenance state",
+        "/curator [status|usage|pause|resume|pin <skill>|run [--dry-run]] — skill maintenance; run = deterministic prune pass",
         "/cron [list|add|pause|resume|delete] — scheduled jobs",
-        "/kanban [list|show <id>|create <title>] — board tasks",
+        "/suggestions [accept|dismiss <n>|catalog|clear] — suggested automations (accept schedules the job)",
+        "/blueprint [name [slot=value …]] — automation blueprints; bare lists, values create (alias /bp)",
+        "/kanban [list|show <id>|create <title>|claim|complete|block|unblock|promote|link|reclaim <id>…] — board tasks",
         "/image <path> — attach an image for the next turn; /paste — attach a clipboard image",
         "/btw <question> — side question from a conversation snapshot",
         "/learn [request] — distill a reusable skill (sent as a prompt turn)",
@@ -9012,7 +11021,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/verbose [all|tools|off|focus] — reasoning/tool row visibility",
         "/reasoning [level|show|hide] [--global] — reasoning effort; /fast [fast|normal|ultrafast] [--global] — service tier",
         "/footer [on|off|status] — runtime metadata footer on replies",
-        "/details [hidden|expanded|cycle] — live row visibility (thinking/tools sections)",
+        "/details [hidden|collapsed|expanded|cycle] — live row visibility (thinking/tools sections)",
         "/statusbar [on|off|top|bottom|battery|indicator] — status bar placement and segments",
         "/timestamps [on|off|status] — [HH:MM] row prefixes",
         "/skin [name] — TUI skin (banner, gutters, status bar, pickers)",
@@ -9030,8 +11039,8 @@ fn help_catalog_lines() -> Vec<String> {
         "/fortune [random|daily] — a fortune (daily is stable per session and day)",
         "/redraw — force a full redraw",
         "Not in this build:",
-        "/wake, /suggestions, /blueprint — not available in this build (notice only)",
-        "/login, /moa, /refine, /review, /backup, /handoff — not available in this build (notice only)",
+        "/wake — not available in this build (notice only)",
+        "/login, /moa, /refine, /review, /handoff — not available in this build (notice only)",
         "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff, /terminal-setup — not available in this build (notice only)",
         "/pet, /bg, /voice, /browser — not available in this build (notice only)",
         "Exit:",
@@ -9168,10 +11177,32 @@ fn handle_tui_command(
                     )]);
             }
             Ok(parsed) if parsed.once => {
-                app.push_system(&[
-                        "/model --once is not available in this build yet: use a plain /model switch for this session. Nothing was changed."
-                            .to_owned(),
-                    ]);
+                // Next-turn-only switch: armed here, applied at
+                // the next spawn, restored when that turn's
+                // result lands (never persisted; a queued or
+                // idle-steer submit is that next turn).
+                let target = parsed
+                    .target
+                    .clone()
+                    .expect("parser requires a target with --once");
+                let effective_switch = match &parsed.provider {
+                    Some(provider) if !target.starts_with(&format!("{provider}/")) => {
+                        format!("{provider}/{target}")
+                    }
+                    _ => target.clone(),
+                };
+                let mut lines: Vec<String> = Vec::new();
+                if let Some(level) = &parsed.reasoning {
+                    lines.push(format!(
+                            "/model --reasoning {level} is not available in this build: reasoning effort is set with /reasoning. The model switch below still applies."
+                        ));
+                }
+                app.model_once = Some(effective_switch.clone());
+                app.model_name = effective_switch.clone();
+                lines.push(format!(
+                    "Model switched to {effective_switch} for the next turn only."
+                ));
+                app.push_system(&lines);
             }
             Ok(parsed)
                 if parsed.target.is_none()
@@ -9218,6 +11249,7 @@ fn handle_tui_command(
             }
             Ok(parsed) if parsed.target.as_deref() == Some("reset") => {
                 *model_override = None;
+                app.model_once = None;
                 app.model_name = ctx.model.clone();
                 app.push_system(&[format!(
                     "Model reset to {} (config default) for this session.",
@@ -9247,6 +11279,7 @@ fn handle_tui_command(
                     ) {
                         Ok(()) => {
                             *model_override = Some(effective_switch.clone());
+                            app.model_once = None;
                             app.model_name = effective_switch.clone();
                             lines.push(format!(
                                     "Model switched to {effective_switch} (saved). Applied to this session now; new sessions read it from config."
@@ -9258,6 +11291,7 @@ fn handle_tui_command(
                     }
                 } else {
                     *model_override = Some(effective_switch.clone());
+                    app.model_once = None;
                     app.model_name = effective_switch.clone();
                     lines.push(format!(
                         "Model switched to {effective_switch} for this session."
@@ -9989,6 +12023,7 @@ fn handle_tui_command(
                 Some("reset") => {
                     app.details_mode = DetailsMode::Expanded;
                     app.details_thinking = None;
+                    app.details_tools = None;
                     app.show_tool_args = true;
                     app.push_system(&details_status_lines(app));
                 }
@@ -10341,6 +12376,18 @@ fn handle_tui_command(
             }
         }
         "prompt" => {
+            // Compose in $EDITOR (seed: argument, else the
+            // composer draft); the runner suspends the
+            // terminal and submits/queues the result. The old
+            // stored-prompt display lives on as `/system`.
+            let seed = if arg.trim().is_empty() {
+                app.input.clone()
+            } else {
+                arg.to_owned()
+            };
+            return SlashOutcome::Compose(seed);
+        }
+        "system" => {
             match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
                 Ok(store) => match store
                     .load_messages(&hermes_contracts::SessionId::new(effective_session.clone()))
@@ -10397,7 +12444,7 @@ fn handle_tui_command(
                             match write_config_patch(
                                 &ctx.profile_home,
                                 "display",
-                                "focus",
+                                "focus_view",
                                 serde_json::json!(true),
                             ) {
                                 Ok(()) => app.push_system(&["Focus view on (live tool rows hidden while streaming).".to_owned()]),
@@ -10413,7 +12460,7 @@ fn handle_tui_command(
                             match write_config_patch(
                                 &ctx.profile_home,
                                 "display",
-                                "focus",
+                                "focus_view",
                                 serde_json::json!(false),
                             ) {
                                 Ok(()) => app.push_system(&["Focus view off.".to_owned()]),
@@ -11115,7 +13162,12 @@ fn handle_tui_command(
             let mut parts = arg.splitn(2, char::is_whitespace);
             let verb = parts.next().unwrap_or("").to_lowercase();
             let rest = parts.next().map(str::trim).unwrap_or("").to_owned();
-            if verb == "create" {
+            if matches!(
+                verb.as_str(),
+                "claim" | "complete" | "block" | "unblock" | "promote" | "link" | "reclaim"
+            ) {
+                app.push_system(&kanban_mutate_lines(&ctx.profile_home, &verb, &rest));
+            } else if verb == "create" || verb == "add" {
                 let title = rest.trim();
                 if title.is_empty() {
                     app.push_system(&["Usage: /kanban create <title>".to_owned()]);
@@ -11492,9 +13544,15 @@ fn handle_tui_command(
         "curator" => {
             curator_command(app, ctx, arg);
         }
-        "wake" | "suggestions" | "suggest" | "blueprint" | "bp" | "login" | "moa" | "refine"
-        | "review" | "backup" | "handoff" | "discard" | "start" | "topic" | "sethome" | "mute"
-        | "restart" | "autoprune" | "mcp" | "replay-diff" | "terminal-setup" => {
+        "suggestions" | "suggest" => {
+            suggestions_command(app, ctx, arg);
+        }
+        "blueprint" | "bp" => {
+            blueprint_command(app, ctx, arg);
+        }
+        "wake" | "login" | "moa" | "refine" | "review" | "handoff" | "discard" | "start"
+        | "topic" | "sethome" | "mute" | "restart" | "autoprune" | "mcp" | "replay-diff"
+        | "terminal-setup" => {
             // Honest notices: the upstream surface exists but its
             // backing is not wired into this TUI, so the arm says so
             // and changes nothing (never an inert fake).
@@ -11517,18 +13575,6 @@ fn handle_tui_command(
                 "wake" => {
                     "/wake is not available in this build: the Hey Hermes wake-word listener is not wired into this terminal UI. Nothing was changed."
                 }
-                "suggestions" => {
-                    "/suggestions is not available in this build: suggested automations are not stored by this build yet. Nothing was changed."
-                }
-                "suggest" => {
-                    "/suggest is not available in this build: suggested automations are not stored by this build yet. Nothing was changed."
-                }
-                "blueprint" => {
-                    "/blueprint is not available in this build: automation blueprints are not available in this build yet. Nothing was changed."
-                }
-                "bp" => {
-                    "/bp is not available in this build: automation blueprints are not available in this build yet. Nothing was changed."
-                }
                 "palette" => {
                     "/palette is not available in this build: the fuzzy command palette is not wired into this terminal UI (try /help). Nothing was changed."
                 }
@@ -11546,9 +13592,6 @@ fn handle_tui_command(
                 }
                 "review" => {
                     "/review is not available in this build: spawning an independent reviewer subagent is not wired into this terminal UI yet. Nothing was changed."
-                }
-                "backup" => {
-                    "/backup is not available in this build: profile snapshots and archives are not wired into this terminal UI. Nothing was changed."
                 }
                 "handoff" => {
                     "/handoff is not available in this build: handing this session to a messaging platform is not wired into this terminal UI. Nothing was changed."
@@ -11591,6 +13634,9 @@ fn handle_tui_command(
                 }
             };
             app.push_system(&[notice.to_owned()]);
+        }
+        "backup" => {
+            return SlashOutcome::Backup;
         }
         "pet" => {
             app.push_system(&[
@@ -11660,6 +13706,22 @@ fn handle_tui_command(
                 ),
                 format!("Approval timeout: {:?}", status.timeout),
             ];
+            if status.mode_label == "smart" {
+                match &ctx.smart_judge_label {
+                    Some(label) => {
+                        lines.push(format!("Smart judge: {label}"));
+                    }
+                    None => {
+                        lines.push(
+                            "Smart judge: unavailable — smart prompts like manual".to_owned(),
+                        );
+                    }
+                }
+                lines.push(format!(
+                    "Denial breaker: {} consecutive denials",
+                    status.breaker_threshold
+                ));
+            }
             if status.malformed {
                 lines.push(
                     "Warning: profile config.yaml does not parse; approvals are failing closed (unattended deny)."
@@ -11703,11 +13765,18 @@ fn handle_tui_command(
         }
         "deny" => {
             if app.pending_approval.is_some() {
-                // TODO: a typed deny reason (upstream relays it to
-                // the agent, capped at 280 chars) is not relayed —
-                // ApprovalChoice has no reason channel. The deny
-                // itself is real.
-                app.answer_approval(ApprovalChoice::Deny);
+                // Typed deny reason (upstream relays it to the
+                // agent, capped at 280 chars): everything after
+                // the verb is the reason; a leading `all` is
+                // consumed as the upstream deny-all marker (this
+                // build has exactly one pending card).
+                let raw = arg.trim();
+                let reason_text = match raw.split_once(char::is_whitespace) {
+                    Some((first, rest)) if first.eq_ignore_ascii_case("all") => rest.trim(),
+                    _ => raw,
+                };
+                let reason = normalize_deny_reason(Some(reason_text.to_owned()));
+                app.answer_approval(ApprovalChoice::Deny(reason));
                 app.push_system(&["Approval answered on the card: denied.".to_owned()]);
             } else {
                 app.push_system(&["/deny: no approval pending — nothing to deny. \
@@ -11754,10 +13823,12 @@ fn handle_tui_command(
             }
         }
         "compose" => {
-            app.push_system(&[
-                "/compose is not available in this build: opening an editor is not wired yet. Nothing was changed. (/prompt shows the stored system prompt.)"
-                    .to_owned(),
-            ]);
+            let seed = if arg.trim().is_empty() {
+                app.input.clone()
+            } else {
+                arg.to_owned()
+            };
+            return SlashOutcome::Compose(seed);
         }
         _ => {
             app.push_system(&[format!("Unknown command: /{name} (try /help)")]);
@@ -11835,6 +13906,7 @@ fn dispatch_slash<W: Write>(
     current_cancel: &mut Option<hermes_agent::CancellationToken>,
     pending_steer: &mut Option<PendingSteer>,
     needs_clear: &mut bool,
+    turn_interrupted: &mut bool,
 ) -> SlashDispatch {
     // Any slash submit cancels an armed /rewind edit (the
     // /rewind arm itself re-arms after this point).
@@ -11855,13 +13927,14 @@ fn dispatch_slash<W: Write>(
                 .undo_last_exchange(&hermes_contracts::SessionId::new(effective));
             app.trim_last_exchange(&retry_text);
             app.begin_turn(&retry_text);
+            let spawn_model = effective_spawn_model(&app.model_once, model_override);
             *current_cancel = Some(spawn_turn(
                 turn_tx,
                 live_tx,
                 approval_tx,
                 ctx,
                 session_override,
-                model_override,
+                &spawn_model,
                 &app.reasoning_override,
                 &app.service_tier_override,
                 &[],
@@ -11893,6 +13966,7 @@ fn dispatch_slash<W: Write>(
         SlashOutcome::Interrupt => {
             *pending_steer = None;
             if let Some(token) = current_cancel.take() {
+                *turn_interrupted = true;
                 token.cancel();
             }
             app.push_system(&["[turn interrupted]".to_owned()]);
@@ -11919,13 +13993,14 @@ fn dispatch_slash<W: Write>(
             } else {
                 let images = app.take_attached_images();
                 app.begin_turn_with_images(&instruction, &images);
+                let spawn_model = effective_spawn_model(&app.model_once, model_override);
                 *current_cancel = Some(spawn_turn(
                     turn_tx,
                     live_tx,
                     approval_tx,
                     ctx,
                     session_override,
-                    model_override,
+                    &spawn_model,
                     &app.reasoning_override,
                     &app.service_tier_override,
                     &images,
@@ -11949,6 +14024,69 @@ fn dispatch_slash<W: Write>(
                     app.push_system(&[format!("Cannot copy to clipboard: {e}")]);
                 }
             }
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::Compose(seed) => {
+            match run_editor_compose(terminal, app, &seed) {
+                ComposeResult::Composed(text) => {
+                    // The draft was consumed as the seed; clear
+                    // it (only when it still holds the seed).
+                    if app.input == seed {
+                        app.input.clear();
+                        app.cursor = 0;
+                    }
+                    if app.is_busy() {
+                        if app.queue_enqueue(&text) {
+                            app.push_system(&[
+                                "Prompt composed in editor (queued as the next turn).".to_owned(),
+                            ]);
+                        } else {
+                            app.push_system(&[
+                                "Prompt composed in editor, but the queue is full; it was not queued."
+                                    .to_owned(),
+                            ]);
+                        }
+                        SlashDispatch::Turnless
+                    } else {
+                        let images = app.take_attached_images();
+                        app.begin_turn_with_images(&text, &images);
+                        let spawn_model = effective_spawn_model(&app.model_once, model_override);
+                        *current_cancel = Some(spawn_turn(
+                            turn_tx,
+                            live_tx,
+                            approval_tx,
+                            ctx,
+                            session_override,
+                            &spawn_model,
+                            &app.reasoning_override,
+                            &app.service_tier_override,
+                            &images,
+                            &text,
+                        ));
+                        SlashDispatch::TurnStarted
+                    }
+                }
+                ComposeResult::Cancelled => {
+                    app.push_system(&[
+                        "Editor closed without changes; nothing was composed.".to_owned()
+                    ]);
+                    SlashDispatch::Turnless
+                }
+                ComposeResult::Failed(error) => {
+                    app.push_system(&[format!(
+                        "Cannot open editor: {error}. Nothing was composed."
+                    )]);
+                    SlashDispatch::Turnless
+                }
+            }
+        }
+        SlashOutcome::Backup => {
+            let tx = notice_tx.clone();
+            let mut task_ctx = clone_context(ctx);
+            task_ctx.session_id = session_override
+                .clone()
+                .unwrap_or_else(|| ctx.session_id.clone());
+            tokio::spawn(run_backup_task(tx, task_ctx));
             SlashDispatch::Turnless
         }
         SlashOutcome::Compress { focus, keep_rows } => {
@@ -12093,6 +14231,7 @@ fn apply_overlay_select(
     match kind {
         OverlayKind::Model => {
             *model_override = Some(value.clone());
+            app.model_once = None;
             app.model_name = value.clone();
             app.push_system(&[format!("Model switched to {value} for this session.")]);
         }
@@ -12433,7 +14572,7 @@ fn handle_rewind_command(
 }
 
 /// Trailing live rows kept verbatim by `/compress`.
-const COMPRESS_KEEP_LAST: usize = 6;
+pub(crate) const COMPRESS_KEEP_LAST: usize = 6;
 
 /// Parsed `/compress` arguments (upstream
 /// `parse_compress_args` subset): flags anywhere, `here [N]` /
@@ -12498,7 +14637,7 @@ fn parse_compress_args(arg: &str) -> CompressArgs {
 /// The compression window `(carrier_idx, tail_start)` for
 /// `keep_rows` kept rows, with the tail backed off past tool
 /// rows (shared by the task and `--preview` so they agree).
-fn compress_window(
+pub(crate) fn compress_window(
     messages: &[hermes_contracts::MessageRecord],
     keep_rows: usize,
 ) -> Option<(usize, usize)> {
@@ -12594,6 +14733,334 @@ fn compress_preview_lines(
     }
 }
 
+/// Outcome of one `$EDITOR` compose round-trip.
+enum ComposeResult {
+    Composed(String),
+    Cancelled,
+    Failed(String),
+}
+
+/// Resolve the compose editor argv (program + leading args):
+/// `$VISUAL`, then `$EDITOR` (whitespace-split, so
+/// `code --wait` works), then the first of
+/// editor/nano/pico/vi/emacs on PATH (`notepad.exe` on
+/// Windows), else the platform fallback name itself.
+fn resolve_editor_from(
+    visual: Option<&str>,
+    editor: Option<&str>,
+    find_on_path: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let from_env = |value: Option<&str>| -> Option<Vec<String>> {
+        let words: Vec<String> = value?.split_whitespace().map(str::to_owned).collect();
+        (!words.is_empty()).then_some(words)
+    };
+    if let Some(words) = from_env(visual).or_else(|| from_env(editor)) {
+        return words;
+    }
+    #[cfg(target_os = "windows")]
+    let candidates = ["notepad.exe"];
+    #[cfg(not(target_os = "windows"))]
+    let candidates = ["editor", "nano", "pico", "vi", "emacs"];
+    for candidate in candidates {
+        if find_on_path(candidate) {
+            return vec![candidate.to_owned()];
+        }
+    }
+    vec![
+        if cfg!(target_os = "windows") {
+            "notepad.exe"
+        } else {
+            "vi"
+        }
+        .to_owned(),
+    ]
+}
+
+fn resolve_editor() -> Vec<String> {
+    resolve_editor_from(
+        std::env::var("VISUAL").ok().as_deref(),
+        std::env::var("EDITOR").ok().as_deref(),
+        |name| find_on_path(name).is_some(),
+    )
+}
+
+/// Post-process an edited compose buffer: drop `#!` marker
+/// lines (upstream CLI editor convention) and trim.
+fn strip_compose_buffer(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.starts_with("#!"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+fn compose_temp_path(pid: u32, counter: u64) -> PathBuf {
+    std::env::temp_dir().join(format!("hermes_prompt_{pid}_{counter}.md"))
+}
+
+/// Suspend the TUI, run `$EDITOR` on a temp file seeded with
+/// `seed`, restore the terminal on every path, and return the
+/// edited text. A nonzero editor exit discards the buffer
+/// (Cancelled); spawn/read failures are `Failed`. The temp
+/// file is removed on every path.
+fn run_editor_compose<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    app: &App,
+    seed: &str,
+) -> ComposeResult {
+    let mouse_enabled = app.mouse_enabled;
+    let outcome = (|| -> Result<ComposeResult, String> {
+        crossterm::terminal::disable_raw_mode().map_err(|e| e.to_string())?;
+        crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen)
+            .map_err(|e| e.to_string())?;
+        if mouse_enabled {
+            crossterm::execute!(terminal.backend_mut(), DisableMouseCapture)
+                .map_err(|e| e.to_string())?;
+        }
+        crossterm::execute!(terminal.backend_mut(), DisableBracketedPaste)
+            .map_err(|e| e.to_string())?;
+        let counter = COMPOSE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = compose_temp_path(std::process::id(), counter);
+        let cleanup = |path: &PathBuf| {
+            let _ = std::fs::remove_file(path);
+        };
+        if let Err(e) = std::fs::write(&path, seed) {
+            return Err(format!("cannot write {}: {e}", path.display()));
+        }
+        let argv = resolve_editor();
+        let program = argv.first().cloned().unwrap_or_else(|| "vi".to_owned());
+        let status = std::process::Command::new(&program)
+            .args(argv.iter().skip(1))
+            .arg(&path)
+            .status();
+        let status = match status {
+            Ok(status) => status,
+            Err(e) => {
+                cleanup(&path);
+                return Err(format!("cannot start {program}: {e}"));
+            }
+        };
+        if !status.success() {
+            cleanup(&path);
+            return Ok(ComposeResult::Cancelled);
+        }
+        let edited = std::fs::read_to_string(&path);
+        cleanup(&path);
+        match edited {
+            Ok(text) => {
+                let text = strip_compose_buffer(&text);
+                if text.is_empty() {
+                    Ok(ComposeResult::Cancelled)
+                } else {
+                    Ok(ComposeResult::Composed(text))
+                }
+            }
+            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        }
+    })();
+    // Restore the terminal on every path (the closure above
+    // owns all early returns; this runs unconditionally).
+    let _ = crossterm::terminal::enable_raw_mode();
+    let _ = crossterm::execute!(terminal.backend_mut(), EnterAlternateScreen);
+    if mouse_enabled {
+        let _ = crossterm::execute!(terminal.backend_mut(), EnableMouseCapture);
+    }
+    let _ = crossterm::execute!(terminal.backend_mut(), EnableBracketedPaste);
+    let _ = terminal.clear();
+    match outcome {
+        Ok(result) => result,
+        Err(e) => ComposeResult::Failed(e),
+    }
+}
+
+static COMPOSE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Directory names excluded from `/backup` snapshots.
+const BACKUP_EXCLUDED_DIRS: &[&str] = &["backups", ".git", "__pycache__"];
+/// File names excluded from `/backup` snapshots (editor state,
+/// not profile data).
+const BACKUP_EXCLUDED_FILES: &[&str] = &[".textarea_history"];
+
+fn backup_timestamp(epoch: f64) -> String {
+    let secs = epoch.max(0.0) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = crate::civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+fn copy_backup_file(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    count: &mut usize,
+) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::copy(src, dst).map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
+    *count += 1;
+    Ok(())
+}
+
+fn collect_backup_plan(
+    src_dir: &std::path::Path,
+    dst_dir: &std::path::Path,
+    plan: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let read = std::fs::read_dir(src_dir)
+        .map_err(|e| format!("cannot read {}: {e}", src_dir.display()))?;
+    for entry in read {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", src_dir.display()))?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+    for path in entries {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        let kind = metadata.file_type();
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            if BACKUP_EXCLUDED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            collect_backup_plan(&path, &dst_dir.join(&name), plan)?;
+        } else if kind.is_file() && !BACKUP_EXCLUDED_FILES.contains(&name.as_str()) {
+            plan.push((path, dst_dir.join(&name)));
+        }
+    }
+    Ok(())
+}
+
+fn vacuum_into_sqlite_path(path: &std::path::Path) -> String {
+    let escaped = path.to_string_lossy().replace('\'', "''");
+    format!("VACUUM INTO '{escaped}'")
+}
+
+/// Synchronous `/backup` snapshot (runs on the blocking pool):
+/// `state.db`/`kanban.db` via `VACUUM INTO` on their live
+/// connections (never a raw file copy of a WAL database),
+/// `cron.db` as a file copy plus WAL sidecars (its store
+/// exposes no connection), then `config.yaml`/`.env`, then
+/// recursive `skills/`+`memories/`+`plugins/` copies. Returns
+/// `(snapshot_dir, copied_file_count)`.
+fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
+    let home = &ctx.profile_home;
+    let backups_dir = home.join("backups");
+    std::fs::create_dir_all(&backups_dir)
+        .map_err(|e| format!("cannot create {}: {e}", backups_dir.display()))?;
+    let base = format!("snapshot-{}", backup_timestamp(now_epoch_s()));
+    let mut dest = backups_dir.join(&base);
+    let mut suffix = 2u32;
+    while dest.exists() {
+        dest = backups_dir.join(format!("{base}-{suffix}"));
+        suffix += 1;
+    }
+    std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    let mut count = 0usize;
+    for name in ["config.yaml", ".env"] {
+        let src = home.join(name);
+        if src.is_file() {
+            copy_backup_file(&src, &dest.join(name), &mut count)?;
+        }
+    }
+    let state_db = home.join("state.db");
+    if state_db.is_file() {
+        let target = dest.join("state.db");
+        let sql = vacuum_into_sqlite_path(&target);
+        ctx.store
+            .with_connection(|conn| {
+                conn.execute(&sql, [])
+                    .map_err(hermes_store::StoreError::Sqlite)?;
+                Ok(())
+            })
+            .map_err(|e| format!("cannot snapshot state.db: {e}"))?;
+        count += 1;
+    }
+    let kanban_db = home.join("kanban.db");
+    if kanban_db.is_file() {
+        let target = dest.join("kanban.db");
+        let sql = vacuum_into_sqlite_path(&target);
+        let db = hermes_kanban::KanbanDb::open(&kanban_db)
+            .map_err(|e| format!("cannot open kanban.db: {e}"))?;
+        db.with_connection(|conn| {
+            conn.execute(&sql, [])
+                .map_err(hermes_kanban::KanbanError::Sqlite)?;
+            Ok(())
+        })
+        .map_err(|e| format!("cannot snapshot kanban.db: {e}"))?;
+        count += 1;
+    }
+    let cron_db = home.join("cron.db");
+    if cron_db.is_file() {
+        copy_backup_file(&cron_db, &dest.join("cron.db"), &mut count)?;
+        for sidecar in ["cron.db-wal", "cron.db-shm"] {
+            let src = home.join(sidecar);
+            if src.is_file() {
+                copy_backup_file(&src, &dest.join(sidecar), &mut count)?;
+            }
+        }
+    }
+    for dir_name in ["skills", "memories", "plugins"] {
+        let src_dir = home.join(dir_name);
+        if src_dir.is_dir() {
+            let mut plan = Vec::new();
+            collect_backup_plan(&src_dir, &dest.join(dir_name), &mut plan)?;
+            for (src, dst) in plan {
+                copy_backup_file(&src, &dst, &mut count)?;
+            }
+        }
+    }
+    Ok((dest, count))
+}
+
+/// `/backup` background task: snapshot the profile and report
+/// one notice line (never a fake success on failure).
+async fn run_backup_task(tx: mpsc::Sender<String>, ctx: ChatContext) {
+    let result = tokio::task::spawn_blocking(move || backup_profile_sync(&ctx)).await;
+    let line = match result {
+        Ok(Ok((dir, count))) => {
+            format!(
+                "Backup complete: {count} file(s) copied to {}",
+                dir.display()
+            )
+        }
+        Ok(Err(e)) => format!(
+            "Backup failed: {e}. Nothing was restored anywhere; check the message above and retry /backup."
+        ),
+        Err(e) => format!("Backup failed: {e}. Nothing was restored anywhere; retry /backup."),
+    };
+    let _ = tx.try_send(line);
+}
+
+/// The summarizer prompt shared by manual `/compress` and
+/// the proactive turn-start trigger (identical wording).
+pub(crate) fn compress_prompt_for(excerpt: &str, focus: Option<&str>) -> String {
+    let mut prompt = format!(
+        "Summarize the following conversation excerpt so the conversation can \
+         continue: preserve facts, decisions, file paths, and the user's \
+         requests; be concise.\n\n{}",
+        excerpt.trim()
+    );
+    if let Some(focus) = focus.filter(|f| !f.trim().is_empty()) {
+        prompt.push_str(&format!("\n\nFocus: {focus}"));
+    }
+    prompt
+}
+
 /// `/compress`: summarize the stored middle history (clipped)
 /// with the effective model and persist it via
 /// `StoreHolder::compress_middle`. Every failure path sends one
@@ -12644,15 +15111,7 @@ async fn run_compress_task(
             clip_chars(message.content.as_deref().unwrap_or(""), 2_000)
         ));
     }
-    let mut prompt = format!(
-        "Summarize the following conversation excerpt so the conversation can \
-         continue: preserve facts, decisions, file paths, and the user's \
-         requests; be concise.\n\n{}",
-        excerpt.trim()
-    );
-    if let Some(focus) = &focus {
-        prompt.push_str(&format!("\n\nFocus: {focus}"));
-    }
+    let prompt = compress_prompt_for(&excerpt, focus.as_deref());
     let model = ctx.model.clone();
     let transport = match super::make_transport(&model, &ctx.profile_home) {
         Ok(transport) => transport,
@@ -12843,6 +15302,35 @@ async fn run_update_task(tx: mpsc::Sender<String>, profile: String) {
     }
 }
 
+/// Route one bracketed-paste payload (R5 Spec C2): the
+/// composer inserts it verbatim at the cursor (CRLF/CR
+/// normalized to LF; newlines never submit), a picker overlay
+/// takes it as filter text with newlines flattened to spaces,
+/// and the approval card / setup wizard ignore it (their
+/// keyboard is modal single-answer). Image pastes never reach
+/// here: terminals deliver them as files, and the clipboard
+/// image attach stays on `/paste`.
+fn handle_paste_text(app: &mut App, text: &str) {
+    if app.pending_approval.is_some() || app.setup.is_some() {
+        return;
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if app.overlay.is_some() {
+        let flattened: String = normalized
+            .chars()
+            .map(|c| if c == '\n' { ' ' } else { c })
+            .collect();
+        if let Some(overlay) = &mut app.overlay {
+            overlay.filter.push_str(&flattened);
+            overlay.selected = 0;
+        }
+        return;
+    }
+    let cursor = app.cursor.min(app.input.len());
+    app.input.insert_str(cursor, &normalized);
+    app.cursor = cursor + normalized.len();
+}
+
 async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
@@ -12890,6 +15378,18 @@ async fn run_loop<W: Write>(
         app.tool_progress = mode;
         app.verbose = mode.shows_reasoning();
     }
+    // Boot focus view: saved `display.focus_view` re-enters
+    // focus mode over the just-read tool-progress setting.
+    if let Ok(config) = read_profile_config_value(&ctx.profile_home)
+        && config
+            .get("display")
+            .and_then(|display| display.get("focus_view"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        app.focus_stash = Some(app.tool_progress);
+        app.focus_view = true;
+    }
     // First transcript block: expanded by the renderer into the
     // logo plus startup panel. It scrolls away naturally as turns
     // append below it; welcome/tip lines sit under the panel.
@@ -12931,6 +15431,18 @@ async fn run_loop<W: Write>(
     // drain resubmits this text).
     let mut force_pending: Option<String> = None;
     let mut pending_submit: Option<String> = None;
+    // `--once` model armed for the in-flight turn (set at spawn
+    // sites; consumed when that turn's result lands).
+    let mut turn_used_once = false;
+    // The in-flight turn was interrupted (Ctrl-C/Esc/`/stop`
+    // took its cancel token); consumed at its result.
+    let mut turn_interrupted = false;
+    // Loop wakeup claim owning the in-flight turn, if any.
+    let mut active_tick_claim: Option<String> = None;
+    let mut pending_loop_slash_complete = false;
+    let mut loop_judge_fail_streak: u32 = 0;
+    let mut last_goal_barrier_check = 0.0f64;
+    let mut last_loop_tick_check = 0.0f64;
 
     let mut outcome: Result<(), RunError> = Ok(());
     // Redraw only on events: keys, turn results, resizes, and --
@@ -12994,9 +15506,15 @@ async fn run_loop<W: Write>(
                     &mut current_cancel,
                     &mut pending_steer,
                     &mut needs_clear,
+                    &mut turn_interrupted,
                 ) {
                     SlashDispatch::Quit => break 'outer,
-                    SlashDispatch::TurnStarted => break,
+                    SlashDispatch::TurnStarted => {
+                        if app.model_once.is_some() {
+                            turn_used_once = true;
+                        }
+                        break;
+                    }
                     SlashDispatch::Turnless => continue,
                 }
             } else {
@@ -13005,13 +15523,17 @@ async fn run_loop<W: Write>(
                     RewindOutcome::Handled => break,
                     RewindOutcome::Started | RewindOutcome::NotPending => {
                         app.begin_turn_with_images(&text, &images);
+                        let spawn_model = effective_spawn_model(&app.model_once, &model_override);
+                        if app.model_once.is_some() {
+                            turn_used_once = true;
+                        }
                         current_cancel = Some(spawn_turn(
                             &turn_tx,
                             &live_tx,
                             &approval_tx,
                             ctx,
                             &session_override,
-                            &model_override,
+                            &spawn_model,
                             &app.reasoning_override,
                             &app.service_tier_override,
                             &images,
@@ -13037,6 +15559,9 @@ async fn run_loop<W: Write>(
                 match maybe_key {
                     None => break 'outer,
                     Some(InputEvent::Resize) => {}
+                    Some(InputEvent::Paste(text)) => {
+                        handle_paste_text(&mut app, &text);
+                    }
                     Some(InputEvent::Mouse(mouse)) => {
                         if let Action::OverlaySelect(kind, value) = app.handle_mouse(mouse) {
                             apply_overlay_select(
@@ -13057,6 +15582,7 @@ async fn run_loop<W: Write>(
                             Action::Interrupt => {
                                 pending_steer = None;
                                 if let Some(token) = current_cancel.take() {
+                                    turn_interrupted = true;
                                     token.cancel();
                                 }
                                 app.push_system(&["[turn interrupted]".to_owned()]);
@@ -13107,20 +15633,31 @@ async fn run_loop<W: Write>(
                                         &mut current_cancel,
                                         &mut pending_steer,
                                         &mut needs_clear,
+                                        &mut turn_interrupted,
                                     ) {
                                         SlashDispatch::Quit => break 'outer,
-                                        SlashDispatch::TurnStarted | SlashDispatch::Turnless => {}
+                                        SlashDispatch::TurnStarted => {
+                                            if app.model_once.is_some() {
+                                                turn_used_once = true;
+                                            }
+                                        }
+                                        SlashDispatch::Turnless => {}
                                     }
                                 } else {
                                     let images = app.take_attached_images();
                                     app.begin_turn_with_images(&text, &images);
+                                    let spawn_model =
+                                        effective_spawn_model(&app.model_once, &model_override);
+                                    if app.model_once.is_some() {
+                                        turn_used_once = true;
+                                    }
                                     current_cancel = Some(spawn_turn(
                                         &turn_tx,
                                         &live_tx,
                                         &approval_tx,
                                         ctx,
                                         &session_override,
-                                        &model_override,
+                                        &spawn_model,
                                         &app.reasoning_override,
                                         &app.service_tier_override,
                                         &images,
@@ -13146,10 +15683,15 @@ async fn run_loop<W: Write>(
                                         &mut current_cancel,
                                         &mut pending_steer,
                                         &mut needs_clear,
+                                        &mut turn_interrupted,
                                     ) {
                                         SlashDispatch::Quit => break 'outer,
-                                        SlashDispatch::TurnStarted
-                                        | SlashDispatch::Turnless => {}
+                                        SlashDispatch::TurnStarted => {
+                                            if app.model_once.is_some() {
+                                                turn_used_once = true;
+                                            }
+                                        }
+                                        SlashDispatch::Turnless => {}
                                     }
                                 } else {
                                     let images = app.take_attached_images();
@@ -13162,13 +15704,18 @@ async fn run_loop<W: Write>(
                                         RewindOutcome::Handled => {}
                                         RewindOutcome::Started => {
                                             app.begin_turn_with_images(&text, &images);
+                                            let spawn_model =
+                                                effective_spawn_model(&app.model_once, &model_override);
+                                            if app.model_once.is_some() {
+                                                turn_used_once = true;
+                                            }
                                             current_cancel = Some(spawn_turn(
                                                 &turn_tx,
                                                 &live_tx,
                                                 &approval_tx,
                                                 ctx,
                                                 &session_override,
-                                                &model_override,
+                                                &spawn_model,
                                                 &app.reasoning_override,
                                                 &app.service_tier_override,
                                                 &images,
@@ -13179,13 +15726,18 @@ async fn run_loop<W: Write>(
                                         // handle_key already began this
                                         // turn (no rewind was armed).
                                         RewindOutcome::NotPending => {
+                                            let spawn_model =
+                                                effective_spawn_model(&app.model_once, &model_override);
+                                            if app.model_once.is_some() {
+                                                turn_used_once = true;
+                                            }
                                             current_cancel = Some(spawn_turn(
                                                 &turn_tx,
                                                 &live_tx,
                                                 &approval_tx,
                                                 ctx,
                                                 &session_override,
-                                                &model_override,
+                                                &spawn_model,
                                                 &app.reasoning_override,
                                                 &app.service_tier_override,
                                                 &images,
@@ -13204,6 +15756,17 @@ async fn run_loop<W: Write>(
                 // Turn completion clears any open approval card.
                 app.pending_approval = None;
                 current_cancel = None;
+                // Driver inputs captured before the arm consumes
+                // the result (suppressed = steered/force-sent,
+                // interrupted = token taken, reply = Ok text).
+                let suppressed = pending_steer.is_some() || force_pending.is_some();
+                let interrupted_now = turn_interrupted;
+                turn_interrupted = false;
+                let driver_reply: Option<String> = match &maybe_turn {
+                    Some(Ok((reply, _))) => Some(reply.clone()),
+                    _ => None,
+                };
+                let driver_ok = matches!(maybe_turn, Some(Ok(_)));
                 match maybe_turn {
                     Some(Ok((reply, used))) => {
                         if pending_steer.is_some() || force_pending.is_some() {
@@ -13241,6 +15804,82 @@ async fn run_loop<W: Write>(
                     // a closed channel means the loop cannot go on.
                     None => break 'outer,
                 }
+                // `--once` restore: the armed turn's result has
+                // landed (completed, failed, or cancelled).
+                if turn_used_once {
+                    turn_used_once = false;
+                    if let Some(restored) = consume_once_after_turn(
+                        &mut app.model_once,
+                        &model_override,
+                        &ctx.model,
+                    ) {
+                        app.model_name = restored.clone();
+                        app.push_system(&[format!(
+                            "Model restored to {restored} after one turn."
+                        )]);
+                    }
+                }
+                // Goal/loop drivers. A loop-owned turn completes
+                // its tick instead of the goal judge; a slash
+                // wakeup completes with an empty response.
+                if let Some(claim) = active_tick_claim.take() {
+                    let loops = loop_store(ctx);
+                    let judge = production_loop_judge(ctx, now_epoch_s());
+                    let reply_arg = if pending_loop_slash_complete {
+                        pending_loop_slash_complete = false;
+                        Some("")
+                    } else {
+                        driver_reply.as_deref()
+                    };
+                    let effect = loop_after_turn(
+                        &loops,
+                        &ctx.session_id,
+                        &claim,
+                        reply_arg,
+                        interrupted_now || suppressed,
+                        now_epoch_s(),
+                        &judge,
+                        &mut loop_judge_fail_streak,
+                    );
+                    if !effect.lines.is_empty() {
+                        app.push_system(&effect.lines);
+                    }
+                    if let Some(prompt) = effect.enqueue
+                        && pending_submit.is_none()
+                    {
+                        pending_submit = Some(prompt);
+                    }
+                } else {
+                    pending_loop_slash_complete = false;
+                    if !suppressed
+                        && driver_ok
+                        && let Some(reply_text) = driver_reply.as_deref()
+                    {
+                        let reply_text = reply_text.trim();
+                        if !reply_text.is_empty()
+                            && !queue_has_real_message(&app, &pending_submit)
+                        {
+                            note_loop_turn(&mut app, ctx, &ctx.session_id);
+                            let goals = goal_store(ctx);
+                            let judge = production_goal_judge(ctx, now_epoch_s());
+                            let effect = goal_after_turn(
+                                &goals,
+                                &ctx.session_id,
+                                reply_text,
+                                now_epoch_s(),
+                                &judge,
+                            );
+                            if !effect.lines.is_empty() {
+                                app.push_system(&effect.lines);
+                            }
+                            if let Some(prompt) = effect.enqueue
+                                && pending_submit.is_none()
+                            {
+                                pending_submit = Some(prompt);
+                            }
+                        }
+                    }
+                }
             }
             maybe_live = live_rx.recv() => {
                 if let Some(event) = maybe_live {
@@ -13261,6 +15900,96 @@ async fn run_loop<W: Write>(
                 if app.is_busy() {
                     app.tick();
                 } else {
+                    // Idle drivers (throttled inside): parked-goal
+                    // resume, then due loop ticks. Both defer to
+                    // any real user message already waiting.
+                    let now = now_epoch_s();
+                    let idle_clear = app.overlay.is_none()
+                        && app.setup.is_none()
+                        && app.pending_approval.is_none()
+                        && pending_submit.is_none()
+                        && app.queue.is_empty()
+                        && active_tick_claim.is_none();
+                    if idle_clear {
+                        if now - last_goal_barrier_check >= GOAL_BARRIER_CHECK_INTERVAL_S {
+                            last_goal_barrier_check = now;
+                            let goals = goal_store(ctx);
+                            if let Some(prompt) =
+                                goal_idle_resume(&goals, &ctx.session_id, now)
+                            {
+                                app.push_system(&[
+                                    "▶ Goal barrier lifted — resuming.".to_owned()
+                                ]);
+                                pending_submit = Some(prompt);
+                            }
+                        }
+                        if pending_submit.is_none() {
+                            let loops = loop_store(ctx);
+                            let goals = goal_store(ctx);
+                            match loop_idle_fire(
+                                &loops,
+                                &goals,
+                                &ctx.session_id,
+                                now,
+                                &mut last_loop_tick_check,
+                            ) {
+                                Some(LoopFireEffect::Fire { wakeup, claim }) => {
+                                    active_tick_claim = Some(claim);
+                                    pending_submit = Some(wakeup);
+                                }
+                                Some(LoopFireEffect::Slash { wakeup, claim }) => {
+                                    match dispatch_slash(
+                                        terminal,
+                                        &mut app,
+                                        ctx,
+                                        wakeup.trim(),
+                                        &mut session_override,
+                                        &mut model_override,
+                                        &turn_tx,
+                                        &live_tx,
+                                        &approval_tx,
+                                        &notice_tx,
+                                        &mut current_cancel,
+                                        &mut pending_steer,
+                                        &mut needs_clear,
+                                        &mut turn_interrupted,
+                                    ) {
+                                        SlashDispatch::TurnStarted => {
+                                            active_tick_claim = Some(claim);
+                                            pending_loop_slash_complete = true;
+                                            if app.model_once.is_some() {
+                                                turn_used_once = true;
+                                            }
+                                        }
+                                        SlashDispatch::Turnless => {
+                                            let judge =
+                                                production_loop_judge(ctx, now);
+                                            let effect = loop_after_turn(
+                                                &loops,
+                                                &ctx.session_id,
+                                                &claim,
+                                                Some(""),
+                                                false,
+                                                now,
+                                                &judge,
+                                                &mut loop_judge_fail_streak,
+                                            );
+                                            if !effect.lines.is_empty() {
+                                                app.push_system(&effect.lines);
+                                            }
+                                            if let Some(prompt) = effect.enqueue
+                                                && pending_submit.is_none()
+                                            {
+                                                pending_submit = Some(prompt);
+                                            }
+                                        }
+                                        SlashDispatch::Quit => break 'outer,
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
                     // Idle: redraw only when the whole-second clock
                     // (session duration, idle-since) rolls over.
                     let secs = app.session_elapsed().as_secs();
@@ -14284,6 +17013,12 @@ mod tests {
             reasoning_effort: None,
             service_tier: None,
             runtime_footer_enabled: false,
+            smart_judge: None,
+            smart_judge_label: None,
+            goal_judge: None,
+            compression_enabled: true,
+            compression_threshold: None,
+            proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -14383,8 +17118,9 @@ mod tests {
         run_cmd(&mut app, &ctx, "/details hidden");
         assert!(!app.show_tool_args);
         run_cmd(&mut app, &ctx, "/details collapsed");
+        assert_eq!(app.details_mode, DetailsMode::Collapsed);
         assert!(
-            joined(&app).contains("collapsed rendering is not wired"),
+            joined(&app).contains("details_mode collapsed"),
             "{}",
             joined(&app)
         );
@@ -15025,12 +17761,12 @@ mod tests {
             "{}",
             joined(&app)
         );
-        run_cmd(&mut app, &ctx, "/compose");
-        assert!(
-            joined(&app).contains("opening an editor is not wired yet"),
-            "{}",
-            joined(&app)
-        );
+        // /compose is wired: it asks the runner to open the
+        // editor seeded from the (here empty) composer draft.
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/compose"),
+            SlashOutcome::Compose(ref seed) if seed.is_empty()
+        ));
     }
 
     // -- Approval card + /yolo (wave 5) --
@@ -15040,6 +17776,7 @@ mod tests {
             command: "rm -rf [REDACTED:generic] build/".to_owned(),
             risk: hermes_security::RiskClass::Dangerous,
             reasons: vec!["recursive delete".to_owned()],
+            smart_denied: false,
         }
     }
 
@@ -15085,13 +17822,16 @@ mod tests {
                 KeyModifiers::NONE,
                 ApprovalChoice::Always,
             ),
-            (KeyCode::Char('n'), KeyModifiers::NONE, ApprovalChoice::Deny),
-            (KeyCode::Enter, KeyModifiers::NONE, ApprovalChoice::Deny),
-            (KeyCode::Esc, KeyModifiers::NONE, ApprovalChoice::Deny),
+            (
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                ApprovalChoice::Deny(None),
+            ),
+            (KeyCode::Esc, KeyModifiers::NONE, ApprovalChoice::Deny(None)),
             (
                 KeyCode::Char('c'),
                 KeyModifiers::CONTROL,
-                ApprovalChoice::Deny,
+                ApprovalChoice::Deny(None),
             ),
         ] {
             let (mut app, rx) = app_with_card();
@@ -15218,7 +17958,21 @@ mod tests {
         run_cmd(&mut app, &ctx, "/deny");
         assert_eq!(
             rx.blocking_recv().expect("reply sent"),
-            ApprovalChoice::Deny
+            ApprovalChoice::Deny(None)
+        );
+
+        let (mut app, rx) = app_with_card();
+        run_cmd(&mut app, &ctx, "/deny too destructive");
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Deny(Some("too destructive".to_owned()))
+        );
+
+        let (mut app, rx) = app_with_card();
+        run_cmd(&mut app, &ctx, "/deny all not needed");
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Deny(Some("not needed".to_owned()))
         );
 
         // Unknown scope: usage notice, card untouched.
@@ -15231,6 +17985,158 @@ mod tests {
             "{}",
             joined(&app)
         );
+    }
+
+    #[test]
+    fn approval_card_deny_reason_typing_flow() {
+        // n, "why", Enter -> Deny(Some("why")).
+        let (mut app, rx) = app_with_card();
+        assert_eq!(app.handle_key(key(KeyCode::Char('n'))), Action::None);
+        assert!(
+            app.pending_approval
+                .as_ref()
+                .is_some_and(|p| p.deny_editing),
+            "n opens reason editing instead of answering"
+        );
+        for ch in "why".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Deny(Some("why".to_owned()))
+        );
+
+        // n, Enter (empty reason) -> Deny(None).
+        let (mut app, rx) = app_with_card();
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Deny(None)
+        );
+
+        // n, "ab", Esc cancels back to the card, then o answers Once;
+        // the composer draft is never touched.
+        let (mut app, rx) = app_with_card();
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(key(KeyCode::Char('b')));
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.pending_approval.is_some(), "Esc returns to card");
+        assert!(
+            !app.pending_approval
+                .as_ref()
+                .is_some_and(|p| p.deny_editing)
+        );
+        app.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(app.input(), "draft text");
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Once
+        );
+
+        // Ctrl-C inside reason editing denies with no reason.
+        let (mut app, rx) = app_with_card();
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Deny(None)
+        );
+    }
+
+    #[test]
+    fn typed_slash_command_routes_past_open_card() {
+        // R5: typing /approve while the card is open submits past
+        // the card; the dispatch then answers it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let (mut app, rx) = app_with_card();
+        app.input.clear();
+        app.cursor = 0;
+        for ch in "/approve".chars() {
+            assert_eq!(app.handle_key(key(KeyCode::Char(ch))), Action::None);
+        }
+        assert_eq!(app.input(), "/approve");
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(action, Action::Submit("/approve".to_owned()));
+        assert!(
+            app.pending_approval.is_some(),
+            "card still open until the typed command dispatches"
+        );
+        run_cmd(&mut app, &ctx, "/approve");
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Once
+        );
+
+        // Esc in typed mode cancels back to card keys, draft cleared.
+        let (mut app, mut rx) = app_with_card();
+        app.input.clear();
+        app.cursor = 0;
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.input(), "");
+        assert!(app.pending_approval.is_some());
+        assert!(rx.try_recv().is_err());
+        app.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Once
+        );
+    }
+
+    #[test]
+    fn smart_denied_card_line_renders() {
+        let mut request = approval_request();
+        request.smart_denied = true;
+        let lines = approval_card_lines_for(&request);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Blocked by the security reviewer")),
+            "{lines:?}"
+        );
+        let plain = approval_card_lines_for(&approval_request());
+        assert!(
+            !plain
+                .iter()
+                .any(|l| l.contains("Blocked by the security reviewer")),
+            "{plain:?}"
+        );
+    }
+
+    #[test]
+    fn approvals_command_reports_smart_judge_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "approvals:\n  mode: smart\n",
+        )
+        .expect("write config");
+        let mut ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/approvals");
+        let text = joined(&app);
+        assert!(text.contains("Approvals: mode smart"), "{text}");
+        assert!(
+            text.contains("Smart judge: unavailable — smart prompts like manual"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Denial breaker: 3 consecutive denials"),
+            "{text}"
+        );
+
+        ctx.smart_judge_label = Some("judge-1 via openai".to_owned());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/approvals");
+        let text = joined(&app);
+        assert!(text.contains("Smart judge: judge-1 via openai"), "{text}");
     }
 
     #[test]
@@ -15748,8 +18654,9 @@ mod tests {
             !dir.path().join("kanban.db").exists(),
             "a read must never create kanban.db"
         );
-        // create is the one wired write verb (kernel-verified);
-        // it bootstraps the board. Other mutations still refuse.
+        // create is a wired write verb (kernel-verified);
+        // it bootstraps the board. Claim is wired too and
+        // refuses a missing task with the kernel's reason.
         run_cmd(&mut app, &ctx, "/kanban create a task");
         assert!(
             joined(&app).contains("Created kanban task"),
@@ -15762,7 +18669,7 @@ mod tests {
         );
         run_cmd(&mut app, &ctx, "/kanban claim t_x");
         assert!(
-            joined(&app).contains("/kanban claim is not available in this build"),
+            joined(&app).contains("Cannot claim task t_x"),
             "{}",
             joined(&app)
         );
@@ -15990,18 +18897,15 @@ mod tests {
         let ctx = test_ctx(dir.path());
         let mut app = App::new("default");
         run_cmd(&mut app, &ctx, "/bp");
+        assert!(joined(&app).contains("morning-brief"), "{}", joined(&app));
         assert!(
-            joined(&app).contains(
-                "/bp is not available in this build: automation blueprints are not available in this build yet. Nothing was changed."
-            ),
+            joined(&app).contains("competitor-watch"),
             "{}",
             joined(&app)
         );
         run_cmd(&mut app, &ctx, "/suggest");
         assert!(
-            joined(&app).contains(
-                "/suggest is not available in this build: suggested automations are not stored by this build yet. Nothing was changed."
-            ),
+            joined(&app).contains("No suggested automations right now."),
             "{}",
             joined(&app)
         );
@@ -16088,7 +18992,7 @@ mod tests {
             "{lines}"
         );
         assert!(
-            lines.contains("proactive auto-compaction is not wired in this build"),
+            lines.contains("proactive compression runs before turns over the threshold"),
             "{lines}"
         );
         assert!(
@@ -16111,7 +19015,9 @@ mod tests {
             "/init [notes]",
             "/plan [task]",
             "/cron [list|add|pause|resume|delete] — scheduled jobs",
-            "/kanban [list|show <id>|create <title>] — board tasks",
+            "/kanban [list|show <id>|create <title>|claim|complete|block|unblock|promote|link|reclaim <id>…] — board tasks",
+            "/backup — snapshot this profile under backups/snapshot-<timestamp>/",
+            "/prompt [text] — compose a prompt in $EDITOR (alias /compose); /system — show the stored system prompt",
             "/insights [days]",
             "/bundles",
             "/worktree [list]",
@@ -16122,8 +19028,10 @@ mod tests {
             "/pause [reason] — emergency stop; /pause off resumes",
             "/palette — fuzzy command palette (also Ctrl+P)",
             "/debug [local] — local diagnostics report (nothing uploaded)",
-            "/wake, /suggestions, /blueprint — not available in this build (notice only)",
-            "/login, /moa, /refine, /review, /backup, /handoff — not available in this build (notice only)",
+            "/wake — not available in this build (notice only)",
+            "/suggestions [accept|dismiss <n>|catalog|clear]",
+            "/blueprint [name [slot=value …]]",
+            "/login, /moa, /refine, /review, /handoff — not available in this build (notice only)",
             "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff, /terminal-setup — not available in this build (notice only)",
         ] {
             assert!(text.contains(needle), "{needle} missing from help:\n{text}");
@@ -16619,10 +19527,11 @@ mod tests {
         assert!(config.contains("gpt-4o"), "{config}");
         run_cmd(&mut app, &ctx, "/model --once gpt-4o");
         assert!(
-            joined(&app).contains("/model --once is not available in this build yet"),
+            joined(&app).contains("Model switched to gpt-4o for the next turn only."),
             "{}",
             joined(&app)
         );
+        assert_eq!(app.model_once.as_deref(), Some("gpt-4o"));
         run_cmd(&mut app, &ctx, "/model reset");
         assert_eq!(app.model_name, "gpt-4o-mini");
         assert!(
@@ -17071,20 +19980,22 @@ mod tests {
         run_cmd(&mut app, &ctx, "/goal");
         let text = joined(&app);
         assert!(text.contains("Goal (active): ship the thing"), "{text}");
-        assert!(text.contains("Auto-continue driver is not wired"), "{text}");
+        assert!(text.contains("Auto-continue driver on"), "{text}");
         run_cmd(&mut app, &ctx, "/goal clear");
-        assert!(
-            meta_record(&ctx, "goal:test-session")
-                .expect("read")
-                .is_none()
-        );
+        // Canonical clear persists a cleared row (the wave-6
+        // row was deleted; the store keeps the terminal state).
+        let cleared = meta_record(&ctx, "goal:test-session")
+            .expect("read")
+            .expect("row retained")
+            .expect("parses");
+        assert_eq!(cleared["status"], serde_json::json!("cleared"));
         state_meta_set(&ctx, "goal:test-session", "{bad json").expect("seed corrupt");
         run_cmd(&mut app, &ctx, "/goal");
         assert!(joined(&app).contains("unreadable"), "{}", joined(&app));
         // Loop slice.
         run_cmd(&mut app, &ctx, "/loop every 30m check the build --times 3");
         assert!(
-            joined(&app).contains("Loop set (every 1800s, 3 ticks max)"),
+            joined(&app).contains("Loop set (every 1800s, 3 runs max)"),
             "{}",
             joined(&app)
         );
@@ -17097,11 +20008,11 @@ mod tests {
             joined(&app)
         );
         run_cmd(&mut app, &ctx, "/loop clear");
-        assert!(
-            meta_record(&ctx, "loop:test-session")
-                .expect("read")
-                .is_none()
-        );
+        let cleared_loop = meta_record(&ctx, "loop:test-session")
+            .expect("read")
+            .expect("row retained")
+            .expect("parses");
+        assert_eq!(cleared_loop["status"], serde_json::json!("cleared"));
         assert_eq!(parse_interval_token("30m"), Some(1800));
         assert_eq!(parse_interval_token("90min"), Some(5400));
         assert_eq!(parse_interval_token("1.5h"), Some(5400));
@@ -17144,9 +20055,808 @@ mod tests {
         );
         run_cmd(&mut app, &ctx, "/curator run");
         assert!(
-            joined(&app).contains("not available in this build"),
+            joined(&app)
+                .contains("Curator: PAUSED — resume with /curator resume. Nothing was changed."),
             "{}",
             joined(&app)
         );
+    }
+
+    #[test]
+    fn suggestions_catalog_accept_dismiss_clear_and_corrupt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ctx = test_ctx(home);
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/suggestions catalog");
+        assert!(
+            joined(&app).contains("Added 4 suggestion(s): Daily briefing"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/suggestions");
+        assert!(
+            joined(&app).contains("1. Daily briefing"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/suggestions accept 1");
+        assert!(
+            joined(&app).contains("Scheduled 'Daily briefing' (0 8 * * *)"),
+            "{}",
+            joined(&app)
+        );
+        assert!(
+            joined(&app).contains("(deliver: local in this build)"),
+            "{}",
+            joined(&app)
+        );
+        let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
+        assert_eq!(cron.list_jobs().expect("jobs").len(), 1);
+        run_cmd(&mut app, &ctx, "/suggestions dismiss 1");
+        assert!(
+            joined(&app).contains("Dismissed. Won't suggest that again."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/suggestions clear");
+        assert!(
+            joined(&app).contains("Cleared 1 resolved suggestion record(s)."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/suggestions bogus");
+        assert!(joined(&app).contains("Usage:"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/suggestions accept");
+        assert!(
+            joined(&app).contains("Usage: /suggestions accept <number|id>"),
+            "{}",
+            joined(&app)
+        );
+        // Corrupt file: error line, bytes preserved.
+        let path = hermes_cron::SuggestionStore::path_for_profile(home);
+        std::fs::write(&path, "{broken").expect("corrupt");
+        run_cmd(&mut app, &ctx, "/suggestions");
+        assert!(
+            joined(&app).contains("Suggestions file unreadable"),
+            "{}",
+            joined(&app)
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("bytes"), "{broken");
+    }
+
+    #[test]
+    fn blueprint_list_slots_create_and_refusals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ctx = test_ctx(home);
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/blueprint");
+        let text = joined(&app);
+        for key in ["morning-brief", "competitor-watch", "on-this-day"] {
+            assert!(text.contains(key), "{key} missing:\n{text}");
+        }
+        run_cmd(&mut app, &ctx, "/blueprint morning-brief");
+        assert!(
+            joined(&app).contains("time=08:00") || joined(&app).contains("[default: 08:00]"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/blueprint morning-brief time=07:15");
+        assert!(
+            joined(&app).contains("Scheduled 'Morning briefing' (15 7 * * *)"),
+            "{}",
+            joined(&app)
+        );
+        // NOTE: CronStore holds an exclusive writer lock for its
+        // lifetime; drop each handle before the next command opens
+        // the store again (a second open would block forever).
+        {
+            let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
+            assert_eq!(cron.list_jobs().expect("jobs").len(), 1);
+        }
+        // Skills-bearing blueprint refuses and creates nothing.
+        run_cmd(&mut app, &ctx, "/blueprint important-mail interval_min=15");
+        assert!(
+            joined(&app).contains("cannot load in this build yet"),
+            "{}",
+            joined(&app)
+        );
+        // Bad slot value errors naming the slot.
+        run_cmd(&mut app, &ctx, "/blueprint morning-brief time=24:00");
+        assert!(joined(&app).contains("invalid time"), "{}", joined(&app));
+        {
+            let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
+            assert_eq!(cron.list_jobs().expect("jobs").len(), 1);
+        }
+        // Unknown name + alias create.
+        run_cmd(&mut app, &ctx, "/blueprint zzzzzz");
+        assert!(
+            joined(&app).contains("No automation blueprint matches 'zzzzzz'."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/bp workday-start time=09:30 deliver=local");
+        assert!(
+            joined(&app).contains(
+                "Scheduled 'Workday start reminder' (30 9 * * 1-5), delivering to local."
+            ),
+            "{}",
+            joined(&app)
+        );
+        {
+            let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
+            assert_eq!(cron.list_jobs().expect("jobs").len(), 2);
+        }
+    }
+
+    #[test]
+    fn curator_run_dry_run_then_real_stale_and_state_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skills = home.join("skills");
+        std::fs::create_dir_all(skills.join("old-skill")).expect("skill dir");
+        std::fs::write(skills.join("old-skill").join("SKILL.md"), "# old").expect("skill");
+        std::fs::write(
+            skills.join(".usage.json"),
+            "{\"old-skill\":{\"created_by\":\"agent\",\"use_count\":2,\"last_used_at\":\"2020-01-01T00:00:00Z\",\"state\":\"active\",\"created_at\":\"2019-01-01T00:00:00Z\"}}",
+        )
+        .expect("ledger");
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![skills.clone()];
+        let mut app = App::new("default");
+        // Dry run: previews, mutates nothing, writes no state.
+        run_cmd(&mut app, &ctx, "/curator run --dry-run");
+        let text = joined(&app);
+        assert!(text.contains("DRY-RUN"), "{text}");
+        assert!(text.contains("old-skill"), "{text}");
+        assert!(text.contains("no transitions applied in dry-run"), "{text}");
+        assert!(!skills.join(".curator_state").exists());
+        assert!(skills.join("old-skill").exists());
+        let ledger_text = std::fs::read_to_string(skills.join(".usage.json")).expect("ledger");
+        assert!(
+            ledger_text.contains("\"state\":\"active\""),
+            "{ledger_text}"
+        );
+        // Real run: stale marking is record-only here? No — 2020 activity
+        // is past the 30d archive cutoff, so the dir moves to .archive.
+        run_cmd(&mut app, &ctx, "/curator run");
+        let text = joined(&app);
+        assert!(text.contains("prune pass complete"), "{text}");
+        assert!(text.contains("archived=1"), "{text}");
+        assert!(!skills.join("old-skill").exists());
+        assert!(
+            skills
+                .join(".archive")
+                .join("old-skill")
+                .join("SKILL.md")
+                .exists()
+        );
+        let state_text = std::fs::read_to_string(skills.join(".curator_state")).expect("state");
+        assert!(state_text.contains("\"run_count\": 1"), "{state_text}");
+        assert!(state_text.contains("\"last_report_path\""), "{state_text}");
+        assert!(!state_text.contains("\"runs\""), "{state_text}");
+        // Consolidate flag appends the honest suffix; unknown flag usage.
+        run_cmd(&mut app, &ctx, "/curator run --consolidate");
+        assert!(
+            joined(&app).contains("consolidation is not wired in this build; ran prune-only"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/curator run --bogus");
+        assert!(
+            joined(&app).contains("Usage: /curator run [--dry-run] [--consolidate]"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    // -- Goal/loop drivers, paste, editor, details (wave 7) --
+
+    fn judge_json(verdict_json: &str) -> hermes_goals::ParsedJudge {
+        hermes_goals::parse_judge_response(verdict_json)
+    }
+
+    #[test]
+    fn shim_wave6_goal_and_loop_rows_read_and_rewrite_canonical() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        state_meta_set(
+            &ctx,
+            "goal:test-session",
+            &serde_json::json!({
+                "v": 1, "text": "legacy goal text", "status": "active",
+                "max_turns": 20, "turns_used": 3, "subgoals": ["s1"],
+                "created_at": 100.0, "updated_at": 100.0, "pause_reason": null,
+            })
+            .to_string(),
+        )
+        .expect("seed wave-6 goal");
+        run_cmd(&mut app, &ctx, "/goal");
+        assert!(
+            joined(&app).contains("Goal (active): legacy goal text"),
+            "{}",
+            joined(&app)
+        );
+        assert!(joined(&app).contains("Turns: 3/20"), "{}", joined(&app));
+        // A canonical write rewrites the row (rewrite-on-touch).
+        run_cmd(&mut app, &ctx, "/goal pause");
+        let record = meta_record(&ctx, "goal:test-session")
+            .expect("read")
+            .expect("present")
+            .expect("parses");
+        assert_eq!(record["goal"], serde_json::json!("legacy goal text"));
+        assert!(record.get("text").is_none(), "{record}");
+        assert_eq!(record["status"], serde_json::json!("paused"));
+        assert_eq!(
+            record["paused_reason"],
+            serde_json::json!("paused via /goal pause")
+        );
+
+        state_meta_set(
+            &ctx,
+            "loop:test-session",
+            &serde_json::json!({
+                "v": 1, "prompt": "check the build", "status": "active",
+                "cadence": {"kind": "interval", "seconds": 1800},
+                "max_ticks": 3, "until": null, "later": true,
+                "ticks_done": 2, "created_at": 1000.0, "updated_at": 1000.0,
+            })
+            .to_string(),
+        )
+        .expect("seed wave-6 loop");
+        run_cmd(&mut app, &ctx, "/loop");
+        let text = joined(&app);
+        assert!(text.contains("Loop (active): check the build"), "{text}");
+        assert!(text.contains("ticks: 2/3"), "{text}");
+        run_cmd(&mut app, &ctx, "/loop pause");
+        let record = meta_record(&ctx, "loop:test-session")
+            .expect("read")
+            .expect("present")
+            .expect("parses");
+        assert_eq!(record["mode"], serde_json::json!("interval"));
+        assert_eq!(record["ticks_fired"], serde_json::json!(2));
+        assert!(record.get("cadence").is_none(), "{record}");
+        assert_eq!(record["next_due_at"], serde_json::json!(2800.0));
+    }
+
+    #[test]
+    fn goal_driver_verdicts_budget_gates_and_parking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let store = goal_store(&ctx);
+        let sid = "test-session";
+        store.create_goal(sid, "ship it", 0, 100.0).expect("goal");
+        // Continue enqueues and bumps first.
+        let effect = goal_after_turn(&store, sid, "working", 110.0, &|_, _| {
+            Ok(judge_json(
+                r#"{"verdict":"continue","reason":"more to do"}"#,
+            ))
+        });
+        assert!(
+            effect
+                .enqueue
+                .as_deref()
+                .is_some_and(|p| p.contains("ship it")),
+            "{effect:?}"
+        );
+        assert_eq!(
+            store.get_goal(sid).expect("load").expect("goal").turns_used,
+            1
+        );
+        // Transport failure records but never enqueues.
+        let effect = goal_after_turn(&store, sid, "working", 120.0, &|_, _| {
+            Err("wire down".to_owned())
+        });
+        assert!(effect.enqueue.is_none(), "{effect:?}");
+        assert!(
+            effect.lines.iter().any(|l| l.contains("unreachable")),
+            "{effect:?}"
+        );
+        let state = store.get_goal(sid).expect("load").expect("goal");
+        assert_eq!(state.consecutive_transport_failures, 1);
+        assert_eq!(state.turns_used, 2);
+        // Wait(seconds) parks; idle resume lifts it when due.
+        let effect = goal_after_turn(&store, sid, "waiting", 130.0, &|_, _| {
+            Ok(judge_json(
+                r#"{"verdict":"wait","wait_for_seconds":60,"reason":"rate limited"}"#,
+            ))
+        });
+        assert!(effect.enqueue.is_none(), "{effect:?}");
+        assert!(goal_idle_resume(&store, sid, 140.0).is_none());
+        let prompt = goal_idle_resume(&store, sid, 200.0).expect("resumed after 60s");
+        assert!(prompt.contains("ship it"), "{prompt}");
+        // Done marks terminal.
+        let effect = goal_after_turn(&store, sid, "all shipped", 210.0, &|_, _| {
+            Ok(judge_json(r#"{"verdict":"done","reason":"shipped"}"#))
+        });
+        assert!(
+            effect
+                .lines
+                .iter()
+                .any(|l| l.contains("Goal achieved: shipped")),
+            "{effect:?}"
+        );
+        assert_eq!(
+            store.get_goal(sid).expect("load").expect("goal").status,
+            hermes_goals::GoalStatus::Done
+        );
+        // Blocked pauses with the judged reason.
+        store
+            .create_goal(sid, "impossible?", 0, 300.0)
+            .expect("goal replaced");
+        let effect = goal_after_turn(&store, sid, "cannot do that", 310.0, &|_, _| {
+            Ok(judge_json(r#"{"verdict":"blocked","reason":"no path"}"#))
+        });
+        assert!(
+            effect.lines.iter().any(|l| l.contains("unachievable")),
+            "{effect:?}"
+        );
+        let state = store.get_goal(sid).expect("load").expect("goal");
+        assert_eq!(state.status, hermes_goals::GoalStatus::Paused);
+        assert!(
+            state
+                .paused_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no path"))
+        );
+        // Budget: max_turns=1 pauses on a Continue verdict.
+        store
+            .create_goal(sid, "one shot", 1, 400.0)
+            .expect("goal replaced");
+        let effect = goal_after_turn(&store, sid, "partly", 410.0, &|_, _| {
+            Ok(judge_json(r#"{"verdict":"continue","reason":"more"}"#))
+        });
+        assert!(effect.enqueue.is_none(), "{effect:?}");
+        assert!(
+            effect.lines.iter().any(|l| l.contains("1/1 turns used")),
+            "{effect:?}"
+        );
+        // Gates fail closed: paused without calling the judge.
+        store
+            .create_goal(sid, "gated", 20, 500.0)
+            .expect("goal replaced");
+        store
+            .add_gate(sid, hermes_goals::GoalGate::new("make test"))
+            .expect("gate");
+        let called = std::cell::Cell::new(false);
+        let effect = goal_after_turn(&store, sid, "looks done", 510.0, &|_, _| {
+            called.set(true);
+            Ok(judge_json(r#"{"verdict":"done","reason":"x"}"#))
+        });
+        assert!(!called.get(), "judge must not run past unverified gates");
+        assert!(effect.enqueue.is_none(), "{effect:?}");
+        assert_eq!(
+            store.get_goal(sid).expect("load").expect("goal").status,
+            hermes_goals::GoalStatus::Paused
+        );
+        // Dead-pid wait downgrades to Continue (enqueue).
+        store
+            .create_goal(sid, "wait pid", 20, 600.0)
+            .expect("goal replaced");
+        assert!(!pid_alive(999_999_999));
+        let effect = goal_after_turn(&store, sid, "waiting on pid", 610.0, &|_, _| {
+            Ok(judge_json(
+                r#"{"verdict":"wait","wait_on_pid":999999999,"reason":"ci"}"#,
+            ))
+        });
+        assert!(effect.enqueue.is_some(), "{effect:?}");
+    }
+
+    #[test]
+    fn loop_driver_fire_complete_abandon_throttle_and_streak() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let loops = loop_store(&ctx);
+        let goals = goal_store(&ctx);
+        let sid = "test-session";
+        let definition = hermes_goals::LoopDefinition {
+            prompt: "check the build".to_owned(),
+            cadence: hermes_goals::LoopCadence::IntervalSeconds(60.0),
+            times: 0,
+            until: String::new(),
+            forever: false,
+            later: false,
+            route: serde_json::Map::new(),
+        };
+        loops.set_loop(sid, &definition, 1000.0).expect("loop");
+        let mut last_check = 0.0f64;
+        let mut streak = 0u32;
+        let no_judge = |_: &str, _: &str| -> Result<hermes_goals::ParsedJudge, String> {
+            panic!("non-until loops never call the judge")
+        };
+        // Throttle: a fresh last_check defers even when due.
+        assert!(loop_idle_fire(&loops, &goals, sid, 2000.0, &mut 2000.0f64).is_none());
+        let fire =
+            loop_idle_fire(&loops, &goals, sid, 2000.0, &mut last_check).expect("due tick fires");
+        let LoopFireEffect::Fire { wakeup, claim } = fire else {
+            panic!("plain wakeup expected");
+        };
+        assert!(wakeup.contains("check the build"), "{wakeup}");
+        // Failed turn abandons (retry when next due).
+        let effect = loop_after_turn(
+            &loops,
+            sid,
+            &claim,
+            None,
+            false,
+            2010.0,
+            &no_judge,
+            &mut streak,
+        );
+        assert!(effect.lines.is_empty(), "{effect:?}");
+        let state = loops.get_loop(sid).expect("load").expect("loop");
+        assert!(!state.awaiting_response);
+        // Successful turn completes and reschedules. (Abandon
+        // rescheduled against the wall clock, so drive the
+        // rest of the timeline off the stored due instants.)
+        let t2 = loops
+            .get_loop(sid)
+            .expect("load")
+            .expect("loop")
+            .next_due_at;
+        let fire2 =
+            loop_idle_fire(&loops, &goals, sid, t2, &mut last_check).expect("fires again when due");
+        let LoopFireEffect::Fire { claim: claim2, .. } = fire2 else {
+            panic!("plain wakeup expected");
+        };
+        let effect = loop_after_turn(
+            &loops,
+            sid,
+            &claim2,
+            Some("build green"),
+            false,
+            t2 + 10.0,
+            &no_judge,
+            &mut streak,
+        );
+        assert!(effect.lines.is_empty(), "{effect:?}");
+        let state = loops.get_loop(sid).expect("load").expect("loop");
+        assert_eq!(state.ticks_fired, 1);
+        assert!(!state.awaiting_response);
+        assert!(state.next_due_at >= t2 + 70.0, "{}", state.next_due_at);
+        // Interrupted wakeup pauses instead of completing.
+        let fire3 = loop_idle_fire(&loops, &goals, sid, t2 + 70.0, &mut last_check)
+            .expect("fires a third time");
+        let LoopFireEffect::Fire { claim: claim3, .. } = fire3 else {
+            panic!("plain wakeup expected");
+        };
+        let effect = loop_after_turn(
+            &loops,
+            sid,
+            &claim3,
+            Some("partial"),
+            true,
+            t2 + 80.0,
+            &no_judge,
+            &mut streak,
+        );
+        assert!(
+            effect
+                .lines
+                .iter()
+                .any(|l| l.contains("wakeup turn was interrupted")),
+            "{effect:?}"
+        );
+        assert_eq!(
+            loops.get_loop(sid).expect("load").expect("loop").status,
+            hermes_goals::LoopStatus::Paused
+        );
+        loops
+            .resume_loop(sid, t2 + 70.0)
+            .expect("resume")
+            .expect("was paused");
+        // An active (non-waiting) goal blocks firing; a parked
+        // one does not.
+        goals
+            .create_goal(sid, "blocking goal", 20, t2 + 80.0)
+            .expect("goal");
+        assert!(loop_idle_fire(&loops, &goals, sid, t2 + 130.0, &mut last_check).is_none());
+        goals
+            .wait_for_seconds(sid, 3600, "parked", t2 + 100.0, 0)
+            .expect("park goal");
+        assert!(loop_idle_fire(&loops, &goals, sid, t2 + 135.0, &mut last_check).is_some());
+        // --until judge failures pause at the streak budget.
+        goals.clear_goal(sid).expect("clear goal");
+        let until_def = hermes_goals::LoopDefinition {
+            prompt: "keep polishing".to_owned(),
+            cadence: hermes_goals::LoopCadence::IntervalSeconds(30.0),
+            times: 0,
+            until: "tests are green".to_owned(),
+            forever: false,
+            later: false,
+            route: serde_json::Map::new(),
+        };
+        loops
+            .set_loop(sid, &until_def, t2 + 1000.0)
+            .expect("until loop");
+        let failing = |_: &str, _: &str| -> Result<hermes_goals::ParsedJudge, String> {
+            Err("judge wire down".to_owned())
+        };
+        let mut now = t2 + 1100.0f64;
+        for round in 0..5 {
+            let fired = loop_idle_fire(&loops, &goals, sid, now, &mut last_check)
+                .unwrap_or_else(|| panic!("round {round} should fire"));
+            let LoopFireEffect::Fire { claim, .. } = fired else {
+                panic!("plain wakeup expected");
+            };
+            let effect = loop_after_turn(
+                &loops,
+                sid,
+                &claim,
+                Some("tried"),
+                false,
+                now + 1.0,
+                &failing,
+                &mut streak,
+            );
+            if round < 4 {
+                assert!(effect.lines.is_empty(), "round {round}: {effect:?}");
+            } else {
+                assert!(
+                    effect
+                        .lines
+                        .iter()
+                        .any(|l| l.contains("judge failure budget")),
+                    "{effect:?}"
+                );
+            }
+            now += 31.0;
+        }
+        assert_eq!(
+            loops.get_loop(sid).expect("load").expect("loop").status,
+            hermes_goals::LoopStatus::Paused
+        );
+    }
+
+    #[test]
+    fn model_once_precedence_consume_and_disarm() {
+        let session = Some("sess-model".to_owned());
+        let once = Some("once-model".to_owned());
+        assert_eq!(
+            effective_spawn_model(&once, &session).as_deref(),
+            Some("once-model")
+        );
+        assert_eq!(
+            effective_spawn_model(&None, &session).as_deref(),
+            Some("sess-model")
+        );
+        assert_eq!(effective_spawn_model(&None, &None), None);
+        let mut armed = once.clone();
+        assert_eq!(
+            consume_once_after_turn(&mut armed, &session, "base-model").as_deref(),
+            Some("sess-model")
+        );
+        assert!(armed.is_none());
+        let mut armed = once.clone();
+        assert_eq!(
+            consume_once_after_turn(&mut armed, &None, "base-model").as_deref(),
+            Some("base-model")
+        );
+        assert_eq!(
+            consume_once_after_turn(&mut armed, &None, "base-model"),
+            None
+        );
+        // A plain session switch disarms the once arm.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/model --once gpt-4o");
+        assert_eq!(app.model_once.as_deref(), Some("gpt-4o"));
+        run_cmd(&mut app, &ctx, "/model gpt-4o-mini");
+        assert_eq!(app.model_once, None);
+    }
+
+    #[test]
+    fn editor_resolution_strip_and_temp_names() {
+        let found = |name: &str| name == "nano";
+        assert_eq!(
+            resolve_editor_from(Some("code --wait"), Some("vi"), found),
+            vec!["code", "--wait"]
+        );
+        assert_eq!(
+            resolve_editor_from(None, Some("emacs -nw"), found),
+            vec!["emacs", "-nw"]
+        );
+        assert_eq!(resolve_editor_from(Some("  "), None, found), vec!["nano"]);
+        let none_found = |_: &str| false;
+        let fallback = resolve_editor_from(None, None, none_found);
+        assert_eq!(fallback.len(), 1);
+        assert!(
+            fallback[0] == "vi" || fallback[0] == "notepad.exe",
+            "{fallback:?}"
+        );
+        assert_eq!(
+            strip_compose_buffer("#!generated\nhello\n#!more\nworld\n"),
+            "hello\nworld"
+        );
+        assert_eq!(strip_compose_buffer("  \n"), "");
+        let a = compose_temp_path(4242, 0);
+        let b = compose_temp_path(4242, 1);
+        assert_ne!(a, b);
+        assert!(a.ends_with("hermes_prompt_4242_0.md"), "{a:?}");
+    }
+
+    #[test]
+    fn paste_imports_into_composer_overlay_and_ignores_when_modal() {
+        let mut app = App::new("default");
+        app.input = "helloworld".to_owned();
+        app.cursor = 5;
+        handle_paste_text(&mut app, "XX\r\nYY");
+        assert_eq!(app.input, "helloXX\nYYworld");
+        assert_eq!(app.cursor, "helloXX\nYY".len());
+        // Overlay: filter text with newlines flattened.
+        app.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "pick".to_owned(),
+            items: vec![("one".to_owned(), "One".to_owned())],
+            selected: 0,
+            filter: String::new(),
+        });
+        handle_paste_text(&mut app, "ab\ncd");
+        let overlay = app.overlay.as_ref().expect("overlay");
+        assert_eq!(overlay.filter, "ab cd");
+        // Approval card: ignored entirely.
+        let (mut app2, _rx) = app_with_card();
+        let before = app2.input.clone();
+        handle_paste_text(&mut app2, "injected");
+        assert_eq!(app2.input, before);
+    }
+
+    #[test]
+    fn details_collapsed_counts_rows_and_summarizes_at_turn_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/details collapsed");
+        assert!(app.collapsed_reasoning_active());
+        assert!(app.collapsed_tools_active());
+        app.begin_turn("go");
+        app.on_live(LiveEvent::Reasoning("thinking hard here".to_owned()));
+        app.on_live(LiveEvent::ToolStart("read_file".to_owned()));
+        app.on_live(LiveEvent::ToolResult {
+            name: "read_file".to_owned(),
+            is_error: false,
+            preview: "contents".to_owned(),
+        });
+        let shown = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(!shown.contains("thinking hard here"), "{shown}");
+        assert!(!shown.contains("read_file"), "{shown}");
+        app.append_reply("done");
+        let text = joined(&app);
+        assert!(text.contains("▸ 1 tool call"), "{text}");
+        assert!(text.contains("▸ Thinking (~5 tok)"), "{text}");
+        assert!(!text.contains("Tool: ✓ read_file"), "{text}");
+        // Section override: thinking collapsed, tools expanded.
+        let mut app2 = App::new("default");
+        run_cmd(&mut app2, &ctx, "/details thinking collapsed");
+        assert!(app2.collapsed_reasoning_active());
+        assert!(!app2.collapsed_tools_active());
+        app2.begin_turn("go");
+        app2.on_live(LiveEvent::ToolStart("read_file".to_owned()));
+        app2.on_live(LiveEvent::ToolResult {
+            name: "read_file".to_owned(),
+            is_error: false,
+            preview: "contents".to_owned(),
+        });
+        app2.append_reply("done");
+        let text2 = joined(&app2);
+        assert!(text2.contains("Tool: ✓ read_file"), "{text2}");
+    }
+
+    #[test]
+    fn kanban_mutations_claim_complete_block_link_reclaim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/kanban create first task");
+        run_cmd(&mut app, &ctx, "/kanban create second task");
+        let text = joined(&app);
+        let ids: Vec<&str> = text
+            .split_whitespace()
+            .filter(|w| w.starts_with("t_"))
+            .map(|w| w.trim_end_matches(':'))
+            .collect();
+        assert_eq!(ids.len(), 2, "{text}");
+        let (first, second) = (ids[0].to_owned(), ids[1].to_owned());
+        run_cmd(&mut app, &ctx, &format!("/kanban claim {first}"));
+        assert!(joined(&app).contains("Claimed task"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban complete {first} ship it"));
+        assert!(joined(&app).contains("completed."), "{}", joined(&app));
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/kanban block {second} --kind capability --reason needs gpu"),
+        );
+        assert!(
+            joined(&app).contains("blocked (capability)"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, &format!("/kanban unblock {second}"));
+        assert!(joined(&app).contains("unblocked."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban link {first} {second}"));
+        assert!(joined(&app).contains("Linked"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/kanban block whatever --kind bogus");
+        assert!(
+            joined(&app).contains("Usage: /kanban block"),
+            "{}",
+            joined(&app)
+        );
+        // Reclaim releases a live claim (fresh third task).
+        run_cmd(&mut app, &ctx, "/kanban create third task");
+        let third = joined(&app)
+            .split_whitespace()
+            .rfind(|w| w.starts_with("t_"))
+            .expect("third id")
+            .trim_end_matches(':')
+            .to_owned();
+        run_cmd(&mut app, &ctx, &format!("/kanban claim {third}"));
+        run_cmd(&mut app, &ctx, &format!("/kanban reclaim {third}"));
+        assert!(joined(&app).contains("Released claim"), "{}", joined(&app));
+    }
+
+    #[test]
+    fn backup_snapshot_copies_profile_and_refuses_bad_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join("config.yaml"), "model:\n  default: gpt-4o\n").expect("config");
+        std::fs::write(home.join(".env"), "K=1\n").expect("env");
+        std::fs::create_dir_all(home.join("skills").join("demo")).expect("skills");
+        std::fs::write(
+            home.join("skills").join("demo").join("SKILL.md"),
+            "# demo\n",
+        )
+        .expect("skill");
+        std::fs::create_dir_all(home.join("skills").join(".git")).expect("git dir");
+        std::fs::write(home.join("skills").join(".git").join("config"), "nope").expect("git file");
+        std::fs::create_dir_all(home.join("memories")).expect("memories");
+        std::fs::write(home.join("memories").join("MEMORY.md"), "fact\n").expect("memory");
+        let ctx = test_ctx(home);
+        let (dest, count) = backup_profile_sync(&ctx).expect("snapshot");
+        assert!(count >= 4, "count={count}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("config.yaml")).expect("config copy"),
+            "model:\n  default: gpt-4o\n"
+        );
+        assert!(dest.join("state.db").is_file(), "state.db snapshot");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("skills").join("demo").join("SKILL.md"))
+                .expect("skill copy"),
+            "# demo\n"
+        );
+        assert!(
+            !dest.join("skills").join(".git").exists(),
+            "excluded dirs stay out"
+        );
+        assert!(dest.starts_with(home.join("backups")), "{dest:?}");
+        // Failure path: `backups` as a regular file refuses.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir2.path().join("backups"), "not a dir").expect("blocker file");
+        let ctx2 = test_ctx(dir2.path());
+        assert!(backup_profile_sync(&ctx2).is_err());
+    }
+
+    #[test]
+    fn cron_schedule_arg_grammar_every_bare_and_cron() {
+        let (schedule, prompt) =
+            parse_cron_schedule_arg("every 30m nightly summary").expect("every");
+        assert_eq!(cron_schedule_label(&schedule), "every 30m");
+        assert_eq!(prompt, "nightly summary");
+        let (schedule, prompt) = parse_cron_schedule_arg("90min deep clean").expect("bare");
+        assert_eq!(cron_schedule_label(&schedule), "every 90m");
+        assert_eq!(prompt, "deep clean");
+        let (schedule, prompt) =
+            parse_cron_schedule_arg("0 9 * * MON weekday report").expect("cron");
+        assert!(
+            cron_schedule_label(&schedule).contains("0 9"),
+            "{}",
+            cron_schedule_label(&schedule)
+        );
+        assert_eq!(prompt, "weekday report");
+        assert!(parse_cron_schedule_arg("every 45s too fast").is_err());
+        assert!(parse_cron_schedule_arg("0 9 * * *").is_err());
+        assert!(parse_cron_schedule_arg("").is_err());
     }
 }
