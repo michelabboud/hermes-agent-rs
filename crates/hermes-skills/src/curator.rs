@@ -377,8 +377,16 @@ fn audit_transition(
 // (`tools/skill_manager_guards.py` consolidation delete guard).
 // Prompt text below is adapted from upstream
 // `agent/curator.py::CURATOR_REVIEW_PROMPT` / `CURATOR_DRY_RUN_BANNER`.
-// TODO(proto): fork-loop parity after a skill_manage tool exists;
-// support-file demotion into umbrella `references/` is also deferred.
+// TODO(proto): fork-loop parity. Wave-8 assessment (R3 Design A,
+// staging fork): the fork needs the agent-turn machinery
+// (`spawn_turn`/`run_one_turn` in the TUI binary crate) behind a
+// restricted registry that allows read_file plus write_file/patch
+// ONLY under a staging dir — that machinery is not safely reachable
+// from the synchronous consolidation stage today, so the single-shot
+// judge above remains the honest implementation. When a
+// skill_manage tool (or a staging-restricted turn port) lands, the
+// parent-side `apply_consolidations` below is reused unchanged.
+// Support-file demotion into umbrella `references/` is also deferred.
 // ---------------------------------------------------------------------
 
 /// Character budget for the consolidation judge context (candidate

@@ -41,7 +41,9 @@ mod types;
 pub use anthropic::{
     ANTHROPIC_VERSION, AnthropicConfig, AnthropicStreamAccumulator, AnthropicTransport,
 };
-pub use client::{OpenAiChatConfig, OpenAiChatTransport};
+pub use client::{
+    CodexRefreshTokens, OpenAiChatConfig, OpenAiChatTransport, post_codex_refresh_token,
+};
 pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport};
 pub use fake::{FakeStep, FakeTransport};
 pub use sse::{SseAccumulator, normalize_finish_reason};

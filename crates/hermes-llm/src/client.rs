@@ -136,8 +136,9 @@ impl OpenAiChatTransport {
     }
 
     fn build_body(&self, req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
+        let model = self.resolve_model(req)?;
         let mut body = json!({
-            "model": self.resolve_model(req)?,
+            "model": model,
             "messages": req.messages,
             "stream": stream,
         });
@@ -156,12 +157,22 @@ impl OpenAiChatTransport {
         {
             body["service_tier"] = json!(tier);
         }
-        if let Some(temperature) = req.temperature {
+        // Reasoning models reject a caller temperature on this
+        // wire (upstream auxiliary `_is_openai_default_temperature_only`
+        // + `_fixed_temperature_for_model` OMIT leg), so it is
+        // stripped here rather than emitted as-is: Rust judges
+        // reach the wire directly with `temperature=Some(0.0)` and
+        // no upstream `_build_call_kwargs` layer sits in between.
+        // A provider 400 on any other model surfaces as
+        // `TransportError::Provider` (fail-closed upstream), never
+        // a fabricated temperature.
+        if let Some(temperature) = req.temperature
+            && !openai_default_temperature_only(&model)
+        {
             body["temperature"] = json!(temperature);
         }
         if let Some(max_tokens) = req.max_tokens {
-            body[max_tokens_field_name(&self.resolve_model(req)?, &self.config.base_url)] =
-                json!(max_tokens);
+            body[max_tokens_field_name(&model, &self.config.base_url)] = json!(max_tokens);
         }
         Ok(body)
     }
@@ -177,6 +188,26 @@ impl OpenAiChatTransport {
         }
         request
     }
+}
+
+/// Bare model prefixes that accept only the provider-default
+/// temperature (upstream `auxiliary_client.py`
+/// `_is_openai_default_temperature_only`).
+const DEFAULT_TEMPERATURE_ONLY_PREFIXES: [&str; 4] = ["gpt-5", "o1", "o3", "o4"];
+/// The one `gpt-5*` family that does accept a caller temperature
+/// (upstream `not bare.startswith("gpt-5-chat")` exemption).
+const TEMPERATURE_ACCEPTING_GPT5_PREFIX: &str = "gpt-5-chat";
+
+/// Whether `model` is an OpenAI reasoning model that accepts only
+/// the default temperature (bare name after the last `/`, so
+/// `openai/gpt-5-codex` counts; `gpt-5-chat` is exempt). Callers
+/// omit `temperature` entirely for these models.
+fn openai_default_temperature_only(model: &str) -> bool {
+    let bare = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    DEFAULT_TEMPERATURE_ONLY_PREFIXES
+        .iter()
+        .any(|prefix| bare.starts_with(prefix))
+        && !bare.starts_with(TEMPERATURE_ACCEPTING_GPT5_PREFIX)
 }
 
 /// Bare model prefixes whose endpoints reject the legacy
@@ -204,6 +235,101 @@ fn max_tokens_field_name(model: &str, base_url: &str) -> &'static str {
     } else {
         "max_tokens"
     }
+}
+
+/// Largest accepted token-refresh response body (token replies are
+/// a few hundred bytes; anything bigger is not a token reply).
+const CODEX_REFRESH_RESPONSE_MAX_BYTES: usize = 1 << 20;
+
+/// Tokens from a successful Codex OAuth refresh. `refresh_token`
+/// is `None` when the endpoint returned no rotation — the caller
+/// keeps the previous refresh token (upstream
+/// `refresh_codex_oauth_pure` optional-keep-old rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexRefreshTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+}
+
+/// Percent-encode one `application/x-www-form-urlencoded` value
+/// (hand-rolled: this crate's `reqwest` build has no `form`
+/// feature, and the value set here needs no table beyond the
+/// unreserved marks).
+fn form_urlencode_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Parse one token-endpoint response. Only a 2xx carrying a
+/// non-empty `access_token` parses; every other outcome (429
+/// quota, 401/403, `invalid_grant`/`invalid_token`/
+/// `invalid_request`/`refresh_token_reused` relogin class,
+/// malformed JSON) collapses to `None` — the caller treats that
+/// as fail-closed (no usable judge/chat transport) and surfaces
+/// the original error, never a fabricated token.
+fn parse_codex_refresh_response(status: u16, body: &str) -> Option<CodexRefreshTokens> {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    let access_token = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())?
+        .to_owned();
+    let refresh_token = value
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .map(str::to_owned);
+    Some(CodexRefreshTokens {
+        access_token,
+        refresh_token,
+    })
+}
+
+/// One Codex OAuth refresh-token exchange against `token_url`
+/// (upstream `refresh_codex_oauth_pure` form POST:
+/// `grant_type=refresh_token`, `refresh_token`, `client_id`).
+/// The endpoint URL and client id are the caller's constants
+/// (mirroring `hermes-daemon`'s private `CODEX_TOKEN_URL` /
+/// `CODEX_CLIENT_ID`); this crate owns the HTTP client. Token
+/// values never appear in errors — every failure is `None`.
+pub async fn post_codex_refresh_token(
+    token_url: &str,
+    client_id: &str,
+    refresh_token: &str,
+) -> Option<CodexRefreshTokens> {
+    let body = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={}",
+        form_urlencode_value(refresh_token),
+        form_urlencode_value(client_id),
+    );
+    let resp = reqwest::Client::new()
+        .post(token_url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
+        .send()
+        .await
+        .ok()?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.ok()?;
+    if text.len() > CODEX_REFRESH_RESPONSE_MAX_BYTES {
+        return None;
+    }
+    parse_codex_refresh_response(status, &text)
 }
 
 /// Truncated provider error body for `Provider` errors (512 chars).
@@ -483,7 +609,9 @@ mod tests {
             .with_temperature(Some(0.0))
             .with_max_tokens(Some(16));
         let body = transport.build_body(&req, false).unwrap();
-        assert_eq!(body["temperature"], json!(0.0));
+        // Reasoning model: temperature stripped (default-only),
+        // max_completion_tokens field name unchanged.
+        assert!(body.get("temperature").is_none(), "{body}");
         assert_eq!(body["max_completion_tokens"], json!(16));
         assert!(body.get("max_tokens").is_none(), "{body}");
         // Prefixed model id: bare name after the last slash decides.
@@ -507,6 +635,76 @@ mod tests {
             .with_max_tokens(Some(16));
         let body = transport.build_body(&req, false).unwrap();
         assert_eq!(body["max_completion_tokens"], json!(16));
+    }
+
+    #[test]
+    fn build_body_temperature_stripped_for_reasoning_models_only() {
+        let transport =
+            OpenAiChatTransport::new(OpenAiChatConfig::new("http://127.0.0.1:0/v1", None, None));
+        let at = |model: &str, temperature: Option<f32>| {
+            let req = NormalizedRequest::new(model, vec![json!({"role": "user"})])
+                .with_temperature(temperature);
+            transport.build_body(&req, false).unwrap()
+        };
+        // Stripped: reasoning families, bare-position after slash.
+        for model in [
+            "gpt-5-mini",
+            "gpt-5-codex",
+            "o1",
+            "o3-mini",
+            "o4-mini",
+            "openai/gpt-5-codex",
+        ] {
+            let body = at(model, Some(0.0));
+            assert!(body.get("temperature").is_none(), "{model}: {body}");
+        }
+        // Emitted verbatim: gpt-5-chat exemption + classic chat.
+        for model in ["gpt-5-chat", "gpt-4o", "gpt-4o-mini"] {
+            let body = at(model, Some(0.0));
+            assert_eq!(body["temperature"], json!(0.0), "{model}: {body}");
+        }
+        // Unset stays absent everywhere.
+        assert!(at("gpt-4o", None).get("temperature").is_none());
+        assert!(at("gpt-5-mini", None).get("temperature").is_none());
+        assert!(openai_default_temperature_only("GPT-5-MINI"));
+        assert!(!openai_default_temperature_only("gpt-5-chat-latest"));
+    }
+
+    #[test]
+    fn codex_refresh_response_parsing() {
+        // Happy path with rotation.
+        let got =
+            parse_codex_refresh_response(200, "{\"access_token\":\"a1\",\"refresh_token\":\"r2\"}")
+                .expect("rotated tokens parse");
+        assert_eq!(got.access_token, "a1");
+        assert_eq!(got.refresh_token.as_deref(), Some("r2"));
+        // No rotation: refresh stays None (caller keeps the old).
+        let got = parse_codex_refresh_response(200, "{\"access_token\":\"a1\"}")
+            .expect("access-only parses");
+        assert_eq!(got.refresh_token, None);
+        // Fail-closed: missing/blank access, quota, relogin class,
+        // malformed JSON all collapse to None.
+        assert_eq!(
+            parse_codex_refresh_response(200, "{\"refresh_token\":\"r\"}"),
+            None
+        );
+        assert_eq!(
+            parse_codex_refresh_response(200, "{\"access_token\":\"  \"}"),
+            None
+        );
+        assert_eq!(
+            parse_codex_refresh_response(429, "{\"access_token\":\"a1\"}"),
+            None
+        );
+        assert_eq!(
+            parse_codex_refresh_response(401, "{\"error\":\"invalid_grant\"}"),
+            None
+        );
+        assert_eq!(parse_codex_refresh_response(200, "not json"), None);
+        assert_eq!(parse_codex_refresh_response(500, ""), None);
+        // Form encoding pins (hand-rolled percent-encode).
+        assert_eq!(form_urlencode_value("a b+c/d="), "a+b%2Bc%2Fd%3D");
+        assert_eq!(form_urlencode_value("plain-_.~1"), "plain-_.~1");
     }
 
     #[test]

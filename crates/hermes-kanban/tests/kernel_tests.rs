@@ -1,7 +1,10 @@
 //! Kernel tests: schema/migration, CAS lifecycle, breaker, leases,
 //! review lane, PR exact-head gate, malformed-input safety.
 
-use hermes_kanban::{BlockKind, CompleteOpts, CreateTask, KanbanDb, KanbanError, TaskStatus};
+use hermes_kanban::{
+    BlockKind, CompleteOpts, CreateTask, DecomposedChild, EditTask, KanbanDb, KanbanError,
+    TaskStatus,
+};
 use std::path::PathBuf;
 
 const T0: i64 = 1_700_000_000;
@@ -892,5 +895,488 @@ fn malformed_inputs_never_panic() {
     assert!(
         matches!(err, KanbanError::InvalidStatus(ref s) if s == "frobnicate"),
         "{err:?}"
+    );
+}
+
+#[test]
+fn comments_round_trip_paging_and_refusals() {
+    let (_dir, db, _path) = open_temp();
+    let task = db.create_task(&spec("commented"), T0).expect("create");
+    let first = db
+        .add_comment(&task.id, "tui", "  first note  ", T0)
+        .expect("comment 1");
+    let second = db
+        .add_comment(&task.id, "dev", "second note", T0)
+        .expect("comment 2 (same second)");
+    let all = db.list_comments(&task.id).expect("list");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, first);
+    assert_eq!(all[0].body, "first note");
+    assert_eq!(all[0].author, "tui");
+    let after = db.list_comments_after(&task.id, first).expect("after");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, second);
+    assert!(db.add_comment(&task.id, "tui", "   ", T0).is_err());
+    assert!(db.add_comment(&task.id, " ", "body", T0).is_err());
+    assert!(db.add_comment("t_nope", "tui", "body", T0).is_err());
+    let kinds: Vec<String> = db
+        .list_events(&task.id)
+        .expect("events")
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        kinds.iter().filter(|k| *k == "commented").count() == 2,
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn assign_resets_failures_refuses_running_and_unassigns() {
+    let (_dir, db, _path) = open_temp();
+    let mut s = spec("assign me");
+    s.assignee = Some("dev".into());
+    let task = db.create_task(&s, T0).expect("create");
+    let c1 = db
+        .claim_task(&task.id, Some("w1"), 0, None, T0)
+        .expect("claim")
+        .expect("claimed");
+    db.record_failure(
+        &task.id,
+        &hermes_kanban::RecordFailure {
+            run_id: Some(c1.run_id),
+            error: "boom",
+            outcome: "failed",
+            failure_limit: 10,
+            force_trip: false,
+        },
+        T0 + 1,
+    )
+    .expect("fail once");
+    let reloaded = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(reloaded.consecutive_failures, 1);
+    assert!(
+        db.assign_task(&task.id, Some("Other"), T0 + 2)
+            .expect("assign")
+    );
+    let reloaded = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(reloaded.assignee.as_deref(), Some("other"));
+    assert_eq!(reloaded.consecutive_failures, 0);
+    assert!(
+        !db.assign_task("t_nope", Some("x"), T0 + 2)
+            .expect("missing")
+    );
+    // Running under a claim: refused, assignee unchanged.
+    let c2 = db
+        .claim_task(&task.id, Some("w1"), 0, None, T0 + 3)
+        .expect("claim 2")
+        .expect("claimed 2");
+    let err = db
+        .assign_task(&task.id, Some("third"), T0 + 4)
+        .expect_err("running refused");
+    assert!(err.to_string().contains("running"), "{err}");
+    assert_eq!(
+        db.get_task(&task.id)
+            .expect("get")
+            .expect("present")
+            .assignee
+            .as_deref(),
+        Some("other")
+    );
+    assert!(
+        db.release_claim(&task.id, c2.run_id, "cancelled", None, T0 + 5)
+            .expect("release")
+    );
+    assert!(db.assign_task(&task.id, None, T0 + 6).expect("unassign"));
+    assert_eq!(
+        db.get_task(&task.id)
+            .expect("get")
+            .expect("present")
+            .assignee,
+        None
+    );
+}
+
+#[test]
+fn edit_fields_events_and_result_gate() {
+    let (_dir, db, _path) = open_temp();
+    let task = db.create_task(&spec("edit me"), T0).expect("create");
+    let edit = EditTask {
+        title: Some("renamed".into()),
+        body: Some("details".into()),
+        priority: Some(7),
+        result: None,
+    };
+    assert!(db.edit_task(&task.id, &edit, T0 + 1).expect("edit"));
+    let got = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(got.title, "renamed");
+    assert_eq!(got.body.as_deref(), Some("details"));
+    assert_eq!(got.priority, 7);
+    let kinds: Vec<String> = db
+        .list_events(&task.id)
+        .expect("events")
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(kinds.contains(&"edited".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"reprioritized".to_string()), "{kinds:?}");
+    // Result backfill is done-only; empty edit and unknown ids refuse.
+    let with_result = EditTask {
+        result: Some("late".into()),
+        ..Default::default()
+    };
+    assert!(
+        !db.edit_task(&task.id, &with_result, T0 + 2)
+            .expect("result on ready")
+    );
+    assert!(
+        !db.edit_task(&task.id, &EditTask::default(), T0 + 2)
+            .expect("empty edit")
+    );
+    assert!(!db.edit_task("t_nope", &edit, T0 + 2).expect("missing"));
+    // Complete, then backfill the result.
+    let claim = db
+        .claim_task(&task.id, Some("w1"), 0, None, T0 + 3)
+        .expect("claim")
+        .expect("claimed");
+    assert!(
+        db.complete_task(&task.id, &done_opts(claim.run_id, "shipped"), T0 + 4)
+            .expect("complete")
+    );
+    let backfill = EditTask {
+        result: Some("shipped (corrected)".into()),
+        ..Default::default()
+    };
+    assert!(db.edit_task(&task.id, &backfill, T0 + 5).expect("backfill"));
+    assert_eq!(
+        db.get_task(&task.id)
+            .expect("get")
+            .expect("present")
+            .result
+            .as_deref(),
+        Some("shipped (corrected)")
+    );
+}
+
+#[test]
+fn archive_promotes_children_and_delete_gates() {
+    let (_dir, db, _path) = open_temp();
+    let parent = db.create_task(&spec("parent"), T0).expect("parent");
+    let mut cs = spec("child");
+    cs.parents = vec![parent.id.clone()];
+    let child = db.create_task(&cs, T0).expect("child");
+    assert_eq!(child.status, TaskStatus::Todo);
+    assert!(db.archive_task(&parent.id, T0 + 1).expect("archive"));
+    assert_eq!(
+        db.get_task(&parent.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Archived
+    );
+    assert_eq!(
+        db.get_task(&child.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Ready
+    );
+    assert!(!db.archive_task(&parent.id, T0 + 2).expect("archive again"));
+    // Delete is archived-only through the gated variant.
+    assert!(
+        !db.delete_archived_task(&child.id)
+            .expect("delete live child")
+    );
+    assert!(
+        db.delete_archived_task(&parent.id)
+            .expect("delete archived parent")
+    );
+    assert!(db.get_task(&parent.id).expect("get").is_none());
+    assert!(db.parent_ids(&child.id).expect("parents").is_empty());
+    assert!(db.delete_task(&child.id, T0 + 3).expect("delete child"));
+    assert!(!db.delete_task(&child.id, T0 + 4).expect("delete missing"));
+}
+
+#[test]
+fn archive_running_closes_run_and_clears_claim() {
+    let (_dir, db, _path) = open_temp();
+    let task = db
+        .create_task(&spec("run then archive"), T0)
+        .expect("create");
+    let claim = db
+        .claim_task(&task.id, Some("w1"), 0, None, T0)
+        .expect("claim")
+        .expect("claimed");
+    assert!(db.archive_task(&task.id, T0 + 10).expect("archive"));
+    let got = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(got.status, TaskStatus::Archived);
+    assert_eq!(got.claim_lock, None);
+    assert_eq!(got.current_run_id, None);
+    let runs = db.list_runs(&task.id).expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, claim.run_id);
+    assert_eq!(runs[0].outcome.as_deref(), Some("reclaimed"));
+}
+
+#[test]
+fn unlink_promotes_child_immediately() {
+    let (_dir, db, _path) = open_temp();
+    let parent = db.create_task(&spec("p"), T0).expect("parent");
+    let mut cs = spec("c");
+    cs.parents = vec![parent.id.clone()];
+    let child = db.create_task(&cs, T0).expect("child");
+    assert_eq!(
+        db.parent_ids(&child.id).expect("parents"),
+        vec![parent.id.clone()]
+    );
+    assert_eq!(
+        db.child_ids(&parent.id).expect("children"),
+        vec![child.id.clone()]
+    );
+    assert!(
+        db.unlink_tasks(&parent.id, &child.id, T0 + 1)
+            .expect("unlink")
+    );
+    assert_eq!(
+        db.get_task(&child.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Ready
+    );
+    assert!(
+        !db.unlink_tasks(&parent.id, &child.id, T0 + 2)
+            .expect("unlink again")
+    );
+}
+
+#[test]
+fn reclaim_running_restores_phase_and_resets_failures() {
+    let (_dir, db, _path) = open_temp();
+    let task = db.create_task(&spec("reclaim me"), T0).expect("create");
+    let c1 = db
+        .claim_task(&task.id, Some("w1"), 0, None, T0)
+        .expect("claim")
+        .expect("claimed");
+    db.fail_task(&task.id, Some(c1.run_id), "boom", 10, T0 + 1)
+        .expect("fail");
+    let _c2 = db
+        .claim_task(&task.id, Some("w1"), 0, None, T0 + 2)
+        .expect("claim 2")
+        .expect("claimed 2");
+    assert!(
+        db.reclaim_task(&task.id, Some("stuck worker"), T0 + 3)
+            .expect("reclaim")
+    );
+    let got = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(got.status, TaskStatus::Ready);
+    assert_eq!(got.claim_lock, None);
+    assert_eq!(got.consecutive_failures, 0);
+    let runs = db.list_runs(&task.id).expect("runs");
+    assert_eq!(
+        runs.last().expect("last run").outcome.as_deref(),
+        Some("reclaimed")
+    );
+    assert!(
+        !db.reclaim_task(&task.id, None, T0 + 4)
+            .expect("reclaim idle")
+    );
+    assert!(
+        !db.reclaim_task("t_nope", None, T0 + 4)
+            .expect("reclaim missing")
+    );
+}
+
+#[test]
+fn specify_triage_promotes_and_audits() {
+    let (_dir, db, _path) = open_temp();
+    let mut s = spec("rough idea");
+    s.triage = true;
+    let task = db.create_task(&s, T0).expect("create");
+    assert_eq!(task.status, TaskStatus::Triage);
+    assert!(
+        db.specify_triage_task(&task.id, Some("  "), None, None, Some("tui"), T0 + 1)
+            .is_err()
+    );
+    assert!(
+        db.specify_triage_task(
+            &task.id,
+            Some("clear title"),
+            Some("body text"),
+            Some("Dev"),
+            Some("tui"),
+            T0 + 2
+        )
+        .expect("specify")
+    );
+    let got = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(got.title, "clear title");
+    assert_eq!(got.body.as_deref(), Some("body text"));
+    assert_eq!(got.assignee.as_deref(), Some("dev"));
+    assert_ne!(got.status, TaskStatus::Triage);
+    let comments = db.list_comments(&task.id).expect("comments");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].author, "tui");
+    assert!(
+        !db.specify_triage_task(&task.id, Some("again"), None, None, None, T0 + 3)
+            .expect("specify again")
+    );
+    let ready = db.create_task(&spec("already ready"), T0).expect("ready");
+    assert!(
+        !db.specify_triage_task(&ready.id, Some("x"), None, None, None, T0 + 3)
+            .expect("specify ready")
+    );
+}
+
+#[test]
+fn decompose_fan_out_atomic_cycle_refusal_and_idempotence() {
+    let (_dir, db, _path) = open_temp();
+    let mut s = spec("big root");
+    s.triage = true;
+    let root = db.create_task(&s, T0).expect("root");
+    let children = vec![
+        DecomposedChild {
+            title: "step a".into(),
+            body: None,
+            assignee: Some("Dev".into()),
+            parents: vec![],
+        },
+        DecomposedChild {
+            title: "step b".into(),
+            body: Some("after a".into()),
+            assignee: None,
+            parents: vec![0],
+        },
+    ];
+    let ids = db
+        .decompose_triage_task(&root.id, Some("Lead"), &children, Some("tui"), true, T0 + 1)
+        .expect("decompose")
+        .expect("ids");
+    assert_eq!(ids.len(), 2);
+    let root_got = db.get_task(&root.id).expect("get root").expect("present");
+    assert_eq!(root_got.status, TaskStatus::Todo);
+    assert_eq!(root_got.assignee.as_deref(), Some("lead"));
+    let a = db.get_task(&ids[0]).expect("get a").expect("present");
+    let b = db.get_task(&ids[1]).expect("get b").expect("present");
+    assert_eq!(a.status, TaskStatus::Ready);
+    assert_eq!(a.assignee.as_deref(), Some("dev"));
+    assert_eq!(b.status, TaskStatus::Todo);
+    assert_eq!(
+        db.parent_ids(&ids[1]).expect("b parents"),
+        vec![ids[0].clone()]
+    );
+    assert_eq!(db.parent_ids(&root.id).expect("root parents").len(), 2);
+    // Second decompose of the same root is a no-op None.
+    assert!(
+        db.decompose_triage_task(&root.id, None, &children, None, true, T0 + 2)
+            .expect("again")
+            .is_none()
+    );
+    // Empty children -> None.
+    let mut s2 = spec("empty root");
+    s2.triage = true;
+    let root2 = db.create_task(&s2, T0).expect("root2");
+    assert!(
+        db.decompose_triage_task(&root2.id, None, &[], None, true, T0 + 3)
+            .expect("empty")
+            .is_none()
+    );
+    // Cycle refuses with zero writes.
+    let cyclic = vec![
+        DecomposedChild {
+            title: "x".into(),
+            parents: vec![1],
+            ..Default::default()
+        },
+        DecomposedChild {
+            title: "y".into(),
+            parents: vec![0],
+            ..Default::default()
+        },
+    ];
+    let before = db.list_tasks(None, None).expect("list").len();
+    let err = db
+        .decompose_triage_task(&root2.id, None, &cyclic, None, true, T0 + 4)
+        .expect_err("cycle");
+    assert!(err.to_string().contains("cyclic"), "{err}");
+    assert_eq!(db.list_tasks(None, None).expect("list").len(), before);
+    assert_eq!(
+        db.get_task(&root2.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Triage
+    );
+}
+
+#[test]
+fn model_and_reasoning_overrides_gate_archived() {
+    let (_dir, db, _path) = open_temp();
+    let task = db.create_task(&spec("overrides"), T0).expect("create");
+    assert!(
+        db.set_model_override(&task.id, Some("gpt-x"), Some("openai"), T0 + 1)
+            .expect("set model")
+    );
+    let got = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(got.model_override.as_deref(), Some("gpt-x"));
+    assert_eq!(got.provider_override.as_deref(), Some("openai"));
+    assert!(
+        db.set_model_override(&task.id, None, Some("openai"), T0 + 2)
+            .is_err()
+    );
+    assert!(
+        db.set_model_override(&task.id, Some(""), None, T0 + 3)
+            .expect("clear both")
+    );
+    assert_eq!(
+        db.get_task(&task.id)
+            .expect("get")
+            .expect("present")
+            .model_override,
+        None
+    );
+    assert!(
+        db.set_reasoning_effort(&task.id, Some("HIGH"), T0 + 4)
+            .expect("set effort")
+    );
+    assert_eq!(
+        db.get_task(&task.id)
+            .expect("get")
+            .expect("present")
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    assert!(
+        db.set_reasoning_effort(&task.id, Some("bogus"), T0 + 5)
+            .is_err()
+    );
+    assert!(
+        db.set_reasoning_effort(&task.id, None, T0 + 6)
+            .expect("clear effort")
+    );
+    assert_eq!(
+        db.get_task(&task.id)
+            .expect("get")
+            .expect("present")
+            .reasoning_effort,
+        None
+    );
+    assert!(
+        !db.set_model_override("t_nope", Some("m"), None, T0 + 7)
+            .expect("missing model")
+    );
+    assert!(
+        !db.set_reasoning_effort("t_nope", Some("low"), T0 + 7)
+            .expect("missing effort")
+    );
+    assert!(db.archive_task(&task.id, T0 + 8).expect("archive"));
+    assert!(
+        db.set_model_override(&task.id, Some("m"), None, T0 + 9)
+            .is_err()
+    );
+    assert!(
+        db.set_reasoning_effort(&task.id, Some("low"), T0 + 9)
+            .is_err()
     );
 }

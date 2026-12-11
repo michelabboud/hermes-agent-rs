@@ -116,6 +116,13 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     if let Some(warning) = tui_ws_startup_warning(tui_ws_raw.as_deref()) {
         eprintln!("{warning}");
     }
+    // Honest cron copy (wave-8 scheduler blocker): no ticker is
+    // spawned in this process — scheduled jobs do not fire until
+    // an agent-turn runner is wired into the daemon. The dashboard
+    // mirrors this with `scheduler_active: false` and a 501 trigger.
+    eprintln!(
+        "hermes-agent gateway: warning: cron ticker is not wired in this build; scheduled cron jobs will not fire automatically (manual runs via `hermes cron run` still work)"
+    );
     let state = Arc::new(RuntimeState::new(std::process::id(), home.clone()));
     let (shutdown_tx, shutdown_rx) = crate::shutdown_pair();
 

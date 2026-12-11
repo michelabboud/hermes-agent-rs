@@ -24,10 +24,22 @@
 //!   `ScanIncomplete` commands are coerced to one-shot: their
 //!   `Session`/`Always` answers become `Once` and record nothing.
 //!
+//! User skill locks (`/curator lock`, `<profile>/skills/.usage.json`)
+//! are enforced FIRST on every agent write path (upstream
+//! `tools/skill_lock.py`): `write_file`/`patch` refuse any target
+//! inside a locked skill's directory or the lock record itself, and
+//! `terminal` refuses commands seen to write there (redirects,
+//! write-verbs, `sed -i`, `cd` + relative writes, interpreter `-c`
+//! writeish code, `curator unlock`). No prompt, yolo, allowlist, or
+//! session grant bypasses a lock. An unreadable lock record fails
+//! CLOSED: every discovered skill is judged locked. Terminal
+//! enforcement is a policy check, not a sandbox — a script that
+//! writes through its own logic is not seen.
+//!
 //! `write_file`/`patch` calls are gated by target path, mirroring
 //! upstream `tools/file_tools_write_guards.py` (guard order:
-//! protected-instruction ALWAYS-ask before the routine
-//! approval-required classes):
+//! lock hard-deny, then protected-instruction ALWAYS-ask before
+//! the routine approval-required classes):
 //!
 //! - Protected instruction files (basenames `agents.md`,
 //!   `claude.md`, `soul.md`, `.cursorrules` in any directory,
@@ -133,6 +145,44 @@ const PROJECT_HERMES_DIR_NAME: &str = ".hermes";
 const SSH_CONFIG_WRITE_KEY: &str = "ssh_config_write";
 /// Approval class key for writes to login shell rc files.
 const SHELL_RC_WRITE_KEY: &str = "shell_rc_write";
+/// Skills dir name under the profile home holding the lock ledger.
+const SKILLS_DIR_NAME: &str = "skills";
+/// Lock ledger file name (upstream `skill_usage._usage_file`).
+const LOCK_LEDGER_FILENAME: &str = ".usage.json";
+/// Lock-record refusal when the target IS the ledger (upstream
+/// `RECORD_REFUSAL`).
+const LOCK_RECORD_REFUSAL: &str = "skills/.usage.json holds the user's skill locks, so the \
+agent cannot change it while any skill is locked.";
+/// Unlock refusal for agent-run unlock commands (upstream
+/// `UNLOCK_REFUSAL`, `/curator` spelling for this build).
+const LOCK_UNLOCK_REFUSAL: &str = "Only the user can unlock a skill. Ask them to run \
+`/curator unlock <skill>` themselves in the terminal UI.";
+
+/// Locked-skill refusal naming the skill (upstream `skill_refusal`,
+/// honestly scoped to the write paths this gate enforces).
+fn locked_skill_refusal(name: &str) -> String {
+    format!(
+        "Skill '{name}' is locked by the user, so the agent cannot change it: \
+         write_file, patch and terminal commands that write there all refuse. \
+         Don't retry or work around it (no copying it under another name); \
+         tell the user what you would change. They can unlock it with \
+         `/curator unlock {name}`."
+    )
+}
+
+/// Unreadable-lock-record refusal (upstream
+/// `UNREADABLE_RECORD_REFUSAL`): the lock set is unknown, so every
+/// skill is judged locked.
+fn locked_unreadable_refusal(detail: &str) -> String {
+    format!(
+        "skills/.usage.json holds the user's skill locks but cannot be read right now \
+         ({detail}), so the agent cannot tell which skills are locked and refuses to \
+         change any of them. Don't retry or work around it (no copying a skill under \
+         another name); tell the user their lock record is damaged — repairing or \
+         deleting that file restores the guards."
+    )
+}
+
 /// Login shell rc basenames in the user home (upstream
 /// `agent/file_safety.py` `SHELL_RC_FILES`).
 const SHELL_RC_FILE_NAMES: [&str; 5] = [
@@ -463,6 +513,18 @@ struct PolicySnapshot {
     /// `security.protected_instruction_extra_patterns` fnmatch
     /// patterns over basenames.
     protected_extra_patterns: Vec<String>,
+    /// Locked skills as `(display name, canonical dir)` resolved
+    /// from the usage ledger this dispatch; EVERY discovered skill
+    /// when the ledger is unreadable (fail closed).
+    locked_skills: Vec<(String, PathBuf)>,
+    /// Lexical `<profile>/skills/.usage.json` path.
+    lock_record_lexical: PathBuf,
+    /// Canonical lock-record path when resolvable.
+    lock_record_canonical: Option<PathBuf>,
+    /// `Some(detail)` when the ledger exists but cannot be read or
+    /// parsed (`UsageLedger::load` error); a missing ledger is a
+    /// readable empty lock set, not unreadable.
+    lock_unreadable: Option<String>,
 }
 
 fn build_policy_snapshot(home: &Path, state: &ApprovalState) -> PolicySnapshot {
@@ -497,6 +559,8 @@ fn build_policy_snapshot(home: &Path, state: &ApprovalState) -> PolicySnapshot {
         "security",
         "protected_instruction_extra_patterns",
     );
+    let (locked_skills, lock_record_lexical, lock_record_canonical, lock_unreadable) =
+        resolve_lock_state(home);
     PolicySnapshot {
         policy,
         timeout,
@@ -507,7 +571,669 @@ fn build_policy_snapshot(home: &Path, state: &ApprovalState) -> PolicySnapshot {
         judge_timeout: judge_timeout(&config.value),
         protected_enabled,
         protected_extra_patterns,
+        locked_skills,
+        lock_record_lexical,
+        lock_record_canonical,
+        lock_unreadable,
     }
+}
+
+/// One discovered skill directory under a skills root:
+/// `(frontmatter name when parseable, directory name, dir path)`.
+fn discover_skill_dirs(skills_root: &Path) -> Vec<(Option<String>, String, PathBuf)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(Option<String>, String, PathBuf)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for path in entries {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if path.is_dir() && !path.is_symlink() {
+                // Hidden state dirs (.curator_backups, .archive,
+                // .hub, .git, ...) never hold live skills.
+                if name.starts_with('.') {
+                    continue;
+                }
+                walk(root, &path, out);
+            } else if name == "SKILL.md"
+                && let Some(parent) = path.parent()
+            {
+                let dir_name = parent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let frontmatter = hermes_skills::parse_skill_file(&path).ok().and_then(|p| {
+                    p.frontmatter
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+                out.push((frontmatter, dir_name, parent.to_path_buf()));
+            }
+        }
+        let _ = root;
+    }
+    let mut out = Vec::new();
+    walk(skills_root, skills_root, &mut out);
+    out
+}
+
+/// Resolve the lock state for one snapshot (upstream
+/// `_guard_state`): locked names from the ledger matched against
+/// discovered skills by directory name OR frontmatter name (the
+/// TUI locks by frontmatter `entry.name`; upstream keys by
+/// dirname — match either). An unreadable ledger fails closed
+/// over every discovered skill.
+type LockState = (
+    Vec<(String, PathBuf)>,
+    PathBuf,
+    Option<PathBuf>,
+    Option<String>,
+);
+
+fn resolve_lock_state(home: &Path) -> LockState {
+    let skills_root = home.join(SKILLS_DIR_NAME);
+    let record_lexical = normalize_lexically(&skills_root.join(LOCK_LEDGER_FILENAME));
+    let record_canonical = std::fs::canonicalize(&record_lexical).ok().or_else(|| {
+        let parent = record_lexical.parent()?;
+        let name = record_lexical.file_name()?;
+        std::fs::canonicalize(parent).ok().map(|p| p.join(name))
+    });
+    let ledger_path = skills_root.join(LOCK_LEDGER_FILENAME);
+    let (locked_names, unreadable): (std::collections::HashSet<String>, Option<String>) =
+        match hermes_skills::UsageLedger::load(&ledger_path) {
+            Ok(ledger) => (ledger.locked_skill_names().into_iter().collect(), None),
+            Err(e) => (std::collections::HashSet::new(), Some(e.to_string())),
+        };
+    if unreadable.is_none() && locked_names.is_empty() {
+        return (Vec::new(), record_lexical, record_canonical, None);
+    }
+    let mut locked = Vec::new();
+    for (frontmatter, dir_name, dir) in discover_skill_dirs(&skills_root) {
+        let matched = unreadable.is_some()
+            || locked_names.contains(&dir_name)
+            || frontmatter
+                .as_deref()
+                .is_some_and(|fm| locked_names.contains(fm));
+        if !matched {
+            continue;
+        }
+        let display = frontmatter.unwrap_or(dir_name);
+        let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| normalize_lexically(&dir));
+        locked.push((display, canonical));
+    }
+    (locked, record_lexical, record_canonical, unreadable)
+}
+
+/// Lock refusal for one judged write candidate set, or `None`
+/// (upstream `path_refusal`): the lock record itself, or any path
+/// inside a locked skill (lexical or canonical form). Unreadable
+/// wraps every hit in the unreadable text.
+fn locked_write_refusal(candidates: &WriteCandidates, snapshot: &PolicySnapshot) -> Option<String> {
+    if snapshot.lock_unreadable.is_none() && snapshot.locked_skills.is_empty() {
+        return None;
+    }
+    let mut reason: Option<String> = None;
+    for candidate in candidates.all() {
+        if *candidate == snapshot.lock_record_lexical
+            || snapshot.lock_record_canonical.as_deref() == Some(candidate)
+        {
+            reason = Some(LOCK_RECORD_REFUSAL.to_owned());
+            break;
+        }
+        if let Some((name, _)) = snapshot
+            .locked_skills
+            .iter()
+            .find(|(_, dir)| candidate.starts_with(dir))
+        {
+            reason = Some(locked_skill_refusal(name));
+            break;
+        }
+    }
+    match (reason, &snapshot.lock_unreadable) {
+        (Some(_), Some(detail)) => Some(locked_unreadable_refusal(detail)),
+        (Some(r), None) => Some(r),
+        (None, _) => None,
+    }
+}
+
+/// Terminal verbs whose every path operand is written (upstream
+/// `_WRITES_EVERY_OPERAND` + `tee`, subset honestly limited to the
+/// commands below).
+const LOCK_TERMINAL_WRITE_EVERY: [&str; 19] = [
+    "rm", "rmdir", "unlink", "truncate", "shred", "touch", "chmod", "chown", "chgrp", "chattr",
+    "setfacl", "mkdir", "mv", "patch", "dos2unix", "unix2dos", "xattr", "tee", "install",
+];
+/// Terminal verbs writing only to their LAST operand (upstream
+/// `_WRITES_LAST_OPERAND`).
+const LOCK_TERMINAL_WRITE_LAST: [&str; 4] = ["cp", "ln", "rsync", "scp"];
+/// Write-verbs reaching INTO a directory operand recursively
+/// (upstream `_RECURSIVE`): an ancestor of a locked skill counts.
+const LOCK_TERMINAL_RECURSIVE: [&str; 7] =
+    ["rm", "mv", "chmod", "chown", "chgrp", "chattr", "rsync"];
+/// In-place editors checked when `-i` is present (upstream
+/// `_INPLACE_EDITORS`).
+const LOCK_TERMINAL_INPLACE_EDITORS: [&str; 3] = ["sed", "perl", "ruby"];
+/// Git subcommands mutating the tree (upstream `_GIT_MUTATIONS`).
+const LOCK_TERMINAL_GIT_MUTATIONS: [&str; 17] = [
+    "add",
+    "am",
+    "apply",
+    "checkout",
+    "clean",
+    "commit",
+    "merge",
+    "mv",
+    "pull",
+    "rebase",
+    "reset",
+    "restore",
+    "revert",
+    "rm",
+    "stash",
+    "switch",
+    "cherry-pick",
+];
+/// Leading wrapper words skipped before the verb (upstream
+/// `_WRAPPERS`).
+const LOCK_TERMINAL_WRAPPERS: [&str; 10] = [
+    "sudo", "env", "command", "builtin", "exec", "nohup", "setsid", "time", "nice", "xargs",
+];
+/// Interpreter basenames whose inline code gets the writeish scan
+/// (upstream `_INTERPRETERS`).
+const LOCK_TERMINAL_INTERPRETERS: [&str; 14] = [
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "pwsh",
+    "powershell",
+];
+
+/// One shell token for the lock terminal scan (subset tokenizer:
+/// quotes and escapes honored; heredoc bodies are NOT skipped —
+/// they tokenize as ordinary words, a documented subset limit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockTok {
+    Word(String),
+    Sep,
+    Out,
+    In,
+}
+
+#[allow(unused_assignments)]
+fn tokenize_for_lock(command: &str) -> Vec<LockTok> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut toks: Vec<LockTok> = Vec::new();
+    let mut cur = String::new();
+    let mut has_cur = false;
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    macro_rules! flush {
+        () => {
+            if has_cur {
+                toks.push(LockTok::Word(std::mem::take(&mut cur)));
+                has_cur = false;
+            }
+        };
+    }
+    while i < chars.len() {
+        let ch = chars[i];
+        if quote == Some('\'') {
+            if ch == '\'' {
+                quote = None;
+            } else {
+                cur.push(ch);
+                has_cur = true;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') && i + 1 < chars.len() {
+            cur.push(chars[i + 1]);
+            has_cur = true;
+            i += 2;
+            continue;
+        }
+        if Some(ch) == quote || (quote.is_none() && (ch == '\'' || ch == '"')) {
+            quote = if quote.is_none() { Some(ch) } else { None };
+            i += 1;
+            continue;
+        }
+        if quote.is_some() {
+            cur.push(ch);
+            has_cur = true;
+            i += 1;
+            continue;
+        }
+        match ch {
+            ' ' | '\t' | '\r' => {
+                flush!();
+                i += 1;
+            }
+            '\n' | ';' | '(' | ')' => {
+                flush!();
+                toks.push(LockTok::Sep);
+                i += 1;
+            }
+            '&' => {
+                flush!();
+                if chars.get(i + 1) == Some(&'&') {
+                    i += 2;
+                } else if chars.get(i + 1) == Some(&'>') {
+                    i += 1; // &>file: consume &, > handled next round
+                    continue;
+                } else {
+                    i += 1;
+                }
+                toks.push(LockTok::Sep);
+            }
+            '|' => {
+                flush!();
+                if chars.get(i + 1) == Some(&'|') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                toks.push(LockTok::Sep);
+            }
+            '>' => {
+                flush!();
+                i += 1;
+                if matches!(chars.get(i), Some('>') | Some('|') | Some('&')) {
+                    i += 1;
+                }
+                toks.push(LockTok::Out);
+            }
+            '<' => {
+                flush!();
+                i += 1;
+                if chars.get(i) == Some(&'<') {
+                    i += 1;
+                    if chars.get(i) == Some(&'<') {
+                        i += 1; // <<< here-string: target word follows
+                    }
+                }
+                toks.push(LockTok::In);
+            }
+            _ => {
+                cur.push(ch);
+                has_cur = true;
+                i += 1;
+            }
+        }
+    }
+    flush!();
+    toks
+}
+
+/// Expand one shell word to an absolute lexical path (upstream
+/// `_expand` subset): `$VAR`/`${VAR}` from `env` (unknown stays
+/// literal), `~`/`~/`, relative-to-`cwd`, lexical normalization;
+/// a glob's literal directory prefix stands in for the match set.
+fn expand_lock_word(
+    word: &str,
+    cwd: &Path,
+    env: &std::collections::HashMap<String, String>,
+) -> PathBuf {
+    let mut out = String::with_capacity(word.len());
+    let chars: Vec<char> = word.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            if chars[i + 1] == '{' {
+                if let Some(close) = chars[i + 2..].iter().position(|&c| c == '}') {
+                    let name: String = chars[i + 2..i + 2 + close].iter().collect();
+                    match env.get(&name) {
+                        Some(v) => out.push_str(v),
+                        None => {
+                            out.push_str("${");
+                            out.push_str(&name);
+                            out.push('}');
+                        }
+                    }
+                    i = i + 2 + close + 1;
+                    continue;
+                }
+            } else if chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_' {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                let name: String = chars[i + 1..j].iter().collect();
+                match env.get(&name) {
+                    Some(v) => out.push_str(v),
+                    None => {
+                        out.push('$');
+                        out.push_str(&name);
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let mut expanded = out;
+    if (expanded == "~" || expanded.starts_with("~/"))
+        && let Some(home) = env.get("HOME").filter(|h| !h.is_empty())
+    {
+        expanded = format!("{home}{}", &expanded[1..]);
+    }
+    if expanded.contains(['*', '?', '[']) {
+        let cut = expanded
+            .char_indices()
+            .find(|(_, c)| matches!(c, '*' | '?' | '['))
+            .map(|(idx, _)| idx)
+            .unwrap_or(expanded.len());
+        let prefix = &expanded[..cut];
+        let dir = prefix
+            .rsplit_once('/')
+            .map(|(d, _)| d)
+            .filter(|d| !d.is_empty())
+            .unwrap_or("");
+        let base = if dir.is_empty() {
+            cwd.to_path_buf()
+        } else if Path::new(dir).is_absolute() {
+            PathBuf::from(dir)
+        } else {
+            cwd.join(dir)
+        };
+        return normalize_lexically(&base);
+    }
+    let path = PathBuf::from(expanded);
+    if path.is_absolute() {
+        normalize_lexically(&path)
+    } else {
+        normalize_lexically(&cwd.join(path))
+    }
+}
+
+/// Raw lock reason when `path` hits the record or a locked skill
+/// (lexical + canonical forms; `ancestor` also counts an ancestor
+/// of a locked skill for recursive verbs).
+fn lock_path_reason(path: &Path, snapshot: &PolicySnapshot, ancestor: bool) -> Option<String> {
+    let candidates = write_candidates(&path.to_string_lossy(), path);
+    for form in candidates.all() {
+        if *form == snapshot.lock_record_lexical
+            || snapshot.lock_record_canonical.as_deref() == Some(form)
+        {
+            return Some(LOCK_RECORD_REFUSAL.to_owned());
+        }
+        for (name, dir) in &snapshot.locked_skills {
+            if form.starts_with(dir)
+                || (ancestor && form.as_os_str() != "/" && dir.starts_with(form))
+            {
+                return Some(locked_skill_refusal(name));
+            }
+        }
+    }
+    None
+}
+
+fn wrap_lock_reason(reason: String, snapshot: &PolicySnapshot) -> String {
+    match &snapshot.lock_unreadable {
+        Some(detail) => locked_unreadable_refusal(detail),
+        None => reason,
+    }
+}
+
+/// `NAME=value` shell assignment word (segment-leading only).
+fn lock_assignment(word: &str) -> Option<(String, String)> {
+    let (name, value) = word.split_once('=')?;
+    let valid = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    valid.then(|| (name.to_owned(), value.to_owned()))
+}
+
+fn lock_writeish_code(code: &str) -> bool {
+    const MARKERS: [&str; 13] = [
+        "open(",
+        ".write",
+        "writeFile",
+        "unlink",
+        "rmtree",
+        "rename(",
+        "mkdir",
+        "makedirs",
+        "shutil.",
+        "sed -i",
+        "cp ",
+        "mv ",
+        "rm ",
+    ];
+    code.contains('>') || MARKERS.iter().any(|m| code.contains(m))
+}
+
+fn lock_is_interpreter(verb: &str) -> bool {
+    LOCK_TERMINAL_INTERPRETERS.contains(&verb)
+        || (verb.starts_with("python")
+            && verb[6..].chars().all(|c| c.is_ascii_digit() || c == '.')
+            && verb.len() > 6)
+}
+
+/// Terminal lock subset (upstream `command_refusal`, honestly
+/// subsetted): refuse when a redirect target, a write-verb
+/// operand, an in-place editor target, a `find -delete/-exec`
+/// path, a mutating `git` path (or a locked `cwd`), or writeish
+/// interpreter `-c`/`-e` code naming a path lands in a locked
+/// skill or on the lock record; refuse `curator unlock` token
+/// sequences outright. `cd` only retargets later relative paths.
+/// Scripts writing through their own logic are not seen.
+fn locked_terminal_refusal(
+    command: &str,
+    base_dir: &Path,
+    snapshot: &PolicySnapshot,
+) -> Option<String> {
+    if snapshot.lock_unreadable.is_none() && snapshot.locked_skills.is_empty() {
+        return None;
+    }
+    let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let toks = tokenize_for_lock(command);
+    let mut segments: Vec<Vec<LockTok>> = vec![Vec::new()];
+    for tok in &toks {
+        match tok {
+            LockTok::Sep => segments.push(Vec::new()),
+            other => segments.last_mut().expect("segment").push(other.clone()),
+        }
+    }
+    let mut cwd = base_dir.to_path_buf();
+    for seg in &segments {
+        // Words vs redirect targets (the word after Out/In is a
+        // target, not an operand).
+        let mut words: Vec<String> = Vec::new();
+        let mut redirects: Vec<String> = Vec::new();
+        let mut skip_next_word = false;
+        let mut pending_out = false;
+        for tok in seg {
+            match tok {
+                LockTok::Word(w) => {
+                    if skip_next_word {
+                        if pending_out {
+                            redirects.push(w.clone());
+                        }
+                        skip_next_word = false;
+                        pending_out = false;
+                    } else {
+                        words.push(w.clone());
+                    }
+                }
+                LockTok::Out => {
+                    skip_next_word = true;
+                    pending_out = true;
+                }
+                LockTok::In => {
+                    skip_next_word = true;
+                    pending_out = false;
+                }
+                LockTok::Sep => {}
+            }
+        }
+        for target in &redirects {
+            let path = expand_lock_word(target, &cwd, &env);
+            if let Some(reason) = lock_path_reason(&path, snapshot, false) {
+                return Some(wrap_lock_reason(reason, snapshot));
+            }
+        }
+        // Agent-run unlock is refused regardless of target skill.
+        if words
+            .windows(2)
+            .any(|w| w[0].eq_ignore_ascii_case("curator") && w[1].eq_ignore_ascii_case("unlock"))
+        {
+            return Some(LOCK_UNLOCK_REFUSAL.to_owned());
+        }
+        // Leading assignments update the env overlay; wrappers
+        // (and their flags) are skipped to reach the verb.
+        let mut idx = 0usize;
+        let mut wrapped = false;
+        while idx < words.len() {
+            if let Some((name, value)) = lock_assignment(&words[idx]) {
+                env.insert(name, value);
+                idx += 1;
+                continue;
+            }
+            let base = words[idx]
+                .rsplit('/')
+                .next()
+                .unwrap_or(&words[idx])
+                .to_lowercase();
+            if LOCK_TERMINAL_WRAPPERS.contains(&base.as_str()) {
+                wrapped = true;
+                idx += 1;
+                continue;
+            }
+            if wrapped && words[idx].starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        if idx >= words.len() {
+            continue;
+        }
+        let rest = &words[idx..];
+        let verb = rest[0]
+            .rsplit('/')
+            .next()
+            .unwrap_or(&rest[0])
+            .to_lowercase();
+        let operands: Vec<&String> = rest[1..]
+            .iter()
+            .filter(|w| !w.starts_with('-') || w.as_str() == "-")
+            .collect();
+        let check = |word: &str, ancestor: bool, cwd: &Path, snapshot: &PolicySnapshot| {
+            let path = expand_lock_word(word, cwd, &env);
+            lock_path_reason(&path, snapshot, ancestor).map(|r| wrap_lock_reason(r, snapshot))
+        };
+        if verb == "cd" {
+            if let Some(op) = operands.first() {
+                cwd = expand_lock_word(op, &cwd, &env);
+            }
+            continue;
+        }
+        if LOCK_TERMINAL_WRITE_EVERY.contains(&verb.as_str()) {
+            let ancestor = LOCK_TERMINAL_RECURSIVE.contains(&verb.as_str());
+            for op in &operands {
+                if let Some(text) = check(op, ancestor, &cwd, snapshot) {
+                    return Some(text);
+                }
+            }
+            continue;
+        }
+        if LOCK_TERMINAL_WRITE_LAST.contains(&verb.as_str()) {
+            if let Some(op) = operands.last()
+                && let Some(text) = check(
+                    op,
+                    LOCK_TERMINAL_RECURSIVE.contains(&verb.as_str()),
+                    &cwd,
+                    snapshot,
+                )
+            {
+                return Some(text);
+            }
+            continue;
+        }
+        if LOCK_TERMINAL_INPLACE_EDITORS.contains(&verb.as_str())
+            && rest[1..].iter().any(|a| a.starts_with("-i"))
+        {
+            for op in &operands {
+                if let Some(text) = check(op, false, &cwd, snapshot) {
+                    return Some(text);
+                }
+            }
+            continue;
+        }
+        if verb == "find"
+            && rest
+                .iter()
+                .any(|w| matches!(w.as_str(), "-delete" | "-exec" | "-execdir"))
+        {
+            for op in &operands {
+                if let Some(text) = check(op, true, &cwd, snapshot) {
+                    return Some(text);
+                }
+            }
+            continue;
+        }
+        if verb == "git" {
+            let sub = rest.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
+            if LOCK_TERMINAL_GIT_MUTATIONS.contains(&sub.as_str()) {
+                if let Some(reason) = lock_path_reason(&cwd, snapshot, false) {
+                    return Some(wrap_lock_reason(reason, snapshot));
+                }
+                for op in rest[2..].iter().filter(|w| !w.starts_with('-')) {
+                    if let Some(text) = check(op, false, &cwd, snapshot) {
+                        return Some(text);
+                    }
+                }
+            }
+            continue;
+        }
+        if lock_is_interpreter(&verb) {
+            let code_at = rest
+                .iter()
+                .position(|w| w == "-c" || w == "-e")
+                .and_then(|p| rest.get(p + 1));
+            if let Some(code) = code_at
+                && lock_writeish_code(code)
+            {
+                let mut probes: Vec<String> = rest.to_vec();
+                for piece in code.split(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\'')
+                }) {
+                    if !piece.is_empty() {
+                        probes.push(piece.to_owned());
+                    }
+                }
+                for w in &probes {
+                    if let Some(text) = check(w, false, &cwd, snapshot) {
+                        return Some(text);
+                    }
+                }
+            }
+            continue;
+        }
+    }
+    None
 }
 
 /// Read-only status for `/approvals`: mode, yolo bits, session
@@ -1468,10 +2194,10 @@ impl GatedRegistry {
     }
 
     /// Gate one `write_file`/`patch` dispatch by target path,
-    /// mirroring upstream guard order: protected instruction
-    /// files first (always-ask one-shot), then the routine
-    /// approval-required classes (normal gate). All other write
-    /// targets delegate untouched.
+    /// mirroring upstream guard order: user-lock hard-deny first,
+    /// then protected instruction files (always-ask one-shot),
+    /// then the routine approval-required classes (normal gate).
+    /// All other write targets delegate untouched.
     async fn dispatch_write(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
         let Some(path_arg) = call
             .arguments
@@ -1486,6 +2212,11 @@ impl GatedRegistry {
         let path_arg = path_arg.to_owned();
         let candidates = write_candidates(&path_arg, &self.base_dir);
         let snapshot = build_policy_snapshot(&self.profile_home, &self.state);
+        // Lock hard-deny FIRST (upstream guard #1): no prompt, yolo,
+        // allowlist, or session grant bypasses a user skill lock.
+        if let Some(text) = locked_write_refusal(&candidates, &snapshot) {
+            return Ok(blocked_envelope(format!("BLOCKED: {text}")));
+        }
         let timeout = self.timeout_override.unwrap_or(snapshot.timeout);
         let scanner = hermes_security::RegexSecretScanner::new();
         if snapshot.protected_enabled
@@ -1619,6 +2350,11 @@ impl ToolRegistry for GatedRegistry {
         };
         let command = command.to_owned();
         let snapshot = build_policy_snapshot(&self.profile_home, &self.state);
+        // Lock hard-deny before classification: a locked-skill
+        // write refuses even under yolo/allowlist/grants.
+        if let Some(text) = locked_terminal_refusal(&command, &self.base_dir, &snapshot) {
+            return Ok(blocked_envelope(format!("BLOCKED: {text}")));
+        }
         let assessment = classify_command(&command);
         // Manual-only classes (osascript) skip the guardian AND
         // session-grant pre-approval (upstream gate.py `one_shot`):
@@ -3264,5 +4000,228 @@ mod tests {
         );
         let out = reg.dispatch(terminal_call("rm -rf build/")).await.unwrap();
         assert_eq!(blocked_text(&out), BLOCKED_USER_DENY);
+    }
+
+    fn lock_test_skill(home: &Path, dir_name: &str, fm_name: &str) -> PathBuf {
+        let dir = home.join("skills").join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SKILL.md");
+        std::fs::write(
+            &path,
+            format!("---\nname: {fm_name}\ndescription: test skill\n---\nbody of {fm_name}\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn set_lock(home: &Path, name: &str, locked: bool) {
+        let ledger_path = home.join("skills").join(".usage.json");
+        let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).unwrap();
+        ledger.set_locked(name, locked).unwrap();
+    }
+
+    #[tokio::test]
+    async fn locked_skill_write_paths_blocked_unlocked_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let alpha = lock_test_skill(home, "alpha-dir", "alpha-fm");
+        let beta = lock_test_skill(home, "beta", "beta");
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let reg = gated(
+            home,
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        // Missing ledger entirely: nothing is locked, writes pass.
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                &alpha.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 1);
+        // Lock by FRONTMATTER name (the TUI's key): dirname differs.
+        set_lock(home, "alpha-fm", true);
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                &alpha.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).contains("Skill 'alpha-fm' is locked"),
+            "{out}"
+        );
+        assert_eq!(spy.count(), 1, "inner must never see a locked write");
+        // New files under the locked dir and patch refuse too.
+        let nested = home
+            .join("skills")
+            .join("alpha-dir")
+            .join("references")
+            .join("x.md");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::PATCH_NAME,
+                &nested.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert!(blocked_text(&out).contains("is locked"), "{out}");
+        assert_eq!(spy.count(), 1);
+        // ../ traversal into the locked dir refuses (normalized).
+        let traversing = format!("{}/skills/../skills/alpha-dir/SKILL.md", home.display());
+        let out = reg
+            .dispatch(write_call(hermes_tools::WRITE_FILE_NAME, &traversing))
+            .await
+            .unwrap();
+        assert!(blocked_text(&out).contains("is locked"), "{out}");
+        assert_eq!(spy.count(), 1);
+        // The lock record itself refuses while any skill is locked.
+        let record = home.join("skills").join(".usage.json");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                &record.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).contains("holds the user's skill locks"),
+            "{out}"
+        );
+        assert_eq!(spy.count(), 1);
+        // Yolo does NOT bypass the lock.
+        let yolo = gated(
+            home,
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::new(true)),
+        );
+        let out = yolo
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                &alpha.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert!(blocked_text(&out).contains("is locked"), "{out}");
+        assert_eq!(spy.count(), 1);
+        // Unlocked skill writes pass untouched.
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                &beta.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 2);
+        // Unlock restores writes.
+        set_lock(home, "alpha-fm", false);
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                &alpha.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 3);
+    }
+
+    #[tokio::test]
+    async fn corrupt_ledger_fails_closed_over_every_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let alpha = lock_test_skill(home, "alpha", "alpha");
+        std::fs::write(home.join("skills").join(".usage.json"), "{not json").unwrap();
+        let spy = SpyRegistry::new();
+        let reg = gated(
+            home,
+            &spy,
+            ChoicePrompt::new(ApprovalChoice::Deny(None)),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                &alpha.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).contains("cannot be read right now"),
+            "{out}"
+        );
+        assert_eq!(spy.count(), 0);
+        // Non-skill writes still pass.
+        let notes = home.join("notes.txt");
+        let out = reg
+            .dispatch(write_call(
+                hermes_tools::WRITE_FILE_NAME,
+                &notes.display().to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran");
+        assert_eq!(spy.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn locked_skill_terminal_writes_blocked_reads_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let alpha_dir = home.join("skills").join("alpha");
+        let alpha = lock_test_skill(home, "alpha", "alpha");
+        set_lock(home, "alpha", true);
+        let spy = SpyRegistry::new();
+        let reg = gated(
+            home,
+            &spy,
+            ChoicePrompt::new(ApprovalChoice::Deny(None)),
+            Arc::new(ApprovalState::default()),
+        );
+        let alpha_s = alpha.display().to_string();
+        let blocked_commands = [
+            format!("echo x > {alpha_s}"),
+            format!("rm {alpha_s}"),
+            format!("cp /tmp/incoming {}/new.txt", alpha_dir.display()),
+            format!("tee {}/x.txt < /dev/null", alpha_dir.display()),
+            format!("sed -i s/a/b/ {alpha_s}"),
+            format!("cd {} && echo x > new.txt", alpha_dir.display()),
+            "hermes curator unlock alpha".to_owned(),
+            format!("python3 -c \"open('{alpha_s}', 'w')\""),
+        ];
+        for cmd in &blocked_commands {
+            let out = reg.dispatch(terminal_call(cmd)).await.unwrap();
+            assert!(
+                blocked_text(&out).starts_with("BLOCKED: "),
+                "expected lock block for {cmd:?}, got {out}"
+            );
+            assert_eq!(spy.count(), 0, "inner must never run {cmd:?}");
+        }
+        // Unlock refusal names the user-only path.
+        let out = reg
+            .dispatch(terminal_call("hermes curator unlock alpha"))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).contains("Only the user can unlock"),
+            "{out}"
+        );
+        // Read-only access to the locked skill passes.
+        for cmd in [
+            format!("cat {alpha_s}"),
+            format!("ls {}", alpha_dir.display()),
+        ] {
+            let out = reg.dispatch(terminal_call(&cmd)).await.unwrap();
+            assert_eq!(out["content"], "ran", "read {cmd:?} got {out}");
+        }
+        assert_eq!(spy.count(), 2);
     }
 }

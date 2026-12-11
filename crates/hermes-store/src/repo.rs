@@ -315,13 +315,19 @@ pub(crate) fn load_messages_on_conn(
 /// active, non-carrier `user` rows in id order, with `through_row_id`
 /// naming the newest active row before each turn (`None` for the first
 /// turn, whose fork-through is a plain new session).
+///
+/// `hidden`/`failed_turn` display rows are excluded, mirroring the
+/// holder-side newest-user-row lookup (`holder.rs`): a failed or
+/// hidden turn is not a rewind target.
 pub(crate) fn load_user_turns_on_conn(
     conn: &Connection,
     session_id: &SessionId,
 ) -> StoreResult<Vec<crate::read_only::UserTurnTarget>> {
     let mut stmt = conn.prepare(
         "SELECT id, content FROM messages WHERE session_id = ?1 AND role = 'user' \
-         AND active = 1 AND _compressed_summary = 0 ORDER BY id ASC",
+         AND active = 1 AND _compressed_summary = 0 \
+         AND COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn') \
+         ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([session_id.as_str()], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
@@ -644,5 +650,79 @@ impl hermes_contracts::SessionPort for StoreHolder {
     ) -> hermes_contracts::ContractsResult<Vec<MessageRecord>> {
         self.with_connection(|conn| load_messages_on_conn(conn, session_id))
             .map_err(to_contracts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_msg(content: &str) -> MessageRecord {
+        MessageRecord {
+            role: "user".to_owned(),
+            content: Some(content.to_owned()),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: 0.0,
+            message_uid: None,
+        }
+    }
+
+    #[test]
+    fn load_user_turns_excludes_hidden_and_failed_turn_rows() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let holder = StoreHolder::open_own_db(&db).expect("open own db");
+        let sid = SessionId::new("display-kind-session");
+        holder
+            .ensure_session(&EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "tui".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        holder
+            .append_messages(&AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: vec![
+                    user_msg("visible-turn"),
+                    user_msg("hidden-turn"),
+                    user_msg("failed-turn"),
+                    user_msg("second-visible"),
+                ],
+            })
+            .expect("append");
+        // The append path binds display_kind NULL (Python writer
+        // default); stamp the two display kinds directly, as the
+        // Python display writer would.
+        holder
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE messages SET display_kind = 'hidden' WHERE content = 'hidden-turn'",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET display_kind = 'failed_turn' WHERE content = 'failed-turn'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("stamp display kinds");
+        let turns = holder
+            .with_connection(|conn| load_user_turns_on_conn(conn, &sid))
+            .expect("load turns");
+        let texts: Vec<&str> = turns.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, vec!["visible-turn", "second-visible"]);
+        assert_eq!(turns[0].turn, 1);
+        assert_eq!(turns[1].turn, 2);
+        assert_eq!(turns[0].through_row_id, None);
+        assert!(
+            turns[1].through_row_id.is_some(),
+            "second visible turn forks through the newest active row before it"
+        );
     }
 }

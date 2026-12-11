@@ -296,6 +296,39 @@ pub struct RecordFailure<'a> {
     pub force_trip: bool,
 }
 
+/// One `task_comments` row (Python `Comment.from_row`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskComment {
+    pub id: i64,
+    pub task_id: String,
+    pub author: String,
+    pub body: String,
+    /// Epoch seconds.
+    pub created_at: i64,
+}
+
+/// Field whitelist for `KanbanDb::edit_task` (Python `edit_task`):
+/// `None` leaves the field untouched; `result` is accepted only on
+/// `done` tasks (backfill), else the edit refuses with `Ok(false)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditTask {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub priority: Option<i64>,
+    pub result: Option<String>,
+}
+
+/// One fan-out child for `KanbanDb::decompose_triage_task`
+/// (Python `decompose_triage_task` child dicts): `parents` are
+/// indices into the same children list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecomposedChild {
+    pub title: String,
+    pub body: Option<String>,
+    pub assignee: Option<String>,
+    pub parents: Vec<usize>,
+}
+
 /// Whether a recorded failure requeued the task or tripped the breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureDisposition {

@@ -26,8 +26,8 @@ use crate::db::{
 };
 use crate::error::{KanbanError, KanbanResult};
 use crate::types::{
-    BlockKind, Claim, CompleteOpts, CreateTask, FailureDisposition, RecordFailure, Task, TaskEvent,
-    TaskRun, TaskStatus,
+    BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, EditTask, FailureDisposition,
+    RecordFailure, Task, TaskComment, TaskEvent, TaskRun, TaskStatus,
 };
 
 /// Default claim lease TTL (Python `DEFAULT_CLAIM_TTL_SECONDS`).
@@ -556,6 +556,233 @@ impl crate::db::KanbanDb {
                 rusqlite::params![parent_id, child_id],
             )?;
             Ok(n == 1)
+        })
+    }
+}
+
+fn comment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskComment> {
+    Ok(TaskComment {
+        id: row.get("id")?,
+        task_id: row.get("task_id")?,
+        author: row.get("author")?,
+        body: row.get("body")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+impl crate::db::KanbanDb {
+    /// Append a comment (Python `add_comment`): blank author/body
+    /// refused, unknown task refused; the `commented` event carries
+    /// the author and body length only. Returns the comment id.
+    pub fn add_comment(
+        &self,
+        task_id: &str,
+        author: &str,
+        body: &str,
+        now: i64,
+    ) -> KanbanResult<i64> {
+        if body.trim().is_empty() {
+            return Err(KanbanError::InvalidInput("comment body is required".into()));
+        }
+        if author.trim().is_empty() {
+            return Err(KanbanError::InvalidInput(
+                "comment author is required".into(),
+            ));
+        }
+        let author = author.trim().to_string();
+        let body = body.trim().to_string();
+        self.write_txn(|tx| {
+            if load_task(tx, task_id)?.is_none() {
+                return Err(KanbanError::InvalidInput(format!("unknown task {task_id}")));
+            }
+            tx.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![task_id, author, body, now],
+            )?;
+            let id = tx.last_insert_rowid();
+            append_event(
+                tx,
+                task_id,
+                "commented",
+                Some(json!({"author": author, "len": body.len()})),
+                None,
+                now,
+            )?;
+            Ok(id)
+        })
+    }
+
+    /// All comments for one task, oldest first (Python
+    /// `list_comments`; id breaks same-second ties deterministically).
+    pub fn list_comments(&self, task_id: &str) -> KanbanResult<Vec<TaskComment>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, author, body, created_at FROM task_comments \
+                 WHERE task_id = ?1 ORDER BY created_at ASC, id ASC",
+            )?;
+            let mut rows = stmt.query([task_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(comment_from_row(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Comments with `id > after_id`, oldest first (Python
+    /// `list_comments_after`): keyed on rowid so a same-second burst
+    /// is never skipped.
+    pub fn list_comments_after(
+        &self,
+        task_id: &str,
+        after_id: i64,
+    ) -> KanbanResult<Vec<TaskComment>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, author, body, created_at FROM task_comments \
+                 WHERE task_id = ?1 AND id > ?2 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![task_id, after_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(comment_from_row(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Assign/reassign (`None` unassigns; Python `assign_task`).
+    /// A changed assignee resets the failure streak; `Ok(false)`
+    /// when the task does not exist. A running task under a claim
+    /// refuses with [`KanbanError::InvalidInput`] naming the reclaim
+    /// path — never a silent reclaim.
+    pub fn assign_task(
+        &self,
+        task_id: &str,
+        profile: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        let profile = canonical_assignee(profile);
+        self.write_txn(|tx| {
+            let Some(cur) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if cur.claim_lock.is_some() && cur.status == TaskStatus::Running {
+                return Err(KanbanError::InvalidInput(format!(
+                    "cannot reassign {task_id}: currently running (claimed). \
+                     Wait for completion or reclaim the stale lock first."
+                )));
+            }
+            let changed = cur.assignee != profile;
+            if changed {
+                tx.execute(
+                    "UPDATE tasks SET assignee = ?1, consecutive_failures = 0, \
+                        last_failure_error = NULL WHERE id = ?2",
+                    rusqlite::params![profile, task_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE tasks SET assignee = ?1 WHERE id = ?2",
+                    rusqlite::params![profile, task_id],
+                )?;
+            }
+            append_event(
+                tx,
+                task_id,
+                "assigned",
+                Some(json!({"assignee": profile, "from": cur.assignee})),
+                None,
+                now,
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Set (empty `model` clears BOTH) the per-task model/provider
+    /// override (Python `set_model_override`); allowed while running
+    /// (applies on the next dispatch). Archived tasks refuse.
+    /// `Ok(false)` when the task does not exist.
+    pub fn set_model_override(
+        &self,
+        task_id: &str,
+        model: Option<&str>,
+        provider: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        let model = model.map(str::trim).filter(|s| !s.is_empty());
+        let provider = provider.map(str::trim).filter(|s| !s.is_empty());
+        if provider.is_some() && model.is_none() {
+            return Err(KanbanError::InvalidInput(
+                "provider_override requires a model_override".into(),
+            ));
+        }
+        self.write_txn(|tx| {
+            let Some(cur) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if cur.status == TaskStatus::Archived {
+                return Err(KanbanError::InvalidInput(format!(
+                    "cannot set model override on archived task {task_id}"
+                )));
+            }
+            tx.execute(
+                "UPDATE tasks SET model_override = ?1, provider_override = ?2 WHERE id = ?3",
+                rusqlite::params![model, provider, task_id],
+            )?;
+            append_event(
+                tx,
+                task_id,
+                "model_override_set",
+                Some(json!({"model": model, "provider": provider})),
+                None,
+                now,
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Set (empty clears; `"none"` pins thinking OFF) the per-task
+    /// reasoning effort (Python `set_reasoning_effort`). Archived
+    /// tasks refuse. `Ok(false)` when the task does not exist.
+    pub fn set_reasoning_effort(
+        &self,
+        task_id: &str,
+        effort: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        let value = effort.unwrap_or("").trim().to_lowercase();
+        let normalized: Option<String> = if value.is_empty() {
+            None
+        } else if VALID_REASONING_EFFORTS.contains(&value.as_str()) {
+            Some(value)
+        } else {
+            return Err(KanbanError::InvalidInput(format!(
+                "reasoning_effort must be one of {VALID_REASONING_EFFORTS:?}, got {effort:?}"
+            )));
+        };
+        self.write_txn(|tx| {
+            let Some(cur) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if cur.status == TaskStatus::Archived {
+                return Err(KanbanError::InvalidInput(format!(
+                    "cannot set reasoning effort on archived task {task_id}"
+                )));
+            }
+            tx.execute(
+                "UPDATE tasks SET reasoning_effort = ?1 WHERE id = ?2",
+                rusqlite::params![normalized, task_id],
+            )?;
+            append_event(
+                tx,
+                task_id,
+                "reasoning_effort_set",
+                Some(json!({"reasoning_effort": normalized})),
+                None,
+                now,
+            )?;
+            Ok(true)
         })
     }
 }
@@ -1652,6 +1879,631 @@ fn route_block(
     } else {
         (TaskStatus::Blocked, "blocked", payload)
     }
+}
+
+impl crate::db::KanbanDb {
+    /// Remove a dependency edge (Python `unlink_tasks`): audits
+    /// `unlinked` on the child and re-promotes it immediately when
+    /// the removal lands. `Ok(false)` when no such edge exists.
+    pub fn unlink_tasks(&self, parent_id: &str, child_id: &str, now: i64) -> KanbanResult<bool> {
+        let removed = self.write_txn(|tx| {
+            let n = tx.execute(
+                "DELETE FROM task_links WHERE parent_id = ?1 AND child_id = ?2",
+                rusqlite::params![parent_id, child_id],
+            )?;
+            if n > 0 {
+                append_event(
+                    tx,
+                    child_id,
+                    "unlinked",
+                    Some(json!({"parent": parent_id, "child": child_id})),
+                    None,
+                    now,
+                )?;
+            }
+            Ok(n > 0)
+        })?;
+        if removed {
+            let _ = self.recompute_ready(DEFAULT_FAILURE_LIMIT, now);
+        }
+        Ok(removed)
+    }
+
+    /// Direct parent ids, sorted (Python `parent_ids`).
+    pub fn parent_ids(&self, task_id: &str) -> KanbanResult<Vec<String>> {
+        self.linked_ids(task_id, true)
+    }
+
+    /// Direct child ids, sorted (Python `child_ids`).
+    pub fn child_ids(&self, task_id: &str) -> KanbanResult<Vec<String>> {
+        self.linked_ids(task_id, false)
+    }
+
+    fn linked_ids(&self, task_id: &str, want_parents: bool) -> KanbanResult<Vec<String>> {
+        let sql = if want_parents {
+            "SELECT parent_id FROM task_links WHERE child_id = ?1 ORDER BY parent_id"
+        } else {
+            "SELECT child_id FROM task_links WHERE parent_id = ?1 ORDER BY child_id"
+        };
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query([task_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row.get(0)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Operator reclaim regardless of TTL (Python `reclaim_task`,
+    /// minus worker termination — this kernel never signals
+    /// processes): CAS on the previous claim lock restores the
+    /// run's retry phase, closes the run `reclaimed`, then resets
+    /// the failure counter in its own transaction. `Ok(false)`
+    /// when not running / nothing claimed.
+    pub fn reclaim_task(
+        &self,
+        task_id: &str,
+        reason: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        let landed = self.write_txn(|tx| {
+            let Some(cur) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if cur.status != TaskStatus::Running && cur.claim_lock.is_none() {
+                return Ok(false);
+            }
+            let prev_lock = cur.claim_lock.clone();
+            let retry = retry_status_for_run(tx, task_id, cur.current_run_id)?;
+            let n = tx.execute(
+                "UPDATE tasks SET status = ?1, claim_lock = NULL, claim_expires = NULL, \
+                    worker_pid = NULL, worker_started_at = NULL \
+                 WHERE id = ?2 AND status IN ('running', 'ready', 'blocked') \
+                   AND claim_lock IS ?3",
+                rusqlite::params![retry.as_str(), task_id, prev_lock],
+            )?;
+            if n != 1 {
+                return Ok(false);
+            }
+            let lock_text = prev_lock.as_deref().unwrap_or("None");
+            let error = match reason {
+                Some(r) if !r.trim().is_empty() => format!("manual_reclaim: {r}"),
+                _ => format!("manual_reclaim lock={lock_text}"),
+            };
+            let run_id = end_run(
+                tx,
+                task_id,
+                &EndRun {
+                    status: Some("reclaimed"),
+                    error: Some(&error),
+                    metadata: Some(json!({"manual": true})),
+                    ..EndRun::new("reclaimed", now)
+                },
+            )?;
+            append_event(
+                tx,
+                task_id,
+                "reclaimed",
+                Some(json!({
+                    "manual": true,
+                    "reason": reason,
+                    "prev_lock": prev_lock,
+                    "retry_status": retry.as_str(),
+                })),
+                run_id,
+                now,
+            )?;
+            Ok(true)
+        })?;
+        if landed {
+            let _ = self.write_txn(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET consecutive_failures = 0, last_failure_error = NULL \
+                     WHERE id = ?1",
+                    [task_id],
+                )?;
+                Ok(())
+            });
+        }
+        Ok(landed)
+    }
+
+    /// Edit whitelisted fields (Python `edit_task`): `title`/`body`/
+    /// `priority`, plus `result` backfill on `done` tasks only
+    /// (refused `Ok(false)` otherwise, and when nothing is set).
+    /// Priority edits audit `reprioritized`; other edits `edited`.
+    /// A result backfill also refreshes the latest completed run's
+    /// summary (synthesizing one when none exists).
+    pub fn edit_task(&self, task_id: &str, edit: &EditTask, now: i64) -> KanbanResult<bool> {
+        self.write_txn(|tx| {
+            let Some(cur) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if edit.result.is_some() && cur.status != TaskStatus::Done {
+                return Ok(false);
+            }
+            let mut sets: Vec<&str> = Vec::new();
+            if edit.title.is_some() {
+                sets.push("title = ?");
+            }
+            if edit.body.is_some() {
+                sets.push("body = ?");
+            }
+            if edit.priority.is_some() {
+                sets.push("priority = ?");
+            }
+            if edit.result.is_some() {
+                sets.push("result = ?");
+            }
+            if sets.is_empty() {
+                return Ok(false);
+            }
+            let sql = format!("UPDATE tasks SET {} WHERE id = ?", sets.join(", "));
+            let mut params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(title) = &edit.title {
+                params.push(rusqlite::types::Value::Text(title.clone()));
+            }
+            if let Some(body) = &edit.body {
+                params.push(rusqlite::types::Value::Text(body.clone()));
+            }
+            if let Some(priority) = edit.priority {
+                params.push(rusqlite::types::Value::Integer(priority));
+            }
+            if let Some(result) = &edit.result {
+                params.push(rusqlite::types::Value::Text(result.clone()));
+            }
+            params.push(rusqlite::types::Value::Text(task_id.to_string()));
+            let n = tx.execute(&sql, rusqlite::params_from_iter(params))?;
+            if n != 1 {
+                return Ok(false);
+            }
+            if let Some(priority) = edit.priority {
+                append_event(
+                    tx,
+                    task_id,
+                    "reprioritized",
+                    Some(json!({"priority": priority})),
+                    None,
+                    now,
+                )?;
+            }
+            if let Some(result) = &edit.result {
+                let summary = first_line(Some(result), 400);
+                let run_id: i64 = match tx.query_row(
+                    "SELECT id FROM task_runs WHERE task_id = ?1 AND outcome = 'completed' \
+                     ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC LIMIT 1",
+                    [task_id],
+                    |row| row.get(0),
+                ) {
+                    Ok(id) => {
+                        tx.execute(
+                            "UPDATE task_runs SET summary = ?1 WHERE id = ?2",
+                            rusqlite::params![summary, id],
+                        )?;
+                        id
+                    }
+                    Err(rusqlite::Error::QueryReturnedNoRows) => crate::db::synthesize_ended_run(
+                        tx,
+                        task_id,
+                        "completed",
+                        Some(&summary),
+                        None,
+                        None,
+                        now,
+                    )?,
+                    Err(e) => return Err(e.into()),
+                };
+                append_event(
+                    tx,
+                    task_id,
+                    "edited",
+                    Some(json!({
+                        "fields": ["result", "summary"],
+                        "result_len": result.len(),
+                        "summary": (!summary.is_empty()).then_some(summary),
+                    })),
+                    Some(run_id),
+                    now,
+                )?;
+            } else {
+                let mut fields: Vec<&str> = Vec::new();
+                if edit.title.is_some() {
+                    fields.push("title");
+                }
+                if edit.body.is_some() {
+                    fields.push("body");
+                }
+                if !fields.is_empty() {
+                    append_event(
+                        tx,
+                        task_id,
+                        "edited",
+                        Some(json!({"fields": fields})),
+                        None,
+                        now,
+                    )?;
+                }
+            }
+            Ok(true)
+        })
+    }
+}
+
+impl crate::db::KanbanDb {
+    /// Specify a triage task (Python `specify_triage_task`): update
+    /// changed fields and move `triage -> todo` in one transaction;
+    /// an audit comment is written only when a field changed.
+    /// `Ok(false)` outside triage. Blank title refuses.
+    pub fn specify_triage_task(
+        &self,
+        task_id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        assignee: Option<&str>,
+        author: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        if let Some(t) = title
+            && t.trim().is_empty()
+        {
+            return Err(KanbanError::InvalidInput("title cannot be blank".into()));
+        }
+        let assignee = canonical_assignee(assignee);
+        let landed = self.write_txn(|tx| {
+            let Some(cur) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if cur.status != TaskStatus::Triage {
+                return Ok(false);
+            }
+            let mut sets: Vec<String> = vec!["status = 'todo'".to_string()];
+            let mut changed: Vec<&str> = Vec::new();
+            let mut params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(t) = title
+                && t.trim() != cur.title
+            {
+                sets.push("title = ?".to_string());
+                params.push(rusqlite::types::Value::Text(t.trim().to_string()));
+                changed.push("title");
+            }
+            if let Some(b) = body
+                && b != cur.body.as_deref().unwrap_or("")
+            {
+                sets.push("body = ?".to_string());
+                params.push(rusqlite::types::Value::Text(b.to_string()));
+                changed.push("body");
+            }
+            if let Some(a) = &assignee
+                && cur.assignee.as_deref() != Some(a.as_str())
+            {
+                sets.push("assignee = ?".to_string());
+                params.push(rusqlite::types::Value::Text(a.clone()));
+                changed.push("assignee");
+            }
+            params.push(rusqlite::types::Value::Text(task_id.to_string()));
+            let sql = format!(
+                "UPDATE tasks SET {} WHERE id = ? AND status = 'triage'",
+                sets.join(", ")
+            );
+            let n = tx.execute(&sql, rusqlite::params_from_iter(params))?;
+            if n != 1 {
+                return Ok(false);
+            }
+            if !changed.is_empty()
+                && let Some(author) = author.map(str::trim).filter(|s| !s.is_empty())
+            {
+                tx.execute(
+                    "INSERT INTO task_comments (task_id, author, body, created_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        task_id,
+                        author,
+                        format!(
+                            "Specified — updated {} and promoted to todo.",
+                            changed.join(", ")
+                        ),
+                        now
+                    ],
+                )?;
+            }
+            let payload = if changed.is_empty() {
+                None
+            } else {
+                Some(json!({"changed_fields": changed}))
+            };
+            append_event(tx, task_id, "specified", payload, None, now)?;
+            Ok(true)
+        })?;
+        if landed {
+            let _ = self.recompute_ready(DEFAULT_FAILURE_LIMIT, now);
+        }
+        Ok(landed)
+    }
+
+    /// Archive a task (Python `archive_task`, minus worker
+    /// termination — this kernel never signals processes; the run
+    /// fence still closes the active run). CAS `status != archived`,
+    /// clears claim/worker fields, ends the active run `reclaimed`,
+    /// audits `archived`, then promotes children via
+    /// `recompute_ready`. Completion booking afterwards loses the
+    /// run fence (no current run remains).
+    pub fn archive_task(&self, task_id: &str, now: i64) -> KanbanResult<bool> {
+        let landed = self.write_txn(|tx| {
+            let n = tx.execute(
+                "UPDATE tasks SET status = 'archived', claim_lock = NULL, \
+                    claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL \
+                 WHERE id = ?1 AND status != 'archived'",
+                [task_id],
+            )?;
+            if n != 1 {
+                return Ok(false);
+            }
+            let run_id = end_run(
+                tx,
+                task_id,
+                &EndRun {
+                    status: Some("reclaimed"),
+                    summary: Some("task archived with run still active"),
+                    ..EndRun::new("reclaimed", now)
+                },
+            )?;
+            append_event(tx, task_id, "archived", None, run_id, now)?;
+            Ok(true)
+        })?;
+        if landed {
+            let _ = self.recompute_ready(DEFAULT_FAILURE_LIMIT, now);
+        }
+        Ok(landed)
+    }
+
+    /// Hard-delete an ARCHIVED task plus every related row in one
+    /// transaction (Python `delete_archived_task`): anything else
+    /// must be archived first, so data loss takes two deliberate
+    /// actions. `Ok(false)` when missing or not archived.
+    pub fn delete_archived_task(&self, task_id: &str) -> KanbanResult<bool> {
+        self.write_txn(|tx| {
+            let Some(cur) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if cur.status != TaskStatus::Archived {
+                return Ok(false);
+            }
+            delete_task_relations(tx, task_id)?;
+            let n = tx.execute("DELETE FROM tasks WHERE id = ?1", [task_id])?;
+            Ok(n == 1)
+        })
+    }
+
+    /// Hard-delete a task and its related rows in one transaction
+    /// (Python `delete_task` kernel parity; surfaces gate on the
+    /// archived-only variant). `Ok(false)` when not found.
+    pub fn delete_task(&self, task_id: &str, now: i64) -> KanbanResult<bool> {
+        let landed = self.write_txn(|tx| {
+            let n = tx.execute("DELETE FROM tasks WHERE id = ?1", [task_id])?;
+            if n != 1 {
+                return Ok(false);
+            }
+            delete_task_relations(tx, task_id)?;
+            Ok(true)
+        })?;
+        if landed {
+            let _ = self.recompute_ready(DEFAULT_FAILURE_LIMIT, now);
+        }
+        Ok(landed)
+    }
+
+    /// Fan a triage task out into children and move the root to
+    /// `todo` (Python `decompose_triage_task`): atomic in one
+    /// transaction; the graph is validated DB-free first (titles,
+    /// parent indices, Kahn cycle check). Children inherit the
+    /// root's tenant/workspace kind (path inherits only for
+    /// non-worktree kinds). The root links under EVERY child and
+    /// wakes when all complete. Returns child ids in input order,
+    /// or `Ok(None)` when children is empty, the root is missing /
+    /// not in triage, or it already decomposed.
+    pub fn decompose_triage_task(
+        &self,
+        task_id: &str,
+        root_assignee: Option<&str>,
+        children: &[DecomposedChild],
+        author: Option<&str>,
+        auto_promote: bool,
+        now: i64,
+    ) -> KanbanResult<Option<Vec<String>>> {
+        if children.is_empty() {
+            return Ok(None);
+        }
+        validate_decompose_children(children)?;
+        let root_assignee = canonical_assignee(root_assignee);
+        let author_text = author.map(str::trim).filter(|s| !s.is_empty());
+        let child_ids = self.write_txn(|tx| {
+            let Some(root) = load_task(tx, task_id)? else {
+                return Ok(None);
+            };
+            if root.status != TaskStatus::Triage {
+                return Ok(None);
+            }
+            let already: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id = ?1 AND kind = 'decomposed')",
+                [task_id],
+                |row| row.get(0),
+            )?;
+            if already {
+                return Ok(None);
+            }
+            let mut ids: Vec<String> = Vec::with_capacity(children.len());
+            for child in children {
+                let new_id = new_task_id();
+                let ws_kind = root.workspace_kind.clone();
+                let ws_path = if ws_kind == "worktree" {
+                    None
+                } else {
+                    root.workspace_path.clone()
+                };
+                tx.execute(
+                    "INSERT INTO tasks (id, title, body, assignee, status, workspace_kind, \
+                        workspace_path, tenant, created_at, created_by) \
+                     VALUES (?1, ?2, ?3, ?4, 'todo', ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![
+                        new_id,
+                        child.title.trim(),
+                        child.body,
+                        canonical_assignee(child.assignee.as_deref()),
+                        ws_kind,
+                        ws_path,
+                        root.tenant,
+                        now,
+                        author_text.unwrap_or("decomposer"),
+                    ],
+                )?;
+                append_event(
+                    tx,
+                    &new_id,
+                    "created",
+                    Some(json!({
+                        "by": author_text.unwrap_or("decomposer"),
+                        "from_decompose_of": task_id,
+                    })),
+                    None,
+                    now,
+                )?;
+                ids.push(new_id);
+            }
+            for (idx, child) in children.iter().enumerate() {
+                for &p in &child.parents {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?1, ?2)",
+                        rusqlite::params![ids[p], ids[idx]],
+                    )?;
+                    append_event(
+                        tx,
+                        &ids[idx],
+                        "linked",
+                        Some(json!({"parent": ids[p], "child": ids[idx]})),
+                        None,
+                        now,
+                    )?;
+                }
+            }
+            for cid in &ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?1, ?2)",
+                    rusqlite::params![cid, task_id],
+                )?;
+            }
+            match &root_assignee {
+                Some(a) => {
+                    tx.execute(
+                        "UPDATE tasks SET status = 'todo', assignee = ?1 WHERE id = ?2",
+                        rusqlite::params![a, task_id],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE tasks SET status = 'todo' WHERE id = ?1",
+                        [task_id],
+                    )?;
+                }
+            }
+            if let Some(author) = author_text {
+                tx.execute(
+                    "INSERT INTO task_comments (task_id, author, body, created_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        task_id,
+                        author,
+                        format!(
+                            "Decomposed into {}. Root will wake when all children complete.",
+                            ids.join(", ")
+                        ),
+                        now
+                    ],
+                )?;
+            }
+            append_event(
+                tx,
+                task_id,
+                "decomposed",
+                Some(json!({"child_ids": ids, "root_assignee": root_assignee})),
+                None,
+                now,
+            )?;
+            Ok(Some(ids))
+        })?;
+        if child_ids.is_some() && auto_promote {
+            let _ = self.recompute_ready(DEFAULT_FAILURE_LIMIT, now);
+        }
+        Ok(child_ids)
+    }
+}
+
+/// Delete every row referencing `task_id` (the schema has no
+/// `ON DELETE CASCADE`; `kanban_notify_subs` is deferred in this
+/// build and has no table to clean). Caller holds the write txn;
+/// call AFTER deleting the task row when that order matters.
+fn delete_task_relations(tx: &Transaction<'_>, task_id: &str) -> KanbanResult<()> {
+    tx.execute(
+        "DELETE FROM task_links WHERE parent_id = ?1 OR child_id = ?1",
+        [task_id],
+    )?;
+    for table in ["task_comments", "task_events", "task_runs"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE task_id = ?1"),
+            [task_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// DB-free shape + Kahn cycle check for decomposed children
+/// (upstream `_validate_children_graph`).
+fn validate_decompose_children(children: &[DecomposedChild]) -> KanbanResult<()> {
+    for (idx, child) in children.iter().enumerate() {
+        if child.title.trim().is_empty() {
+            return Err(KanbanError::InvalidInput(format!(
+                "child[{idx}].title is required"
+            )));
+        }
+        for &p in &child.parents {
+            if p >= children.len() {
+                return Err(KanbanError::InvalidInput(format!(
+                    "child[{idx}].parents[{p}] is not a valid index into children"
+                )));
+            }
+            if p == idx {
+                return Err(KanbanError::InvalidInput(format!(
+                    "child[{idx}] cannot list itself as a parent"
+                )));
+            }
+        }
+    }
+    let mut in_deg = vec![0usize; children.len()];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); children.len()];
+    for (i, child) in children.iter().enumerate() {
+        for &p in &child.parents {
+            adj[p].push(i);
+            in_deg[i] += 1;
+        }
+    }
+    let mut queue: Vec<usize> = (0..children.len()).filter(|&i| in_deg[i] == 0).collect();
+    let mut seen = 0usize;
+    while let Some(n) = queue.pop() {
+        seen += 1;
+        for &nb in &adj[n] {
+            in_deg[nb] -= 1;
+            if in_deg[nb] == 0 {
+                queue.push(nb);
+            }
+        }
+    }
+    if seen != children.len() {
+        return Err(KanbanError::InvalidInput(
+            "cyclic dependency detected in decomposed children list".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl crate::db::KanbanDb {

@@ -3151,6 +3151,7 @@ dependencies = [
  "hermes-home",
  "hermes-kanban",
  "hermes-llm",
+ "hermes-media",
  "hermes-observe",
  "hermes-providers",
  "hermes-security",
@@ -3159,10 +3160,12 @@ dependencies = [
  "hermes-tools",
  "hermes-tui-gateway",
  "hermes-update",
+ "hermes-voice",
  "hermes-yaml",
  "jiff",
  "ratatui",
  "reedline",
+ "reqwest",
  "secrecy",
  "serde_json",
  "tempfile",
@@ -3212,6 +3215,7 @@ dependencies = [
  "fd-lock",
  "hermes-contracts",
  "jiff",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3552,6 +3556,7 @@ dependencies = [
 name = "hermes-skills"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "hermes-security",
  "hermes-yaml",
  "ignore",

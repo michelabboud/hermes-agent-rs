@@ -31,6 +31,16 @@ hermes-acp = { path = "../hermes-acp" }
 hermes-providers = { path = "../hermes-providers" }
 hermes-skills = { path = "../hermes-skills" }
 hermes-cron = { path = "../hermes-cron" }
+# `/wake` listener (feature `wake`, off by default): first-party
+# path deps; their native backends (cpal, sherpa-onnx, whisper-rs)
+# stay behind the voice/media features below. Vetting record:
+# docs/reports/wake-price-deps-vetting.md.
+hermes-voice = { path = "../hermes-voice" }
+hermes-media = { path = "../hermes-media" }
+# Live model-price refresh (models.dev cache warm-up at TUI boot;
+# never on the turn path). Already locked workspace-wide via
+# hermes-llm at this exact version/features.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 # Goal/loop state machines (canonical schemas + CAS store trait);
 # first-party path dep, acyclic (goals -> session-rules only).
 hermes-goals = { path = "../hermes-goals" }
@@ -47,6 +57,15 @@ crossterm = "=0.29.0"
 # version as the dev-dependency below (workspace-wide via
 # hermes-cron/hermes-kanban; no new crate or version).
 jiff = "=1.1.1"
+
+[features]
+# `/wake` Hey-Hermes listener: microphone capture (cpal) + sherpa
+# keyword spotting + local whisper transcription. Off by default:
+# needs audio hardware, a sherpa KWS model under
+# `<profile>/cache/wakewords/`, and a whisper GGML model under
+# `<profile>/cache/whisper/`; without the feature `/wake` is an
+# honest notice and changes nothing.
+wake = ["hermes-voice/audio-capture", "hermes-voice/wake-sherpa", "hermes-media/local-stt"]
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -110,7 +110,8 @@ pub struct ToolsetDef {
 /// (the order `_print_tool_listing` iterates, `run_agent.py:1491`).
 /// Descriptions and tool lists are verbatim from `tools/toolsets.py`
 /// (`web` :93, `search` :94, `vision` :103, `image_gen` :105,
-/// `terminal` :119, `file` :139-143, `debugging` :188, `safe` :189).
+/// `cronjob` :134, `terminal` :119, `file` :139-143,
+/// `debugging` :188, `safe` :189).
 pub const TOOLSET_DEFS: &[ToolsetDef] = &[
     ToolsetDef {
         name: "web",
@@ -134,6 +135,12 @@ pub const TOOLSET_DEFS: &[ToolsetDef] = &[
         name: "image_gen",
         description: "Creative generation tools (images)",
         tools: &["image_generate"],
+        includes: &[],
+    },
+    ToolsetDef {
+        name: "cronjob",
+        description: "Cronjob management tool - create, list, update, pause, resume, remove, and trigger scheduled tasks",
+        tools: &["cronjob_manage"],
         includes: &[],
     },
     ToolsetDef {
@@ -601,6 +608,48 @@ mod tests {
         specs.iter().map(|spec| spec.name.as_str()).collect()
     }
 
+    #[test]
+    fn cronjob_toolset_def_and_legacy_alias_resolve() {
+        // `cronjob` is a real TOOLSETS entry upstream
+        // (`tools/toolsets.py:134`); the legacy `cronjob_tools` alias
+        // must keep resolving to the same tool.
+        assert!(is_known_toolset("cronjob"));
+        assert!(is_known_toolset("cronjob_tools"));
+        let def = toolset_def("cronjob").expect("cronjob def");
+        assert_eq!(def.tools, &["cronjob_manage"]);
+        assert_eq!(toolset_for_tool("cronjob_manage"), Some("cronjob"));
+        let available: BTreeSet<&str> = ["cronjob_manage", "read_file"].into_iter().collect();
+        assert_eq!(
+            resolve_toolset("cronjob", &available).expect("resolve cronjob"),
+            vec!["cronjob_manage".to_owned()]
+        );
+        assert_eq!(
+            resolve_toolset("cronjob_tools", &available).expect("resolve legacy alias"),
+            vec!["cronjob_manage".to_owned()]
+        );
+        // End-to-end through the filter validator with a registry
+        // that actually carries the tool (main.rs registers it
+        // unconditionally; here a spec stand-in proves selection).
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_with_handler(
+                ToolSpec {
+                    name: "cronjob_manage".to_owned(),
+                    description: "cron".to_owned(),
+                    parameters: serde_json::json!({"type": "object", "properties": {}}),
+                },
+                hermes_tools::handler_fn(|_| async { Ok(serde_json::Value::Null) }),
+            )
+            .expect("register stand-in");
+        let selected = selected_tool_names(&registry, Some(&["cronjob".to_owned()]), None)
+            .expect("enabled=cronjob validates");
+        assert_eq!(selected, vec!["cronjob_manage".to_owned()]);
+        let selected_legacy =
+            selected_tool_names(&registry, Some(&["cronjob_tools".to_owned()]), None)
+                .expect("enabled=cronjob_tools validates");
+        assert_eq!(selected_legacy, vec!["cronjob_manage".to_owned()]);
+    }
+
     // ---- parse_toolsets matrix ----
 
     #[test]
@@ -852,6 +901,8 @@ mod tests {
             "  • search               - Web search only (no content extraction/scraping)\n",
             "    Total tools: 0\n",
             "  • image_gen            - Creative generation tools (images)\n",
+            "    Total tools: 0\n",
+            "  • cronjob              - Cronjob management tool - create, list, update, pause, resume, remove, and trigger scheduled tasks\n",
             "    Total tools: 0\n",
             "  • file                 - File manipulation tools: read, write, patch (with fuzzy matching), and search (content + files)\n",
             "    Total tools: 1\n",

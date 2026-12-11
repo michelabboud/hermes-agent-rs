@@ -1,14 +1,17 @@
 //! Curator snapshots + rollback (upstream
 //! `agent/curator_backup.py`): before a mutating curator pass (and
 //! before any rollback), the whole skills tree is archived to
-//! `<skills>/.curator_backups/<id>/skills.tar` with a
+//! `<skills>/.curator_backups/<id>/skills.tar.gz` with a
 //! `manifest.json` (`{id, reason, created_at, archive,
 //! archive_bytes, skill_files}` — upstream keys).
 //!
 //! Deviations from upstream, all deliberate:
-//! - Plain ustar `.tar` via the hand-rolled [`crate::tar`] subset
-//!   instead of `tarfile` gzip (no new dependency in this build;
-//!   gzip promotion needs the CODE.md 1.5 vetting record first).
+//! - The tar payload is the hand-rolled [`crate::tar`] subset,
+//!   gzip-wrapped via flate2 (already locked; see
+//!   `docs/reports/flate2-edge-vetting.md`) with MTIME=0 for
+//!   determinism. Python `tarfile` reads/writes the same gzip
+//!   framing; legacy plain `skills.tar` snapshots remain
+//!   listable and rollable forever.
 //! - No `cron-jobs.json` copy: Rust cron state is `cron.db`, not
 //!   the Python `jobs.json`, and no cron-rewrite seam exists yet.
 //! - Rollback validates the target archive (checksums, member
@@ -29,6 +32,11 @@ use crate::tar;
 /// Default snapshots retained (`curator.backup.keep` default 2,
 /// minimum 1, upstream `agent/curator_backup.py`).
 pub const DEFAULT_BACKUP_KEEP: usize = 2;
+
+/// Snapshot archive file name (upstream `_ARCHIVE_NAME`).
+pub const SNAPSHOT_ARCHIVE_NAME: &str = "skills.tar.gz";
+/// Pre-gzip snapshot archive name; still listed and rolled back.
+pub const LEGACY_SNAPSHOT_ARCHIVE_NAME: &str = "skills.tar";
 
 /// Top-level names never archived (upstream
 /// `_EXCLUDE_TOP_LEVEL`): recovery state must survive a rollback.
@@ -155,14 +163,15 @@ fn snapshot_skills_protected(
     }
     let staging = backups.join(format!(".tmp-{id}-{}", std::process::id()));
     let dest_dir = backups.join(&id);
+    let gz_bytes = tar::gzip_bytes(&bytes)?;
     let result = (|| -> Result<SnapshotInfo, String> {
         std::fs::create_dir_all(&staging)
             .map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
-        let archive_path = staging.join("skills.tar");
+        let archive_path = staging.join(SNAPSHOT_ARCHIVE_NAME);
         {
             let mut f = std::fs::File::create(&archive_path)
                 .map_err(|e| format!("cannot create {}: {e}", archive_path.display()))?;
-            f.write_all(&bytes)
+            f.write_all(&gz_bytes)
                 .map_err(|e| format!("cannot write {}: {e}", archive_path.display()))?;
             f.sync_all()
                 .map_err(|e| format!("cannot sync {}: {e}", archive_path.display()))?;
@@ -172,8 +181,8 @@ fn snapshot_skills_protected(
             "id": id,
             "reason": reason,
             "created_at": created_at,
-            "archive": "skills.tar",
-            "archive_bytes": bytes.len(),
+            "archive": SNAPSHOT_ARCHIVE_NAME,
+            "archive_bytes": gz_bytes.len(),
             "skill_files": skill_files,
         });
         let manifest_path = staging.join("manifest.json");
@@ -199,10 +208,10 @@ fn snapshot_skills_protected(
         Ok(SnapshotInfo {
             id: id.clone(),
             dir: dest_dir.clone(),
-            archive: dest_dir.join("skills.tar"),
+            archive: dest_dir.join(SNAPSHOT_ARCHIVE_NAME),
             reason: reason.to_owned(),
             created_at,
-            archive_bytes: bytes.len() as u64,
+            archive_bytes: gz_bytes.len() as u64,
             skill_files,
         })
     })();
@@ -241,8 +250,8 @@ fn prune_snapshots(skills_root: &Path, keep: usize, protect: &[String]) {
     }
 }
 
-/// All restorable snapshots (dir + `skills.tar` present), newest
-/// first by id.
+/// All restorable snapshots (dir + `skills.tar.gz` present, or a
+/// legacy plain `skills.tar`), newest first by id.
 pub fn list_snapshots(skills_root: &Path) -> Vec<SnapshotInfo> {
     let backups = backups_root(skills_root);
     let Ok(rd) = std::fs::read_dir(&backups) else {
@@ -254,10 +263,15 @@ pub fn list_snapshots(skills_root: &Path) -> Vec<SnapshotInfo> {
         if !dir.is_dir() {
             continue;
         }
-        let archive = dir.join("skills.tar");
-        if !archive.is_file() {
+        let gz = dir.join(SNAPSHOT_ARCHIVE_NAME);
+        let legacy = dir.join(LEGACY_SNAPSHOT_ARCHIVE_NAME);
+        let archive = if gz.is_file() {
+            gz
+        } else if legacy.is_file() {
+            legacy
+        } else {
             continue;
-        }
+        };
         let id = ent.file_name().to_string_lossy().into_owned();
         let manifest: serde_json::Value = std::fs::read_to_string(dir.join("manifest.json"))
             .ok()
@@ -372,8 +386,9 @@ pub fn rollback_snapshot(
             .cloned()
             .ok_or_else(|| "no curator snapshots to roll back to".to_string())?,
     };
-    let bytes = std::fs::read(&target.archive)
+    let stored = std::fs::read(&target.archive)
         .map_err(|e| format!("cannot read {}: {e}", target.archive.display()))?;
+    let bytes = tar::maybe_gunzip(&stored)?;
     // Validate everything before any snapshot/write churn.
     let members = tar::parse_archive(&bytes)?;
     for m in &members {
@@ -549,8 +564,11 @@ mod tests {
         let snap = snapshot_skills(&skills, "test", 2, NOW)
             .expect("snapshot")
             .expect("some");
-        let members = tar::parse_archive(&std::fs::read(&snap.archive).expect("archive bytes"))
-            .expect("parse");
+        let stored = std::fs::read(&snap.archive).expect("archive bytes");
+        assert_eq!(stored[..2], [0x1f, 0x8b], "snapshot must be gzip");
+        assert_eq!(snap.archive_bytes, stored.len() as u64);
+        let members =
+            tar::parse_archive(&tar::maybe_gunzip(&stored).expect("gunzip")).expect("parse");
         let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
         assert!(names.contains(&"alpha/SKILL.md"), "{names:?}");
         assert!(!names.iter().any(|n| n.contains(".locks")), "{names:?}");
@@ -647,5 +665,65 @@ mod tests {
         write(&skills.join(".archive/gamma/SKILL.md"), "again");
         let err = restore_single_skill(&skills, "gamma", NOW + 180).expect_err("dest exists");
         assert!(err.contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn legacy_plain_tar_snapshot_lists_and_rolls_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills = dir.path().join("skills");
+        write(&skills.join("alpha/SKILL.md"), "legacy-v1");
+        // Hand-build a legacy plain-tar snapshot exactly as pre-gzip
+        // builds wrote it.
+        let plain = tar::build_archive(&[tar::TarEntrySpec {
+            name: "alpha/SKILL.md".to_owned(),
+            mode: 0o644,
+            mtime: NOW,
+            is_dir: false,
+            data: b"legacy-v1".to_vec(),
+        }])
+        .expect("plain tar");
+        let snap_dir = backups_root(&skills).join("2099-02-02T00-00-00Z");
+        std::fs::create_dir_all(&snap_dir).expect("snap dir");
+        std::fs::write(snap_dir.join(LEGACY_SNAPSHOT_ARCHIVE_NAME), &plain).expect("legacy tar");
+        std::fs::write(
+            snap_dir.join("manifest.json"),
+            serde_json::json!({"id":"2099-02-02T00-00-00Z","reason":"legacy","created_at":"2099-02-02T00:00:00Z","archive":"skills.tar","archive_bytes":plain.len(),"skill_files":1})
+                .to_string(),
+        )
+        .expect("manifest");
+        let listed = list_snapshots(&skills);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(
+            listed[0].archive,
+            snap_dir.join(LEGACY_SNAPSHOT_ARCHIVE_NAME)
+        );
+        write(&skills.join("alpha/SKILL.md"), "changed");
+        let out = rollback_snapshot(&skills, Some("2099-02-02T00-00-00Z"), NOW + 60)
+            .expect("legacy rollback");
+        assert_eq!(out.restored_from, "2099-02-02T00-00-00Z");
+        assert_eq!(
+            std::fs::read_to_string(skills.join("alpha/SKILL.md")).expect("alpha"),
+            "legacy-v1"
+        );
+    }
+
+    #[test]
+    fn corrupt_gzip_snapshot_refused_tree_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills = dir.path().join("skills");
+        write(&skills.join("alpha/SKILL.md"), "live-v1");
+        let snap = snapshot_skills(&skills, "test", 2, NOW)
+            .expect("snapshot")
+            .expect("some");
+        let stored = std::fs::read(&snap.archive).expect("gz bytes");
+        let truncated = &stored[..stored.len() / 2];
+        std::fs::write(&snap.archive, truncated).expect("truncate");
+        let err = rollback_snapshot(&skills, Some(&snap.id), NOW + 60)
+            .expect_err("corrupt gzip must refuse");
+        assert!(err.contains("gzip snapshot corrupt"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(skills.join("alpha/SKILL.md")).expect("alpha intact"),
+            "live-v1"
+        );
     }
 }

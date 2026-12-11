@@ -43,10 +43,12 @@
 //!   outcome; Python has no cancelled worker outcome.
 //! - Concurrent ticks are CAS-safe without Python's per-board
 //!   dispatch lock / `skipped_locked` bucket.
-//! - Deferred surfaces: attachments, notify subscriptions, comments
-//!   table is schema-only (no CRUD yet), swarm/decompose/specify
-//!   graph builders, dashboard/CLI adapters, respawn guard, worker
-//!   log trailers, and the `gh` PR-acceptance collector.
+//! - Comments, assign/edit/archive/delete/unlink/reclaim, triage
+//!   specify, and atomic decompose are kernel-backed (see
+//!   [`kernel`]); attachments, notify subscriptions, swarm graph
+//!   builders beyond decompose, dashboard/CLI adapters, respawn
+//!   guard, worker log trailers, and the `gh` PR-acceptance
+//!   collector remain deferred.
 
 pub mod db;
 pub mod dispatch;
@@ -67,6 +69,6 @@ pub use kernel::{
     DEFAULT_FAILURE_LIMIT, FAILURE_ERROR_CAP_CHARS, validate_completion_contract,
 };
 pub use types::{
-    BlockKind, Claim, CompleteOpts, CreateTask, FailureDisposition, RecordFailure, Task, TaskEvent,
-    TaskRun, TaskStatus,
+    BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, EditTask, FailureDisposition,
+    RecordFailure, Task, TaskComment, TaskEvent, TaskRun, TaskStatus,
 };

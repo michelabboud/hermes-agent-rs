@@ -21,3 +21,4 @@ hermes-yaml = { path = "../hermes-yaml" }
 notify = { version = "9.0.0", optional = true }
 notify-debouncer-mini = { version = "0.8.0", optional = true }
 hermes-security = { path = "../hermes-security" }
+flate2 = "1.1.11"

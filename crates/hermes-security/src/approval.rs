@@ -1070,10 +1070,11 @@ fn has_invisible_unicode(text: &str) -> bool {
 // Scoping vs upstream, deliberately fail-closed where they differ:
 // segments come from a small raw quote-aware splitter below (not
 // the full upstream word-span machinery); program text is the
-// dequoted `-e`/`<<<`/heredoc-body arguments; a `$` or backtick in
-// a dequoted program word counts as expansion (single-quoted `$`
-// therefore also reads opaque). Words inside a heredoc body are
-// treated as data via the body char span.
+// dequoted `-e`/`<<<`/heredoc-body arguments; expansion is tracked
+// per word by the splitter (an unescaped `$`/backtick outside
+// single quotes — single-quoted `$` is literal, upstream
+// `_expands` parity). Words inside a heredoc body are treated as
+// data via the body char span.
 
 /// Upstream `_RISKY_RE` (applescript.py), verbatim alternatives.
 const OSASCRIPT_RISKY_PATTERN: &str = r"(?i)\b(?:close|quit|delete|erase|trash|move|write|save|revert|empty|keystroke|click|restart|eject|kill)\b|\bset\s+(?:the\s+)?(?:(?:every|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|front|back|middle|some|-?\d+(?:st|nd|rd|th))\s+)?(?:contents|text|value|data|paragraphs?|words?|characters?|attribute\s+runs?)\b|\bshut\s*down\b|\blog\s*out\b|\bkey\s*code\b|\bperform\s+action\b|\bdon.?t\s+save\b|\bdo\s+(?:shell\s+)?script\b|\b(?:run|load|store)\s+script\b|\bdo\s+javascript\b|\bexecute\b|\bopen\s+for\s+access\b|\bset\s+eof\b|\breplacing\b|\bsaving\s+no\b|\bwithout\s+saving\b|«";
@@ -1169,6 +1170,11 @@ enum RawTok {
     Word {
         text: String,
         quoted: bool,
+        /// True when the word contains an unescaped `$` or backtick
+        /// outside single quotes (variable/command expansion the
+        /// shell would perform). Single-quoted `$` is literal and
+        /// leaves this false (upstream `_expands` quote rule).
+        expands: bool,
         start: usize,
         end: usize,
     },
@@ -1191,16 +1197,43 @@ impl RawTok {
     }
 }
 
-fn raw_word(tok: &RawTok) -> Option<(&str, bool, usize, usize)> {
+fn raw_word(tok: &RawTok) -> Option<(&str, bool, usize, usize, bool)> {
     match tok {
         RawTok::Word {
             text,
             quoted,
+            expands,
             start,
             end,
-        } => Some((text, *quoted, *start, *end)),
+        } => Some((text, *quoted, *start, *end, *expands)),
         _ => None,
     }
+}
+
+/// Whether the `#` at `index` starts a shell comment (upstream
+/// `_is_shell_comment_start`, `approval/detection/ansi_c.py`): it
+/// must begin a word — previous char is whitespace or one of
+/// `;&|()<>` (or start of input) — with an even number of
+/// backslashes immediately before that previous char (an escaped
+/// separator makes the `#` part of the previous word).
+fn is_shell_comment_start(chars: &[char], index: usize) -> bool {
+    if index == 0 {
+        return chars[index] == '#';
+    }
+    let prev = chars[index - 1];
+    if !(prev.is_whitespace() || matches!(prev, ';' | '&' | '|' | '(' | ')' | '<' | '>')) {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    let mut j = index.wrapping_sub(2);
+    while j < chars.len() && chars[j] == '\\' {
+        backslashes += 1;
+        if j == 0 {
+            break;
+        }
+        j -= 1;
+    }
+    backslashes.is_multiple_of(2)
 }
 
 /// End (exclusive) of a balanced `$(...)` starting at `start`
@@ -1371,6 +1404,38 @@ fn split_raw_tokens(chars: &[char]) -> Vec<RawTok> {
             i += 1;
             continue;
         }
+        if c == '#' && is_shell_comment_start(chars, i) {
+            // Comment text runs to the newline (which then emits
+            // its own Sep): comment words are never verb/args, and
+            // an apostrophe in a comment cannot desync quoting.
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // A `&`/`|` immediately after an unquoted `<`/`>` belongs
+        // to the redirection (`2>&1`, `>&2`, `<&3`, `>|`), and a
+        // `&` before `>` starts `&>` — neither is a separator
+        // (upstream `_shell_command_segment` redirect_end rule).
+        let after_redirect_op = matches!(
+            toks.last(),
+            Some(RawTok::Op { ch: '<' | '>', start }) if *start + 1 == i
+        );
+        if c == '&' && (after_redirect_op || chars.get(i + 1) == Some(&'>')) {
+            toks.push(RawTok::Op { ch: '&', start: i });
+            i += 1;
+            continue;
+        }
+        if c == '|'
+            && matches!(
+                toks.last(),
+                Some(RawTok::Op { ch: '>', start }) if *start + 1 == i
+            )
+        {
+            toks.push(RawTok::Op { ch: '|', start: i });
+            i += 1;
+            continue;
+        }
         if c == '\n' || matches!(c, ';' | '|' | '&') {
             toks.push(RawTok::Sep { start: i });
             i += 1;
@@ -1388,6 +1453,7 @@ fn split_raw_tokens(chars: &[char]) -> Vec<RawTok> {
         let start = i;
         let mut text = String::new();
         let mut quoted = false;
+        let mut expands = false;
         let mut mode: Option<char> = None;
         while i < n {
             let c = chars[i];
@@ -1416,18 +1482,24 @@ fn split_raw_tokens(chars: &[char]) -> Vec<RawTok> {
                             i += 1;
                         }
                     } else if c == '$' && i + 1 < n && chars[i + 1] == '(' {
+                        expands = true;
                         let e = consume_dollar_paren(chars, i);
                         text.extend(&chars[i..e]);
                         i = e;
                     } else if c == '$' && i + 1 < n && chars[i + 1] == '{' {
+                        expands = true;
                         let e = consume_brace(chars, i);
                         text.extend(&chars[i..e]);
                         i = e;
                     } else if c == '`' {
+                        expands = true;
                         let e = consume_backtick(chars, i);
                         text.extend(&chars[i..e]);
                         i = e;
                     } else {
+                        if c == '$' {
+                            expands = true;
+                        }
                         text.push(c);
                         i += 1;
                     }
@@ -1453,18 +1525,26 @@ fn split_raw_tokens(chars: &[char]) -> Vec<RawTok> {
                         }
                     } else if c == '$' && i + 1 < n && chars[i + 1] == '\'' {
                         let (decoded, e) = decode_ansi_c(chars, i);
+                        // Fail closed on a decoded `$`/backtick: the
+                        // dequoted text is what later checks read.
+                        if decoded.contains('$') || decoded.contains('`') {
+                            expands = true;
+                        }
                         text.push_str(&decoded);
                         quoted = true;
                         i = e;
                     } else if c == '$' && i + 1 < n && chars[i + 1] == '(' {
+                        expands = true;
                         let e = consume_dollar_paren(chars, i);
                         text.extend(&chars[i..e]);
                         i = e;
                     } else if c == '$' && i + 1 < n && chars[i + 1] == '{' {
+                        expands = true;
                         let e = consume_brace(chars, i);
                         text.extend(&chars[i..e]);
                         i = e;
                     } else if c == '`' {
+                        expands = true;
                         let e = consume_backtick(chars, i);
                         text.extend(&chars[i..e]);
                         i = e;
@@ -1474,6 +1554,9 @@ fn split_raw_tokens(chars: &[char]) -> Vec<RawTok> {
                     ) {
                         break;
                     } else {
+                        if c == '$' {
+                            expands = true;
+                        }
                         text.push(c);
                         i += 1;
                     }
@@ -1483,6 +1566,7 @@ fn split_raw_tokens(chars: &[char]) -> Vec<RawTok> {
         toks.push(RawTok::Word {
             text,
             quoted,
+            expands,
             start,
             end: i,
         });
@@ -1685,7 +1769,7 @@ fn osascript_heredoc_body(
 fn osascript_skip_wrappers(seg: &[RawTok], mut idx: usize) -> usize {
     fn seg_has_split_string(seg: &[RawTok], from: usize) -> bool {
         seg[from..].iter().any(|t| match raw_word(t) {
-            Some((text, _, _, _)) => {
+            Some((text, _, _, _, _)) => {
                 text == "-S"
                     || (text.starts_with("-S") && text.len() > 2)
                     || text == "--split-string"
@@ -1698,7 +1782,7 @@ fn osascript_skip_wrappers(seg: &[RawTok], mut idx: usize) -> usize {
         while matches!(seg.get(idx), Some(RawTok::Op { .. })) {
             idx += 1;
         }
-        let Some((text, _, _, _)) = seg.get(idx).and_then(raw_word) else {
+        let Some((text, _, _, _, _)) = seg.get(idx).and_then(raw_word) else {
             return idx;
         };
         if text == "!" || is_assignment(text) {
@@ -1717,7 +1801,7 @@ fn osascript_skip_wrappers(seg: &[RawTok], mut idx: usize) -> usize {
         }
         idx += 1;
         let mut lookup_only = false;
-        while let Some((flag, _, _, _)) = seg.get(idx).and_then(raw_word) {
+        while let Some((flag, _, _, _, _)) = seg.get(idx).and_then(raw_word) {
             if flag == "--" {
                 idx += 1;
                 break;
@@ -1748,7 +1832,7 @@ fn osascript_skip_wrappers(seg: &[RawTok], mut idx: usize) -> usize {
 
 fn osascript_seg_mentions(seg: &[RawTok]) -> bool {
     seg.iter().any(|t| match raw_word(t) {
-        Some((text, _, _, _)) => osascript_mention_in_text(text),
+        Some((text, _, _, _, _)) => osascript_mention_in_text(text),
         None => false,
     })
 }
@@ -1761,13 +1845,13 @@ fn osascript_seg_is_carrier(seg: &[RawTok], verb: &str) -> bool {
         return seg.iter().any(|t| {
             matches!(
                 raw_word(t),
-                Some(("-exec" | "-execdir" | "-ok" | "-okdir", _, _, _))
+                Some(("-exec" | "-execdir" | "-ok" | "-okdir", _, _, _, _))
             )
         });
     }
     if verb == "env" {
         return seg.iter().any(|t| match raw_word(t) {
-            Some((text, _, _, _)) => {
+            Some((text, _, _, _, _)) => {
                 text == "-S"
                     || (text.starts_with("-S") && text.len() > 2)
                     || text == "--split-string"
@@ -1775,6 +1859,36 @@ fn osascript_seg_is_carrier(seg: &[RawTok], verb: &str) -> bool {
             }
             None => false,
         });
+    }
+    false
+}
+
+/// Whether raw word text contains a command substitution
+/// (`$(...)` or backtick) outside single quotes. Used for redirect
+/// targets alongside the tokenizer's `expands` flag: a
+/// single-quoted `$(...)` target is a literal filename, an
+/// unquoted/double-quoted one runs a command.
+fn raw_subst_outside_single_quotes(raw: &str) -> bool {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut in_single = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' => in_single = true,
+            '\\' => i += 1, // skip the escaped char below
+            '`' => return true,
+            '$' if chars.get(i + 1) == Some(&'(') => return true,
+            _ => {}
+        }
+        i += 1;
     }
     false
 }
@@ -1802,14 +1916,28 @@ fn osascript_analyze_invocation(
                 while matches!(seg.get(j), Some(RawTok::Op { ch: '>', .. })) {
                     j += 1;
                 }
-                if let Some((_, _, ws, we)) = seg.get(j).and_then(raw_word) {
+                // `>&fd` / `>|`: an adjacent `&`/`|` op plus its
+                // fd word (`2>&1`, `>&2`) belongs to this redirect,
+                // not to argv — consume them so a following `-e`
+                // stays part of this invocation.
+                let target = if matches!(seg.get(j), Some(RawTok::Op { ch: '&' | '|', .. })) {
+                    seg.get(j + 1).and_then(raw_word).map(|w| (w, j + 2))
+                } else {
+                    seg.get(j).and_then(raw_word).map(|w| (w, j + 1))
+                };
+                if let Some(((target_text, _, ws, we, target_expands), next_j)) = target {
                     // A target that runs a command stays unreviewable;
                     // a plain target (even `$HOME/...`) does not.
+                    // Single-quoted `$(...)` is literal and stays
+                    // reviewable.
                     let raw: String = chars[ws..we].iter().collect();
-                    if raw.contains("$(") || raw.contains('`') {
+                    let runs_command = raw_subst_outside_single_quotes(&raw)
+                        || (target_expands
+                            && (target_text.contains("$(") || target_text.contains('`')));
+                    if runs_command {
                         opaque = true;
                     }
-                    j += 1;
+                    j = next_j;
                 }
                 i = j;
             }
@@ -1823,7 +1951,10 @@ fn osascript_analyze_invocation(
                 }
                 if count >= 3 {
                     // Here-string: the next word is program text.
-                    if let Some((text, _, _, _)) = seg.get(j).and_then(raw_word) {
+                    if let Some((text, _, _, _, word_expands)) = seg.get(j).and_then(raw_word) {
+                        if word_expands {
+                            expands = true;
+                        }
                         pieces.push(text.to_owned());
                         i = j + 1;
                     } else {
@@ -1835,17 +1966,20 @@ fn osascript_analyze_invocation(
                     }
                     // Delimiter word(s): `<<DELIM`, `<<-DELIM`,
                     // `<<- DELIM`, quoted forms (dequoted here).
-                    let parsed = seg.get(j).and_then(raw_word).and_then(|(text, q, _, _)| {
-                        if text == "-" {
-                            seg.get(j + 1)
-                                .and_then(raw_word)
-                                .map(|(d, dq, _, _)| (d.to_owned(), dq, true, j + 2))
-                        } else if let Some(rest) = text.strip_prefix('-') {
-                            Some((rest.to_owned(), q, true, j + 1))
-                        } else {
-                            Some((text.to_owned(), q, false, j + 1))
-                        }
-                    });
+                    let parsed = seg
+                        .get(j)
+                        .and_then(raw_word)
+                        .and_then(|(text, q, _, _, _)| {
+                            if text == "-" {
+                                seg.get(j + 1)
+                                    .and_then(raw_word)
+                                    .map(|(d, dq, _, _, _)| (d.to_owned(), dq, true, j + 2))
+                            } else if let Some(rest) = text.strip_prefix('-') {
+                                Some((rest.to_owned(), q, true, j + 1))
+                            } else {
+                                Some((text.to_owned(), q, false, j + 1))
+                            }
+                        });
                     match parsed {
                         Some((delim, delim_quoted, strip_tabs, next_i)) if !delim.is_empty() => {
                             if heredoc.is_none() {
@@ -1866,7 +2000,11 @@ fn osascript_analyze_invocation(
             RawTok::Op { .. } => {
                 i += 1;
             }
-            RawTok::Word { text, .. } => {
+            RawTok::Word {
+                text,
+                expands: word_expands,
+                ..
+            } => {
                 let t = text.as_str();
                 // fd prefix (`2>`): the digit word belongs to the
                 // redirect handled next iteration.
@@ -1877,12 +2015,12 @@ fn osascript_analyze_invocation(
                     i += 1;
                     continue;
                 }
-                if t.contains('$') || t.contains('`') {
+                if *word_expands {
                     expands = true;
                 }
                 if t == "-e" {
-                    if let Some((next, _, _, _)) = seg.get(i + 1).and_then(raw_word) {
-                        if next.contains('$') || next.contains('`') {
+                    if let Some((next, _, _, _, next_expands)) = seg.get(i + 1).and_then(raw_word) {
+                        if next_expands {
                             expands = true;
                         }
                         pieces.push(next.to_owned());
@@ -1897,7 +2035,7 @@ fn osascript_analyze_invocation(
                     let val = seg
                         .get(i + 1)
                         .and_then(raw_word)
-                        .map(|(v, _, _, _)| v.to_owned())
+                        .map(|(v, _, _, _, _)| v.to_owned())
                         .unwrap_or_default();
                     if t == "-l" && !val.is_empty() && val.to_lowercase() != "applescript" {
                         jxa = true;
@@ -1966,7 +2104,7 @@ fn classify_osascript_reasons(command: &str) -> Vec<&'static str> {
         .collect();
     if !osascript_mention_in_text(&stripped)
         && !toks.iter().any(|t| match raw_word(t) {
-            Some((text, _, _, _)) => osascript_mention_in_text(text),
+            Some((text, _, _, _, _)) => osascript_mention_in_text(text),
             None => false,
         })
     {
@@ -1998,7 +2136,7 @@ fn classify_osascript_reasons(command: &str) -> Vec<&'static str> {
             continue; // heredoc body lines are data, not commands
         }
         let idx = osascript_skip_wrappers(seg, 0);
-        let Some((verb_text, _, _, _)) = seg.get(idx).and_then(raw_word) else {
+        let Some((verb_text, _, _, _, _)) = seg.get(idx).and_then(raw_word) else {
             continue;
         };
         let verb = basename_any(verb_text);
@@ -2588,6 +2726,97 @@ mod tests {
         assert!(
             classify_command("osascript -e 'get name of me' 2>/dev/null").risk != RiskClass::Safe
         );
+    }
+
+    #[test]
+    fn osascript_quote_redirect_and_comment_edges() {
+        let no_osa = |command: &str| {
+            let a = classify_command(command);
+            !a.reasons
+                .iter()
+                .any(|r| r == OSASCRIPT_RISKY_REASON || r == OSASCRIPT_OPAQUE_REASON)
+        };
+        let has_risky = |command: &str| {
+            classify_command(command)
+                .reasons
+                .iter()
+                .any(|r| r == OSASCRIPT_RISKY_REASON)
+        };
+        let has_opaque = |command: &str| {
+            classify_command(command)
+                .reasons
+                .iter()
+                .any(|r| r == OSASCRIPT_OPAQUE_REASON)
+        };
+        // (a) Single-quoted `$` is literal: read-only stays
+        // unflagged, and a risky literal is still risky-checked
+        // (not merely opaque).
+        assert!(no_osa(
+            "osascript -e 'tell app \"Finder\" to get name of $HOME'"
+        ));
+        assert!(has_risky(
+            "osascript -e 'tell app \"Keynote\" to quit $HOME'"
+        ));
+        // Double-quoted `$` expands: opaque (already pinned for
+        // "$SCRIPT"; the `$(...)` shape pins nested subst too).
+        assert!(has_opaque("osascript -e \"$(get name of me)\""));
+        assert!(no_osa("osascript -e '$(get name of me)'"));
+        assert!(no_osa("echo $(osascript -e 'get name of me')"));
+        // Escaped `\$` in double quotes is literal.
+        assert!(no_osa("osascript -e \"get name of \\$HOME\""));
+        // (b) Redirect `&`/`|` are not segment separators:
+        // a `-e` after `2>&1` is still in this invocation.
+        assert!(has_risky(
+            "osascript -e 'get name of me' 2>&1 -e 'tell app \"Keynote\" to quit'"
+        ));
+        assert!(has_risky(
+            "osascript 2>&1 -e 'tell app \"Keynote\" to quit'"
+        ));
+        assert!(has_risky("osascript -e 'tell app \"Keynote\" to quit' >&2"));
+        assert!(has_risky(
+            "osascript -e 'get name of me' &> /dev/null -e 'tell app \"Keynote\" to quit'"
+        ));
+        assert!(has_risky(
+            "osascript -e 'get name of me' >| /dev/null -e 'tell app \"Keynote\" to quit'"
+        ));
+        // Trailing `2>&1` on a read-only program: no osascript flag.
+        assert!(no_osa("osascript -e 'get name of me' 2>&1"));
+        // A real `&` still separates segments.
+        assert!(has_risky(
+            "osascript -e 'get name of me' & osascript -e 'tell app \"Keynote\" to quit'"
+        ));
+        // (c) Redirect target substitution: command-running
+        // target is opaque; single-quoted literal is not.
+        assert!(has_opaque(
+            "osascript -e 'get name of me' > $(touch /tmp/x)"
+        ));
+        assert!(no_osa("osascript -e 'get name of me' > '$(touch /tmp/x)'"));
+        // (d) Comments: comment text is not code (apostrophe in a
+        // comment cannot desync the next segment), and `#` inside
+        // a word is literal.
+        assert!(no_osa(
+            "# osascript -e 'tell app \"Keynote\" to quit'\necho hi"
+        ));
+        assert!(has_risky(
+            "echo hi # don't run this\nosascript -e 'tell app \"Keynote\" to quit'"
+        ));
+        assert!(no_osa("echo a#b"));
+        assert!(has_risky(
+            "echo a#b; osascript -e 'tell app \"Keynote\" to quit'"
+        ));
+        // Comment-start parity with upstream
+        // `_is_shell_comment_start` (escaped separator -> literal).
+        let at = |s: &str, sub: &str| {
+            let chars: Vec<char> = s.chars().collect();
+            let idx = s.find(sub).expect("needle");
+            is_shell_comment_start(&chars, idx)
+        };
+        assert!(at("# hi", "#"));
+        assert!(at("echo hi # hi", "#"));
+        assert!(at("echo hi;#hi", "#"));
+        assert!(!at("echo a#b", "#"));
+        assert!(!at("echo \\ #not-a-comment", "#"));
+        assert!(at("echo \\\\ #comment", "#"));
     }
 
     #[tokio::test]

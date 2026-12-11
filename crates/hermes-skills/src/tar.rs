@@ -181,6 +181,46 @@ pub fn build_archive(entries: &[TarEntrySpec]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Gzip header MTIME for deterministic snapshots: identical tar
+/// bytes compress to identical gzip bytes (upstream Python writes
+/// wall-clock mtimes; determinism here is a deliberate, harmless
+/// deviation — readers ignore MTIME).
+pub const GZIP_MTIME_EPOCH: u32 = 0;
+/// First two bytes of every gzip stream (RFC 1952 ID1/ID2).
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Gzip-wrap `data` as a single-member gzip stream (flate2 default
+/// compression = level 6, matching Python `compresslevel=6`).
+pub fn gzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(GZIP_MTIME_EPOCH)
+        .write(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(data)
+        .map_err(|e| format!("gzip compression failed: {e}"))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("gzip compression failed: {e}"))
+}
+
+/// Return the plain tar bytes for `data`: gunzipped when the gzip
+/// magic is present, passed through otherwise (legacy plain
+/// `.tar`). Corrupt gzip is an error naming the corruption — never
+/// a silent fallback to plain parsing.
+pub fn maybe_gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if data.len() < GZIP_MAGIC.len() || data[..2] != GZIP_MAGIC {
+        return Ok(data.to_vec());
+    }
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| format!("gzip snapshot corrupt: {e}"))?;
+    Ok(out)
+}
+
 /// Walk `root` (sorted, relative `/` names) into an archive.
 /// `skip` receives each relative path; skipped dirs are not
 /// descended. Symlinks are skipped (documented divergence: a
@@ -564,5 +604,23 @@ mod tests {
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].name, "p".repeat(130));
         assert_eq!(members[0].data, b"abc");
+    }
+
+    #[test]
+    fn gzip_round_trip_determinism_and_plain_passthrough() {
+        let plain = build_archive(&[spec("a.txt", b"hello gzip world")]).expect("build");
+        let gz1 = gzip_bytes(&plain).expect("gzip 1");
+        let gz2 = gzip_bytes(&plain).expect("gzip 2");
+        assert_eq!(gz1[..2], GZIP_MAGIC);
+        assert_eq!(gz1, gz2, "mtime=0 must be deterministic");
+        assert_eq!(maybe_gunzip(&gz1).expect("gunzip"), plain);
+        // Legacy plain tar passes through untouched.
+        assert_eq!(maybe_gunzip(&plain).expect("passthrough"), plain);
+        // Truncated gzip refuses, never falls back to plain.
+        let truncated = &gz1[..gz1.len() / 2];
+        let err = maybe_gunzip(truncated).expect_err("truncated gzip must refuse");
+        assert!(err.contains("gzip snapshot corrupt"), "{err}");
+        // Empty input passes through (empty snapshot edge).
+        assert_eq!(maybe_gunzip(&[]).expect("empty"), Vec::<u8>::new());
     }
 }

@@ -29,6 +29,7 @@ pub mod blueprint;
 pub mod blueprint_catalog;
 pub mod delegate;
 pub mod error;
+pub mod prompt_scan;
 pub mod schedule;
 pub mod scheduler;
 pub mod store;
@@ -41,6 +42,10 @@ pub use blueprint::{
 };
 pub use delegate::{DelegateRequest, DelegateResult, DelegateRunner, TurnFn};
 pub use error::{CronError, CronResult};
+pub use prompt_scan::{
+    scan_assembled_cron_prompt, scan_cron_prompt, scan_cron_skill_assembled,
+    strip_invisible_unicode,
+};
 pub use schedule::{Schedule, parse_duration_minutes, parse_schedule_str};
 pub use scheduler::{DueJob, Scheduler, TickOutcome};
 pub use store::{

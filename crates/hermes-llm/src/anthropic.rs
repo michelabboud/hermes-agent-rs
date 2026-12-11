@@ -63,6 +63,59 @@ use crate::types::{
 /// this exact pair: `x-api-key` + `anthropic-version: 2023-06-01`).
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Python `_LEGACY_MANUAL_THINKING_CLAUDE_SUBSTRINGS`
+/// (`agent/anthropic_adapter.py`), verbatim: Claude families on the
+/// budget-based manual-thinking path. These still accept sampling
+/// parameters (see [`anthropic_forbids_sampling_params`]).
+const ANTHROPIC_LEGACY_MANUAL_THINKING_SUBSTRINGS: [&str; 15] = [
+    "claude-3",
+    "claude-opus-4-0",
+    "claude-opus-4.0",
+    "claude-opus-4-1",
+    "claude-opus-4.1",
+    "claude-sonnet-4-0",
+    "claude-sonnet-4.0",
+    "claude-opus-4-2025",
+    "claude-sonnet-4-2025",
+    "claude-opus-4-5",
+    "claude-opus-4.5",
+    "claude-sonnet-4-5",
+    "claude-sonnet-4.5",
+    "claude-haiku-4-5",
+    "claude-haiku-4.5",
+];
+
+/// Python `_NO_XHIGH_CLAUDE_SUBSTRINGS` (`agent/anthropic_adapter.py`),
+/// verbatim: adaptive Claude families that reject the `xhigh` effort
+/// and still accept sampling parameters.
+const ANTHROPIC_NO_XHIGH_SUBSTRINGS: [&str; 4] = [
+    "claude-opus-4-6",
+    "claude-opus-4.6",
+    "claude-sonnet-4-6",
+    "claude-sonnet-4.6",
+];
+
+/// Python `_forbids_sampling_params` (`agent/anthropic_adapter.py`):
+/// true for Claude models that 400 on any non-default
+/// `temperature`/`top_p`/`top_k` (Opus 4.7 and later; unknown Claude
+/// defaults to forbidding). The 4.6 family and the legacy
+/// manual-thinking families still accept sampling parameters, as do
+/// non-Claude Anthropic-compatible models (MiniMax, Qwen, ...).
+/// Callers omit the fields entirely — the API rejects anything
+/// non-null. Matching is case-insensitive substring matching on the
+/// (already normalized) model name.
+fn anthropic_forbids_sampling_params(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    if !lower.contains("claude") {
+        return false;
+    }
+    let accepts_sampling = ANTHROPIC_NO_XHIGH_SUBSTRINGS
+        .iter()
+        .chain(ANTHROPIC_LEGACY_MANUAL_THINKING_SUBSTRINGS.iter())
+        .any(|family| lower.contains(family));
+    !accepts_sampling
+}
+
 const EMPTY_TEXT_PLACEHOLDER: &str = "(empty)";
 const EMPTY_USER_PLACEHOLDER: &str = "(empty message)";
 const EMPTY_SCHEMA_TYPE: &str = "object";
@@ -184,12 +237,13 @@ impl AnthropicTransport {
     fn build_body(&self, req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
         let model = normalize_model_name(&self.resolve_model(req)?);
         // Per-request cap wins over config, then the per-model
-        // table. `temperature` is deliberately NOT emitted on this
-        // wire: upstream forbids non-default sampling temperature
-        // on Opus 4.7+ / unknown Claude models
-        // (`agent/anthropic_adapter.py` `_forbids_sampling_params`)
-        // and this port has no equivalent predicate, so the
-        // provider default applies (honest omission, not a fake 0).
+        // table. `temperature` is emitted only when the model
+        // accepts sampling parameters (upstream
+        // `_forbids_sampling_params`: Opus 4.7+ and unknown Claude
+        // models 400 on it, so the field is omitted entirely there
+        // and the provider default applies — honest omission, not
+        // a fake 0; judge callers' explicit 0.0 therefore flows on
+        // 4.6/legacy/non-Claude models).
         let max_tokens = req
             .max_tokens
             .filter(|n| *n > 0)
@@ -210,6 +264,11 @@ impl AnthropicTransport {
         }
         if stream {
             body["stream"] = json!(true);
+        }
+        if let Some(temperature) = req.temperature
+            && !anthropic_forbids_sampling_params(&model)
+        {
+            body["temperature"] = json!(temperature);
         }
         match req.reasoning_effort.as_deref() {
             Some("none") => {
@@ -1738,14 +1797,61 @@ mod tests {
         let req = base.with_max_tokens(Some(0));
         let body = capped.build_body(&req, false).unwrap();
         assert_eq!(body["max_tokens"], 999);
-        // Temperature is never emitted on this wire (see build_body).
+        // Legacy-manual-thinking family (sonnet-4-5) accepts
+        // sampling params: an explicit temperature flows (the
+        // fuller predicate matrix is pinned in
+        // `build_body_temperature_predicate_matrix`).
         let req = NormalizedRequest::new(
             "claude-sonnet-4-5",
             vec![json!({"role": "user", "content": "hi"})],
         )
         .with_temperature(Some(0.0));
         let body = transport().build_body(&req, false).unwrap();
-        assert!(body.get("temperature").is_none(), "{body}");
+        assert_eq!(body["temperature"], json!(0.0), "{body}");
+    }
+
+    #[test]
+    fn build_body_temperature_predicate_matrix() {
+        let t = transport();
+        let at = |model: &str, temperature: Option<f32>| {
+            let req = NormalizedRequest::new(model, vec![json!({"role": "user", "content": "hi"})])
+                .with_temperature(temperature);
+            t.build_body(&req, false).unwrap()
+        };
+        // Forbidden (omitted): Opus 4.7+, future Claude, dotted id.
+        for model in [
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-future-x",
+            "anthropic/claude-opus-4.7",
+            "claude-sonnet-5",
+        ] {
+            let body = at(model, Some(0.0));
+            assert!(body.get("temperature").is_none(), "{model}: {body}");
+        }
+        // Allowed (emitted verbatim): 4.6 family, legacy list,
+        // non-Claude Anthropic-compatible models.
+        for model in [
+            "claude-opus-4-6",
+            "claude-sonnet-4.6",
+            "claude-sonnet-4-5",
+            "claude-3-5-sonnet",
+            "claude-haiku-4-5",
+            "claude-opus-4-20250101",
+            "minimax-m2",
+            "qwen3-32b",
+        ] {
+            let body = at(model, Some(0.0));
+            assert_eq!(body["temperature"], json!(0.0), "{model}: {body}");
+        }
+        // Unset stays absent on both branches (byte-identical).
+        assert!(at("claude-opus-4-6", None).get("temperature").is_none());
+        assert!(at("claude-opus-4-7", None).get("temperature").is_none());
+        // Predicate unit pins (case-insensitive substring match).
+        assert!(anthropic_forbids_sampling_params("CLAUDE-OPUS-4-7"));
+        assert!(!anthropic_forbids_sampling_params("claude-opus-4-6"));
+        assert!(!anthropic_forbids_sampling_params("claude-sonnet-4.5"));
+        assert!(!anthropic_forbids_sampling_params("minimax-m2"));
     }
 
     #[test]

@@ -41,8 +41,9 @@ use std::sync::Arc;
 
 pub use audit::{AuditEntry, append_audit, audit_path, capture_hashes, list_audit};
 pub use backup::{
-    DEFAULT_BACKUP_KEEP, RollbackOutcome, SnapshotInfo, backups_root, list_snapshots,
-    restore_single_skill, rollback_snapshot, snapshot_id, snapshot_skills,
+    DEFAULT_BACKUP_KEEP, LEGACY_SNAPSHOT_ARCHIVE_NAME, RollbackOutcome, SNAPSHOT_ARCHIVE_NAME,
+    SnapshotInfo, backups_root, list_snapshots, restore_single_skill, rollback_snapshot,
+    snapshot_id, snapshot_skills,
 };
 pub use bundles::{Bundle, BundleLoad, load_bundle_file, load_bundles, resolve_bundle};
 pub use curator::{

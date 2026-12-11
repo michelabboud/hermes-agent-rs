@@ -18,6 +18,22 @@
 //! verbatim and never runs an agent turn — so tick-fired jobs do
 //! not consume `skills` until an agent-running scheduler host
 //! exists; manual runs are the consuming path in this build.
+//!
+//! Blocker (recorded, wave 8 research): the daemon must NOT spawn
+//! this ticker as-is — delivery-only ticking would send prompt text
+//! to platforms verbatim and settle local jobs `delivered` while
+//! discarding agent output (fake success). Wiring real agent turns
+//! needs, first: a turn factory reachable from the daemon (today
+//! `make_transport`/`build_chat_context` are private to the
+//! `hermes-cli` binary, and opening `state.db` there must respect
+//! the Python-live diversion), an extracted approval gate so the
+//! daemon never registers an ungated terminal tool (unattended runs
+//! use a deny prompt, fail-closed), a production `DeliveryPort`,
+//! and per-tick short-lived store scopes (a long-lived `Scheduler`
+//! holds the `cron.db` writer lock for its whole life, unlike the
+//! dashboard's per-request opens). Until those land, scheduled
+//! jobs do not fire from the daemon and the dashboard says so
+//! (`scheduler_active: false`, honest 501 on manual trigger).
 
 use std::sync::Arc;
 use std::time::Duration;

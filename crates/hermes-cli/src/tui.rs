@@ -1410,7 +1410,56 @@ pub struct App {
     /// (delivered/failed) when that turn finishes, then cleared.
     /// `None` outside a cron-started turn.
     pending_cron_run: Option<PendingCronRun>,
+    /// `/wake` listener sender (set by `run_loop`; `None` in unit
+    /// tests that never arm the listener). Transcripts arrive as
+    /// [`WakeEvent::Transcript`] and inject as user turns.
+    wake_tx: Option<mpsc::Sender<WakeEvent>>,
+    /// Whether the `/wake` listener task is armed.
+    wake_armed: bool,
+    /// Listener task handle while armed (`/wake off` aborts it).
+    wake_handle: Option<tokio::task::AbortHandle>,
+    /// Cooperative cancel flag for the blocking listener loop.
+    wake_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Cached banner logo lines keyed by `(width, skin_name)`;
+    /// the logo is rebuilt on every frame otherwise (see the
+    /// typed-line perf note at the composer insert site).
+    logo_cache: RefCell<Option<(usize, String, Vec<Line<'static>>)>>,
 }
+
+/// Events from the `/wake` listener task into the run loop.
+/// Variants are constructed by the feature-`wake` listener and by
+/// unit tests feeding the seam channel in feature-off builds.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) enum WakeEvent {
+    /// A transcribed utterance (also the test seam: unit tests feed
+    /// this channel directly with a fake wake source).
+    Transcript(String),
+    /// A one-line status/failure notice for the transcript.
+    Notice(String),
+}
+
+/// Default wake phrase when the operator has not configured one
+/// (upstream `wake_word.phrase` default, `config_defaults.py`).
+const WAKE_PHRASE_DEFAULT: &str = "hey hermes";
+/// Default sherpa sensitivity in [0, 1] (upstream default 0.6).
+#[cfg(feature = "wake")]
+const WAKE_SENSITIVITY_DEFAULT: f64 = 0.6;
+/// Sherpa KWS model directory under `<profile>/cache/wakewords/`
+/// (upstream `_SherpaKwsEngine` model name). The model is
+/// operator-placed in this build; auto-download is a marked TODO
+/// below, never a silent fetch.
+const WAKE_SHERPA_MODEL_DIR_NAME: &str = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
+/// Whisper GGML model path relative to the profile home. Missing
+/// file surfaces as an honest notice per utterance, never a fake
+/// transcript.
+#[cfg(feature = "wake")]
+const WAKE_WHISPER_MODEL_RELPATH: &str = "cache/whisper/ggml-base.bin";
+/// Listener poll pause between pipeline steps (the capture source
+/// already paces frames; this only prevents a busy spin when it
+/// returns empty frames).
+#[cfg(feature = "wake")]
+const WAKE_POLL_PAUSE_MS: u64 = 5;
 
 /// One in-flight manual cron run started by `/cron run`: the store
 /// claim the runner settles at turn completion.
@@ -1646,6 +1695,11 @@ impl App {
             pending_approval: None,
             yolo: false,
             pending_cron_run: None,
+            wake_tx: None,
+            wake_armed: false,
+            wake_handle: None,
+            wake_cancel: None,
+            logo_cache: RefCell::new(None),
         }
     }
 
@@ -3135,6 +3189,21 @@ impl App {
                 Action::None
             }
             KeyCode::Char(ch) if !ch.is_control() => {
+                // Typed-line perf (measured 2026-12, debug build,
+                // `typed_line_insert_and_render_cost_harness`):
+                // 200 inserts here cost ~0 ms while one
+                // `transcript_lines` rebuild costs ~6 ms at 2k
+                // stored lines (~40 ms at 10k), and the run loop
+                // redraws after every key event. The draft insert
+                // (memmove of the tail only) is innocent; the
+                // whole-transcript rebuild per draw is the cost,
+                // growing linearly with session length.
+                // TODO(perf-wrap-cache): incremental wrap cache.
+                // A naive per-line cache is incorrect today because
+                // `transcript_lines` carries mode/fence/user_seen
+                // state across stored lines; the cache must key on
+                // segment starts (or tractable state) and
+                // invalidate on width/skin change.
                 self.input.insert(self.cursor, ch);
                 self.cursor += ch.len_utf8();
                 Action::None
@@ -3840,6 +3909,21 @@ fn user_styled(text: &str, palette: &SkinPalette) -> StyledChars {
 
 /// Python logo block above the panel: at 95+ columns, with a
 /// blank row after (`banner.py` prints it at `columns >= 95`).
+/// Banner logo lines, cached per `(width, skin)` in `App`
+/// (`render` takes `&App`, hence the `RefCell`): the logo is a
+/// pure function of width+palette but was rebuilt on every frame.
+fn logo_lines_cached(app: &App, width: usize) -> Vec<Line<'static>> {
+    if let Some((cached_width, cached_skin, lines)) = &*app.logo_cache.borrow()
+        && *cached_width == width
+        && *cached_skin == app.skin_name
+    {
+        return lines.clone();
+    }
+    let lines = logo_lines(width, &app.skin);
+    *app.logo_cache.borrow_mut() = Some((width, app.skin_name.clone(), lines.clone()));
+    lines
+}
+
 fn logo_lines(width: usize, palette: &SkinPalette) -> Vec<Line<'static>> {
     if width < 95 {
         return Vec::new();
@@ -4374,7 +4458,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut user_seen = 0usize;
     for stored in app.transcript() {
         if stored == BANNER_LINE {
-            lines.extend(logo_lines(width, palette));
+            lines.extend(logo_lines_cached(app, width));
             lines.extend(panel_lines(app, width));
             mode = Mode::System;
             fence = None;
@@ -8032,6 +8116,17 @@ fn cron_run(app: &mut App, ctx: &ChatContext, rest: &str) -> SlashOutcome {
             return SlashOutcome::Handled;
         }
     };
+    // Tiered prompt scan BEFORE claiming (CLI
+    // `execute_manual_cron_run` parity): skill-bearing jobs get
+    // the loose assembled scan on the sanitized text; skill-less
+    // jobs get the strict scan. A block claims nothing.
+    let prompt = match hermes_cron::scan_assembled_cron_prompt(&prompt, !job.skills.is_empty()) {
+        Ok(scanned) => scanned,
+        Err(e) => {
+            app.push_system(&[format!("Cannot run job {short}: {e} Nothing was changed.")]);
+            return SlashOutcome::Handled;
+        }
+    };
     let now = jiff::ZonedDateTime::now();
     let claim = match store.claim_manual(&id, "tui:cron-run", &now, TUI_CRON_RUN_CLAIM_TTL_SECONDS)
     {
@@ -8610,13 +8705,134 @@ fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
     }
 }
 
+/// Multiword `--flag` values for `/kanban` verbs: a known flag
+/// (`--title`/`--body`/`--result`/`--assignee`/`--reason`/
+/// `--priority`) collects following tokens until the next flag;
+/// `--priority` must collect exactly one integer token. Unknown
+/// flags or stray tokens return `None` (caller shows usage).
+fn kanban_flag_values(tokens: &[&str]) -> Option<std::collections::HashMap<String, Vec<String>>> {
+    const FLAGS: [&str; 6] = [
+        "--title",
+        "--body",
+        "--result",
+        "--assignee",
+        "--reason",
+        "--priority",
+    ];
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut current: Option<String> = None;
+    for &token in tokens {
+        if FLAGS.contains(&token) {
+            current = Some(token.to_owned());
+            out.entry(token.to_owned()).or_default();
+        } else if token.starts_with("--") {
+            return None;
+        } else {
+            let flag = current.as_ref()?;
+            out.get_mut(flag)
+                .expect("flag entry inserted when flag seen")
+                .push(token.to_owned());
+        }
+    }
+    if let Some(priority) = out.get("--priority")
+        && (priority.len() != 1 || priority[0].parse::<i64>().is_err())
+    {
+        return None;
+    }
+    Some(out)
+}
+
+fn kanban_flag_text(
+    flags: &std::collections::HashMap<String, Vec<String>>,
+    flag: &str,
+) -> Option<String> {
+    flags
+        .get(flag)
+        .map(|values| values.join(" "))
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse a decompose children file: a JSON array of
+/// `{title, body?, assignee?, parents?[]}` objects (indices into
+/// the same array certify graph validity in the kernel).
+fn kanban_decompose_children(text: &str) -> Result<Vec<hermes_kanban::DecomposedChild>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid JSON ({e})"))?;
+    let Some(items) = value.as_array() else {
+        return Err("top level must be a JSON array of child objects".to_owned());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!("child[{idx}] is not an object"));
+        };
+        let title = obj
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("child[{idx}].title is required"))?;
+        let body = obj
+            .get("body")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("child[{idx}].body must be a string"))
+                    .map(Some)
+            })
+            .transpose()?
+            .flatten();
+        let assignee = obj
+            .get("assignee")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("child[{idx}].assignee must be a string"))
+                    .map(Some)
+            })
+            .transpose()?
+            .flatten();
+        let mut parents = Vec::new();
+        if let Some(raw) = obj.get("parents").filter(|v| !v.is_null()) {
+            let Some(list) = raw.as_array() else {
+                return Err(format!("child[{idx}].parents must be an array"));
+            };
+            for p in list {
+                let Some(n) = p.as_u64() else {
+                    return Err(format!(
+                        "child[{idx}].parents entries must be non-negative integers"
+                    ));
+                };
+                parents.push(
+                    usize::try_from(n)
+                        .map_err(|_| format!("child[{idx}].parents entry {n} is out of range"))?,
+                );
+            }
+        }
+        out.push(hermes_kanban::DecomposedChild {
+            title: title.to_owned(),
+            body,
+            assignee,
+            parents,
+        });
+    }
+    Ok(out)
+}
+
 /// `/kanban` mutation lines for the kernel-backed verbs
-/// (claim/complete/block/unblock/promote/link/reclaim): each
+/// (claim/complete/block/unblock/promote/link/unlink/reclaim/
+/// comment/assign/edit/archive/delete/specify/decompose): each
 /// is one `KanbanDb` kernel call on the profile board (the
 /// create verb bootstraps like `/kanban create` does). Errors
 /// surface the kernel's typed message; nothing here fakes a
 /// transition the kernel refused.
-fn kanban_mutate_lines(profile_home: &std::path::Path, verb: &str, rest: &str) -> Vec<String> {
+fn kanban_mutate_lines(
+    profile_home: &std::path::Path,
+    author: &str,
+    verb: &str,
+    rest: &str,
+) -> Vec<String> {
     let db_path = profile_home.join("kanban.db");
     let db = match hermes_kanban::KanbanDb::open(&db_path) {
         Ok(db) => db,
@@ -8763,23 +8979,242 @@ fn kanban_mutate_lines(profile_home: &std::path::Path, verb: &str, rest: &str) -
                 Err(e) => vec![format!("Cannot link tasks: {e}.")],
             }
         }
-        "reclaim" => {
-            let id = first_token(rest);
-            if id.is_empty() {
-                return vec!["Usage: /kanban reclaim <task-id>".to_owned()];
+        "unlink" => {
+            let mut tokens = rest.split_whitespace();
+            let parent = tokens.next().unwrap_or("").to_owned();
+            let child = tokens.next().unwrap_or("").to_owned();
+            if parent.is_empty() || child.is_empty() {
+                return vec!["Usage: /kanban unlink <parent-id> <child-id>".to_owned()];
             }
-            let task = match db.get_task(&id) {
-                Ok(Some(task)) => task,
+            match db.unlink_tasks(&parent, &child, now) {
+                Ok(true) => vec![format!("Unlinked {parent} → {child}.")],
+                Ok(false) => vec![format!("No link {parent} → {child}.")],
+                Err(e) => vec![format!("Cannot unlink tasks: {e}.")],
+            }
+        }
+        "reclaim" => {
+            let mut tokens = rest.split_whitespace();
+            let id = tokens.next().unwrap_or("").to_owned();
+            if id.is_empty() {
+                return vec!["Usage: /kanban reclaim <task-id> [--reason <text>]".to_owned()];
+            }
+            let flag_tokens: Vec<&str> = tokens.collect();
+            let Some(flags) = kanban_flag_values(&flag_tokens) else {
+                return vec!["Usage: /kanban reclaim <task-id> [--reason <text>]".to_owned()];
+            };
+            let reason = kanban_flag_text(&flags, "--reason");
+            match db.get_task(&id) {
+                Ok(Some(_)) => {}
                 Ok(None) => return vec![format!("No such task: {id}.")],
                 Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
-            };
-            let Some(run_id) = task.current_run_id else {
-                return vec![format!("Task {id} has no live claim to release.")];
-            };
-            match db.release_claim(&id, run_id, "reclaimed", None, now) {
-                Ok(true) => vec![format!("Released claim on task {id}.")],
-                Ok(false) => vec![format!("Task {id} has no live claim to release.")],
+            }
+            match db.reclaim_task(&id, reason.as_deref(), now) {
+                Ok(true) => vec![format!("Task {id} reclaimed.")],
+                Ok(false) => vec![format!("Task {id} is not running (nothing to reclaim).")],
                 Err(e) => vec![format!("Cannot reclaim task {id}: {e}.")],
+            }
+        }
+        "comment" => {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let id = parts.next().unwrap_or("").trim().to_owned();
+            let text = parts.next().map(str::trim).unwrap_or("");
+            if id.is_empty() || text.is_empty() {
+                return vec!["Usage: /kanban comment <task-id> <text>".to_owned()];
+            }
+            match db.get_task(&id) {
+                Ok(Some(_)) => {}
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            }
+            match db.add_comment(&id, author, text, now) {
+                Ok(_) => vec![format!("Commented on task {id}.")],
+                Err(e) => vec![format!("Cannot comment on task {id}: {e}.")],
+            }
+        }
+        "assign" => {
+            let mut tokens = rest.split_whitespace();
+            let id = tokens.next().unwrap_or("").to_owned();
+            let who = tokens.next().unwrap_or("").to_owned();
+            if id.is_empty() || who.is_empty() {
+                return vec!["Usage: /kanban assign <task-id> <profile|--none>".to_owned()];
+            }
+            match db.get_task(&id) {
+                Ok(Some(_)) => {}
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            }
+            let profile: Option<&str> = if who == "--none" || who.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(who.as_str())
+            };
+            match db.assign_task(&id, profile, now) {
+                Ok(true) => match profile {
+                    Some(name) => vec![format!("Task {id} assigned to {name}.")],
+                    None => vec![format!("Task {id} unassigned.")],
+                },
+                Ok(false) => vec![format!("No such task: {id}.")],
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("currently running") {
+                        vec![format!(
+                            "Cannot assign task {id}: {e}. Reclaim it first with /kanban reclaim {id}, then assign."
+                        )]
+                    } else {
+                        vec![format!("Cannot assign task {id}: {e}.")]
+                    }
+                }
+            }
+        }
+        "edit" => {
+            let usage = "Usage: /kanban edit <task-id> [--title <text>] [--body <text>] [--priority N] [--result <text>]";
+            let mut tokens = rest.split_whitespace();
+            let id = tokens.next().unwrap_or("").to_owned();
+            if id.is_empty() {
+                return vec![usage.to_owned()];
+            }
+            let flag_tokens: Vec<&str> = tokens.collect();
+            let Some(flags) = kanban_flag_values(&flag_tokens) else {
+                return vec![usage.to_owned()];
+            };
+            if flags.is_empty() {
+                return vec![usage.to_owned()];
+            }
+            match db.get_task(&id) {
+                Ok(Some(_)) => {}
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            }
+            let edit = hermes_kanban::EditTask {
+                title: kanban_flag_text(&flags, "--title"),
+                body: kanban_flag_text(&flags, "--body"),
+                priority: flags
+                    .get("--priority")
+                    .and_then(|v| v.first())
+                    .and_then(|s| s.parse::<i64>().ok()),
+                result: kanban_flag_text(&flags, "--result"),
+            };
+            match db.edit_task(&id, &edit, now) {
+                Ok(true) => vec![format!("Task {id} updated.")],
+                Ok(false) => vec![format!(
+                    "Task {id} was not edited (result backfill requires a done task)."
+                )],
+                Err(e) => vec![format!("Cannot edit task {id}: {e}.")],
+            }
+        }
+        "archive" => {
+            let id = first_token(rest);
+            if id.is_empty() {
+                return vec!["Usage: /kanban archive <task-id>".to_owned()];
+            }
+            match db.get_task(&id) {
+                Ok(Some(task)) if task.status == hermes_kanban::TaskStatus::Archived => {
+                    return vec![format!("Task {id} is already archived.")];
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            }
+            match db.archive_task(&id, now) {
+                Ok(true) => vec![format!("Task {id} archived.")],
+                Ok(false) => vec![format!("Task {id} is already archived.")],
+                Err(e) => vec![format!("Cannot archive task {id}: {e}.")],
+            }
+        }
+        "delete" | "remove" => {
+            let id = first_token(rest);
+            if id.is_empty() {
+                return vec!["Usage: /kanban delete <task-id>".to_owned()];
+            }
+            match db.get_task(&id) {
+                Ok(Some(task)) if task.status != hermes_kanban::TaskStatus::Archived => {
+                    return vec![format!(
+                        "Task {id} is not archived. Archive it first with /kanban archive {id}, then delete."
+                    )];
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            }
+            match db.delete_archived_task(&id) {
+                Ok(true) => vec![format!("Task {id} deleted.")],
+                Ok(false) => vec![format!("Task {id} was not deleted.")],
+                Err(e) => vec![format!("Cannot delete task {id}: {e}.")],
+            }
+        }
+        "specify" => {
+            let usage = "Usage: /kanban specify <task-id> [--title <text>] [--body <text>] [--assignee <profile>]";
+            let mut tokens = rest.split_whitespace();
+            let id = tokens.next().unwrap_or("").to_owned();
+            if id.is_empty() {
+                return vec![usage.to_owned()];
+            }
+            let flag_tokens: Vec<&str> = tokens.collect();
+            let Some(flags) = kanban_flag_values(&flag_tokens) else {
+                return vec![usage.to_owned()];
+            };
+            match db.get_task(&id) {
+                Ok(Some(_)) => {}
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            }
+            let title = kanban_flag_text(&flags, "--title");
+            let body = kanban_flag_text(&flags, "--body");
+            let assignee = kanban_flag_text(&flags, "--assignee");
+            match db.specify_triage_task(
+                &id,
+                title.as_deref(),
+                body.as_deref(),
+                assignee.as_deref(),
+                Some(author),
+                now,
+            ) {
+                Ok(true) => vec![format!("Task {id} specified and promoted.")],
+                Ok(false) => vec![format!("Task {id} is not in triage.")],
+                Err(e) => vec![format!("Cannot specify task {id}: {e}.")],
+            }
+        }
+        "decompose" => {
+            let usage = "Usage: /kanban decompose <task-id> <children.json>";
+            let mut tokens = rest.split_whitespace();
+            let id = tokens.next().unwrap_or("").to_owned();
+            let path = tokens.next().unwrap_or("").to_owned();
+            if id.is_empty() || path.is_empty() {
+                return vec![usage.to_owned()];
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) => {
+                    return vec![format!(
+                        "Cannot read children file {path}: {e}. Nothing was changed."
+                    )];
+                }
+            };
+            let children = match kanban_decompose_children(&text) {
+                Ok(children) => children,
+                Err(e) => {
+                    return vec![format!(
+                        "Cannot parse children file {path}: {e}. Nothing was changed."
+                    )];
+                }
+            };
+            match db.get_task(&id) {
+                Ok(Some(_)) => {}
+                Ok(None) => return vec![format!("No such task: {id}.")],
+                Err(e) => return vec![format!("Cannot load task {id}: {e}.")],
+            }
+            match db.decompose_triage_task(&id, None, &children, Some(author), true, now) {
+                Ok(Some(ids)) => vec![format!(
+                    "Decomposed task {id} into {} children: {}.",
+                    ids.len(),
+                    ids.join(", ")
+                )],
+                Ok(None) => vec![format!(
+                    "Task {id} could not be decomposed (missing, not in triage, already decomposed, or no children). Nothing was changed."
+                )],
+                Err(e) => vec![format!(
+                    "Cannot decompose task {id}: {e}. Nothing was changed."
+                )],
             }
         }
         _ => vec![format!(
@@ -8795,26 +9230,12 @@ fn kanban_lines(profile_home: &std::path::Path, arg: &str) -> Vec<String> {
     let mut parts = arg.splitn(2, char::is_whitespace);
     let verb = parts.next().unwrap_or("").to_lowercase();
     let rest = parts.next().map(str::trim).unwrap_or("");
-    const MUTATIONS: &[&str] = &[
-        "comment",
-        "assign",
-        "delete",
-        "remove",
-        "edit",
-        "archive",
-        "decompose",
-    ];
-    if MUTATIONS.contains(&verb.as_str()) {
-        return vec![format!(
-            "/kanban {verb} is not available in this build: board changes are not wired into this terminal UI (use /kanban to list tasks). Nothing was changed."
-        )];
-    }
     if !matches!(
         verb.as_str(),
         "" | "list" | "ls" | "show" | "stats" | "status"
     ) {
         return vec![
-            "Usage: /kanban [list|show <id>|stats|create <title>|dispatch|claim <id>|complete <id> [result]|block <id>|unblock <id>|promote <id>|link <parent> <child>|reclaim <id>]"
+            "Usage: /kanban [list|show <id>|stats|create <title>|dispatch|claim <id>|complete <id> [result]|block <id>|unblock <id>|promote <id>|link <parent> <child>|unlink <parent> <child>|reclaim <id>|comment <id> <text>|assign <id> <profile|--none>|edit <id> [--title <text>]|archive <id>|delete <id>|specify <id> [--title <text>]|decompose <id> <children.json>]"
                 .to_owned(),
         ];
     }
@@ -8846,6 +9267,31 @@ fn kanban_lines(profile_home: &std::path::Path, arg: &str) -> Vec<String> {
                     }
                     if let Some(assignee) = &task.assignee {
                         lines.push(format!("Assignee: {assignee}"));
+                    }
+                    match board.parent_ids(&task.id) {
+                        Ok(parents) if !parents.is_empty() => {
+                            lines.push(format!("Parents: {}", parents.join(", ")));
+                        }
+                        Ok(_) => {}
+                        Err(e) => lines.push(format!("Cannot list parents: {e}")),
+                    }
+                    match board.child_ids(&task.id) {
+                        Ok(children) if !children.is_empty() => {
+                            lines.push(format!("Children: {}", children.join(", ")));
+                        }
+                        Ok(_) => {}
+                        Err(e) => lines.push(format!("Cannot list children: {e}")),
+                    }
+                    match board.list_comments(&task.id) {
+                        Ok(comments) => {
+                            for comment in &comments {
+                                lines.push(format!(
+                                    "Comment by {}: {}",
+                                    comment.author, comment.body
+                                ));
+                            }
+                        }
+                        Err(e) => lines.push(format!("Cannot list comments: {e}")),
                     }
                     lines
                 }
@@ -9071,7 +9517,9 @@ fn now_epoch_s() -> f64 {
 }
 
 /// Minimum `/loop` interval in seconds (upstream settings floor).
-const LOOP_MIN_INTERVAL_SECONDS: u64 = 30;
+/// Default when `loops.min_interval_seconds` is unset/invalid in
+/// the profile config (see `config_loop_min_interval_seconds`).
+pub(crate) const LOOP_MIN_INTERVAL_SECONDS: u64 = 30;
 /// Idle-poll throttle for the parked-goal resume check, in
 /// seconds (upstream `_maybe_resume_parked_goal` 5.0s).
 const GOAL_BARRIER_CHECK_INTERVAL_S: f64 = 5.0;
@@ -9125,7 +9573,16 @@ fn goal_store(ctx: &ChatContext) -> hermes_goals::GoalStore<ShimMetaStore> {
 }
 
 fn loop_store(ctx: &ChatContext) -> hermes_goals::LoopStore<ShimMetaStore> {
-    hermes_goals::LoopStore::new(shim_store(ctx))
+    // Configured `loops.min_interval_seconds` must reach the
+    // store: `set_loop` re-clamps against the store settings, so
+    // a default-settings store would silently override the
+    // config floor the parse-time clamp already applied.
+    let settings = hermes_goals::LoopSettings {
+        min_interval_seconds: super::config_loop_min_interval_seconds(&ctx.profile_home) as i64,
+        ..hermes_goals::LoopSettings::default()
+    }
+    .clamped();
+    hermes_goals::LoopStore::with_settings(shim_store(ctx), settings)
 }
 
 fn shim_goal_raw(raw: &str) -> String {
@@ -10702,7 +11159,10 @@ struct LoopArgs {
 }
 
 /// Parse `/loop` set args (upstream `parse_loop_args` subset).
-fn parse_loop_args(arg: &str) -> Result<LoopArgs, String> {
+/// `min_interval_seconds` is the configured floor
+/// (`loops.min_interval_seconds`, default
+/// [`LOOP_MIN_INTERVAL_SECONDS`]); explicit intervals clamp to it.
+fn parse_loop_args(arg: &str, min_interval_seconds: u64) -> Result<LoopArgs, String> {
     let tokens: Vec<&str> = arg.split_whitespace().collect();
     let mut interval_seconds: Option<u64> = None;
     let mut times: u64 = 0;
@@ -10756,7 +11216,7 @@ fn parse_loop_args(arg: &str) -> Result<LoopArgs, String> {
             && prompt_words.len() > 1
             && let Some(seconds) = parse_interval_token(first)
         {
-            interval_seconds = Some(seconds.max(LOOP_MIN_INTERVAL_SECONDS));
+            interval_seconds = Some(seconds.max(min_interval_seconds));
             prompt_words.remove(0);
         }
     } else if prompt_words.len() > 1
@@ -10764,7 +11224,7 @@ fn parse_loop_args(arg: &str) -> Result<LoopArgs, String> {
         && let Some(seconds) = parse_interval_token(first)
         && first.chars().any(|c| c.is_ascii_alphabetic())
     {
-        interval_seconds = Some(seconds.max(LOOP_MIN_INTERVAL_SECONDS));
+        interval_seconds = Some(seconds.max(min_interval_seconds));
         prompt_words.remove(0);
     }
     let prompt = prompt_words.join(" ");
@@ -10782,6 +11242,20 @@ fn parse_loop_args(arg: &str) -> Result<LoopArgs, String> {
         until,
         later,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn parse_loop_args_clamps_to_configured_min_interval() {
+    // Configured floor (loops.min_interval_seconds) wins over the
+    // built-in default; larger intervals pass through unchanged.
+    let args = parse_loop_args("every 10s check mail", 45).expect("parse");
+    assert_eq!(args.interval_seconds, Some(45));
+    let args = parse_loop_args("every 10s check mail", LOOP_MIN_INTERVAL_SECONDS).expect("parse");
+    assert_eq!(args.interval_seconds, Some(30));
+    let args = parse_loop_args("every 90s check mail", 45).expect("parse");
+    assert_eq!(args.interval_seconds, Some(90));
+    assert_eq!(args.prompt, "check mail");
 }
 
 /// `/loop` command body: status/set/pause/resume/clear over
@@ -10901,7 +11375,10 @@ fn loop_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
                 "Controls: status, pause, resume, stop. Intervals: 30m, 90min, 1.5h, 1d (bare number = minutes).".to_owned(),
             ]);
         }
-        _ => match parse_loop_args(arg) {
+        _ => match parse_loop_args(
+            arg,
+            super::config_loop_min_interval_seconds(&ctx.profile_home),
+        ) {
             Err(e) => app.push_system(&[e]),
             Ok(parsed) => {
                 if parsed.prompt.trim_start().starts_with('/') {
@@ -11964,7 +12441,7 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                     ));
                 }
                 Ok(format!(
-                    "{} {}. (Locks are honored by curator transitions; tool write paths are not lock-enforced in this build.)",
+                    "{} {}. (Locks are honored by curator transitions; write_file/patch and terminal writes to locked skills are refused while locked; scripts that write indirectly are not seen.)",
                     if locked { "Locked" } else { "Unlocked" },
                     entry.name
                 ))
@@ -12503,7 +12980,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/cron [list|add|pause|resume|delete|run|edit] — scheduled jobs",
         "/suggestions [accept|dismiss <n>|catalog|clear] — suggested automations (accept schedules the job)",
         "/blueprint [name [slot=value …]] — automation blueprints; bare lists, values create (alias /bp)",
-        "/kanban [list|show <id>|create <title>|dispatch|claim|complete|block|unblock|promote|link|reclaim <id>…] — board tasks (dispatch = one TUI tick)",
+        "/kanban [list|show <id>|create <title>|dispatch|claim|complete|block|unblock|promote|link|unlink|reclaim|comment|assign|edit|archive|delete|specify|decompose <id>…] — board tasks (dispatch = one TUI tick)",
         "/image <path> — attach an image for the next turn; /paste — attach a clipboard image",
         "/btw <question> — side question from a conversation snapshot",
         "/learn [request] — distill a reusable skill (sent as a prompt turn)",
@@ -12531,9 +13008,10 @@ fn help_catalog_lines() -> Vec<String> {
         "/billing — Nous portal sign-in state (balances not available)",
         "/fortune [random|daily] — a fortune (daily is stable per session and day)",
         "/redraw — force a full redraw",
+        "/login — sign in with a Nous account (device code, writes the profile auth.json)",
+        "/wake [on|off|status] — Hey Hermes wake-word listener (needs the `wake` build feature plus sherpa/whisper models under the profile; honest notice otherwise)",
         "Not in this build:",
-        "/wake — not available in this build (notice only)",
-        "/login, /moa, /refine, /review, /handoff — not available in this build (notice only)",
+        "/moa, /refine, /review, /handoff — not available in this build (notice only)",
         "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff — not available in this build (notice only)",
         "/pet, /bg, /voice, /browser — not available in this build (notice only)",
         "Exit:",
@@ -12607,10 +13085,16 @@ fn apply_model_switch(
 /// Price guard: when the vendored table rates `pending` above
 /// threshold, show the warning lines plus a confirm overlay and
 /// hold the switch. Returns true when held.
-fn hold_expensive_model_switch(app: &mut App, pending: PendingModelSwitch) -> bool {
-    let Some(warning) =
-        crate::expensive_model_warning(&pending.effective_switch, pending.provider.as_deref())
-    else {
+fn hold_expensive_model_switch(
+    app: &mut App,
+    profile_home: &std::path::Path,
+    pending: PendingModelSwitch,
+) -> bool {
+    let Some(warning) = crate::expensive_model_warning_for_profile(
+        &pending.effective_switch,
+        pending.provider.as_deref(),
+        Some(profile_home),
+    ) else {
         return false;
     };
     app.push_system(&warning);
@@ -12783,7 +13267,7 @@ fn handle_tui_command(
                     global: false,
                     once: true,
                 };
-                if hold_expensive_model_switch(app, pending.clone()) {
+                if hold_expensive_model_switch(app, &ctx.profile_home, pending.clone()) {
                     if !lines.is_empty() {
                         app.push_system(&lines);
                     }
@@ -12864,7 +13348,7 @@ fn handle_tui_command(
                     global: parsed.global,
                     once: false,
                 };
-                if hold_expensive_model_switch(app, pending.clone()) {
+                if hold_expensive_model_switch(app, &ctx.profile_home, pending.clone()) {
                     if !lines.is_empty() {
                         app.push_system(&lines);
                     }
@@ -14736,9 +15220,29 @@ fn handle_tui_command(
             let rest = parts.next().map(str::trim).unwrap_or("").to_owned();
             if matches!(
                 verb.as_str(),
-                "claim" | "complete" | "block" | "unblock" | "promote" | "link" | "reclaim"
+                "claim"
+                    | "complete"
+                    | "block"
+                    | "unblock"
+                    | "promote"
+                    | "link"
+                    | "unlink"
+                    | "reclaim"
+                    | "comment"
+                    | "assign"
+                    | "edit"
+                    | "archive"
+                    | "delete"
+                    | "remove"
+                    | "specify"
+                    | "decompose"
             ) {
-                app.push_system(&kanban_mutate_lines(&ctx.profile_home, &verb, &rest));
+                app.push_system(&kanban_mutate_lines(
+                    &ctx.profile_home,
+                    &ctx.profile_name,
+                    &verb,
+                    &rest,
+                ));
             } else if verb == "dispatch" {
                 if app.is_busy() {
                     app.push_system(&[
@@ -15146,8 +15650,97 @@ fn handle_tui_command(
             );
             app.push_system(&lines);
         }
-        "wake" | "login" | "moa" | "refine" | "review" | "handoff" | "discard" | "start"
-        | "topic" | "sethome" | "mute" | "restart" | "autoprune" | "mcp" | "replay-diff" => {
+        "wake" => {
+            let verb = arg
+                .split_whitespace()
+                .next()
+                .unwrap_or("status")
+                .to_lowercase();
+            match verb.as_str() {
+                "on" | "start" => {
+                    if app.wake_armed {
+                        app.push_system(&[
+                            "Wake listener is already armed (/wake off to stop).".to_owned()
+                        ]);
+                    } else if spawn_wake_listener(app, &ctx.profile_home) {
+                        app.push_system(&[format!(
+                            "Wake listener armed: say \"{WAKE_PHRASE_DEFAULT}\" and speak, and the transcript is sent as your next turn. (Sherpa model: {}; /wake off to stop.)",
+                            ctx.profile_home
+                                .join("cache/wakewords")
+                                .join(WAKE_SHERPA_MODEL_DIR_NAME)
+                                .display()
+                        )]);
+                    } else if cfg!(feature = "wake") {
+                        app.push_system(&[
+                            "/wake could not arm: the wake channel is unavailable in this session. Nothing was changed."
+                                .to_owned(),
+                        ]);
+                    } else {
+                        app.push_system(&[
+                            "/wake is not available in this build: the Hey Hermes wake-word listener needs the `wake` compile-time feature (microphone + sherpa model + local whisper). Nothing was changed."
+                                .to_owned(),
+                        ]);
+                    }
+                }
+                "off" | "stop" => {
+                    if app.wake_armed || app.wake_handle.is_some() {
+                        disarm_wake_listener(app);
+                        app.push_system(&["Wake listener stopped.".to_owned()]);
+                    } else {
+                        app.push_system(&["Wake listener is not armed.".to_owned()]);
+                    }
+                }
+                "status" => {
+                    if app.wake_armed {
+                        app.push_system(&[format!(
+                            "Wake listener: armed (phrase \"{WAKE_PHRASE_DEFAULT}\"). Transcripts are sent as your next turn while idle."
+                        )]);
+                    } else if cfg!(feature = "wake") {
+                        app.push_system(&[
+                            "Wake listener: not armed. /wake on starts it (needs a sherpa model under <profile>/cache/wakewords/ and a microphone)."
+                                .to_owned(),
+                        ]);
+                    } else {
+                        app.push_system(&[
+                            "Wake listener: not available in this build (compiled without the `wake` feature). Nothing was changed."
+                                .to_owned(),
+                        ]);
+                    }
+                }
+                _ => {
+                    app.push_system(&["Usage: /wake [on|off|status]".to_owned()]);
+                }
+            }
+        }
+        "login" => {
+            if !arg.trim().is_empty() {
+                app.push_system(&["Usage: /login".to_owned()]);
+                return SlashOutcome::Handled;
+            }
+            // Thin alias over the Nous device-code flow (upstream
+            // /login parity): already signed in means a notice and
+            // no spawn; otherwise the existing /connect machinery
+            // runs unchanged and writes credentials to auth.json.
+            let nous = hermes_daemon::dashboard_api_oauth::list_providers(&ctx.profile_home)
+                .into_iter()
+                .find(|p| p.id == "nous");
+            match nous {
+                Some(provider) if provider.logged_in => {
+                    app.push_system(&[
+                        "Already signed in to Nous Portal. Nothing was changed.".to_owned()
+                    ]);
+                }
+                Some(_) => return SlashOutcome::Connect("nous".to_owned()),
+                None => {
+                    app.push_system(&[
+                        "Nous Portal sign-in is not in this build's provider catalog. Nothing was changed."
+                            .to_owned(),
+                    ]);
+                }
+            }
+        }
+        "moa" | "refine" | "review" | "handoff" | "discard" | "start" | "topic" | "sethome"
+        | "mute" | "restart" | "autoprune" | "mcp" | "replay-diff" => {
             // Honest notices: the upstream surface exists but its
             // backing is not wired into this TUI, so the arm says so
             // and changes nothing (never an inert fake).
@@ -15167,14 +15760,8 @@ fn handle_tui_command(
                 "fast" => {
                     "/fast is not available in this build: fast mode service tiers are not wired into this terminal UI yet. Nothing was changed."
                 }
-                "wake" => {
-                    "/wake is not available in this build: the Hey Hermes wake-word listener is not wired into this terminal UI. Nothing was changed."
-                }
                 "palette" => {
                     "/palette is not available in this build: the fuzzy command palette is not wired into this terminal UI (try /help). Nothing was changed."
-                }
-                "login" => {
-                    "/login is not available in this build: Nous account sign-in is not wired into this terminal UI (provider sign-in: /connect <id>). Nothing was changed."
                 }
                 "debug" => {
                     "/debug is not available in this build: diagnostics reports are not wired into this terminal UI, so nothing was uploaded or changed."
@@ -15239,16 +15826,41 @@ fn handle_tui_command(
                 "" => SlashOutcome::Backup,
                 "zip" => SlashOutcome::BackupZip((!rest.is_empty()).then_some(rest)),
                 "import" => {
-                    if rest.is_empty() {
-                        app.push_system(&["Usage: /backup import <backup.zip>".to_owned()]);
+                    // Trailing `--force` asks for a live overwrite.
+                    // In-TUI live publish is unsafe while the store
+                    // holder is open on state.db (file swap under an
+                    // open holder splits the inode; page-restore
+                    // needs a `&mut` connection the holder API does
+                    // not expose), so the honest answer here is the
+                    // fresh-process CLI path. Staging stays the TUI
+                    // default and is untouched by `--force`.
+                    // TODO(backup-live-tui): holder `restore_from`
+                    // (page-restore through the live connection)
+                    // behind a confirm overlay, once the holder API
+                    // grows the `&mut` door.
+                    let (path, force) = match rest.rsplit_once(char::is_whitespace) {
+                        Some((head, "--force")) => (head.trim().to_owned(), true),
+                        _ if rest == "--force" => (String::new(), true),
+                        _ => (rest.clone(), false),
+                    };
+                    if path.is_empty() {
+                        app.push_system(&[
+                            "Usage: /backup import <backup.zip> [--force]".to_owned()
+                        ]);
+                        SlashOutcome::Handled
+                    } else if force {
+                        app.push_system(&[format!(
+                            "/backup import --force is not available inside the TUI: the profile database is open in this session, so a live overwrite here would be unsafe. Nothing was changed. Stage here with /backup import {path}, then publish from a terminal with `hermes import {path} --force` (confirm prompt; staging remains the default)."
+                        )]);
                         SlashOutcome::Handled
                     } else {
-                        SlashOutcome::BackupImport(rest)
+                        SlashOutcome::BackupImport(path)
                     }
                 }
                 _ => {
                     app.push_system(&[
-                        "Usage: /backup [zip [dest.zip] | import <backup.zip>]".to_owned()
+                        "Usage: /backup [zip [dest.zip] | import <backup.zip> [--force]]"
+                            .to_owned(),
                     ]);
                     SlashOutcome::Handled
                 }
@@ -15566,8 +16178,9 @@ fn dispatch_slash<W: Write>(
             let tx = notice_tx.clone();
             let home = ctx.profile_home.clone();
             let profile = ctx.profile_name.clone();
+            let current_model = app.model_name.clone();
             tokio::spawn(async move {
-                run_device_login(home, profile, id, tx).await;
+                run_device_login(home, profile, id, current_model, tx).await;
             });
             SlashDispatch::Turnless
         }
@@ -15886,7 +16499,7 @@ fn apply_overlay_select(
                 global: false,
                 once: false,
             };
-            if hold_expensive_model_switch(app, pending.clone()) {
+            if hold_expensive_model_switch(app, &ctx.profile_home, pending.clone()) {
                 return;
             }
             apply_model_switch(app, ctx, model_override, &pending, Vec::new());
@@ -15901,8 +16514,9 @@ fn apply_overlay_select(
                     let tx = notice_tx.clone();
                     let home = ctx.profile_home.clone();
                     let profile = ctx.profile_name.clone();
+                    let current_model = app.model_name.clone();
                     tokio::spawn(async move {
-                        run_device_login(home, profile, value, tx).await;
+                        run_device_login(home, profile, value, current_model, tx).await;
                     });
                 }
                 Some(p) => {
@@ -17437,6 +18051,16 @@ fn backup_import_sync(
     ctx: &ChatContext,
     zip_path: &std::path::Path,
 ) -> Result<(PathBuf, usize), String> {
+    backup_import_stage(&ctx.profile_home, zip_path)
+}
+
+/// Stage a backup zip into `<profile>/backups/restored-<ts>/`
+/// (shared by the TUI `/backup import` and the `hermes import`
+/// CLI subcommand; live files are never touched here).
+pub(crate) fn backup_import_stage(
+    profile_home: &std::path::Path,
+    zip_path: &std::path::Path,
+) -> Result<(PathBuf, usize), String> {
     let bytes =
         std::fs::read(zip_path).map_err(|e| format!("cannot read {}: {e}", zip_path.display()))?;
     if bytes.len() > BACKUP_ZIP_IMPORT_MAX_BYTES {
@@ -17488,8 +18112,7 @@ fn backup_import_sync(
     for (name, _) in &stripped {
         validate_zip_member_name(name)?;
     }
-    let dest = ctx
-        .profile_home
+    let dest = profile_home
         .join("backups")
         .join(format!("restored-{}", backup_timestamp(now_epoch_s())));
     std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
@@ -17760,6 +18383,36 @@ async fn run_compress_task(
     }
 }
 
+/// Nous guest-model settle line after a successful sign-in
+/// (upstream `settle_after_upgrade` contract, notice form): only
+/// the guest placeholder model `nous/welcome` is settled, to the
+/// profile's configured default when one exists. A user-chosen
+/// model is never touched, and resolution failure leaves the
+/// session model alone (sign-in still counts). The live session
+/// switch itself is the operator's `/model` step — this notice
+/// never claims it happened.
+///
+/// TODO(login-settle): switch the live session model in place when
+/// the login task grows a handle back into `App` (today it only
+/// holds the notice channel, by design).
+/// TODO(login-guest-handoff): upstream also drains guest state
+/// into the signed-in account; this build mints no guest state,
+/// so there is nothing to move.
+fn nous_login_settle_line(current_model: &str, configured_default: Option<&str>) -> Option<String> {
+    if current_model != "nous/welcome" {
+        return None;
+    }
+    match configured_default {
+        Some(model) if !model.is_empty() && model != "nous/welcome" => Some(format!(
+            "Signed-in model restored to {model} (profile config). Switch this session with /model {model}."
+        )),
+        _ => Some(
+            "Signed in, but the guest model nous/welcome has no configured default to restore; pick a model with /model."
+                .to_owned(),
+        ),
+    }
+}
+
 /// `/connect` device-code login: start via the daemon's in-process
 /// OAuth API, show the verification URL/code, then poll the session
 /// (notice lines stream into the transcript) until it settles.
@@ -17767,6 +18420,7 @@ async fn run_device_login(
     home: std::path::PathBuf,
     profile: String,
     provider_id: String,
+    current_model: String,
     tx: mpsc::Sender<String>,
 ) {
     use hermes_daemon::dashboard_api_oauth as oauth;
@@ -17780,6 +18434,7 @@ async fn run_device_login(
     } else {
         Some(profile)
     };
+    let settle_home = home.clone();
     let start = match oauth::start_device_login(&provider_id, profile_name, home).await {
         Ok(start) => start,
         Err(e) => {
@@ -17812,6 +18467,14 @@ async fn run_device_login(
             Some(status) => match status.status.as_str() {
                 "approved" => {
                     let _ = tx.send(format!("Connected to {name}.")).await;
+                    if provider_id == "nous"
+                        && let Some(line) = nous_login_settle_line(
+                            &current_model,
+                            super::config_model_at(&settle_home).as_deref(),
+                        )
+                    {
+                        let _ = tx.send(line).await;
+                    }
                     return;
                 }
                 "pending" => {
@@ -17930,6 +18593,219 @@ fn handle_paste_text(app: &mut App, text: &str) {
     app.cursor = cursor + normalized.len();
 }
 
+/// Disarm the `/wake` listener (cancel flag first so the blocking
+/// loop exits between frames, then abort as a backstop).
+fn disarm_wake_listener(app: &mut App) {
+    if let Some(cancel) = app.wake_cancel.take() {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    if let Some(handle) = app.wake_handle.take() {
+        handle.abort();
+    }
+    app.wake_armed = false;
+}
+
+/// Arm the `/wake` listener task. Returns `false` when there is no
+/// wake channel to report into (unit tests without `run_loop`).
+#[cfg(feature = "wake")]
+fn spawn_wake_listener(app: &mut App, profile_home: &std::path::Path) -> bool {
+    let Some(tx) = app.wake_tx.clone() else {
+        return false;
+    };
+    let home = profile_home.to_path_buf();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        wake_listener_loop(&home, tx, flag);
+    });
+    app.wake_handle = Some(handle.abort_handle());
+    app.wake_cancel = Some(cancel);
+    app.wake_armed = true;
+    true
+}
+
+/// Feature-off build: no listener exists to arm (honest notice is
+/// the caller's job); tests exercise the channel seam instead.
+#[cfg(not(feature = "wake"))]
+fn spawn_wake_listener(_app: &mut App, _profile_home: &std::path::Path) -> bool {
+    false
+}
+
+/// Blocking wake loop (feature `wake` only): sherpa KWS gates
+/// capture, whisper transcribes the utterance, and the text rides
+/// the wake channel into `run_loop` as a user turn. Every failure
+/// (missing model, no microphone, STT error) is an honest notice —
+/// never a fabricated transcript.
+///
+/// TODO(wake-download): upstream auto-downloads the sherpa model
+/// (~13 MB tar.bz2) on first arm. This build requires the operator
+/// to place the model files; fetching needs its own size-capped,
+/// vetted download leg before it ships.
+#[cfg(feature = "wake")]
+fn wake_listener_loop(
+    profile_home: &std::path::Path,
+    tx: mpsc::Sender<WakeEvent>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use hermes_media::LocalStt;
+    use hermes_voice::{
+        BargeConfig, CpalSource, FRAME_SAMPLES, FakeSink, PipelineEvent, SAMPLE_RATE,
+        SherpaWakeWord, VadConfig, VoicePipeline,
+    };
+    let notice = |tx: &mpsc::Sender<WakeEvent>, line: String| {
+        let _ = tx.try_send(WakeEvent::Notice(line));
+    };
+    let model_dir = profile_home
+        .join("cache")
+        .join("wakewords")
+        .join(WAKE_SHERPA_MODEL_DIR_NAME);
+    let sherpa =
+        match SherpaWakeWord::new(&model_dir, WAKE_PHRASE_DEFAULT, WAKE_SENSITIVITY_DEFAULT) {
+            Ok(sherpa) => sherpa,
+            Err(e) => {
+                notice(
+                    &tx,
+                    format!(
+                        "/wake listener stopped: sherpa wake model not usable under {} ({e}). \
+                     Place model.onnx, tokens.txt and keywords.txt there. Nothing was changed.",
+                        model_dir.display()
+                    ),
+                );
+                return;
+            }
+        };
+    let source = match CpalSource::open(FRAME_SAMPLES) {
+        Ok(source) => source,
+        Err(e) => {
+            notice(
+                &tx,
+                format!(
+                    "/wake listener stopped: no microphone available ({e}). Nothing was changed."
+                ),
+            );
+            return;
+        }
+    };
+    let whisper_path = profile_home.join(WAKE_WHISPER_MODEL_RELPATH);
+    let whisper = match hermes_media::stt::WhisperLocalStt::new("whisper", &whisper_path) {
+        Ok(whisper) => whisper,
+        Err(e) => {
+            notice(
+                &tx,
+                format!(
+                    "/wake listener stopped: local speech-to-text unavailable ({e}). Nothing was changed."
+                ),
+            );
+            return;
+        }
+    };
+    let mut pipeline = VoicePipeline::new(
+        source,
+        sherpa,
+        FakeSink::new(),
+        VadConfig::default(),
+        BargeConfig::default(),
+        true,
+    );
+    while !cancel.load(Ordering::SeqCst) {
+        let mut send_failed = false;
+        for event in pipeline.step() {
+            match event {
+                PipelineEvent::UtteranceCaptured { samples, .. } => {
+                    match whisper.transcribe_pcm16(
+                        &samples,
+                        1,
+                        SAMPLE_RATE,
+                        &hermes_media::SttOptions::default(),
+                    ) {
+                        Ok(transcript) => {
+                            let text = transcript.text.trim().to_owned();
+                            if !text.is_empty() && tx.try_send(WakeEvent::Transcript(text)).is_err()
+                            {
+                                send_failed = true;
+                            }
+                        }
+                        Err(e) => {
+                            notice(
+                                &tx,
+                                format!(
+                                    "Wake utterance could not be transcribed: {e} (whisper model: {}). Nothing was sent.",
+                                    whisper_path.display()
+                                ),
+                            );
+                        }
+                    }
+                }
+                PipelineEvent::SourceEnded => {
+                    notice(
+                        &tx,
+                        "/wake listener stopped: audio source ended. Nothing was changed."
+                            .to_owned(),
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if send_failed {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(WAKE_POLL_PAUSE_MS));
+    }
+}
+
+/// Quit-path cron settle: a `/cron run` claim still pending when
+/// the loop exits (quit, channel close) settles as not-delivered
+/// with a `cancelled` error, so the job is not wedged until its
+/// claim expires. The finish is token-CAS, so a raced double-settle
+/// is a harmless `Err` reported to stderr (the terminal is already
+/// unwinding). Returns `Some(line)` only on that error.
+fn settle_pending_cron_on_exit(app: &mut App, profile_home: &std::path::Path) -> Option<String> {
+    let pending = app.pending_cron_run.take()?;
+    let short: String = pending.job_id.chars().take(8).collect();
+    match super::finish_cron_run(
+        profile_home,
+        &pending.job_id,
+        &pending.token,
+        &pending.attempt_id,
+        false,
+        Some("cancelled: TUI exited before the turn completed"),
+    ) {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "Cannot record cron job {short} result on exit: {e}"
+        )),
+    }
+}
+
+/// Order-sensitive wake-channel drain for `/wake` transcripts:
+/// idle + free submit slot takes the text; busy ignores it with a
+/// notice outcome (never queued behind a running turn silently);
+/// an occupied slot queues through the composer's normal queue.
+#[derive(Debug, PartialEq, Eq)]
+enum WakeApply {
+    SubmitQueued,
+    QueuedBehindPending,
+    IgnoredBusy,
+}
+
+fn apply_wake_transcript(
+    app: &mut App,
+    pending_submit: &mut Option<String>,
+    text: String,
+) -> WakeApply {
+    if app.is_busy() {
+        return WakeApply::IgnoredBusy;
+    }
+    if pending_submit.is_none() {
+        *pending_submit = Some(text);
+        WakeApply::SubmitQueued
+    } else {
+        app.queue.push_back(text);
+        WakeApply::QueuedBehindPending
+    }
+}
+
 async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
@@ -18015,6 +18891,13 @@ async fn run_loop<W: Write>(
     let (approval_tx, mut approval_rx) =
         mpsc::channel::<super::approval::PendingApprovalRequest>(4);
     let _approval_keep = approval_tx.clone();
+    // `/wake` listener events: transcripts inject as user turns
+    // through `pending_submit` (idle only; busy ignores with a
+    // notice), notices land as system lines. The kept sender in
+    // `app.wake_tx` keeps `recv` from reporting closed while the
+    // loop runs; the listener task holds its own clone.
+    let (wake_tx, mut wake_rx) = mpsc::channel::<WakeEvent>(8);
+    app.wake_tx = Some(wake_tx);
     let mut needs_clear = false;
     // Live turn's cancel token (`/stop`, Ctrl-C/Esc while busy).
     let mut current_cancel: Option<hermes_agent::CancellationToken> = None;
@@ -18540,6 +19423,33 @@ async fn run_loop<W: Write>(
                     apply_notice(&mut app, &line);
                 }
             }
+            maybe_wake = wake_rx.recv() => {
+                match maybe_wake {
+                    Some(WakeEvent::Transcript(text)) => {
+                        match apply_wake_transcript(&mut app, &mut pending_submit, text) {
+                            WakeApply::SubmitQueued => {}
+                            WakeApply::QueuedBehindPending => {
+                                app.push_system(&[
+                                    "Wake transcript queued behind the pending submit.".to_owned()
+                                ]);
+                            }
+                            WakeApply::IgnoredBusy => {
+                                app.push_system(&[
+                                    "Wake phrase heard while a turn is running; ignored."
+                                        .to_owned(),
+                                ]);
+                            }
+                        }
+                    }
+                    Some(WakeEvent::Notice(line)) => {
+                        apply_notice(&mut app, &line);
+                    }
+                    // The sender half lives in `app.wake_tx` for the
+                    // whole loop, so a closed channel cannot happen;
+                    // treat it as "no listener" and keep going.
+                    None => {}
+                }
+            }
             maybe_approval = approval_rx.recv() => {
                 if let Some(pending) = maybe_approval {
                     app.show_approval(PendingApproval::new(pending.request, pending.reply));
@@ -18664,6 +19574,16 @@ async fn run_loop<W: Write>(
         }
     }
 
+    // Quit-path drain: every `break 'outer` above (quit, channel
+    // close) funnels here, so a still-pending `/cron run` claim
+    // settles cancelled instead of wedging the job until expiry.
+    if let Some(token) = current_cancel.take() {
+        token.cancel();
+    }
+    if let Some(line) = settle_pending_cron_on_exit(&mut app, &ctx.profile_home) {
+        eprintln!("{line}");
+    }
+    disarm_wake_listener(&mut app);
     shutdown.store(true, Ordering::SeqCst);
     drop(key_rx);
     let _ = key_handle.await;
@@ -18694,6 +19614,219 @@ mod tests {
             app.append_line(format!("line {i}"));
         }
         app
+    }
+
+    /// Typed-line perf harness (R4 measurement design, in-process
+    /// form): the composer insert itself is O(draft tail), so any
+    /// per-keystroke growth with transcript size is the whole-
+    /// transcript rebuild in `transcript_lines` on every draw.
+    /// Prints measured numbers (rule 2.3) and bounds them with
+    /// generous headroom so slow CI does not flake; tighten only
+    /// with fresh measurements, never by guessing.
+    #[test]
+    fn typed_line_insert_and_render_cost_harness() {
+        use std::time::Instant;
+        // Insert-only cost on an empty transcript: 200 inserts.
+        let mut empty = App::new("default");
+        let start = Instant::now();
+        for _ in 0..200 {
+            empty.handle_key(key(KeyCode::Char('x')));
+        }
+        let insert_empty_ms = start.elapsed().as_millis();
+        // Single full rebuild at 10k stored lines.
+        let big = app_with_lines(10_000);
+        let start = Instant::now();
+        let lines = transcript_lines(&big, 80);
+        let rebuild_10k_ms = start.elapsed().as_millis();
+        assert!(!lines.is_empty());
+        // Per-keystroke shape: insert + one rebuild, ×200, at 2k lines.
+        let mut app = app_with_lines(2_000);
+        let start = Instant::now();
+        for _ in 0..200 {
+            app.handle_key(key(KeyCode::Char('x')));
+            let _ = transcript_lines(&app, 80);
+        }
+        let per_key_2k_ms = start.elapsed().as_millis();
+        eprintln!(
+            "typed-line harness: insert200_empty={insert_empty_ms}ms rebuild10k={rebuild_10k_ms}ms insert+rebuild200_at2k={per_key_2k_ms}ms (per key {:.2}ms)",
+            per_key_2k_ms as f64 / 200.0
+        );
+        // Bounds are regression tripwires, not budgets: insert-only
+        // must stay two orders below rebuild work, and the 2k-line
+        // per-key loop must stay well under any human-perceptible
+        // stall ceiling on this class of hardware.
+        assert!(
+            insert_empty_ms < 100,
+            "insert-only path regressed: {insert_empty_ms}ms for 200 inserts"
+        );
+        assert!(
+            rebuild_10k_ms < 2_000,
+            "10k-line rebuild regressed: {rebuild_10k_ms}ms"
+        );
+        assert!(
+            per_key_2k_ms < 10_000,
+            "insert+rebuild loop regressed: {per_key_2k_ms}ms for 200 keys at 2k lines"
+        );
+    }
+
+    #[test]
+    fn wake_transcript_injects_as_submit_and_busy_ignores() {
+        // Fake wake source seam: transcripts arrive on the wake
+        // channel exactly as the real listener sends them.
+        let mut app = App::new("default");
+        let mut pending: Option<String> = None;
+        assert_eq!(
+            apply_wake_transcript(&mut app, &mut pending, "book a flight".to_owned()),
+            WakeApply::SubmitQueued
+        );
+        assert_eq!(pending.as_deref(), Some("book a flight"));
+        // Occupied slot queues behind the pending submit.
+        assert_eq!(
+            apply_wake_transcript(&mut app, &mut pending, "second phrase".to_owned()),
+            WakeApply::QueuedBehindPending
+        );
+        assert_eq!(app.queue_len(), 1);
+        // Busy turns ignore wake transcripts entirely.
+        let mut busy = App::new("default");
+        busy.begin_turn("in flight");
+        let mut pending_busy: Option<String> = None;
+        assert_eq!(
+            apply_wake_transcript(&mut busy, &mut pending_busy, "ignored".to_owned()),
+            WakeApply::IgnoredBusy
+        );
+        assert!(pending_busy.is_none());
+        assert_eq!(busy.queue_len(), 0);
+    }
+
+    #[test]
+    fn wake_slash_arms_honestly_without_feature_or_channel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/wake status");
+        let text = joined(&app);
+        if cfg!(feature = "wake") {
+            assert!(text.contains("Wake listener: not armed."), "{text}");
+        } else {
+            assert!(
+                text.contains("compiled without the `wake` feature"),
+                "{text}"
+            );
+            run_cmd(&mut app, &ctx, "/wake on");
+            assert!(
+                joined(&app).contains("needs the `wake` compile-time feature"),
+                "{}",
+                joined(&app)
+            );
+            assert!(!app.wake_armed, "feature-off /wake on changes nothing");
+        }
+        run_cmd(&mut app, &ctx, "/wake off");
+        assert!(joined(&app).contains("Wake listener is not armed."));
+        run_cmd(&mut app, &ctx, "/wake bogus");
+        assert!(joined(&app).contains("Usage: /wake [on|off|status]"));
+    }
+
+    #[test]
+    fn login_already_signed_in_and_settle_lines() {
+        // Already-signed-in: auth.json carrying a nous access token
+        // makes list_providers report logged_in; /login notices and
+        // spawns nothing.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"version":1,"providers":{"nous":{"access_token":"test-token-value"}},"credential_pool":{}}"#,
+        )
+        .expect("auth fixture");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        let outcome = run_cmd(&mut app, &ctx, "/login");
+        assert!(
+            matches!(outcome, SlashOutcome::Handled),
+            "already signed in "
+        );
+        assert!(
+            joined(&app).contains("Already signed in to Nous Portal."),
+            "{}",
+            joined(&app)
+        );
+        // Settle contract (upstream): only the guest placeholder
+        // model settles; user models untouched; resolution failure
+        // still signs in (notice only).
+        assert_eq!(nous_login_settle_line("gpt-4o", Some("openai/gpt-5")), None);
+        assert_eq!(
+            nous_login_settle_line("nous/welcome", Some("nous/welcome"))
+                .map(|l| l.contains("no configured default")),
+            Some(true)
+        );
+        let restored =
+            nous_login_settle_line("nous/welcome", Some("openai/gpt-5-mini")).expect("settle line");
+        assert!(
+            restored.contains("restored to openai/gpt-5-mini"),
+            "{restored}"
+        );
+        assert!(restored.contains("/model openai/gpt-5-mini"), "{restored}");
+        assert!(
+            nous_login_settle_line("nous/welcome", None)
+                .expect("failure line")
+                .contains("pick a model with /model")
+        );
+    }
+
+    #[test]
+    fn quit_path_settles_pending_cron_run_cancelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let now = jiff::ZonedDateTime::now();
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+        let mut job = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::cron("0 9 * * *").expect("schedule"),
+            "morning report",
+        );
+        job.name = Some("morning".to_owned());
+        let seeded = store.create_job(&job, &now).expect("seed job").id;
+        drop(store);
+        let mut app = App::new("default");
+        let outcome = run_cmd(&mut app, &ctx, &format!("/cron run {seeded}"));
+        assert!(matches!(outcome, SlashOutcome::Steer(_)));
+        assert!(app.pending_cron_run.is_some(), "claim armed");
+        // The exit drain settles it cancelled (not delivered).
+        assert_eq!(settle_pending_cron_on_exit(&mut app, dir.path()), None);
+        assert!(app.pending_cron_run.is_none(), "claim drained");
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+        let row = store.get_job(&seeded).expect("get").expect("job");
+        assert_ne!(
+            row.last_status.as_deref(),
+            Some("ok"),
+            "cancelled, not delivered"
+        );
+        assert!(
+            row.claim_token.is_none(),
+            "claim released: job can run again immediately"
+        );
+        // Double-drain is a no-op (nothing pending).
+        assert_eq!(settle_pending_cron_on_exit(&mut app, dir.path()), None);
+    }
+
+    #[test]
+    fn backup_import_force_in_tui_refuses_live_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        let outcome = run_cmd(&mut app, &ctx, "/backup import /tmp/bk.zip --force");
+        assert!(matches!(outcome, SlashOutcome::Handled));
+        assert!(
+            joined(&app).contains("not available inside the TUI"),
+            "{}",
+            joined(&app)
+        );
+        assert!(
+            joined(&app).contains("hermes import /tmp/bk.zip --force"),
+            "{}",
+            joined(&app)
+        );
+        // Without --force the staging outcome is unchanged.
+        let outcome = run_cmd(&mut app, &ctx, "/backup import /tmp/bk.zip");
+        assert!(matches!(outcome, SlashOutcome::BackupImport(ref p) if p == "/tmp/bk.zip"),);
     }
 
     #[test]
@@ -21714,13 +22847,13 @@ mod tests {
         assert!(crate::estop_is_engaged(dir.path()));
         run_cmd(&mut app, &ctx, "/pause off");
         assert!(!crate::estop_is_engaged(dir.path()));
-        run_cmd(&mut app, &ctx, "/login");
+        // `/login` on a fresh TempDir profile: not signed in, so it
+        // aliases the Nous device-code flow (no spawn in tests —
+        // the outcome is asserted, the task is never run).
+        let outcome = run_cmd(&mut app, &ctx, "/login");
         assert!(
-            joined(&app).contains(
-                "/login is not available in this build: Nous account sign-in is not wired into this terminal UI (provider sign-in: /connect <id>). Nothing was changed."
-            ),
-            "{}",
-            joined(&app)
+            matches!(outcome, SlashOutcome::Connect(ref id) if id == "nous"),
+            "expected Connect(nous), "
         );
         let outcome = run_cmd(&mut app, &ctx, "/paste");
         assert!(matches!(outcome, SlashOutcome::Paste));
@@ -21811,7 +22944,7 @@ mod tests {
             "/init [notes]",
             "/plan [task]",
             "/cron [list|add|pause|resume|delete|run|edit] — scheduled jobs",
-            "/kanban [list|show <id>|create <title>|dispatch|claim|complete|block|unblock|promote|link|reclaim <id>…] — board tasks (dispatch = one TUI tick)",
+            "/kanban [list|show <id>|create <title>|dispatch|claim|complete|block|unblock|promote|link|unlink|reclaim|comment|assign|edit|archive|delete|specify|decompose <id>…] — board tasks (dispatch = one TUI tick)",
             "/backup [zip [dest] | import <backup.zip>] — snapshot this profile under backups/snapshot-<timestamp>/ (zip = stored-format archive; import stages a stored backup)",
             "/prompt [text] — compose a prompt in $EDITOR (alias /compose); /system — show the stored system prompt",
             "/insights [days]",
@@ -21824,10 +22957,10 @@ mod tests {
             "/pause [reason] — emergency stop; /pause off resumes",
             "/palette — fuzzy command palette (also Ctrl+P)",
             "/debug [local] — local diagnostics report (nothing uploaded)",
-            "/wake — not available in this build (notice only)",
+            "/wake [on|off|status] — Hey Hermes wake-word listener (needs the `wake` build feature plus sherpa/whisper models under the profile; honest notice otherwise)",
             "/suggestions [accept|dismiss <n>|catalog|clear]",
             "/blueprint [name [slot=value …]]",
-            "/login, /moa, /refine, /review, /handoff — not available in this build (notice only)",
+            "/login — sign in with a Nous account (device code, writes the profile auth.json)",
             "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff — not available in this build (notice only)",
             "/terminal-setup [auto|vscode|cursor|windsurf] — IDE terminal keybindings for multiline input",
         ] {
@@ -23912,7 +25045,6 @@ mod tests {
             !outcome.passed
                 && outcome.exit_code == -1
                 && outcome.output_tail.contains("terminal tool unavailable"),
-            "{outcome:?}"
         );
     }
 
@@ -24604,7 +25736,189 @@ mod tests {
             .to_owned();
         run_cmd(&mut app, &ctx, &format!("/kanban claim {third}"));
         run_cmd(&mut app, &ctx, &format!("/kanban reclaim {third}"));
-        assert!(joined(&app).contains("Released claim"), "{}", joined(&app));
+        assert!(joined(&app).contains("reclaimed."), "{}", joined(&app));
+    }
+
+    #[test]
+    fn kanban_new_verbs_comment_assign_edit_archive_delete_unlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/kanban create first task");
+        run_cmd(&mut app, &ctx, "/kanban create second task");
+        let text = joined(&app);
+        let ids: Vec<&str> = text
+            .split_whitespace()
+            .filter(|w| w.starts_with("t_"))
+            .map(|w| w.trim_end_matches(':'))
+            .collect();
+        assert_eq!(ids.len(), 2, "{text}");
+        let (first, second) = (ids[0].to_owned(), ids[1].to_owned());
+        // Comment + show lists it with the profile author.
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/kanban comment {first} needs review"),
+        );
+        assert!(
+            joined(&app).contains("Commented on task"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, &format!("/kanban show {first}"));
+        assert!(
+            joined(&app).contains("Comment by default: needs review"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/kanban comment");
+        assert!(
+            joined(&app).contains("Usage: /kanban comment"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/kanban comment t_missing hi");
+        assert!(
+            joined(&app).contains("No such task: t_missing"),
+            "{}",
+            joined(&app)
+        );
+        // Assign, then unassign.
+        run_cmd(&mut app, &ctx, &format!("/kanban assign {first} dev"));
+        assert!(joined(&app).contains("assigned to dev"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban assign {first} --none"));
+        assert!(joined(&app).contains("unassigned"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban assign {first}"));
+        assert!(
+            joined(&app).contains("Usage: /kanban assign"),
+            "{}",
+            joined(&app)
+        );
+        // Running task refuses assign with the reclaim hint.
+        run_cmd(&mut app, &ctx, &format!("/kanban claim {first}"));
+        run_cmd(&mut app, &ctx, &format!("/kanban assign {first} dev"));
+        assert!(
+            joined(&app).contains("Reclaim it first"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/kanban reclaim {first} --reason stuck"),
+        );
+        assert!(joined(&app).contains("reclaimed."), "{}", joined(&app));
+        // Edit fields.
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/kanban edit {first} --title renamed task --priority 3"),
+        );
+        assert!(joined(&app).contains("updated."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban show {first}"));
+        assert!(joined(&app).contains("renamed task"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban edit {first}"));
+        assert!(
+            joined(&app).contains("Usage: /kanban edit"),
+            "{}",
+            joined(&app)
+        );
+        // Link then unlink.
+        run_cmd(&mut app, &ctx, &format!("/kanban link {first} {second}"));
+        assert!(joined(&app).contains("Linked"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban unlink {first} {second}"));
+        assert!(joined(&app).contains("Unlinked"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban unlink {first}"));
+        assert!(
+            joined(&app).contains("Usage: /kanban unlink"),
+            "{}",
+            joined(&app)
+        );
+        // Delete gates on archived; archive then delete works.
+        run_cmd(&mut app, &ctx, &format!("/kanban delete {second}"));
+        assert!(
+            joined(&app).contains("Archive it first"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, &format!("/kanban archive {second}"));
+        assert!(joined(&app).contains("archived."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban delete {second}"));
+        assert!(joined(&app).contains("deleted."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, &format!("/kanban show {second}"));
+        assert!(joined(&app).contains("No such task"), "{}", joined(&app));
+    }
+
+    #[test]
+    fn kanban_specify_and_decompose_verbs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ctx = test_ctx(home);
+        let db = hermes_kanban::KanbanDb::open(&home.join("kanban.db")).expect("board");
+        let spec = hermes_kanban::CreateTask {
+            title: "rough root".to_owned(),
+            triage: true,
+            ..Default::default()
+        };
+        let root = db
+            .create_task(&spec, hermes_kanban::now_unix())
+            .expect("root");
+        drop(db);
+        let mut app = App::new("default");
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!(
+                "/kanban specify {} --title clear root --assignee dev",
+                root.id
+            ),
+        );
+        assert!(
+            joined(&app).contains("specified and promoted"),
+            "{}",
+            joined(&app)
+        );
+        // Fresh triage root for decompose via a children JSON file.
+        let db = hermes_kanban::KanbanDb::open(&home.join("kanban.db")).expect("board");
+        let spec2 = hermes_kanban::CreateTask {
+            title: "fan out".to_owned(),
+            triage: true,
+            ..Default::default()
+        };
+        let root2 = db
+            .create_task(&spec2, hermes_kanban::now_unix())
+            .expect("root2");
+        drop(db);
+        let children_path = home.join("children.json");
+        std::fs::write(
+            &children_path,
+            r#"[{"title":"step a"},{"title":"step b","parents":[0]}]"#,
+        )
+        .expect("children file");
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/kanban decompose {} {}", root2.id, children_path.display()),
+        );
+        assert!(joined(&app).contains("Decomposed task"), "{}", joined(&app));
+        assert!(joined(&app).contains("2 children"), "{}", joined(&app));
+        // Missing file and bad JSON refuse without changes.
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/kanban decompose {} /nonexistent/k.json", root2.id),
+        );
+        assert!(
+            joined(&app).contains("Nothing was changed"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/kanban decompose");
+        assert!(
+            joined(&app).contains("Usage: /kanban decompose"),
+            "{}",
+            joined(&app)
+        );
     }
 
     #[test]
