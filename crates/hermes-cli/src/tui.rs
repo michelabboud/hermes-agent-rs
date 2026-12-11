@@ -16457,6 +16457,20 @@ fn apply_yolo_toggle(
             .clone()
             .unwrap_or_else(|| ctx.session_id.clone()),
     );
+    // The session row may not exist until the first turn seeds
+    // it; create it so /yolo works before then (same keep-
+    // existing upsert /title uses).
+    use hermes_store::SessionRepo as _;
+    let _ = ctx
+        .store
+        .ensure_session(&hermes_contracts::EnsureSessionRequest {
+            session_id: sid.clone(),
+            source: "cli".to_owned(),
+            parent_session_id: None,
+            model: None,
+            user_id: None,
+            session_key: None,
+        });
     match ctx
         .store
         .set_session_model_config_key(&sid, "yolo_mode", serde_json::json!(desired))
