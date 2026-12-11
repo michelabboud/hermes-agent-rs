@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blueprint::platform_for_deliver;
 use crate::schedule::{parse_schedule_str, resolve_zone};
-use crate::store::{CronStore, Job, NewJob};
+use crate::store::{CronStore, Job, NewJob, canonical_skill_names};
 use crate::suggestion_catalog::CATALOG;
 use crate::{CronError, CronResult};
 
@@ -348,9 +348,8 @@ impl SuggestionStore {
     /// Accept a pending suggestion: create the real job in `store`
     /// from its `job_spec`, then mark it accepted. `Ok(None)` = no
     /// pending record matches. On job-create failure the suggestion
-    /// stays pending (retry-safe). Specs carrying `skills` are
-    /// refused: `NewJob` has no skills field in this build, and
-    /// silently dropping them would fake the spec.
+    /// stays pending (retry-safe). Spec-carried `skills` persist on
+    /// the job and preload at manual-run time.
     pub fn accept(
         &self,
         reference: &str,
@@ -366,13 +365,6 @@ impl SuggestionStore {
         if found.status != STATUS_PENDING {
             return Ok(None);
         }
-        if !found.job_spec.skills.is_empty() {
-            return Err(CronError::InvalidSuggestion(format!(
-                "suggestion {:?} requires skill(s) {}; scheduled jobs cannot load skills in this build yet",
-                found.title,
-                found.job_spec.skills.join(", ")
-            )));
-        }
         let tz = resolve_zone(tz_name)?;
         let schedule = parse_schedule_str(&found.job_spec.schedule, &tz, now)?;
         let (platform, origin_mapped) = platform_for_deliver(&found.job_spec.deliver);
@@ -384,6 +376,7 @@ impl SuggestionStore {
             .filter(|n| !n.trim().is_empty())
             .or_else(|| Some(found.title.clone()));
         job.tz = tz.iana_name().unwrap_or("UTC").to_owned();
+        job.skills = canonical_skill_names(&found.job_spec.skills);
         job.platform = platform;
         job.target = String::new();
         let created = store.create_job(&job, now)?;
@@ -631,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn accept_bad_schedule_and_skills_stay_pending() {
+    fn accept_bad_schedule_stays_pending_and_skills_persist() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store_in(dir.path());
         let cron = CronStore::open(&dir.path().join("cron.db")).expect("cron store");
@@ -651,15 +644,19 @@ mod tests {
         assert_eq!(cron.list_jobs().expect("jobs").len(), 0);
 
         let mut skill_spec = spec("p", "0 8 * * *");
-        skill_spec.skills = vec!["some-skill".to_owned()];
+        skill_spec.skills = vec!["some-skill".to_owned(), "some-skill".to_owned()];
         store
             .add_suggestion("Skillful", "d", "catalog", skill_spec, "kskill", &now)
             .expect("add2");
-        let err = store
+        let outcome = store
             .accept("2", &cron, "UTC", &now)
-            .expect_err("skills refused");
-        assert!(err.to_string().contains("some-skill"), "{err}");
-        assert_eq!(store.list_pending().expect("pending").len(), 2);
+            .expect("skills accepted")
+            .expect("outcome");
+        // Canonicalized on the way in and persisted on the job.
+        assert_eq!(outcome.job.skills, vec!["some-skill".to_owned()]);
+        let stored = cron.get_job(&outcome.job.id).expect("stored").expect("job");
+        assert_eq!(stored.skills, vec!["some-skill".to_owned()]);
+        assert_eq!(store.list_pending().expect("pending").len(), 1);
     }
 
     #[test]

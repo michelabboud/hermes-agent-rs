@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     repeat_completed INTEGER NOT NULL DEFAULT 0,
     grace_minutes    INTEGER,
     catch_up         INTEGER,
+    skills           TEXT NOT NULL DEFAULT '[]',
     created_ts       INTEGER NOT NULL,
     updated_ts       INTEGER NOT NULL
 );
@@ -156,6 +157,9 @@ pub struct Job {
     pub repeat_completed: i64,
     pub grace_minutes: Option<i64>,
     pub catch_up: Option<bool>,
+    /// Skill names preloaded (in order) before every run of this job
+    /// (Python `skills` list); empty for ordinary prompt jobs.
+    pub skills: Vec<String>,
 }
 
 /// Input for [`CronStore::create_job`]. Defaults match Python: enabled,
@@ -179,6 +183,9 @@ pub struct NewJob {
     pub grace_minutes: Option<i64>,
     /// Per-job catch-up opt-in/out; `None` = Python default resolution.
     pub catch_up: Option<bool>,
+    /// Skills to preload per run; canonicalized on create
+    /// (trim, drop empties, dedupe preserving order).
+    pub skills: Vec<String>,
 }
 
 impl NewJob {
@@ -197,8 +204,46 @@ impl NewJob {
             repeat_times: None,
             grace_minutes: None,
             catch_up: None,
+            skills: Vec::new(),
         }
     }
+}
+
+/// Canonicalize a skill-name list (Python `cron/jobs.py`
+/// `_normalize_skill_list`): trim each name, drop empties, dedupe
+/// preserving first-seen order.
+pub fn canonical_skill_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !out.iter().any(|n| n == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Patch for [`CronStore::update_job`] (Python `update_job` updates
+/// dict). Outer `None` = field untouched. `Some(vec![])` skills
+/// clears the list; `Some(None)` on the nullable knobs clears them
+/// back to the default. A blank `name` is a no-op (upstream).
+#[derive(Debug, Clone, Default)]
+pub struct JobPatch {
+    pub name: Option<String>,
+    pub schedule: Option<Schedule>,
+    pub tz: Option<String>,
+    pub payload: Option<String>,
+    pub platform: Option<String>,
+    pub target: Option<String>,
+    pub skills: Option<Vec<String>>,
+    /// `Some(Some(n))` sets the finite fire budget; `Some(None)`
+    /// clears it back to forever/single default.
+    pub repeat_times: Option<Option<i64>>,
+    pub grace_minutes: Option<Option<i64>>,
+    pub catch_up: Option<Option<bool>>,
+    /// `Some(true)` resumes (paused -> scheduled, stored slot kept);
+    /// `Some(false)` pauses.
+    pub enabled: Option<bool>,
 }
 
 /// A won claim: carries the per-claim token (the fence for finish/heartbeat),
@@ -262,7 +307,21 @@ fn mint_id() -> String {
 const JOB_COLUMNS: &str = "id, name, kind, expr, interval_minutes, run_at_ts, tz, \
     payload_kind, payload, platform, target, next_due_ts, enabled, state, \
     claim_token, claim_owner, claim_expires_ts, last_run_ts, last_status, \
-    repeat_times, repeat_completed, grace_minutes, catch_up";
+    repeat_times, repeat_completed, grace_minutes, catch_up, skills";
+
+/// Column index of `skills` in [`JOB_COLUMNS`] (parse-error reporting).
+const SKILLS_COLUMN_INDEX: usize = 23;
+
+fn skills_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<String>> {
+    let text: String = row.get("skills")?;
+    serde_json::from_str::<Vec<String>>(&text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            SKILLS_COLUMN_INDEX,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        )
+    })
+}
 
 fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let kind: String = row.get("kind")?;
@@ -298,6 +357,7 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         repeat_completed: row.get("repeat_completed")?,
         grace_minutes: row.get("grace_minutes")?,
         catch_up: row.get::<_, Option<i64>>("catch_up")?.map(|v| v != 0),
+        skills: skills_from_row(row)?,
     })
 }
 
@@ -347,6 +407,17 @@ impl CronStore {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA_SQL)?;
+        // Idempotent migration for databases created before the
+        // `skills` column existed (CREATE TABLE IF NOT EXISTS does
+        // not retrofit existing tables).
+        let has_skills: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'skills'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_skills == 0 {
+            tx.execute_batch("ALTER TABLE jobs ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'")?;
+        }
         tx.commit()?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -376,7 +447,10 @@ impl CronStore {
                 "grace_minutes must be between 0 and 1440 (0 = never catch up), got {minutes}"
             )));
         }
-        if input.payload.trim().is_empty() && input.payload_kind != "script" {
+        let skills = canonical_skill_names(&input.skills);
+        // A skills-bearing job may carry an empty prompt body: its
+        // skills are preloaded at run time (upstream prompt-or-skills).
+        if input.payload.trim().is_empty() && input.payload_kind != "script" && skills.is_empty() {
             return Err(CronError::InvalidSchedule(
                 "empty payload: a job needs a prompt or script body".into(),
             ));
@@ -413,11 +487,13 @@ impl CronStore {
             JobState::Paused
         };
         let conn = self.conn.lock().unwrap();
+        let skills_json = serde_json::to_string(&skills)
+            .map_err(|e| CronError::InvalidSchedule(format!("skills: {e}")))?;
         conn.execute(
             "INSERT INTO jobs (id, name, kind, expr, interval_minutes, run_at_ts, tz, \
              payload_kind, payload, platform, target, next_due_ts, enabled, state, \
-             repeat_times, grace_minutes, catch_up, created_ts, updated_ts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+             repeat_times, grace_minutes, catch_up, skills, created_ts, updated_ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
             params![
                 id,
                 input.name,
@@ -436,6 +512,7 @@ impl CronStore {
                 input.repeat_times,
                 input.grace_minutes,
                 input.catch_up.map(i64::from),
+                skills_json,
                 now_s,
             ],
         )?;
@@ -542,6 +619,202 @@ impl CronStore {
              updated_ts = ?3 WHERE id = ?1",
             params![id, new_next, now_ts(now)],
         )?;
+        drop(conn);
+        self.get_job(id)?
+            .ok_or_else(|| CronError::NotFound(format!("job {id}")))
+    }
+
+    /// Resolve a user/agent-supplied reference: exact id wins, else a
+    /// case-insensitive exact name match. `Ok(None)` = no match;
+    /// several name matches are an ambiguous-reference error naming
+    /// the candidate ids (upstream `resolve_job_ref`).
+    pub fn resolve_job_ref(&self, token: &str) -> CronResult<Option<Job>> {
+        if let Some(job) = self.get_job(token)? {
+            return Ok(Some(job));
+        }
+        let needle = token.trim().to_lowercase();
+        let matches: Vec<Job> = self
+            .list_jobs()?
+            .into_iter()
+            .filter(|job| {
+                job.name
+                    .as_deref()
+                    .is_some_and(|name| name.trim().to_lowercase() == needle)
+            })
+            .collect();
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(matches.into_iter().next()),
+            _ => Err(CronError::InvalidState(
+                format!("job reference {token:?}"),
+                format!(
+                    "ambiguous job name; matches: {}",
+                    matches
+                        .iter()
+                        .map(|job| job.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )),
+        }
+    }
+
+    /// Apply a [`JobPatch`] (upstream `update_job`): merge over the
+    /// stored row in one transaction, revalidate the merged record,
+    /// and recompute `next_due_ts` only when schedule or zone changed.
+    /// A paused job stays paused across a schedule change (its stored
+    /// slot updates; upstream only reactivates non-paused jobs).
+    /// Terminal completed jobs refuse re-activation (enable or
+    /// reschedule). A live claim is left untouched — the claim-token
+    /// fence on finish still protects the runner.
+    pub fn update_job(&self, id: &str, patch: &JobPatch, now: &Zoned) -> CronResult<Job> {
+        fn invalid(message: String) -> CronError {
+            CronError::InvalidSchedule(message)
+        }
+        let now_s = now_ts(now);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
+        let Some(job) = tx.query_row(&sql, params![id], job_from_row).optional()? else {
+            return Err(CronError::NotFound(format!("job {id}")));
+        };
+        if job.state == JobState::Completed
+            && (patch.enabled == Some(true) || patch.schedule.is_some())
+        {
+            return Err(CronError::InvalidState(
+                format!("job {id}"),
+                "terminal completed jobs cannot be re-enabled or rescheduled".into(),
+            ));
+        }
+        if job.state == JobState::Completed && patch.enabled == Some(false) {
+            return Err(CronError::InvalidState(
+                format!("job {id}"),
+                "terminal completed jobs cannot be paused".into(),
+            ));
+        }
+        // Name: blank is a no-op, never a clear (upstream).
+        let name = match &patch.name {
+            Some(candidate) if !candidate.trim().is_empty() => Some(candidate.trim().to_owned()),
+            _ => job.name.clone(),
+        };
+        let skills = match &patch.skills {
+            Some(list) => canonical_skill_names(list),
+            None => job.skills.clone(),
+        };
+        let payload = patch.payload.clone().unwrap_or_else(|| job.payload.clone());
+        if payload.trim().is_empty() && job.payload_kind != "script" && skills.is_empty() {
+            return Err(invalid(
+                "empty payload: a job needs a prompt or script body".into(),
+            ));
+        }
+        let platform = match &patch.platform {
+            Some(value) if value.trim().is_empty() => {
+                return Err(invalid("platform must not be empty".into()));
+            }
+            Some(value) => value.trim().to_owned(),
+            None => job.platform.clone(),
+        };
+        let target = match &patch.target {
+            Some(value) if value.trim().is_empty() && !job.target.is_empty() => {
+                return Err(invalid("target must not be empty".into()));
+            }
+            Some(value) => value.trim().to_owned(),
+            None => job.target.clone(),
+        };
+        let tz_name = match &patch.tz {
+            Some(value) => resolve_zone(value)?.iana_name().unwrap_or("UTC").to_owned(),
+            None => job.tz.clone(),
+        };
+        let tz = resolve_zone(&tz_name)?;
+        let schedule = patch
+            .schedule
+            .clone()
+            .unwrap_or_else(|| job.schedule.clone());
+        let repeat_times = match patch.repeat_times {
+            Some(Some(times)) if times < 1 => {
+                return Err(invalid(format!(
+                    "repeat must be a positive integer, got {times}"
+                )));
+            }
+            Some(v) => v,
+            None => job.repeat_times,
+        };
+        let grace_minutes = match patch.grace_minutes {
+            Some(Some(minutes)) if !(0..=24 * 60).contains(&minutes) => {
+                return Err(invalid(format!(
+                    "grace_minutes must be between 0 and 1440 (0 = never catch up), got {minutes}"
+                )));
+            }
+            Some(v) => v,
+            None => job.grace_minutes,
+        };
+        let catch_up = match patch.catch_up {
+            Some(v) => v,
+            None => job.catch_up,
+        };
+        // Next-due recomputation: only a schedule/zone change moves
+        // the slot (a resumed job with no stored slot recomputes too).
+        let schedule_changed = patch.schedule.is_some() || patch.tz.is_some();
+        let (enabled, state) = match patch.enabled {
+            Some(true) => (true, JobState::Scheduled),
+            Some(false) => (false, JobState::Paused),
+            None => (job.enabled, job.state),
+        };
+        let next_due_ts = if schedule_changed {
+            match &schedule {
+                Schedule::Once { run_at_ts } => Some(*run_at_ts),
+                recurring => match recurring.next_after(now, &tz)? {
+                    Some(z) => Some(z.timestamp().as_second()),
+                    None => {
+                        return Err(invalid("schedule has no future occurrence".into()));
+                    }
+                },
+            }
+        } else if patch.enabled == Some(true) && job.next_due_ts.is_none() {
+            match &schedule {
+                Schedule::Once { run_at_ts } => Some(*run_at_ts),
+                recurring => recurring
+                    .next_after(now, &tz)?
+                    .map(|z| z.timestamp().as_second()),
+            }
+        } else {
+            job.next_due_ts
+        };
+        let (expr, interval_minutes, run_at_ts) = match &schedule {
+            Schedule::Cron { expr } => (Some(expr.clone()), None, None),
+            Schedule::Interval { minutes } => (None, Some(*minutes), None),
+            Schedule::Once { run_at_ts } => (None, None, Some(*run_at_ts)),
+        };
+        let skills_json =
+            serde_json::to_string(&skills).map_err(|e| invalid(format!("skills: {e}")))?;
+        tx.execute(
+            "UPDATE jobs SET name = ?2, kind = ?3, expr = ?4, interval_minutes = ?5, \
+             run_at_ts = ?6, tz = ?7, payload = ?8, platform = ?9, target = ?10, \
+             next_due_ts = ?11, enabled = ?12, state = ?13, repeat_times = ?14, \
+             grace_minutes = ?15, catch_up = ?16, skills = ?17, updated_ts = ?18 \
+             WHERE id = ?1",
+            params![
+                id,
+                name,
+                schedule.kind_str(),
+                expr,
+                interval_minutes,
+                run_at_ts,
+                tz_name,
+                payload,
+                platform,
+                target,
+                next_due_ts,
+                i64::from(enabled),
+                state.as_str(),
+                repeat_times,
+                grace_minutes,
+                catch_up.map(i64::from),
+                skills_json,
+                now_s,
+            ],
+        )?;
+        tx.commit()?;
         drop(conn);
         self.get_job(id)?
             .ok_or_else(|| CronError::NotFound(format!("job {id}")))
@@ -750,6 +1023,71 @@ impl CronStore {
         }))
     }
 
+    /// CAS-claim a job for an immediate manual fire (upstream
+    /// `claim_job_for_fire(manual=True)` extra-fire): same token/lease
+    /// and ledger transaction as [`Self::claim_due`], but WITHOUT the
+    /// due predicate and WITHOUT advancing `next_due_ts` — the pending
+    /// scheduled slot stays pending. Wins only when the job is
+    /// enabled, scheduled, and holds no live claim (expired ok);
+    /// missing, paused, disabled, completed, or already-claimed jobs
+    /// return `Ok(None)` (callers re-read to tell which). The attempt
+    /// row's `scheduled_ts` is the manual-fire instant (`now`).
+    /// Settle with [`Self::finish_claim_manual`], which does not
+    /// consume the repeat budget (upstream extra-fire `mark_job_run`).
+    pub fn claim_manual(
+        &self,
+        job_id: &str,
+        owner: &str,
+        now: &Zoned,
+        claim_ttl_seconds: i64,
+    ) -> CronResult<Option<ClaimedJob>> {
+        let now_s = now_ts(now);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
+        let Some(snapshot) = tx
+            .query_row(&sql, params![job_id], job_from_row)
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if !snapshot.enabled || snapshot.state != JobState::Scheduled {
+            return Ok(None);
+        }
+        if let (Some(_), Some(expires)) = (snapshot.claim_token.as_ref(), snapshot.claim_expires_ts)
+            && expires > now_s
+        {
+            return Ok(None); // live claim held elsewhere
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let attempt_id = uuid::Uuid::new_v4().simple().to_string();
+        let expires = now_s + claim_ttl_seconds;
+        let changed = tx.execute(
+            "UPDATE jobs SET claim_token = ?2, claim_owner = ?3, claim_at_ts = ?4, \
+             claim_expires_ts = ?5, updated_ts = ?4 \
+             WHERE id = ?1 AND enabled = 1 AND state = 'scheduled' \
+               AND (claim_token IS NULL OR claim_expires_ts IS NULL OR claim_expires_ts <= ?4)",
+            params![job_id, token, owner, now_s, expires],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO attempts (id, job_id, scheduled_ts, claimed_ts, status, missed_count) \
+             VALUES (?1, ?2, ?3, ?4, 'claimed', 0)",
+            params![attempt_id, job_id, now_s, now_s],
+        )?;
+        tx.commit()?;
+        Ok(Some(ClaimedJob {
+            job: snapshot,
+            token,
+            attempt_id,
+            scheduled_ts: now_s,
+            missed_count: 0,
+            fire: true,
+        }))
+    }
+
     /// Refresh a live claim's lease (Python `heartbeat_fire_claim`):
     /// compare-and-refresh on the token, so a stale runner cannot extend a
     /// claim another owner has since taken. Returns whether we still own it.
@@ -768,6 +1106,27 @@ impl CronStore {
             params![job_id, token, now_s, now_s + claim_ttl_seconds],
         )?;
         Ok(changed == 1)
+    }
+
+    /// Settle a manual-fire claim (upstream extra-fire `mark_job_run`):
+    /// same token fence and attempt stamping as [`Self::finish_claim`]
+    /// but the repeat budget is NOT consumed and a one-shot is NOT
+    /// completed — state and `next_due_ts` stay exactly as stored
+    /// (the pending scheduled slot still fires later).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_claim_manual(
+        &self,
+        job_id: &str,
+        token: &str,
+        attempt_id: &str,
+        delivered: bool,
+        receipt_id: Option<&str>,
+        error: Option<&str>,
+        now: &Zoned,
+    ) -> CronResult<()> {
+        self.settle_claim(
+            job_id, token, attempt_id, delivered, receipt_id, error, now, false,
+        )
     }
 
     /// Settle a fired claim (Python `mark_job_run` reduced to delivery):
@@ -789,6 +1148,23 @@ impl CronStore {
         receipt_id: Option<&str>,
         error: Option<&str>,
         now: &Zoned,
+    ) -> CronResult<()> {
+        self.settle_claim(
+            job_id, token, attempt_id, delivered, receipt_id, error, now, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_claim(
+        &self,
+        job_id: &str,
+        token: &str,
+        attempt_id: &str,
+        delivered: bool,
+        receipt_id: Option<&str>,
+        error: Option<&str>,
+        now: &Zoned,
+        count_repeat: bool,
     ) -> CronResult<()> {
         let now_s = now_ts(now);
         let mut conn = self.conn.lock().unwrap();
@@ -815,14 +1191,19 @@ impl CronStore {
                 "attempt is not in claimed state".into(),
             ));
         }
-        let completed_count = job.repeat_completed + 1;
-        let exhausted = job
-            .repeat_times
-            .is_some_and(|times| completed_count >= times);
-        let once = !job.schedule.is_recurring();
+        let completed_count = if count_repeat {
+            job.repeat_completed + 1
+        } else {
+            job.repeat_completed
+        };
+        let exhausted = count_repeat
+            && job
+                .repeat_times
+                .is_some_and(|times| completed_count >= times);
+        let once = count_repeat && !job.schedule.is_recurring();
         let (state, next_due) = if once || exhausted {
             (JobState::Completed.as_str(), None)
-        } else {
+        } else if count_repeat {
             // next_due_ts already advanced at claim; keep current value.
             let current: Option<i64> = tx.query_row(
                 "SELECT next_due_ts FROM jobs WHERE id = ?1",
@@ -830,6 +1211,10 @@ impl CronStore {
                 |r| r.get(0),
             )?;
             (JobState::Scheduled.as_str(), current)
+        } else {
+            // Manual extra-fire: state and pending slot unchanged
+            // (a pause taken mid-run also survives the settle).
+            (job.state.as_str(), job.next_due_ts)
         };
         let last_status = if delivered { "ok" } else { "delivery_failed" };
         tx.execute(

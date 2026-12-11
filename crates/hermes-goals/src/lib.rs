@@ -29,31 +29,42 @@
 //!
 //! # What's deliberately outside
 //!
-//! The judge LLM call, gate shell execution + freeze hashing, goal/
-//! loop slash-command dispatch, and gateway admission/watcher glue
-//! stay seams (injected closures/traits or caller-owned), per the
-//! Wave 4 package boundary. See each module's docs.
+//! The judge LLM call and gate shell execution stay seams
+//! (injected closures/traits owned by the driver); judge prompt
+//! construction, gate evaluation, and freeze hashing live here
+//! ([`judge`], [`gates`]). Goal/loop slash-command dispatch and
+//! gateway admission/watcher glue stay caller-owned.
 
 pub mod error;
+pub mod gates;
 pub mod goal_state;
 pub mod goal_store;
 pub mod judge;
 pub mod loop_state;
 pub mod loop_store;
+pub mod probes;
 pub mod runner;
 pub mod store;
 
 pub use error::{GoalsError, Result};
+pub use gates::{
+    CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE, FREEZE_MAX_FILES, FREEZE_SKIP_DIRS,
+    GATE_OUTPUT_TAIL_CHARS, GateDecision, GateOutcome, GateRunner, build_gate,
+    changed_frozen_paths, check_gates, freeze_digest, render_gates,
+};
 pub use goal_state::{GoalState, GoalStatus, parse_contract};
 pub use goal_store::{GoalStore, JudgeRecord};
 pub use judge::{
-    CapHit, JudgeOutcome, JudgeVerdict, ParsedJudge, WaitDirective, parse_judge_response,
+    CapHit, JUDGE_CONTRACT_MAX_CHARS, JUDGE_GOAL_MAX_CHARS, JUDGE_RESPONSE_MAX_CHARS,
+    JUDGE_SUBGOALS_MAX_CHARS, JUDGE_SYSTEM_PROMPT, JudgeOutcome, JudgeVerdict, ParsedJudge,
+    WaitDirective, build_goal_judge_prompts, next_continuation_prompt, parse_judge_response,
 };
 pub use loop_state::{LoopMode, LoopState, LoopStatus, format_interval};
 pub use loop_store::{
     CompleteOutcome, CompleteStop, LoopCadence, LoopDefinition, LoopSettings, LoopStore,
     digest_response, new_claim_token, response_signals_complete,
 };
+pub use probes::{NeverWaitingProbe, SESSION_WAIT_RECENCY_THRESHOLD_S, SessionProbe};
 pub use runner::{RunConfig, RunReport, StopReason, TurnFn, run_loop};
 pub use store::{
     FOREIGN_DB_NAMES, GOAL_KEY_PREFIX, InMemoryStateMetaStore, LOOP_KEY_PREFIX, StateMetaStore,

@@ -18,6 +18,7 @@ use hermes_session_rules::automation::GoalGate;
 use crate::error::{GoalsError, Result};
 use crate::goal_state::{GoalState, GoalStatus};
 use crate::judge::{self, JudgeOutcome};
+use crate::probes::SessionProbe;
 use crate::store::{StateMetaStore, goal_key};
 
 /// Max pid/session barrier park before lazy expiry (Python
@@ -393,6 +394,23 @@ impl<S: StateMetaStore> GoalStore<S> {
         })
     }
 
+    /// Persist driver-recorded gate results (attempts, last exit
+    /// code/tail) over the stored gate list. The driver runs
+    /// [`crate::gates::check_gates`] on a cloned state and lands
+    /// the outcome here on every path (Continue, Pause, Pass) —
+    /// upstream `_save()` discipline. Bounded CAS retries like
+    /// the judge counters; invalid gate rows are refused typed.
+    pub fn record_gate_results(&self, session_id: &str, gates: &[GoalGate]) -> Result<GoalState> {
+        for gate in gates {
+            gate.validate().map_err(GoalsError::from)?;
+        }
+        let gates = gates.to_vec();
+        self.update_goal_with_retry(session_id, DEFAULT_COUNTER_RETRIES, move |s| {
+            s.gates.clone_from(&gates);
+            Ok(())
+        })
+    }
+
     // --- wait barrier ---------------------------------------------------
 
     fn require_active(state: &GoalState) -> Result<()> {
@@ -513,25 +531,20 @@ impl<S: StateMetaStore> GoalStore<S> {
     /// clear (Python `is_waiting`): a satisfied/expired barrier is
     /// cleared via CAS best-effort — a lost race still reports the
     /// computed verdict without rewriting. Probes are injected:
-    /// `pid_alive`, `session_waiting`, `live_delegations`.
+    /// `pid_alive`, `session_probe`, `live_delegations`.
     pub fn is_waiting(
         &self,
         session_id: &str,
         now: f64,
         pid_alive: impl Fn(i64) -> bool,
-        session_waiting: impl Fn(&str) -> bool,
+        session_probe: &dyn SessionProbe,
         live_delegations: impl Fn() -> i64,
     ) -> Result<bool> {
         let Some((state, raw)) = self.get_goal_raw(session_id)? else {
             return Ok(false);
         };
-        let still = Self::barrier_still_waiting(
-            &state,
-            now,
-            &pid_alive,
-            &session_waiting,
-            &live_delegations,
-        );
+        let still =
+            Self::barrier_still_waiting(&state, now, &pid_alive, session_probe, &live_delegations);
         if !still && state.has_wait_barrier() {
             let key = goal_key(session_id)?;
             let mut next = state.clone();
@@ -548,11 +561,11 @@ impl<S: StateMetaStore> GoalStore<S> {
         state: &GoalState,
         now: f64,
         pid_alive: &dyn Fn(i64) -> bool,
-        session_waiting: &dyn Fn(&str) -> bool,
+        session_probe: &dyn SessionProbe,
         live_delegations: &dyn Fn() -> i64,
     ) -> bool {
         let mut still = if let Some(sess) = &state.waiting_on_session {
-            session_waiting(sess)
+            session_probe.session_waiting(sess)
         } else if let Some(pid) = state.waiting_on_pid {
             pid_alive(pid)
         } else if state.waiting_until != 0.0 {

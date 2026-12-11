@@ -208,22 +208,28 @@ fn cron_create_list_pause_resume_delete_roundtrip() {
 }
 
 #[test]
-fn cron_unavailable_verbs_and_missing_arguments_fail_honestly() {
+fn cron_run_edit_missing_store_fail_honestly() {
     let home = tempfile::tempdir().unwrap();
     for verb in ["run", "edit"] {
         let out = run(home.path(), &["cron", verb, "abc123"]);
         assert!(!out.status.success(), "{verb} must exit nonzero");
+        // run reports the missing store; edit with no field flags
+        // is a usage error before any store access.
+        let expected = if verb == "run" {
+            "No scheduled jobs yet. Nothing was changed."
+        } else {
+            "Usage: hermes cron edit <id>"
+        };
         assert!(
-            stderr(&out).contains(&format!("hermes cron {verb}: not available in this build")),
+            stderr(&out).contains(expected),
             "{verb} got: {}",
             stderr(&out)
         );
-        assert!(
-            stderr(&out).contains("Nothing was changed."),
-            "got: {}",
-            stderr(&out)
-        );
     }
+    assert!(
+        !home.path().join("cron.db").exists(),
+        "refusals must not create the store"
+    );
     // Missing id is a clap usage error (exit 2), like upstream.
     let out = run(home.path(), &["cron", "pause"]);
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));

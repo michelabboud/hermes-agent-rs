@@ -218,7 +218,14 @@ impl CodexTransport {
             body["tool_choice"] = json!("auto");
             body["parallel_tool_calls"] = json!(true);
         }
-        if let Some(cap) = self.config.max_output_tokens {
+        // Per-request cap wins over config; `temperature` is never
+        // emitted on the Responses wire (upstream strips it on the
+        // official route, `agent/transports/codex.py`).
+        if let Some(cap) = req
+            .max_tokens
+            .map(u64::from)
+            .or(self.config.max_output_tokens)
+        {
             body["max_output_tokens"] = json!(cap);
         }
         if let Some(effort) = &req.reasoning_effort {
@@ -253,7 +260,7 @@ impl CodexTransport {
 }
 
 /// Lowercased hostname of a base URL (scheme, port, and path stripped).
-fn hostname_of(base_url: &str) -> String {
+pub(crate) fn hostname_of(base_url: &str) -> String {
     let after_scheme = base_url
         .split_once("://")
         .map_or(base_url, |(_, rest)| rest);
@@ -1667,6 +1674,38 @@ mod tests {
         let req = base.with_reasoning_effort(Some("none".into()));
         let (body, _) = transport.build_wire(&req, false).unwrap();
         assert_eq!(body["reasoning"]["effort"], "none");
+    }
+
+    #[test]
+    fn build_wire_request_max_tokens_overrides_config() {
+        let transport = transport();
+        let base = NormalizedRequest::new("gpt-5-codex", sample_messages());
+        let (body, _) = transport.build_wire(&base, false).unwrap();
+        assert!(body.get("max_output_tokens").is_none(), "{body}");
+        assert!(body.get("temperature").is_none(), "{body}");
+        let req = base.clone().with_max_tokens(Some(16));
+        let (body, _) = transport.build_wire(&req, false).unwrap();
+        assert_eq!(body["max_output_tokens"], json!(16));
+        let capped = CodexTransport::new(
+            CodexConfig::new(
+                "https://chatgpt.com/backend-api/codex",
+                None,
+                Some("gpt-5-codex".into()),
+            )
+            .with_max_output_tokens(999),
+        );
+        let (body, _) = capped.build_wire(&base, false).unwrap();
+        assert_eq!(body["max_output_tokens"], json!(999));
+        let (body, _) = capped.build_wire(&req, false).unwrap();
+        assert_eq!(
+            body["max_output_tokens"],
+            json!(16),
+            "request wins over config"
+        );
+        // Temperature is never emitted on the Responses wire.
+        let req = base.with_temperature(Some(0.0));
+        let (body, _) = transport.build_wire(&req, false).unwrap();
+        assert!(body.get("temperature").is_none(), "{body}");
     }
 
     #[test]

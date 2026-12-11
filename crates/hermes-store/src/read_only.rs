@@ -747,7 +747,12 @@ mod tests {
             ],
             "only rows up to the through row are copied"
         );
-        assert_eq!(session_counts(&reader, "fork-prefix"), (3, 0, 0));
+        // Append semantics: the copied assistant row carries one
+        // tool_calls entry, so tool_call_count is 1 (the pre-
+        // harmonization role='tool' recount said 0 here; the
+        // append path is the locked semantics — see holder.rs
+        // recount_session_on_conn).
+        assert_eq!(session_counts(&reader, "fork-prefix"), (3, 1, 0));
     }
 
     #[test]

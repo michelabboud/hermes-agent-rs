@@ -12,10 +12,10 @@
 //!   skills are never seeded).
 //! - Archive moves the skill directory to `<skills_root>/.archive/`
 //!   (flattened by skill name, timestamp suffix on collision) and
-//!   flips the ledger state — but writes no mutation-audit ledger
-//!   entry (no `skill_ledger` in this build) and does not touch the
-//!   destination mtime (no utime without a new dependency).
-//!   TODO(proto): audit ledger + utime with the snapshot follow-up.
+//!   flips the ledger state, appending a mutation-audit entry (see
+//!   [`crate::audit`]). Destination mtime is not touched (no utime
+//!   without a new dependency).
+//!   TODO(proto): utime to match upstream `archive_skill`.
 //! - `PROTECTED_BUILTINS` ("plan", upstream curator prompt rule) is
 //!   never archived here even if a stale agent record names it.
 
@@ -134,6 +134,11 @@ pub fn archive_skill_dir(
     }
     move_dir(&entry.dir, &dest)?;
     Ok(dest)
+}
+
+/// [`move_dir`] for sibling modules (backup staging/restore).
+pub(crate) fn move_dir_pub(src: &Path, dest: &Path) -> Result<(), String> {
+    move_dir(src, dest)
 }
 
 fn move_dir(src: &Path, dest: &Path) -> Result<(), String> {
@@ -278,9 +283,19 @@ pub fn apply_automatic_transitions(
                 continue;
             };
             if !dry_run {
+                let before = crate::audit::capture_hashes(&entry.dir);
                 match archive_skill_dir(entry, skills_root, now_epoch) {
-                    Ok(_) => {
+                    Ok(dest) => {
                         ledger.set_state(&row.name, "archived", &now_iso)?;
+                        audit_transition(
+                            skills_root,
+                            &row.name,
+                            "archive",
+                            &format!("moved to {}", dest.display()),
+                            serde_json::json!({"before": before}),
+                            now_epoch,
+                            &mut outcome.errors,
+                        );
                     }
                     Err(e) => {
                         outcome
@@ -297,16 +312,530 @@ pub fn apply_automatic_transitions(
             outcome.stale_names.push(row.name.clone());
             if !dry_run {
                 ledger.set_state(&row.name, "stale", &now_iso)?;
+                audit_transition(
+                    skills_root,
+                    &row.name,
+                    "mark_stale",
+                    "active -> stale (inactivity threshold)",
+                    serde_json::json!({}),
+                    now_epoch,
+                    &mut outcome.errors,
+                );
             }
         } else if anchor > stale_cutoff && current == "stale" {
             outcome.counts.reactivated += 1;
             outcome.reactivated_names.push(row.name.clone());
             if !dry_run {
                 ledger.set_state(&row.name, "active", &now_iso)?;
+                audit_transition(
+                    skills_root,
+                    &row.name,
+                    "reactivate",
+                    "stale -> active",
+                    serde_json::json!({}),
+                    now_epoch,
+                    &mut outcome.errors,
+                );
             }
         }
     }
     Ok(outcome)
+}
+
+/// Append one audit entry for a transition mutation. The profile
+/// home is `skills_root`'s parent (`<home>/logs/curator/audit.jsonl`);
+/// a rootless path (bare relative `skills`) audits under `./logs`.
+/// Failures land in `errors` — the mutation already happened, and
+/// the entry must never be silently claimed.
+fn audit_transition(
+    skills_root: &Path,
+    skill: &str,
+    action: &str,
+    detail: &str,
+    evidence: serde_json::Value,
+    now_epoch: i64,
+    errors: &mut Vec<String>,
+) {
+    let home = skills_root.parent().unwrap_or(Path::new("."));
+    if let Err(e) =
+        crate::audit::append_audit(home, "curator", action, skill, detail, evidence, now_epoch)
+    {
+        errors.push(format!("{skill}: audit entry ({action}) not written: {e}"));
+    }
+}
+
+// ---------------------------------------------------------------------
+// Consolidation (proposal-application model).
+//
+// Upstream forks a live agent (`agent/curator.py::_run_llm_review`)
+// that mutates skills through `skill_manage` tool calls. This build
+// has no such tool, so consolidation is single-shot: one judge call
+// returns structured proposals WITH full umbrella `SKILL.md` bodies
+// (`into_body`), and this module applies each proposal atomically
+// under strict validation. A proposal without a body can never
+// archive its sources — that is upstream's absorbed-content guard
+// (`tools/skill_manager_guards.py` consolidation delete guard).
+// Prompt text below is adapted from upstream
+// `agent/curator.py::CURATOR_REVIEW_PROMPT` / `CURATOR_DRY_RUN_BANNER`.
+// TODO(proto): fork-loop parity after a skill_manage tool exists;
+// support-file demotion into umbrella `references/` is also deferred.
+// ---------------------------------------------------------------------
+
+/// Character budget for the consolidation judge context (candidate
+/// list + bodies). Exceeding it refuses the whole pass with an
+/// explicit error — never a silently truncated fake pass.
+pub const MAX_CONSOLIDATION_CONTEXT_CHARS: usize = 120_000;
+
+/// System prompt for the consolidation judge (adapted from upstream
+/// `CURATOR_REVIEW_PROMPT` hard rules; see module note above).
+pub const CURATOR_CONSOLIDATION_SYSTEM_PROMPT: &str = "\
+You are the Hermes skill curator. Review the agent-created skills listed by the user and propose consolidations into umbrella skills.\n\
+Hard rules:\n\
+- Only merge skills that genuinely belong to one umbrella topic; when in doubt, leave them alone.\n\
+- Never propose merging, pruning, or renaming a pinned skill.\n\
+- Every consolidation MUST carry `into_body`: the FULL replacement SKILL.md text for the umbrella, inlining the distilled content of every source skill. A merge without the full body is useless.\n\
+- The umbrella keeps a stable name; prefer an existing skill as `into` when one fits, otherwise name a new umbrella.\n\
+- Do not propose deletions without absorption: prunings are refused by the applier, so express removals as consolidations.\n\
+Reply with exactly one fenced ```yaml block and nothing else:\n\
+```yaml\n\
+consolidations:\n\
+  - from: <source-skill>\n\
+    into: <umbrella-skill>\n\
+    reason: <why these belong together>\n\
+    into_body: |\n\
+      <full SKILL.md text for the umbrella>\n\
+prunings: []\n\
+```";
+
+/// Dry-run banner prepended to the user prompt (upstream shape).
+pub const CURATOR_DRY_RUN_BANNER: &str = "\
+DRY RUN: proposals only — nothing will be applied. Still return the same YAML block.";
+
+/// One consolidation candidate rendered into the judge prompt.
+#[derive(Debug, Clone)]
+pub struct ConsolidationCandidate {
+    pub name: String,
+    pub state: String,
+    pub pinned: bool,
+    pub body: String,
+}
+
+/// Build `(system, user)` for the consolidation judge. `Err` when
+/// the rendered context exceeds [`MAX_CONSOLIDATION_CONTEXT_CHARS`].
+pub fn build_consolidation_prompt(
+    candidates: &[ConsolidationCandidate],
+    dry_run: bool,
+) -> Result<(String, String), String> {
+    let mut user = String::new();
+    if dry_run {
+        user.push_str(CURATOR_DRY_RUN_BANNER);
+        user.push_str("\n\n");
+    }
+    user.push_str("Candidate skills (name/state/pinned, then SKILL.md body):\n");
+    for c in candidates {
+        user.push_str(&format!(
+            "\n--- skill: {} (state={}, pinned={}) ---\n{}\n",
+            c.name, c.state, c.pinned, c.body
+        ));
+    }
+    if user.chars().count() > MAX_CONSOLIDATION_CONTEXT_CHARS {
+        return Err(format!(
+            "consolidation context is {} chars, over the {MAX_CONSOLIDATION_CONTEXT_CHARS} budget; refusing the pass (nothing was merged)",
+            user.chars().count()
+        ));
+    }
+    Ok((CURATOR_CONSOLIDATION_SYSTEM_PROMPT.to_owned(), user))
+}
+
+/// One `consolidations[]` proposal from the judge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConsolidationProposal {
+    pub from: String,
+    pub into: String,
+    pub reason: String,
+    pub into_body: String,
+}
+
+/// One `prunings[]` proposal (always refused by the applier).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruningProposal {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Extract and parse the fenced ```yaml block of a consolidation
+/// reply. `Err` (naming the problem) on a missing fence, malformed
+/// YAML, or a non-mapping top level — the caller treats every
+/// parse failure as prune-only, never as an empty success.
+pub fn parse_consolidation_proposals(
+    text: &str,
+) -> Result<(Vec<ConsolidationProposal>, Vec<PruningProposal>), String> {
+    let block = extract_yaml_fence(text)
+        .ok_or_else(|| "no fenced ```yaml block in consolidation reply".to_string())?;
+    let value = hermes_yaml::parse_yaml_to_value(&block)
+        .map_err(|e| format!("consolidation YAML malformed: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "consolidation YAML top level is not a mapping".to_string())?;
+    let str_field = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut consolidations = Vec::new();
+    if let Some(items) = obj
+        .get("consolidations")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in items {
+            consolidations.push(ConsolidationProposal {
+                from: str_field(item, "from"),
+                into: str_field(item, "into"),
+                reason: str_field(item, "reason"),
+                into_body: str_field(item, "into_body"),
+            });
+        }
+    }
+    let mut prunings = Vec::new();
+    if let Some(items) = obj.get("prunings").and_then(serde_json::Value::as_array) {
+        for item in items {
+            prunings.push(PruningProposal {
+                name: str_field(item, "name"),
+                reason: str_field(item, "reason"),
+            });
+        }
+    }
+    Ok((consolidations, prunings))
+}
+
+fn extract_yaml_fence(text: &str) -> Option<String> {
+    let mut inside = false;
+    let mut block: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !inside && (trimmed == "```yaml" || trimmed == "```yml") {
+            inside = true;
+            block = Some(String::new());
+        } else if inside && trimmed == "```" {
+            return block;
+        } else if inside {
+            block.as_mut().expect("inside").push_str(line);
+            block.as_mut().expect("inside").push('\n');
+        }
+    }
+    None
+}
+
+/// One applied consolidation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedConsolidation {
+    pub from: String,
+    pub into: String,
+    pub created: bool,
+}
+
+/// One refused proposal with its reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedProposal {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Outcome of [`apply_consolidations`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConsolidationOutcome {
+    pub applied: Vec<AppliedConsolidation>,
+    pub refused: Vec<RefusedProposal>,
+    pub errors: Vec<String>,
+}
+
+/// Validate and apply judge proposals, one proposal atomically.
+///
+/// Validation (any failure refuses that proposal, the pass
+/// continues): `from` is a discovered profile-tier skill with an
+/// agent-created ledger record, unpinned, unlocked, unprotected
+/// (cron-referenced), and not a protected builtin; `into` is either
+/// an existing skill passing the same checks or a new slug; no
+/// duplicate `from`; `into_body` non-empty and scanner-clean when
+/// a scanner is supplied. `prunings[]` entries are always refused
+/// (deterministic transitions own staleness archival; a prune
+/// without absorption is how content gets lost).
+///
+/// Apply order per proposal: write the umbrella body (backing up
+/// the prior `SKILL.md` bytes in memory), then archive `from`.
+/// Any failure restores the umbrella and leaves `from` untouched.
+/// With `dry_run`, validation runs and would-apply proposals are
+/// reported — zero writes, zero audit entries.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_consolidations(
+    ledger: &mut UsageLedger,
+    discovered: &[SkillEntry],
+    protected: &HashSet<String>,
+    skills_root: &Path,
+    proposals: &[ConsolidationProposal],
+    prunings: &[PruningProposal],
+    now_epoch: i64,
+    dry_run: bool,
+    scanner: Option<&dyn crate::SecretScanner>,
+) -> ConsolidationOutcome {
+    let now_iso = format_iso(now_epoch);
+    let by_name: BTreeMap<&str, &SkillEntry> =
+        discovered.iter().map(|e| (e.name.as_str(), e)).collect();
+    let locked: HashSet<String> = ledger.locked_skill_names().into_iter().collect();
+    let mut outcome = ConsolidationOutcome::default();
+    let mut seen_from: HashSet<String> = HashSet::new();
+
+    // Eligibility shared by `from` and an existing `into` (free fn
+    // shape so the apply closure can mutably borrow the ledger).
+    fn eligible(
+        ledger: &UsageLedger,
+        locked: &HashSet<String>,
+        protected: &HashSet<String>,
+        name: &str,
+        entry: &SkillEntry,
+    ) -> Result<(), String> {
+        if PROTECTED_BUILTINS.contains(&name) {
+            return Err(format!("{name} is a protected builtin"));
+        }
+        if entry.tier != RootTier::Profile {
+            return Err(format!("{name} is not a profile-tier skill"));
+        }
+        let Some(rec) = ledger.get(name) else {
+            return Err(format!("{name} has no usage record (not agent-curated)"));
+        };
+        if rec.created_by.as_deref() != Some("agent") {
+            return Err(format!("{name} is not agent-created"));
+        }
+        if rec.pinned {
+            return Err(format!("{name} is pinned"));
+        }
+        if rec.locked || locked.contains(name) {
+            return Err(format!("{name} is locked"));
+        }
+        if protected.contains(name) {
+            return Err(format!("{name} is referenced by a cron job"));
+        }
+        Ok(())
+    }
+
+    for proposal in proposals {
+        let refuse = |outcome: &mut ConsolidationOutcome, reason: String| {
+            outcome.refused.push(RefusedProposal {
+                name: proposal.from.clone(),
+                reason,
+            });
+        };
+        if proposal.from.is_empty() || proposal.into.is_empty() {
+            refuse(
+                &mut outcome,
+                "proposal is missing `from` or `into`".to_owned(),
+            );
+            continue;
+        }
+        if proposal.from == proposal.into {
+            refuse(&mut outcome, "from and into are the same skill".to_owned());
+            continue;
+        }
+        if !seen_from.insert(proposal.from.clone()) {
+            refuse(
+                &mut outcome,
+                "duplicate `from` (first proposal wins)".to_owned(),
+            );
+            continue;
+        }
+        if proposal.into_body.trim().is_empty() {
+            refuse(
+                &mut outcome,
+                "into_body is empty; a merge without the umbrella body would lose the source content".to_owned(),
+            );
+            continue;
+        }
+        if let Some(scanner) = scanner
+            && !scanner.scan_text(&proposal.into_body).is_empty()
+        {
+            refuse(&mut outcome, "into_body failed the secret scan".to_owned());
+            continue;
+        }
+        let Some(from_entry) = by_name.get(proposal.from.as_str()).copied() else {
+            refuse(
+                &mut outcome,
+                format!("{} is not a discovered skill", proposal.from),
+            );
+            continue;
+        };
+        if let Err(e) = eligible(ledger, &locked, protected, &proposal.from, from_entry) {
+            refuse(&mut outcome, e);
+            continue;
+        }
+        // Resolve `into`: existing skill (same checks) or new slug.
+        enum IntoTarget {
+            Existing(SkillEntry),
+            New { slug: String, dir: PathBuf },
+        }
+        let target: IntoTarget = match by_name.get(proposal.into.as_str()).copied() {
+            Some(entry) => {
+                if let Err(e) = eligible(ledger, &locked, protected, &proposal.into, entry) {
+                    refuse(&mut outcome, e);
+                    continue;
+                }
+                IntoTarget::Existing(entry.clone())
+            }
+            None => {
+                let slug = crate::discovery::slugify(&proposal.into);
+                if slug.is_empty() {
+                    refuse(
+                        &mut outcome,
+                        format!(
+                            "into {:?} does not slugify to a usable skill name",
+                            proposal.into
+                        ),
+                    );
+                    continue;
+                }
+                let dir = skills_root.join(&slug);
+                if dir.exists() {
+                    refuse(
+                        &mut outcome,
+                        format!(
+                            "into directory {} exists but is not a discovered skill",
+                            dir.display()
+                        ),
+                    );
+                    continue;
+                }
+                IntoTarget::New { slug, dir }
+            }
+        };
+        let (into_name, into_dir, into_path, created) = match &target {
+            IntoTarget::Existing(entry) => (
+                entry.name.clone(),
+                entry.dir.clone(),
+                entry.path.clone(),
+                false,
+            ),
+            IntoTarget::New { slug, dir } => {
+                (slug.clone(), dir.clone(), dir.join("SKILL.md"), true)
+            }
+        };
+        if dry_run {
+            outcome.applied.push(AppliedConsolidation {
+                from: proposal.from.clone(),
+                into: into_name,
+                created,
+            });
+            continue;
+        }
+        // Apply: umbrella first (prior bytes kept for restore),
+        // then archive the source.
+        let before_bytes: Option<Vec<u8>> = if created {
+            None
+        } else {
+            match std::fs::read(&into_path) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    refuse(
+                        &mut outcome,
+                        format!("cannot read current {into_name} body: {e}"),
+                    );
+                    continue;
+                }
+            }
+        };
+        let before_hashes = if created {
+            Vec::new()
+        } else {
+            crate::audit::capture_hashes(&into_dir)
+        };
+        let restore_into = |outcome: &mut ConsolidationOutcome| match &before_bytes {
+            Some(bytes) => {
+                if let Err(e) = crate::atomic_write(&into_path, bytes) {
+                    outcome
+                        .errors
+                        .push(format!("{}: umbrella restore failed: {e}", proposal.from));
+                }
+            }
+            None => {
+                let _ = std::fs::remove_dir_all(&into_dir);
+            }
+        };
+        let apply_result: Result<(), String> = (|| {
+            std::fs::create_dir_all(&into_dir)
+                .map_err(|e| format!("cannot create {}: {e}", into_dir.display()))?;
+            crate::atomic_write(&into_path, proposal.into_body.as_bytes())
+                .map_err(|e| format!("cannot write {}: {e}", into_path.display()))?;
+            let dest = archive_skill_dir(from_entry, skills_root, now_epoch)?;
+            match ledger.set_state(&proposal.from, "archived", &now_iso) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = move_dir_pub(&dest, &from_entry.dir);
+                    return Err(format!(
+                        "ledger refused to archive {} after the move (moved back)",
+                        proposal.from
+                    ));
+                }
+                Err(e) => {
+                    let _ = move_dir_pub(&dest, &from_entry.dir);
+                    return Err(format!(
+                        "cannot archive {} in ledger: {e} (moved back)",
+                        proposal.from
+                    ));
+                }
+            }
+            if created {
+                ledger
+                    .record_created(&into_name, Some("agent"))
+                    .map_err(|e| format!("cannot record creation of {into_name}: {e}"))?;
+            } else {
+                ledger
+                    .bump_patch(&into_name)
+                    .map_err(|e| format!("cannot bump patch count for {into_name}: {e}"))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = apply_result {
+            restore_into(&mut outcome);
+            outcome.refused.push(RefusedProposal {
+                name: proposal.from.clone(),
+                reason: format!("apply failed: {e}; umbrella restored, source left in place"),
+            });
+            continue;
+        }
+        audit_transition(
+            skills_root,
+            &proposal.from,
+            "consolidate",
+            &format!("absorbed into {into_name}"),
+            serde_json::json!({
+                "absorbed_into": into_name,
+                "reason": proposal.reason,
+            }),
+            now_epoch,
+            &mut outcome.errors,
+        );
+        audit_transition(
+            skills_root,
+            &into_name,
+            if created { "create" } else { "patch" },
+            &format!("umbrella for {}: {}", proposal.from, proposal.reason),
+            serde_json::json!({"before": before_hashes, "from": proposal.from}),
+            now_epoch,
+            &mut outcome.errors,
+        );
+        outcome.applied.push(AppliedConsolidation {
+            from: proposal.from.clone(),
+            into: into_name,
+            created,
+        });
+    }
+
+    for pruning in prunings {
+        outcome.refused.push(RefusedProposal {
+            name: pruning.name.clone(),
+            reason: "pruning proposals are refused: deterministic transitions own staleness archival, and a prune without absorption loses content".to_owned(),
+        });
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -668,5 +1197,207 @@ mod tests {
         assert!(!ledger.set_state("a", "bogus", &now).expect("bogus"));
         assert!(!ledger.set_state("missing", "stale", &now).expect("missing"));
         assert!(!ledger.reanchor_clock("missing", &now).expect("reanchor"));
+    }
+
+    fn two_skill_fixture() -> (tempfile::TempDir, UsageLedger, Vec<SkillEntry>, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let d1 = skill_dir(root, "src-one");
+        let d2 = skill_dir(root, "src-two");
+        std::fs::write(d1.join("SKILL.md"), "# one").expect("body1");
+        std::fs::write(d2.join("SKILL.md"), "# two").expect("body2");
+        // One ledger file holding both agent records.
+        std::fs::create_dir_all(root.join("skills")).expect("skills dir");
+        let map = BTreeMap::from([
+            ("src-one".to_owned(), agent_record(NOW)),
+            ("src-two".to_owned(), agent_record(NOW)),
+        ]);
+        let path = root.join("skills").join(".usage.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&map).expect("encode")).expect("ledger");
+        let ledger = UsageLedger::load(&path).expect("reload");
+        let discovered = vec![
+            entry("src-one", RootTier::Profile, &d1),
+            entry("src-two", RootTier::Profile, &d2),
+        ];
+        let skills_root = root.join("skills");
+        (dir, ledger, discovered, skills_root)
+    }
+
+    #[test]
+    fn consolidation_applies_and_refuses_per_proposal() {
+        let (dir, mut ledger, discovered, skills_root) = two_skill_fixture();
+        let root = dir.path();
+        let proposals = vec![
+            ConsolidationProposal {
+                from: "src-one".into(),
+                into: "Umbrella Topic".into(),
+                reason: "same topic".into(),
+                into_body: "# Umbrella\nmerged".into(),
+            },
+            // Duplicate from: refused, first wins.
+            ConsolidationProposal {
+                from: "src-one".into(),
+                into: "src-two".into(),
+                reason: "dup".into(),
+                into_body: "x".into(),
+            },
+            // Empty body: refused.
+            ConsolidationProposal {
+                from: "src-two".into(),
+                into: "umbrella-topic".into(),
+                reason: "no body".into(),
+                into_body: "  ".into(),
+            },
+        ];
+        let prunings = vec![PruningProposal {
+            name: "src-two".into(),
+            reason: "stale".into(),
+        }];
+        let out = apply_consolidations(
+            &mut ledger,
+            &discovered,
+            &HashSet::new(),
+            &skills_root,
+            &proposals,
+            &prunings,
+            NOW,
+            false,
+            None,
+        );
+        assert_eq!(out.applied.len(), 1, "{out:?}");
+        assert_eq!(out.applied[0].into, "umbrella-topic");
+        assert!(out.applied[0].created);
+        assert_eq!(out.refused.len(), 3, "{out:?}");
+        // Umbrella written, source archived, src-two untouched.
+        assert_eq!(
+            std::fs::read_to_string(skills_root.join("umbrella-topic/SKILL.md")).expect("umbrella"),
+            "# Umbrella\nmerged"
+        );
+        assert!(!skills_root.join("src-one").exists());
+        assert!(skills_root.join(".archive/src-one/SKILL.md").exists());
+        assert!(skills_root.join("src-two").exists());
+        assert_eq!(ledger.get("src-one").expect("rec").state, "archived");
+        // Audit entries appended under <home>/logs/curator/.
+        let audit = crate::audit::list_audit(root);
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.action == "consolidate" && e.skill == "src-one"),
+            "{audit:?}"
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.action == "create" && e.skill == "umbrella-topic"),
+            "{audit:?}"
+        );
+    }
+
+    #[test]
+    fn consolidation_refuses_pinned_and_builtin_and_dry_run_writes_nothing() {
+        let (dir, mut ledger, mut discovered, skills_root) = two_skill_fixture();
+        let root = dir.path();
+        // Pin src-one in the ledger file via the loaded ledger.
+        ledger.set_pinned("src-one", true).expect("pin");
+        // A protected builtin candidate.
+        let d3 = skill_dir(root, "plan");
+        std::fs::write(d3.join("SKILL.md"), "# plan").expect("plan body");
+        let mut plan_rec = agent_record(NOW);
+        plan_rec.created_by = Some("agent".into());
+        ledger
+            .seed_record_if_missing("plan", &iso(NOW))
+            .expect("seed plan");
+        // Force plan agent-created via record_created.
+        ledger
+            .record_created("plan", Some("agent"))
+            .expect("plan agent");
+        let _ = &mut plan_rec;
+        discovered.push(entry("plan", RootTier::Profile, &d3));
+
+        let proposals = vec![
+            ConsolidationProposal {
+                from: "src-one".into(),
+                into: "umb".into(),
+                reason: "pinned".into(),
+                into_body: "body".into(),
+            },
+            ConsolidationProposal {
+                from: "plan".into(),
+                into: "umb".into(),
+                reason: "builtin".into(),
+                into_body: "body".into(),
+            },
+            ConsolidationProposal {
+                from: "src-two".into(),
+                into: "umb".into(),
+                reason: "ok but dry".into(),
+                into_body: "body".into(),
+            },
+        ];
+        let out = apply_consolidations(
+            &mut ledger,
+            &discovered,
+            &HashSet::new(),
+            &skills_root,
+            &proposals,
+            &[],
+            NOW,
+            true,
+            None,
+        );
+        assert_eq!(out.applied.len(), 1, "{out:?}");
+        assert_eq!(out.refused.len(), 2, "{out:?}");
+        assert!(!skills_root.join("umb").exists(), "dry run writes nothing");
+        assert!(skills_root.join("src-two").exists());
+        assert!(
+            crate::audit::list_audit(root).is_empty(),
+            "dry run audits nothing"
+        );
+    }
+
+    #[test]
+    fn parse_proposals_fence_and_failures() {
+        let text = "here you go:\n```yaml\nconsolidations:\n  - from: a\n    into: b\n    reason: r\n    into_body: |\n      hello\nprunings:\n  - name: c\n    reason: old\n```\n";
+        let (cons, prunes) = parse_consolidation_proposals(text).expect("parse");
+        assert_eq!(cons.len(), 1);
+        assert_eq!(cons[0].from, "a");
+        assert_eq!(cons[0].into_body, "hello\n");
+        assert_eq!(prunes.len(), 1);
+        assert!(parse_consolidation_proposals("no fence").is_err());
+        assert!(parse_consolidation_proposals("```yaml\n- just\n- a\n- list\n```").is_err());
+        // Budget refusal is explicit, never silent truncation.
+        let big = vec![ConsolidationCandidate {
+            name: "big".into(),
+            state: "active".into(),
+            pinned: false,
+            body: "x".repeat(MAX_CONSOLIDATION_CONTEXT_CHARS + 10),
+        }];
+        assert!(build_consolidation_prompt(&big, false).is_err());
+    }
+
+    #[test]
+    fn transitions_append_audit_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let d = skill_dir(root, "old-one");
+        let mut ledger = ledger_with("old-one", agent_record(NOW - 31 * 86_400), root);
+        let discovered = vec![entry("old-one", RootTier::Profile, &d)];
+        let out = apply_automatic_transitions(
+            &mut ledger,
+            &discovered,
+            &HashSet::new(),
+            &root.join("skills"),
+            NOW,
+            14,
+            30,
+            false,
+        )
+        .expect("transitions");
+        assert_eq!(out.counts.archived, 1, "{out:?}");
+        let audit = crate::audit::list_audit(root);
+        assert_eq!(audit.len(), 1, "{audit:?}");
+        assert_eq!(audit[0].action, "archive");
+        assert_eq!(audit[0].actor, "curator");
+        assert_eq!(audit[0].skill, "old-one");
     }
 }

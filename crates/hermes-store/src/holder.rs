@@ -98,6 +98,62 @@ pub(crate) fn is_busy_error(err: &rusqlite::Error) -> bool {
     }
 }
 
+/// `SUM` expression counting tool calls over live rows with
+/// append-path semantics (repo.rs `tool_calls_count`): array
+/// payloads count their length, `NULL`/JSON-null count 0, any
+/// other stored value counts 1. `json_valid` guards first —
+/// `json_type` errors on invalid JSON.
+const TOOL_CALLS_SUM_SQL: &str = "COALESCE(SUM(CASE \
+    WHEN tool_calls IS NULL THEN 0 \
+    WHEN NOT json_valid(tool_calls) THEN 1 \
+    WHEN json_type(tool_calls) = 'array' THEN json_array_length(tool_calls) \
+    WHEN json_type(tool_calls) = 'null' THEN 0 \
+    ELSE 1 END), 0)";
+
+/// Correlated live-row tool-call count for `sessions.id` rows
+/// (full literal; `concat!` takes literals only).
+const ACTIVE_TOOL_CALL_COUNT_SQL: &str = "(SELECT COALESCE(SUM(CASE \
+    WHEN tool_calls IS NULL THEN 0 \
+    WHEN NOT json_valid(tool_calls) THEN 1 \
+    WHEN json_type(tool_calls) = 'array' THEN json_array_length(tool_calls) \
+    WHEN json_type(tool_calls) = 'null' THEN 0 \
+    ELSE 1 END), 0) FROM messages WHERE session_id = sessions.id AND active = 1)";
+/// Correlated live-message count for `sessions.id` rows.
+const ACTIVE_MESSAGE_COUNT_SQL: &str =
+    "(SELECT COUNT(*) FROM messages WHERE session_id = sessions.id AND active = 1)";
+
+/// Single-statement repair for existing databases: recompute
+/// `message_count`/`tool_call_count` only where they disagree
+/// with the live rows. Runs inside the open-init transaction, so
+/// a crash mid-open leaves the old counts (repair re-runs next
+/// open) — never a partial mix. Idempotent by construction.
+fn recount_mismatched_sessions_sql() -> String {
+    format!(
+        "UPDATE sessions SET message_count = {ACTIVE_MESSAGE_COUNT_SQL}, \
+         tool_call_count = {ACTIVE_TOOL_CALL_COUNT_SQL} \
+         WHERE message_count IS NOT {ACTIVE_MESSAGE_COUNT_SQL} \
+            OR tool_call_count IS NOT {ACTIVE_TOOL_CALL_COUNT_SQL}"
+    )
+}
+
+/// Recompute one session's denormalized counts from its live
+/// rows (the single recount source for every holder write path;
+/// the append path increments to the same values by
+/// construction). `conn` may be the writer connection or a
+/// transaction over it.
+fn recount_session_on_conn(conn: &Connection, session_id: &str) -> StoreResult<()> {
+    conn.execute(
+        &format!(
+            "UPDATE sessions SET \
+               message_count = (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
+               tool_call_count = (SELECT {TOOL_CALLS_SUM_SQL} FROM messages WHERE session_id = ?1 AND active = 1) \
+             WHERE id = ?1"
+        ),
+        rusqlite::params![session_id],
+    )?;
+    Ok(())
+}
+
 /// Uniform random value in `[0, 1)` from a process-local xorshift64*
 /// seeded by the wall clock and pid. Jitter only needs decorrelation
 /// between contenders, not cryptographic quality.
@@ -429,7 +485,7 @@ impl StoreHolder {
         let id = session_id.as_str().to_owned();
         self.run_write::<usize>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
             let cut: Option<i64> = conn.query_row(
-                "SELECT MAX(id) FROM messages WHERE session_id = ?1 AND role = 'user' AND active = 1",
+                "SELECT MAX(id) FROM messages WHERE session_id = ?1 AND role = 'user' AND active = 1 AND COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn')",
                 rusqlite::params![id],
                 |row| row.get::<_, Option<i64>>(0),
             )?;
@@ -440,17 +496,7 @@ impl StoreHolder {
                 "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id >= ?2 AND active = 1",
                 rusqlite::params![id, cut],
             )?;
-            let (message_count, tool_count): (i64, i64) = conn.query_row(
-                "SELECT \
-                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
-                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND role = 'tool')",
-                rusqlite::params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            conn.execute(
-                "UPDATE sessions SET message_count = ?1, tool_call_count = ?2 WHERE id = ?3",
-                rusqlite::params![message_count, tool_count, id],
-            )?;
+            recount_session_on_conn(conn, &id)?;
             Ok(removed)
         })
     }
@@ -499,11 +545,7 @@ impl StoreHolder {
             let Some(carrier_idx) = active.iter().position(|(_, role)| role != "system") else {
                 return Ok(0);
             };
-            if active.len()
-                <= keep_last
-                    .saturating_add(carrier_idx)
-                    .saturating_add(1)
-            {
+            if active.len() <= keep_last.saturating_add(carrier_idx).saturating_add(1) {
                 return Ok(0);
             }
             let mut tail_start = active.len().saturating_sub(keep_last);
@@ -528,17 +570,7 @@ impl StoreHolder {
                  WHERE session_id = ?1 AND id > ?2 AND id < ?3 AND active = 1",
                 rusqlite::params![id, carrier_id, tail_id],
             )?;
-            let (message_count, tool_count): (i64, i64) = conn.query_row(
-                "SELECT \
-                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
-                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND role = 'tool')",
-                rusqlite::params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            conn.execute(
-                "UPDATE sessions SET message_count = ?1, tool_call_count = ?2 WHERE id = ?3",
-                rusqlite::params![message_count, tool_count, id],
-            )?;
+            recount_session_on_conn(conn, &id)?;
             Ok(dropped)
         })
     }
@@ -560,11 +592,9 @@ impl StoreHolder {
         let id = session_id.as_str().to_owned();
         self.run_write::<usize>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
             let session_row: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM sessions WHERE id = ?1",
-                    [&id],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT 1 FROM sessions WHERE id = ?1", [&id], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             if session_row.is_none() {
                 return Err(StoreError::Contracts(ContractsError::NotFound {
@@ -581,20 +611,21 @@ impl StoreHolder {
                 )
                 .optional()?;
             let Some((role, active, compressed)) = target else {
-                return Err(StoreError::Contracts(ContractsError::InvalidInput(format!(
-                    "message {target_message_id} not found in session {id}"
-                ))));
+                return Err(StoreError::Contracts(ContractsError::InvalidInput(
+                    format!("message {target_message_id} not found in session {id}"),
+                )));
             };
             if role != "user" {
-                return Err(StoreError::Contracts(ContractsError::InvalidInput(format!(
-                    "rewind target must be a 'user' message \
+                return Err(StoreError::Contracts(ContractsError::InvalidInput(
+                    format!(
+                        "rewind target must be a 'user' message \
                      (got role='{role}', id={target_message_id})"
-                ))));
+                    ),
+                )));
             }
             if compressed != 0 {
                 return Err(StoreError::Contracts(ContractsError::InvalidInput(
-                    "rewind target is a compressed summary carrier; use /undo instead"
-                        .to_owned(),
+                    "rewind target is a compressed summary carrier; use /undo instead".to_owned(),
                 )));
             }
             if active != 1 {
@@ -604,17 +635,10 @@ impl StoreHolder {
                 "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id >= ?2 AND active = 1",
                 rusqlite::params![id, target_message_id],
             )?;
-            let (message_count, tool_count): (i64, i64) = conn.query_row(
-                "SELECT \
-                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
-                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND role = 'tool')",
-                rusqlite::params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
+            recount_session_on_conn(conn, &id)?;
             conn.execute(
-                "UPDATE sessions SET message_count = ?1, tool_call_count = ?2, \
-                 rewind_count = COALESCE(rewind_count, 0) + 1 WHERE id = ?3",
-                rusqlite::params![message_count, tool_count, id],
+                "UPDATE sessions SET rewind_count = COALESCE(rewind_count, 0) + 1 WHERE id = ?1",
+                rusqlite::params![id],
             )?;
             Ok(removed)
         })
@@ -692,11 +716,9 @@ impl StoreHolder {
                 }));
             };
             let existing: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM sessions WHERE id = ?1",
-                    [&child],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT 1 FROM sessions WHERE id = ?1", [&child], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             if existing.is_some() {
                 return Err(StoreError::Contracts(ContractsError::Conflict(format!(
@@ -724,19 +746,17 @@ impl StoreHolder {
                     )
                     .optional()?;
                 if through_row.is_none() {
-                    return Err(StoreError::Contracts(ContractsError::InvalidInput(format!(
-                        "through message {through} not found in session {parent}"
-                    ))));
+                    return Err(StoreError::Contracts(ContractsError::InvalidInput(
+                        format!("through message {through} not found in session {parent}"),
+                    )));
                 }
             }
             let child_title: Option<String> = match &title {
                 Some(text) => {
                     let duplicate: Option<i64> = conn
-                        .query_row(
-                            "SELECT 1 FROM sessions WHERE title = ?1",
-                            [text],
-                            |row| row.get(0),
-                        )
+                        .query_row("SELECT 1 FROM sessions WHERE title = ?1", [text], |row| {
+                            row.get(0)
+                        })
                         .optional()?;
                     if duplicate.is_some() {
                         return Err(StoreError::Contracts(ContractsError::Conflict(format!(
@@ -746,9 +766,7 @@ impl StoreHolder {
                     Some(text.clone())
                 }
                 None => match parent_title.as_deref() {
-                    Some(text) if !text.is_empty() => {
-                        Some(next_title_in_lineage(conn, text)?)
-                    }
+                    Some(text) if !text.is_empty() => Some(next_title_in_lineage(conn, text)?),
                     _ => None,
                 },
             };
@@ -805,17 +823,7 @@ impl StoreHolder {
                  AND (?3 IS NULL OR id <= ?3) ORDER BY id ASC",
                 rusqlite::params![child, parent, through_message_id],
             )?;
-            let (message_count, tool_count): (i64, i64) = conn.query_row(
-                "SELECT \
-                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1), \
-                   (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND role = 'tool')",
-                rusqlite::params![child],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            conn.execute(
-                "UPDATE sessions SET message_count = ?1, tool_call_count = ?2 WHERE id = ?3",
-                rusqlite::params![message_count, tool_count, child],
-            )?;
+            recount_session_on_conn(conn, &child)?;
             Ok(SessionRecord {
                 session_id: SessionId::new(child.clone()),
                 source,
@@ -1194,6 +1202,13 @@ fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
         tx.execute("UPDATE messages SET active = 1 WHERE active IS NULL", [])?;
     }
 
+    // Recount harmonization (existing-DB repair): sessions whose
+    // denormalized counts drifted from the append-path semantics
+    // (older recounts counted tool-role rows instead) are
+    // recomputed in this same transaction; mismatched-only, so a
+    // clean store writes nothing.
+    tx.execute(&recount_mismatched_sessions_sql(), [])?;
+
     let existing: Option<i64> = tx
         .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
             row.get(0)
@@ -1409,6 +1424,83 @@ mod tests {
             "detail must name the holder pid: {}",
             format_holder(&found)
         );
+    }
+
+    #[test]
+    fn recount_harmonizes_tool_call_semantics_and_open_repairs() {
+        // Append semantics (repo.rs): array length / scalar 1 /
+        // NULL 0 summed over live rows — NOT a count of tool-role
+        // rows. Seed a session where the two disagree, corrupt
+        // the stored counts, then prove (a) open-time repair and
+        // (b) undo recount both land on append semantics.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let sid = "recount-session";
+        {
+            let holder = StoreHolder::open_own_db(&path).expect("open holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at) VALUES (?1, 'tui', 1.0)",
+                        [sid],
+                    )?;
+                    // user, assistant(tool_calls=[2 calls]), tool row,
+                    // assistant(tool_calls scalar object), assistant(null)
+                    let rows: [(&str, Option<&str>); 5] = [
+                        ("user", None),
+                        ("assistant", Some("[{\"id\":\"a\"},{\"id\":\"b\"}]")),
+                        ("tool", None),
+                        ("assistant", Some("{\"id\":\"c\"}")),
+                        ("assistant", None),
+                    ];
+                    for (role, calls) in rows {
+                        conn.execute(
+                            "INSERT INTO messages (session_id, role, tool_calls, timestamp, active) \
+                             VALUES (?1, ?2, ?3, 1.0, 1)",
+                            rusqlite::params![sid, role, calls],
+                        )?;
+                    }
+                    conn.execute(
+                        "UPDATE sessions SET message_count = 99, tool_call_count = 42 WHERE id = ?1",
+                        [sid],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed");
+            // Holder drops here (writer lock released for reopen).
+        }
+        let holder = StoreHolder::open_own_db(&path).expect("reopen repairs counts");
+        holder
+            .with_connection(|conn| {
+                let (mc, tc): (i64, i64) = conn.query_row(
+                    "SELECT message_count, tool_call_count FROM sessions WHERE id = ?1",
+                    [sid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                // 5 live rows; tool semantics: 2 + 0 + 1 + 0 = 3
+                // (the old role='tool' recount would say 1).
+                assert_eq!(mc, 5, "open repair message_count");
+                assert_eq!(tc, 3, "open repair tool_call_count");
+                Ok(())
+            })
+            .expect("read repaired");
+        // Undo recount: deactivating from the user row onward
+        // removes everything; counts fall to zero via the same fn.
+        let removed = holder
+            .undo_last_exchange(&SessionId::new(sid.to_owned()))
+            .expect("undo");
+        assert_eq!(removed, 5);
+        holder
+            .with_connection(|conn| {
+                let (mc, tc): (i64, i64) = conn.query_row(
+                    "SELECT message_count, tool_call_count FROM sessions WHERE id = ?1",
+                    [sid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!((mc, tc), (0, 0));
+                Ok(())
+            })
+            .expect("read after undo");
     }
 
     #[test]

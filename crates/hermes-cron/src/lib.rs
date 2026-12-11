@@ -44,6 +44,7 @@ pub use error::{CronError, CronResult};
 pub use schedule::{Schedule, parse_duration_minutes, parse_schedule_str};
 pub use scheduler::{DueJob, Scheduler, TickOutcome};
 pub use store::{
-    Attempt, ClaimedJob, CronStore, DelegationRecord, DelegationState, Job, JobState, NewJob,
+    Attempt, ClaimedJob, CronStore, DelegationRecord, DelegationState, Job, JobPatch, JobState,
+    NewJob, canonical_skill_names,
 };
 pub use suggestions::{AcceptOutcome, JobSpec, SUGGESTIONS_FILE_NAME, Suggestion, SuggestionStore};

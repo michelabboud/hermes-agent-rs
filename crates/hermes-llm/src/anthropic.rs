@@ -183,10 +183,17 @@ impl AnthropicTransport {
 
     fn build_body(&self, req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
         let model = normalize_model_name(&self.resolve_model(req)?);
-        let max_tokens = self
-            .config
+        // Per-request cap wins over config, then the per-model
+        // table. `temperature` is deliberately NOT emitted on this
+        // wire: upstream forbids non-default sampling temperature
+        // on Opus 4.7+ / unknown Claude models
+        // (`agent/anthropic_adapter.py` `_forbids_sampling_params`)
+        // and this port has no equivalent predicate, so the
+        // provider default applies (honest omission, not a fake 0).
+        let max_tokens = req
             .max_tokens
             .filter(|n| *n > 0)
+            .or_else(|| self.config.max_tokens.filter(|n| *n > 0))
             .unwrap_or_else(|| anthropic_max_output(&model));
         let (system, messages) = convert_messages(&req.messages, req.tools.is_empty());
         let mut body = json!({
@@ -1699,6 +1706,46 @@ mod tests {
         let req = base.with_reasoning_effort(Some("none".into()));
         let body = transport.build_body(&req, false).unwrap();
         assert_eq!(body["thinking"]["type"], "disabled");
+    }
+
+    #[test]
+    fn build_body_request_max_tokens_overrides_config_and_table() {
+        let base = NormalizedRequest::new(
+            "claude-sonnet-4-5",
+            vec![json!({"role": "user", "content": "hi"})],
+        );
+        // Unset: per-model table value (unchanged wire).
+        let body = transport().build_body(&base, false).unwrap();
+        assert_eq!(body["max_tokens"], 64_000);
+        assert!(body.get("temperature").is_none(), "{body}");
+        // Per-request cap wins over both config and table.
+        let req = base.clone().with_max_tokens(Some(16));
+        let body = transport().build_body(&req, false).unwrap();
+        assert_eq!(body["max_tokens"], 16);
+        let capped = AnthropicTransport::new(
+            AnthropicConfig::new(
+                "https://api.anthropic.com/v1",
+                None,
+                Some("claude-sonnet-4-5".into()),
+            )
+            .with_max_tokens(999),
+        );
+        let body = capped.build_body(&base, false).unwrap();
+        assert_eq!(body["max_tokens"], 999);
+        let body = capped.build_body(&req, false).unwrap();
+        assert_eq!(body["max_tokens"], 16);
+        // A zero cap is ignored (falls through), never emitted.
+        let req = base.with_max_tokens(Some(0));
+        let body = capped.build_body(&req, false).unwrap();
+        assert_eq!(body["max_tokens"], 999);
+        // Temperature is never emitted on this wire (see build_body).
+        let req = NormalizedRequest::new(
+            "claude-sonnet-4-5",
+            vec![json!({"role": "user", "content": "hi"})],
+        )
+        .with_temperature(Some(0.0));
+        let body = transport().build_body(&req, false).unwrap();
+        assert!(body.get("temperature").is_none(), "{body}");
     }
 
     #[test]

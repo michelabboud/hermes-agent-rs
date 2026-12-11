@@ -9,10 +9,15 @@ license = "MIT OR Apache-2.0"
 hermes-session-rules = { path = "../hermes-session-rules" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+# Streaming SHA-256 for freeze digests; already shipping in this
+# workspace (hermes-daemon/-gateway/-bots/-platforms/-installer).
+# Vetting record: docs/reports/sha2-gates-vetting.md (rule 1.5).
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
+tempfile = "3.27.0"
 
 # Standalone [workspace] so `cargo test` works inside this crate dir
 # before integration; the integrator strips it at merge.

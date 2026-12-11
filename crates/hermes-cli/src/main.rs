@@ -42,7 +42,10 @@ use hermes_contracts::{
     AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort,
 };
 use hermes_home::{HomeResolver, ProcessEnv, validate_profile_name};
-use hermes_llm::{OpenAiChatConfig, OpenAiChatTransport, Transport};
+use hermes_llm::{
+    AnthropicConfig, AnthropicTransport, CodexConfig, CodexTransport, OpenAiChatConfig,
+    OpenAiChatTransport, Transport,
+};
 use hermes_store::StoreHolder;
 use hermes_tools::HermesToolRegistry;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -303,14 +306,16 @@ struct ChatArgs {
 }
 
 /// `hermes cron` subcommands. Bare `hermes cron` lists jobs.
-/// Verbs without a backing store surface (`run`, `edit`, and
-/// the upstream status/runs/incidents/notepad/doctor/tick
-/// family) are defined so `--help` is truthful; their handlers
-/// print an explicit not-available notice and exit 1 — never a
-/// fake success (playbook rule 1.1). Upstream create/edit flags
-/// the Rust store cannot honor (`--skill`, `--script`,
-/// `--workdir`, `--model`, …) are deliberately not defined:
-/// clap's exit 2 on an unknown flag is the honest v1 answer.
+/// Verbs without a backing store surface (the upstream
+/// status/runs/incidents/notepad/doctor/tick family) are defined
+/// so `--help` is truthful; their handlers print an explicit
+/// not-available notice and exit 1 — never a fake success
+/// (playbook rule 1.1). Upstream create/edit flags the Rust
+/// store cannot honor (`--script`, `--workdir`, `--model`, …)
+/// are deliberately not defined: clap's exit 2 on an unknown
+/// flag is the honest v1 answer. `run` fires a job now through
+/// a real agent turn (local-delivery jobs only); `edit` patches
+/// fields through the shared update core.
 #[derive(Args, Debug)]
 struct CronArgs {
     #[command(subcommand)]
@@ -331,10 +336,10 @@ enum CronCommand {
     /// Delete a job
     #[command(visible_alias = "remove", alias = "rm")]
     Delete(CronIdArgs),
-    /// Fire a job now (not available in this build)
-    Run(CronIdArgs),
-    /// Edit a job (not available in this build)
-    Edit(CronIdArgs),
+    /// Fire a job now (local-delivery jobs run a real agent turn)
+    Run(CronRunArgs),
+    /// Edit a job's fields (prompt, schedule, skills, …)
+    Edit(CronEditArgs),
     /// Cancel a job (not available in this build)
     Cancel(CronIdArgs),
     /// Scheduler status (not available in this build)
@@ -389,6 +394,14 @@ struct CronCreateArgs {
     /// Create the job paused
     #[arg(long = "paused", help = "create the job paused")]
     paused: bool,
+    /// Skill(s) preloaded before every run (repeatable; comma-separated allowed)
+    #[arg(
+        long = "skill",
+        alias = "skills",
+        value_name = "NAME",
+        help = "skill to preload at run time (repeatable, comma-separated allowed)"
+    )]
+    skill: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -396,6 +409,91 @@ struct CronIdArgs {
     /// Job id or unique id prefix
     #[arg(value_name = "ID", help = "job id or unique id prefix")]
     id: String,
+}
+
+#[derive(Args, Debug)]
+struct CronRunArgs {
+    /// Job id or unique id prefix
+    #[arg(value_name = "ID", help = "job id or unique id prefix")]
+    id: String,
+    /// Extra prompt appended to the job prompt for this run only
+    /// (never persisted)
+    #[arg(
+        value_name = "PROMPT",
+        trailing_var_arg = true,
+        help = "extra prompt for this run only (not saved)"
+    )]
+    prompt: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct CronEditArgs {
+    /// Job id or unique id prefix
+    #[arg(value_name = "ID", help = "job id or unique id prefix")]
+    id: String,
+    /// Replace the job prompt
+    #[arg(long = "prompt", value_name = "TEXT", help = "replace the job prompt")]
+    prompt: Option<String>,
+    /// Replace the schedule (5-field cron, `every <interval>`, bare duration, `in <duration>`, ISO)
+    #[arg(
+        long = "schedule",
+        value_name = "SCHEDULE",
+        help = "replace the schedule (5-field cron, every <interval>, bare duration, in <duration>, or ISO timestamp)"
+    )]
+    schedule: Option<String>,
+    /// Replace the job name
+    #[arg(long = "name", value_name = "NAME", help = "replace the job name")]
+    name: Option<String>,
+    /// Replace the delivery target (`local`, `origin`, or `platform:target`)
+    #[arg(
+        long = "deliver",
+        value_name = "TARGET",
+        help = "replace the delivery target (local, origin, or platform:target)"
+    )]
+    deliver: Option<String>,
+    /// Replace the finite fire budget (positive)
+    #[arg(
+        long = "repeat",
+        value_name = "N",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "replace the maximum number of fires"
+    )]
+    repeat: Option<u64>,
+    /// Pause the job
+    #[arg(long = "pause", help = "pause the job", conflicts_with = "resume")]
+    pause: bool,
+    /// Resume the job
+    #[arg(long = "resume", help = "resume the job")]
+    resume: bool,
+    /// Replace the skill list (repeatable; comma-separated allowed)
+    #[arg(
+        long = "skill",
+        alias = "skills",
+        value_name = "NAME",
+        help = "replace the preloaded skills (repeatable, comma-separated allowed; conflicts with --clear-skills/--add-skill/--remove-skill)"
+    )]
+    skill: Vec<String>,
+    /// Clear every preloaded skill
+    #[arg(
+        long = "clear-skills",
+        help = "clear every preloaded skill",
+        conflicts_with = "skill"
+    )]
+    clear_skills: bool,
+    /// Add one skill to the preloaded list (repeatable)
+    #[arg(
+        long = "add-skill",
+        value_name = "NAME",
+        help = "add a preloaded skill (repeatable)"
+    )]
+    add_skill: Vec<String>,
+    /// Remove one skill from the preloaded list (repeatable)
+    #[arg(
+        long = "remove-skill",
+        value_name = "NAME",
+        help = "remove a preloaded skill (repeatable)"
+    )]
+    remove_skill: Vec<String>,
 }
 
 /// `hermes model [<name>]` (Rust extension beyond upstream's
@@ -612,8 +710,9 @@ struct ChatContext {
     /// `display.runtime_footer.enabled` (default false).
     runtime_footer_enabled: bool,
     /// Smart approval guardian built from `auxiliary.approval`
-    /// when a usable OpenAI-wire judge is configured; `None` means
-    /// smart mode degrades honestly to manual prompting. Built
+    /// when a usable judge is configured (provider-routed);
+    /// `None` means smart mode degrades honestly to manual
+    /// prompting. Built
     /// once here (config edits apply next launch); the operator
     /// policy, breaker threshold, and judge timeout are re-read
     /// per dispatch by the gate.
@@ -622,10 +721,15 @@ struct ChatContext {
     /// by `/approvals`; `None` when no judge is available.
     smart_judge_label: Option<String>,
     /// Goal/loop judge transport (`auxiliary.goal_judge`) built
-    /// once at boot; `None` when no usable OpenAI-wire judge is
-    /// configured, in which case the TUI drivers fail closed (no
-    /// continuation is ever enqueued without a verdict).
+    /// once at boot; `None` when no usable judge is configured,
+    /// in which case the TUI drivers fail closed (no continuation
+    /// is ever enqueued without a verdict).
     goal_judge: Option<Arc<GoalJudgeTransport>>,
+    /// Curator consolidation judge (`auxiliary.curator`) built
+    /// once at boot; `None` when no usable judge is configured,
+    /// in which case `/curator run --consolidate` is prune-only
+    /// with an explicit notice (never a fake merge).
+    curator_judge: Option<Arc<CuratorTransport>>,
     /// `compression.enabled` resolved once at boot (upstream
     /// default `true` when the key is absent).
     compression_enabled: bool,
@@ -633,6 +737,16 @@ struct ChatContext {
     /// keeps the compressor default (0.50 before the
     /// small-window floor).
     compression_threshold: Option<f64>,
+    /// Ungated terminal-only registry for goal quality gates,
+    /// bound to the launch workspace (`base_dir`); built once at
+    /// boot under the same backend/env rules as the chat
+    /// terminal tool. `None` (terminal unavailable) makes gates
+    /// fail closed as could-not-run — never a fabricated pass.
+    gate_registry: Option<Arc<HermesToolRegistry>>,
+    /// Gate workspace: the canonicalized launch directory the
+    /// gate registry is bound to; `None` when it cannot be
+    /// resolved (gates then refuse with a workspace line).
+    gate_workspace: Option<PathBuf>,
     /// Shared proactive-compression failure cooldown deadline;
     /// cloned contexts share the same `Arc` so one failed attempt
     /// cools down every later turn in this process.
@@ -672,7 +786,9 @@ fn build_chat_context(
     }
     skills_roots.dedup();
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
+    let (gate_registry, gate_workspace) = gate_registry_for_workspace(&paths.profile_home);
     let goal_judge = make_goal_judge(&paths.profile_home, &model);
+    let curator_judge = make_curator_consolidator(&paths.profile_home, &model);
     Ok(ChatContext {
         profile_name: profile.to_owned(),
         profile_home: paths.profile_home.clone(),
@@ -689,10 +805,39 @@ fn build_chat_context(
         smart_judge,
         smart_judge_label,
         goal_judge,
+        curator_judge,
         compression_enabled: config_compression_enabled_at(&paths.profile_home),
         compression_threshold: config_compression_threshold_at(&paths.profile_home),
+        gate_registry,
+        gate_workspace,
         proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
     })
+}
+
+/// Build the gate-only terminal registry bound to the launch
+/// workspace (canonicalized current directory — upstream's
+/// fallback when no session workspace is declared; this TUI has
+/// no scoped-workspace concept). Same availability rules as the
+/// chat terminal tool: disabled by `HERMES_NO_TERMINAL_TOOL=1`
+/// or a non-local backend. Returns `(None, None)` when the
+/// workspace cannot be resolved or terminal is unavailable.
+fn gate_registry_for_workspace(
+    profile_home: &Path,
+) -> (Option<Arc<HermesToolRegistry>>, Option<PathBuf>) {
+    if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() == Ok("1") {
+        return (None, None);
+    }
+    if !terminal_tool_allowed(&config_terminal_backend_at(profile_home)) {
+        return (None, None);
+    }
+    let Ok(workspace) = std::env::current_dir().and_then(|dir| dir.canonicalize()) else {
+        return (None, None);
+    };
+    let registry = Arc::new(HermesToolRegistry::with_base_dir(workspace.clone()));
+    if registry.register_terminal().is_err() {
+        return (None, None);
+    }
+    (Some(registry), Some(workspace))
 }
 
 /// `agent.max_turns` from one home's `config.yaml` (positive only;
@@ -815,61 +960,184 @@ fn config_aux_approval_at(home: &Path) -> AuxApprovalConfig {
     }
 }
 
+/// Default OpenAI-chat endpoint for judge transports.
+const JUDGE_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+/// Default Anthropic Messages endpoint for judge transports
+/// (the transport appends `/messages`).
+const JUDGE_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
+/// Default Codex Responses endpoint for judge transports (the
+/// transport appends `/responses`).
+const JUDGE_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+/// Anthropic judge key env order (upstream anthropic provider
+/// profile `env_vars`).
+const JUDGE_ANTHROPIC_KEY_ENVS: [&str; 3] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+/// OpenAI judge key env order (existing chat resolution).
+const JUDGE_OPENAI_KEY_ENVS: [&str; 2] = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"];
+
+/// Wire a judge provider name routes to. `auto`/empty infers from
+/// the resolved judge model (aux model else chat model): a
+/// `claude*` bare name or `anthropic/` prefix routes Anthropic,
+/// everything else OpenAI chat. Codex is never inferred (`gpt-*`
+/// names overlap the chat wire). Unknown providers route nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JudgeWire {
+    OpenAi,
+    Anthropic,
+    Codex,
+}
+
+impl JudgeWire {
+    fn label(self) -> &'static str {
+        match self {
+            JudgeWire::OpenAi => "openai",
+            JudgeWire::Anthropic => "anthropic",
+            JudgeWire::Codex => "openai-codex",
+        }
+    }
+}
+
+fn judge_wire_for(provider: &str, resolved_model: &str) -> Option<JudgeWire> {
+    match provider.trim().to_lowercase().as_str() {
+        "anthropic" | "claude" => Some(JudgeWire::Anthropic),
+        "openai-codex" | "codex" => Some(JudgeWire::Codex),
+        "openai" => Some(JudgeWire::OpenAi),
+        "" | "auto" => {
+            let lower = resolved_model.to_lowercase();
+            let bare = lower.rsplit('/').next().unwrap_or(&lower);
+            if lower.starts_with("anthropic/") || bare.starts_with("claude") {
+                Some(JudgeWire::Anthropic)
+            } else {
+                Some(JudgeWire::OpenAi)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn judge_env_key(envs: &[&str]) -> Option<String> {
+    envs.iter()
+        .find_map(|name| std::env::var(name).ok())
+        .filter(|k| !k.trim().is_empty())
+}
+
+/// Codex judge key: the profile's own `auth.json`
+/// `providers.openai-codex` OAuth access token (the codex provider
+/// profile declares no env vars). Absent or unreadable means no
+/// judge — never a fake credential, and no refresh dance here.
+fn codex_oauth_key(profile_home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(profile_home.join("auth.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let state = value.get("providers")?.get("openai-codex")?;
+    for object in [state.get("tokens"), Some(state)].into_iter().flatten() {
+        for field in ["access_token", "accessToken", "api_key"] {
+            if let Some(token) = object
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .filter(|k| !k.trim().is_empty())
+            {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Judge key resolution: the aux `api_key` first (any wire), then
+/// the wire's env order (names only ever surface in warnings), or
+/// for Codex the profile `auth.json` OAuth token.
+fn resolve_judge_key(wire: JudgeWire, aux_key: &str, profile_home: &Path) -> Option<String> {
+    if !aux_key.trim().is_empty() {
+        return Some(aux_key.trim().to_owned());
+    }
+    match wire {
+        JudgeWire::OpenAi => judge_env_key(&JUDGE_OPENAI_KEY_ENVS),
+        JudgeWire::Anthropic => judge_env_key(&JUDGE_ANTHROPIC_KEY_ENVS),
+        JudgeWire::Codex => codex_oauth_key(profile_home),
+    }
+}
+
+/// Judge base URL: aux `base_url` always wins. The chat
+/// `HERMES_LLM_BASE_URL` / `model.base_url` fallthroughs apply
+/// only to the OpenAI wire (existing semantics); Anthropic/Codex
+/// fall back to their provider defaults so a chat endpoint can
+/// never poison those wires.
+fn resolve_judge_base(wire: JudgeWire, aux_base: &str, profile_home: &Path) -> String {
+    if !aux_base.trim().is_empty() {
+        return aux_base.trim().to_owned();
+    }
+    match wire {
+        JudgeWire::OpenAi => std::env::var("HERMES_LLM_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| config_base_url_at(profile_home))
+            .unwrap_or_else(|| JUDGE_OPENAI_BASE_URL.to_owned()),
+        JudgeWire::Anthropic => JUDGE_ANTHROPIC_BASE_URL.to_owned(),
+        JudgeWire::Codex => JUDGE_CODEX_BASE_URL.to_owned(),
+    }
+}
+
+fn make_judge_transport(
+    wire: JudgeWire,
+    base_url: String,
+    key: String,
+    model: &str,
+) -> Arc<dyn Transport> {
+    match wire {
+        JudgeWire::OpenAi => Arc::new(OpenAiChatTransport::new(OpenAiChatConfig::new(
+            base_url,
+            Some(key.into()),
+            Some(model.to_owned()),
+        ))),
+        JudgeWire::Anthropic => Arc::new(AnthropicTransport::new(AnthropicConfig::new(
+            base_url,
+            Some(key.into()),
+            Some(model.to_owned()),
+        ))),
+        JudgeWire::Codex => Arc::new(CodexTransport::new(CodexConfig::new(
+            base_url,
+            Some(key.into()),
+            Some(model.to_owned()),
+        ))),
+    }
+}
+
 /// Build the smart guardian judge from `auxiliary.approval`.
 /// Returns `(None, None)` — never an error — when no usable judge
-/// exists: an unsupported provider (anything but empty/`auto`/
-/// `openai`; this binary speaks only the OpenAI wire, and other
-/// providers have no selecting factory here) warns once naming
-/// the provider, and a missing API key degrades silently. `None`
-/// means smart mode prompts like manual, which `/approvals`
-/// reports honestly. Resolution mirrors `make_transport`:
-/// model = aux model else the chat model; base_url = aux >
-/// `HERMES_LLM_BASE_URL` > `model.base_url` > OpenAI endpoint;
-/// key = aux api_key > `OPENAI_API_KEY` > `HERMES_LLM_API_KEY`.
-/// The returned label is `{model} via {provider}` for `/approvals`.
+/// exists: an unknown provider warns once naming the provider,
+/// and a missing API key degrades silently. `None` means smart
+/// mode prompts like manual, which `/approvals` reports honestly.
+/// Resolution mirrors `make_transport`: model = aux model else
+/// the chat model; provider `auto` infers from that resolved
+/// model (see [`judge_wire_for`]); base_url and key resolve per
+/// wire (see [`resolve_judge_base`]/[`resolve_judge_key`]). The
+/// returned label is `{model} via {resolved}` for `/approvals`.
 fn make_smart_judge(
     profile_home: &Path,
     chat_model: &str,
 ) -> (Option<Arc<dyn approval::SmartJudge>>, Option<String>) {
     let cfg = config_aux_approval_at(profile_home);
-    let provider = cfg.provider.trim().to_lowercase();
-    let provider_label = if provider.is_empty() || provider == "auto" {
-        "openai".to_owned()
-    } else {
-        provider.clone()
-    };
-    if !matches!(provider.as_str(), "" | "auto" | "openai") {
-        eprintln!(
-            "warning: approvals.mode=smart judge provider '{provider}' is not available in \
-             this build (only the OpenAI wire is wired); smart prompts like manual."
-        );
-        return (None, None);
-    }
-    let key = (!cfg.api_key.trim().is_empty())
-        .then(|| cfg.api_key.trim().to_owned())
-        .or_else(|| {
-            std::env::var("OPENAI_API_KEY")
-                .ok()
-                .or_else(|| std::env::var("HERMES_LLM_API_KEY").ok())
-                .filter(|k| !k.trim().is_empty())
-        });
-    let Some(key) = key else {
-        return (None, None);
-    };
     let model = if cfg.model.is_empty() {
         chat_model.to_owned()
     } else {
         cfg.model.clone()
     };
-    let base_url = if !cfg.base_url.is_empty() {
-        cfg.base_url.clone()
-    } else {
-        std::env::var("HERMES_LLM_BASE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| config_base_url_at(profile_home))
-            .unwrap_or_else(|| "https://api.openai.com/v1".to_owned())
+    let Some(wire) = judge_wire_for(&cfg.provider, &model) else {
+        let provider = cfg.provider.trim();
+        eprintln!(
+            "warning: approvals.mode=smart judge provider '{provider}' is not available in \
+             this build (supported: openai, anthropic, openai-codex, auto); \
+             smart prompts like manual."
+        );
+        return (None, None);
     };
+    let Some(key) = resolve_judge_key(wire, &cfg.api_key, profile_home) else {
+        return (None, None);
+    };
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home);
     // Reasoning off for the one-word verdict unless the operator
     // configured an effort (mirrors upstream `_verdict_reasoning`).
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
@@ -878,12 +1146,8 @@ fn make_smart_judge(
     } else {
         Some("none".to_owned())
     };
-    let transport: Arc<dyn Transport> = Arc::new(OpenAiChatTransport::new(OpenAiChatConfig::new(
-        base_url,
-        Some(key.into()),
-        Some(model.clone()),
-    )));
-    let label = format!("{model} via {provider_label}");
+    let transport = make_judge_transport(wire, base_url, key, &model);
+    let label = format!("{model} via {}", wire.label());
     (
         Some(Arc::new(approval::TransportJudge::new(
             transport,
@@ -903,6 +1167,9 @@ struct AuxGoalJudgeConfig {
     base_url: String,
     api_key: String,
     reasoning_effort: String,
+    /// `auxiliary.goal_judge.max_tokens` when a positive integer;
+    /// `None` keeps [`DEFAULT_GOAL_JUDGE_MAX_TOKENS`].
+    max_tokens: Option<u32>,
 }
 
 fn config_aux_goal_judge_at(home: &Path) -> AuxGoalJudgeConfig {
@@ -920,12 +1187,21 @@ fn config_aux_goal_judge_at(home: &Path) -> AuxGoalJudgeConfig {
             .map(|s| s.trim().to_owned())
             .unwrap_or_default()
     };
+    let max_tokens = value
+        .as_ref()
+        .and_then(|v| v.get("auxiliary"))
+        .and_then(|a| a.get("goal_judge"))
+        .and_then(|a| a.get("max_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| *n > 0)
+        .map(|n| n as u32);
     AuxGoalJudgeConfig {
         provider: field("provider"),
         model: field("model"),
         base_url: field("base_url"),
         api_key: field("api_key"),
         reasoning_effort: field("reasoning_effort"),
+        max_tokens,
     }
 }
 
@@ -946,6 +1222,13 @@ fn config_aux_timeout_at(home: &Path, task: &str) -> Option<f64> {
 /// Default `auxiliary.goal_judge.timeout` in seconds (upstream
 /// `DEFAULT_JUDGE_TIMEOUT`, goals.py).
 const DEFAULT_GOAL_JUDGE_TIMEOUT_SECS: f64 = 30.0;
+/// Default `auxiliary.goal_judge.max_tokens` output cap (upstream
+/// `DEFAULT_JUDGE_MAX_TOKENS`, goals.py: `_goal_judge_setting`
+/// falls back to it on non-positive/garbage values).
+const DEFAULT_GOAL_JUDGE_MAX_TOKENS: u32 = 4096;
+/// Goal-judge sampling temperature (upstream `_call_goal_judge_llm`
+/// `temperature=0`): verdicts must be deterministic.
+const GOAL_JUDGE_TEMPERATURE: f32 = 0.0;
 
 /// Goal/loop judge transport: the `auxiliary.goal_judge` OpenAI
 /// wire with a per-call timeout. `complete_text` never panics and
@@ -956,6 +1239,7 @@ struct GoalJudgeTransport {
     model: String,
     timeout_secs: f64,
     reasoning_effort: Option<String>,
+    max_tokens: u32,
 }
 
 impl GoalJudgeTransport {
@@ -968,6 +1252,8 @@ impl GoalJudgeTransport {
             ],
         );
         request.reasoning_effort = self.reasoning_effort.clone();
+        request.temperature = Some(GOAL_JUDGE_TEMPERATURE);
+        request.max_tokens = Some(self.max_tokens);
         let timeout = Duration::from_secs_f64(self.timeout_secs.max(0.0));
         match tokio::time::timeout(timeout, self.transport.complete(&request)).await {
             Ok(Ok(response)) => Ok(response.text),
@@ -981,58 +1267,212 @@ impl GoalJudgeTransport {
 }
 
 /// Build the goal judge from `auxiliary.goal_judge`, mirroring
-/// `make_smart_judge` resolution. Returns `None` — never a fake
-/// transport — when the provider is not on the OpenAI wire this
-/// binary speaks (with a one-time warning naming it) or when no
-/// API key resolves. `None` means the goal/loop drivers fail
+/// `make_smart_judge` resolution (same provider routing, key, and
+/// base rules). Returns `None` — never a fake transport — for an
+/// unknown provider (with a one-time warning naming it) or when
+/// no API key resolves. `None` means the goal/loop drivers fail
 /// closed: turns are recorded, no continuation is enqueued.
 fn make_goal_judge(profile_home: &Path, chat_model: &str) -> Option<Arc<GoalJudgeTransport>> {
     let cfg = config_aux_goal_judge_at(profile_home);
-    let provider = cfg.provider.trim().to_lowercase();
-    if !matches!(provider.as_str(), "" | "auto" | "openai") {
-        eprintln!(
-            "warning: auxiliary.goal_judge provider '{provider}' is not available in \
-             this build (only the OpenAI wire is wired); goal/loop judging is unavailable."
-        );
-        return None;
-    }
-    let key = (!cfg.api_key.trim().is_empty())
-        .then(|| cfg.api_key.trim().to_owned())
-        .or_else(|| {
-            std::env::var("OPENAI_API_KEY")
-                .ok()
-                .or_else(|| std::env::var("HERMES_LLM_API_KEY").ok())
-                .filter(|k| !k.trim().is_empty())
-        })?;
     let model = if cfg.model.is_empty() {
         chat_model.to_owned()
     } else {
         cfg.model.clone()
     };
-    let base_url = if !cfg.base_url.is_empty() {
-        cfg.base_url.clone()
-    } else {
-        std::env::var("HERMES_LLM_BASE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| config_base_url_at(profile_home))
-            .unwrap_or_else(|| "https://api.openai.com/v1".to_owned())
+    let Some(wire) = judge_wire_for(&cfg.provider, &model) else {
+        let provider = cfg.provider.trim();
+        eprintln!(
+            "warning: auxiliary.goal_judge provider '{provider}' is not available in \
+             this build (supported: openai, anthropic, openai-codex, auto); \
+             goal/loop judging is unavailable."
+        );
+        return None;
     };
+    let key = resolve_judge_key(wire, &cfg.api_key, profile_home)?;
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
         .then(|| effort_word.clone());
-    let transport: Arc<dyn Transport> = Arc::new(OpenAiChatTransport::new(OpenAiChatConfig::new(
-        base_url,
-        Some(key.into()),
-        Some(model.clone()),
-    )));
+    let transport = make_judge_transport(wire, base_url, key, &model);
     Some(Arc::new(GoalJudgeTransport {
         transport,
         model,
         timeout_secs: config_aux_timeout_at(profile_home, "goal_judge")
             .unwrap_or(DEFAULT_GOAL_JUDGE_TIMEOUT_SECS),
         reasoning_effort,
+        max_tokens: cfg.max_tokens.unwrap_or(DEFAULT_GOAL_JUDGE_MAX_TOKENS),
+    }))
+}
+
+/// `auxiliary.curator` resolution for the consolidation judge
+/// (upstream `agent/curator.py::_resolve_review_runtime`:
+/// `auxiliary.curator` first, legacy `curator.auxiliary` second,
+/// then the main chat model/provider at factory time).
+#[derive(Debug, Clone, Default)]
+struct AuxCuratorConfig {
+    provider: String,
+    model: String,
+    base_url: String,
+    api_key: String,
+    reasoning_effort: String,
+}
+
+fn config_aux_curator_at(home: &Path) -> AuxCuratorConfig {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok();
+    let value = text
+        .as_deref()
+        .and_then(|t| hermes_yaml::parse_yaml_to_value(t).ok());
+    let field = |path: &[&str], key: &str| {
+        let mut cur = value.as_ref();
+        for seg in path {
+            cur = cur.and_then(|v| v.get(*seg));
+        }
+        cur.and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let primary = |key: &str| field(&["auxiliary", "curator"], key);
+    let legacy = |key: &str| field(&["curator", "auxiliary"], key);
+    let pick = |key: &str| {
+        let v = primary(key);
+        if v.is_empty() { legacy(key) } else { v }
+    };
+    AuxCuratorConfig {
+        provider: pick("provider"),
+        model: pick("model"),
+        base_url: primary("base_url"),
+        api_key: primary("api_key"),
+        reasoning_effort: primary("reasoning_effort"),
+    }
+}
+
+/// Default `auxiliary.curator.timeout` in seconds (consolidation
+/// replies carry full umbrella bodies, so the budget is generous;
+/// overridable per profile via `config_aux_timeout_at`).
+const DEFAULT_CURATOR_TIMEOUT_SECS: f64 = 300.0;
+/// Output cap for consolidation replies (full SKILL.md bodies).
+const DEFAULT_CURATOR_MAX_TOKENS: u32 = 8192;
+/// Consolidation sampling temperature: proposals must be
+/// deterministic for a given candidate set.
+const CURATOR_TEMPERATURE: f32 = 0.0;
+
+/// Curator consolidation transport: the `auxiliary.curator` wire
+/// with a per-call timeout (mirrors [`GoalJudgeTransport`]).
+/// `complete_text` never panics and never invents a reply:
+/// transport errors/timeouts are `Err` strings the caller records
+/// as a prune-only consolidation failure.
+struct CuratorTransport {
+    transport: Arc<dyn Transport>,
+    model: String,
+    timeout_secs: f64,
+    reasoning_effort: Option<String>,
+    max_tokens: u32,
+}
+
+impl CuratorTransport {
+    /// Test constructor (fake-judge injection); production
+    /// construction goes through `make_curator_consolidator`.
+    #[cfg(test)]
+    pub(crate) fn new(transport: Arc<dyn Transport>, model: String, timeout_secs: f64) -> Self {
+        Self {
+            transport,
+            model,
+            timeout_secs,
+            reasoning_effort: None,
+            max_tokens: DEFAULT_CURATOR_MAX_TOKENS,
+        }
+    }
+
+    async fn complete_text(&self, system: &str, user: &str) -> Result<String, String> {
+        let mut request = hermes_llm::NormalizedRequest::new(
+            self.model.clone(),
+            vec![
+                serde_json::json!({"role": "system", "content": system}),
+                serde_json::json!({"role": "user", "content": user}),
+            ],
+        );
+        request.reasoning_effort = self.reasoning_effort.clone();
+        request.temperature = Some(CURATOR_TEMPERATURE);
+        request.max_tokens = Some(self.max_tokens);
+        let timeout = Duration::from_secs_f64(self.timeout_secs.max(0.0));
+        match tokio::time::timeout(timeout, self.transport.complete(&request)).await {
+            Ok(Ok(response)) => Ok(response.text),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!(
+                "curator judge timed out after {:.1}s",
+                self.timeout_secs
+            )),
+        }
+    }
+}
+
+/// Run one consolidation judge call from synchronous code (the
+/// TUI `/curator run` path and plain tests alike) on a scoped
+/// thread with its own runtime — valid inside or outside an
+/// existing runtime, unlike `block_in_place`/`block_on` nesting.
+pub(crate) fn curator_complete_text_sync(
+    judge: &CuratorTransport,
+    system: &str,
+    user: &str,
+) -> Result<String, String> {
+    let system = system.to_owned();
+    let user = user.to_owned();
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("cannot start curator judge runtime: {e}"))?;
+            runtime.block_on(judge.complete_text(&system, &user))
+        });
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err("curator judge thread panicked".to_owned()),
+        }
+    })
+}
+
+/// Build the consolidation judge from `auxiliary.curator`
+/// (legacy `curator.auxiliary` fallback), mirroring
+/// `make_goal_judge` resolution (same provider routing, key, and
+/// base rules via the shared judge helpers). Returns `None` —
+/// never a fake transport — for an unknown provider (one-time
+/// warning naming it) or when no API key resolves.
+fn make_curator_consolidator(
+    profile_home: &Path,
+    chat_model: &str,
+) -> Option<Arc<CuratorTransport>> {
+    let cfg = config_aux_curator_at(profile_home);
+    let model = if cfg.model.is_empty() {
+        chat_model.to_owned()
+    } else {
+        cfg.model.clone()
+    };
+    let Some(wire) = judge_wire_for(&cfg.provider, &model) else {
+        let provider = cfg.provider.trim();
+        eprintln!(
+            "warning: auxiliary.curator provider '{provider}' is not available in \
+             this build (supported: openai, anthropic, openai-codex, auto); \
+             curator consolidation is unavailable."
+        );
+        return None;
+    };
+    let key = resolve_judge_key(wire, &cfg.api_key, profile_home)?;
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home);
+    let effort_word = cfg.reasoning_effort.trim().to_lowercase();
+    let reasoning_effort = VALID_REASONING_EFFORTS
+        .contains(&effort_word.as_str())
+        .then(|| effort_word.clone());
+    let transport = make_judge_transport(wire, base_url, key, &model);
+    Some(Arc::new(CuratorTransport {
+        transport,
+        model,
+        timeout_secs: config_aux_timeout_at(profile_home, "curator")
+            .unwrap_or(DEFAULT_CURATOR_TIMEOUT_SECS),
+        reasoning_effort,
+        max_tokens: DEFAULT_CURATOR_MAX_TOKENS,
     }))
 }
 
@@ -1186,6 +1626,628 @@ fn resolve_context_length(
 /// Published context windows for common OpenAI chat models (the
 /// only wire this binary speaks), also the TUI `/model` listing.
 /// Unknown models stay unknown (`None`).
+/// Vendored official-docs model prices for the expensive-model
+/// guard (rule 1.6 provenance): rows copied from upstream
+/// `agent/usage_pricing.py` `_SNAPSHOTS` (Hermes Agent, Python
+/// tree) — `(provider, source_url, pricing_version,
+/// input_per_M_usd, output_per_M_usd, models)`. Cache/tier rates
+/// are dropped: the guard only compares input/output against
+/// its thresholds. Live models.dev lookup is deliberately NOT
+/// ported (network/trust machinery); unknown models never warn
+/// and no price is ever invented. Refresh by re-copying the
+/// upstream snapshot rows.
+type VendoredPriceRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    f64,
+    f64,
+    &'static [&'static str],
+);
+
+const VENDORED_MODEL_PRICES: &[VendoredPriceRow] = &[
+    // openai-gpt-5.6-2026-07 (https://openai.com/index/previewing-gpt-5-6-sol/)
+    (
+        "openai",
+        "https://openai.com/index/previewing-gpt-5-6-sol/",
+        "openai-gpt-5.6-2026-07",
+        5.00,
+        30.00,
+        &["gpt-5.6-sol"],
+    ),
+    (
+        "openai",
+        "https://openai.com/index/previewing-gpt-5-6-sol/",
+        "openai-gpt-5.6-2026-07",
+        2.50,
+        15.00,
+        &["gpt-5.6-terra"],
+    ),
+    (
+        "openai",
+        "https://openai.com/index/previewing-gpt-5-6-sol/",
+        "openai-gpt-5.6-2026-07",
+        1.00,
+        6.00,
+        &["gpt-5.6-luna"],
+    ),
+    // anthropic-pricing-2026-05 (https://platform.claude.com/docs/en/about-claude/pricing)
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-05",
+        5.00,
+        25.00,
+        &[
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-7-20250507",
+            "claude-opus-4-6",
+            "claude-opus-4-6-20250414",
+            "claude-opus-4-5",
+        ],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-05",
+        3.00,
+        15.00,
+        &[
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-6-20250414",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-20250514",
+            "claude-3-5-sonnet-20241022",
+        ],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-05",
+        1.00,
+        5.00,
+        &["claude-haiku-4-5"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-05",
+        15.00,
+        75.00,
+        &["claude-opus-4-20250514", "claude-3-opus-20240229"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-05",
+        0.80,
+        4.00,
+        &["claude-3-5-haiku-20241022"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-05",
+        0.25,
+        1.25,
+        &["claude-3-haiku-20240307"],
+    ),
+    (
+        "anthropic",
+        "https://openrouter.ai/anthropic/claude-opus-4.8-fast",
+        "anthropic-pricing-2026-05",
+        10.00,
+        50.00,
+        &["claude-opus-4-8-fast"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-06-intro",
+        2.00,
+        10.00,
+        &["claude-sonnet-5"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-09",
+        5.00,
+        25.00,
+        &["claude-opus-5"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-09",
+        4.00,
+        20.00,
+        &["claude-opus-5-5"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-11",
+        8.00,
+        40.00,
+        &["claude-fable-5-2", "claude-mythos-5-2"],
+    ),
+    // openai-pricing-2026-03-16 (https://openai.com/api/pricing/)
+    (
+        "openai",
+        "https://openai.com/api/pricing/",
+        "openai-pricing-2026-03-16",
+        2.50,
+        10.00,
+        &["gpt-4o"],
+    ),
+    (
+        "openai",
+        "https://openai.com/api/pricing/",
+        "openai-pricing-2026-03-16",
+        0.15,
+        0.60,
+        &["gpt-4o-mini"],
+    ),
+    (
+        "openai",
+        "https://openai.com/api/pricing/",
+        "openai-pricing-2026-03-16",
+        2.00,
+        8.00,
+        &["gpt-4.1"],
+    ),
+    (
+        "openai",
+        "https://openai.com/api/pricing/",
+        "openai-pricing-2026-03-16",
+        0.40,
+        1.60,
+        &["gpt-4.1-mini"],
+    ),
+    (
+        "openai",
+        "https://openai.com/api/pricing/",
+        "openai-pricing-2026-03-16",
+        0.10,
+        0.40,
+        &["gpt-4.1-nano"],
+    ),
+    (
+        "openai",
+        "https://openai.com/api/pricing/",
+        "openai-pricing-2026-03-16",
+        10.00,
+        40.00,
+        &["o3"],
+    ),
+    (
+        "openai",
+        "https://openai.com/api/pricing/",
+        "openai-pricing-2026-03-16",
+        1.10,
+        4.40,
+        &["o3-mini"],
+    ),
+    // deepseek-pricing-2026-09-10 (https://api-docs.deepseek.com/quick_start/pricing)
+    (
+        "deepseek",
+        "https://api-docs.deepseek.com/quick_start/pricing",
+        "deepseek-pricing-2026-09-10",
+        0.15,
+        0.60,
+        &[
+            "deepseek-flash",
+            "deepseek-v4-flash",
+            "deepseek-chat",
+            "deepseek-reasoner",
+        ],
+    ),
+    (
+        "deepseek",
+        "https://api-docs.deepseek.com/quick_start/pricing",
+        "deepseek-pricing-2026-09-10",
+        0.66,
+        1.98,
+        &["deepseek-v4-pro"],
+    ),
+    // google (https://ai.google.dev/gemini-api/docs/pricing)
+    (
+        "google",
+        "https://ai.google.dev/gemini-api/docs/pricing",
+        "google-pricing-2026-11-18",
+        3.00,
+        15.00,
+        &["gemini-4-neon"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/gemini-api/docs/pricing",
+        "google-pricing-2026-11-12",
+        1.50,
+        7.50,
+        &["gemini-4-hydrogen"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/gemini-api/docs/pricing",
+        "google-pricing-2026-11-10",
+        2.00,
+        10.00,
+        &["gemini-4-carbon"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/gemini-api/docs/pricing",
+        "google-pricing-2026-10-13",
+        2.00,
+        10.00,
+        &["gemini-4-argon"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/gemini-api/docs/pricing",
+        "google-pricing-2026-09-02",
+        0.75,
+        3.75,
+        &["gemini-3.8-flash", "gemini-3.7-flash"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/gemini-api/docs/pricing",
+        "google-pricing-2026-07-28",
+        1.50,
+        7.50,
+        &["gemini-3.6-flash"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/gemini-api/docs/pricing",
+        "google-pricing-2026-07-28",
+        0.30,
+        2.50,
+        &["gemini-3.5-flash-lite"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/pricing",
+        "google-pricing-2026-07-07",
+        1.50,
+        9.00,
+        &["gemini-3.5-flash"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/pricing",
+        "google-pricing-2026-07-07",
+        0.25,
+        1.50,
+        &["gemini-3.1-flash-lite"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/pricing",
+        "google-pricing-2026-07-07",
+        2.00,
+        12.00,
+        &["gemini-3-pro-preview"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/pricing",
+        "google-pricing-2026-07-07",
+        0.50,
+        3.00,
+        &["gemini-3-flash-preview"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/pricing",
+        "google-pricing-2026-07-07",
+        0.15,
+        0.60,
+        &["gemini-2.5-flash"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/pricing",
+        "google-pricing-2026-07-07",
+        0.10,
+        0.40,
+        &["gemini-2.0-flash"],
+    ),
+    // bedrock (https://aws.amazon.com/bedrock/pricing/)
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "anthropic-list-2026-07",
+        5.00,
+        25.00,
+        &[
+            "anthropic.claude-opus-4-8",
+            "anthropic.claude-opus-4-7",
+            "anthropic.claude-opus-4-6",
+        ],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "anthropic-list-2026-09",
+        5.00,
+        25.00,
+        &["anthropic.claude-opus-5"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "anthropic-list-2026-09",
+        4.00,
+        20.00,
+        &["anthropic.claude-opus-5-5"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "anthropic-list-2026-11",
+        8.00,
+        40.00,
+        &["anthropic.claude-fable-5-2"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "bedrock-pricing-2026-06",
+        3.00,
+        15.00,
+        &["anthropic.claude-sonnet-5"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "bedrock-pricing-2026-04",
+        3.00,
+        15.00,
+        &["anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-5"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "bedrock-pricing-2026-04",
+        0.80,
+        4.00,
+        &["anthropic.claude-haiku-4-5"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "bedrock-pricing-2026-04",
+        0.80,
+        3.20,
+        &["amazon.nova-pro"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "bedrock-pricing-2026-04",
+        0.06,
+        0.24,
+        &["amazon.nova-lite"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "bedrock-pricing-2026-04",
+        0.035,
+        0.14,
+        &["amazon.nova-micro"],
+    ),
+    // minimax-pricing-2026-04 (no source url upstream)
+    (
+        "minimax",
+        "",
+        "minimax-pricing-2026-04",
+        0.30,
+        1.20,
+        &["minimax-m2.7"],
+    ),
+    (
+        "minimax-cn",
+        "",
+        "minimax-pricing-2026-04",
+        0.30,
+        1.20,
+        &["minimax-m2.7"],
+    ),
+    // fireworks-pricing-2026-07 (https://docs.fireworks.ai/serverless/pricing)
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        0.95,
+        4.00,
+        &["kimi-k2p6", "kimi-k2p7-code"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        1.40,
+        4.40,
+        &["glm-5p2"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        1.74,
+        3.48,
+        &["deepseek-v4-pro"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        0.14,
+        0.28,
+        &["deepseek-v4-flash"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        0.40,
+        1.60,
+        &["qwen3p7-plus"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        0.30,
+        1.20,
+        &["minimax-m3", "minimax-m2p7"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        0.15,
+        0.60,
+        &["gpt-oss-120b"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        0.07,
+        0.30,
+        &["gpt-oss-20b"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        1.40,
+        4.40,
+        &["glm-5p1"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        2.00,
+        8.00,
+        &["kimi-k2p6-fast", "kimi-k2p6-turbo"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        1.90,
+        8.00,
+        &["kimi-k2p7-code-fast"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        2.10,
+        6.60,
+        &["glm-5p2-fast"],
+    ),
+    (
+        "fireworks",
+        "https://docs.fireworks.ai/serverless/pricing",
+        "fireworks-pricing-2026-07",
+        2.80,
+        8.80,
+        &["glm-5p1-fast"],
+    ),
+];
+
+/// Expensive-model guard thresholds (USD per 1M tokens; upstream
+/// `model_cost_guard.py` `INPUT/OUTPUT_COST_WARNING_THRESHOLD`).
+const INPUT_COST_WARNING_THRESHOLD: f64 = 20.0;
+const OUTPUT_COST_WARNING_THRESHOLD: f64 = 100.0;
+/// Known confusion id that always warns (upstream
+/// `GPT55_PRO_OPENROUTER_ID`).
+const EXPENSIVE_CONFUSION_MODEL: &str = "openai/gpt-5.5-pro";
+
+fn format_money_per_million(value: Option<f64>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |v| format!("${v:.2}/M"))
+}
+
+/// Build the upstream warning lines for known rates over
+/// threshold (or the gpt-5.5-pro confusion case).
+fn expensive_warning_lines(
+    model: &str,
+    input_cost: Option<f64>,
+    output_cost: Option<f64>,
+    source: &str,
+    confusion: bool,
+) -> Option<Vec<String>> {
+    let over_input = input_cost.is_some_and(|v| v > INPUT_COST_WARNING_THRESHOLD);
+    let over_output = output_cost.is_some_and(|v| v > OUTPUT_COST_WARNING_THRESHOLD);
+    if !over_input && !over_output && !confusion {
+        return None;
+    }
+    let mut lines = vec![
+        "!!! EXPENSIVE MODEL WARNING !!!".to_owned(),
+        String::new(),
+        format!("{model} has known pricing above Hermes' safety threshold."),
+        format!("Input tokens: {}", format_money_per_million(input_cost)),
+        format!("Output tokens: {}", format_money_per_million(output_cost)),
+        "Threshold: more than $20/M input tokens or more than $100/M output tokens.".to_owned(),
+    ];
+    if !source.is_empty() {
+        lines.push(format!("Pricing source: {source}."));
+    }
+    if confusion {
+        lines.push("did you mean to select openai/gpt-5.5?".to_owned());
+    }
+    lines.push("Confirm only if you intend to use this model.".to_owned());
+    Some(lines)
+}
+
+/// Expensive-model warning for a switch target, from the
+/// vendored table only (never fires on unknown pricing).
+/// `provider` (explicit `--provider` or the id prefix) scopes
+/// the match when present.
+pub(crate) fn expensive_model_warning(model: &str, provider: Option<&str>) -> Option<Vec<String>> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let confusion = model.to_lowercase() == EXPENSIVE_CONFUSION_MODEL;
+    let (prefix, bare) = match model.rsplit_once('/') {
+        Some((prefix, bare)) => (Some(prefix.to_lowercase()), bare),
+        None => (None, model),
+    };
+    let wanted_provider = provider
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .or(prefix);
+    let row = VENDORED_MODEL_PRICES
+        .iter()
+        .find(|(row_provider, _, _, _, _, models)| {
+            models.contains(&bare)
+                && wanted_provider
+                    .as_ref()
+                    .is_none_or(|want| row_provider.eq_ignore_ascii_case(want))
+        });
+    match row {
+        Some((_, _, _, input, output, _)) => expensive_warning_lines(
+            model,
+            Some(*input),
+            Some(*output),
+            "official_docs_snapshot",
+            confusion,
+        ),
+        None => expensive_warning_lines(model, None, None, "", confusion),
+    }
+}
+
 const KNOWN_MODELS: &[(&str, usize)] = &[
     ("gpt-4o-mini", 128_000),
     ("gpt-4o", 128_000),
@@ -1552,6 +2614,59 @@ fn cli_tool_registry(
     skills_roots: &[PathBuf],
     profile_home: &Path,
 ) -> Result<Arc<HermesToolRegistry>, String> {
+    cli_tool_registry_with_runner(skills_roots, profile_home, None)
+}
+
+/// Nested cronjob-run depth bound: a job turn may itself fire
+/// another job, but recursion stops here with an honest tool
+/// error instead of unbounded nesting (each level is a full
+/// agent turn with its own approvals posture).
+const MAX_CRON_RUN_DEPTH: u8 = 3;
+
+/// Seam for executing a claimed cron job's prompt as a real agent
+/// turn (the `cronjob_manage` tool's `run` action and
+/// `hermes cron run`). Implementations run the turn
+/// synchronously and return the reply text.
+#[async_trait::async_trait]
+trait CronTurnRunner: Send + Sync {
+    async fn run_job_turn(&self, prompt: &str, job_id: &str) -> Result<String, String>;
+}
+
+/// Production runner: a real turn over a cloned chat context in a
+/// dedicated per-job session (`cronjob-<id>`), approvals fail-closed
+/// through the DenyPrompt gate exactly like `run_one_turn`.
+struct ContextCronTurnRunner {
+    ctx: ChatContext,
+    depth: u8,
+}
+
+#[async_trait::async_trait]
+impl CronTurnRunner for ContextCronTurnRunner {
+    async fn run_job_turn(&self, prompt: &str, job_id: &str) -> Result<String, String> {
+        let mut ctx = tui::clone_context(&self.ctx);
+        ctx.session_id = format!("cronjob-{job_id}");
+        run_one_turn_inner(&ctx, prompt, self.depth + 1).await
+    }
+}
+
+/// Runner for a registry built at `depth`, unless the nesting
+/// bound is reached (then `run` answers with an honest error).
+fn cron_turn_runner_for(ctx: &ChatContext, depth: u8) -> Option<Arc<dyn CronTurnRunner>> {
+    if depth >= MAX_CRON_RUN_DEPTH {
+        None
+    } else {
+        Some(Arc::new(ContextCronTurnRunner {
+            ctx: tui::clone_context(ctx),
+            depth,
+        }))
+    }
+}
+
+fn cli_tool_registry_with_runner(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    turn_runner: Option<Arc<dyn CronTurnRunner>>,
+) -> Result<Arc<HermesToolRegistry>, String> {
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
     registry.register_file_tools().map_err(|e| e.to_string())?;
@@ -1562,6 +2677,8 @@ fn cli_tool_registry(
         .register_skill_view(skills_roots.to_vec())
         .map_err(|e| e.to_string())?;
     register_memory_tool(&registry, profile_home).map_err(|e| e.to_string())?;
+    register_cronjob_tool(&registry, profile_home, skills_roots, turn_runner)
+        .map_err(|e| e.to_string())?;
     let backend = config_terminal_backend_at(profile_home);
     if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() != Ok("1") {
         if terminal_tool_allowed(&backend) {
@@ -1680,6 +2797,711 @@ fn memory_tool_payload(dir: &Path, args: &serde_json::Value) -> serde_json::Valu
     }
 }
 
+/// Heartbeat cadence for a running manual cron run: the claim
+/// lease is `DEFAULT_CLAIM_TTL_SECONDS` (300 s), so 60 s refreshes
+/// leave ample margin (upstream heartbeats at 10 s).
+const CRON_RUN_HEARTBEAT_SECONDS: u64 = 60;
+
+/// Cap on preloaded skill body characters per skill, mirroring the
+/// `skill_view` tool's cap so a run prompt cannot be flooded.
+const MAX_CRON_SKILL_CHARS: usize = 200_000;
+
+/// Assemble a manual run's prompt (upstream
+/// `cron/scheduler_prompt.py` `_build_job_prompt` reduced): every
+/// skill on the job is loaded in full, in order, as a stable prefix,
+/// then the job payload, then a transient `## Run Context` extra
+/// prompt when given. An unknown/unreadable skill is a hard error
+/// BEFORE any claim on manual surfaces (the user can fix it with
+/// edit); nothing is run and nothing changes.
+pub(crate) fn build_job_prompt(
+    job: &hermes_cron::Job,
+    skills_roots: &[PathBuf],
+    extra_prompt: Option<&str>,
+) -> Result<String, String> {
+    let mut parts: Vec<String> = Vec::new();
+    for name in &job.skills {
+        let path = hermes_tools::skill_file_for(skills_roots, name).ok_or_else(|| {
+            format!("unknown skill '{name}' (not found in the configured skills directories)")
+        })?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read skill '{name}' ({}): {e}", path.display()))?;
+        let body = if text.chars().count() > MAX_CRON_SKILL_CHARS {
+            let head: String = text.chars().take(MAX_CRON_SKILL_CHARS).collect();
+            format!("{head}\n…(truncated)")
+        } else {
+            text
+        };
+        parts.push(format!("## Preloaded skill: {name}\n\n{body}"));
+    }
+    if !job.payload.is_empty() {
+        parts.push(job.payload.clone());
+    }
+    if let Some(extra) = extra_prompt
+        && !extra.trim().is_empty()
+    {
+        parts.push(format!("## Run Context\n{extra}"));
+    }
+    Ok(parts.join("\n\n"))
+}
+
+/// Claim a job for a manual run in a short-lived store scope (the
+/// store is dropped before the turn starts so nested runs can open
+/// the same `cron.db` — the writer lock is never held across a turn).
+pub(crate) fn claim_cron_job_for_run(
+    home: &Path,
+    job_id: &str,
+    owner: &str,
+) -> Result<Option<hermes_cron::ClaimedJob>, String> {
+    let store = hermes_cron::CronStore::open(&home.join("cron.db"))
+        .map_err(|e| format!("Cannot open cron store: {e}"))?;
+    store
+        .claim_manual(
+            job_id,
+            owner,
+            &jiff::ZonedDateTime::now(),
+            hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// Settle a manual claim in a short-lived store scope (see
+/// [`claim_cron_job_for_run`] for why scopes stay turn-free).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_cron_run(
+    home: &Path,
+    job_id: &str,
+    token: &str,
+    attempt_id: &str,
+    delivered: bool,
+    error: Option<&str>,
+) -> Result<(), String> {
+    let store = hermes_cron::CronStore::open(&home.join("cron.db"))
+        .map_err(|e| format!("Cannot open cron store: {e}"))?;
+    store
+        .finish_claim_manual(
+            job_id,
+            token,
+            attempt_id,
+            delivered,
+            None,
+            error,
+            &jiff::ZonedDateTime::now(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// Fresh snapshot of one job in a short-lived store scope.
+fn cron_job_fresh(home: &Path, job_id: &str) -> Result<hermes_cron::Job, String> {
+    let store = hermes_cron::CronStore::open(&home.join("cron.db"))
+        .map_err(|e| format!("Cannot open cron store: {e}"))?;
+    store
+        .get_job(job_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("job {job_id} vanished"))
+}
+
+/// Outcome of one manual run attempt.
+struct CronRunReport {
+    job: hermes_cron::Job,
+    /// False when the claim was refused pre-turn (paused / already
+    /// running); the job was not executed.
+    executed: bool,
+    execution_success: bool,
+    output: Option<String>,
+    error: Option<String>,
+    skip_reason: Option<String>,
+}
+
+/// Execute one manual run end to end (shared by the
+/// `cronjob_manage` tool's `run` action and `hermes cron run`):
+/// delivery/skill preflight BEFORE claiming, CAS claim, heartbeat
+/// while the turn runs, settle `delivered`/`failed` under the claim
+/// fence. Pre-claim refusals are `Err` (nothing changed); a refused
+/// claim (paused/already-running) is `Ok` with `executed == false`.
+async fn execute_manual_cron_run(
+    home: &Path,
+    skills_roots: &[PathBuf],
+    job: &hermes_cron::Job,
+    extra_prompt: Option<&str>,
+    owner: &str,
+    runner: &dyn CronTurnRunner,
+) -> Result<CronRunReport, String> {
+    if job.platform != "local" {
+        return Err(format!(
+            "delivery to {} is not wired in this build; job not run, nothing changed",
+            job.platform
+        ));
+    }
+    let prompt = build_job_prompt(job, skills_roots, extra_prompt)
+        .map_err(|e| format!("{e}. Job not run; nothing was changed."))?;
+    let Some(claim) = claim_cron_job_for_run(home, &job.id, owner)? else {
+        let fresh = cron_job_fresh(home, &job.id)?;
+        let now_s = jiff::ZonedDateTime::now().timestamp().as_second();
+        let running = fresh.claim_token.is_some()
+            && fresh
+                .claim_expires_ts
+                .is_some_and(|expires| expires > now_s);
+        let reason = if running {
+            "job is already running"
+        } else if !fresh.enabled || fresh.state == hermes_cron::JobState::Paused {
+            "job is paused"
+        } else {
+            "job is not runnable"
+        };
+        return Ok(CronRunReport {
+            job: fresh,
+            executed: false,
+            execution_success: false,
+            output: None,
+            error: None,
+            skip_reason: Some(reason.to_owned()),
+        });
+    };
+    let heartbeat_home = home.to_path_buf();
+    let heartbeat_job = job.id.clone();
+    let heartbeat_token = claim.token.clone();
+    let heartbeat = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(CRON_RUN_HEARTBEAT_SECONDS)).await;
+            if let Ok(store) = hermes_cron::CronStore::open(&heartbeat_home.join("cron.db")) {
+                let _ = store.heartbeat_claim(
+                    &heartbeat_job,
+                    &heartbeat_token,
+                    &jiff::ZonedDateTime::now(),
+                    hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
+                );
+            }
+        }
+    });
+    let turn = runner.run_job_turn(&prompt, &job.id).await;
+    heartbeat.abort();
+    match turn {
+        Ok(text) => {
+            finish_cron_run(home, &job.id, &claim.token, &claim.attempt_id, true, None)
+                .map_err(|e| format!("job ran but its result could not be recorded: {e}"))?;
+            Ok(CronRunReport {
+                job: cron_job_fresh(home, &job.id)?,
+                executed: true,
+                execution_success: true,
+                output: Some(text),
+                error: None,
+                skip_reason: None,
+            })
+        }
+        Err(error) => {
+            finish_cron_run(
+                home,
+                &job.id,
+                &claim.token,
+                &claim.attempt_id,
+                false,
+                Some(&error),
+            )
+            .map_err(|e| {
+                format!("job run failed ({error}) and its result could not be recorded: {e}")
+            })?;
+            Ok(CronRunReport {
+                job: cron_job_fresh(home, &job.id)?,
+                executed: true,
+                execution_success: false,
+                output: None,
+                error: Some(error),
+                skip_reason: None,
+            })
+        }
+    }
+}
+
+/// Parse a tool/edit `--deliver` value into `(platform, target,
+/// origin_mapped)`. `origin` maps to local delivery in this build
+/// (echoed to the caller); comma-combined targets are refused
+/// (never stored verbatim as one bogus platform).
+fn parse_cron_deliver_value(value: &str) -> Result<(String, String, bool), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("Invalid deliver value: empty target.".to_owned());
+    }
+    if value.contains(',') {
+        return Err(format!(
+            "Invalid deliver value '{value}': combined targets are not supported in this build."
+        ));
+    }
+    if value.eq_ignore_ascii_case("origin") {
+        let (platform, origin_mapped) = hermes_cron::platform_for_deliver(value);
+        return Ok((platform, String::new(), origin_mapped));
+    }
+    let (platform, target) = split_cron_deliver(Some(value))?;
+    Ok((platform, target, false))
+}
+
+/// Job snapshot as tool-result JSON (mirrors the dashboard's
+/// `job_json` minus its profile fields).
+fn cron_job_json(job: &hermes_cron::Job) -> serde_json::Value {
+    serde_json::json!({
+        "id": job.id,
+        "name": job.name,
+        "schedule": tui::cron_schedule_label(&job.schedule),
+        "prompt": job.payload,
+        "payload_kind": job.payload_kind,
+        "platform": job.platform,
+        "target": job.target,
+        "tz": job.tz,
+        "enabled": job.enabled,
+        "state": tui::cron_state_label(job.state),
+        "next_due_ts": job.next_due_ts,
+        "last_run_ts": job.last_run_ts,
+        "last_status": job.last_status,
+        "repeat_times": job.repeat_times,
+        "repeat_completed": job.repeat_completed,
+        "skills": job.skills,
+    })
+}
+
+/// Register the `cronjob_manage` agent tool (upstream
+/// `tools/cronjob_tools.py`, toolset `cronjob`). The schema mirrors
+/// only the subset this build's store can honor — fields with no
+/// Rust backing (`script`, `workdir`, model/provider pins, …) are
+/// omitted entirely rather than accepted-and-dropped, and `cancel`
+/// is omitted (no live-run registry exists to cancel). The tool is
+/// NOT approval-gated: the gate in this binary classifies only
+/// `terminal` dispatches and delegates every other tool untouched
+/// (see `approval.rs` module doc), and creating/pausing/deleting a
+/// cron job schedules future work — it executes nothing by itself.
+/// The `run` action's nested turn passes through the same gate as
+/// any turn (DenyPrompt fail-closed off-TUI, channel approvals in
+/// the TUI), so dangerous commands inside a job still gate there.
+fn register_cronjob_tool(
+    registry: &HermesToolRegistry,
+    profile_home: &Path,
+    skills_roots: &[PathBuf],
+    turn_runner: Option<Arc<dyn CronTurnRunner>>,
+) -> hermes_contracts::ContractsResult<()> {
+    let home = profile_home.to_path_buf();
+    let roots = skills_roots.to_vec();
+    let spec = hermes_contracts::ToolSpec {
+        name: "cronjob_manage".to_owned(),
+        description:
+            "Manage scheduled cron jobs. action create needs schedule plus prompt and/or skills; \
+             list shows jobs; update patches fields on one job; pause/resume/remove act on one job; \
+             run fires a job NOW (local-delivery jobs only) as a real agent turn — job_id may be an \
+             id or the exact job name, prompt on run is a transient extra instruction for that run \
+             only and is never saved. Schedule forms: 5-field cron ('0 9 * * *'), 'every 30m', a \
+             bare duration ('30m'), 'in 2h', or an ISO timestamp. deliver: 'local', 'origin' \
+             (mapped to local in this build), 'platform:target', or a bare local target. \
+             skills are preloaded in full before each run. cancel is not supported."
+                .to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "list", "update", "pause", "resume", "remove", "run"]},
+                "job_id": {"type": "string"},
+                "prompt": {"type": "string"},
+                "schedule": {"type": "string"},
+                "name": {"type": "string"},
+                "repeat": {"type": "integer", "minimum": 1},
+                "deliver": {"type": "string"},
+                "skills": {"type": "array", "items": {"type": "string"}},
+                "include_disabled": {"type": "boolean", "default": true},
+                "paused": {"type": "boolean", "default": false}
+            },
+            "required": ["action"]
+        }),
+    };
+    let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
+        let home = home.clone();
+        let roots = roots.clone();
+        let runner = turn_runner.clone();
+        async move { Ok(cronjob_tool_payload(&home, &roots, &runner, &args).await) }
+    });
+    registry.register_with_handler(spec, handler)
+}
+
+fn cron_tool_error(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({"success": false, "error": message.into()})
+}
+
+fn cron_arg_string_array(
+    args: &serde_json::Value,
+    key: &str,
+) -> Result<Option<Vec<String>>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(s) => out.push(s.to_owned()),
+                    None => {
+                        return Err(format!(
+                            "cronjob_manage: '{key}' must be an array of strings"
+                        ));
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!(
+            "cronjob_manage: '{key}' must be an array of strings"
+        )),
+    }
+}
+
+fn cron_arg_i64(args: &serde_json::Value, key: &str) -> Result<Option<i64>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => match value
+            .as_i64()
+            .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+        {
+            Some(n) => Ok(Some(n)),
+            None => Err(format!("cronjob_manage: '{key}' must be an integer")),
+        },
+    }
+}
+
+/// Open the profile store only when it already exists (reads and
+/// misses never create `cron.db`); `None` = no store file yet.
+fn open_existing_cron_store(home: &Path) -> Result<Option<hermes_cron::CronStore>, String> {
+    let db = home.join("cron.db");
+    if !db.is_file() {
+        return Ok(None);
+    }
+    hermes_cron::CronStore::open(&db)
+        .map(Some)
+        .map_err(|e| format!("Cannot open cron store: {e}"))
+}
+
+fn resolve_tool_job(
+    store: &hermes_cron::CronStore,
+    token: &str,
+) -> Result<hermes_cron::Job, String> {
+    store
+        .resolve_job_ref(token)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no cron job found for '{token}'"))
+}
+
+/// `cronjob_manage` dispatch (fresh store open per call — the
+/// holder lock is exclusive, so no store is held across a nested
+/// run turn). Always answers the `{success, …}` envelope the
+/// registry's other tools use; failures never mutate.
+async fn cronjob_tool_payload(
+    home: &Path,
+    skills_roots: &[PathBuf],
+    turn_runner: &Option<Arc<dyn CronTurnRunner>>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let action_raw = args
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let action = match action_raw {
+        "run_now" | "trigger" => "run",
+        other => other,
+    };
+    let now = jiff::ZonedDateTime::now();
+    let job_ref = || {
+        args.get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    match action {
+        "create" => {
+            let schedule_text = match args.get("schedule").and_then(serde_json::Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s,
+                _ => return cron_tool_error("create needs a schedule."),
+            };
+            let prompt = args
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let skills = match cron_arg_string_array(args, "skills") {
+                Ok(v) => v.unwrap_or_default(),
+                Err(e) => return cron_tool_error(e),
+            };
+            if prompt.trim().is_empty() && skills.is_empty() {
+                return cron_tool_error(
+                    "create needs a prompt or at least one skill (skills preload at run time).",
+                );
+            }
+            let schedule = match hermes_cron::parse_schedule_str(
+                schedule_text,
+                &jiff::tz::TimeZone::UTC,
+                &now,
+            ) {
+                Ok(s) => s,
+                Err(e) => return cron_tool_error(e.to_string()),
+            };
+            let (platform, target, origin_mapped) =
+                match args.get("deliver").and_then(serde_json::Value::as_str) {
+                    None => ("local".to_owned(), String::new(), false),
+                    Some(value) => match parse_cron_deliver_value(value) {
+                        Ok(parsed) => parsed,
+                        Err(e) => return cron_tool_error(e),
+                    },
+                };
+            let repeat = match cron_arg_i64(args, "repeat") {
+                Ok(v) => v,
+                Err(e) => return cron_tool_error(e),
+            };
+            if repeat.is_some_and(|n| n < 1) {
+                return cron_tool_error("repeat must be a positive integer.");
+            }
+            let paused = args
+                .get("paused")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let mut job = hermes_cron::NewJob::prompt(schedule, prompt);
+            job.name = args
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            job.platform = platform;
+            job.target = target;
+            job.enabled = !paused;
+            job.repeat_times = repeat;
+            job.skills = skills;
+            let store = match hermes_cron::CronStore::open(&home.join("cron.db")) {
+                Ok(store) => store,
+                Err(e) => return cron_tool_error(format!("Cannot open cron store: {e}")),
+            };
+            match store.create_job(&job, &now) {
+                Ok(created) => {
+                    let mut payload =
+                        serde_json::json!({"success": true, "job": cron_job_json(&created)});
+                    if origin_mapped {
+                        payload["note"] = serde_json::json!(
+                            "deliver 'origin' mapped to local in this build; origin delivery is not wired"
+                        );
+                    }
+                    payload
+                }
+                Err(e) => cron_tool_error(e.to_string()),
+            }
+        }
+        "list" => {
+            let store = match open_existing_cron_store(home) {
+                Ok(store) => store,
+                Err(e) => return cron_tool_error(e),
+            };
+            let Some(store) = store else {
+                return serde_json::json!({"success": true, "jobs": []});
+            };
+            let include_disabled = args
+                .get("include_disabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            match store.list_jobs() {
+                Ok(jobs) => {
+                    let jobs: Vec<_> = jobs
+                        .into_iter()
+                        .filter(|job| include_disabled || job.enabled)
+                        .map(|job| cron_job_json(&job))
+                        .collect();
+                    serde_json::json!({"success": true, "jobs": jobs})
+                }
+                Err(e) => cron_tool_error(e.to_string()),
+            }
+        }
+        "pause" | "resume" | "remove" | "update" | "run" => {
+            let Some(token) = job_ref() else {
+                return cron_tool_error(format!("action '{action}' needs a job_id."));
+            };
+            let store = match open_existing_cron_store(home) {
+                Ok(Some(store)) => store,
+                Ok(None) => {
+                    return cron_tool_error(format!(
+                        "no cron job found for '{token}' (no cron store exists yet)"
+                    ));
+                }
+                Err(e) => return cron_tool_error(e),
+            };
+            let job = match resolve_tool_job(&store, &token) {
+                Ok(job) => job,
+                Err(e) => return cron_tool_error(e),
+            };
+            match action {
+                "pause" => match store.pause_job(&job.id, &now) {
+                    Ok(updated) => {
+                        serde_json::json!({"success": true, "job": cron_job_json(&updated)})
+                    }
+                    Err(e) => cron_tool_error(e.to_string()),
+                },
+                "resume" => match store.resume_job(&job.id, &now) {
+                    Ok(updated) => {
+                        serde_json::json!({"success": true, "job": cron_job_json(&updated)})
+                    }
+                    Err(e) => cron_tool_error(e.to_string()),
+                },
+                "remove" => match store.delete_job(&job.id) {
+                    Ok(true) => serde_json::json!({
+                        "success": true,
+                        "removed": job.id,
+                        "job": cron_job_json(&job),
+                    }),
+                    Ok(false) => cron_tool_error(format!("no cron job found for '{token}'")),
+                    Err(e) => cron_tool_error(e.to_string()),
+                },
+                "update" => {
+                    let mut patch = hermes_cron::JobPatch::default();
+                    let mut any = false;
+                    let mut origin_mapped = false;
+                    if let Some(prompt) = args.get("prompt") {
+                        match prompt.as_str() {
+                            Some(text) => {
+                                patch.payload = Some(text.to_owned());
+                                any = true;
+                            }
+                            None => return cron_tool_error("update: 'prompt' must be a string."),
+                        }
+                    }
+                    if let Some(schedule_text) =
+                        args.get("schedule").and_then(serde_json::Value::as_str)
+                    {
+                        let tz = match hermes_cron::schedule::resolve_zone(&job.tz) {
+                            Ok(tz) => tz,
+                            Err(e) => return cron_tool_error(e.to_string()),
+                        };
+                        match hermes_cron::parse_schedule_str(schedule_text, &tz, &now) {
+                            Ok(schedule) => {
+                                patch.schedule = Some(schedule);
+                                any = true;
+                            }
+                            Err(e) => return cron_tool_error(e.to_string()),
+                        }
+                    } else if args.get("schedule").is_some() {
+                        return cron_tool_error("update: 'schedule' must be a string.");
+                    }
+                    if let Some(name) = args.get("name") {
+                        match name.as_str() {
+                            Some(text) => {
+                                patch.name = Some(text.to_owned());
+                                any = true;
+                            }
+                            None => return cron_tool_error("update: 'name' must be a string."),
+                        }
+                    }
+                    match cron_arg_i64(args, "repeat") {
+                        Ok(Some(n)) if n >= 1 => {
+                            patch.repeat_times = Some(Some(n));
+                            any = true;
+                        }
+                        Ok(Some(_)) => {
+                            return cron_tool_error("repeat must be a positive integer.");
+                        }
+                        Ok(None) => {}
+                        Err(e) => return cron_tool_error(e),
+                    }
+                    if let Some(deliver) = args.get("deliver").and_then(serde_json::Value::as_str) {
+                        match parse_cron_deliver_value(deliver) {
+                            Ok((platform, target, mapped)) => {
+                                patch.platform = Some(platform);
+                                patch.target = Some(target);
+                                origin_mapped = mapped;
+                                any = true;
+                            }
+                            Err(e) => return cron_tool_error(e),
+                        }
+                    } else if args.get("deliver").is_some() {
+                        return cron_tool_error("update: 'deliver' must be a string.");
+                    }
+                    match cron_arg_string_array(args, "skills") {
+                        Ok(Some(list)) => {
+                            patch.skills = Some(list);
+                            any = true;
+                        }
+                        Ok(None) => {}
+                        Err(e) => return cron_tool_error(e),
+                    }
+                    if let Some(paused) = args.get("paused").and_then(serde_json::Value::as_bool) {
+                        patch.enabled = Some(!paused);
+                        any = true;
+                    }
+                    if !any {
+                        return cron_tool_error(
+                            "update needs at least one field to change (prompt, schedule, name, deliver, repeat, skills, paused).",
+                        );
+                    }
+                    match store.update_job(&job.id, &patch, &now) {
+                        Ok(updated) => {
+                            let mut payload = serde_json::json!({
+                                "success": true,
+                                "job": cron_job_json(&updated),
+                            });
+                            if origin_mapped {
+                                payload["note"] = serde_json::json!(
+                                    "deliver 'origin' mapped to local in this build; origin delivery is not wired"
+                                );
+                            }
+                            payload
+                        }
+                        Err(e) => cron_tool_error(e.to_string()),
+                    }
+                }
+                _ => {
+                    // run: the store scope above is dropped at the end
+                    // of this block's statement below by re-scoping —
+                    // execute_manual_cron_run opens its own scopes and
+                    // must never overlap a held writer lock.
+                    let runner = match turn_runner {
+                        Some(runner) => runner.clone(),
+                        None => {
+                            return cron_tool_error(
+                                "cronjob run is unavailable in this turn (no turn runner wired); job not run, nothing changed",
+                            );
+                        }
+                    };
+                    let extra = args
+                        .get("prompt")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    drop(store);
+                    match execute_manual_cron_run(
+                        home,
+                        skills_roots,
+                        &job,
+                        extra.as_deref(),
+                        "cronjob_manage",
+                        runner.as_ref(),
+                    )
+                    .await
+                    {
+                        Err(e) => cron_tool_error(e),
+                        Ok(report) => {
+                            let mut job_json = cron_job_json(&report.job);
+                            job_json["executed"] = serde_json::json!(report.executed);
+                            if report.executed {
+                                job_json["execution_success"] =
+                                    serde_json::json!(report.execution_success);
+                                if let Some(output) = &report.output {
+                                    job_json["output"] = serde_json::json!(output);
+                                }
+                                if let Some(error) = &report.error {
+                                    job_json["execution_error"] = serde_json::json!(error);
+                                }
+                            } else {
+                                job_json["execution_skipped"] = serde_json::json!(true);
+                                job_json["skip_reason"] = serde_json::json!(report.skip_reason);
+                            }
+                            serde_json::json!({"success": true, "job": job_json})
+                        }
+                    }
+                }
+            }
+        }
+        "cancel" => cron_tool_error(
+            "action 'cancel' is not supported in this build: there is no live-run registry to cancel; remove the job instead (nothing was changed)",
+        ),
+        _ => cron_tool_error(format!(
+            "unknown cronjob action '{action_raw}' (supported: create, list, update, pause, resume, remove, run)"
+        )),
+    }
+}
+
 /// Group registered tool definitions by Python toolset name for the
 /// TUI banner (`file`/`terminal`; anything else lands in `other`).
 /// Toolsets and tools are sorted, matching Python's banner order.
@@ -1694,6 +3516,7 @@ fn cli_tool_groups(definitions: &[serde_json::Value]) -> Vec<(String, Vec<String
             "read_file" | "write_file" | "patch" | "search_files" => "file",
             "terminal" => "terminal",
             "skill_view" => "skills",
+            "cronjob_manage" => "cronjob",
             _ => "other",
         };
         groups
@@ -1733,6 +3556,16 @@ fn gated_registry(
 }
 
 async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, String> {
+    run_one_turn_inner(ctx, user_text, 0).await
+}
+
+/// `run_one_turn` at a cronjob nesting depth (`ContextCronTurnRunner`
+/// passes its own depth + 1 so nested manual runs stay bounded).
+async fn run_one_turn_inner(
+    ctx: &ChatContext,
+    user_text: &str,
+    depth: u8,
+) -> Result<String, String> {
     // REPL/oneshot have no prompt surface: the gate runs with a
     // DenyPrompt (fail closed). Safe commands run; Ask/Dangerous
     // commands are BLOCKED. This deliberately diverges from the
@@ -1748,7 +3581,11 @@ async fn run_one_turn(ctx: &ChatContext, user_text: &str) -> Result<String, Stri
         make_transport(&ctx.model, &ctx.profile_home)?,
         gated_registry(
             ctx,
-            cli_tool_registry(&ctx.skills_roots, &ctx.profile_home)?,
+            cli_tool_registry_with_runner(
+                &ctx.skills_roots,
+                &ctx.profile_home,
+                cron_turn_runner_for(ctx, depth),
+            )?,
             Arc::new(hermes_security::DenyPrompt),
             None,
         ),
@@ -1802,7 +3639,24 @@ fn clear_proactive_cooldown(ctx: &ChatContext) {
 /// is straight-line code, no loop). Tool schemas are not
 /// counted in the estimate (documented under-estimate; the
 /// small-window threshold floor is 75% regardless).
-async fn maybe_proactive_compress(ctx: &ChatContext, user_text: &str, transport: &dyn Transport) {
+/// Compression notice channel: `(kind, text)` lines for the TUI
+/// transcript (`compressing` / `compacted` /
+/// `compression_failed`). `None` (REPL/legacy) keeps the stderr
+/// warnings only.
+pub(crate) type NoticeSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+fn emit_notice(notice: Option<&NoticeSink>, kind: &str, text: &str) {
+    if let Some(sink) = notice {
+        sink(kind, text);
+    }
+}
+
+async fn maybe_proactive_compress(
+    ctx: &ChatContext,
+    user_text: &str,
+    transport: &dyn Transport,
+    notice: Option<&NoticeSink>,
+) {
     if !ctx.compression_enabled {
         return;
     }
@@ -1827,6 +3681,11 @@ async fn maybe_proactive_compress(ctx: &ChatContext, user_text: &str, transport:
         Err(e) => {
             arm_proactive_cooldown(ctx);
             eprintln!("warning: proactive compression skipped: {e}");
+            emit_notice(
+                notice,
+                "compression_failed",
+                &format!("warning: proactive compression skipped: {e}"),
+            );
             return;
         }
     };
@@ -1859,11 +3718,17 @@ async fn maybe_proactive_compress(ctx: &ChatContext, user_text: &str, transport:
         ctx.model.clone(),
         vec![serde_json::json!({"role": "user", "content": prompt})],
     );
+    emit_notice(notice, "compressing", "Compressing conversation context…");
     let summary = match transport.complete(&request).await {
         Ok(response) => response.text,
         Err(e) => {
             arm_proactive_cooldown(ctx);
             eprintln!("warning: proactive compression skipped: {e}");
+            emit_notice(
+                notice,
+                "compression_failed",
+                &format!("warning: proactive compression skipped: {e}"),
+            );
             return;
         }
     };
@@ -1871,6 +3736,11 @@ async fn maybe_proactive_compress(ctx: &ChatContext, user_text: &str, transport:
     if summary.is_empty() {
         arm_proactive_cooldown(ctx);
         eprintln!("warning: proactive compression skipped: model returned an empty summary");
+        emit_notice(
+            notice,
+            "compression_failed",
+            "warning: proactive compression skipped: model returned an empty summary",
+        );
         return;
     }
     let carrier = format!("[Context compressed]\n{summary}");
@@ -1882,10 +3752,18 @@ async fn maybe_proactive_compress(ctx: &ChatContext, user_text: &str, transport:
         // cooldown so the next turns do not re-pay for the
         // same summarizer call, and proceed uncompressed.
         Ok(0) => arm_proactive_cooldown(ctx),
-        Ok(_) => clear_proactive_cooldown(ctx),
+        Ok(_) => {
+            clear_proactive_cooldown(ctx);
+            emit_notice(notice, "compacted", "Conversation context compressed.");
+        }
         Err(e) => {
             arm_proactive_cooldown(ctx);
             eprintln!("warning: proactive compression skipped: {e}");
+            emit_notice(
+                notice,
+                "compression_failed",
+                &format!("warning: proactive compression skipped: {e}"),
+            );
         }
     }
 }
@@ -1902,10 +3780,64 @@ async fn run_one_turn_with_usage(
     cancel: Option<hermes_agent::CancellationToken>,
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
 ) -> Result<(String, Option<usize>), String> {
+    run_one_turn_with_usage_depth(
+        ctx,
+        user_text,
+        images,
+        observer,
+        cancel,
+        approval_prompt,
+        0,
+        None,
+    )
+    .await
+}
+
+/// `run_one_turn_with_usage` with a compression-notice sink (the
+/// TUI passes one so proactive compression is transcript-visible
+/// instead of stderr-only).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_one_turn_with_usage_notice(
+    ctx: &ChatContext,
+    user_text: &str,
+    images: &[PathBuf],
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+    cancel: Option<hermes_agent::CancellationToken>,
+    approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
+    notice: Option<NoticeSink>,
+) -> Result<(String, Option<usize>), String> {
+    run_one_turn_with_usage_depth(
+        ctx,
+        user_text,
+        images,
+        observer,
+        cancel,
+        approval_prompt,
+        0,
+        notice,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_turn_with_usage_depth(
+    ctx: &ChatContext,
+    user_text: &str,
+    images: &[PathBuf],
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+    cancel: Option<hermes_agent::CancellationToken>,
+    approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
+    depth: u8,
+    notice: Option<NoticeSink>,
+) -> Result<(String, Option<usize>), String> {
     if estop_is_engaged(&ctx.profile_home) {
         return Err(estop_paused_notice(&ctx.profile_home));
     }
-    let concrete = cli_tool_registry(&ctx.skills_roots, &ctx.profile_home)?;
+    let concrete = cli_tool_registry_with_runner(
+        &ctx.skills_roots,
+        &ctx.profile_home,
+        cron_turn_runner_for(ctx, depth),
+    )?;
     let registry: Arc<dyn hermes_contracts::ToolRegistry> = match approval_prompt {
         Some(prompt) => gated_registry(ctx, concrete, prompt, cancel.clone()),
         None => concrete,
@@ -1915,7 +3847,7 @@ async fn run_one_turn_with_usage(
     // itself; the summarizer never fails the turn (see
     // `maybe_proactive_compress`).
     let transport = make_transport(&ctx.model, &ctx.profile_home)?;
-    maybe_proactive_compress(ctx, user_text, transport.as_ref()).await;
+    maybe_proactive_compress(ctx, user_text, transport.as_ref(), notice.as_ref()).await;
     let reply = run_turn_with(
         ctx,
         user_text,
@@ -1950,6 +3882,12 @@ async fn run_turn_with(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<String, String> {
+    // Emergency stop gate on every runner path (the usage path
+    // checks earlier too; the legacy runner reaches here
+    // directly). Fail closed with the paused notice.
+    if estop_is_engaged(&ctx.profile_home) {
+        return Err(estop_paused_notice(&ctx.profile_home));
+    }
     let session_id = SessionId::new(ctx.session_id.clone());
     let tool_names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
     seed_system_once(ctx, &session_id, &tool_names).await?;
@@ -2039,7 +3977,15 @@ async fn run_repl(ctx: &ChatContext) -> Result<(), String> {
             continue;
         }
         match run_one_turn(ctx, &text).await {
-            Ok(reply) => println!("{reply}"),
+            Ok(reply) => {
+                println!("{reply}");
+                if ctx.runtime_footer_enabled {
+                    println!(
+                        "· model {} · profile {} · session {}",
+                        ctx.model, ctx.profile_name, ctx.session_id
+                    );
+                }
+            }
             Err(e) => eprintln!("error: {e}"),
         }
     }
@@ -2411,6 +4357,7 @@ pub(crate) fn cron_add_job(
     target: String,
     enabled: bool,
     repeat_times: Option<i64>,
+    skills: Vec<String>,
 ) -> Result<hermes_cron::Job, (bool, String)> {
     let store =
         hermes_cron::CronStore::open(&home.join("cron.db")).map_err(|e| (true, e.to_string()))?;
@@ -2420,6 +4367,7 @@ pub(crate) fn cron_add_job(
     job.target = target;
     job.enabled = enabled;
     job.repeat_times = repeat_times;
+    job.skills = skills;
     store
         .create_job(&job, &jiff::ZonedDateTime::now())
         .map_err(|e| (false, e.to_string()))
@@ -2474,6 +4422,116 @@ pub(crate) fn cron_mutate_job(home: &Path, action: &str, token: &str) -> Result<
     }
 }
 
+/// Shared edit specification for CLI `hermes cron edit` and TUI
+/// `/cron edit`: only fields the surface actually set are `Some`;
+/// skills resolution follows upstream precedence clear > replace >
+/// add/remove merged over the stored list.
+#[derive(Debug, Default)]
+pub(crate) struct CronEditSpec {
+    pub prompt: Option<String>,
+    pub schedule_text: Option<String>,
+    pub name: Option<String>,
+    /// `(platform, target)` already split/mapped by the caller.
+    pub deliver: Option<(String, String)>,
+    pub repeat: Option<i64>,
+    /// `Some(true)` pause, `Some(false)` resume.
+    pub paused: Option<bool>,
+    /// Replace the whole skill list (mutually exclusive with
+    /// clear/add/remove at the surface parsers).
+    pub skills_replace: Option<Vec<String>>,
+    pub skills_add: Vec<String>,
+    pub skills_remove: Vec<String>,
+    pub clear_skills: bool,
+}
+
+impl CronEditSpec {
+    /// Whether any field was set (an edit with none is a usage error).
+    fn any_field(&self) -> bool {
+        self.prompt.is_some()
+            || self.schedule_text.is_some()
+            || self.name.is_some()
+            || self.deliver.is_some()
+            || self.repeat.is_some()
+            || self.paused.is_some()
+            || self.skills_replace.is_some()
+            || self.clear_skills
+            || !self.skills_add.is_empty()
+            || !self.skills_remove.is_empty()
+    }
+}
+
+/// Shared cron edit core (TUI `/cron edit` and CLI
+/// `hermes cron edit`): exists-gated, id resolved, schedule parsed
+/// in the job's own zone, skills merged, one `update_job` call.
+/// `Ok` carries the exact success line both surfaces print; `Err`
+/// carries the exact failure line (nothing changed on `Err`).
+pub(crate) fn cron_update_job(
+    home: &Path,
+    token: &str,
+    spec: &CronEditSpec,
+) -> Result<String, String> {
+    let db_path = home.join("cron.db");
+    if !db_path.is_file() {
+        return Err("No scheduled jobs yet. Nothing was changed.".to_owned());
+    }
+    if !spec.any_field() {
+        return Err("No fields to change. Nothing was changed.".to_owned());
+    }
+    let store = hermes_cron::CronStore::open(&db_path)
+        .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
+    let id = tui::cron_resolve_id(&store, token)?;
+    let job = store
+        .get_job(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No such job {token}."))?;
+    let now = jiff::ZonedDateTime::now();
+    let mut patch = hermes_cron::JobPatch {
+        name: spec.name.clone(),
+        payload: spec.prompt.clone(),
+        repeat_times: spec.repeat.map(Some),
+        enabled: spec.paused.map(|paused| !paused),
+        ..hermes_cron::JobPatch::default()
+    };
+    if let Some((platform, target)) = &spec.deliver {
+        patch.platform = Some(platform.clone());
+        patch.target = Some(target.clone());
+    }
+    if let Some(schedule_text) = &spec.schedule_text {
+        let tz = hermes_cron::schedule::resolve_zone(&job.tz)
+            .map_err(|e| format!("Cannot edit job: {e}. Nothing was changed."))?;
+        let schedule = hermes_cron::parse_schedule_str(schedule_text, &tz, &now)
+            .map_err(|e| format!("Cannot edit job: {e}. Nothing was changed."))?;
+        patch.schedule = Some(schedule);
+    }
+    if spec.clear_skills {
+        patch.skills = Some(Vec::new());
+    } else if let Some(replace) = &spec.skills_replace {
+        patch.skills = Some(replace.clone());
+    } else if !spec.skills_add.is_empty() || !spec.skills_remove.is_empty() {
+        let mut merged = job.skills.clone();
+        for name in &spec.skills_remove {
+            let name = name.trim();
+            merged.retain(|existing| existing != name);
+        }
+        for name in &spec.skills_add {
+            let name = name.trim();
+            if !name.is_empty() && !merged.iter().any(|existing| existing == name) {
+                merged.push(name.to_owned());
+            }
+        }
+        patch.skills = Some(merged);
+    }
+    let updated = store
+        .update_job(&job.id, &patch, &now)
+        .map_err(|e| format!("Cannot edit job: {e}. Nothing was changed."))?;
+    let short: String = updated.id.chars().take(8).collect();
+    Ok(format!(
+        "Updated job {short} ({}): {}",
+        tui::cron_state_label(updated.state),
+        tui::clip_chars(&updated.payload, 60)
+    ))
+}
+
 /// Resolve effective profile paths for a read-mostly CLI
 /// command (doctor pattern): prints the Python-live fallback
 /// note when diverted, creates nothing, opens no state DB.
@@ -2489,7 +4547,7 @@ fn cli_command_paths(profile: &str) -> Result<EffectivePaths, String> {
 /// `hermes cron` dispatch. Exit codes: 0 ok, 1 operational
 /// failure (honest not-available notices included), 2 clap
 /// usage (handled by clap itself before reaching here).
-fn run_cron(profile: &str, args: CronArgs) -> ExitCode {
+async fn run_cron(profile: &str, args: CronArgs) -> ExitCode {
     let paths = match cli_command_paths(profile) {
         Ok(paths) => paths,
         Err(e) => {
@@ -2505,14 +4563,8 @@ fn run_cron(profile: &str, args: CronArgs) -> ExitCode {
         Some(CronCommand::Pause(id)) => run_cron_mutation(home, "pause", &id.id),
         Some(CronCommand::Resume(id)) => run_cron_mutation(home, "resume", &id.id),
         Some(CronCommand::Delete(id)) => run_cron_mutation(home, "delete", &id.id),
-        Some(CronCommand::Run(_)) => cron_unavailable(
-            "run",
-            "scheduled turns cannot be fired manually from the CLI in this build",
-        ),
-        Some(CronCommand::Edit(_)) => cron_unavailable(
-            "edit",
-            "jobs cannot be edited in this build (delete and re-add to change one)",
-        ),
+        Some(CronCommand::Run(run)) => run_cron_run(profile, home, run).await,
+        Some(CronCommand::Edit(edit)) => run_cron_edit(home, edit),
         Some(CronCommand::Cancel(_)) => cron_unavailable(
             "cancel",
             "jobs cannot be cancelled apart from deletion in this build (use delete)",
@@ -2629,6 +4681,7 @@ fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
         target,
         !args.paused,
         args.repeat.map(|n| n as i64),
+        flatten_skill_args(&args.skill),
     ) {
         Ok(created) => {
             println!(
@@ -2644,6 +4697,9 @@ fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
                     .unwrap_or_else(|| "-".to_owned());
                 println!("Next: {next}");
             }
+            if !created.skills.is_empty() {
+                println!("Skills: {}", created.skills.join(", "));
+            }
             ExitCode::SUCCESS
         }
         Err((_, e)) => {
@@ -2657,6 +4713,182 @@ fn run_cron_mutation(home: &Path, action: &str, id: &str) -> ExitCode {
     match cron_mutate_job(home, action, id) {
         Ok(line) => {
             println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Flatten repeatable `--skill` values (each may itself be a
+/// comma-separated list) into one name list; canonicalization
+/// (trim/dedupe) happens in the store.
+fn flatten_skill_args(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(|part| part.trim().to_owned())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// `hermes cron run <id> [prompt...]`: fire a local-delivery job
+/// now through a real agent turn (approvals fail closed through
+/// the DenyPrompt gate, like oneshot). Exit 0 iff the turn
+/// succeeded; a skipped (paused/already-running) or failed run
+/// exits 1 with the job's ledger row telling the story.
+async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode {
+    let db_path = home.join("cron.db");
+    if !db_path.is_file() {
+        eprintln!("No scheduled jobs yet. Nothing was changed.");
+        return ExitCode::FAILURE;
+    }
+    let job = {
+        let store = match hermes_cron::CronStore::open(&db_path) {
+            Ok(store) => store,
+            Err(e) => {
+                eprintln!("Cannot open cron store: {e}. Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        };
+        let id = match tui::cron_resolve_id(&store, &args.id) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match store.get_job(&id) {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                eprintln!("No such job {}.", args.id);
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("Cannot read cron job: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let short: String = job.id.chars().take(8).collect();
+    let resolver = HomeResolver::<ProcessEnv>::process();
+    let ctx = match build_chat_context(&resolver, profile) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runner = cron_turn_runner_for(&ctx, 0).expect("depth 0 always has a runner");
+    let extra = args.prompt.join(" ");
+    let extra = if extra.trim().is_empty() {
+        None
+    } else {
+        Some(extra.as_str())
+    };
+    match execute_manual_cron_run(
+        home,
+        &ctx.skills_roots,
+        &job,
+        extra,
+        "cli:cron-run",
+        runner.as_ref(),
+    )
+    .await
+    {
+        Ok(report) if !report.executed => {
+            eprintln!(
+                "Job {short} not run: {}. Nothing was run.",
+                report
+                    .skip_reason
+                    .as_deref()
+                    .unwrap_or("job is not runnable")
+            );
+            ExitCode::FAILURE
+        }
+        Ok(report) if report.execution_success => {
+            if let Some(output) = &report.output {
+                println!("{output}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(report) => {
+            eprintln!(
+                "Job {short} run failed: {}",
+                report.error.as_deref().unwrap_or("unknown error")
+            );
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `hermes cron edit <id> [flags]`: patch through the shared
+/// `cron_update_job` core (TUI `/cron edit` uses the same core).
+fn run_cron_edit(home: &Path, args: CronEditArgs) -> ExitCode {
+    let replace = flatten_skill_args(&args.skill);
+    let add = flatten_skill_args(&args.add_skill);
+    let remove = flatten_skill_args(&args.remove_skill);
+    let skill_groups = usize::from(!replace.is_empty())
+        + usize::from(args.clear_skills)
+        + usize::from(!add.is_empty() || !remove.is_empty());
+    if skill_groups > 1 {
+        eprintln!(
+            "error: --skill/--clear-skills cannot be combined with --add-skill/--remove-skill or each other. Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
+    let (deliver, origin_mapped) = match args.deliver.as_deref() {
+        None => (None, false),
+        Some(value) => match parse_cron_deliver_value(value) {
+            Ok((platform, target, mapped)) => (Some((platform, target)), mapped),
+            Err(e) => {
+                eprintln!("{e} Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let spec = CronEditSpec {
+        prompt: args.prompt.clone(),
+        schedule_text: args.schedule.clone(),
+        name: args.name.clone(),
+        deliver,
+        repeat: args.repeat.map(|n| n as i64),
+        paused: if args.pause {
+            Some(true)
+        } else if args.resume {
+            Some(false)
+        } else {
+            None
+        },
+        skills_replace: if replace.is_empty() && args.skill.is_empty() {
+            None
+        } else {
+            Some(replace)
+        },
+        skills_add: add,
+        skills_remove: remove,
+        clear_skills: args.clear_skills,
+    };
+    if !spec.any_field() {
+        eprintln!(
+            "Usage: hermes cron edit <id> [--prompt TEXT|--schedule SCHED|--name NAME|--deliver TARGET|--repeat N|--pause|--resume|--skill NAME|--clear-skills|--add-skill NAME|--remove-skill NAME]"
+        );
+        return ExitCode::FAILURE;
+    }
+    match cron_update_job(home, &args.id, &spec) {
+        Ok(line) => {
+            println!("{line}");
+            if origin_mapped {
+                println!(
+                    "note: deliver 'origin' mapped to local in this build; origin delivery is not wired"
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -2986,7 +5218,7 @@ async fn main() -> ExitCode {
         Command::Acp(args) => run_acp(&args).await,
         Command::Update(args) => run_update(&args, &profile),
         Command::RestartServices(args) => run_restart_services(&args),
-        Command::Cron(args) => run_cron(&profile, args),
+        Command::Cron(args) => run_cron(&profile, args).await,
         Command::Model(args) => run_model(&profile, args),
         Command::Setup(args) => run_setup(&profile, args),
     }
@@ -3574,6 +5806,61 @@ mod tests {
     }
 
     #[test]
+    fn expensive_model_warning_thresholds_and_confusion() {
+        // Direct rate logic: over either threshold fires with
+        // upstream-shaped lines; at/under never does.
+        let over =
+            expensive_warning_lines("m", Some(25.0), Some(10.0), "official_docs_snapshot", false)
+                .expect("fires");
+        assert_eq!(over[0], "!!! EXPENSIVE MODEL WARNING !!!");
+        assert!(
+            over.iter().any(|l| l == "Input tokens: $25.00/M"),
+            "{over:?}"
+        );
+        assert!(
+            over.iter()
+                .any(|l| l == "Pricing source: official_docs_snapshot."),
+            "{over:?}"
+        );
+        assert!(
+            over.iter().any(|l| l.contains("Confirm only if")),
+            "{over:?}"
+        );
+        let over_out =
+            expensive_warning_lines("m", Some(1.0), Some(150.0), "", false).expect("fires");
+        assert!(over_out.iter().any(|l| l == "Output tokens: $150.00/M"));
+        assert!(
+            expensive_warning_lines("m", Some(20.0), Some(100.0), "x", false).is_none(),
+            "thresholds are strict greater-than"
+        );
+        assert!(expensive_warning_lines("m", None, None, "", false).is_none());
+        // Vendored table: known rows at/under threshold do not
+        // fire; unknown models never fire; confusion always does.
+        assert!(expensive_model_warning("gpt-4o", None).is_none());
+        assert!(expensive_model_warning("claude-3-opus-20240229", None).is_none());
+        assert!(expensive_model_warning("totally-unknown-model", None).is_none());
+        let confusion = expensive_model_warning("openai/gpt-5.5-pro", None).expect("confusion");
+        assert!(
+            confusion.iter().any(|l| l.contains("did you mean")),
+            "{confusion:?}"
+        );
+        assert!(
+            confusion.iter().any(|l| l == "Input tokens: unknown"),
+            "{confusion:?}"
+        );
+        // Provider scoping: fireworks deepseek-v4-pro has its own
+        // row (1.74/3.48); deepseek row is 0.66/1.98 — neither
+        // fires, and a wrong-provider lookup finds no row.
+        assert!(expensive_model_warning("deepseek-v4-pro", Some("fireworks")).is_none());
+        assert!(expensive_model_warning("deepseek-v4-pro", Some("bogus-provider")).is_none());
+        // Bedrock full-id keys match through the prefix split.
+        assert!(
+            expensive_model_warning("bedrock/anthropic.claude-opus-4-8", None).is_none(),
+            "5/25 is under both thresholds"
+        );
+    }
+
+    #[test]
     fn civil_from_days_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         // 2024-02-29 00:00 UTC = epoch 1709164800 = day 19782.
@@ -3800,10 +6087,10 @@ mod tests {
     #[test]
     fn make_smart_judge_gates_on_provider_and_key() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Unsupported provider: honest None even with a key present.
+        // Unknown provider: honest None even with a key present.
         std::fs::write(
             dir.path().join("config.yaml"),
-            "auxiliary:\n  approval:\n    provider: anthropic\n    api_key: test-key\n",
+            "auxiliary:\n  approval:\n    provider: bogus\n    api_key: test-key\n",
         )
         .expect("write config");
         let (judge, label) = make_smart_judge(dir.path(), "chat-model");
@@ -3827,6 +6114,106 @@ mod tests {
         let (judge, label) = make_smart_judge(dir.path(), "chat-model");
         assert!(judge.is_some());
         assert_eq!(label.as_deref(), Some("chat-model via openai"));
+    }
+
+    #[test]
+    fn judge_wire_routing_table() {
+        use JudgeWire::{Anthropic, Codex, OpenAi};
+        assert_eq!(judge_wire_for("openai", "gpt-4o"), Some(OpenAi));
+        assert_eq!(judge_wire_for(" OPENAI ", "gpt-4o"), Some(OpenAi));
+        assert_eq!(judge_wire_for("anthropic", "gpt-4o"), Some(Anthropic));
+        assert_eq!(judge_wire_for("claude", "gpt-4o"), Some(Anthropic));
+        assert_eq!(judge_wire_for("openai-codex", "gpt-4o"), Some(Codex));
+        assert_eq!(judge_wire_for("codex", "gpt-4o"), Some(Codex));
+        // auto/empty infers from the resolved model.
+        assert_eq!(judge_wire_for("auto", "claude-sonnet-4-5"), Some(Anthropic));
+        assert_eq!(
+            judge_wire_for("", "anthropic/claude-opus-4-6"),
+            Some(Anthropic)
+        );
+        assert_eq!(judge_wire_for("auto", "openai/gpt-4o"), Some(OpenAi));
+        assert_eq!(judge_wire_for("auto", "gpt-5-codex"), Some(OpenAi));
+        assert_eq!(judge_wire_for("", "chat-model"), Some(OpenAi));
+        // Unknown providers route nowhere (codex is never auto).
+        assert_eq!(judge_wire_for("bogus", "gpt-4o"), None);
+        assert_eq!(judge_wire_for("ollama", "llama-3"), None);
+    }
+
+    #[test]
+    fn make_smart_judge_routes_anthropic_and_codex() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Explicit anthropic with an aux key: routed + labeled.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "auxiliary:\n  approval:\n    provider: anthropic\n    model: claude-sonnet-4-5\n    api_key: test-key\n",
+        )
+        .expect("write config");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        assert!(judge.is_some());
+        assert_eq!(label.as_deref(), Some("claude-sonnet-4-5 via anthropic"));
+        // auto + claude aux model infers anthropic.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "auxiliary:\n  approval:\n    provider: auto\n    model: claude-sonnet-4-5\n    api_key: test-key\n",
+        )
+        .expect("write config");
+        let (judge, label) = make_smart_judge(dir.path(), "gpt-4o");
+        assert!(judge.is_some());
+        assert_eq!(label.as_deref(), Some("claude-sonnet-4-5 via anthropic"));
+        // auto + claude chat model (no aux model) infers anthropic.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "auxiliary:\n  approval:\n    api_key: test-key\n",
+        )
+        .expect("write config");
+        let (judge, label) = make_smart_judge(dir.path(), "anthropic/claude-opus-4-6");
+        assert!(judge.is_some());
+        assert_eq!(
+            label.as_deref(),
+            Some("anthropic/claude-opus-4-6 via anthropic")
+        );
+        // Explicit codex with an aux key.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "auxiliary:\n  approval:\n    provider: openai-codex\n    model: gpt-5-codex\n    api_key: test-key\n",
+        )
+        .expect("write config");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        assert!(judge.is_some());
+        assert_eq!(label.as_deref(), Some("gpt-5-codex via openai-codex"));
+        // Codex via the profile auth.json OAuth token (no aux key).
+        std::fs::remove_file(dir.path().join("auth.json")).ok();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "auxiliary:\n  approval:\n    provider: codex\n    model: gpt-5-codex\n",
+        )
+        .expect("write config");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        assert!(judge.is_none(), "no auth.json token: no codex judge");
+        assert!(label.is_none());
+        std::fs::write(
+            dir.path().join("auth.json"),
+            "{\"providers\": {\"openai-codex\": {\"tokens\": {\"access_token\": \"oauth-test-token\"}}}}",
+        )
+        .expect("write auth.json");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        assert!(judge.is_some());
+        assert_eq!(label.as_deref(), Some("gpt-5-codex via openai-codex"));
+        // Goal judge shares the routing: anthropic provider builds.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "auxiliary:\n  goal_judge:\n    provider: anthropic\n    model: claude-sonnet-4-5\n    api_key: test-key\n    max_tokens: 2048\n",
+        )
+        .expect("write config");
+        let goal = make_goal_judge(dir.path(), "chat-model").expect("goal judge builds");
+        assert_eq!(goal.max_tokens, 2048);
+        // Unknown goal provider stays honestly unavailable.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "auxiliary:\n  goal_judge:\n    provider: bogus\n    api_key: test-key\n",
+        )
+        .expect("write config");
+        assert!(make_goal_judge(dir.path(), "chat-model").is_none());
     }
 
     #[test]
@@ -3855,8 +6242,11 @@ mod tests {
             smart_judge: None,
             smart_judge_label: None,
             goal_judge: None,
+            curator_judge: None,
             compression_enabled: true,
             compression_threshold: None,
+            gate_registry: None,
+            gate_workspace: None,
             proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -4128,8 +6518,33 @@ mod tests {
         let ctx = seeded_ctx(dir.path(), "proactive-ok", 6).await;
         let transport = FakeTransport::new();
         transport.script_complete([Ok(NormalizedResponse::text("the summary"))]);
-        maybe_proactive_compress(&ctx, "next question", &transport).await;
+        let notices: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: NoticeSink = {
+            let notices = notices.clone();
+            Arc::new(move |kind: &str, text: &str| {
+                notices
+                    .lock()
+                    .expect("notices lock")
+                    .push((kind.to_owned(), text.to_owned()));
+            })
+        };
+        maybe_proactive_compress(&ctx, "next question", &transport, Some(&sink)).await;
         assert_eq!(transport.request_count(), 1);
+        assert_eq!(
+            *notices.lock().expect("notices lock"),
+            vec![
+                (
+                    "compressing".to_owned(),
+                    "Compressing conversation context…".to_owned()
+                ),
+                (
+                    "compacted".to_owned(),
+                    "Conversation context compressed.".to_owned()
+                ),
+            ],
+            "TUI notice channel sees trigger + success lines"
+        );
         let loaded = ctx
             .store
             .load_messages(&SessionId::new("proactive-ok"))
@@ -4150,8 +6565,27 @@ mod tests {
             Err(TransportError::Transport("wire down".to_owned())),
             Ok(NormalizedResponse::text("too soon")),
         ]);
-        maybe_proactive_compress(&ctx2, "next question", &failing).await;
+        let fail_notices: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail_sink: NoticeSink = {
+            let fail_notices = fail_notices.clone();
+            Arc::new(move |kind: &str, text: &str| {
+                fail_notices
+                    .lock()
+                    .expect("notices lock")
+                    .push((kind.to_owned(), text.to_owned()));
+            })
+        };
+        maybe_proactive_compress(&ctx2, "next question", &failing, Some(&fail_sink)).await;
         assert!(proactive_cooldown_armed(&ctx2));
+        assert!(
+            fail_notices
+                .lock()
+                .expect("notices lock")
+                .iter()
+                .any(|(kind, text)| kind == "compression_failed" && text.contains("wire down")),
+            "failure notice must reach the sink"
+        );
         assert_eq!(failing.request_count(), 1);
         let untouched = ctx2
             .store
@@ -4165,7 +6599,7 @@ mod tests {
                 .is_some_and(|c| c.starts_with("user-0")),
             "transcript must be unchanged after a failed attempt"
         );
-        maybe_proactive_compress(&ctx2, "again", &failing).await;
+        maybe_proactive_compress(&ctx2, "again", &failing, None).await;
         assert_eq!(
             failing.request_count(),
             1,
@@ -4176,7 +6610,7 @@ mod tests {
         let ctx3 = seeded_ctx(dir3.path(), "proactive-small", 1).await;
         let idle = FakeTransport::new();
         idle.script_complete([Ok(NormalizedResponse::text("unused"))]);
-        maybe_proactive_compress(&ctx3, "hi", &idle).await;
+        maybe_proactive_compress(&ctx3, "hi", &idle, None).await;
         assert_eq!(idle.request_count(), 0);
         assert!(!proactive_cooldown_armed(&ctx3));
         // Disabled in config: never attempts. (Own tempdir:
@@ -4184,7 +6618,7 @@ mod tests {
         let dir4 = tempfile::tempdir().expect("tempdir");
         let mut ctx4 = seeded_ctx(dir4.path(), "proactive-off", 6).await;
         ctx4.compression_enabled = false;
-        maybe_proactive_compress(&ctx4, "hi", &idle).await;
+        maybe_proactive_compress(&ctx4, "hi", &idle, None).await;
         assert_eq!(idle.request_count(), 0);
     }
 
@@ -4213,6 +6647,7 @@ mod tests {
             model: "m".to_owned(),
             timeout_secs: 0.05,
             reasoning_effort: None,
+            max_tokens: DEFAULT_GOAL_JUDGE_MAX_TOKENS,
         };
         let err = judge
             .complete_text("sys", "usr")
@@ -4265,10 +6700,33 @@ mod tests {
             String::new(),
             true,
             None,
+            vec!["demo".to_owned()],
         )
         .map_err(|(_, e)| e)
         .expect("created");
         assert!(home.join("cron.db").exists());
+        assert_eq!(created.skills, vec!["demo".to_owned()]);
+        // Shared edit core: prompt + skill merge, then a missing-id
+        // refusal that changes nothing.
+        let spec = CronEditSpec {
+            prompt: Some("edited summary".to_owned()),
+            skills_add: vec!["extra".to_owned()],
+            ..CronEditSpec::default()
+        };
+        let line = cron_update_job(home, &created.id, &spec).expect("edit");
+        assert!(line.starts_with("Updated job "), "{line}");
+        let edited = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            store.get_job(&created.id).expect("get").expect("job")
+        };
+        assert_eq!(edited.payload, "edited summary");
+        assert_eq!(edited.skills, vec!["demo".to_owned(), "extra".to_owned()]);
+        let spec = CronEditSpec {
+            prompt: Some("should not land".to_owned()),
+            ..CronEditSpec::default()
+        };
+        let err = cron_update_job(home, "deadbeefdead", &spec).expect_err("missing id");
+        assert!(err.contains("No such job"), "{err}");
         let paused = cron_mutate_job(home, "pause", &created.id).expect("pause");
         assert!(paused.starts_with("Paused job "), "{paused}");
         let resumed = cron_mutate_job(home, "resume", &created.id).expect("resume");
@@ -4292,5 +6750,340 @@ mod tests {
         );
         assert!(split_cron_deliver(Some("telegram:")).is_err());
         assert!(split_cron_deliver(Some(" ")).is_err());
+    }
+
+    /// Unwrap a dispatch envelope to the handler payload object
+    /// (success payloads nest under `content`; error payloads are
+    /// hoisted with `error`/`content` siblings).
+    fn tool_payload(out: &serde_json::Value) -> serde_json::Value {
+        match out.get("content") {
+            Some(v @ serde_json::Value::Object(_)) => v.clone(),
+            _ => out.clone(),
+        }
+    }
+
+    /// Fake turn runner for cronjob tool tests: records the prompt
+    /// and replies with a canned result (no model, no ports).
+    struct FakeCronRunner {
+        reply: Result<String, String>,
+        seen_prompt: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CronTurnRunner for FakeCronRunner {
+        async fn run_job_turn(&self, prompt: &str, _job_id: &str) -> Result<String, String> {
+            *self.seen_prompt.lock().expect("prompt lock") = Some(prompt.to_owned());
+            match &self.reply {
+                Ok(text) => Ok(text.clone()),
+                Err(e) => Err(e.clone()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cronjob_tool_roundtrip_and_run_outcomes() {
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Seed a loadable skill under a temp skills root.
+        let skills_root = home.join("skills");
+        let skill_dir = skills_root.join("general").join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(skill_dir.join("SKILL.md"), "demo skill body").expect("skill body");
+
+        let runner = Arc::new(FakeCronRunner {
+            reply: Ok("cron reply".to_owned()),
+            seen_prompt: std::sync::Mutex::new(None),
+        });
+        let registry = cli_tool_registry_with_runner(
+            std::slice::from_ref(&skills_root),
+            home,
+            Some(runner.clone()),
+        )
+        .expect("registry");
+        // Schema exposes only the supported subset (no unsupported
+        // upstream fields, no cancel).
+        let spec = registry
+            .describe("cronjob_manage")
+            .expect("cronjob_manage registered");
+        let props = spec.parameters["properties"].as_object().expect("props");
+        for banned in [
+            "script", "workdir", "model", "provider", "cancel", "no_agent",
+        ] {
+            assert!(!props.contains_key(banned), "schema must omit '{banned}'");
+        }
+        assert!(props.contains_key("skills"));
+
+        let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
+            name: "cronjob_manage".to_owned(),
+            arguments,
+        };
+        // list on a missing store: honest empty, creates nothing.
+        let out = registry
+            .dispatch(call(serde_json::json!({"action": "list"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true);
+        assert_eq!(out["jobs"].as_array().expect("jobs").len(), 0);
+        assert!(
+            !home.join("cron.db").exists(),
+            "list must not create cron.db"
+        );
+
+        // create (with skills) -> id captured from the job payload.
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "create",
+                "schedule": "every 30m",
+                "prompt": "nightly summary",
+                "name": "nightly",
+                "skills": ["demo"]
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        let job_id = out["job"]["id"].as_str().expect("job id").to_owned();
+        assert_eq!(out["job"]["skills"], serde_json::json!(["demo"]));
+
+        // update prompt + skills by NAME reference.
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "update",
+                "job_id": "nightly",
+                "prompt": "nightly digest",
+                "skills": ["demo", "extra"]
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["job"]["prompt"], "nightly digest");
+        // Restore the loadable-only skill set for the run below
+        // ("extra" is not on disk and must fail closed pre-claim).
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "run",
+                "job_id": "nightly"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("unknown skill 'extra'"),
+            "{out}"
+        );
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            assert_eq!(
+                store.list_attempts(&job_id).expect("attempts").len(),
+                0,
+                "unknown skill must fail before any claim"
+            );
+        }
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "update",
+                "job_id": "nightly",
+                "skills": ["demo"]
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+
+        // pause then run: executed=false skipped, no attempt booked.
+        let out = registry
+            .dispatch(call(
+                serde_json::json!({"action": "pause", "job_id": "nightly"}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        let out = registry
+            .dispatch(call(
+                serde_json::json!({"action": "run", "job_id": "nightly"}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["job"]["executed"], false);
+        assert_eq!(out["job"]["execution_skipped"], true);
+
+        // resume then run: fake turn executes with skill preload +
+        // transient extra prompt; attempt settles delivered and the
+        // repeat budget is untouched.
+        registry
+            .dispatch(call(
+                serde_json::json!({"action": "resume", "job_id": "nightly"}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "run",
+                "job_id": "nightly",
+                "prompt": "focus on errors"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["job"]["executed"], true);
+        assert_eq!(out["job"]["execution_success"], true);
+        assert_eq!(out["job"]["output"], "cron reply");
+        assert_eq!(out["job"]["repeat_completed"], 0);
+        let seen = runner
+            .seen_prompt
+            .lock()
+            .expect("prompt lock")
+            .clone()
+            .expect("runner saw a prompt");
+        assert!(seen.contains("demo skill body"), "{seen}");
+        assert!(seen.contains("nightly digest"), "{seen}");
+        assert!(seen.contains("## Run Context"), "{seen}");
+        assert!(seen.contains("focus on errors"), "{seen}");
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            let attempts = store.list_attempts(&job_id).expect("attempts");
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].status, "delivered");
+        }
+
+        // Non-local delivery refuses pre-claim.
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "create",
+                "schedule": "every 1h",
+                "prompt": "remote thing",
+                "deliver": "telegram:42"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        let remote_id = out["job"]["id"].as_str().expect("job id").to_owned();
+        let out = registry
+            .dispatch(call(
+                serde_json::json!({"action": "run", "job_id": remote_id}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("delivery to telegram is not wired"),
+            "{out}"
+        );
+
+        // remove + unknown action + cancel honesty.
+        let out = registry
+            .dispatch(call(
+                serde_json::json!({"action": "remove", "job_id": "nightly"}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["removed"], job_id);
+        let out = registry
+            .dispatch(call(
+                serde_json::json!({"action": "cancel", "job_id": "nightly"}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false);
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("not supported"),
+            "{out}"
+        );
+        let out = registry
+            .dispatch(call(serde_json::json!({"action": "bogus"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false);
+    }
+
+    #[tokio::test]
+    async fn cronjob_tool_run_failure_settles_failed_attempt() {
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let runner = Arc::new(FakeCronRunner {
+            reply: Err("model unavailable".to_owned()),
+            seen_prompt: std::sync::Mutex::new(None),
+        });
+        let registry = cli_tool_registry_with_runner(&[], home, Some(runner)).expect("registry");
+        let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
+            name: "cronjob_manage".to_owned(),
+            arguments,
+        };
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "create",
+                "schedule": "every 30m",
+                "prompt": "failing job"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        let job_id = out["job"]["id"].as_str().expect("job id").to_owned();
+        let out = registry
+            .dispatch(call(serde_json::json!({"action": "run", "job_id": job_id})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["job"]["executed"], true);
+        assert_eq!(out["job"]["execution_success"], false);
+        assert_eq!(out["job"]["execution_error"], "model unavailable");
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+        let attempts = store.list_attempts(&job_id).expect("attempts");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, "failed");
+        assert_eq!(attempts[0].error.as_deref(), Some("model unavailable"));
+    }
+
+    #[test]
+    fn build_job_prompt_preloads_skills_and_rejects_unknown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let skill_dir = root.join("demo");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        std::fs::write(skill_dir.join("SKILL.md"), "skill instructions").expect("write");
+        let mut job = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::interval(30).expect("schedule"),
+            "do the thing",
+        );
+        job.skills = vec!["demo".to_owned()];
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("store");
+        let job = store
+            .create_job(&job, &jiff::ZonedDateTime::now())
+            .expect("create");
+        let prompt =
+            build_job_prompt(&job, std::slice::from_ref(&root), Some("extra")).expect("prompt");
+        assert!(prompt.contains("skill instructions"), "{prompt}");
+        assert!(prompt.contains("do the thing"), "{prompt}");
+        assert!(prompt.contains("## Run Context\nextra"), "{prompt}");
+        // Unknown skill: hard error naming it (pre-claim on runners).
+        let mut job2 = job.clone();
+        job2.skills = vec!["missing-skill".to_owned()];
+        let err =
+            build_job_prompt(&job2, std::slice::from_ref(&root), None).expect_err("unknown skill");
+        assert!(err.contains("missing-skill"), "{err}");
     }
 }

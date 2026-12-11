@@ -39,8 +39,7 @@ pub enum CronError {
         path: std::path::PathBuf,
         detail: String,
     },
-    /// A suggestion spec/record is invalid (bad source, missing title,
-    /// skills-bearing spec this build cannot schedule, ...).
+    /// A suggestion spec/record is invalid (bad source, missing title, ...).
     #[error("invalid suggestion: {0}")]
     InvalidSuggestion(String),
     /// Accept created the cron job, but marking the suggestion accepted

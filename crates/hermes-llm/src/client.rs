@@ -156,6 +156,13 @@ impl OpenAiChatTransport {
         {
             body["service_tier"] = json!(tier);
         }
+        if let Some(temperature) = req.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(max_tokens) = req.max_tokens {
+            body[max_tokens_field_name(&self.resolve_model(req)?, &self.config.base_url)] =
+                json!(max_tokens);
+        }
         Ok(body)
     }
 
@@ -169,6 +176,33 @@ impl OpenAiChatTransport {
             request = request.bearer_auth(key.expose_secret());
         }
         request
+    }
+}
+
+/// Bare model prefixes whose endpoints reject the legacy
+/// `max_tokens` field (upstream `provider_route_hooks.py`
+/// `model_forces_max_completion_tokens`).
+const MAX_COMPLETION_TOKEN_PREFIXES: [&str; 6] = ["gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4"];
+/// Hostname of the direct OpenAI endpoint, which takes
+/// `max_completion_tokens` (upstream `auxiliary_client.py`
+/// `auxiliary_max_tokens_param` hostname leg).
+const OPENAI_API_HOSTNAME: &str = "api.openai.com";
+
+/// Wire field name for a per-request output cap on the chat wire:
+/// `max_completion_tokens` for the direct OpenAI endpoint or a
+/// forced-prefix model, else the legacy `max_tokens`. (Upstream's
+/// route-profile leg has no analogue here: this port registers no
+/// provider route profiles in the CLI.)
+fn max_tokens_field_name(model: &str, base_url: &str) -> &'static str {
+    let bare = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    if crate::codex::hostname_of(base_url) == OPENAI_API_HOSTNAME
+        || MAX_COMPLETION_TOKEN_PREFIXES
+            .iter()
+            .any(|prefix| bare.starts_with(prefix))
+    {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
     }
 }
 
@@ -421,6 +455,58 @@ mod tests {
         let req = base.with_reasoning_effort(Some("none".into()));
         let body = transport.build_body(&req, false).unwrap();
         assert_eq!(body["extra_body"]["reasoning"]["enabled"], false);
+    }
+
+    #[test]
+    fn build_body_temperature_and_max_tokens_omit_when_unset() {
+        let transport =
+            OpenAiChatTransport::new(OpenAiChatConfig::new("http://127.0.0.1:0/v1", None, None));
+        let base = NormalizedRequest::new("m", vec![json!({"role": "user", "content": "hi"})]);
+        let body = transport.build_body(&base, false).unwrap();
+        // Byte-identical to the pre-field body: only the base keys.
+        assert_eq!(
+            body,
+            json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false,
+            })
+        );
+    }
+
+    #[test]
+    fn build_body_temperature_and_max_tokens_field_names() {
+        // Forced-prefix model on a custom base: max_completion_tokens.
+        let transport =
+            OpenAiChatTransport::new(OpenAiChatConfig::new("http://127.0.0.1:0/v1", None, None));
+        let req = NormalizedRequest::new("gpt-5-mini", vec![json!({"role": "user"})])
+            .with_temperature(Some(0.0))
+            .with_max_tokens(Some(16));
+        let body = transport.build_body(&req, false).unwrap();
+        assert_eq!(body["temperature"], json!(0.0));
+        assert_eq!(body["max_completion_tokens"], json!(16));
+        assert!(body.get("max_tokens").is_none(), "{body}");
+        // Prefixed model id: bare name after the last slash decides.
+        let req = NormalizedRequest::new("openai/gpt-4o", vec![json!({"role": "user"})])
+            .with_max_tokens(Some(16));
+        let body = transport.build_body(&req, false).unwrap();
+        assert_eq!(body["max_completion_tokens"], json!(16));
+        // Plain model on a custom base: legacy max_tokens.
+        let req = NormalizedRequest::new("claude-sonnet-4-5", vec![json!({"role": "user"})])
+            .with_max_tokens(Some(16));
+        let body = transport.build_body(&req, false).unwrap();
+        assert_eq!(body["max_tokens"], json!(16));
+        assert!(body.get("max_completion_tokens").is_none(), "{body}");
+        // Direct OpenAI hostname forces the new field for any model.
+        let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(
+            "https://api.openai.com/v1",
+            None,
+            None,
+        ));
+        let req = NormalizedRequest::new("some-model", vec![json!({"role": "user"})])
+            .with_max_tokens(Some(16));
+        let body = transport.build_body(&req, false).unwrap();
+        assert_eq!(body["max_completion_tokens"], json!(16));
     }
 
     #[test]

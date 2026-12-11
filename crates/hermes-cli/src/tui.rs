@@ -1332,6 +1332,9 @@ pub struct App {
     service_tier_override: Option<Option<String>>,
     /// `display.runtime_footer.enabled` mirror (`/footer` toggles).
     runtime_footer_enabled: bool,
+    /// Pending expensive-model switch awaiting the confirm
+    /// overlay (`/model` price guard); `None` when idle.
+    pending_confirm_model: Option<PendingModelSwitch>,
     /// Staged `/image` + `/paste` attachments for the next turn.
     attached_images: Vec<std::path::PathBuf>,
     /// `/timestamps`: `[HH:MM]` prefixes on new transcript rows.
@@ -1403,6 +1406,18 @@ pub struct App {
     /// YOLO mirror for the status bar (effective state, including
     /// the frozen `HERMES_YOLO_MODE` startup bit).
     yolo: bool,
+    /// Live `/cron run` claim awaiting its turn's result; settled
+    /// (delivered/failed) when that turn finishes, then cleared.
+    /// `None` outside a cron-started turn.
+    pending_cron_run: Option<PendingCronRun>,
+}
+
+/// One in-flight manual cron run started by `/cron run`: the store
+/// claim the runner settles at turn completion.
+pub(crate) struct PendingCronRun {
+    job_id: String,
+    token: String,
+    attempt_id: String,
 }
 
 /// One open approval card: the redacted request plus the oneshot
@@ -1600,6 +1615,7 @@ impl App {
             reasoning_override: None,
             service_tier_override: None,
             runtime_footer_enabled: false,
+            pending_confirm_model: None,
             attached_images: Vec::new(),
             show_timestamps: false,
             queue: VecDeque::new(),
@@ -1629,6 +1645,7 @@ impl App {
             overlay_hits: RefCell::new(Vec::new()),
             pending_approval: None,
             yolo: false,
+            pending_cron_run: None,
         }
     }
 
@@ -1819,6 +1836,9 @@ impl App {
                         result: None,
                     }),
                 }
+            }
+            LiveEvent::Notice(text) => {
+                self.push_system(&[text]);
             }
             LiveEvent::ToolResult {
                 name,
@@ -3187,6 +3207,8 @@ pub(crate) enum LiveEvent {
         is_error: bool,
         preview: String,
     },
+    /// Proactive-compression notice line (main.rs notice sink).
+    Notice(String),
 }
 
 /// Forwards turn-observer callbacks into the runner loop as
@@ -3269,14 +3291,19 @@ fn spawn_turn(
         super::approval::ChannelApprovalPrompt::new(approval_tx.clone()),
     );
     let text = text.to_owned();
+    let notice_tx = live_tx.clone();
+    let notice: super::NoticeSink = Arc::new(move |_kind: &str, text: &str| {
+        let _ = notice_tx.try_send(LiveEvent::Notice(text.to_owned()));
+    });
     tokio::spawn(async move {
-        let result = super::run_one_turn_with_usage(
+        let result = super::run_one_turn_with_usage_notice(
             &turn_ctx,
             &text,
             &images,
             Some(observer),
             Some(turn_cancel),
             Some(approval_prompt),
+            Some(notice),
         )
         .await;
         let _ = tx.send(result).await;
@@ -3284,7 +3311,7 @@ fn spawn_turn(
     cancel
 }
 
-fn clone_context(ctx: &ChatContext) -> ChatContext {
+pub(crate) fn clone_context(ctx: &ChatContext) -> ChatContext {
     ChatContext {
         profile_name: ctx.profile_name.clone(),
         profile_home: ctx.profile_home.clone(),
@@ -3301,8 +3328,11 @@ fn clone_context(ctx: &ChatContext) -> ChatContext {
         smart_judge: ctx.smart_judge.clone(),
         smart_judge_label: ctx.smart_judge_label.clone(),
         goal_judge: ctx.goal_judge.clone(),
+        curator_judge: ctx.curator_judge.clone(),
         compression_enabled: ctx.compression_enabled,
         compression_threshold: ctx.compression_threshold,
+        gate_registry: ctx.gate_registry.clone(),
+        gate_workspace: ctx.gate_workspace.clone(),
         proactive_cooldown: ctx.proactive_cooldown.clone(),
     }
 }
@@ -5380,6 +5410,15 @@ enum SlashOutcome {
     Compose(String),
     /// Snapshot the profile in the background (`/backup`).
     Backup,
+    /// Write the profile snapshot as a stored-format zip
+    /// (`/backup zip [dest]`); `None` picks the default name.
+    BackupZip(Option<String>),
+    /// Import a stored-format backup zip into a staging
+    /// directory (`/backup import <path>`).
+    BackupImport(String),
+    /// Run one kanban dispatcher tick in the background
+    /// (`/kanban dispatch`, TUI-owned, concurrency 1).
+    KanbanDispatch,
 }
 
 /// Notice-channel prefix carrying a clipboard-attached image path
@@ -7879,6 +7918,7 @@ fn cron_add(app: &mut App, ctx: &ChatContext, rest: &str) {
         String::new(),
         true,
         None,
+        Vec::new(),
     ) {
         Ok(created) => app.push_system(&[format!(
             "Added job {} ({}): {}",
@@ -7914,6 +7954,257 @@ fn cron_mutate(app: &mut App, ctx: &ChatContext, action: &str, rest: &str) {
     }
 }
 
+/// Claim lease for a TUI-started manual run. The runner loop has
+/// no heartbeat task, so the lease covers a long interactive turn
+/// (the user is present and can cancel); an abandoned claim (quit
+/// mid-run) simply expires and the attempt stays `claimed` in the
+/// ledger — visible, never retried implicitly.
+const TUI_CRON_RUN_CLAIM_TTL_SECONDS: i64 = 3600;
+
+/// `/cron run <id> [prompt…]`: fire a job now in THIS session.
+/// Refused while a turn runs (the claim must map 1:1 to the next
+/// turn completion, which settles it); otherwise the job is
+/// claimed, its assembled prompt (skills preloaded) becomes the
+/// next turn through the idle-steer path — approvals then gate
+/// exactly like a user turn, with the user present to answer.
+/// Trailing words are a transient extra prompt, never persisted.
+fn cron_run(app: &mut App, ctx: &ChatContext, rest: &str) -> SlashOutcome {
+    if app.is_busy() {
+        app.push_system(&["Wait for the turn to finish first.".to_owned()]);
+        return SlashOutcome::Handled;
+    }
+    let tokens = split_command_tokens(rest);
+    let Some(token) = tokens.first() else {
+        app.push_system(&["Usage: /cron run <id> [prompt...]".to_owned()]);
+        return SlashOutcome::Handled;
+    };
+    let extra = tokens[1..].join(" ");
+    let db_path = ctx.profile_home.join("cron.db");
+    if !db_path.is_file() {
+        app.push_system(&["No scheduled jobs yet. Nothing was changed.".to_owned()]);
+        return SlashOutcome::Handled;
+    }
+    let store = match hermes_cron::CronStore::open(&db_path) {
+        Ok(store) => store,
+        Err(e) => {
+            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
+            return SlashOutcome::Handled;
+        }
+    };
+    let id = match cron_resolve_id(&store, token) {
+        Ok(id) => id,
+        Err(e) => {
+            app.push_system(&[e]);
+            return SlashOutcome::Handled;
+        }
+    };
+    let job = match store.get_job(&id) {
+        Ok(Some(job)) => job,
+        Ok(None) => {
+            app.push_system(&[format!("No such job {token}.")]);
+            return SlashOutcome::Handled;
+        }
+        Err(e) => {
+            app.push_system(&[format!("Cannot read cron job: {e}")]);
+            return SlashOutcome::Handled;
+        }
+    };
+    let short: String = id.chars().take(8).collect();
+    if job.platform != "local" {
+        app.push_system(&[format!(
+            "Cannot run job {short}: delivery to {} is not wired in this build. Nothing was changed.",
+            job.platform
+        )]);
+        return SlashOutcome::Handled;
+    }
+    let prompt = match super::build_job_prompt(
+        &job,
+        &ctx.skills_roots,
+        if extra.trim().is_empty() {
+            None
+        } else {
+            Some(extra.as_str())
+        },
+    ) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            app.push_system(&[format!("Cannot run job {short}: {e}. Nothing was changed.")]);
+            return SlashOutcome::Handled;
+        }
+    };
+    let now = jiff::ZonedDateTime::now();
+    let claim = match store.claim_manual(&id, "tui:cron-run", &now, TUI_CRON_RUN_CLAIM_TTL_SECONDS)
+    {
+        Ok(claim) => claim,
+        Err(e) => {
+            app.push_system(&[format!("Cannot run job {short}: {e}. Nothing was changed.")]);
+            return SlashOutcome::Handled;
+        }
+    };
+    drop(store);
+    let Some(claim) = claim else {
+        // Re-read to name the refusal exactly (paused vs running).
+        let fresh = super::cron_job_fresh(&ctx.profile_home, &id).ok();
+        let now_s = now.timestamp().as_second();
+        let running = fresh.as_ref().is_some_and(|job| {
+            job.claim_token.is_some() && job.claim_expires_ts.is_some_and(|expires| expires > now_s)
+        });
+        let line = if running {
+            format!("Job {short} is already running; nothing was run.")
+        } else {
+            format!(
+                "Job {short} is not runnable (paused or finished); nothing was run. Resume it first if paused."
+            )
+        };
+        app.push_system(&[line]);
+        return SlashOutcome::Handled;
+    };
+    app.pending_cron_run = Some(PendingCronRun {
+        job_id: claim.job.id.clone(),
+        token: claim.token,
+        attempt_id: claim.attempt_id,
+    });
+    submit_prompt_turn(app, &format!("⚡ Running cron job {short}…"), prompt)
+}
+
+/// `/cron edit <id> [--prompt TEXT|--schedule SCHED|--name NAME|…]`:
+/// parses the full flag set BEFORE touching the store (any usage
+/// error changes nothing), then patches through the shared
+/// `cron_update_job` core. Skills: `--skills a,b` replaces,
+/// `--clear-skills` clears, `--add-skill`/`--remove-skill` merge
+/// over the stored list (the three modes are mutually exclusive).
+fn cron_edit(app: &mut App, ctx: &ChatContext, rest: &str) {
+    const USAGE: &str = "Usage: /cron edit <id> [--prompt TEXT|--schedule SCHED|--name NAME|--deliver TARGET|--repeat N|--pause|--resume|--skills a,b|--clear-skills|--add-skill X|--remove-skill X]";
+    let tokens = split_command_tokens(rest);
+    let Some(token) = tokens.first().cloned() else {
+        app.push_system(&[USAGE.to_owned()]);
+        return;
+    };
+    if tokens.len() < 2 {
+        app.push_system(&[USAGE.to_owned()]);
+        return;
+    }
+    let mut spec = super::CronEditSpec::default();
+    let mut saw_replace = false;
+    let mut saw_clear = false;
+    let mut saw_merge = false;
+    let mut origin_mapped = false;
+    let mut i = 1usize;
+    let mut usage_error: Option<String> = None;
+    while i < tokens.len() {
+        let flag = tokens[i].as_str();
+        let take_value = |i: &mut usize| -> Option<String> {
+            if *i + 1 < tokens.len() {
+                *i += 1;
+                Some(tokens[*i].clone())
+            } else {
+                None
+            }
+        };
+        match flag {
+            "--prompt" => match take_value(&mut i) {
+                Some(value) => spec.prompt = Some(value),
+                None => usage_error = Some(USAGE.to_owned()),
+            },
+            "--schedule" => match take_value(&mut i) {
+                Some(value) => spec.schedule_text = Some(value),
+                None => usage_error = Some(USAGE.to_owned()),
+            },
+            "--name" => match take_value(&mut i) {
+                Some(value) => spec.name = Some(value),
+                None => usage_error = Some(USAGE.to_owned()),
+            },
+            "--deliver" => match take_value(&mut i) {
+                Some(value) => match super::parse_cron_deliver_value(&value) {
+                    Ok((platform, target, mapped)) => {
+                        spec.deliver = Some((platform, target));
+                        origin_mapped = mapped;
+                    }
+                    Err(e) => usage_error = Some(format!("{e} Nothing was changed.")),
+                },
+                None => usage_error = Some(USAGE.to_owned()),
+            },
+            "--repeat" => match take_value(&mut i) {
+                Some(value) => match value.parse::<i64>() {
+                    Ok(n) if n >= 1 => spec.repeat = Some(n),
+                    _ => {
+                        usage_error = Some(format!(
+                            "Invalid --repeat value '{value}': expected a positive integer. Nothing was changed."
+                        ));
+                    }
+                },
+                None => usage_error = Some(USAGE.to_owned()),
+            },
+            "--pause" => spec.paused = Some(true),
+            "--resume" => spec.paused = Some(false),
+            "--skills" => {
+                saw_replace = true;
+                match take_value(&mut i) {
+                    Some(value) => {
+                        spec.skills_replace = Some(
+                            value
+                                .split(',')
+                                .map(|part| part.trim().to_owned())
+                                .filter(|part| !part.is_empty())
+                                .collect(),
+                        );
+                    }
+                    None => usage_error = Some(USAGE.to_owned()),
+                }
+            }
+            "--clear-skills" => {
+                saw_clear = true;
+                spec.clear_skills = true;
+            }
+            "--add-skill" => {
+                saw_merge = true;
+                match take_value(&mut i) {
+                    Some(value) => spec.skills_add.push(value),
+                    None => usage_error = Some(USAGE.to_owned()),
+                }
+            }
+            "--remove-skill" => {
+                saw_merge = true;
+                match take_value(&mut i) {
+                    Some(value) => spec.skills_remove.push(value),
+                    None => usage_error = Some(USAGE.to_owned()),
+                }
+            }
+            other => {
+                usage_error = Some(format!(
+                    "Unknown /cron edit flag '{other}'. Nothing was changed.\n{USAGE}"
+                ));
+            }
+        }
+        if usage_error.is_some() {
+            break;
+        }
+        i += 1;
+    }
+    let skill_groups = usize::from(saw_replace) + usize::from(saw_clear) + usize::from(saw_merge);
+    if usage_error.is_none() && skill_groups > 1 {
+        usage_error = Some(
+            "--skills/--clear-skills cannot be combined with --add-skill/--remove-skill or each other. Nothing was changed.".to_owned(),
+        );
+    }
+    if let Some(line) = usage_error {
+        app.push_system(&[line]);
+        return;
+    }
+    match super::cron_update_job(&ctx.profile_home, &token, &spec) {
+        Ok(line) => {
+            app.push_system(&[line]);
+            if origin_mapped {
+                app.push_system(&[
+                    "note: deliver 'origin' mapped to local in this build; origin delivery is not wired"
+                        .to_owned(),
+                ]);
+            }
+        }
+        Err(e) => app.push_system(&[e]),
+    }
+}
+
 /// Format loaded cron jobs for both surfaces: one header plus
 /// one line per job. Without `include_all`, completed and
 /// error jobs are filtered out (the CLI `list` default; the
@@ -7941,8 +8232,13 @@ pub(crate) fn format_cron_lines(jobs: &[hermes_cron::Job], include_all: bool) ->
             .map(|ts| ts.to_string())
             .unwrap_or_else(|| "-".to_owned());
         let last = job.last_status.clone().unwrap_or_else(|| "-".to_owned());
+        let skills = if job.skills.is_empty() {
+            String::new()
+        } else {
+            format!(", skills: {}", job.skills.join(","))
+        };
         lines.push(format!(
-            "{id_prefix} {name} — {}, {}, next: {next}, last: {last}",
+            "{id_prefix} {name} — {}, {}, next: {next}, last: {last}{skills}",
             cron_schedule_label(&job.schedule),
             cron_state_label(job.state)
         ));
@@ -8171,12 +8467,10 @@ fn suggestions_command(app: &mut App, ctx: &ChatContext, arg: &str) {
 }
 
 /// `/blueprint` command body (upstream `blueprint_cmd` grammar minus
-/// the agent-seed turn: this build has no `cronjob` tool for an agent
-/// to create the job with, so `<name>` with no values prints its slot
+/// the agent-seed turn: `<name>` with no values prints its slot
 /// schema as honest usage instead of a fake conversational wizard).
 /// `<name> slot=value …` fills and creates the job directly;
-/// skills-bearing blueprints refuse honestly (scheduled jobs cannot
-/// load skills in this build yet).
+/// blueprint skills persist on the job and preload at run time.
 fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
     let catalog = hermes_cron::blueprint::list_blueprints();
     let tokens = split_command_tokens(arg);
@@ -8270,14 +8564,6 @@ fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
             return;
         }
     };
-    if !spec.skills.is_empty() {
-        app.push_system(&[format!(
-            "Can't set up '{}': this blueprint needs skill(s) {}, which scheduled jobs cannot load in this build yet. Nothing was changed.",
-            bp.title,
-            spec.skills.join(", ")
-        )]);
-        return;
-    }
     let now = jiff::ZonedDateTime::now();
     let schedule =
         match hermes_cron::parse_schedule_str(&spec.schedule, &jiff::tz::TimeZone::UTC, &now) {
@@ -8300,6 +8586,7 @@ fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
     let (platform, origin_mapped) = hermes_cron::platform_for_deliver(&spec.deliver);
     let mut job = hermes_cron::NewJob::prompt(schedule, spec.prompt.clone());
     job.name = Some(spec.name.clone());
+    job.skills = spec.skills.clone();
     job.platform = platform;
     match store.create_job(&job, &now) {
         Ok(created) => {
@@ -8509,10 +8796,7 @@ fn kanban_lines(profile_home: &std::path::Path, arg: &str) -> Vec<String> {
     let verb = parts.next().unwrap_or("").to_lowercase();
     let rest = parts.next().map(str::trim).unwrap_or("");
     const MUTATIONS: &[&str] = &[
-        "create",
-        "add",
         "comment",
-        "dispatch",
         "assign",
         "delete",
         "remove",
@@ -8530,7 +8814,7 @@ fn kanban_lines(profile_home: &std::path::Path, arg: &str) -> Vec<String> {
         "" | "list" | "ls" | "show" | "stats" | "status"
     ) {
         return vec![
-            "Usage: /kanban [list|show <id>|stats|create <title>|claim <id>|complete <id> [result]|block <id>|unblock <id>|promote <id>|link <parent> <child>|reclaim <id>]"
+            "Usage: /kanban [list|show <id>|stats|create <title>|dispatch|claim <id>|complete <id> [result]|block <id>|unblock <id>|promote <id>|link <parent> <child>|reclaim <id>]"
                 .to_owned(),
         ];
     }
@@ -8798,11 +9082,6 @@ const LOOP_TICK_CHECK_INTERVAL_S: f64 = 2.0;
 /// parse failure) that pause the loop (runner budget,
 /// `RunConfig::default` judge_fail_budget).
 const LOOP_JUDGE_FAIL_BUDGET: u32 = 5;
-/// Judge prompt truncations (upstream `judge_goal`).
-const JUDGE_GOAL_MAX_CHARS: usize = 2_000;
-const JUDGE_RESPONSE_MAX_CHARS: usize = 4_000;
-const JUDGE_CONTRACT_MAX_CHARS: usize = 2_500;
-const JUDGE_SUBGOALS_MAX_CHARS: usize = 2_000;
 
 /// Load + parse one JSON record from `state_meta`.
 /// `Ok(None)` = absent; `Ok(Some(null))` = present but corrupt.
@@ -9066,140 +9345,6 @@ impl hermes_goals::StateMetaStore for ShimMetaStore {
     }
 }
 
-/// Goal judge system prompt (upstream `JUDGE_SYSTEM_PROMPT`,
-/// goals.py — verbatim; the judge replies with one JSON object).
-const JUDGE_SYSTEM_PROMPT: &str = "You are a strict judge evaluating whether an autonomous agent has achieved a user's stated goal. You receive the goal text, the agent's most recent response, and — when present — a list of background processes the agent has running. Decide one of four verdicts.\n\nDONE — the goal is fully satisfied:\n- The response explicitly confirms the goal was completed, OR\n- The response clearly shows the final deliverable was produced.\nDONE requires the deliverable to actually exist. If the response only explains why the goal cannot be reached, the verdict is BLOCKED, not DONE.\n\nBLOCKED — the goal cannot be satisfied as stated:\n- The response explains the goal is genuinely unachievable (impossible, out of scope, no valid path to the deliverable), or refuses to fabricate a deliverable that cannot exist, OR\n- The response explains progress is blocked and the next step needs user input to proceed.\nReturn BLOCKED with the reason describing what is blocking. BLOCKED is a refusal, not a completion — never return BLOCKED for a goal that was achieved.\nWhen the block is an error the agent hit (an HTTP status, an API, sign-in or token failure), quote the error text verbatim in the reason and attribute it only to a provider, service or credential the response itself names. Never infer one the response does not name — an unnamed 401 belongs to the model provider the agent was calling, not to some other service's token.\n\nWAIT — the goal is NOT done, but the next step is to wait for async work to finish rather than act again. Choose this ONLY when the agent's progress is genuinely gated on something running on its own:\n- A background process listed below is still running AND the response shows the agent is waiting on its result (e.g. a CI poller, build, test run, deploy). If the process has a session id, return it in ``wait_on_session`` — that releases when the process exits OR its watch_patterns trigger fires (use this for a long-lived watcher that signals mid-run and may never exit). Otherwise return its pid in ``wait_on_pid`` (releases on exit only).\n- The agent says it is rate-limited / backing off / must wait a fixed period — return seconds in ``wait_for_seconds``.\n- The agent has delegated subagents still running (stated below as active delegations) and the response says it is waiting on them with nothing else dispatchable — return ``wait_for_seconds`` between 600 and 1800. Their results wake the agent on their own; re-poking it now only produces a status recap.\nPicking WAIT parks the loop without burning a turn; it resumes automatically when the pid exits or the time elapses. Do NOT pick WAIT just because work remains — only when re-poking now would be pure busy-work because the agent can't progress until the async thing finishes.\n\nCONTINUE — not done, and there is a concrete next step the agent can take right now. This is the default when in doubt.\n\nReply ONLY with a single JSON object on one line. Shapes:\n{\"verdict\": \"done\", \"reason\": \"<one sentence>\"}\n{\"verdict\": \"blocked\", \"reason\": \"<one sentence>\"}\n{\"verdict\": \"continue\", \"reason\": \"<one sentence>\"}\n{\"verdict\": \"wait\", \"wait_on_session\": \"<id>\", \"reason\": \"<one sentence>\"}\n{\"verdict\": \"wait\", \"wait_on_pid\": <int>, \"reason\": \"<one sentence>\"}\n{\"verdict\": \"wait\", \"wait_for_seconds\": <int>, \"reason\": \"<one sentence>\"}\nThe legacy shape {\"done\": <true|false>, \"reason\": \"...\"} is still accepted (true=done, false=continue).";
-
-fn judge_truncate(text: &str, limit: usize) -> String {
-    if text.is_empty() || text.chars().count() <= limit {
-        return text.to_owned();
-    }
-    let cut: String = text.chars().take(limit).collect();
-    format!("{cut}… [truncated]")
-}
-
-fn render_contract_block(contract: &hermes_goals::GoalContract) -> String {
-    let fields: [(&str, &str); 5] = [
-        ("Outcome", &contract.outcome),
-        ("Verification", &contract.verification),
-        ("Constraints", &contract.constraints),
-        ("Boundaries", &contract.boundaries),
-        ("Stop when blocked", &contract.stop_when),
-    ];
-    fields
-        .iter()
-        .filter(|(_, value)| !value.trim().is_empty())
-        .map(|(label, value)| format!("- {label}: {}", value.trim()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn render_extra_criteria(subgoals: &[String]) -> String {
-    subgoals
-        .iter()
-        .enumerate()
-        .map(|(index, text)| format!("- Extra criterion {}: {}", index + 1, text))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn render_subgoals_block(subgoals: &[String]) -> String {
-    subgoals
-        .iter()
-        .enumerate()
-        .map(|(index, text)| format!("- {}. {}", index + 1, text))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn judge_current_time(epoch: f64) -> String {
-    let secs = epoch.max(0.0) as i64;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (year, month, day) = crate::civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-/// Build the `(system, user)` judge prompts. Prompt priority
-/// is contract > subgoals > plain (upstream `judge_goal`);
-/// with both, subgoals fold into the contract block as extra
-/// criteria. Background-process and delegation blocks are
-/// empty in this build (no registry backs them — documented
-/// P0 deviation, never invented content).
-fn build_goal_judge_prompts(
-    goal_text: &str,
-    response: &str,
-    subgoals: &[String],
-    contract: Option<&hermes_goals::GoalContract>,
-    now: f64,
-) -> (String, String) {
-    let clean_subgoals: Vec<String> = subgoals
-        .iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let goal = judge_truncate(goal_text, JUDGE_GOAL_MAX_CHARS);
-    let response = judge_truncate(response, JUDGE_RESPONSE_MAX_CHARS);
-    let current_time = judge_current_time(now);
-    let user = if let Some(contract) = contract.filter(|c| !c.is_empty()) {
-        let mut block = render_contract_block(contract);
-        if !clean_subgoals.is_empty() {
-            block = format!("{block}\n{}", render_extra_criteria(&clean_subgoals));
-        }
-        let block = judge_truncate(&block, JUDGE_CONTRACT_MAX_CHARS);
-        format!(
-            "Goal:\n{goal}\n\nCompletion contract (the authoritative definition of done):\n{block}\n\nAgent's most recent response:\n{response}\n\nCurrent time: {current_time}\n\nDecision rules:\n- The goal is DONE only when the Verification criterion is satisfied AND the response shows concrete evidence of it (a command result, file contents excerpt, test/benchmark output) — not a claim like 'done' or 'all tests pass' without evidence.\n- If any stated Constraint was violated, the goal is NOT done — CONTINUE.\n- If the response shows the agent is waiting on a listed background process to satisfy the Verification criterion (e.g. CI is the verification and it's still running), return WAIT on that process instead of re-poking — re-poking now would be pure busy-work.\n- If the response explains the work is genuinely unachievable or hits the stated Stop condition and needs user input, the goal is NOT done — return BLOCKED with the reason describing the block.\n- Otherwise the goal is NOT done — CONTINUE.\n\nIs the goal satisfied per its completion contract — done, blocked, continue, or wait?"
-        )
-    } else if !clean_subgoals.is_empty() {
-        let block = judge_truncate(
-            &render_subgoals_block(&clean_subgoals),
-            JUDGE_SUBGOALS_MAX_CHARS,
-        );
-        format!(
-            "Goal:\n{goal}\n\nAdditional criteria the user added mid-loop (all must also be satisfied for the goal to be DONE):\n{block}\n\nAgent's most recent response:\n{response}\n\nCurrent time: {current_time}\n\nDecision: For each numbered criterion above, find concrete evidence in the agent's response that the criterion is satisfied. Do not accept generic phrases like 'all requirements met' or 'implying it was done' — require specific evidence (a file contents excerpt, an output line, a command result). If ANY criterion lacks specific evidence in the response, the goal is NOT done — return CONTINUE (or WAIT if blocked on a listed background process).\n\nIs the goal AND every additional criterion satisfied?"
-        )
-    } else {
-        format!(
-            "Goal:\n{goal}\n\nAgent's most recent response:\n{response}\n\nCurrent time: {current_time}\n\nIs the goal satisfied — done, blocked, continue, or wait?"
-        )
-    };
-    (JUDGE_SYSTEM_PROMPT.to_owned(), user)
-}
-
-/// Continuation prompt for the next goal turn (upstream
-/// `next_continuation_prompt`: contract > subgoals > plain).
-fn next_continuation_prompt(state: &hermes_goals::GoalState) -> Option<String> {
-    if !state.is_active() {
-        return None;
-    }
-    if state.has_contract() {
-        let mut block = render_contract_block(&state.contract);
-        if !state.subgoals.is_empty() {
-            block = format!("{block}\n{}", render_extra_criteria(&state.subgoals));
-        }
-        Some(format!(
-            "[Continuing toward your standing goal]\nGoal: {}\n\nCompletion contract:\n{block}\n\nContinue working toward the outcome above. Take the next concrete step. Stay within the stated boundaries and do not violate the constraints. Before claiming the goal is done, satisfy the Verification criterion and show the concrete evidence (command output, file contents, test result). If you hit the stated stop condition or are otherwise blocked and need user input, say so clearly and stop.",
-            state.goal
-        ))
-    } else if !state.subgoals.is_empty() {
-        Some(format!(
-            "[Continuing toward your standing goal]\nGoal: {}\n\nAdditional criteria the user added mid-loop:\n{}\n\nContinue working toward the goal AND all additional criteria. Take the next concrete step. If you believe the goal and every additional criterion are complete, state so explicitly and stop. If you are blocked and need input from the user, say so clearly and stop.",
-            state.goal,
-            render_subgoals_block(&state.subgoals)
-        ))
-    } else {
-        Some(format!(
-            "[Continuing toward your standing goal]\nGoal: {}\n\nContinue working toward this goal. Take the next concrete step. If you believe the goal is complete, state so explicitly and stop. If you are blocked and need input from the user, say so clearly and stop.",
-            state.goal
-        ))
-    }
-}
-
 /// Host pid liveness probe for wait barriers. Linux uses
 /// `/proc/<pid>` existence (never `kill(pid, 0)`); other
 /// hosts cannot observe pids here, so every positive pid
@@ -9212,6 +9357,224 @@ fn pid_alive(pid: i64) -> bool {
         std::path::Path::new(&format!("/proc/{pid}")).exists()
     } else {
         true
+    }
+}
+
+/// Production gate runner: dispatches each gate through the
+/// ungated terminal-only registry bound to the gate workspace
+/// (upstream runs gates with no per-run approval — creation via
+/// `/goal gate add` is the consent point; see hermes-goals
+/// `gates` module docs). Any inability to run fails closed as
+/// could-not-run, never a fabricated pass.
+struct TerminalGateRunner {
+    registry: Option<Arc<hermes_tools::HermesToolRegistry>>,
+}
+
+impl TerminalGateRunner {
+    fn from_context(ctx: &ChatContext) -> (Self, Option<PathBuf>, Option<String>) {
+        let runner = Self {
+            registry: ctx.gate_registry.clone(),
+        };
+        let cwd = ctx.gate_workspace.clone();
+        let refusal = if ctx.gate_workspace.is_none() && !ctx.gate_registry.is_none() {
+            None
+        } else if ctx.gate_workspace.is_none() {
+            Some(
+                "the launch workspace could not be resolved on this host, and running gates anywhere else would check a different project"
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        (runner, cwd, refusal)
+    }
+}
+
+impl hermes_goals::GateRunner for TerminalGateRunner {
+    fn run_gate(
+        &self,
+        gate: &hermes_goals::GoalGate,
+        cwd: &std::path::Path,
+    ) -> hermes_goals::GateOutcome {
+        let Some(registry) = self.registry.clone() else {
+            return hermes_goals::GateOutcome {
+                passed: false,
+                exit_code: -1,
+                output_tail: "[gate could not run: terminal tool unavailable in this build]"
+                    .to_owned(),
+            };
+        };
+        let call = hermes_contracts::ToolCall {
+            name: hermes_tools::TERMINAL_NAME.to_owned(),
+            arguments: serde_json::json!({
+                "command": gate.command,
+                "timeout": gate.timeout_seconds,
+                "workdir": cwd.to_string_lossy().into_owned(),
+            }),
+        };
+        let result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                <hermes_tools::HermesToolRegistry as hermes_contracts::ToolRegistry>::dispatch(
+                    registry.as_ref(),
+                    call,
+                ),
+            )
+        });
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(e) => {
+                return hermes_goals::GateOutcome {
+                    passed: false,
+                    exit_code: -1,
+                    output_tail: format!("[gate could not run: {e}]"),
+                };
+            }
+        };
+        // Registry envelopes hoist object payloads under
+        // `content` (success) or alongside `error`/`is_error`
+        // (handler errors) — unwrap before reading fields.
+        let inner = payload
+            .get("content")
+            .filter(|content| content.is_object())
+            .cloned()
+            .unwrap_or_else(|| payload.clone());
+        if inner.get("exit_code").is_none() {
+            if let Some(message) = payload.get("error").and_then(serde_json::Value::as_str) {
+                return hermes_goals::GateOutcome {
+                    passed: false,
+                    exit_code: -1,
+                    output_tail: format!("[gate could not run: {message}]"),
+                };
+            }
+            return hermes_goals::GateOutcome {
+                passed: false,
+                exit_code: -1,
+                output_tail: "[gate could not run: terminal returned no exit code]".to_owned(),
+            };
+        }
+        let output = inner
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let error = inner
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let exit_code = inner
+            .get("exit_code")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
+        if exit_code == 124 {
+            // Terminal foreground timeout payload (upstream maps
+            // TimeoutExpired to exit -1 with the timeout note).
+            return hermes_goals::GateOutcome {
+                passed: false,
+                exit_code: -1,
+                output_tail: format!("{output}\n[gate timed out after {}s]", gate.timeout_seconds),
+            };
+        }
+        if let Some(error) = &error
+            && exit_code == 126
+        {
+            return hermes_goals::GateOutcome {
+                passed: false,
+                exit_code: -1,
+                output_tail: format!("[gate could not run: {error}]"),
+            };
+        }
+        let tail = match &error {
+            Some(error) if !output.is_empty() => format!("{output}\n{error}"),
+            Some(error) => error.clone(),
+            None => output,
+        };
+        hermes_goals::GateOutcome {
+            passed: exit_code == 0 && error.is_none(),
+            exit_code,
+            output_tail: tail,
+        }
+    }
+}
+
+/// Chat-session probe for `Wait(Session)` barriers (see
+/// hermes-goals `probes` docs): own session waits only while a
+/// turn is in flight; other sessions wait while open, recently
+/// active, and grown past the park-time message count. Reads
+/// the profile's OWN store only; any error lifts (false).
+struct StoreSessionProbe {
+    own_session_id: String,
+    own_busy: Arc<std::sync::atomic::AtomicBool>,
+    store: Arc<crate::StoreHolder>,
+    snapshots: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+impl StoreSessionProbe {
+    fn new(ctx: &ChatContext, own_busy: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            own_session_id: ctx.session_id.clone(),
+            own_busy,
+            store: ctx.store.clone(),
+            snapshots: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// `(ended, last_activity_epoch, message_count)` for one
+    /// session row; `None` when unknown or unreadable.
+    fn activity(&self, session_id: &str) -> Option<(bool, f64, u64)> {
+        let found = self.store.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ended_at, COALESCE(last_activity_at, started_at, 0), \
+                 COALESCE(message_count, 0) FROM sessions WHERE id = ?1",
+            )?;
+            let mut rows = stmt.query([session_id])?;
+            let next = rows.next()?;
+            Ok(next.map(|row| {
+                (
+                    row.get::<_, Option<f64>>(0).unwrap_or_default(),
+                    row.get::<_, f64>(1).unwrap_or(0.0),
+                    row.get::<_, i64>(2).unwrap_or(0),
+                )
+            }))
+        });
+        let (ended_at, last_activity, count) = found.ok()??;
+        Some((
+            ended_at.is_some(),
+            last_activity,
+            u64::try_from(count).unwrap_or(0),
+        ))
+    }
+}
+
+impl hermes_goals::SessionProbe for StoreSessionProbe {
+    fn session_waiting(&self, session_id: &str) -> bool {
+        if session_id == self.own_session_id {
+            return self.own_busy.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        let Some((ended, last_activity, count)) = self.activity(session_id) else {
+            return false;
+        };
+        if ended {
+            return false;
+        }
+        if now_epoch_s() - last_activity > hermes_goals::SESSION_WAIT_RECENCY_THRESHOLD_S {
+            return false;
+        }
+        let snapshot = self
+            .snapshots
+            .lock()
+            .map(|map| map.get(session_id).copied().unwrap_or(0))
+            .unwrap_or(0);
+        count > snapshot
+    }
+
+    fn note_parked(&self, session_id: &str, message_count: u64) {
+        let count = self
+            .activity(session_id)
+            .map(|(_, _, count)| count)
+            .unwrap_or(message_count);
+        if let Ok(mut map) = self.snapshots.lock() {
+            map.insert(session_id.to_owned(), count);
+        }
     }
 }
 
@@ -9244,7 +9607,7 @@ fn production_goal_judge<'a>(
         let Some(judge) = ctx.goal_judge.as_ref() else {
             return Err("no goal judge is configured (auxiliary.goal_judge)".to_owned());
         };
-        let (system, user) = build_goal_judge_prompts(
+        let (system, user) = hermes_goals::build_goal_judge_prompts(
             &state.goal,
             reply,
             &state.subgoals,
@@ -9268,7 +9631,8 @@ fn production_loop_judge<'a>(
         let Some(judge) = ctx.goal_judge.as_ref() else {
             return Err("no goal judge is configured (auxiliary.goal_judge)".to_owned());
         };
-        let (system, user) = build_goal_judge_prompts(goal_text, reply, &[], None, now);
+        let (system, user) =
+            hermes_goals::build_goal_judge_prompts(goal_text, reply, &[], None, now);
         let raw = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(judge.complete_text(&system, &user))
         })?;
@@ -9305,7 +9669,7 @@ fn goal_continue_or_pause(
         }
         return;
     }
-    if let Some(prompt) = next_continuation_prompt(state) {
+    if let Some(prompt) = hermes_goals::next_continuation_prompt(state) {
         effect.enqueue = Some(prompt);
         effect.lines.push(format!(
             "↻ Continuing toward goal ({}/{}): {reason}",
@@ -9315,22 +9679,28 @@ fn goal_continue_or_pause(
 }
 
 /// Turn-complete goal hook core (upstream
-/// `evaluate_after_turn` order): parked goals quiesce; gated
-/// goals pause fail-closed (no gate runner exists in this
-/// build — judging past unverified gates would fake success);
-/// the turn is bumped FIRST, then the judge runs, counters
-/// record (caps auto-pause), and the verdict maps to
+/// `evaluate_after_turn` order): parked goals quiesce; the
+/// turn is bumped FIRST, then quality gates run (results
+/// persisted on every path; a failing gate short-circuits the
+/// judge — Continue enqueues the gate-failed prompt within
+/// budget, Pause stops fail-closed), then the judge runs,
+/// counters record (caps auto-pause), and the verdict maps to
 /// done/blocked/wait/continue. A transport failure records
 /// its counter but never enqueues (fail closed; retried next
 /// turn). Store errors stop with a line and no state change
 /// beyond what already landed. Callers guarantee a real,
 /// non-suppressed, non-empty completed turn.
+#[allow(clippy::too_many_arguments)]
 fn goal_after_turn(
     store: &hermes_goals::GoalStore<ShimMetaStore>,
     session_id: &str,
     reply: &str,
     now: f64,
     judge: &JudgeCall<'_>,
+    gate_runner: &dyn hermes_goals::GateRunner,
+    gate_cwd: Option<&std::path::Path>,
+    gate_refusal: Option<String>,
+    probe: &dyn hermes_goals::SessionProbe,
 ) -> DriverEffect {
     use hermes_goals::{JudgeOutcome, JudgeVerdict, WaitDirective};
     let mut effect = DriverEffect::default();
@@ -9354,7 +9724,7 @@ fn goal_after_turn(
         return effect;
     }
     if state.has_wait_barrier() {
-        match store.is_waiting(session_id, now, pid_alive, |_| false, || 0) {
+        match store.is_waiting(session_id, now, pid_alive, probe, || 0) {
             Ok(true) => return effect,
             Ok(false) => {}
             Err(e) => {
@@ -9365,29 +9735,88 @@ fn goal_after_turn(
             }
         }
     }
-    if !state.gates.is_empty() {
-        match store.pause_goal(
-            session_id,
-            "quality gates are not run by this build's driver; goal paused instead of judging past unverified gates",
-            now,
-        ) {
-            Ok(_) => effect.lines.push(
-                "⏸ Goal paused — quality gates are set but this build does not run them, so the goal was paused instead of judged. Remove the gates or run them manually, then /goal resume."
-                    .to_owned(),
-            ),
-            Err(e) => effect
-                .lines
-                .push(format!("Goal driver stopped: cannot pause gated goal ({e}).")),
+    let bumped = match store.bump_turn(session_id, now) {
+        Ok(state) => state,
+        Err(e) => {
+            effect.lines.push(format!(
+                "Goal driver stopped: cannot count this turn ({e}); the judge was not called."
+            ));
+            return effect;
         }
-        return effect;
+    };
+    if !bumped.gates.is_empty() {
+        use hermes_goals::GateDecision;
+        // Persist-first helper: results land before any enqueue
+        // or pause so a crash cannot lose the attempt count.
+        let persist = |effect: &mut DriverEffect, gates: &[hermes_goals::GoalGate]| -> bool {
+            match store.record_gate_results(session_id, gates) {
+                Ok(_) => true,
+                Err(e) => {
+                    effect.lines.push(format!(
+                        "Goal driver stopped: cannot record gate results ({e})."
+                    ));
+                    false
+                }
+            }
+        };
+        match hermes_goals::check_gates(&bumped, gate_cwd, gate_refusal, gate_runner) {
+            GateDecision::Pass { gates } => {
+                if !persist(&mut effect, &gates) {
+                    return effect;
+                }
+            }
+            GateDecision::Continue {
+                gates,
+                prompt,
+                message,
+                ..
+            } => {
+                if !persist(&mut effect, &gates) {
+                    return effect;
+                }
+                if bumped.turns_used >= bumped.max_turns {
+                    match store.pause_goal(
+                        session_id,
+                        &format!(
+                            "turn budget exhausted ({}/{}); a quality gate is still failing",
+                            bumped.turns_used, bumped.max_turns
+                        ),
+                        now,
+                    ) {
+                        Ok(_) => effect.lines.push(format!(
+                            "⏸ Goal paused — {}/{} turns used (a quality gate is still failing). Use /goal resume to keep going, or /goal clear to stop.",
+                            bumped.turns_used, bumped.max_turns
+                        )),
+                        Err(e) => effect.lines.push(format!(
+                            "Goal driver stopped: cannot pause goal ({e})."
+                        )),
+                    }
+                } else {
+                    effect.enqueue = Some(prompt);
+                    effect.lines.push(message);
+                }
+                return effect;
+            }
+            GateDecision::Pause {
+                gates,
+                paused_reason,
+                message,
+                ..
+            } => {
+                if !persist(&mut effect, &gates) {
+                    return effect;
+                }
+                match store.pause_goal(session_id, &paused_reason, now) {
+                    Ok(_) => effect.lines.push(message),
+                    Err(e) => effect.lines.push(format!(
+                        "Goal driver stopped: cannot pause gated goal ({e})."
+                    )),
+                }
+                return effect;
+            }
+        }
     }
-    if let Err(e) = store.bump_turn(session_id, now) {
-        effect.lines.push(format!(
-            "Goal driver stopped: cannot count this turn ({e}); the judge was not called."
-        ));
-        return effect;
-    }
-    let judged = judge(&state, reply);
+    let judged = judge(&bumped, reply);
     let (outcome, parsed, transport_err) = match &judged {
         Ok(parsed) => (
             JudgeOutcome::Parsed {
@@ -9447,11 +9876,27 @@ fn goal_after_turn(
                 .lines
                 .push(format!("Goal driver stopped: cannot pause goal ({e}).")),
         },
-        JudgeVerdict::Wait(WaitDirective::Session(_)) => {
-            // P0: no process registry backs session barriers,
-            // so the park is refused and the verdict continues
-            // like Continue (budget still caps the spin).
-            goal_continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect);
+        JudgeVerdict::Wait(WaitDirective::Session(wait_session)) => {
+            probe.note_parked(&wait_session, 0);
+            match store.wait_on_session(session_id, &wait_session, &parsed.reason, now) {
+                Ok(_) => effect.lines.push(format!(
+                    "⏳ Goal parked (judge) — waiting on session {wait_session}: {}",
+                    parsed.reason
+                )),
+                Err(hermes_goals::GoalsError::InvalidInput(_)) => {
+                    goal_continue_or_pause(
+                        store,
+                        session_id,
+                        &record.state,
+                        &parsed.reason,
+                        now,
+                        &mut effect,
+                    );
+                }
+                Err(e) => effect
+                    .lines
+                    .push(format!("Goal driver stopped: cannot park goal ({e}).")),
+            }
         }
         JudgeVerdict::Wait(WaitDirective::Pid(pid)) => {
             match store.wait_on_pid(session_id, pid, &parsed.reason, now, pid_alive) {
@@ -9501,13 +9946,14 @@ fn goal_idle_resume(
     store: &hermes_goals::GoalStore<ShimMetaStore>,
     session_id: &str,
     now: f64,
+    probe: &dyn hermes_goals::SessionProbe,
 ) -> Option<String> {
     let state = store.get_goal(session_id).ok()??;
     if !state.is_active() || !state.has_wait_barrier() {
         return None;
     }
-    match store.is_waiting(session_id, now, pid_alive, |_| false, || 0) {
-        Ok(false) => next_continuation_prompt(&state),
+    match store.is_waiting(session_id, now, pid_alive, probe, || 0) {
+        Ok(false) => hermes_goals::next_continuation_prompt(&state),
         _ => None,
     }
 }
@@ -9529,6 +9975,7 @@ fn loop_idle_fire(
     session_id: &str,
     now: f64,
     last_check: &mut f64,
+    probe: &dyn hermes_goals::SessionProbe,
 ) -> Option<LoopFireEffect> {
     let state = loops.get_loop(session_id).ok()??;
     if !hermes_goals::LoopStore::<ShimMetaStore>::is_due_state(&state, now) {
@@ -9540,7 +9987,7 @@ fn loop_idle_fire(
     *last_check = now;
     match goals.get_goal(session_id) {
         Ok(Some(goal)) if goal.is_active() => {
-            match goals.is_waiting(session_id, now, pid_alive, |_| false, || 0) {
+            match goals.is_waiting(session_id, now, pid_alive, probe, || 0) {
                 Ok(true) => {}
                 _ => return None,
             }
@@ -9683,7 +10130,7 @@ fn goal_driver_status_line(ctx: &ChatContext, state: &hermes_goals::GoalState) -
                 ))
             } else if !state.gates.is_empty() {
                 Some(
-                    "Quality gates are set: this build pauses the goal at the next turn instead of judging past unverified gates."
+                    "Quality gates are set: gates run before the judge at each turn boundary (see /goal gate)."
                         .to_owned(),
                 )
             } else if ctx.goal_judge.is_some() {
@@ -9780,11 +10227,218 @@ fn note_loop_turn(app: &mut App, ctx: &ChatContext, session_id: &str) {
     }
 }
 
+/// Parse `/goal gate add` arguments (upstream
+/// `goal_command.py` `_gate_add`): leading repeatable
+/// `--freeze <path>[,<path>]` flags — a double- or single-quoted
+/// value stays whole, a bare value comma-splits — then the rest
+/// verbatim is the shell command.
+fn parse_gate_add(rest: &str) -> Result<(Vec<String>, String), String> {
+    let usage = "Usage: /goal gate [list | add [--freeze <path>] <command> | remove <N> | clear]"
+        .to_owned();
+    let mut freeze: Vec<String> = Vec::new();
+    let mut arg = rest;
+    loop {
+        let trimmed = arg.trim_start();
+        let Some(after) = trimmed.strip_prefix("--freeze") else {
+            arg = trimmed;
+            break;
+        };
+        // Flag must be followed by '=' or whitespace (upstream
+        // regex `--freeze(?:=|\s+)...`).
+        let mut chars = after.chars();
+        match chars.next() {
+            Some('=') => {}
+            Some(c) if c.is_whitespace() => {}
+            _ => {
+                arg = trimmed;
+                break;
+            }
+        }
+        let value_part = after.trim_start_matches(['=', ' ', '\t']);
+        let (values, consumed): (Vec<String>, usize) =
+            if let Some(stripped) = value_part.strip_prefix('"') {
+                match stripped.find('"') {
+                    Some(end) => (vec![stripped[..end].to_owned()], end + 2),
+                    None => return Err(usage),
+                }
+            } else if let Some(stripped) = value_part.strip_prefix('\'') {
+                match stripped.find('\'') {
+                    Some(end) => (vec![stripped[..end].to_owned()], end + 2),
+                    None => return Err(usage),
+                }
+            } else {
+                let token_len = value_part
+                    .find(char::is_whitespace)
+                    .unwrap_or(value_part.len());
+                let token = &value_part[..token_len];
+                (token.split(',').map(str::to_owned).collect(), token_len)
+            };
+        if values.iter().any(|v| v.is_empty()) {
+            return Err("--freeze needs a path".to_owned());
+        }
+        freeze.extend(values);
+        arg = &value_part[consumed..];
+    }
+    let command = arg.trim().to_owned();
+    if command.is_empty() {
+        return Err(usage);
+    }
+    Ok((freeze, command))
+}
+
+/// `/goal gate` verbs (upstream `goal_command.py` `_gate`
+/// grammar): list (bare/`list`), add (the local TUI operator
+/// is the authorizing surface, exactly upstream's CLI lambda),
+/// remove/rm, clear. Freeze digests are computed at add time in
+/// the gate workspace; any failure changes nothing.
+fn goal_gate_command(app: &mut App, ctx: &ChatContext, effective_session: &str, rest: &str) {
+    let store = goal_store(ctx);
+    let usage = "Usage: /goal gate [list | add [--freeze <path>] <command> | remove <N> | clear]";
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+        let state = store.get_goal(effective_session).ok().flatten();
+        let rendered = hermes_goals::render_gates(state.as_ref());
+        let lines: Vec<String> = rendered.lines().map(str::to_owned).collect();
+        app.push_system(&lines);
+        return;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or("").to_lowercase();
+    let sub_rest = parts.next().map(str::trim).unwrap_or("");
+    match verb.as_str() {
+        "add" => {
+            // (verb != clear && sub_rest empty) is a usage error
+            // upstream; parse_gate_add also rejects no-command.
+            match parse_gate_add(sub_rest) {
+                Err(e) if e == "--freeze needs a path" => {
+                    app.push_system(&[format!("/goal gate add: {e}")]);
+                }
+                Err(_) => app.push_system(&[usage.to_owned()]),
+                Ok((freeze_paths, command)) => {
+                    let mut frozen = std::collections::BTreeMap::new();
+                    let mut failure: Option<String> = None;
+                    for path in &freeze_paths {
+                        match ctx.gate_workspace.as_deref() {
+                            Some(workspace) => {
+                                match hermes_goals::freeze_digest(path, Some(workspace), true) {
+                                    Ok(digest) => {
+                                        frozen.insert(path.clone(), digest);
+                                    }
+                                    Err(e) => {
+                                        failure = Some(format!(
+                                            "/goal gate add: cannot freeze {path}: {e}"
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            None => {
+                                failure = Some(format!(
+                                    "/goal gate add: cannot freeze {path}: no gate workspace is available on this host"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(line) = failure {
+                        app.push_system(&[line]);
+                        return;
+                    }
+                    match hermes_goals::build_gate(&command, frozen) {
+                        Err(e) => {
+                            app.push_system(&[format!("/goal gate add: {e}")]);
+                        }
+                        Ok(gate) => {
+                            let (retries, timeout) = (gate.max_retries, gate.timeout_seconds);
+                            let frozen_paths: Vec<String> = gate.frozen.keys().cloned().collect();
+                            match store.add_gate(effective_session, gate) {
+                                Ok(_) => {
+                                    let frozen_note = if frozen_paths.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            " Frozen: {} (any edit to them fails the gate).",
+                                            frozen_paths.join(", ")
+                                        )
+                                    };
+                                    app.push_system(&[format!(
+                                        "⚿ Gate added: $ {command} ({retries} retries, {timeout}s timeout). It must pass before the goal can complete.{frozen_note}"
+                                    )]);
+                                }
+                                Err(e) => {
+                                    app.push_system(&[format!("/goal gate add: {e}")]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "remove" | "rm" => {
+            if sub_rest.is_empty() {
+                app.push_system(&[usage.to_owned()]);
+                return;
+            }
+            let op = if verb == "rm" {
+                "remove"
+            } else {
+                verb.as_str()
+            };
+            let Ok(n) = sub_rest.parse::<usize>() else {
+                app.push_system(&[format!("/goal gate {op}: {sub_rest} is not a gate number")]);
+                return;
+            };
+            let command = store
+                .get_goal(effective_session)
+                .ok()
+                .flatten()
+                .and_then(|state| {
+                    state
+                        .gates
+                        .get(n.saturating_sub(1))
+                        .map(|gate| gate.command.clone())
+                });
+            match store.remove_gate(effective_session, n) {
+                Ok(_) => {
+                    let command = command.unwrap_or_default();
+                    app.push_system(&[format!("✓ Gate removed: $ {command}")]);
+                }
+                Err(e) => {
+                    app.push_system(&[format!("/goal gate {op}: {e}")]);
+                }
+            }
+        }
+        "clear" => {
+            if !sub_rest.is_empty() {
+                app.push_system(&[usage.to_owned()]);
+                return;
+            }
+            let count = store
+                .get_goal(effective_session)
+                .ok()
+                .flatten()
+                .map(|state| state.gates.len())
+                .unwrap_or(0);
+            match store.clear_gates(effective_session) {
+                Ok(_) => {
+                    let plural = if count == 1 { "" } else { "s" };
+                    app.push_system(&[format!("✓ Cleared {count} gate{plural}.")]);
+                }
+                Err(e) => {
+                    app.push_system(&[format!("/goal gate clear: {e}")]);
+                }
+            }
+        }
+        _ => {
+            app.push_system(&[usage.to_owned()]);
+        }
+    }
+}
+
 /// `/goal` command body: status/set/pause/resume/clear/
-/// subgoals over the canonical `GoalStore` (wave-6 rows read
-/// through the shim). Gates/wait/draft keep their honest
-/// refusals — the gate runner and manual wait grammar are
-/// not specced for this build; judge-driven parking is real
+/// subgoals/gates over the canonical `GoalStore` (wave-6 rows
+/// read through the shim). Manual wait/draft keep their honest
+/// refusals; judge-driven parking and the gate runner are real
 /// (see [`goal_after_turn`]).
 fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: &str) {
     let store = goal_store(ctx);
@@ -9964,7 +10618,7 @@ fn goal_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
             }
         }
         "gate" => {
-            app.push_system(&["/goal gate needs the continuation driver (not wired in this build); nothing was changed.".to_owned()]);
+            goal_gate_command(app, ctx, effective_session, rest);
         }
         "wait" => {
             app.push_system(&["/goal wait needs the continuation driver (not wired in this build); nothing was parked.".to_owned()]);
@@ -10542,11 +11196,11 @@ fn curator_save_state(home: &std::path::Path, state: &serde_json::Value) -> Resu
     )
 }
 
-/// Skill names referenced by any cron job payload (whole-word match),
-/// treated as pinned by curator transitions (upstream
-/// `_cron_referenced_skills`; Rust jobs carry no structured skills
-/// list, so payload text is the only signal). Best-effort: a missing
-/// or unreadable cron store yields an empty set.
+/// Skill names referenced by any cron job — its structured
+/// `skills` list first, plus whole-word payload matches for legacy
+/// rows — treated as pinned by curator transitions (upstream
+/// `_cron_referenced_skills`). Best-effort: a missing or unreadable
+/// cron store yields an empty set.
 fn cron_referenced_skill_names(
     home: &std::path::Path,
     known: &[String],
@@ -10565,20 +11219,191 @@ fn cron_referenced_skill_names(
         .iter()
         .filter(|name| {
             jobs.iter().any(|job| {
-                job.payload
-                    .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-                    .any(|token| token == name.as_str())
+                job.skills.iter().any(|skill| skill == *name)
+                    || job
+                        .payload
+                        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                        .any(|token| token == name.as_str())
             })
         })
         .cloned()
         .collect()
 }
 
-/// `/curator run [--dry-run] [--consolidate]`: the deterministic
-/// prune pass (ledger transitions + `.archive` moves + report dir).
-/// LLM consolidation is NOT wired in this build — when requested by
-/// flag or config the prune still runs and the reply says so
-/// honestly. Manual run is synchronous; a paused or disabled curator
+/// `(enabled, keep)` from `curator.backup.*` (defaults true / 2,
+/// keep floored at 1 — upstream `agent/curator_backup.py`).
+fn curator_backup_config(home: &std::path::Path) -> (bool, usize) {
+    let config = read_profile_config_value(home).unwrap_or_else(|_| serde_json::json!({}));
+    let section = config
+        .get("curator")
+        .and_then(|c| c.get("backup"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let enabled = section
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let keep = section
+        .get("keep")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| *n >= 1)
+        .unwrap_or(hermes_skills::DEFAULT_BACKUP_KEEP as u64) as usize;
+    (enabled, keep)
+}
+
+/// Consolidation stage of a curator run: when requested (flag or
+/// config), one judge call proposes merges and
+/// [`hermes_skills::apply_consolidations`] applies them under its
+/// validation rules; every failure mode (no judge, budget, judge
+/// error, malformed reply) degrades to prune-only with an explicit
+/// notice line — never a fake merge. In dry-run the judge still
+/// runs (read-only) and proposals are previewed, zero writes.
+/// Returns `(lines, run.json fragment, error-for-summary)`.
+#[allow(clippy::too_many_arguments)]
+fn curator_consolidation_stage(
+    ctx: &ChatContext,
+    roots: &[hermes_skills::SkillRoot],
+    ledger: &mut hermes_skills::UsageLedger,
+    protected: &std::collections::HashSet<String>,
+    profile_skills: &std::path::Path,
+    requested: bool,
+    dry_run: bool,
+    now_epoch: i64,
+) -> (Vec<String>, serde_json::Value, Option<String>) {
+    if !requested {
+        return (Vec::new(), serde_json::json!({"requested": false}), None);
+    }
+    let prune_only = |e: &str| -> String {
+        if dry_run {
+            format!("consolidation failed ({e}); prune-only preview shown. Nothing was changed.")
+        } else {
+            format!("consolidation failed ({e}); prune-only results stand. Nothing was merged.")
+        }
+    };
+    let Some(judge) = ctx.curator_judge.as_ref() else {
+        let e = "no auxiliary.curator judge is configured";
+        return (
+            vec![prune_only(e)],
+            serde_json::json!({"requested": true, "error": e}),
+            Some(e.to_owned()),
+        );
+    };
+    let discovered = match hermes_skills::discover_skills(roots) {
+        Ok(report) => report.entries,
+        Err(e) => {
+            let msg = format!("cannot rescan skills: {e}");
+            return (
+                vec![prune_only(&msg)],
+                serde_json::json!({"requested": true, "error": msg}),
+                Some(msg),
+            );
+        }
+    };
+    let mut candidates = Vec::new();
+    for entry in &discovered {
+        if entry.tier != hermes_skills::RootTier::Profile {
+            continue;
+        }
+        let Some(rec) = ledger.get(&entry.name) else {
+            continue;
+        };
+        if rec.created_by.as_deref() != Some("agent") || rec.state == "archived" {
+            continue;
+        }
+        if let Ok(parsed) = hermes_skills::parse_skill_file(&entry.path) {
+            candidates.push(hermes_skills::ConsolidationCandidate {
+                name: entry.name.clone(),
+                state: rec.state.clone(),
+                pinned: rec.pinned,
+                body: parsed.body,
+            });
+        }
+    }
+    let (system, user) = match hermes_skills::build_consolidation_prompt(&candidates, dry_run) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return (
+                vec![prune_only(&e)],
+                serde_json::json!({"requested": true, "error": e}),
+                Some(e),
+            );
+        }
+    };
+    let reply = match crate::curator_complete_text_sync(judge, &system, &user) {
+        Ok(reply) => reply,
+        Err(e) => {
+            return (
+                vec![prune_only(&e)],
+                serde_json::json!({"requested": true, "error": e}),
+                Some(e),
+            );
+        }
+    };
+    let (proposals, prunings) = match hermes_skills::parse_consolidation_proposals(&reply) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return (
+                vec![prune_only(&e)],
+                serde_json::json!({"requested": true, "error": e}),
+                Some(e),
+            );
+        }
+    };
+    let scanner = hermes_security::RegexSecretScanner::new();
+    let outcome = hermes_skills::apply_consolidations(
+        ledger,
+        &discovered,
+        protected,
+        profile_skills,
+        &proposals,
+        &prunings,
+        now_epoch,
+        dry_run,
+        Some(&scanner),
+    );
+    let mut lines = Vec::new();
+    let mut applied_json = Vec::new();
+    for a in &outcome.applied {
+        if dry_run {
+            lines.push(format!("would consolidate {} into {}", a.from, a.into));
+        } else {
+            lines.push(format!("consolidated {} into {}", a.from, a.into));
+        }
+        applied_json.push(serde_json::json!({
+            "from": a.from, "into": a.into, "created": a.created,
+        }));
+    }
+    let mut refused_json = Vec::new();
+    for r in &outcome.refused {
+        lines.push(format!("consolidation refused {}: {}", r.name, r.reason));
+        refused_json.push(serde_json::json!({"name": r.name, "reason": r.reason}));
+    }
+    for e in &outcome.errors {
+        lines.push(format!("  ! {e}"));
+    }
+    if outcome.applied.is_empty() && outcome.refused.is_empty() {
+        lines.push("consolidation: judge proposed no merges; prune-only results stand.".to_owned());
+    }
+    let summary_error = outcome.errors.first().cloned();
+    (
+        lines,
+        serde_json::json!({
+            "requested": true,
+            "model": judge.model,
+            "applied": applied_json,
+            "refused": refused_json,
+            "errors": outcome.errors,
+        }),
+        summary_error,
+    )
+}
+
+/// `/curator run [--dry-run] [--consolidate]`: snapshot (real runs
+/// only) → deterministic prune transitions → optional LLM
+/// consolidation stage → report dir + state. A snapshot failure
+/// aborts the run before any transition (fail-closed); a
+/// consolidation failure degrades to prune-only with an explicit
+/// notice. Manual run is synchronous; a paused or disabled curator
 /// refuses without touching anything.
 fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
     let mut dry_run = false;
@@ -10648,6 +11473,25 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
     let protected = cron_referenced_skill_names(home, &known_names);
     let now_epoch = now_epoch_s() as i64;
     let started = std::time::Instant::now();
+    // Pre-change snapshot on real runs (never dry-run). Failure
+    // aborts the run BEFORE any transition — fail-closed, no
+    // partial mutations without a recovery point.
+    let mut snapshot_info: Option<hermes_skills::SnapshotInfo> = None;
+    if !dry_run {
+        let (backup_enabled, backup_keep) = curator_backup_config(home);
+        if backup_enabled {
+            match hermes_skills::snapshot_skills(&profile_skills, "pre-run", backup_keep, now_epoch)
+            {
+                Ok(info) => snapshot_info = info,
+                Err(e) => {
+                    app.push_system(&[format!(
+                        "curator: snapshot failed ({e}); run aborted, nothing was changed."
+                    )]);
+                    return;
+                }
+            }
+        }
+    }
     let outcome = match hermes_skills::apply_automatic_transitions(
         &mut ledger,
         &discovered,
@@ -10668,6 +11512,16 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
     };
     let counts = &outcome.counts;
     let consolidate_requested = consolidate_flag || consolidate_cfg;
+    let (stage_lines, stage_json, stage_error) = curator_consolidation_stage(
+        ctx,
+        &roots,
+        &mut ledger,
+        &protected,
+        &profile_skills,
+        consolidate_requested,
+        dry_run,
+        now_epoch,
+    );
     if dry_run {
         let preview = |label: &str, names: &[String]| -> Option<String> {
             if names.is_empty() {
@@ -10697,12 +11551,7 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
         for err in &outcome.errors {
             lines.push(format!("  ! {err}"));
         }
-        if consolidate_requested {
-            lines.push(
-                "consolidation is not wired in this build; prune-only preview shown. Nothing was changed."
-                    .to_owned(),
-            );
-        }
+        lines.extend(stage_lines.iter().cloned());
         app.push_system(&lines);
         return;
     }
@@ -10723,6 +11572,8 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
         "started_at": zoned_now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "duration_seconds": duration,
         "dry_run": false,
+        "snapshot_id": snapshot_info.as_ref().map(|s| s.id.clone()),
+        "consolidation": stage_json,
         "auto_transitions": {
             "marked_stale": counts.marked_stale,
             "archived": counts.archived,
@@ -10747,6 +11598,16 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
     for err in &outcome.errors {
         report_md.push_str(&format!("- error: {err}\n"));
     }
+    if let Some(snap) = &snapshot_info {
+        report_md.push_str(&format!(
+            "- snapshot: {} ({})\n",
+            snap.id,
+            snap.archive.display()
+        ));
+    }
+    for line in &stage_lines {
+        report_md.push_str(&format!("- {line}\n"));
+    }
     let report_write: Result<(), String> = (|| {
         std::fs::create_dir_all(&report_dir)
             .map_err(|e| format!("cannot create {}: {e}", report_dir.display()))?;
@@ -10769,10 +11630,26 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
         .get("run_count")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let summary = format!(
+    let mut summary = format!(
         "auto: {} marked stale, {} archived, {} reactivated",
         counts.marked_stale, counts.archived, counts.reactivated
     );
+    if consolidate_requested {
+        match &stage_error {
+            Some(e) => summary.push_str(&format!("; llm: error ({e})")),
+            None => {
+                let applied = stage_json
+                    .get("applied")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len);
+                let refused = stage_json
+                    .get("refused")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len);
+                summary.push_str(&format!("; llm: {applied} consolidated, {refused} refused"));
+            }
+        }
+    }
     state["run_count"] = serde_json::json!(prev_runs + 1);
     state["last_run_at"] = serde_json::json!(zoned_now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
     state["last_run_summary"] = serde_json::json!(summary);
@@ -10800,20 +11677,137 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
             "Cannot update curator state: {e}. Transitions were applied and saved to the ledger, but run state was not updated."
         ));
     }
-    if consolidate_requested {
-        lines.push(
-            "consolidation is not wired in this build; ran prune-only. Nothing else was changed."
-                .to_owned(),
-        );
+    if let Some(snap) = &snapshot_info {
+        lines.push(format!(
+            "snapshot: {} ({})",
+            snap.id,
+            snap.archive.display()
+        ));
     }
+    lines.extend(stage_lines);
     app.push_system(&lines);
 }
 
-/// `/curator` command body (status slice): status/usage/
-/// list-unmanaged read real ledger + state; pause/resume/pin
-/// write the real files; `run` performs the deterministic prune
-/// pass; the remaining transition verbs refuse honestly (their
-/// backing machinery is not wired — see each notice).
+/// Discovered skills over the context roots (profile tier for
+/// `<home>/skills`, bundled otherwise — same mapping as the run).
+fn curator_entries(ctx: &ChatContext) -> Result<Vec<hermes_skills::SkillEntry>, String> {
+    let profile_skills = ctx.profile_home.join("skills");
+    let roots: Vec<hermes_skills::SkillRoot> = ctx
+        .skills_roots
+        .iter()
+        .map(|root| {
+            hermes_skills::SkillRoot::new(
+                root.clone(),
+                if root == &profile_skills {
+                    hermes_skills::RootTier::Profile
+                } else {
+                    hermes_skills::RootTier::Bundled
+                },
+            )
+        })
+        .collect();
+    hermes_skills::discover_skills(&roots)
+        .map(|report| report.entries)
+        .map_err(|e| e.to_string())
+}
+
+fn curator_find_entry(
+    entries: &[hermes_skills::SkillEntry],
+    name: &str,
+) -> Option<hermes_skills::SkillEntry> {
+    entries
+        .iter()
+        .find(|e| hermes_skills::discovery::entry_matches_key(e, name))
+        .cloned()
+}
+
+fn curator_audit_append(
+    home: &std::path::Path,
+    actor: &str,
+    action: &str,
+    skill: &str,
+    detail: &str,
+    evidence: serde_json::Value,
+) -> Result<(), String> {
+    hermes_skills::append_audit(
+        home,
+        actor,
+        action,
+        skill,
+        detail,
+        evidence,
+        now_epoch_s() as i64,
+    )
+    .map(|_| ())
+}
+
+/// Shared snapshot-rollback verb body (`restore`/`rollback`):
+/// without `-y` it prints the target summary and changes nothing.
+fn curator_rollback_snapshot(app: &mut App, ctx: &ChatContext, id: Option<&str>, confirm: bool) {
+    let home = &ctx.profile_home;
+    let skills = home.join("skills");
+    let snapshots = hermes_skills::list_snapshots(&skills);
+    let target = match id {
+        Some(want) => match snapshots.iter().find(|s| s.id == want) {
+            Some(s) => s.clone(),
+            None => {
+                app.push_system(&[format!(
+                    "No curator snapshot {want:?}; nothing was changed. (Try /curator rollback --list.)"
+                )]);
+                return;
+            }
+        },
+        None => match snapshots.first() {
+            Some(s) => s.clone(),
+            None => {
+                app.push_system(&["No curator snapshots; nothing was changed.".to_owned()]);
+                return;
+            }
+        },
+    };
+    if !confirm {
+        app.push_system(&[
+            format!(
+                "Snapshot {} ({}; {} file(s), {} bytes): {}",
+                target.id,
+                target.created_at,
+                target.skill_files,
+                target.archive_bytes,
+                target.reason
+            ),
+            "not run: pass -y to confirm. Nothing was changed.".to_owned(),
+        ]);
+        return;
+    }
+    match hermes_skills::rollback_snapshot(&skills, Some(&target.id), now_epoch_s() as i64) {
+        Ok(out) => {
+            let audit_note = match curator_audit_append(
+                home,
+                "user",
+                "restore",
+                "",
+                &format!("rollback to {}", out.restored_from),
+                serde_json::json!({"snapshot": out.restored_from, "safety_snapshot": out.safety_snapshot}),
+            ) {
+                Ok(()) => String::new(),
+                Err(e) => format!(" (audit entry failed: {e})"),
+            };
+            app.push_system(&[format!(
+                "Restored skills from snapshot {} (safety snapshot {}).{}",
+                out.restored_from, out.safety_snapshot, audit_note
+            )]);
+        }
+        Err(e) => app.push_system(&[format!("Restore failed: {e}")]),
+    }
+}
+
+/// `/curator` command body: status/usage/list-unmanaged read
+/// real ledger + state; pause/resume/pin/lock write the real
+/// files; `run` snapshots, prunes, and (when requested) runs the
+/// consolidation judge; restore/archive/prune/backup/rollback/
+/// ledger/purge/list-archived act on the snapshot + archive +
+/// audit machinery. `adopt` still refuses honestly (no
+/// confirmation surface — see its notice).
 fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
     let mut parts = arg.splitn(2, char::is_whitespace);
     let verb = parts.next().unwrap_or("").to_lowercase();
@@ -10931,19 +11925,517 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
             curator_run(app, ctx, rest);
         }
         "lock" | "unlock" => {
-            app.push_system(&[format!("/curator {verb} is not available in this build: skill locking is not enforced on write paths here. Nothing was changed.")]);
+            let locked = verb == "lock";
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if name.is_empty() {
+                app.push_system(&[format!("Usage: /curator {verb} <skill>").to_owned()]);
+                return;
+            }
+            let outcome = (|| -> Result<String, String> {
+                let entries = curator_entries(ctx)?;
+                let Some(entry) = curator_find_entry(&entries, name) else {
+                    return Err(format!(
+                        "no skill named {name} in this profile — nothing changed."
+                    ));
+                };
+                let ledger_path = home.join("skills").join(".usage.json");
+                let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).map_err(|e| {
+                    format!("Usage ledger unreadable ({e}); the file was left untouched.")
+                })?;
+                ledger.set_locked(&entry.name, locked).map_err(|e| {
+                    format!("Cannot update usage ledger: {e}. Nothing was changed.")
+                })?;
+                if let Err(e) = curator_audit_append(
+                    home,
+                    "user",
+                    if locked { "lock" } else { "unlock" },
+                    &entry.name,
+                    if locked {
+                        "locked by user"
+                    } else {
+                        "unlocked by user"
+                    },
+                    serde_json::json!({}),
+                ) {
+                    return Err(format!(
+                        "{} {} — but the audit entry failed: {e}",
+                        if locked { "Locked" } else { "Unlocked" },
+                        entry.name
+                    ));
+                }
+                Ok(format!(
+                    "{} {}. (Locks are honored by curator transitions; tool write paths are not lock-enforced in this build.)",
+                    if locked { "Locked" } else { "Unlocked" },
+                    entry.name
+                ))
+            })();
+            match outcome {
+                Ok(line) => app.push_system(&[line]),
+                Err(e) => app.push_system(&[e]),
+            }
         }
         "adopt" => {
             app.push_system(&["/curator adopt is not available in this build: bulk adoption needs a confirmation surface this terminal UI does not have yet. Nothing was changed.".to_owned()]);
         }
-        "restore" | "archive" | "prune" => {
-            app.push_system(&[format!("/curator {verb} is not available in this build: skill archive moves are not wired. Nothing was changed.")]);
+        "restore" => {
+            let mut confirm = false;
+            let mut target: Option<String> = None;
+            for tok in rest.split_whitespace() {
+                match tok {
+                    "-y" | "--yes" => confirm = true,
+                    _ if target.is_none() => target = Some(tok.to_owned()),
+                    _ => {}
+                }
+            }
+            let skills = home.join("skills");
+            let snapshot_ids: Vec<String> = hermes_skills::list_snapshots(&skills)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            match target.as_deref() {
+                Some(id) if snapshot_ids.iter().any(|s| s == id) => {
+                    curator_rollback_snapshot(app, ctx, Some(id), confirm);
+                }
+                Some(name) => {
+                    let outcome = (|| -> Result<String, String> {
+                        let dest = hermes_skills::restore_single_skill(
+                            &skills,
+                            name,
+                            now_epoch_s() as i64,
+                        )?;
+                        curator_audit_append(
+                            home,
+                            "user",
+                            "restore",
+                            name,
+                            &format!("restored from archive to {}", dest.display()),
+                            serde_json::json!({}),
+                        )
+                        .map_err(|e| {
+                            format!("Restored {name} — but the audit entry failed: {e}")
+                        })?;
+                        // Clear a stale archived state (agent records only).
+                        let ledger_path = skills.join(".usage.json");
+                        if let Ok(mut ledger) = hermes_skills::UsageLedger::load(&ledger_path) {
+                            let _ =
+                                ledger.set_state(name, "active", &hermes_skills::ledger::now_iso());
+                        }
+                        Ok(format!("Restored {name}."))
+                    })();
+                    match outcome {
+                        Ok(line) => app.push_system(&[line]),
+                        Err(e) => app.push_system(&[e]),
+                    }
+                }
+                None => {
+                    if snapshot_ids.is_empty() {
+                        app.push_system(&["No curator snapshots; nothing was changed.".to_owned()]);
+                    } else {
+                        curator_rollback_snapshot(app, ctx, None, confirm);
+                    }
+                }
+            }
         }
-        "backup" | "rollback" | "ledger" | "purge" | "list-archived" => {
-            app.push_system(&[format!("/curator {verb} is not available in this build: curator snapshots are not wired. Nothing was changed.")]);
+        "archive" => {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if name.is_empty() {
+                app.push_system(&["Usage: /curator archive <skill>".to_owned()]);
+                return;
+            }
+            let skills = home.join("skills");
+            let outcome = (|| -> Result<String, String> {
+                let entries = curator_entries(ctx)?;
+                let Some(entry) = curator_find_entry(&entries, name) else {
+                    return Err(format!(
+                        "no skill named {name} in this profile — nothing changed."
+                    ));
+                };
+                if entry.tier != hermes_skills::RootTier::Profile {
+                    return Err(format!(
+                        "{} is not a profile-tier skill; nothing was changed.",
+                        entry.name
+                    ));
+                }
+                let ledger_path = skills.join(".usage.json");
+                let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).map_err(|e| {
+                    format!("Usage ledger unreadable ({e}); the file was left untouched.")
+                })?;
+                if ledger.get(&entry.name).is_some_and(|r| r.pinned) {
+                    return Err(format!(
+                        "{} is pinned; unpin it before archiving. Nothing was changed.",
+                        entry.name
+                    ));
+                }
+                let before = hermes_skills::capture_hashes(&entry.dir);
+                let dest = hermes_skills::archive_skill_dir(&entry, &skills, now_epoch_s() as i64)?;
+                let _ =
+                    ledger.set_state(&entry.name, "archived", &hermes_skills::ledger::now_iso());
+                curator_audit_append(
+                    home,
+                    "user",
+                    "archive",
+                    &entry.name,
+                    &format!("moved to {}", dest.display()),
+                    serde_json::json!({"before": before}),
+                )
+                .map_err(|e| {
+                    format!("Archived {} — but the audit entry failed: {e}", entry.name)
+                })?;
+                Ok(format!("Archived {}.", entry.name))
+            })();
+            match outcome {
+                Ok(line) => app.push_system(&[line]),
+                Err(e) => app.push_system(&[e]),
+            }
+        }
+        "prune" => {
+            let (_, _, _, archive_d, _) = curator_config(home);
+            let mut days = archive_d;
+            let mut dry_run = false;
+            let mut confirm = false;
+            let mut bad = false;
+            let mut toks = rest.split_whitespace().peekable();
+            while let Some(tok) = toks.next() {
+                match tok {
+                    "--dry-run" => dry_run = true,
+                    "-y" | "--yes" => confirm = true,
+                    "--days" => match toks.next().and_then(|v| v.parse::<u64>().ok()) {
+                        Some(n) => days = n,
+                        None => bad = true,
+                    },
+                    _ => bad = true,
+                }
+            }
+            if bad || days < 1 {
+                app.push_system(&[
+                    "Usage: /curator prune [--days <n>] [--dry-run] [-y] (days must be >= 1)"
+                        .to_owned(),
+                ]);
+                return;
+            }
+            let skills = home.join("skills");
+            let outcome = (|| -> Result<Vec<String>, String> {
+                let entries = curator_entries(ctx)?;
+                let ledger_path = skills.join(".usage.json");
+                let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).map_err(|e| {
+                    format!("Usage ledger unreadable ({e}); the file was left untouched.")
+                })?;
+                let now = now_epoch_s() as i64;
+                let cutoff = now - days as i64 * 86_400;
+                let mut lines = Vec::new();
+                let mut candidates: Vec<hermes_skills::SkillEntry> = Vec::new();
+                for entry in &entries {
+                    if entry.tier != hermes_skills::RootTier::Profile {
+                        continue;
+                    }
+                    let Some(rec) = ledger.get(&entry.name) else {
+                        continue;
+                    };
+                    if rec.created_by.as_deref() != Some("agent")
+                        || rec.pinned
+                        || rec.locked
+                        || rec.state == "archived"
+                    {
+                        continue;
+                    }
+                    let anchor = rec
+                        .last_activity_at()
+                        .and_then(|t| iso_to_epoch(&t))
+                        .or_else(|| rec.created_at.as_deref().and_then(iso_to_epoch))
+                        .unwrap_or(now);
+                    if anchor <= cutoff {
+                        candidates.push(entry.clone());
+                    }
+                }
+                if candidates.is_empty() {
+                    lines.push(format!("No skills idle for {days} day(s) to prune."));
+                    return Ok(lines);
+                }
+                if dry_run || !confirm {
+                    for c in &candidates {
+                        lines.push(format!(
+                            "{} would archive {}",
+                            if dry_run { "dry-run:" } else { "candidate:" },
+                            c.name
+                        ));
+                    }
+                    if !dry_run {
+                        lines.push("not run: pass -y to confirm. Nothing was changed.".to_owned());
+                    }
+                    return Ok(lines);
+                }
+                for entry in &candidates {
+                    let before = hermes_skills::capture_hashes(&entry.dir);
+                    let dest =
+                        hermes_skills::archive_skill_dir(entry, &skills, now_epoch_s() as i64)?;
+                    let _ = ledger.set_state(
+                        &entry.name,
+                        "archived",
+                        &hermes_skills::ledger::now_iso(),
+                    );
+                    curator_audit_append(
+                        home,
+                        "user",
+                        "prune",
+                        &entry.name,
+                        &format!("moved to {}", dest.display()),
+                        serde_json::json!({"before": before, "idle_days": days}),
+                    )?;
+                    lines.push(format!("Archived {}.", entry.name));
+                }
+                Ok(lines)
+            })();
+            match outcome {
+                Ok(lines) => app.push_system(&lines),
+                Err(e) => app.push_system(&[e]),
+            }
+        }
+        "backup" => {
+            let skills = home.join("skills");
+            let (enabled, keep) = curator_backup_config(home);
+            if !enabled {
+                app.push_system(&[
+                    "curator backup is disabled via config (curator.backup.enabled: false); nothing was changed."
+                        .to_owned(),
+                ]);
+                return;
+            }
+            let reason = if rest.is_empty() {
+                "manual".to_owned()
+            } else {
+                format!("manual: {rest}")
+            };
+            match hermes_skills::snapshot_skills(&skills, &reason, keep, now_epoch_s() as i64) {
+                Ok(Some(info)) => app.push_system(&[format!(
+                    "Snapshot {} written to {}.",
+                    info.id,
+                    info.dir.display()
+                )]),
+                Ok(None) => app.push_system(&[
+                    "No skills directory to snapshot; nothing was changed.".to_owned(),
+                ]),
+                Err(e) => {
+                    app.push_system(&[format!("Snapshot failed ({e}). Nothing was changed.")])
+                }
+            }
+        }
+        "rollback" => {
+            let mut list_only = false;
+            let mut confirm = false;
+            let mut id: Option<String> = None;
+            let mut bad = false;
+            let mut toks = rest.split_whitespace().peekable();
+            while let Some(tok) = toks.next() {
+                match tok {
+                    "--list" => list_only = true,
+                    "-y" | "--yes" => confirm = true,
+                    "--id" => match toks.next() {
+                        Some(v) => id = Some(v.to_owned()),
+                        None => bad = true,
+                    },
+                    _ => bad = true,
+                }
+            }
+            if bad {
+                app.push_system(&[
+                    "Usage: /curator rollback [--list] [--id <snapshot-id>] [-y]".to_owned(),
+                ]);
+                return;
+            }
+            let skills = home.join("skills");
+            if list_only {
+                let snapshots = hermes_skills::list_snapshots(&skills);
+                if snapshots.is_empty() {
+                    app.push_system(&["No curator snapshots.".to_owned()]);
+                } else {
+                    let mut lines = vec!["Curator snapshots (newest first):".to_owned()];
+                    for s in &snapshots {
+                        lines.push(format!(
+                            "{}  {}  {} file(s), {} bytes  {}",
+                            s.id, s.created_at, s.skill_files, s.archive_bytes, s.reason
+                        ));
+                    }
+                    app.push_system(&lines);
+                }
+                return;
+            }
+            curator_rollback_snapshot(app, ctx, id.as_deref(), confirm);
+        }
+        "ledger" => {
+            let mut skill_filter: Option<String> = None;
+            let mut limit = 20usize;
+            let mut bad = false;
+            let mut toks = rest.split_whitespace().peekable();
+            while let Some(tok) = toks.next() {
+                match tok {
+                    "--skill" => match toks.next() {
+                        Some(v) => skill_filter = Some(v.to_owned()),
+                        None => bad = true,
+                    },
+                    "--limit" => match toks.next().and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) => limit = n,
+                        None => bad = true,
+                    },
+                    _ => bad = true,
+                }
+            }
+            if bad {
+                app.push_system(&[
+                    "Usage: /curator ledger [--skill <name>] [--limit <n>]".to_owned()
+                ]);
+                return;
+            }
+            let entries = hermes_skills::list_audit(home);
+            let filtered: Vec<&hermes_skills::AuditEntry> = entries
+                .iter()
+                .filter(|e| skill_filter.as_deref().is_none_or(|s| e.skill == s))
+                .collect();
+            if filtered.is_empty() {
+                app.push_system(&["No curator audit entries.".to_owned()]);
+                return;
+            }
+            let skip = filtered.len().saturating_sub(limit);
+            let lines: Vec<String> = filtered[skip..]
+                .iter()
+                .rev()
+                .map(|e| {
+                    format!(
+                        "{} {} {} {} — {}",
+                        e.ts, e.actor, e.action, e.skill, e.detail
+                    )
+                })
+                .collect();
+            app.push_system(&lines);
+        }
+        "purge" => {
+            let config = read_profile_config_value(home).unwrap_or_else(|_| serde_json::json!({}));
+            let ttl_cfg = config
+                .get("curator")
+                .and_then(|c| c.get("archive_ttl_days"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let mut days = ttl_cfg;
+            let mut dry_run = false;
+            let mut confirm = false;
+            let mut bad = false;
+            let mut toks = rest.split_whitespace().peekable();
+            while let Some(tok) = toks.next() {
+                match tok {
+                    "--dry-run" => dry_run = true,
+                    "-y" | "--yes" => confirm = true,
+                    "--days" => match toks.next().and_then(|v| v.parse::<u64>().ok()) {
+                        Some(n) => days = n,
+                        None => bad = true,
+                    },
+                    _ => bad = true,
+                }
+            }
+            if bad {
+                app.push_system(
+                    &["Usage: /curator purge [--days <n>] [--dry-run] [-y]".to_owned()],
+                );
+                return;
+            }
+            if days == 0 {
+                app.push_system(&[
+                    "purge is disabled (curator.archive_ttl_days is 0); nothing was changed."
+                        .to_owned(),
+                ]);
+                return;
+            }
+            let skills = home.join("skills");
+            let archive_root = skills.join(".archive");
+            let cutoff = now_epoch_s() as i64 - days as i64 * 86_400;
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&archive_root) {
+                for ent in rd.flatten() {
+                    let path = ent.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let mtime = ent
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(i64::MAX);
+                    if mtime <= cutoff {
+                        candidates.push(path);
+                    }
+                }
+            }
+            candidates.sort();
+            if candidates.is_empty() {
+                app.push_system(&[format!(
+                    "No archived skills older than {days} day(s) to purge."
+                )]);
+                return;
+            }
+            if dry_run || !confirm {
+                let mut lines: Vec<String> = candidates
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{} would purge {}",
+                            if dry_run { "dry-run:" } else { "candidate:" },
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                if !dry_run {
+                    lines.push("not run: pass -y to confirm. Nothing was changed.".to_owned());
+                }
+                app.push_system(&lines);
+                return;
+            }
+            let mut lines = Vec::new();
+            for path in &candidates {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let before = hermes_skills::capture_hashes(path);
+                match std::fs::remove_dir_all(path) {
+                    Ok(()) => {
+                        let _ = curator_audit_append(
+                            home,
+                            "user",
+                            "purge",
+                            &name,
+                            "archived skill permanently deleted",
+                            serde_json::json!({"before": before, "ttl_days": days}),
+                        );
+                        lines.push(format!("Purged {name}."));
+                    }
+                    Err(e) => lines.push(format!("purge {name} failed: {e}")),
+                }
+            }
+            app.push_system(&lines);
+        }
+        "list-archived" => {
+            let archive_root = home.join("skills").join(".archive");
+            let mut names: Vec<String> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&archive_root) {
+                for ent in rd.flatten() {
+                    if ent.path().is_dir() {
+                        names.push(ent.file_name().to_string_lossy().into_owned());
+                    }
+                }
+            }
+            names.sort();
+            if names.is_empty() {
+                app.push_system(&["No archived skills.".to_owned()]);
+            } else {
+                let mut lines = vec![format!("Archived skills ({}):", names.len())];
+                lines.extend(names);
+                app.push_system(&lines);
+            }
         }
         _ => {
-            app.push_system(&["Usage: /curator [status|usage|pause|resume|pin <skill>|unpin <skill>|run [--dry-run] [--consolidate]|list-unmanaged]".to_owned()]);
+            app.push_system(&["Usage: /curator [status|usage|pause|resume|pin <skill>|unpin <skill>|lock <skill>|unlock <skill>|run [--dry-run] [--consolidate]|restore [<snapshot-id>|<skill>] [-y]|archive <skill>|prune [--days N] [--dry-run] [-y]|backup [--reason ...]|rollback [--list] [--id <snapshot-id>] [-y]|ledger [--skill <name>] [--limit N]|purge [--days N] [--dry-run] [-y]|list-archived|list-unmanaged]".to_owned()]);
         }
     }
 }
@@ -10972,7 +12464,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/steer <instruction> — steer the running turn (sends as a prompt when idle)",
         "/history — this session's messages",
         "/replay — re-append stored messages to the transcript",
-        "/goal [status|<text>|pause|resume|clear|add|remove|unwait] — standing goal; the judge auto-continues after each turn",
+        "/goal [status|<text>|pause|resume|clear|add|remove|unwait|gate [list|add [--freeze <path>] <cmd>|remove <N>|clear]] — standing goal; gates run before the judge, which auto-continues after each turn",
         "/loop [status|pause|resume|stop|<prompt>] — recurring loop; due ticks fire while idle",
         "Configuration:",
         "/model — list models; /model <name> [--global|--session|--once] [--provider <slug>] switches model",
@@ -10994,7 +12486,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/usage — session messages and context estimate",
         "/logs [n] — recent log lines",
         "/save [json|md|html] [file] [redact] — export conversation",
-        "/backup — snapshot this profile under backups/snapshot-<timestamp>/",
+        "/backup [zip [dest] | import <backup.zip>] — snapshot this profile under backups/snapshot-<timestamp>/ (zip = stored-format archive; import stages a stored backup)",
         "/insights [days] — session, message, and token totals",
         "/bundles — installed skill bundles",
         "/memory — MEMORY.md and USER.md previews",
@@ -11007,11 +12499,11 @@ fn help_catalog_lines() -> Vec<String> {
         "/skills — installed skills by category (/help skills lists them)",
         "/plugins — user plugins (read-only list)",
         "/journey — learned skills and memory entries (read-only)",
-        "/curator [status|usage|pause|resume|pin <skill>|run [--dry-run]] — skill maintenance; run = deterministic prune pass",
-        "/cron [list|add|pause|resume|delete] — scheduled jobs",
+        "/curator [status|usage|pause|resume|pin|unpin|lock|unlock|run [--dry-run] [--consolidate]|restore|archive|prune|backup|rollback|ledger|purge|list-archived|list-unmanaged] — skill maintenance; run = snapshot + prune pass",
+        "/cron [list|add|pause|resume|delete|run|edit] — scheduled jobs",
         "/suggestions [accept|dismiss <n>|catalog|clear] — suggested automations (accept schedules the job)",
         "/blueprint [name [slot=value …]] — automation blueprints; bare lists, values create (alias /bp)",
-        "/kanban [list|show <id>|create <title>|claim|complete|block|unblock|promote|link|reclaim <id>…] — board tasks",
+        "/kanban [list|show <id>|create <title>|dispatch|claim|complete|block|unblock|promote|link|reclaim <id>…] — board tasks (dispatch = one TUI tick)",
         "/image <path> — attach an image for the next turn; /paste — attach a clipboard image",
         "/btw <question> — side question from a conversation snapshot",
         "/learn [request] — distill a reusable skill (sent as a prompt turn)",
@@ -11021,7 +12513,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/verbose [all|tools|off|focus] — reasoning/tool row visibility",
         "/reasoning [level|show|hide] [--global] — reasoning effort; /fast [fast|normal|ultrafast] [--global] — service tier",
         "/footer [on|off|status] — runtime metadata footer on replies",
-        "/details [hidden|collapsed|expanded|cycle] — live row visibility (thinking/tools sections)",
+        "/details [hidden|collapsed|expanded|cycle] — live row visibility (thinking/tools sections; modes are global — per-turn click collapse is not available)",
         "/statusbar [on|off|top|bottom|battery|indicator] — status bar placement and segments",
         "/timestamps [on|off|status] — [HH:MM] row prefixes",
         "/skin [name] — TUI skin (banner, gutters, status bar, pickers)",
@@ -11029,6 +12521,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/mouse [on|off|wheel|buttons|all|status] — mouse tracking mode",
         "/palette — fuzzy command palette (also Ctrl+P)",
         "/debug [local] — local diagnostics report (nothing uploaded)",
+        "/terminal-setup [auto|vscode|cursor|windsurf] — IDE terminal keybindings for multiline input",
         "/copy [n] — copy a reply to the clipboard (bare = last, n = nth)",
         "/compress [focus|here [N]|--preview] — summarize older stored messages",
         "/git — git branch and dirty count",
@@ -11041,7 +12534,7 @@ fn help_catalog_lines() -> Vec<String> {
         "Not in this build:",
         "/wake — not available in this build (notice only)",
         "/login, /moa, /refine, /review, /handoff — not available in this build (notice only)",
-        "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff, /terminal-setup — not available in this build (notice only)",
+        "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff — not available in this build (notice only)",
         "/pet, /bg, /voice, /browser — not available in this build (notice only)",
         "Exit:",
         "/exit, /quit — leave the TUI",
@@ -11051,6 +12544,92 @@ fn help_catalog_lines() -> Vec<String> {
     .into_iter()
     .map(str::to_owned)
     .collect()
+}
+
+/// A validated `/model` switch held for the expensive-model
+/// confirm overlay.
+#[derive(Debug, Clone)]
+struct PendingModelSwitch {
+    effective_switch: String,
+    target: String,
+    provider: Option<String>,
+    global: bool,
+    once: bool,
+}
+
+/// Apply a model switch (the `--once`, `--global`, and session
+/// paths share this tail; `extra` lines lead the report).
+fn apply_model_switch(
+    app: &mut App,
+    ctx: &ChatContext,
+    model_override: &mut Option<String>,
+    pending: &PendingModelSwitch,
+    mut lines: Vec<String>,
+) {
+    if pending.once {
+        app.model_once = Some(pending.effective_switch.clone());
+        app.model_name = pending.effective_switch.clone();
+        lines.push(format!(
+            "Model switched to {} for the next turn only.",
+            pending.effective_switch
+        ));
+    } else if pending.global {
+        match write_model_config(
+            &ctx.profile_home,
+            Some(pending.target.as_str()),
+            pending.provider.as_deref(),
+        ) {
+            Ok(()) => {
+                *model_override = Some(pending.effective_switch.clone());
+                app.model_once = None;
+                app.model_name = pending.effective_switch.clone();
+                lines.push(format!(
+                    "Model switched to {} (saved). Applied to this session now; new sessions read it from config.",
+                    pending.effective_switch
+                ));
+            }
+            Err(e) => lines.push(format!(
+                "Cannot save model default: {e}. Nothing was changed."
+            )),
+        }
+    } else {
+        *model_override = Some(pending.effective_switch.clone());
+        app.model_once = None;
+        app.model_name = pending.effective_switch.clone();
+        lines.push(format!(
+            "Model switched to {} for this session.",
+            pending.effective_switch
+        ));
+    }
+    app.push_system(&lines);
+}
+
+/// Price guard: when the vendored table rates `pending` above
+/// threshold, show the warning lines plus a confirm overlay and
+/// hold the switch. Returns true when held.
+fn hold_expensive_model_switch(app: &mut App, pending: PendingModelSwitch) -> bool {
+    let Some(warning) =
+        crate::expensive_model_warning(&pending.effective_switch, pending.provider.as_deref())
+    else {
+        return false;
+    };
+    app.push_system(&warning);
+    let target = pending.effective_switch.clone();
+    app.pending_confirm_model = Some(pending);
+    app.overlay = Some(Overlay {
+        kind: OverlayKind::Confirm,
+        title: format!("Expensive model — use {target}?"),
+        items: vec![
+            ("confirm".to_owned(), format!("Use {target} anyway")),
+            (
+                "cancel".to_owned(),
+                "Cancel — keep current model".to_owned(),
+            ),
+        ],
+        selected: 0,
+        filter: String::new(),
+    });
+    true
 }
 
 /// Dispatch one `/…` line locally. Slash lines never reach the
@@ -11197,12 +12776,20 @@ fn handle_tui_command(
                             "/model --reasoning {level} is not available in this build: reasoning effort is set with /reasoning. The model switch below still applies."
                         ));
                 }
-                app.model_once = Some(effective_switch.clone());
-                app.model_name = effective_switch.clone();
-                lines.push(format!(
-                    "Model switched to {effective_switch} for the next turn only."
-                ));
-                app.push_system(&lines);
+                let pending = PendingModelSwitch {
+                    effective_switch: effective_switch.clone(),
+                    target: target.clone(),
+                    provider: parsed.provider.clone(),
+                    global: false,
+                    once: true,
+                };
+                if hold_expensive_model_switch(app, pending.clone()) {
+                    if !lines.is_empty() {
+                        app.push_system(&lines);
+                    }
+                    return SlashOutcome::Handled;
+                }
+                apply_model_switch(app, ctx, model_override, &pending, lines);
             }
             Ok(parsed)
                 if parsed.target.is_none()
@@ -11270,34 +12857,20 @@ fn handle_tui_command(
                             "/model --reasoning {level} is not available in this build: reasoning effort is set with /reasoning. The model switch below still applies."
                         ));
                 }
-                if parsed.global {
-                    let default_value = target.as_str();
-                    match write_model_config(
-                        &ctx.profile_home,
-                        Some(default_value),
-                        parsed.provider.as_deref(),
-                    ) {
-                        Ok(()) => {
-                            *model_override = Some(effective_switch.clone());
-                            app.model_once = None;
-                            app.model_name = effective_switch.clone();
-                            lines.push(format!(
-                                    "Model switched to {effective_switch} (saved). Applied to this session now; new sessions read it from config."
-                                ));
-                        }
-                        Err(e) => lines.push(format!(
-                            "Cannot save model default: {e}. Nothing was changed."
-                        )),
+                let pending = PendingModelSwitch {
+                    effective_switch: effective_switch.clone(),
+                    target: target.clone(),
+                    provider: parsed.provider.clone(),
+                    global: parsed.global,
+                    once: false,
+                };
+                if hold_expensive_model_switch(app, pending.clone()) {
+                    if !lines.is_empty() {
+                        app.push_system(&lines);
                     }
-                } else {
-                    *model_override = Some(effective_switch.clone());
-                    app.model_once = None;
-                    app.model_name = effective_switch.clone();
-                    lines.push(format!(
-                        "Model switched to {effective_switch} for this session."
-                    ));
+                    return SlashOutcome::Handled;
                 }
-                app.push_system(&lines);
+                apply_model_switch(app, ctx, model_override, &pending, lines);
             }
         },
         "new" => {
@@ -13145,14 +14718,13 @@ fn handle_tui_command(
                 "pause" | "resume" | "delete" | "remove" | "rm" => {
                     cron_mutate(app, ctx, &verb, rest);
                 }
-                "run" | "edit" => {
-                    app.push_system(&[format!(
-                        "/cron {verb} is not wired in this build: scheduled turns are not driven from the terminal UI. Nothing was changed."
-                    )]);
+                "run" => return cron_run(app, ctx, rest),
+                "edit" => {
+                    cron_edit(app, ctx, rest);
                 }
                 _ => {
                     app.push_system(&[
-                        "Usage: /cron [list|add <schedule> <prompt>|pause <id>|resume <id>|delete <id>|run <id>|edit <id>]"
+                        "Usage: /cron [list|add <schedule> <prompt>|pause <id>|resume <id>|delete <id>|run <id> [prompt...]|edit <id> [flags]]"
                             .to_owned(),
                     ]);
                 }
@@ -13167,6 +14739,19 @@ fn handle_tui_command(
                 "claim" | "complete" | "block" | "unblock" | "promote" | "link" | "reclaim"
             ) {
                 app.push_system(&kanban_mutate_lines(&ctx.profile_home, &verb, &rest));
+            } else if verb == "dispatch" {
+                if app.is_busy() {
+                    app.push_system(&[
+                        "Kanban dispatch waits for the current turn to finish first. Nothing was changed."
+                            .to_owned(),
+                    ]);
+                } else if !ctx.profile_home.join("kanban.db").exists() {
+                    app.push_system(&[
+                        "No kanban board in this profile. Nothing was changed.".to_owned()
+                    ]);
+                } else {
+                    return SlashOutcome::KanbanDispatch;
+                }
             } else if verb == "create" || verb == "add" {
                 let title = rest.trim();
                 if title.is_empty() {
@@ -13550,9 +15135,19 @@ fn handle_tui_command(
         "blueprint" | "bp" => {
             blueprint_command(app, ctx, arg);
         }
+        "terminal-setup" => {
+            let home = std::env::home_dir().unwrap_or_default();
+            let lines = terminal_setup_lines(
+                arg,
+                &|key: &str| std::env::var(key).ok(),
+                &home,
+                cfg!(target_os = "macos"),
+                cfg!(target_os = "windows"),
+            );
+            app.push_system(&lines);
+        }
         "wake" | "login" | "moa" | "refine" | "review" | "handoff" | "discard" | "start"
-        | "topic" | "sethome" | "mute" | "restart" | "autoprune" | "mcp" | "replay-diff"
-        | "terminal-setup" => {
+        | "topic" | "sethome" | "mute" | "restart" | "autoprune" | "mcp" | "replay-diff" => {
             // Honest notices: the upstream surface exists but its
             // backing is not wired into this TUI, so the arm says so
             // and changes nothing (never an inert fake).
@@ -13636,7 +15231,28 @@ fn handle_tui_command(
             app.push_system(&[notice.to_owned()]);
         }
         "backup" => {
-            return SlashOutcome::Backup;
+            let trimmed = arg.trim();
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let verb = parts.next().unwrap_or("").to_lowercase();
+            let rest = parts.next().map(str::trim).unwrap_or("").to_owned();
+            return match verb.as_str() {
+                "" => SlashOutcome::Backup,
+                "zip" => SlashOutcome::BackupZip((!rest.is_empty()).then_some(rest)),
+                "import" => {
+                    if rest.is_empty() {
+                        app.push_system(&["Usage: /backup import <backup.zip>".to_owned()]);
+                        SlashOutcome::Handled
+                    } else {
+                        SlashOutcome::BackupImport(rest)
+                    }
+                }
+                _ => {
+                    app.push_system(&[
+                        "Usage: /backup [zip [dest.zip] | import <backup.zip>]".to_owned()
+                    ]);
+                    SlashOutcome::Handled
+                }
+            };
         }
         "pet" => {
             app.push_system(&[
@@ -14089,6 +15705,39 @@ fn dispatch_slash<W: Write>(
             tokio::spawn(run_backup_task(tx, task_ctx));
             SlashDispatch::Turnless
         }
+        SlashOutcome::BackupZip(dest) => {
+            let tx = notice_tx.clone();
+            let task_ctx = clone_context(ctx);
+            tokio::spawn(async move {
+                run_backup_zip_task(tx, task_ctx, dest).await;
+            });
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::BackupImport(path) => {
+            let tx = notice_tx.clone();
+            let task_ctx = clone_context(ctx);
+            tokio::spawn(async move {
+                run_backup_import_task(tx, task_ctx, path).await;
+            });
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::KanbanDispatch => {
+            let tx = notice_tx.clone();
+            let task_ctx = clone_context(ctx);
+            tokio::spawn(async move {
+                let result =
+                    tokio::task::spawn_blocking(move || kanban_dispatch_tick(&task_ctx)).await;
+                let line = match result {
+                    Ok(Ok(line)) => line,
+                    Ok(Err(e)) => format!(
+                        "Kanban dispatch failed: {e}. Board state may be partially applied; check /kanban."
+                    ),
+                    Err(e) => format!("Kanban dispatch failed: {e}."),
+                };
+                let _ = tx.try_send(line);
+            });
+            SlashDispatch::Turnless
+        }
         SlashOutcome::Compress { focus, keep_rows } => {
             let tx = notice_tx.clone();
             let mut task_ctx = clone_context(ctx);
@@ -14230,10 +15879,17 @@ fn apply_overlay_select(
 ) {
     match kind {
         OverlayKind::Model => {
-            *model_override = Some(value.clone());
-            app.model_once = None;
-            app.model_name = value.clone();
-            app.push_system(&[format!("Model switched to {value} for this session.")]);
+            let pending = PendingModelSwitch {
+                effective_switch: value.clone(),
+                target: value.clone(),
+                provider: None,
+                global: false,
+                once: false,
+            };
+            if hold_expensive_model_switch(app, pending.clone()) {
+                return;
+            }
+            apply_model_switch(app, ctx, model_override, &pending, Vec::new());
         }
         OverlayKind::Session => {
             resume_session(app, ctx, session_override, &value);
@@ -14318,7 +15974,16 @@ fn apply_overlay_select(
             }
         }
         OverlayKind::Confirm => {
-            if value == "confirm" {
+            if let Some(pending) = app.pending_confirm_model.take() {
+                if value == "confirm" {
+                    apply_model_switch(app, ctx, model_override, &pending, Vec::new());
+                } else {
+                    app.push_system(&[format!(
+                        "Model switch cancelled — still on {}.",
+                        app.model_name
+                    )]);
+                }
+            } else if value == "confirm" {
                 rotate_fresh_session(app, session_override);
             }
         }
@@ -14948,6 +16613,940 @@ fn collect_backup_plan(
 fn vacuum_into_sqlite_path(path: &std::path::Path) -> String {
     let escaped = path.to_string_lossy().replace('\'', "''");
     format!("VACUUM INTO '{escaped}'")
+}
+
+/// IDE terminal-setup constants (upstream
+/// `ui-tui/src/lib/terminalSetup.ts`): Kitty CSI-u sequences for
+/// modified Enter keys plus undo/redo chords.
+const TERMINAL_COPY_SEQUENCE: &str = "\u{1b}[99;13u";
+const TERMINAL_SHIFT_ENTER_SEQUENCE: &str = "\u{1b}[13;2u";
+const TERMINAL_CTRL_ENTER_SEQUENCE: &str = "\u{1b}[13;5u";
+const TERMINAL_SUPER_ENTER_SEQUENCE: &str = "\u{1b}[13;9u";
+const TERMINAL_LEGACY_MULTILINE_SEQUENCE: &str = "\\\r\n";
+
+fn terminal_keybinding(key: &str, when: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "key": key,
+        "command": "workbench.action.terminal.sendSequence",
+        "when": when,
+        "args": {"text": text},
+    })
+}
+
+fn terminal_target_bindings(is_macos: bool) -> Vec<serde_json::Value> {
+    let mut targets = Vec::new();
+    if is_macos {
+        targets.push(terminal_keybinding(
+            "cmd+c",
+            "terminalFocus && terminalTextSelected",
+            TERMINAL_COPY_SEQUENCE,
+        ));
+    }
+    targets.push(terminal_keybinding(
+        "shift+enter",
+        "terminalFocus",
+        TERMINAL_SHIFT_ENTER_SEQUENCE,
+    ));
+    targets.push(terminal_keybinding(
+        "ctrl+enter",
+        "terminalFocus",
+        TERMINAL_CTRL_ENTER_SEQUENCE,
+    ));
+    targets.push(terminal_keybinding(
+        "cmd+enter",
+        "terminalFocus",
+        TERMINAL_SUPER_ENTER_SEQUENCE,
+    ));
+    targets.push(terminal_keybinding(
+        "cmd+z",
+        "terminalFocus",
+        "\u{1b}[122;9u",
+    ));
+    targets.push(terminal_keybinding(
+        "shift+cmd+z",
+        "terminalFocus",
+        "\u{1b}[122;10u",
+    ));
+    targets
+}
+
+fn binding_field<'a>(binding: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    if key == "args.text" {
+        return binding
+            .get("args")
+            .and_then(|args| args.get("text"))
+            .and_then(serde_json::Value::as_str);
+    }
+    binding.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn same_terminal_binding(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    binding_field(a, "key") == binding_field(b, "key")
+        && binding_field(a, "command") == binding_field(b, "command")
+        && binding_field(a, "when") == binding_field(b, "when")
+        && binding_field(a, "args.text") == binding_field(b, "args.text")
+}
+
+/// When-clause positive tokens (`!?[A-Za-z_][\w.]*` scan).
+fn when_required_tokens(when: &str) -> Vec<String> {
+    let chars: Vec<char> = when.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let negated = chars[i] == '!';
+        let start = if negated { i + 1 } else { i };
+        if start < chars.len() && (chars[start].is_ascii_alphabetic() || chars[start] == '_') {
+            let mut end = start + 1;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric() || chars[end] == '_' || chars[end] == '.')
+            {
+                end += 1;
+            }
+            if !negated {
+                tokens.push(chars[start..end].iter().collect());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn whens_overlap(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let b_tokens: std::collections::HashSet<String> = when_required_tokens(b).into_iter().collect();
+    when_required_tokens(a)
+        .iter()
+        .any(|token| b_tokens.contains(token))
+}
+
+fn terminal_bindings_conflict(existing: &serde_json::Value, target: &serde_json::Value) -> bool {
+    if binding_field(existing, "key") != binding_field(target, "key") {
+        return false;
+    }
+    if !whens_overlap(
+        binding_field(existing, "when").unwrap_or(""),
+        binding_field(target, "when").unwrap_or(""),
+    ) {
+        return false;
+    }
+    !same_terminal_binding(existing, target)
+}
+
+/// Strip JSONC comments + trailing commas (upstream
+/// `stripJsonComments`): string-aware; output parses as JSON.
+fn strip_json_comments(content: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if c == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if c == '"' {
+                    break;
+                }
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    // Trailing-comma pass (string-aware): drop `,` before `}`/`]`.
+    let mut result: Vec<char> = Vec::with_capacity(out.len());
+    let mut i = 0;
+    while i < out.len() {
+        let c = out[i];
+        if c == '"' {
+            result.push(c);
+            i += 1;
+            while i < out.len() {
+                let c = out[i];
+                result.push(c);
+                i += 1;
+                if c == '\\' && i < out.len() {
+                    result.push(out[i]);
+                    i += 1;
+                } else if c == '"' {
+                    break;
+                }
+            }
+        } else if c == ',' {
+            let mut look = i + 1;
+            while look < out.len() && out[look].is_whitespace() {
+                look += 1;
+            }
+            if look < out.len() && (out[look] == '}' || out[look] == ']') {
+                i += 1; // drop comma
+            } else {
+                result.push(c);
+                i += 1;
+            }
+        } else {
+            result.push(c);
+            i += 1;
+        }
+    }
+    result.into_iter().collect()
+}
+
+/// Detect a VS Code-like IDE from the environment (upstream
+/// `detectVSCodeLikeTerminal`): `(slug, app-dir name, label)`.
+fn detect_terminal_ide(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let askpass = env("VSCODE_GIT_ASKPASS_MAIN")
+        .unwrap_or_default()
+        .to_lowercase();
+    if env("CURSOR_TRACE_ID").is_some_and(|v| !v.is_empty()) || askpass.contains("cursor") {
+        return Some(("cursor", "Cursor", "Cursor"));
+    }
+    if askpass.contains("windsurf") {
+        return Some(("windsurf", "Windsurf", "Windsurf"));
+    }
+    if env("TERM_PROGRAM").as_deref() == Some("vscode") || env("VSCODE_GIT_IPC_HANDLE").is_some() {
+        return Some(("vscode", "Code", "VS Code"));
+    }
+    None
+}
+
+/// `/terminal-setup` core (upstream `configureTerminalKeybindings`
+/// plus its detected variant).
+///
+/// Merges the multiline/undo keybindings
+/// into the IDE's `keybindings.json` (backup first, conflicts
+/// refused, idempotent). `env`/`home`/`is_macos`/`is_windows`
+/// are injected for tests; the slash arm passes the real ones.
+fn terminal_setup_lines(
+    arg: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    home: &std::path::Path,
+    is_macos: bool,
+    is_windows: bool,
+) -> Vec<String> {
+    let target = arg.trim().to_lowercase();
+    if !target.is_empty() && !matches!(target.as_str(), "auto" | "cursor" | "vscode" | "windsurf") {
+        return vec!["usage: /terminal-setup [auto|vscode|cursor|windsurf]".to_owned()];
+    }
+    let (slug, app_name, label) = if target.is_empty() || target == "auto" {
+        match detect_terminal_ide(env) {
+            Some(found) => found,
+            None => {
+                return vec![
+                    "No supported IDE terminal detected. Supported: VS Code, Cursor, Windsurf."
+                        .to_owned(),
+                ];
+            }
+        }
+    } else {
+        match target.as_str() {
+            "cursor" => ("cursor", "Cursor", "Cursor"),
+            "windsurf" => ("windsurf", "Windsurf", "Windsurf"),
+            _ => ("vscode", "Code", "VS Code"),
+        }
+    };
+    let _ = slug;
+    if ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .iter()
+        .any(|key| env(key).is_some_and(|v| !v.is_empty()))
+    {
+        return vec![format!(
+            "{label} terminal setup must be run on the local machine, not inside an SSH session."
+        )];
+    }
+    let config_dir = if is_macos {
+        home.join("Library")
+            .join("Application Support")
+            .join(app_name)
+            .join("User")
+    } else if is_windows {
+        match env("APPDATA") {
+            Some(appdata) if !appdata.is_empty() => {
+                PathBuf::from(appdata).join(app_name).join("User")
+            }
+            _ => {
+                return vec![format!(
+                    "Could not determine {label} settings path on this platform."
+                )];
+            }
+        }
+    } else {
+        home.join(".config").join(app_name).join("User")
+    };
+    let file = config_dir.join("keybindings.json");
+    if let Err(e) = std::fs::create_dir_all(&config_dir) {
+        return vec![format!(
+            "terminal setup failed: Failed to configure {label} terminal shortcuts: {e}"
+        )];
+    }
+    let mut keybindings: Vec<serde_json::Value> = Vec::new();
+    let mut has_existing = false;
+    match std::fs::read_to_string(&file) {
+        Ok(content) => {
+            has_existing = true;
+            let stripped = strip_json_comments(&content);
+            match serde_json::from_str::<serde_json::Value>(&stripped) {
+                Ok(serde_json::Value::Array(items)) => keybindings = items,
+                Ok(_) => {
+                    return vec![format!(
+                        "{label} keybindings.json is not a JSON array: {}",
+                        file.display()
+                    )];
+                }
+                Err(e) => {
+                    return vec![format!("Failed to read {label} keybindings: {e}")];
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return vec![format!("Failed to read {label} keybindings: {e}")];
+        }
+    }
+    // Migrate legacy \\\r\n bindings to CSI-u encodings.
+    let mut migrated = 0usize;
+    for entry in keybindings.iter_mut() {
+        let replacement = match binding_field(entry, "key") {
+            Some("shift+enter") => Some(TERMINAL_SHIFT_ENTER_SEQUENCE),
+            Some("ctrl+enter") => Some(TERMINAL_CTRL_ENTER_SEQUENCE),
+            Some("cmd+enter") => Some(TERMINAL_SUPER_ENTER_SEQUENCE),
+            _ => None,
+        };
+        if let Some(replacement) = replacement
+            && binding_field(entry, "command") == Some("workbench.action.terminal.sendSequence")
+            && binding_field(entry, "when") == Some("terminalFocus")
+            && binding_field(entry, "args.text") == Some(TERMINAL_LEGACY_MULTILINE_SEQUENCE)
+            && let Some(args) = entry.get_mut("args")
+        {
+            args["text"] = serde_json::json!(replacement);
+            migrated += 1;
+        }
+    }
+    let targets = terminal_target_bindings(is_macos);
+    let conflicts: Vec<String> = targets
+        .iter()
+        .filter(|target| {
+            keybindings
+                .iter()
+                .filter(|existing| existing.is_object())
+                .any(|existing| terminal_bindings_conflict(existing, target))
+        })
+        .filter_map(|target| binding_field(target, "key").map(str::to_owned))
+        .collect();
+    if !conflicts.is_empty() {
+        return vec![format!(
+            "Existing terminal keybindings would conflict in {}: {}",
+            file.display(),
+            conflicts.join(", ")
+        )];
+    }
+    let mut added = 0usize;
+    for target in targets.iter().rev() {
+        if !keybindings
+            .iter()
+            .any(|existing| same_terminal_binding(existing, target))
+        {
+            keybindings.insert(0, target.clone());
+            added += 1;
+        }
+    }
+    if added == 0 && migrated == 0 {
+        return vec![format!("{label} terminal keybindings already configured.")];
+    }
+    if has_existing {
+        let stamp = backup_timestamp(now_epoch_s()).replace(':', "-");
+        let backup = PathBuf::from(format!("{}.backup.{}", file.display(), stamp));
+        if let Err(e) = std::fs::copy(&file, &backup) {
+            return vec![format!(
+                "terminal setup failed: Failed to configure {label} terminal shortcuts: {e}"
+            )];
+        }
+    }
+    let rendered = match serde_json::to_string_pretty(&keybindings) {
+        Ok(text) => text,
+        Err(e) => {
+            return vec![format!(
+                "terminal setup failed: Failed to configure {label} terminal shortcuts: {e}"
+            )];
+        }
+    };
+    if let Err(e) = atomic_write_text(&file, &format!("{rendered}\n")) {
+        return vec![format!(
+            "terminal setup failed: Failed to configure {label} terminal shortcuts: {e}"
+        )];
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if added == 1 {
+        parts.push(format!("Added {added} {label} terminal keybinding"));
+    } else if added > 1 {
+        parts.push(format!("Added {added} {label} terminal keybindings"));
+    }
+    if migrated == 1 {
+        parts.push(format!(
+            "migrated {migrated} legacy binding to CSI u encoding"
+        ));
+    } else if migrated > 1 {
+        parts.push(format!(
+            "migrated {migrated} legacy bindings to CSI u encoding"
+        ));
+    }
+    vec![
+        format!("{} in {}", parts.join(", "), file.display()),
+        "restart the IDE terminal for the new keybindings to take effect".to_owned(),
+    ]
+}
+
+/// Atomic text publish (tmp sibling + rename) for small config
+/// files; used by `/terminal-setup`.
+fn atomic_write_text(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// One TUI-owned kanban dispatcher tick (concurrency 1): claim
+/// ready tasks and run each as a real agent turn in its own
+/// `kanban-<task-id>` session on a cloned context (approvals
+/// fail closed through the DenyPrompt gate, like `run_one_turn`).
+/// Booking (complete/fail/block/requeue) is the kernel
+/// dispatcher's, applied for real. Runs on the blocking pool;
+/// the worker builds a current-thread runtime per task because
+/// `WorkerFn` is synchronous. Documented deviation: no
+/// terminal-tool/branch enforcement on worker turns yet, and no
+/// daemon-owned tick loop (this TUI tick is the only caller).
+fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
+    let db_path = ctx.profile_home.join("kanban.db");
+    let db = hermes_kanban::KanbanDb::open(&db_path)
+        .map_err(|e| format!("cannot open kanban board: {e}"))?;
+    let base = clone_context(ctx);
+    let worker = move |wctx: &hermes_kanban::WorkerContext| -> hermes_kanban::WorkerOutcome {
+        let mut task_ctx = clone_context(&base);
+        task_ctx.session_id = format!("kanban-{}", wctx.task_id);
+        let prompt = format!(
+            "Complete this kanban task.\n\nTitle: {}\n\n{}",
+            wctx.title,
+            wctx.body.as_deref().unwrap_or("")
+        );
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                return hermes_kanban::WorkerOutcome::Failed {
+                    error: format!("cannot build worker runtime: {e}"),
+                    exit_code: None,
+                };
+            }
+        };
+        match runtime.block_on(super::run_one_turn_with_usage(
+            &task_ctx,
+            &prompt,
+            &[],
+            None,
+            None,
+            None,
+        )) {
+            Ok((reply, _)) => hermes_kanban::WorkerOutcome::Done {
+                result: Some(reply),
+                summary: None,
+                observed_pr_head_sha: None,
+            },
+            Err(e) => hermes_kanban::WorkerOutcome::Failed {
+                error: e,
+                exit_code: None,
+            },
+        }
+    };
+    let dispatcher = hermes_kanban::Dispatcher {
+        max_concurrency: 1,
+        ..hermes_kanban::Dispatcher::default()
+    };
+    let result = dispatcher
+        .tick(&db, &worker, hermes_kanban::now_unix())
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Kanban dispatch tick (TUI-owned, concurrency 1): claimed {}, done {}, failed {}, blocked {}, crashed {}, rate-limited {}.",
+        result.claimed,
+        result.done,
+        result.failed,
+        result.blocked,
+        result.crashed,
+        result.rate_limited
+    ))
+}
+
+/// Max backup-zip import size in bytes (512 MiB): stored-format
+/// imports are read whole into memory before publish; larger
+/// archives are refused honestly instead of exhausting RAM.
+const BACKUP_ZIP_IMPORT_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// DOS date lower bound year (1980) for zip timestamps.
+const ZIP_DOS_MIN_YEAR: i64 = 1980;
+/// DOS date upper bound year (2107) for zip timestamps.
+const ZIP_DOS_MAX_YEAR: i64 = 2107;
+
+/// CRC-32 (IEEE) of `data`, table-driven (no new dependency).
+fn crc32_ieee(data: &[u8]) -> u32 {
+    const fn build_table() -> [u32; 256] {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 1 != 0 {
+                    0xEDB8_8320 ^ (crc >> 1)
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        table
+    }
+    static TABLE: [u32; 256] = build_table();
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc = TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// DOS `(time, date)` fields for zip headers from epoch seconds.
+fn zip_dos_datetime(epoch_secs: i64) -> (u16, u16) {
+    let secs = epoch_secs.max(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = crate::civil_from_days(days);
+    let year = year.clamp(ZIP_DOS_MIN_YEAR, ZIP_DOS_MAX_YEAR);
+    let date = (((year - ZIP_DOS_MIN_YEAR) as u16) << 9) | ((month as u16) << 5) | (day as u16);
+    let time = (((rem / 3600) as u16) << 11)
+        | ((((rem % 3600) / 60) as u16) << 5)
+        | (((rem % 60) / 2) as u16);
+    (time, date)
+}
+
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Write `entries` as a stored-format (method 0) zip archive.
+/// Hand-rolled: no zip dependency. Python's `zipfile` reads the
+/// result; sizes/offsets at or above 4 GiB are refused (no
+/// zip64 in this build) rather than truncated.
+fn write_stored_zip(
+    entries: &[(String, Vec<u8>)],
+    dos_time: u16,
+    dos_date: u16,
+) -> Result<Vec<u8>, String> {
+    const LOCAL_SIG: u32 = 0x0403_4B50;
+    const CENTRAL_SIG: u32 = 0x0201_4B50;
+    const EOCD_SIG: u32 = 0x0605_4B50;
+    const VERSION: u16 = 20;
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (name, data) in entries {
+        if name.len() > u16::MAX as usize {
+            return Err(format!("backup entry name too long for zip: {name}"));
+        }
+        if data.len() >= u32::MAX as usize {
+            return Err(format!(
+                "backup entry {name} is too large for stored zip (no zip64 in this build)"
+            ));
+        }
+        let offset = u32::try_from(out.len())
+            .map_err(|_| "backup archive exceeds 4 GiB (no zip64 in this build)".to_owned())?;
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        put_u32(&mut out, LOCAL_SIG);
+        put_u16(&mut out, VERSION);
+        put_u16(&mut out, 0); // flags
+        put_u16(&mut out, 0); // method: stored
+        put_u16(&mut out, dos_time);
+        put_u16(&mut out, dos_date);
+        put_u32(&mut out, crc);
+        put_u32(&mut out, size);
+        put_u32(&mut out, size);
+        put_u16(&mut out, name.len() as u16);
+        put_u16(&mut out, 0); // extra
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        put_u32(&mut central, CENTRAL_SIG);
+        put_u16(&mut central, VERSION); // version made by
+        put_u16(&mut central, VERSION); // version needed
+        put_u16(&mut central, 0); // flags
+        put_u16(&mut central, 0); // method
+        put_u16(&mut central, dos_time);
+        put_u16(&mut central, dos_date);
+        put_u32(&mut central, crc);
+        put_u32(&mut central, size);
+        put_u32(&mut central, size);
+        put_u16(&mut central, name.len() as u16);
+        put_u16(&mut central, 0); // extra
+        put_u16(&mut central, 0); // comment
+        put_u16(&mut central, 0); // disk
+        put_u16(&mut central, 0); // internal attrs
+        put_u32(&mut central, 0); // external attrs
+        put_u32(&mut central, offset);
+        central.extend_from_slice(name.as_bytes());
+    }
+    if entries.len() > u16::MAX as usize {
+        return Err("too many backup entries for stored zip".to_owned());
+    }
+    let cd_offset = u32::try_from(out.len())
+        .map_err(|_| "backup archive exceeds 4 GiB (no zip64 in this build)".to_owned())?;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    put_u32(&mut out, EOCD_SIG);
+    put_u16(&mut out, 0);
+    put_u16(&mut out, 0);
+    put_u16(&mut out, entries.len() as u16);
+    put_u16(&mut out, entries.len() as u16);
+    put_u32(&mut out, cd_size);
+    put_u32(&mut out, cd_offset);
+    put_u16(&mut out, 0);
+    Ok(out)
+}
+
+fn zip_u16(bytes: &[u8], at: usize) -> Result<u16, String> {
+    bytes
+        .get(at..at + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .ok_or_else(|| "truncated zip archive".to_owned())
+}
+
+fn zip_u32(bytes: &[u8], at: usize) -> Result<u32, String> {
+    bytes
+        .get(at..at + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or_else(|| "truncated zip archive".to_owned())
+}
+
+/// Validate one zip member name for restore: relative POSIX path,
+/// no anchors, no `..`, no backslashes.
+fn validate_zip_member_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains('\\')
+        || name.contains(':')
+    {
+        return Err(format!("unsafe backup entry name: {name}"));
+    }
+    if name.split('/').any(|part| part == ".." || part.is_empty()) {
+        return Err(format!("unsafe backup entry name: {name}"));
+    }
+    Ok(())
+}
+
+/// Read a stored-format zip archive. Deflated members (what
+/// upstream Python writes) are refused with an explicit notice —
+/// never silently mis-read. CRC and sizes are verified per
+/// member; names pass [`validate_zip_member_name`].
+fn read_stored_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    const CENTRAL_SIG: u32 = 0x0201_4B50;
+    const LOCAL_SIG: u32 = 0x0403_4B50;
+    const EOCD_SIG: u32 = 0x0605_4B50;
+    // Locate the End Of Central Directory record from the tail.
+    let tail_start = bytes.len().saturating_sub(65_557);
+    let mut eocd: Option<usize> = None;
+    let mut at = bytes.len();
+    while at > tail_start {
+        at -= 1;
+        if zip_u32(bytes, at) == Ok(EOCD_SIG) {
+            eocd = Some(at);
+            break;
+        }
+    }
+    let eocd = eocd.ok_or_else(|| "not a zip archive (no end-of-directory record)".to_owned())?;
+    let count = zip_u16(bytes, eocd + 10)? as usize;
+    let cd_size = zip_u32(bytes, eocd + 12)? as usize;
+    let cd_offset = zip_u32(bytes, eocd + 16)? as usize;
+    if cd_offset
+        .checked_add(cd_size)
+        .is_none_or(|end| end > bytes.len())
+    {
+        return Err("corrupt zip archive (central directory out of bounds)".to_owned());
+    }
+    let mut entries = Vec::new();
+    let mut cursor = cd_offset;
+    for _ in 0..count {
+        if zip_u32(bytes, cursor)? != CENTRAL_SIG {
+            return Err("corrupt zip archive (bad central directory entry)".to_owned());
+        }
+        let method = zip_u16(bytes, cursor + 10)?;
+        let crc = zip_u32(bytes, cursor + 16)?;
+        let comp_size = zip_u32(bytes, cursor + 20)? as usize;
+        let uncomp_size = zip_u32(bytes, cursor + 24)? as usize;
+        let name_len = zip_u16(bytes, cursor + 28)? as usize;
+        let extra_len = zip_u16(bytes, cursor + 30)? as usize;
+        let comment_len = zip_u16(bytes, cursor + 32)? as usize;
+        let local_offset = zip_u32(bytes, cursor + 42)? as usize;
+        let name_start = cursor + 46;
+        let name_bytes = bytes
+            .get(name_start..name_start + name_len)
+            .ok_or_else(|| "truncated zip archive".to_owned())?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        validate_zip_member_name(&name)?;
+        if method != 0 {
+            return Err(format!(
+                "backup entry '{name}' uses compression method {method}; only stored (uncompressed) backups can be imported in this build"
+            ));
+        }
+        if comp_size != uncomp_size {
+            return Err(format!("corrupt zip entry '{name}' (stored size mismatch)"));
+        }
+        if zip_u32(bytes, local_offset)? != LOCAL_SIG {
+            return Err(format!("corrupt zip entry '{name}' (bad local header)"));
+        }
+        let local_name_len = zip_u16(bytes, local_offset + 26)? as usize;
+        let local_extra_len = zip_u16(bytes, local_offset + 28)? as usize;
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data = bytes
+            .get(data_start..data_start + comp_size)
+            .ok_or_else(|| format!("truncated zip entry '{name}'"))?;
+        if crc32_ieee(data) != crc {
+            return Err(format!(
+                "backup entry '{name}' failed its CRC check; nothing was restored"
+            ));
+        }
+        entries.push((name, data.to_vec()));
+        cursor = name_start + name_len + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+/// Collect `(relative-posix-name, bytes)` for every regular file
+/// under a snapshot directory, sorted. Symlinks refuse the whole
+/// export (never followed silently).
+fn collect_backup_zip_entries(root: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let read =
+            std::fs::read_dir(dir).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+        for entry in read {
+            let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+            paths.push(entry.path());
+        }
+        paths.sort();
+        for path in paths {
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "backup snapshot contains a symlink ({}); refusing to package it",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                walk(root, &path, out)?;
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| format!("cannot relativize {}", path.display()))?;
+                let name = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let data = std::fs::read(&path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                out.push((name, data));
+            }
+        }
+        Ok(())
+    }
+    let mut entries = Vec::new();
+    walk(root, root, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+/// `/backup zip`: snapshot the profile (directory form first,
+/// as today), then package it as a stored-format zip. The
+/// directory snapshot remains on disk either way.
+fn backup_zip_sync(
+    ctx: &ChatContext,
+    dest_override: Option<&str>,
+) -> Result<(PathBuf, usize), String> {
+    let (snapshot_dir, _count) = backup_profile_sync(ctx)?;
+    let entries = collect_backup_zip_entries(&snapshot_dir)?;
+    let (dos_time, dos_date) = zip_dos_datetime(now_epoch_s() as i64);
+    let bytes = write_stored_zip(&entries, dos_time, dos_date)?;
+    let dest = match dest_override {
+        Some(text) if !text.trim().is_empty() => PathBuf::from(text.trim()),
+        _ => {
+            let stamp = snapshot_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| backup_timestamp(now_epoch_s()));
+            ctx.profile_home
+                .join("backups")
+                .join(format!("{stamp}.zip"))
+        }
+    };
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let tmp = dest.with_extension("zip.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("cannot publish {}: {e}", dest.display()))?;
+    Ok((dest, entries.len()))
+}
+
+/// `/backup import`: validate a stored-format backup zip and
+/// restore it into a fresh staging directory under
+/// `<profile>/backups/restored-<ts>/`. Live profile files are
+/// NEVER overwritten by import (the holder may be open on
+/// `state.db`); the operator moves verified files into place.
+fn backup_import_sync(
+    ctx: &ChatContext,
+    zip_path: &std::path::Path,
+) -> Result<(PathBuf, usize), String> {
+    let bytes =
+        std::fs::read(zip_path).map_err(|e| format!("cannot read {}: {e}", zip_path.display()))?;
+    if bytes.len() > BACKUP_ZIP_IMPORT_MAX_BYTES {
+        return Err(format!(
+            "backup archive is {} bytes, over the {}-byte import limit; nothing was restored",
+            bytes.len(),
+            BACKUP_ZIP_IMPORT_MAX_BYTES
+        ));
+    }
+    let entries = read_stored_zip(&bytes)?;
+    // Strip one common leading directory (snapshot-folder zips).
+    let firsts: Vec<String> = entries
+        .iter()
+        .map(|(name, _)| name.split('/').next().unwrap_or("").to_owned())
+        .collect();
+    let strip_prefix: Option<String> = match firsts.first() {
+        Some(first)
+            if !first.is_empty()
+                && firsts.iter().all(|f| f == first)
+                && entries.iter().any(|(name, _)| name.contains('/')) =>
+        {
+            Some(format!("{first}/"))
+        }
+        _ => None,
+    };
+    let stripped: Vec<(String, Vec<u8>)> = entries
+        .into_iter()
+        .map(|(name, data)| {
+            let name = match &strip_prefix {
+                Some(prefix) => name
+                    .strip_prefix(prefix.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or(name),
+                None => name,
+            };
+            (name, data)
+        })
+        .filter(|(name, _)| !name.is_empty())
+        .collect();
+    let has_marker = stripped
+        .iter()
+        .any(|(name, _)| matches!(name.as_str(), "config.yaml" | ".env" | "state.db"));
+    if !has_marker {
+        return Err(
+            "not a Hermes profile backup: no config.yaml, .env or state.db entry found; nothing was restored"
+                .to_owned(),
+        );
+    }
+    for (name, _) in &stripped {
+        validate_zip_member_name(name)?;
+    }
+    let dest = ctx
+        .profile_home
+        .join("backups")
+        .join(format!("restored-{}", backup_timestamp(now_epoch_s())));
+    std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    let mut count = 0usize;
+    for (name, data) in &stripped {
+        let target = dest.join(name);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let tmp = target.with_extension("import.tmp");
+        std::fs::write(&tmp, data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &target)
+            .map_err(|e| format!("cannot publish {}: {e}", target.display()))?;
+        count += 1;
+    }
+    Ok((dest, count))
+}
+
+/// `/backup zip` background task (notice-channel report).
+async fn run_backup_zip_task(
+    tx: mpsc::Sender<String>,
+    ctx: ChatContext,
+    dest: Option<String>,
+) -> () {
+    let owned_dest = dest.clone();
+    let result =
+        tokio::task::spawn_blocking(move || backup_zip_sync(&ctx, owned_dest.as_deref())).await;
+    let line = match result {
+        Ok(Ok((path, count))) => {
+            format!(
+                "Backup zip complete: {count} file(s) written to {}",
+                path.display()
+            )
+        }
+        Ok(Err(e)) => format!(
+            "Backup zip failed: {e}. The directory snapshot from this run (if any) remains under backups/."
+        ),
+        Err(e) => format!("Backup zip failed: {e}."),
+    };
+    let _ = tx.try_send(line);
+}
+
+/// `/backup import` background task (notice-channel report).
+async fn run_backup_import_task(tx: mpsc::Sender<String>, ctx: ChatContext, path: String) -> () {
+    let result =
+        tokio::task::spawn_blocking(move || backup_import_sync(&ctx, std::path::Path::new(&path)))
+            .await;
+    let line = match result {
+        Ok(Ok((dir, count))) => format!(
+            "Backup import complete: {count} file(s) restored to {} (staging only — live profile files were not overwritten; move files into place manually).",
+            dir.display()
+        ),
+        Ok(Err(e)) => format!("Backup import failed: {e}"),
+        Err(e) => format!("Backup import failed: {e}."),
+    };
+    let _ = tx.try_send(line);
 }
 
 /// Synchronous `/backup` snapshot (runs on the blocking pool):
@@ -15767,6 +18366,25 @@ async fn run_loop<W: Write>(
                     _ => None,
                 };
                 let driver_ok = matches!(maybe_turn, Some(Ok(_)));
+                // `/cron run` settle inputs, captured before the
+                // match consumes the result: a steered/force-sent or
+                // interrupted cron turn settles as cancelled-failed;
+                // a plain Ok settles delivered; a plain Err settles
+                // failed with the turn's error text.
+                let cron_settle: Option<(bool, Option<String>)> =
+                    if app.pending_cron_run.is_some() {
+                        if suppressed || interrupted_now {
+                            Some((false, Some("cancelled".to_owned())))
+                        } else {
+                            match &maybe_turn {
+                                Some(Ok(_)) => Some((true, None)),
+                                Some(Err(error)) => Some((false, Some(error.clone()))),
+                                None => None,
+                            }
+                        }
+                    } else {
+                        None
+                    };
                 match maybe_turn {
                     Some(Ok((reply, used))) => {
                         if pending_steer.is_some() || force_pending.is_some() {
@@ -15803,6 +18421,25 @@ async fn run_loop<W: Write>(
                     // The sender half is held for the whole loop, so
                     // a closed channel means the loop cannot go on.
                     None => break 'outer,
+                }
+                // `/cron run` settle: record the manual claim's
+                // outcome now that its turn's result has landed.
+                if let (Some(pending), Some((delivered, settle_error))) =
+                    (app.pending_cron_run.take(), cron_settle.as_ref())
+                {
+                    let short: String = pending.job_id.chars().take(8).collect();
+                    if let Err(e) = super::finish_cron_run(
+                        &ctx.profile_home,
+                        &pending.job_id,
+                        &pending.token,
+                        &pending.attempt_id,
+                        *delivered,
+                        settle_error.as_deref(),
+                    ) {
+                        app.push_system(&[format!(
+                            "Cannot record cron job {short} result: {e}"
+                        )]);
+                    }
                 }
                 // `--once` restore: the armed turn's result has
                 // landed (completed, failed, or cancelled).
@@ -15862,12 +18499,24 @@ async fn run_loop<W: Write>(
                             note_loop_turn(&mut app, ctx, &ctx.session_id);
                             let goals = goal_store(ctx);
                             let judge = production_goal_judge(ctx, now_epoch_s());
+                            let (gate_runner, gate_cwd, gate_refusal) =
+                                TerminalGateRunner::from_context(ctx);
+                            let probe = StoreSessionProbe::new(
+                                ctx,
+                                Arc::new(std::sync::atomic::AtomicBool::new(
+                                    app.is_busy(),
+                                )),
+                            );
                             let effect = goal_after_turn(
                                 &goals,
                                 &ctx.session_id,
                                 reply_text,
                                 now_epoch_s(),
                                 &judge,
+                                &gate_runner,
+                                gate_cwd.as_deref(),
+                                gate_refusal,
+                                &probe,
                             );
                             if !effect.lines.is_empty() {
                                 app.push_system(&effect.lines);
@@ -15910,12 +18559,16 @@ async fn run_loop<W: Write>(
                         && pending_submit.is_none()
                         && app.queue.is_empty()
                         && active_tick_claim.is_none();
+                    let probe = StoreSessionProbe::new(
+                        ctx,
+                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    );
                     if idle_clear {
                         if now - last_goal_barrier_check >= GOAL_BARRIER_CHECK_INTERVAL_S {
                             last_goal_barrier_check = now;
                             let goals = goal_store(ctx);
                             if let Some(prompt) =
-                                goal_idle_resume(&goals, &ctx.session_id, now)
+                                goal_idle_resume(&goals, &ctx.session_id, now, &probe)
                             {
                                 app.push_system(&[
                                     "▶ Goal barrier lifted — resuming.".to_owned()
@@ -15932,6 +18585,7 @@ async fn run_loop<W: Write>(
                                 &ctx.session_id,
                                 now,
                                 &mut last_loop_tick_check,
+                                &probe,
                             ) {
                                 Some(LoopFireEffect::Fire { wakeup, claim }) => {
                                     active_tick_claim = Some(claim);
@@ -17016,8 +19670,11 @@ mod tests {
             smart_judge: None,
             smart_judge_label: None,
             goal_judge: None,
+            curator_judge: None,
             compression_enabled: true,
             compression_threshold: None,
+            gate_registry: None,
+            gate_workspace: None,
             proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -18632,11 +21289,150 @@ mod tests {
         run_cmd(&mut app, &ctx, &format!("/cron delete {seeded}"));
         assert!(joined(&app).contains("Deleted job"), "{}", joined(&app));
         run_cmd(&mut app, &ctx, &format!("/cron run {seeded}"));
+        assert!(joined(&app).contains("No such job"), "{}", joined(&app));
+    }
+
+    #[test]
+    fn cron_run_claims_and_steers_then_busy_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let now = jiff::ZonedDateTime::now();
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+        let mut job = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::cron("0 9 * * *").expect("schedule"),
+            "morning report",
+        );
+        job.name = Some("morning".to_owned());
+        let seeded = store.create_job(&job, &now).expect("seed job").id;
+        drop(store);
+        let mut app = App::new("default");
+        // Idle: the run claims the job and steers its prompt as the
+        // next turn; the pending claim awaits the turn's result.
+        let outcome = run_cmd(&mut app, &ctx, &format!("/cron run {seeded} extra words"));
+        match outcome {
+            SlashOutcome::Steer(prompt) => {
+                assert!(prompt.contains("morning report"), "{prompt}");
+                assert!(prompt.contains("## Run Context"), "{prompt}");
+                assert!(prompt.contains("extra words"), "{prompt}");
+            }
+            _ => panic!("expected Steer outcome from /cron run"),
+        }
+        assert!(app.pending_cron_run.is_some(), "claim recorded for settle");
+        {
+            let store =
+                hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+            let row = store.get_job(&seeded).expect("get").expect("job");
+            assert!(row.claim_token.is_some(), "claim stamped in the store");
+            assert_eq!(store.list_attempts(&seeded).expect("attempts").len(), 1);
+        }
+        // Busy: a second run is refused with nothing claimed.
+        let mut busy_app = App::new("default");
+        busy_app.begin_turn("in flight");
+        let outcome = run_cmd(&mut busy_app, &ctx, &format!("/cron run {seeded}"));
+        assert!(matches!(outcome, SlashOutcome::Handled));
         assert!(
-            joined(&app).contains("/cron run is not wired in this build"),
+            joined(&busy_app).contains("Wait for the turn to finish first."),
+            "{}",
+            joined(&busy_app)
+        );
+        assert!(busy_app.pending_cron_run.is_none());
+        {
+            let store =
+                hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+            assert_eq!(
+                store.list_attempts(&seeded).expect("attempts").len(),
+                1,
+                "busy refusal must not claim again"
+            );
+        }
+        // Settling the recorded claim (what the runner does at turn
+        // completion) stamps the manual attempt delivered.
+        let pending = app.pending_cron_run.take().expect("pending claim");
+        crate::finish_cron_run(
+            dir.path(),
+            &pending.job_id,
+            &pending.token,
+            &pending.attempt_id,
+            true,
+            None,
+        )
+        .expect("settle");
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+        let row = store.get_job(&seeded).expect("get").expect("job");
+        assert_eq!(row.last_status.as_deref(), Some("ok"));
+        assert_eq!(row.repeat_completed, 0, "manual run never consumes budget");
+    }
+
+    #[test]
+    fn cron_edit_patches_and_refuses_usage_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let now = jiff::ZonedDateTime::now();
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+        let mut job = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::cron("0 9 * * *").expect("schedule"),
+            "morning report",
+        );
+        job.skills = vec!["demo".to_owned()];
+        let seeded = store.create_job(&job, &now).expect("seed job").id;
+        drop(store);
+        let mut app = App::new("default");
+        // No flags: usage line, nothing changes.
+        run_cmd(&mut app, &ctx, &format!("/cron edit {seeded}"));
+        assert!(
+            joined(&app).contains("Usage: /cron edit"),
             "{}",
             joined(&app)
         );
+        // Unknown flag: refused before any mutation.
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/cron edit {seeded} --bogus x --prompt changed"),
+        );
+        assert!(
+            joined(&app).contains("Unknown /cron edit flag '--bogus'"),
+            "{}",
+            joined(&app)
+        );
+        {
+            let store =
+                hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+            let row = store.get_job(&seeded).expect("get").expect("job");
+            assert_eq!(row.payload, "morning report");
+            assert_eq!(row.skills, vec!["demo".to_owned()]);
+        }
+        // Prompt + add-skill merge patches through the shared core.
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/cron edit {seeded} --prompt \"evening report\" --add-skill extra"),
+        );
+        assert!(joined(&app).contains("Updated job"), "{}", joined(&app));
+        {
+            let store =
+                hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+            let row = store.get_job(&seeded).expect("get").expect("job");
+            assert_eq!(row.payload, "evening report");
+            assert_eq!(row.skills, vec!["demo".to_owned(), "extra".to_owned()]);
+        }
+        // --clear-skills empties the list; missing id errors honestly.
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/cron edit {seeded} --clear-skills"),
+        );
+        assert!(joined(&app).contains("Updated job"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/cron edit deadbeefdead --prompt nope");
+        assert!(
+            joined(&app).contains("No such job deadbeefdead."),
+            "{}",
+            joined(&app)
+        );
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
+        let row = store.get_job(&seeded).expect("get").expect("job");
+        assert!(row.skills.is_empty());
+        assert_eq!(row.payload, "evening report");
     }
 
     #[test]
@@ -19014,9 +21810,9 @@ mod tests {
             "/learn [request]",
             "/init [notes]",
             "/plan [task]",
-            "/cron [list|add|pause|resume|delete] — scheduled jobs",
-            "/kanban [list|show <id>|create <title>|claim|complete|block|unblock|promote|link|reclaim <id>…] — board tasks",
-            "/backup — snapshot this profile under backups/snapshot-<timestamp>/",
+            "/cron [list|add|pause|resume|delete|run|edit] — scheduled jobs",
+            "/kanban [list|show <id>|create <title>|dispatch|claim|complete|block|unblock|promote|link|reclaim <id>…] — board tasks (dispatch = one TUI tick)",
+            "/backup [zip [dest] | import <backup.zip>] — snapshot this profile under backups/snapshot-<timestamp>/ (zip = stored-format archive; import stages a stored backup)",
             "/prompt [text] — compose a prompt in $EDITOR (alias /compose); /system — show the stored system prompt",
             "/insights [days]",
             "/bundles",
@@ -19032,7 +21828,8 @@ mod tests {
             "/suggestions [accept|dismiss <n>|catalog|clear]",
             "/blueprint [name [slot=value …]]",
             "/login, /moa, /refine, /review, /handoff — not available in this build (notice only)",
-            "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff, /terminal-setup — not available in this build (notice only)",
+            "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff — not available in this build (notice only)",
+            "/terminal-setup [auto|vscode|cursor|windsurf] — IDE terminal keybindings for multiline input",
         ] {
             assert!(text.contains(needle), "{needle} missing from help:\n{text}");
         }
@@ -20155,19 +22952,30 @@ mod tests {
             let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
             assert_eq!(cron.list_jobs().expect("jobs").len(), 1);
         }
-        // Skills-bearing blueprint refuses and creates nothing.
+        // Skills-bearing blueprint now schedules (skills persist on
+        // the job and preload at run time).
         run_cmd(&mut app, &ctx, "/blueprint important-mail interval_min=15");
         assert!(
-            joined(&app).contains("cannot load in this build yet"),
+            joined(&app).contains("Scheduled 'Important-mail monitor' (*/15 * * * *)"),
             "{}",
             joined(&app)
         );
+        {
+            let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
+            let jobs = cron.list_jobs().expect("jobs");
+            assert_eq!(jobs.len(), 2);
+            let mail = jobs
+                .iter()
+                .find(|job| job.name.as_deref() == Some("Important-mail monitor"))
+                .expect("mail job");
+            assert_eq!(mail.skills, vec!["email-inbox-triage".to_owned()]);
+        }
         // Bad slot value errors naming the slot.
         run_cmd(&mut app, &ctx, "/blueprint morning-brief time=24:00");
         assert!(joined(&app).contains("invalid time"), "{}", joined(&app));
         {
             let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
-            assert_eq!(cron.list_jobs().expect("jobs").len(), 1);
+            assert_eq!(cron.list_jobs().expect("jobs").len(), 2);
         }
         // Unknown name + alias create.
         run_cmd(&mut app, &ctx, "/blueprint zzzzzz");
@@ -20186,7 +22994,7 @@ mod tests {
         );
         {
             let cron = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
-            assert_eq!(cron.list_jobs().expect("jobs").len(), 2);
+            assert_eq!(cron.list_jobs().expect("jobs").len(), 3);
         }
     }
 
@@ -20236,10 +23044,13 @@ mod tests {
         assert!(state_text.contains("\"run_count\": 1"), "{state_text}");
         assert!(state_text.contains("\"last_report_path\""), "{state_text}");
         assert!(!state_text.contains("\"runs\""), "{state_text}");
-        // Consolidate flag appends the honest suffix; unknown flag usage.
+        // Consolidate flag with no auxiliary.curator judge configured:
+        // explicit prune-only notice (never a fake merge).
         run_cmd(&mut app, &ctx, "/curator run --consolidate");
         assert!(
-            joined(&app).contains("consolidation is not wired in this build; ran prune-only"),
+            joined(&app).contains(
+                "consolidation failed (no auxiliary.curator judge is configured); prune-only results stand. Nothing was merged."
+            ),
             "{}",
             joined(&app)
         );
@@ -20251,10 +23062,274 @@ mod tests {
         );
     }
 
+    struct FakeCuratorJudge {
+        reply: Result<String, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_llm::Transport for FakeCuratorJudge {
+        async fn complete(
+            &self,
+            _req: &hermes_llm::NormalizedRequest,
+        ) -> Result<hermes_llm::NormalizedResponse, hermes_llm::TransportError> {
+            match &self.reply {
+                Ok(text) => Ok(hermes_llm::NormalizedResponse::text(text.clone())),
+                Err(e) => Err(hermes_llm::TransportError::Provider(e.clone())),
+            }
+        }
+        async fn stream(
+            &self,
+            _req: &hermes_llm::NormalizedRequest,
+        ) -> Result<Vec<hermes_llm::NormalizedEvent>, hermes_llm::TransportError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn curator_two_skill_home(home: &std::path::Path) {
+        let skills = home.join("skills");
+        for name in ["src-a", "src-b"] {
+            std::fs::create_dir_all(skills.join(name)).expect("skill dir");
+            std::fs::write(
+                skills.join(name).join("SKILL.md"),
+                format!("---\nname: {name}\n---\n# {name}\nbody"),
+            )
+            .expect("skill body");
+        }
+        std::fs::write(
+            skills.join(".usage.json"),
+            "{\"src-a\":{\"created_by\":\"agent\",\"use_count\":1,\"last_used_at\":\"2099-01-01T00:00:00Z\",\"state\":\"active\",\"created_at\":\"2099-01-01T00:00:00Z\"},\
+             \"src-b\":{\"created_by\":\"agent\",\"use_count\":1,\"last_used_at\":\"2099-01-01T00:00:00Z\",\"state\":\"active\",\"created_at\":\"2099-01-01T00:00:00Z\"}}",
+        )
+        .expect("ledger");
+    }
+
+    #[test]
+    fn curator_run_snapshot_real_only_and_failure_aborts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        curator_two_skill_home(home);
+        let skills = home.join("skills");
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![skills.clone()];
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/curator run --dry-run");
+        assert!(
+            hermes_skills::list_snapshots(&skills).is_empty(),
+            "dry-run must not snapshot"
+        );
+        run_cmd(&mut app, &ctx, "/curator run");
+        let snaps = hermes_skills::list_snapshots(&skills);
+        assert_eq!(snaps.len(), 1, "real run writes a pre-change snapshot");
+        assert!(joined(&app).contains("snapshot:"), "{}", joined(&app));
+        // Snapshot failure aborts before transitions: make the
+        // backups root a file so snapshot creation fails.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let home2 = dir2.path();
+        curator_two_skill_home(home2);
+        let skills2 = home2.join("skills");
+        std::fs::write(skills2.join(".curator_backups"), "not a dir").expect("blocker file");
+        let mut ctx2 = test_ctx(home2);
+        ctx2.skills_roots = vec![skills2.clone()];
+        let mut app2 = App::new("default");
+        run_cmd(&mut app2, &ctx2, "/curator run");
+        let text2 = joined(&app2);
+        assert!(
+            text2.contains("snapshot failed") && text2.contains("run aborted"),
+            "{text2}"
+        );
+        assert!(skills2.join("src-a").exists(), "nothing transitioned");
+        assert!(!skills2.join(".curator_state").exists(), "no state written");
+    }
+
+    #[test]
+    fn curator_consolidation_fake_judge_applies_and_failure_prune_only() {
+        // Happy path: judge proposes one merge into a new umbrella.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        curator_two_skill_home(home);
+        let skills = home.join("skills");
+        let reply = "```yaml\nconsolidations:\n  - from: src-a\n    into: umbrella\n    reason: same topic\n    into_body: |\n      # Umbrella\n      merged body\nprunings: []\n```\n";
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![skills.clone()];
+        ctx.curator_judge = Some(Arc::new(crate::CuratorTransport::new(
+            Arc::new(FakeCuratorJudge {
+                reply: Ok(reply.to_owned()),
+            }),
+            "fake-judge".to_owned(),
+            30.0,
+        )));
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/curator run --consolidate");
+        let text = joined(&app);
+        assert!(text.contains("consolidated src-a into umbrella"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(skills.join("umbrella/SKILL.md")).expect("umbrella"),
+            "# Umbrella\nmerged body\n"
+        );
+        assert!(!skills.join("src-a").exists());
+        assert!(skills.join(".archive/src-a/SKILL.md").exists());
+        let audit = hermes_skills::list_audit(home);
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.action == "consolidate" && e.skill == "src-a" && e.actor == "curator"),
+            "{audit:?}"
+        );
+
+        // Failure path: judge errors -> prune-only notice, sources intact.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let home2 = dir2.path();
+        curator_two_skill_home(home2);
+        let skills2 = home2.join("skills");
+        let mut ctx2 = test_ctx(home2);
+        ctx2.skills_roots = vec![skills2.clone()];
+        ctx2.curator_judge = Some(Arc::new(crate::CuratorTransport::new(
+            Arc::new(FakeCuratorJudge {
+                reply: Err("provider down".to_owned()),
+            }),
+            "fake-judge".to_owned(),
+            30.0,
+        )));
+        let mut app2 = App::new("default");
+        run_cmd(&mut app2, &ctx2, "/curator run --consolidate");
+        let text2 = joined(&app2);
+        assert!(
+            text2.contains("consolidation failed (provider error: provider down); prune-only results stand. Nothing was merged."),
+            "{text2}"
+        );
+        assert!(
+            skills2.join("src-a").exists(),
+            "source untouched on judge failure"
+        );
+        assert!(!skills2.join("umbrella").exists());
+    }
+
+    #[test]
+    fn curator_restore_backup_rollback_and_lock_verbs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        curator_two_skill_home(home);
+        let skills = home.join("skills");
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![skills.clone()];
+        let mut app = App::new("default");
+        // Backup verb creates a snapshot.
+        run_cmd(&mut app, &ctx, "/curator backup");
+        let snaps = hermes_skills::list_snapshots(&skills);
+        assert_eq!(snaps.len(), 1, "{}", joined(&app));
+        let snap_id = snaps[0].id.clone();
+        // Mutate, then rollback without -y refuses, with -y restores.
+        std::fs::write(skills.join("src-a/SKILL.md"), "changed").expect("mutate");
+        run_cmd(&mut app, &ctx, &format!("/curator rollback --id {snap_id}"));
+        assert!(
+            joined(&app).contains("not run: pass -y"),
+            "{}",
+            joined(&app)
+        );
+        assert_eq!(
+            std::fs::read_to_string(skills.join("src-a/SKILL.md")).expect("still changed"),
+            "changed"
+        );
+        run_cmd(
+            &mut app,
+            &ctx,
+            &format!("/curator rollback --id {snap_id} -y"),
+        );
+        let body = std::fs::read_to_string(skills.join("src-a/SKILL.md")).expect("restored");
+        assert!(body.contains("# src-a"), "rollback restored body: {body}");
+        assert!(
+            joined(&app).contains("Restored skills from snapshot"),
+            "{}",
+            joined(&app)
+        );
+        // Restore verb on a snapshot id also works.
+        std::fs::write(skills.join("src-a/SKILL.md"), "changed2").expect("mutate2");
+        run_cmd(&mut app, &ctx, &format!("/curator restore {snap_id} -y"));
+        let body2 = std::fs::read_to_string(skills.join("src-a/SKILL.md")).expect("restored2");
+        assert!(body2.contains("# src-a"), "restore restored body: {body2}");
+        // Single-skill restore from .archive.
+        run_cmd(&mut app, &ctx, "/curator archive src-b");
+        assert!(joined(&app).contains("Archived src-b"), "{}", joined(&app));
+        assert!(skills.join(".archive/src-b/SKILL.md").exists());
+        run_cmd(&mut app, &ctx, "/curator restore src-b");
+        assert!(joined(&app).contains("Restored src-b"), "{}", joined(&app));
+        assert!(skills.join("src-b/SKILL.md").exists());
+        // Lock/unlock round-trip + unknown skill refusal.
+        run_cmd(&mut app, &ctx, "/curator lock src-a");
+        assert!(joined(&app).contains("Locked src-a"), "{}", joined(&app));
+        let ledger_text = std::fs::read_to_string(skills.join(".usage.json")).expect("ledger");
+        assert!(ledger_text.contains("\"locked\": true"), "{ledger_text}");
+        run_cmd(&mut app, &ctx, "/curator lock nope");
+        assert!(
+            joined(&app).contains("no skill named nope"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/curator unlock src-a");
+        assert!(joined(&app).contains("Unlocked src-a"), "{}", joined(&app));
+        // Audit ledger shows the user mutations.
+        let audit = hermes_skills::list_audit(home);
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.action == "restore" && e.actor == "user"),
+            "{audit:?}"
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.action == "lock" && e.skill == "src-a"),
+            "{audit:?}"
+        );
+        // Ledger verb renders entries.
+        run_cmd(&mut app, &ctx, "/curator ledger --limit 5");
+        assert!(joined(&app).contains("lock src-a"), "{}", joined(&app));
+    }
+
     // -- Goal/loop drivers, paste, editor, details (wave 7) --
 
     fn judge_json(verdict_json: &str) -> hermes_goals::ParsedJudge {
         hermes_goals::parse_judge_response(verdict_json)
+    }
+
+    /// Scripted gate runner for driver tests.
+    struct FakeGateRunner {
+        passed: bool,
+        exit_code: i64,
+        tail: String,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeGateRunner {
+        fn new(passed: bool, exit_code: i64, tail: &str) -> Self {
+            Self {
+                passed,
+                exit_code,
+                tail: tail.to_owned(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn failing() -> Self {
+            Self::new(false, 3, "boom")
+        }
+        fn passing() -> Self {
+            Self::new(true, 0, "ok")
+        }
+    }
+
+    impl hermes_goals::GateRunner for FakeGateRunner {
+        fn run_gate(
+            &self,
+            _gate: &hermes_goals::GoalGate,
+            _cwd: &std::path::Path,
+        ) -> hermes_goals::GateOutcome {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hermes_goals::GateOutcome {
+                passed: self.passed,
+                exit_code: self.exit_code,
+                output_tail: self.tail.clone(),
+            }
+        }
     }
 
     #[test]
@@ -20329,11 +23404,21 @@ mod tests {
         let sid = "test-session";
         store.create_goal(sid, "ship it", 0, 100.0).expect("goal");
         // Continue enqueues and bumps first.
-        let effect = goal_after_turn(&store, sid, "working", 110.0, &|_, _| {
-            Ok(judge_json(
-                r#"{"verdict":"continue","reason":"more to do"}"#,
-            ))
-        });
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "working",
+            110.0,
+            &|_, _| {
+                Ok(judge_json(
+                    r#"{"verdict":"continue","reason":"more to do"}"#,
+                ))
+            },
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
         assert!(
             effect
                 .enqueue
@@ -20346,9 +23431,17 @@ mod tests {
             1
         );
         // Transport failure records but never enqueues.
-        let effect = goal_after_turn(&store, sid, "working", 120.0, &|_, _| {
-            Err("wire down".to_owned())
-        });
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "working",
+            120.0,
+            &|_, _| Err("wire down".to_owned()),
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
         assert!(effect.enqueue.is_none(), "{effect:?}");
         assert!(
             effect.lines.iter().any(|l| l.contains("unreachable")),
@@ -20358,19 +23451,38 @@ mod tests {
         assert_eq!(state.consecutive_transport_failures, 1);
         assert_eq!(state.turns_used, 2);
         // Wait(seconds) parks; idle resume lifts it when due.
-        let effect = goal_after_turn(&store, sid, "waiting", 130.0, &|_, _| {
-            Ok(judge_json(
-                r#"{"verdict":"wait","wait_for_seconds":60,"reason":"rate limited"}"#,
-            ))
-        });
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "waiting",
+            130.0,
+            &|_, _| {
+                Ok(judge_json(
+                    r#"{"verdict":"wait","wait_for_seconds":60,"reason":"rate limited"}"#,
+                ))
+            },
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
         assert!(effect.enqueue.is_none(), "{effect:?}");
-        assert!(goal_idle_resume(&store, sid, 140.0).is_none());
-        let prompt = goal_idle_resume(&store, sid, 200.0).expect("resumed after 60s");
+        assert!(goal_idle_resume(&store, sid, 140.0, &hermes_goals::NeverWaitingProbe).is_none());
+        let prompt = goal_idle_resume(&store, sid, 200.0, &hermes_goals::NeverWaitingProbe)
+            .expect("resumed after 60s");
         assert!(prompt.contains("ship it"), "{prompt}");
         // Done marks terminal.
-        let effect = goal_after_turn(&store, sid, "all shipped", 210.0, &|_, _| {
-            Ok(judge_json(r#"{"verdict":"done","reason":"shipped"}"#))
-        });
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "all shipped",
+            210.0,
+            &|_, _| Ok(judge_json(r#"{"verdict":"done","reason":"shipped"}"#)),
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
         assert!(
             effect
                 .lines
@@ -20386,9 +23498,17 @@ mod tests {
         store
             .create_goal(sid, "impossible?", 0, 300.0)
             .expect("goal replaced");
-        let effect = goal_after_turn(&store, sid, "cannot do that", 310.0, &|_, _| {
-            Ok(judge_json(r#"{"verdict":"blocked","reason":"no path"}"#))
-        });
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "cannot do that",
+            310.0,
+            &|_, _| Ok(judge_json(r#"{"verdict":"blocked","reason":"no path"}"#)),
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
         assert!(
             effect.lines.iter().any(|l| l.contains("unachievable")),
             "{effect:?}"
@@ -20405,15 +23525,26 @@ mod tests {
         store
             .create_goal(sid, "one shot", 1, 400.0)
             .expect("goal replaced");
-        let effect = goal_after_turn(&store, sid, "partly", 410.0, &|_, _| {
-            Ok(judge_json(r#"{"verdict":"continue","reason":"more"}"#))
-        });
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "partly",
+            410.0,
+            &|_, _| Ok(judge_json(r#"{"verdict":"continue","reason":"more"}"#)),
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
         assert!(effect.enqueue.is_none(), "{effect:?}");
         assert!(
             effect.lines.iter().any(|l| l.contains("1/1 turns used")),
             "{effect:?}"
         );
-        // Gates fail closed: paused without calling the judge.
+        // Gates run BEFORE the judge: a failing gate enqueues
+        // the gate-failed prompt (judge never called, attempts
+        // persisted); exhaustion pauses fail-closed; a passing
+        // gate falls through to the judge.
         store
             .create_goal(sid, "gated", 20, 500.0)
             .expect("goal replaced");
@@ -20421,27 +23552,648 @@ mod tests {
             .add_gate(sid, hermes_goals::GoalGate::new("make test"))
             .expect("gate");
         let called = std::cell::Cell::new(false);
-        let effect = goal_after_turn(&store, sid, "looks done", 510.0, &|_, _| {
-            called.set(true);
-            Ok(judge_json(r#"{"verdict":"done","reason":"x"}"#))
-        });
-        assert!(!called.get(), "judge must not run past unverified gates");
+        let failing = FakeGateRunner::failing();
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "looks done",
+            510.0,
+            &|_, _| {
+                called.set(true);
+                Ok(judge_json(r#"{"verdict":"done","reason":"x"}"#))
+            },
+            &failing,
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
+        assert!(!called.get(), "judge must not run past a failing gate");
+        assert_eq!(failing.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            effect
+                .enqueue
+                .as_deref()
+                .is_some_and(|p| p.contains("quality gate failed") && p.contains("boom")),
+            "{effect:?}"
+        );
+        assert!(
+            effect
+                .lines
+                .iter()
+                .any(|l| l.contains("Quality gate failed")),
+            "{effect:?}"
+        );
+        let gated = store.get_goal(sid).expect("load").expect("goal");
+        assert_eq!(gated.status, hermes_goals::GoalStatus::Active);
+        assert_eq!(gated.gates[0].attempts, 1);
+        assert_eq!(gated.gates[0].last_exit_code, Some(3));
+        assert_eq!(gated.turns_used, 1, "gate boundary burns the turn");
+        // Exhaustion: attempts at max -> next failure pauses.
+        store
+            .update_goal(sid, |s| {
+                s.gates[0].attempts = s.gates[0].max_retries;
+                Ok(())
+            })
+            .expect("seed attempts");
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "still red",
+            520.0,
+            &|_, _| {
+                called.set(true);
+                Ok(judge_json(r#"{"verdict":"done","reason":"x"}"#))
+            },
+            &failing,
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
+        assert!(!called.get(), "judge must not run past a failing gate");
         assert!(effect.enqueue.is_none(), "{effect:?}");
-        assert_eq!(
-            store.get_goal(sid).expect("load").expect("goal").status,
-            hermes_goals::GoalStatus::Paused
+        assert!(
+            effect
+                .lines
+                .iter()
+                .any(|l| l.contains("still failing after 3 retries")),
+            "{effect:?}"
+        );
+        let gated = store.get_goal(sid).expect("load").expect("goal");
+        assert_eq!(gated.status, hermes_goals::GoalStatus::Paused);
+        assert_eq!(gated.gates[0].attempts, 4);
+        // Passing gate: judge runs and can mark done.
+        store
+            .create_goal(sid, "gated pass", 20, 530.0)
+            .expect("goal replaced");
+        store
+            .add_gate(sid, hermes_goals::GoalGate::new("make test"))
+            .expect("gate");
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "all good",
+            540.0,
+            &|_, _| {
+                called.set(true);
+                Ok(judge_json(r#"{"verdict":"done","reason":"green"}"#))
+            },
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
+        assert!(called.get(), "passing gates fall through to the judge");
+        assert!(
+            effect
+                .lines
+                .iter()
+                .any(|l| l.contains("Goal achieved: green")),
+            "{effect:?}"
         );
         // Dead-pid wait downgrades to Continue (enqueue).
         store
             .create_goal(sid, "wait pid", 20, 600.0)
             .expect("goal replaced");
         assert!(!pid_alive(999_999_999));
-        let effect = goal_after_turn(&store, sid, "waiting on pid", 610.0, &|_, _| {
-            Ok(judge_json(
-                r#"{"verdict":"wait","wait_on_pid":999999999,"reason":"ci"}"#,
-            ))
-        });
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "waiting on pid",
+            610.0,
+            &|_, _| {
+                Ok(judge_json(
+                    r#"{"verdict":"wait","wait_on_pid":999999999,"reason":"ci"}"#,
+                ))
+            },
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+        );
         assert!(effect.enqueue.is_some(), "{effect:?}");
+    }
+
+    #[test]
+    fn goal_wait_session_parks_and_lifts_via_probe() {
+        use hermes_goals::SessionProbe as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let store = goal_store(&ctx);
+        let sid = "test-session";
+        store
+            .create_goal(sid, "peer work", 20, 100.0)
+            .expect("goal");
+        // Peer session row: recent, 5 messages, still open.
+        let now = now_epoch_s();
+        ctx.store
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO sessions (id, source, started_at, message_count)                      VALUES ('peer-1', 'tui', ?1, 5)",
+                    [now],
+                )?;
+                Ok(())
+            })
+            .expect("seed peer");
+        let probe =
+            StoreSessionProbe::new(&ctx, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let effect = goal_after_turn(
+            &store,
+            sid,
+            "waiting on peer",
+            now,
+            &|_, _| {
+                Ok(judge_json(
+                    r#"{"verdict":"wait","wait_on_session":"peer-1","reason":"batch running"}"#,
+                ))
+            },
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &probe,
+        );
+        assert!(
+            effect
+                .lines
+                .iter()
+                .any(|l| l.contains("waiting on session peer-1")),
+            "{effect:?}"
+        );
+        let parked = store.get_goal(sid).expect("load").expect("goal");
+        assert_eq!(parked.waiting_on_session.as_deref(), Some("peer-1"));
+        // No growth yet: barrier lifts on the next idle check.
+        let prompt = goal_idle_resume(&store, sid, now + 1.0, &probe)
+            .expect("unchanged peer lifts immediately");
+        assert!(prompt.contains("peer work"), "{prompt}");
+        // Re-park, then peer grows: barrier holds; peer ends: lifts.
+        store
+            .wait_on_session(sid, "peer-1", "again", now + 2.0)
+            .expect("repark");
+        probe.note_parked("peer-1", 0);
+        ctx.store
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET message_count = 6 WHERE id = 'peer-1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("grow peer");
+        assert!(
+            store
+                .is_waiting(sid, now + 3.0, pid_alive, &probe, || 0)
+                .expect("waiting check"),
+            "grown peer session still waits"
+        );
+        ctx.store
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET ended_at = ?1 WHERE id = 'peer-1'",
+                    [now + 4.0],
+                )?;
+                Ok(())
+            })
+            .expect("end peer");
+        assert!(
+            goal_idle_resume(&store, sid, now + 5.0, &probe).is_some(),
+            "ended peer lifts the barrier"
+        );
+        // Unknown session id: probe reads not-waiting (never wedges).
+        assert!(!probe.session_waiting("no-such-session"));
+    }
+
+    #[test]
+    fn goal_gate_verbs_add_list_remove_clear_and_freeze() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx = test_ctx(dir.path());
+        ctx.gate_workspace = Some(dir.path().to_path_buf());
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/goal gate");
+        assert!(
+            joined(&app).contains("(no active goal)"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/goal ship it");
+        run_cmd(&mut app, &ctx, "/goal gate");
+        assert!(
+            joined(&app).contains("(no quality gates"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/goal gate add make test");
+        assert!(
+            joined(&app).contains("Gate added: $ make test (3 retries, 300s timeout)"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/goal gate");
+        assert!(
+            joined(&app).contains("- 1. $ make test"),
+            "{}",
+            joined(&app)
+        );
+        // Freeze: quoted value stays whole (comma in filename).
+        std::fs::write(dir.path().join("a,b.txt"), b"frozen").expect("write");
+        run_cmd(
+            &mut app,
+            &ctx,
+            "/goal gate add --freeze \"a,b.txt\" check frozen",
+        );
+        assert!(joined(&app).contains("Frozen: a,b.txt"), "{}", joined(&app));
+        let state = goal_store(&ctx)
+            .get_goal("test-session")
+            .expect("load")
+            .expect("goal");
+        assert_eq!(state.gates.len(), 2);
+        assert!(state.gates[1].frozen.contains_key("a,b.txt"));
+        // Bare comma list splits; missing path refuses whole add.
+        run_cmd(
+            &mut app,
+            &ctx,
+            "/goal gate add --freeze missing.txt,also-missing.txt nope",
+        );
+        assert!(
+            joined(&app).contains("/goal gate add: cannot freeze missing.txt"),
+            "{}",
+            joined(&app)
+        );
+        let state = goal_store(&ctx)
+            .get_goal("test-session")
+            .expect("load")
+            .expect("goal");
+        assert_eq!(state.gates.len(), 2, "refused freeze adds nothing");
+        // Empty freeze value errors, nothing added.
+        run_cmd(&mut app, &ctx, "/goal gate add --freeze , make test");
+        assert!(
+            joined(&app).contains("/goal gate add: --freeze needs a path"),
+            "{}",
+            joined(&app)
+        );
+        // Remove / rm / clear + usage shapes.
+        run_cmd(&mut app, &ctx, "/goal gate remove 1");
+        assert!(
+            joined(&app).contains("Gate removed: $ make test"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/goal gate remove 99");
+        assert!(
+            joined(&app).contains("/goal gate remove:"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/goal gate bogus");
+        assert!(
+            joined(&app).contains("Usage: /goal gate [list | add"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/goal gate clear extra");
+        assert!(
+            joined(&app).contains("Usage: /goal gate [list | add"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/goal gate clear");
+        assert!(joined(&app).contains("Cleared 1 gate."), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/goal gate");
+        assert!(
+            joined(&app).contains("(no quality gates"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_gate_runner_maps_envelopes() {
+        use hermes_goals::GateRunner as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let registry = Arc::new(hermes_tools::HermesToolRegistry::with_base_dir(
+            root.clone(),
+        ));
+        registry.register_terminal().expect("terminal");
+        let runner = TerminalGateRunner {
+            registry: Some(registry),
+        };
+        let run = |command: &str, timeout: i64, runner: &TerminalGateRunner| {
+            let gate = hermes_goals::GoalGate {
+                timeout_seconds: timeout,
+                ..hermes_goals::GoalGate::new(command)
+            };
+            runner.run_gate(&gate, &root)
+        };
+        let failed = run("exit 3", 30, &runner);
+        assert!(!failed.passed && failed.exit_code == 3, "{failed:?}");
+        let passed = run("printf hi", 30, &runner);
+        assert!(
+            passed.passed && passed.output_tail.contains("hi"),
+            "{passed:?}"
+        );
+        let timed = run("sleep 3", 1, &runner);
+        assert!(
+            !timed.passed
+                && timed.exit_code == -1
+                && timed.output_tail.contains("[gate timed out after 1s]"),
+            "{timed:?}"
+        );
+        // >600s timeout refused by terminal layer: fail-closed.
+        let capped = run("true", 700, &runner);
+        assert!(
+            !capped.passed
+                && capped.exit_code == -1
+                && capped.output_tail.contains("[gate could not run:"),
+            "{capped:?}"
+        );
+        // No registry: could-not-run, never pass.
+        let bare = TerminalGateRunner { registry: None };
+        let outcome = run("true", 30, &bare);
+        assert!(
+            !outcome.passed
+                && outcome.exit_code == -1
+                && outcome.output_tail.contains("terminal tool unavailable"),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn kanban_dispatch_tick_claims_and_settles_failed_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        // Missing board: honest line, nothing spawned.
+        run_cmd(&mut app, &ctx, "/kanban dispatch");
+        assert!(
+            joined(&app).contains("No kanban board in this profile"),
+            "{}",
+            joined(&app)
+        );
+        // Seed one ready task; the worker turn cannot reach a
+        // provider in tests (no key), so the tick settles it
+        // failed through the kernel booking path.
+        let db = hermes_kanban::KanbanDb::open(&dir.path().join("kanban.db")).expect("board");
+        let task = db
+            .create_task(
+                &hermes_kanban::CreateTask {
+                    title: "write the thing".to_owned(),
+                    ..Default::default()
+                },
+                hermes_kanban::now_unix(),
+            )
+            .expect("seed task");
+        drop(db);
+        let line = kanban_dispatch_tick(&ctx).expect("tick runs");
+        assert!(line.contains("claimed 1"), "{line}");
+        assert!(line.contains("failed 1"), "{line}");
+        let db = hermes_kanban::KanbanDb::open(&dir.path().join("kanban.db")).expect("reopen");
+        let after = db.get_task(&task.id).expect("load").expect("task");
+        assert_ne!(
+            after.status,
+            hermes_kanban::TaskStatus::Running,
+            "settled task must not stay running"
+        );
+    }
+
+    #[test]
+    fn backup_zip_roundtrip_crc_traversal_and_deflated_refused() {
+        // CRC known vector: crc32("123456789") = 0xCBF43926.
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        let entries = vec![
+            ("config.yaml".to_owned(), b"name: x\n".to_vec()),
+            ("skills/demo/SKILL.md".to_owned(), b"# demo\n".to_vec()),
+            ("empty".to_owned(), Vec::new()),
+        ];
+        let (time, date) = zip_dos_datetime(0);
+        let bytes = write_stored_zip(&entries, time, date).expect("zip");
+        let back = read_stored_zip(&bytes).expect("unzip");
+        assert_eq!(back, entries);
+        // Corrupted payload fails CRC; nothing is returned.
+        let mut corrupt = bytes.clone();
+        let at = corrupt.windows(4).position(|w| w == b"name").expect("name");
+        corrupt[at] ^= 0xFF;
+        assert!(read_stored_zip(&corrupt).is_err(), "crc corruption refused");
+        // Traversal member refused at validation.
+        assert!(validate_zip_member_name("../evil").is_err());
+        assert!(validate_zip_member_name("/abs/path").is_err());
+        assert!(validate_zip_member_name("a\\b").is_err());
+        assert!(validate_zip_member_name("ok/path.txt").is_ok());
+        // Deflated member (crafted method 8) refused explicitly.
+        let mut deflated =
+            write_stored_zip(&[("config.yaml".to_owned(), b"x".to_vec())], time, date)
+                .expect("zip");
+        // Patch method fields: local header +10, central method.
+        deflated[8] = 8;
+        deflated[9] = 0;
+        let central_at = deflated
+            .windows(4)
+            .position(|w| w == [0x50, 0x4B, 0x01, 0x02])
+            .expect("central");
+        deflated[central_at + 10] = 8;
+        let err = read_stored_zip(&deflated).expect_err("deflated refused");
+        assert!(err.contains("compression method 8"), "{err}");
+        // DOS clamp: epoch 0 -> 1980-01-01.
+        let (time0, date0) = zip_dos_datetime(0);
+        assert_eq!(date0 & 0x1F, 1);
+        assert_eq!((date0 >> 9) + 1980, 1980);
+        assert_eq!(time0, 0);
+    }
+
+    #[test]
+    fn backup_zip_export_then_import_stages_without_overwrite() {
+        let src_dir = tempfile::tempdir().expect("tempdir");
+        let src = test_ctx(src_dir.path());
+        std::fs::write(src_dir.path().join("config.yaml"), "model: x\n").expect("config");
+        let (zip_path, count) = backup_zip_sync(&src, None).expect("export zip");
+        assert!(count >= 1, "entries: {count}");
+        assert!(zip_path.is_file());
+        // Import into a DIFFERENT profile: staging only, live
+        // files untouched, marker satisfied by config.yaml.
+        let dst_dir = tempfile::tempdir().expect("tempdir");
+        let dst = test_ctx(dst_dir.path());
+        std::fs::write(dst_dir.path().join("config.yaml"), "keep me\n").expect("live config");
+        let (staging, imported) = backup_import_sync(&dst, &zip_path).expect("import");
+        assert!(imported >= 1);
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.path().join("config.yaml")).expect("live config"),
+            "keep me\n",
+            "import must not overwrite live profile files"
+        );
+        assert!(staging.join("config.yaml").is_file(), "staged copy exists");
+        // Marker-less archive refused, nothing staged.
+        let (bad_time, bad_date) = zip_dos_datetime(now_epoch_s() as i64);
+        let bad_bytes = write_stored_zip(
+            &[("readme.txt".to_owned(), b"hi".to_vec())],
+            bad_time,
+            bad_date,
+        )
+        .expect("zip");
+        let bad_path = dst_dir.path().join("bad.zip");
+        std::fs::write(&bad_path, bad_bytes).expect("write bad zip");
+        let err = backup_import_sync(&dst, &bad_path).expect_err("marker required");
+        assert!(err.contains("not a Hermes profile backup"), "{err}");
+    }
+
+    #[test]
+    fn terminal_setup_writes_migrates_and_refuses_conflicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let no_env = |_key: &str| -> Option<String> { None };
+        // Usage + detection failures are exact upstream lines.
+        assert_eq!(
+            terminal_setup_lines("bogus", &no_env, home, false, false),
+            vec!["usage: /terminal-setup [auto|vscode|cursor|windsurf]".to_owned()]
+        );
+        assert_eq!(
+            terminal_setup_lines("auto", &no_env, home, false, false),
+            vec![
+                "No supported IDE terminal detected. Supported: VS Code, Cursor, Windsurf."
+                    .to_owned()
+            ]
+        );
+        // Remote shell refusal.
+        let ssh_env =
+            |key: &str| -> Option<String> { (key == "SSH_CONNECTION").then(|| "x".to_owned()) };
+        assert!(
+            terminal_setup_lines("vscode", &ssh_env, home, false, false)[0]
+                .contains("must be run on the local machine")
+        );
+        // Fresh write: 5 bindings under .config/Code/User.
+        let lines = terminal_setup_lines("vscode", &no_env, home, false, false);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("Added 5 VS Code terminal keybindings"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("restart the IDE terminal"), "{lines:?}");
+        let file = home.join(".config/Code/User/keybindings.json");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).expect("read back"))
+                .expect("valid json");
+        assert_eq!(written.as_array().expect("array").len(), 5);
+        // Idempotent second run.
+        assert_eq!(
+            terminal_setup_lines("vscode", &no_env, home, false, false),
+            vec!["VS Code terminal keybindings already configured.".to_owned()]
+        );
+        // Conflict: same chord, overlapping when, different text.
+        let cdir = tempfile::tempdir().expect("tempdir");
+        let chome = cdir.path();
+        let cfile = chome.join(".config/Cursor/User/keybindings.json");
+        std::fs::create_dir_all(cfile.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &cfile,
+            "[{\"key\": \"cmd+z\", \"command\": \"undo\", \"when\": \"terminalFocus\"}]",
+        )
+        .expect("seed conflict");
+        let lines = terminal_setup_lines("cursor", &no_env, chome, false, false);
+        assert!(
+            lines[0].contains("would conflict") && lines[0].contains("cmd+z"),
+            "{lines:?}"
+        );
+        // JSONC comments + trailing commas parse; legacy migrates.
+        let jdir = tempfile::tempdir().expect("tempdir");
+        let jhome = jdir.path();
+        let jfile = jhome.join(".config/Windsurf/User/keybindings.json");
+        std::fs::create_dir_all(jfile.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &jfile,
+            "// mine\n[{\"key\": \"shift+enter\", \"command\": \"workbench.action.terminal.sendSequence\", \"when\": \"terminalFocus\", \"args\": {\"text\": \"\\\\\\r\\n\"},},]\n",
+        )
+        .expect("seed jsonc");
+        let lines = terminal_setup_lines("windsurf", &no_env, jhome, false, false);
+        assert!(lines[0].contains("migrated 1 legacy binding"), "{lines:?}");
+        let migrated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&jfile).expect("read")).expect("valid");
+        let has_csi = migrated.as_array().expect("array").iter().any(|b| {
+            b.get("args")
+                .and_then(|a| a.get("text"))
+                .and_then(|v| v.as_str())
+                == Some(TERMINAL_SHIFT_ENTER_SEQUENCE)
+        });
+        assert!(has_csi, "legacy binding rewritten to CSI u");
+    }
+
+    #[test]
+    fn expensive_model_switch_holds_for_confirm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        let mut session_override = None;
+        let mut model_override = None;
+        // Confusion id fires the guard: switch held, overlay up,
+        // current model unchanged.
+        handle_tui_command(
+            &mut app,
+            &ctx,
+            "/model openai/gpt-5.5-pro",
+            &mut session_override,
+            &mut model_override,
+        );
+        assert!(app.pending_confirm_model.is_some(), "switch held");
+        assert_eq!(
+            app.overlay.as_ref().map(|o| o.kind),
+            Some(OverlayKind::Confirm)
+        );
+        assert!(model_override.is_none(), "nothing applied before confirm");
+        let text = joined(&app);
+        assert!(text.contains("EXPENSIVE MODEL WARNING"), "{text}");
+        assert!(
+            text.contains("did you mean to select openai/gpt-5.5?"),
+            "{text}"
+        );
+        // Cancel keeps the current model.
+        let (tx, _rx) = mpsc::channel::<String>(4);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &tx,
+            OverlayKind::Confirm,
+            "cancel".to_owned(),
+        );
+        assert!(app.pending_confirm_model.is_none());
+        assert!(model_override.is_none());
+        assert!(
+            joined(&app).contains("Model switch cancelled"),
+            "{}",
+            joined(&app)
+        );
+        // Re-arm and confirm applies the switch.
+        handle_tui_command(
+            &mut app,
+            &ctx,
+            "/model openai/gpt-5.5-pro",
+            &mut session_override,
+            &mut model_override,
+        );
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &tx,
+            OverlayKind::Confirm,
+            "confirm".to_owned(),
+        );
+        assert_eq!(model_override.as_deref(), Some("openai/gpt-5.5-pro"));
+        assert!(
+            joined(&app).contains("Model switched to openai/gpt-5.5-pro"),
+            "{}",
+            joined(&app)
+        );
+        // Cheap model switches immediately, no overlay.
+        let mut app2 = App::new("default");
+        let mut model_override2 = None;
+        handle_tui_command(
+            &mut app2,
+            &ctx,
+            "/model gpt-4o-mini",
+            &mut session_override,
+            &mut model_override2,
+        );
+        assert!(app2.pending_confirm_model.is_none());
+        assert_eq!(model_override2.as_deref(), Some("gpt-4o-mini"));
     }
 
     #[test]
@@ -20467,9 +24219,26 @@ mod tests {
             panic!("non-until loops never call the judge")
         };
         // Throttle: a fresh last_check defers even when due.
-        assert!(loop_idle_fire(&loops, &goals, sid, 2000.0, &mut 2000.0f64).is_none());
-        let fire =
-            loop_idle_fire(&loops, &goals, sid, 2000.0, &mut last_check).expect("due tick fires");
+        assert!(
+            loop_idle_fire(
+                &loops,
+                &goals,
+                sid,
+                2000.0,
+                &mut 2000.0f64,
+                &hermes_goals::NeverWaitingProbe
+            )
+            .is_none()
+        );
+        let fire = loop_idle_fire(
+            &loops,
+            &goals,
+            sid,
+            2000.0,
+            &mut last_check,
+            &hermes_goals::NeverWaitingProbe,
+        )
+        .expect("due tick fires");
         let LoopFireEffect::Fire { wakeup, claim } = fire else {
             panic!("plain wakeup expected");
         };
@@ -20496,8 +24265,15 @@ mod tests {
             .expect("load")
             .expect("loop")
             .next_due_at;
-        let fire2 =
-            loop_idle_fire(&loops, &goals, sid, t2, &mut last_check).expect("fires again when due");
+        let fire2 = loop_idle_fire(
+            &loops,
+            &goals,
+            sid,
+            t2,
+            &mut last_check,
+            &hermes_goals::NeverWaitingProbe,
+        )
+        .expect("fires again when due");
         let LoopFireEffect::Fire { claim: claim2, .. } = fire2 else {
             panic!("plain wakeup expected");
         };
@@ -20517,8 +24293,15 @@ mod tests {
         assert!(!state.awaiting_response);
         assert!(state.next_due_at >= t2 + 70.0, "{}", state.next_due_at);
         // Interrupted wakeup pauses instead of completing.
-        let fire3 = loop_idle_fire(&loops, &goals, sid, t2 + 70.0, &mut last_check)
-            .expect("fires a third time");
+        let fire3 = loop_idle_fire(
+            &loops,
+            &goals,
+            sid,
+            t2 + 70.0,
+            &mut last_check,
+            &hermes_goals::NeverWaitingProbe,
+        )
+        .expect("fires a third time");
         let LoopFireEffect::Fire { claim: claim3, .. } = fire3 else {
             panic!("plain wakeup expected");
         };
@@ -20552,11 +24335,31 @@ mod tests {
         goals
             .create_goal(sid, "blocking goal", 20, t2 + 80.0)
             .expect("goal");
-        assert!(loop_idle_fire(&loops, &goals, sid, t2 + 130.0, &mut last_check).is_none());
+        assert!(
+            loop_idle_fire(
+                &loops,
+                &goals,
+                sid,
+                t2 + 130.0,
+                &mut last_check,
+                &hermes_goals::NeverWaitingProbe
+            )
+            .is_none()
+        );
         goals
             .wait_for_seconds(sid, 3600, "parked", t2 + 100.0, 0)
             .expect("park goal");
-        assert!(loop_idle_fire(&loops, &goals, sid, t2 + 135.0, &mut last_check).is_some());
+        assert!(
+            loop_idle_fire(
+                &loops,
+                &goals,
+                sid,
+                t2 + 135.0,
+                &mut last_check,
+                &hermes_goals::NeverWaitingProbe
+            )
+            .is_some()
+        );
         // --until judge failures pause at the streak budget.
         goals.clear_goal(sid).expect("clear goal");
         let until_def = hermes_goals::LoopDefinition {
@@ -20576,8 +24379,15 @@ mod tests {
         };
         let mut now = t2 + 1100.0f64;
         for round in 0..5 {
-            let fired = loop_idle_fire(&loops, &goals, sid, now, &mut last_check)
-                .unwrap_or_else(|| panic!("round {round} should fire"));
+            let fired = loop_idle_fire(
+                &loops,
+                &goals,
+                sid,
+                now,
+                &mut last_check,
+                &hermes_goals::NeverWaitingProbe,
+            )
+            .unwrap_or_else(|| panic!("round {round} should fire"));
             let LoopFireEffect::Fire { claim, .. } = fired else {
                 panic!("plain wakeup expected");
             };

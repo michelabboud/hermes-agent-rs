@@ -546,6 +546,15 @@ fn create_goal_validation() {
 // Wait barrier (injected probes; Python is_waiting semantics).
 // ---------------------------------------------------------------------
 
+struct FnProbe<F: Fn(&str) -> bool>(F);
+
+impl<F: Fn(&str) -> bool + Send + Sync> hermes_goals::SessionProbe for FnProbe<F> {
+    fn session_waiting(&self, session_id: &str) -> bool {
+        (self.0)(session_id)
+    }
+    fn note_parked(&self, _session_id: &str, _message_count: u64) {}
+}
+
 #[test]
 fn wait_barrier_pid_session_time_and_expiry() {
     let goals = GoalStore::new(InMemoryStateMetaStore::new());
@@ -557,13 +566,25 @@ fn wait_barrier_pid_session_time_and_expiry() {
         .unwrap();
     assert!(
         goals
-            .is_waiting("s1", 110.0, |_| true, |_| false, || 0)
+            .is_waiting(
+                "s1",
+                110.0,
+                |_| true,
+                &hermes_goals::NeverWaitingProbe,
+                || 0
+            )
             .unwrap()
     );
     // After 1800s a pid barrier expires even if the pid is "alive".
     assert!(
         !goals
-            .is_waiting("s1", 100.0 + 1801.0, |_| true, |_| false, || 0)
+            .is_waiting(
+                "s1",
+                100.0 + 1801.0,
+                |_| true,
+                &hermes_goals::NeverWaitingProbe,
+                || 0
+            )
             .unwrap()
     );
     let state = goals.get_goal("s1").unwrap().unwrap();
@@ -579,12 +600,18 @@ fn wait_barrier_pid_session_time_and_expiry() {
         .unwrap();
     assert!(
         goals
-            .is_waiting("s1", 310.0, |_| false, |s| s == "proc-1", || 0)
+            .is_waiting("s1", 310.0, |_| false, &FnProbe(|s| s == "proc-1"), || 0)
             .unwrap()
     );
     assert!(
         !goals
-            .is_waiting("s1", 320.0, |_| false, |_| false, || 0)
+            .is_waiting(
+                "s1",
+                320.0,
+                |_| false,
+                &hermes_goals::NeverWaitingProbe,
+                || 0
+            )
             .unwrap()
     );
 
@@ -595,19 +622,37 @@ fn wait_barrier_pid_session_time_and_expiry() {
         .unwrap();
     assert!(
         goals
-            .is_waiting("s1", 2000.0, |_| false, |_| false, || 2)
+            .is_waiting(
+                "s1",
+                2000.0,
+                |_| false,
+                &hermes_goals::NeverWaitingProbe,
+                || 2
+            )
             .unwrap()
     );
     // 1900s elapsed (>1800) but timed barrier still holds.
     assert!(
         goals
-            .is_waiting("s1", 2900.0, |_| false, |_| false, || 2)
+            .is_waiting(
+                "s1",
+                2900.0,
+                |_| false,
+                &hermes_goals::NeverWaitingProbe,
+                || 2
+            )
             .unwrap()
     );
     // Delegation returned: lifts early.
     assert!(
         !goals
-            .is_waiting("s1", 3000.0, |_| false, |_| false, || 1)
+            .is_waiting(
+                "s1",
+                3000.0,
+                |_| false,
+                &hermes_goals::NeverWaitingProbe,
+                || 1
+            )
             .unwrap()
     );
     let state = goals.get_goal("s1").unwrap().unwrap();

@@ -38,6 +38,19 @@ pub struct NormalizedRequest {
     /// Service tier (`priority|ultrafast`), `None` omits the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Sampling temperature, `None` omits it on every wire (the
+    /// provider default applies). Judge callers set `Some(0.0)` for
+    /// a deterministic verdict (upstream `approval/smart.py`
+    /// `call_llm(temperature=0)`); transports that cannot carry it
+    /// (Anthropic/Codex wires) ignore it rather than error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Output-token cap for this request, `None` omits it (each
+    /// transport falls back to its config/table default). Judge
+    /// callers set a small cap (upstream `max_tokens=16` for the
+    /// approval guardian); see each transport's precedence rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
 }
 
 impl NormalizedRequest {
@@ -50,6 +63,8 @@ impl NormalizedRequest {
             stream: false,
             reasoning_effort: None,
             service_tier: None,
+            temperature: None,
+            max_tokens: None,
         }
     }
 
@@ -74,6 +89,19 @@ impl NormalizedRequest {
     /// Set service tier (`None` omits it on the wire).
     pub fn with_service_tier(mut self, tier: Option<String>) -> Self {
         self.service_tier = tier;
+        self
+    }
+
+    /// Set sampling temperature (`None` omits it on the wire).
+    pub fn with_temperature(mut self, temperature: Option<f32>) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    /// Set the per-request output-token cap (`None` omits it; each
+    /// transport then applies its own config/table default).
+    pub fn with_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens;
         self
     }
 }
@@ -251,6 +279,36 @@ mod tests {
             .with_stream(true);
         assert_eq!(req.tools.len(), 1);
         assert!(req.stream);
+    }
+
+    #[test]
+    fn temperature_and_max_tokens_omit_when_unset() {
+        let req = NormalizedRequest::new("m", vec![serde_json::json!({"role": "user"})]);
+        assert_eq!(req.temperature, None);
+        assert_eq!(req.max_tokens, None);
+        let wire = serde_json::to_value(&req).unwrap();
+        assert!(wire.get("temperature").is_none(), "{wire}");
+        assert!(wire.get("max_tokens").is_none(), "{wire}");
+        // Old payloads without the fields still deserialize.
+        let legacy: NormalizedRequest = serde_json::from_value(
+            serde_json::json!({"model": "m", "messages": [], "tools": [], "stream": false}),
+        )
+        .unwrap();
+        assert_eq!(legacy.temperature, None);
+        assert_eq!(legacy.max_tokens, None);
+    }
+
+    #[test]
+    fn temperature_and_max_tokens_round_trip_when_set() {
+        let req = NormalizedRequest::new("m", vec![])
+            .with_temperature(Some(0.0))
+            .with_max_tokens(Some(16));
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["temperature"], serde_json::json!(0.0));
+        assert_eq!(wire["max_tokens"], serde_json::json!(16));
+        let back: NormalizedRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.temperature, Some(0.0));
+        assert_eq!(back.max_tokens, Some(16));
     }
 
     #[test]

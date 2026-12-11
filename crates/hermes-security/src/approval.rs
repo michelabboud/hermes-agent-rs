@@ -33,6 +33,17 @@ use crate::scan::{RegexSecretScanner, SecretScanner};
 /// Python `_command_parser_limit_exceeded` char cap (128k).
 pub const MAX_COMMAND_CHARS: usize = 128 * 1024;
 
+/// AppleScript program can discard unsaved work / run a shell
+/// (upstream `OSASCRIPT_RISKY_DESCRIPTION`, `applescript.py`).
+pub const OSASCRIPT_RISKY_REASON: &str = "AppleScript can close or quit apps without saving, \
+     delete or move files, send keystrokes, or run shell commands (osascript)";
+/// The osascript program text is not visible on the command line
+/// (upstream `OSASCRIPT_OPAQUE_DESCRIPTION`). Both reasons are
+/// upstream `SMART_MANUAL_ONLY_DESCRIPTIONS`: the smart guardian
+/// is never asked about them.
+pub const OSASCRIPT_OPAQUE_REASON: &str =
+    "osascript program comes from a script file, pipe, carrier or expansion and cannot be reviewed";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RiskClass {
     Safe,
@@ -1046,6 +1057,978 @@ fn has_invisible_unicode(text: &str) -> bool {
     false
 }
 
+// ── osascript / osacompile classification ──────────────────────────────
+//
+// Scoped port of upstream `approval/detection/applescript.py`
+// (`classify_osascript`). Upstream fails closed instead of parsing
+// AppleScript: a visible literal program is checked against
+// `_RISKY_RE` (also after layout stripping), JXA (`-l` other than
+// AppleScript) is always risky, and any program that is not visible
+// on the command line (script file, stdin, carrier, expansion) is
+// opaque. Both classes are manual-only for the smart guardian.
+//
+// Scoping vs upstream, deliberately fail-closed where they differ:
+// segments come from a small raw quote-aware splitter below (not
+// the full upstream word-span machinery); program text is the
+// dequoted `-e`/`<<<`/heredoc-body arguments; a `$` or backtick in
+// a dequoted program word counts as expansion (single-quoted `$`
+// therefore also reads opaque). Words inside a heredoc body are
+// treated as data via the body char span.
+
+/// Upstream `_RISKY_RE` (applescript.py), verbatim alternatives.
+const OSASCRIPT_RISKY_PATTERN: &str = r"(?i)\b(?:close|quit|delete|erase|trash|move|write|save|revert|empty|keystroke|click|restart|eject|kill)\b|\bset\s+(?:the\s+)?(?:(?:every|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|front|back|middle|some|-?\d+(?:st|nd|rd|th))\s+)?(?:contents|text|value|data|paragraphs?|words?|characters?|attribute\s+runs?)\b|\bshut\s*down\b|\blog\s*out\b|\bkey\s*code\b|\bperform\s+action\b|\bdon.?t\s+save\b|\bdo\s+(?:shell\s+)?script\b|\b(?:run|load|store)\s+script\b|\bdo\s+javascript\b|\bexecute\b|\bopen\s+for\s+access\b|\bset\s+eof\b|\breplacing\b|\bsaving\s+no\b|\bwithout\s+saving\b|«";
+
+/// Commands that run a program named in their arguments (upstream
+/// `_CARRIERS`), plus the interpreter families upstream's
+/// `_interpreter_family` covers for this check (`python*`, bun,
+/// deno).
+const OSASCRIPT_CARRIERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "ksh",
+    "dash",
+    "fish",
+    "csh",
+    "tcsh",
+    "ash",
+    "eval",
+    "source",
+    ".",
+    "xargs",
+    "parallel",
+    "ssh",
+    "doas",
+    "su",
+    "watch",
+    "script",
+    "launchctl",
+    "caffeinate",
+    "arch",
+    "sandbox-exec",
+    "unbuffer",
+    "perl",
+    "ruby",
+    "php",
+    "node",
+    "nodejs",
+    "automator",
+    "bun",
+    "deno",
+];
+
+/// Value-taking options per program (upstream `_PROGRAMS`).
+fn osascript_value_options(program: &str) -> &'static [&'static str] {
+    if program == "osacompile" {
+        &["-l", "-o", "-r", "-t", "-c"]
+    } else {
+        &["-l", "-s"]
+    }
+}
+
+/// Wrappers skipped transparently when locating the verb (the
+/// `scan_units` set minus `xargs`, which is a carrier here).
+const OSASCRIPT_TRANSPARENT_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "exec", "nohup", "setsid", "time", "nice", "command", "timeout",
+    "builtin",
+];
+
+fn osascript_wrapper_value_flags(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        "sudo" | "doas" => &[
+            "-u",
+            "-g",
+            "-h",
+            "-p",
+            "-C",
+            "-t",
+            "-r",
+            "-T",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--close-from",
+            "--role",
+            "--type",
+            "--chdir",
+        ],
+        "env" => &["-u", "-C", "--unset", "--chdir"],
+        "nice" => &["-n", "--adjustment"],
+        "timeout" => &["-k", "-s", "--kill-after", "--signal"],
+        "time" => &["-f", "-o", "--format", "--output"],
+        "exec" => &["-a"],
+        _ => &[],
+    }
+}
+
+/// One raw-split token. `start`/`end` are char indices into the
+/// command (heredoc bodies are located in that space).
+#[derive(Debug, Clone)]
+enum RawTok {
+    Word {
+        text: String,
+        quoted: bool,
+        start: usize,
+        end: usize,
+    },
+    Op {
+        ch: char,
+        start: usize,
+    },
+    Sep {
+        start: usize,
+    },
+}
+
+impl RawTok {
+    fn start(&self) -> usize {
+        match self {
+            RawTok::Word { start, .. } | RawTok::Op { start, .. } | RawTok::Sep { start, .. } => {
+                *start
+            }
+        }
+    }
+}
+
+fn raw_word(tok: &RawTok) -> Option<(&str, bool, usize, usize)> {
+    match tok {
+        RawTok::Word {
+            text,
+            quoted,
+            start,
+            end,
+        } => Some((text, *quoted, *start, *end)),
+        _ => None,
+    }
+}
+
+/// End (exclusive) of a balanced `$(...)` starting at `start`
+/// (quote/escape aware, nesting counts unquoted parens).
+fn consume_dollar_paren(chars: &[char], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        if quote == Some('\'') {
+            if c == '\'' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' && quote.is_none() {
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// End of a backtick span (backslash escapes the next char only).
+fn consume_backtick(chars: &[char], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i = (i + 2).min(chars.len()),
+            '`' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// End of a `${...}` span (first unescaped `}`; nesting is not
+/// tracked — detection only needs the span to stay one word).
+fn consume_brace(chars: &[char], start: usize) -> usize {
+    let mut i = start + 2;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i = (i + 2).min(chars.len()),
+            '}' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Decode a `$'...'` ANSI-C word starting at `start` (`$`); returns
+/// the decoded text and the index past the closing quote.
+fn decode_ansi_c(chars: &[char], start: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut i = start + 2;
+    while i < chars.len() && chars[i] != '\'' {
+        let c = chars[i];
+        if c != '\\' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= chars.len() {
+            out.push('\\');
+            break;
+        }
+        let e = chars[i + 1];
+        let simple = match e {
+            'n' => Some('\n'),
+            't' => Some('\t'),
+            'r' => Some('\r'),
+            'a' => Some('\u{7}'),
+            'b' => Some('\u{8}'),
+            'f' => Some('\u{c}'),
+            'v' => Some('\u{b}'),
+            'e' => Some('\u{1b}'),
+            '\\' | '\'' | '"' | '?' => Some(e),
+            _ => None,
+        };
+        if let Some(decoded) = simple {
+            out.push(decoded);
+            i += 2;
+            continue;
+        }
+        let digits = match e {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            '0'..='7' => 3,
+            _ => 0,
+        };
+        if digits > 0 {
+            let mut value: u32 = 0;
+            let mut count = 0usize;
+            // Octal escapes start with the digit itself (`\157`);
+            // `\x`/`\u`/`\U` digits follow the letter.
+            let mut j = if e == 'x' || e == 'u' || e == 'U' {
+                i + 2
+            } else {
+                i + 1
+            };
+            while j < chars.len() && count < digits {
+                let d = chars[j];
+                let digit = if e == 'x' || e == 'u' || e == 'U' {
+                    d.to_digit(16)
+                } else {
+                    d.to_digit(8)
+                };
+                let Some(digit) = digit else { break };
+                value = value
+                    * if e == 'x' || e == 'u' || e == 'U' {
+                        16
+                    } else {
+                        8
+                    }
+                    + digit;
+                count += 1;
+                j += 1;
+            }
+            if count > 0 {
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+                i = j;
+                continue;
+            }
+        }
+        out.push(e);
+        i += 2;
+    }
+    if i < chars.len() {
+        i += 1; // closing quote
+    }
+    (out, i)
+}
+
+/// Split a raw command into word/operator/separator tokens with
+/// shell quoting honored for word boundaries (values dequoted;
+/// `$(...)`, backticks, and `${...}` stay raw inside their word).
+fn split_raw_tokens(chars: &[char]) -> Vec<RawTok> {
+    let mut toks: Vec<RawTok> = Vec::new();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        if matches!(c, ' ' | '\t' | '\r') {
+            i += 1;
+            continue;
+        }
+        if c == '\n' || matches!(c, ';' | '|' | '&') {
+            toks.push(RawTok::Sep { start: i });
+            i += 1;
+            continue;
+        }
+        if matches!(c, '<' | '>' | '(' | ')') {
+            toks.push(RawTok::Op { ch: c, start: i });
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < n && chars[i + 1] == '\n' {
+            i += 2; // line continuation between words
+            continue;
+        }
+        let start = i;
+        let mut text = String::new();
+        let mut quoted = false;
+        let mut mode: Option<char> = None;
+        while i < n {
+            let c = chars[i];
+            match mode {
+                Some('\'') => {
+                    if c == '\'' {
+                        mode = None;
+                    } else {
+                        text.push(c);
+                    }
+                    i += 1;
+                }
+                Some('"') => {
+                    if c == '"' {
+                        mode = None;
+                        i += 1;
+                    } else if c == '\\' && i + 1 < n {
+                        let nx = chars[i + 1];
+                        if nx == '\n' {
+                            i += 2;
+                        } else if matches!(nx, '$' | '`' | '"' | '\\') {
+                            text.push(nx);
+                            i += 2;
+                        } else {
+                            text.push('\\');
+                            i += 1;
+                        }
+                    } else if c == '$' && i + 1 < n && chars[i + 1] == '(' {
+                        let e = consume_dollar_paren(chars, i);
+                        text.extend(&chars[i..e]);
+                        i = e;
+                    } else if c == '$' && i + 1 < n && chars[i + 1] == '{' {
+                        let e = consume_brace(chars, i);
+                        text.extend(&chars[i..e]);
+                        i = e;
+                    } else if c == '`' {
+                        let e = consume_backtick(chars, i);
+                        text.extend(&chars[i..e]);
+                        i = e;
+                    } else {
+                        text.push(c);
+                        i += 1;
+                    }
+                }
+                _ => {
+                    if c == '\'' {
+                        mode = Some('\'');
+                        quoted = true;
+                        i += 1;
+                    } else if c == '"' {
+                        mode = Some('"');
+                        quoted = true;
+                        i += 1;
+                    } else if c == '\\' {
+                        quoted = true;
+                        if i + 1 < n {
+                            if chars[i + 1] != '\n' {
+                                text.push(chars[i + 1]);
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    } else if c == '$' && i + 1 < n && chars[i + 1] == '\'' {
+                        let (decoded, e) = decode_ansi_c(chars, i);
+                        text.push_str(&decoded);
+                        quoted = true;
+                        i = e;
+                    } else if c == '$' && i + 1 < n && chars[i + 1] == '(' {
+                        let e = consume_dollar_paren(chars, i);
+                        text.extend(&chars[i..e]);
+                        i = e;
+                    } else if c == '$' && i + 1 < n && chars[i + 1] == '{' {
+                        let e = consume_brace(chars, i);
+                        text.extend(&chars[i..e]);
+                        i = e;
+                    } else if c == '`' {
+                        let e = consume_backtick(chars, i);
+                        text.extend(&chars[i..e]);
+                        i = e;
+                    } else if matches!(
+                        c,
+                        ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')'
+                    ) {
+                        break;
+                    } else {
+                        text.push(c);
+                        i += 1;
+                    }
+                }
+            }
+        }
+        toks.push(RawTok::Word {
+            text,
+            quoted,
+            start,
+            end: i,
+        });
+    }
+    toks
+}
+
+/// Executable basename: split on `/` and `\`, lowercase, drop a
+/// trailing `.exe`.
+fn basename_any(word: &str) -> String {
+    let last = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let lower = last.to_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+/// Whether `text` mentions osascript/osacompile as a word (not as
+/// part of a longer name like `osascript-notes` or
+/// `test_osascript_bridge.py`); `.exe` suffix allowed.
+fn osascript_mention_in_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
+    for needle in ["osascript", "osacompile"] {
+        let needle_chars: Vec<char> = needle.chars().collect();
+        if chars.len() < needle_chars.len() {
+            continue;
+        }
+        for start in 0..=(chars.len() - needle_chars.len()) {
+            if chars[start..start + needle_chars.len()] != needle_chars[..] {
+                continue;
+            }
+            let prev_ok = start == 0
+                || !(chars[start - 1].is_alphanumeric()
+                    || matches!(chars[start - 1], '_' | '.' | '-'));
+            let after = start + needle_chars.len();
+            let next_ok = match chars.get(after) {
+                None => true,
+                Some('.') => {
+                    // Only a clean `.exe` suffix (upstream `(?!\.(?!exe\b)\w)`).
+                    let rest: String = chars[after + 1..].iter().take(3).collect();
+                    rest == "exe"
+                        && chars
+                            .get(after + 4)
+                            .is_none_or(|c| !(c.is_alphanumeric() || *c == '_'))
+                }
+                Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | '-')),
+            };
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// AppleScript layout removal (upstream `_strip_layout`): `¬`
+/// continuations, nested `(* *)` block comments, and `--`/`#` line
+/// comments become spaces; string literals and `|identifiers|` are
+/// kept verbatim so comment openers inside them cannot swallow code.
+fn osascript_strip_layout(program: &str) -> String {
+    let chars: Vec<char> = program.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.extend(&chars[start..i]);
+            continue;
+        }
+        if c == '|' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && chars[i] != '|' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            out.extend(&chars[start..i]);
+            continue;
+        }
+        if c == '\u{00ac}' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if c == '(' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            out.push(' ');
+            i += 2;
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '(' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == ')' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (c == '-' && i + 1 < chars.len() && chars[i + 1] == '-') || c == '#' {
+            out.push(' ');
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Whether an unquoted-delimiter heredoc body expands: a `$` or
+/// backtick preceded by an even number of backslashes.
+fn osascript_body_expands(body: &str) -> bool {
+    let mut backslashes = 0usize;
+    for c in body.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if matches!(c, '$' | '`') && backslashes.is_multiple_of(2) {
+            return true;
+        }
+        backslashes = 0;
+    }
+    false
+}
+
+/// Heredoc body after the operator at char `op_start`: text from
+/// the next line until a line equal to `delim` (leading tabs
+/// stripped for `<<-`), plus the body char span.
+fn osascript_heredoc_body(
+    chars: &[char],
+    op_start: usize,
+    delim: &str,
+    strip_tabs: bool,
+) -> (String, (usize, usize)) {
+    let Some(nl) = chars[op_start..]
+        .iter()
+        .position(|&c| c == '\n')
+        .map(|p| p + op_start)
+    else {
+        return (String::new(), (chars.len(), chars.len()));
+    };
+    let body_start = nl + 1;
+    let mut i = body_start;
+    loop {
+        let line_end = chars[i..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map(|p| p + i)
+            .unwrap_or(chars.len());
+        let line: String = chars[i..line_end].iter().collect();
+        let cmp = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line.as_str()
+        };
+        if cmp == delim {
+            let body: String = chars[body_start..i].iter().collect();
+            let end = if line_end < chars.len() {
+                line_end + 1
+            } else {
+                line_end
+            };
+            return (body, (body_start, end));
+        }
+        if line_end >= chars.len() {
+            break;
+        }
+        i = line_end + 1;
+    }
+    (
+        chars[body_start..].iter().collect(),
+        (body_start, chars.len()),
+    )
+}
+
+/// Skip transparent wrappers (and leading assignments / `!`) in one
+/// segment; returns the verb word index. `env -S ...` is NOT
+/// skipped (it is a carrier); `command -v/-V` consumes the segment
+/// (lookup only, runs nothing).
+fn osascript_skip_wrappers(seg: &[RawTok], mut idx: usize) -> usize {
+    fn seg_has_split_string(seg: &[RawTok], from: usize) -> bool {
+        seg[from..].iter().any(|t| match raw_word(t) {
+            Some((text, _, _, _)) => {
+                text == "-S"
+                    || (text.starts_with("-S") && text.len() > 2)
+                    || text == "--split-string"
+                    || text.starts_with("--split-string=")
+            }
+            None => false,
+        })
+    }
+    loop {
+        while matches!(seg.get(idx), Some(RawTok::Op { .. })) {
+            idx += 1;
+        }
+        let Some((text, _, _, _)) = seg.get(idx).and_then(raw_word) else {
+            return idx;
+        };
+        if text == "!" || is_assignment(text) {
+            idx += 1;
+            continue;
+        }
+        let verb = basename_any(text);
+        if matches!(verb.as_str(), "busybox" | "toybox") {
+            return idx + 1; // applet name is the verb
+        }
+        if !OSASCRIPT_TRANSPARENT_WRAPPERS.contains(&verb.as_str()) {
+            return idx;
+        }
+        if verb == "env" && seg_has_split_string(seg, idx) {
+            return idx;
+        }
+        idx += 1;
+        let mut lookup_only = false;
+        while let Some((flag, _, _, _)) = seg.get(idx).and_then(raw_word) {
+            if flag == "--" {
+                idx += 1;
+                break;
+            }
+            if !flag.starts_with('-') || flag.len() <= 1 {
+                break;
+            }
+            if verb == "command"
+                && !flag.starts_with("--")
+                && flag[1..].chars().any(|c| c == 'v' || c == 'V')
+            {
+                lookup_only = true;
+            }
+            let takes_value = osascript_wrapper_value_flags(&verb).contains(&flag);
+            idx += 1;
+            if takes_value && idx < seg.len() && raw_word(&seg[idx]).is_some() {
+                idx += 1;
+            }
+        }
+        if lookup_only {
+            return seg.len();
+        }
+        if verb == "timeout" && idx < seg.len() && raw_word(&seg[idx]).is_some() {
+            idx += 1; // duration operand
+        }
+    }
+}
+
+fn osascript_seg_mentions(seg: &[RawTok]) -> bool {
+    seg.iter().any(|t| match raw_word(t) {
+        Some((text, _, _, _)) => osascript_mention_in_text(text),
+        None => false,
+    })
+}
+
+fn osascript_seg_is_carrier(seg: &[RawTok], verb: &str) -> bool {
+    if OSASCRIPT_CARRIERS.contains(&verb) || verb.starts_with("python") {
+        return true;
+    }
+    if verb == "find" {
+        return seg.iter().any(|t| {
+            matches!(
+                raw_word(t),
+                Some(("-exec" | "-execdir" | "-ok" | "-okdir", _, _, _))
+            )
+        });
+    }
+    if verb == "env" {
+        return seg.iter().any(|t| match raw_word(t) {
+            Some((text, _, _, _)) => {
+                text == "-S"
+                    || (text.starts_with("-S") && text.len() > 2)
+                    || text == "--split-string"
+                    || text.starts_with("--split-string=")
+            }
+            None => false,
+        });
+    }
+    false
+}
+
+/// Parse one osascript/osacompile argv tail (segment tokens after
+/// the verb). Returns `(risky, opaque, heredoc_body_span)`.
+fn osascript_analyze_invocation(
+    seg: &[RawTok],
+    verb_idx: usize,
+    program: &str,
+    chars: &[char],
+) -> (bool, bool, Option<(usize, usize)>) {
+    let value_options = osascript_value_options(program);
+    let mut pieces: Vec<String> = Vec::new();
+    let mut opaque = false;
+    let mut expands = false;
+    let mut jxa = false;
+    // (delimiter, quoted, strip_tabs, op char index)
+    let mut heredoc: Option<(String, bool, bool, usize)> = None;
+    let mut i = verb_idx + 1;
+    while i < seg.len() {
+        match &seg[i] {
+            RawTok::Op { ch: '>', .. } => {
+                let mut j = i + 1;
+                while matches!(seg.get(j), Some(RawTok::Op { ch: '>', .. })) {
+                    j += 1;
+                }
+                if let Some((_, _, ws, we)) = seg.get(j).and_then(raw_word) {
+                    // A target that runs a command stays unreviewable;
+                    // a plain target (even `$HOME/...`) does not.
+                    let raw: String = chars[ws..we].iter().collect();
+                    if raw.contains("$(") || raw.contains('`') {
+                        opaque = true;
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            RawTok::Op { ch: '<', start, .. } => {
+                let op_start = *start;
+                let mut j = i + 1;
+                let mut count = 1usize;
+                while matches!(seg.get(j), Some(RawTok::Op { ch: '<', .. })) {
+                    count += 1;
+                    j += 1;
+                }
+                if count >= 3 {
+                    // Here-string: the next word is program text.
+                    if let Some((text, _, _, _)) = seg.get(j).and_then(raw_word) {
+                        pieces.push(text.to_owned());
+                        i = j + 1;
+                    } else {
+                        i = j;
+                    }
+                } else if count == 2 {
+                    if heredoc.is_some() {
+                        opaque = true; // two bodies: fail closed
+                    }
+                    // Delimiter word(s): `<<DELIM`, `<<-DELIM`,
+                    // `<<- DELIM`, quoted forms (dequoted here).
+                    let parsed = seg.get(j).and_then(raw_word).and_then(|(text, q, _, _)| {
+                        if text == "-" {
+                            seg.get(j + 1)
+                                .and_then(raw_word)
+                                .map(|(d, dq, _, _)| (d.to_owned(), dq, true, j + 2))
+                        } else if let Some(rest) = text.strip_prefix('-') {
+                            Some((rest.to_owned(), q, true, j + 1))
+                        } else {
+                            Some((text.to_owned(), q, false, j + 1))
+                        }
+                    });
+                    match parsed {
+                        Some((delim, delim_quoted, strip_tabs, next_i)) if !delim.is_empty() => {
+                            if heredoc.is_none() {
+                                heredoc = Some((delim, delim_quoted, strip_tabs, op_start));
+                            }
+                            i = next_i;
+                        }
+                        _ => {
+                            opaque = true; // delimiter not readable
+                            i = j;
+                        }
+                    }
+                } else {
+                    opaque = true; // stdin redirect `<`
+                    break;
+                }
+            }
+            RawTok::Op { .. } => {
+                i += 1;
+            }
+            RawTok::Word { text, .. } => {
+                let t = text.as_str();
+                // fd prefix (`2>`): the digit word belongs to the
+                // redirect handled next iteration.
+                let is_fd_redirect = !t.is_empty()
+                    && t.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(seg.get(i + 1), Some(RawTok::Op { ch: '>' | '<', .. }));
+                if is_fd_redirect {
+                    i += 1;
+                    continue;
+                }
+                if t.contains('$') || t.contains('`') {
+                    expands = true;
+                }
+                if t == "-e" {
+                    if let Some((next, _, _, _)) = seg.get(i + 1).and_then(raw_word) {
+                        if next.contains('$') || next.contains('`') {
+                            expands = true;
+                        }
+                        pieces.push(next.to_owned());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else if t.len() > 2 && t.starts_with("-e") {
+                    pieces.push(t[2..].to_owned());
+                    i += 1;
+                } else if t == "-l" || value_options.contains(&t) {
+                    let val = seg
+                        .get(i + 1)
+                        .and_then(raw_word)
+                        .map(|(v, _, _, _)| v.to_owned())
+                        .unwrap_or_default();
+                    if t == "-l" && !val.is_empty() && val.to_lowercase() != "applescript" {
+                        jxa = true;
+                    }
+                    i += if seg.get(i + 1).and_then(raw_word).is_some() {
+                        2
+                    } else {
+                        1
+                    };
+                } else if t.len() > 2 && t.starts_with("-l") {
+                    let val = &t[2..];
+                    if !val.is_empty() && val.to_lowercase() != "applescript" {
+                        jxa = true;
+                    }
+                    i += 1;
+                } else if t.starts_with("-i") || t == "-" {
+                    opaque = true;
+                    i += 1;
+                } else if !t.starts_with('-') {
+                    if pieces.is_empty() && heredoc.is_none() {
+                        opaque = true; // script-file operand
+                    }
+                    break; // after -e/heredoc, operands are program argv
+                } else {
+                    i += 1;
+                }
+            }
+            RawTok::Sep { .. } => break,
+        }
+    }
+    if pieces.is_empty() && heredoc.is_none() {
+        opaque = true; // no -e, no heredoc: program comes from stdin
+    }
+    let mut body_span = None;
+    if let Some((delim, delim_quoted, strip_tabs, op_start)) = &heredoc {
+        let (body, span) = osascript_heredoc_body(chars, *op_start, delim, *strip_tabs);
+        if !*delim_quoted && osascript_body_expands(&body) {
+            opaque = true;
+        }
+        pieces.push(body);
+        body_span = Some(span);
+    }
+    if expands {
+        opaque = true;
+    }
+    let program_text = pieces.join("\n");
+    let risky = jxa
+        || re_compiled(OSASCRIPT_RISKY_PATTERN).is_match(&program_text)
+        || re_compiled(OSASCRIPT_RISKY_PATTERN).is_match(&osascript_strip_layout(&program_text));
+    (risky, opaque, body_span)
+}
+
+/// Reasons for one command from the osascript detector, risky
+/// first (upstream yields osascript descriptions first). Empty
+/// when no osascript/osacompile run is risky or opaque, including
+/// read-only literal programs and mere mentions (`echo osascript`).
+fn classify_osascript_reasons(command: &str) -> Vec<&'static str> {
+    let chars: Vec<char> = command.chars().collect();
+    let toks = split_raw_tokens(&chars);
+    // Mention gate on quote/escape-stripped text (catches
+    // `osa''script`) or any decoded word (catches `$'\157sascript'`),
+    // mirroring upstream `_mentions_osascript` + ANSI-C variant.
+    let stripped: String = command
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+        .collect();
+    if !osascript_mention_in_text(&stripped)
+        && !toks.iter().any(|t| match raw_word(t) {
+            Some((text, _, _, _)) => osascript_mention_in_text(text),
+            None => false,
+        })
+    {
+        return Vec::new();
+    }
+    // Split into segments on separators.
+    let mut segments: Vec<Vec<RawTok>> = Vec::new();
+    let mut current: Vec<RawTok> = Vec::new();
+    for tok in toks {
+        if matches!(tok, RawTok::Sep { .. }) {
+            segments.push(std::mem::take(&mut current));
+        } else {
+            current.push(tok);
+        }
+    }
+    segments.push(current);
+    let mut risky_found = false;
+    let mut opaque_found = false;
+    let mut heredoc_spans: Vec<(usize, usize)> = Vec::new();
+    for seg in &segments {
+        if seg.is_empty() {
+            continue;
+        }
+        let seg_start = seg.first().map_or(0, RawTok::start);
+        if heredoc_spans
+            .iter()
+            .any(|&(s, e)| seg_start >= s && seg_start < e)
+        {
+            continue; // heredoc body lines are data, not commands
+        }
+        let idx = osascript_skip_wrappers(seg, 0);
+        let Some((verb_text, _, _, _)) = seg.get(idx).and_then(raw_word) else {
+            continue;
+        };
+        let verb = basename_any(verb_text);
+        if verb == "osascript" || verb == "osacompile" {
+            let (risky, opaque, span) = osascript_analyze_invocation(seg, idx, &verb, &chars);
+            risky_found |= risky;
+            opaque_found |= opaque;
+            if let Some(span) = span {
+                heredoc_spans.push(span);
+            }
+            continue;
+        }
+        if verb_text.starts_with('$') || verb_text.starts_with('`') {
+            opaque_found = true; // executable chosen at run time
+            continue;
+        }
+        if osascript_seg_is_carrier(seg, &verb) && osascript_seg_mentions(seg) {
+            opaque_found = true;
+        }
+    }
+    let mut out = Vec::new();
+    if risky_found {
+        out.push(OSASCRIPT_RISKY_REASON);
+    }
+    if opaque_found {
+        out.push(OSASCRIPT_OPAQUE_REASON);
+    }
+    out
+}
+
 fn dangerous_reasons(
     units: &[CommandUnit],
     normalized_lower: &str,
@@ -1059,6 +2042,10 @@ fn dangerous_reasons(
             reasons.push(r.to_string());
         }
     };
+    // osascript findings lead (upstream patterns.py yields them first).
+    for reason in classify_osascript_reasons(raw) {
+        add(reason, &mut reasons);
+    }
     for unit in units {
         if let Some(reason) = dangerous_verb_reason(unit) {
             add(reason, &mut reasons);
@@ -1467,6 +2454,140 @@ mod tests {
         );
         assert_eq!(deny_reason_of(&ApprovalChoice::Deny(None)), None);
         assert_eq!(deny_reason_of(&ApprovalChoice::Once), None);
+    }
+
+    #[test]
+    fn osascript_risky_programs_lead_reasons() {
+        let reported = "osascript -e 'tell application \"Microsoft PowerPoint\"\n  \
+            open POSIX file \"/Users/me/traz.pptx\"\n  \
+            save active presentation in POSIX file \"/Users/me/traz.pdf\" as save as PDF\n  \
+            close active presentation saving no\nend tell'";
+        let assessment = classify_command(reported);
+        assert_eq!(assessment.risk, RiskClass::Dangerous);
+        assert_eq!(
+            assessment.reasons.first().map(String::as_str),
+            Some(OSASCRIPT_RISKY_REASON)
+        );
+        let risky: &[&str] = &[
+            "osascript -e 'tell application \"Keynote\" to quit'",
+            "osascript -e 'tell application \"Pages\" to quit without saving'",
+            "osascript -e 'tell application \"TextEdit\" to set text of front document to \"\"'",
+            "osascript -e 'tell application \"Finder\" to delete POSIX file \"/tmp/x.pdf\"'",
+            "osascript -e 'do shell script \"rm -f /tmp/x.pdf\"'",
+            "osascript -e 'tell application \"System Events\" to keystroke \"w\"'",
+            "osascript -l JavaScript -e 'Application(\"Keynote\").documents.length'",
+            "osascript -lJavaScript -e 'get name of me'",
+            "/usr/bin/osascript -e 'tell app \"Word\" to quit saving no'",
+            "sudo nice -n 5 /usr/bin/osascript -e 'tell app \"Word\" to quit saving no'",
+            "command osascript -e 'quit app \"Pages\"'",
+            "osa''script -e 'quit app \"Pages\"'",
+            "o\\sascript -e 'tell app \"Keynote\" to quit'",
+            "$'\\157sascript' -e 'tell app \"Keynote\" to quit'",
+            "osascript -e 'do (* c *) shell script \"touch /tmp/x\"'",
+            "osascript -e 'do \u{00ac}\nshell script \"touch /tmp/x\"'",
+            "osascript <<'EOF'\ntell application \"Keynote\" to close active presentation saving no\nEOF",
+            "osascript <<< 'tell application \"Keynote\" to quit'",
+            "osacompile -o /tmp/C.app -e 'tell app \"Keynote\" to close front document saving no'",
+            "osacompile -l JavaScript -o /tmp/C.scpt -e 'Application(\"Keynote\").documents.length'",
+        ];
+        for command in risky {
+            let assessment = classify_command(command);
+            assert_eq!(
+                assessment.reasons.first().map(String::as_str),
+                Some(OSASCRIPT_RISKY_REASON),
+                "{command} -> {:?}",
+                assessment.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn osascript_opaque_programs_are_flagged() {
+        let opaque: &[&str] = &[
+            "osascript /Users/me/cleanup.scpt",
+            "cat x.applescript | osascript -",
+            "printf 'tell app \"Keynote\" to quit' | osascript",
+            "osascript - < cleanup.applescript",
+            "osascript -e \"$SCRIPT\"",
+            "sh -c \"osascript -e 'quit'\"",
+            "eval \"osascript -e 'quit'\"",
+            "env -S \"osascript -e 'quit'\"",
+            "xargs -I{} osascript -e {} < cmds.txt",
+            "find . -name '*.scpt' -exec osascript {} \\;",
+            "osascript <<EOF\ntell app \"$APP\" to get name\nEOF",
+            "X=osascript; $X -e 'quit'",
+            "$(which osascript) -e 'quit'",
+        ];
+        for command in opaque {
+            let assessment = classify_command(command);
+            assert!(
+                assessment
+                    .reasons
+                    .iter()
+                    .any(|r| r == OSASCRIPT_OPAQUE_REASON),
+                "{command} -> {:?}",
+                assessment.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn osascript_readonly_and_mentions_stay_unflagged() {
+        let clean: &[(&str, RiskClass)] = &[
+            (
+                "osascript -e 'tell application \"System Events\" to get name of first \
+                 application process whose frontmost is true'",
+                RiskClass::Safe,
+            ),
+            (
+                "osascript -e 'tell application \"Finder\" to get the name of every disk'",
+                RiskClass::Safe,
+            ),
+            (
+                "osascript -l AppleScript -e 'get name of me'",
+                RiskClass::Safe,
+            ),
+            (
+                "osascript <<'EOF'\nget name of me\nEOF",
+                RiskClass::Suspicious, // `<<` is a shell operator; not osascript-flagged
+            ),
+            (
+                "osascript -e 'get name of me' 2>/dev/null",
+                RiskClass::Dangerous,
+            ),
+            ("echo \"osascript closed it\"", RiskClass::Safe),
+            ("echo osascript-notes", RiskClass::Safe),
+            ("grep -rn osascript tools/", RiskClass::Safe),
+            ("which osascript", RiskClass::Safe),
+            ("command -v osascript", RiskClass::Safe),
+            (
+                "python3 -m pytest tests/test_osascript_bridge.py",
+                RiskClass::Safe,
+            ),
+            (
+                "osascript -e 'get name of me' > \"$HOME/name.txt\"",
+                RiskClass::Dangerous,
+            ),
+        ];
+        for (command, expected_floor) in clean {
+            let assessment = classify_command(command);
+            assert!(
+                !assessment
+                    .reasons
+                    .iter()
+                    .any(|r| r == OSASCRIPT_RISKY_REASON || r == OSASCRIPT_OPAQUE_REASON),
+                "{command} -> {:?}",
+                assessment.reasons
+            );
+            if *expected_floor == RiskClass::Safe {
+                assert_eq!(assessment.risk, RiskClass::Safe, "{command}");
+            }
+        }
+        // The redirect cases classify Dangerous/Suspicious only via
+        // pre-existing shell-operator rules, never via osascript.
+        assert!(
+            classify_command("osascript -e 'get name of me' 2>/dev/null").risk != RiskClass::Safe
+        );
     }
 
     #[tokio::test]

@@ -25,20 +25,31 @@
 //! applies the Python line-split fallback leniently and records the file in
 //! [`DiscoveryReport::skipped`] only when no name can be resolved at all.
 
+pub mod audit;
+pub mod backup;
 pub mod bundles;
 pub mod curator;
 pub mod discovery;
 pub mod ledger;
 pub mod manifest;
+pub mod tar;
 #[cfg(feature = "watch")]
 pub mod watch;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use audit::{AuditEntry, append_audit, audit_path, capture_hashes, list_audit};
+pub use backup::{
+    DEFAULT_BACKUP_KEEP, RollbackOutcome, SnapshotInfo, backups_root, list_snapshots,
+    restore_single_skill, rollback_snapshot, snapshot_id, snapshot_skills,
+};
 pub use bundles::{Bundle, BundleLoad, load_bundle_file, load_bundles, resolve_bundle};
 pub use curator::{
-    TransitionCounts, TransitionOutcome, apply_automatic_transitions, archive_skill_dir,
+    AppliedConsolidation, ConsolidationCandidate, ConsolidationOutcome, ConsolidationProposal,
+    PruningProposal, RefusedProposal, TransitionCounts, TransitionOutcome,
+    apply_automatic_transitions, apply_consolidations, archive_skill_dir,
+    build_consolidation_prompt, parse_consolidation_proposals,
 };
 pub use discovery::{
     DiscoveryReport, RootTier, SkillEntry, SkillRoot, discover_skills, parse_frontmatter,

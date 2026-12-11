@@ -11,6 +11,13 @@
 //!
 //! `local` platform jobs are save-only (Python `deliver=local`): the
 //! attempt settles `delivered` with no port call.
+//!
+//! Skills divergence (documented): jobs may carry `skills`, which
+//! manual runs (CLI/TUI/agent tool) preload into the turn prompt.
+//! This ticker is delivery-only — it sends the stored payload
+//! verbatim and never runs an agent turn — so tick-fired jobs do
+//! not consume `skills` until an agent-running scheduler host
+//! exists; manual runs are the consuming path in this build.
 
 use std::sync::Arc;
 use std::time::Duration;

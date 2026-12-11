@@ -487,6 +487,8 @@ impl Agent {
                     stream: self.config.stream,
                     reasoning_effort: self.config.reasoning_effort.clone(),
                     service_tier: self.config.service_tier.clone(),
+                    temperature: None,
+                    max_tokens: None,
                 };
                 match self.call_model(&req).await {
                     ModelOutcome::Ok {
