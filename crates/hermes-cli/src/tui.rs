@@ -12969,180 +12969,6 @@ pub(crate) fn curator_backup_config(home: &std::path::Path) -> (bool, usize) {
     (enabled, keep)
 }
 
-/// Iteration cap for one consolidation-fork turn (staging a
-/// handful of umbrellas needs a few read/write rounds; the cap
-/// bounds a fork that loops on tool errors).
-const CURATOR_FORK_MAX_ITERATIONS: usize = 25;
-
-/// Build the fork's restricted registry: `read_file` confined to
-/// the skills roots + staging dir, `write_file`/`patch` confined
-/// to the staging dir only, and no terminal (or any other tool)
-/// registered at all. Confinement is by construction: the wrapped
-/// handlers resolve every `path` argument through
-/// [`hermes_skills::ensure_path_within_roots`] and rewrite it to
-/// the resolved absolute path before delegating, so an escape
-/// attempt is an error result, never a write.
-fn curator_staging_registry(
-    staging_dir: &std::path::Path,
-    read_roots: &[std::path::PathBuf],
-) -> Result<hermes_tools::HermesToolRegistry, String> {
-    let registry = hermes_tools::HermesToolRegistry::with_base_dir(staging_dir.to_path_buf());
-    let mut roots: Vec<std::path::PathBuf> = read_roots.to_vec();
-    roots.push(staging_dir.to_path_buf());
-    registry
-        .register_with_handler(
-            hermes_tools::read_file_spec(),
-            confined_tool_handler(
-                "read_file",
-                hermes_tools::file_read_handler(staging_dir.to_path_buf()),
-                roots,
-                staging_dir.to_path_buf(),
-            ),
-        )
-        .map_err(|e| e.to_string())?;
-    let staging_only = vec![staging_dir.to_path_buf()];
-    registry
-        .register_with_handler(
-            hermes_tools::file_write_spec(),
-            confined_tool_handler(
-                "write_file",
-                hermes_tools::file_write_handler(staging_dir.to_path_buf()),
-                staging_only.clone(),
-                staging_dir.to_path_buf(),
-            ),
-        )
-        .map_err(|e| e.to_string())?;
-    registry
-        .register_with_handler(
-            hermes_tools::file_patch_spec(),
-            confined_tool_handler(
-                "patch",
-                hermes_tools::file_patch_handler(staging_dir.to_path_buf()),
-                staging_only,
-                staging_dir.to_path_buf(),
-            ),
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(registry)
-}
-
-/// Wrap a file-tool handler so its `path` argument must resolve
-/// inside `allowed_roots` (relative paths join `relative_base`).
-/// Refusals are Python-style error payloads (`{"error": ...}`),
-/// which the dispatcher envelopes as tool errors the model can
-/// react to — the write/read never reaches the inner handler.
-fn confined_tool_handler(
-    label: &'static str,
-    inner: hermes_tools::ToolHandler,
-    allowed_roots: Vec<std::path::PathBuf>,
-    relative_base: std::path::PathBuf,
-) -> hermes_tools::ToolHandler {
-    hermes_tools::handler_fn(move |mut args: serde_json::Value| {
-        let inner = inner.clone();
-        let allowed_roots = allowed_roots.clone();
-        let relative_base = relative_base.clone();
-        async move {
-            let Some(path_text) = args
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-            else {
-                return Ok(serde_json::json!({
-                    "error": format!("{label}: missing required field 'path'")
-                }));
-            };
-            match hermes_skills::ensure_path_within_roots(
-                &allowed_roots,
-                &relative_base,
-                std::path::Path::new(&path_text),
-            ) {
-                Ok(resolved) => {
-                    args["path"] = serde_json::Value::String(resolved.display().to_string());
-                    inner(args).await
-                }
-                Err(e) => Ok(serde_json::json!({"error": format!("{label}: {e}")})),
-            }
-        }
-    })
-}
-
-/// Run one consolidation-fork turn synchronously (the stage runs
-/// on the TUI thread, like the judge call it replaces): a scoped
-/// thread with its own current-thread runtime executes the agent
-/// loop over the judge's wire transport with the restricted
-/// staging registry, in a dedicated `curator-fork-<run-id>`
-/// session so fork traffic never lands in the user's transcript.
-/// The whole turn is bounded by the judge timeout; the reply text
-/// is discarded — the staged files are the deliverable, and a
-/// turn that staged nothing fails at the manifest read.
-fn curator_fork_turn_sync(
-    base_ctx: &ChatContext,
-    judge: &crate::CuratorTransport,
-    req: &hermes_skills::ConsolidationForkRequest,
-) -> Result<(), String> {
-    let mut fork_ctx = clone_context(base_ctx);
-    let run_id = req
-        .staging_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    fork_ctx.session_id = format!("curator-fork-{run_id}");
-    fork_ctx.model = judge.model.clone();
-    let registry: Arc<dyn hermes_contracts::ToolRegistry> = Arc::new(curator_staging_registry(
-        &req.staging_dir,
-        &fork_ctx.skills_roots,
-    )?);
-    let mut agent_cfg = super::chat_agent_config(&fork_ctx);
-    // The judge's configured effort wins for the fork (the
-    // auxiliary.curator block resolves model + effort + timeout
-    // together); otherwise the chat effort stands.
-    if judge.reasoning_effort.is_some() {
-        agent_cfg.reasoning_effort = judge.reasoning_effort.clone();
-    }
-    agent_cfg.max_iterations = CURATOR_FORK_MAX_ITERATIONS;
-    // Complete-only: the fork transport is the judge wire, and a
-    // streamed turn would need burst-replay handling for no gain.
-    agent_cfg.stream = false;
-    let text = format!("{}\n\n{}", req.system, req.user);
-    let timeout = judge.timeout_duration();
-    let transport = judge.transport_arc();
-    std::thread::scope(|scope| {
-        let handle = scope.spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("cannot start curator fork runtime: {e}"))?;
-            runtime.block_on(async move {
-                match tokio::time::timeout(
-                    timeout,
-                    super::run_turn_with(
-                        &fork_ctx,
-                        &text,
-                        &[],
-                        transport,
-                        registry,
-                        agent_cfg,
-                        None,
-                        None,
-                    ),
-                )
-                .await
-                {
-                    Ok(result) => result.map(|_| ()),
-                    Err(_) => Err(format!(
-                        "curator fork timed out after {:.1}s",
-                        timeout.as_secs_f64()
-                    )),
-                }
-            })
-        });
-        match handle.join() {
-            Ok(result) => result,
-            Err(_) => Err("curator fork thread panicked".to_owned()),
-        }
-    })
-}
-
 /// Consolidation stage of a curator run: when requested (flag or
 /// config), a restricted fork turn stages umbrella drafts under
 /// `.curator_staging/<run-id>/` and
@@ -13203,16 +13029,53 @@ fn curator_consolidation_stage(
             );
         }
     };
-    // Injected fake in tests; otherwise the real restricted-fork
-    // turn over the judge's wire (see `curator_fork_turn_sync`).
+    // Injected fake in tests; otherwise the shared restricted-fork
+    // turn over the judge's wire (ephemeral session: no fork
+    // transcript row lands in the profile store).
     let runner: Arc<hermes_skills::ConsolidationForkRunner> = match ctx.curator_fork_runner.clone()
     {
         Some(runner) => runner,
         None => {
-            let base_ctx = clone_context(ctx);
             let judge = judge.clone();
+            let read_roots = ctx.skills_roots.clone();
+            let profile_home = ctx.profile_home.clone();
             Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
-                curator_fork_turn_sync(&base_ctx, &judge, req)
+                // Sync adapter (the stage runs on the TUI thread):
+                // scoped thread + own runtime + judge timeout
+                // around the shared async fork turn.
+                let timeout = judge.timeout_duration();
+                std::thread::scope(|scope| {
+                    let handle = scope.spawn(|| {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| format!("cannot start curator fork runtime: {e}"))?;
+                        runtime.block_on(async {
+                            match tokio::time::timeout(
+                                timeout,
+                                hermes_agent::curator_fork::run_curator_fork_turn(
+                                    &judge,
+                                    req,
+                                    &read_roots,
+                                    hermes_agent::curator_fork::ephemeral_session_port(),
+                                    &profile_home,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(format!(
+                                    "curator fork timed out after {:.1}s",
+                                    timeout.as_secs_f64()
+                                )),
+                            }
+                        })
+                    });
+                    match handle.join() {
+                        Ok(result) => result,
+                        Err(_) => Err("curator fork thread panicked".to_owned()),
+                    }
+                })
             })
         }
     };
@@ -13272,7 +13135,7 @@ fn curator_consolidation_stage(
         lines,
         serde_json::json!({
             "requested": true,
-            "model": judge.model,
+            "model": judge.model(),
             "fork": true,
             "support_files": "SKILL.md only (support files are not merged in this build)",
             "applied": applied_json,
@@ -27651,7 +27514,7 @@ mod tests {
         ctx.skills_roots = vec![skills.to_path_buf()];
         // Judge present (the stage gate + model label); its wire is
         // unused when a fork runner is injected.
-        ctx.curator_judge = Some(Arc::new(crate::CuratorTransport::new(
+        ctx.curator_judge = Some(Arc::new(hermes_agent::curator_fork::CuratorTransport::new(
             Arc::new(FakeCuratorJudge {
                 reply: Ok(String::new()),
             }),
@@ -27786,8 +27649,11 @@ mod tests {
         let skills = home.join("skills");
         let staging =
             hermes_skills::CuratorStaging::create(&skills, 1_800_000_000).expect("staging");
-        let registry = curator_staging_registry(staging.dir(), std::slice::from_ref(&skills))
-            .expect("registry");
+        let registry = hermes_agent::curator_fork::curator_staging_registry(
+            staging.dir(),
+            std::slice::from_ref(&skills),
+        )
+        .expect("registry");
         let call = |name: &str, arguments: serde_json::Value| hermes_contracts::ToolCall {
             name: name.to_owned(),
             arguments,
@@ -27960,7 +27826,7 @@ mod tests {
         }
         let mut ctx = test_ctx(home);
         ctx.skills_roots = vec![skills.clone()];
-        ctx.curator_judge = Some(Arc::new(crate::CuratorTransport::new(
+        ctx.curator_judge = Some(Arc::new(hermes_agent::curator_fork::CuratorTransport::new(
             Arc::new(LazyForkTransport {
                 escape_path: escape_path.clone(),
                 calls: std::sync::atomic::AtomicUsize::new(0),

@@ -2130,17 +2130,20 @@ fn persist_pool_states_best_effort(
 /// Whether a turn model scopes a failure to that model only
 /// (Python `_is_model_scoped_failure`,
 /// `credential_pool_model_cooldowns.py:233`, with the signals
-/// `AttemptRecord` carries): a model-entitlement or usage-window
+/// `AttemptRecord` carries): a spent account-wide plan window
+/// (`account_window_spent`) never scopes — every model on the
+/// credential is refused; a model-entitlement or usage-window
 /// verdict always scopes; an anthropic 429 scopes unless it is a
-/// billing verdict. Account-wide plan windows cannot be told
-/// apart from per-model throttles at this layer (the record
-/// carries no window signal), so every anthropic 429 scopes —
-/// matching the generic-429 half of the Python rule.
+/// billing verdict.
 fn pool_failure_is_model_scoped(
     provider_slug: &str,
     status_code: Option<u16>,
     failure_reason: &str,
+    account_window_spent: bool,
 ) -> bool {
+    if account_window_spent {
+        return false;
+    }
     if failure_reason == "model_entitlement" || failure_reason == "usage_window" {
         return true;
     }
@@ -2183,21 +2186,25 @@ fn pool_failure_marks(
         )
 }
 
-/// Live serving state for one constructed primary pool ladder:
-/// the pure states (mutex-guarded), their `auth.json` row
-/// identities, and the state id behind each primary rung in rung
-/// order. Recording happens on SERVE (first request through the
-/// transport), never on construction — a peeked/constructed-only
-/// transport counts nothing, mirroring Python `choose` vs
-/// `commit` (`credential_pool_selection.py:466`).
+/// Live serving state for one constructed pool group (the
+/// primary credential ladder, or one fallback provider slug's
+/// rungs): the pure states (mutex-guarded), their `auth.json`
+/// row identities, and the `(ladder rung index, state id)` pairs
+/// this group owns in the constructed `PoolTransport`. Recording
+/// happens on SERVE (first request through the transport), never
+/// on construction — a peeked/constructed-only transport counts
+/// nothing, mirroring Python `choose` vs `commit`
+/// (`credential_pool_selection.py:466`).
 struct PoolServingState {
     profile_home: PathBuf,
     slug: String,
+    /// Turn model for the primary group (fallback groups key
+    /// availability/picks off each attempt's own model).
     model: String,
     strategy: PoolStrategy,
     states: std::sync::Mutex<Vec<PoolEntryState>>,
     row_identities: HashMap<String, Option<usize>>,
-    rung_state_ids: Vec<String>,
+    rung_map: Vec<(usize, String)>,
 }
 
 impl PoolServingState {
@@ -2210,21 +2217,41 @@ impl PoolServingState {
         );
     }
 
-    /// Record the starting rung's pick (count++ every strategy;
+    /// The `(ladder rung index, state id)` this group would pick
+    /// first right now: strategy order over the currently
+    /// available states for the group model, restricted to rung
+    /// representatives; the first owned rung when none is
+    /// available (the attempt then fails and marks, as before).
+    fn preferred_rung(&self) -> Option<(usize, String)> {
+        let states = self
+            .states
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let now = now_unix_secs() as f64;
+        let ordered =
+            hermes_providers::ordered_indices(&states, now, Some(&self.model), self.strategy);
+        for index in ordered {
+            let id = &states[index].id;
+            if let Some((ladder_index, _)) = self.rung_map.iter().find(|(_, rung_id)| rung_id == id)
+            {
+                return Some((*ladder_index, id.clone()));
+            }
+        }
+        self.rung_map.first().cloned()
+    }
+
+    /// Record one rung's pick by state id (count++ every strategy;
     /// round-robin renumber) and persist when the pure logic says
-    /// persistence is needed. Called at serve time, before the
-    /// request runs; the state lock is released before the file
-    /// flock is taken (see [`persist_pool_states`]).
-    fn record_starting_pick(&self) {
+    /// persistence is needed. Called at serve time; the state lock
+    /// is released before the file flock is taken (see
+    /// [`persist_pool_states`]).
+    fn record_pick_for(&self, state_id: &str) {
         let snapshot = {
             let mut states = self
                 .states
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let Some(start_id) = self.rung_state_ids.first() else {
-                return;
-            };
-            let Some(picked) = states.iter().position(|state| &state.id == start_id) else {
+            let Some(picked) = states.iter().position(|state| state.id == state_id) else {
                 return;
             };
             let now = now_unix_secs() as f64;
@@ -2282,38 +2309,44 @@ impl PoolServingState {
                     } => (*reason, *status_code, false),
                     AttemptOutcome::Success => continue,
                 };
-                if attempt.rung_index >= self.rung_state_ids.len() {
+                let Some((_, target_id)) = self
+                    .rung_map
+                    .iter()
+                    .find(|(ladder_index, _)| *ladder_index == attempt.rung_index)
+                else {
                     continue;
-                }
+                };
                 if !pool_failure_marks(reason, advanced, attempt.rung_index + 1 == total_rungs) {
                     continue;
                 }
-                let target_id = &self.rung_state_ids[attempt.rung_index];
                 let Some(target) = states.iter().position(|state| &state.id == target_id) else {
                     continue;
                 };
-                // `AttemptRecord` carries only the classifier
-                // reason + HTTP status (provider reason text and
-                // reset headers do not cross the pool boundary),
-                // so the outcome is built from exactly those —
-                // redacted by construction, nothing to scrub.
+                // The outcome is built from the attempt's derived
+                // signals (provider code/message, parsed reset,
+                // account-window flags — sanitized at the pool
+                // boundary, classifier strings only): a terminal
+                // code on 401 marks DEAD live, a reset sizes the
+                // bench, and a spent account window benches the
+                // whole credential instead of one model.
                 let outcome = FailureOutcome {
                     status_code,
-                    reason: None,
-                    message: None,
-                    reset_at: None,
-                    account_window_open: false,
+                    reason: attempt.provider_error_code.clone(),
+                    message: attempt.error_message.clone(),
+                    reset_at: attempt.reset_at_unix,
+                    account_window_open: attempt.account_window_open,
                     failure_reason: Some(reason.as_str().to_owned()),
                 };
                 if pool_failure_is_model_scoped(
                     &self.slug,
                     status_code,
                     outcome.failure_reason.as_deref().unwrap_or(""),
+                    attempt.account_window_spent,
                 ) {
                     hermes_providers::mark_model_cooldown(
                         &mut states,
                         target,
-                        &self.model,
+                        &attempt.model,
                         &outcome,
                         now,
                     );
@@ -2331,24 +2364,66 @@ impl PoolServingState {
     }
 }
 
-/// Primary pool ladder wrapper: records the starting pick on
-/// serve and marks bench-worthy rung failures afterwards.
-/// Fallback rungs past the primary prefix are untouched (their
-/// attempts carry rung indices beyond `rung_state_ids`).
+/// Pool ladder wrapper covering every rung group of the
+/// constructed transport: the primary credential ladder
+/// (`primary`, when pooled) plus one serving state per fallback
+/// provider slug (`fallbacks`). Before each serve it re-picks the
+/// primary starting rung from live availability (Python selects
+/// per call) and records that pick; afterwards it marks
+/// bench-worthy failures on their owning groups — fallback rungs
+/// included, under their own slug states — and records the pick
+/// of each fallback group the call actually reached.
 struct PoolRecordingTransport {
     inner: Arc<hermes_providers::PoolTransport>,
-    serving: Arc<PoolServingState>,
+    primary: Option<Arc<PoolServingState>>,
+    fallbacks: Vec<Arc<PoolServingState>>,
 }
 
 impl PoolRecordingTransport {
     fn before_serve(&self) {
-        self.serving.record_starting_pick();
+        match &self.primary {
+            Some(primary) => {
+                let preferred = primary.preferred_rung();
+                self.inner
+                    .set_preferred_start(preferred.as_ref().map(|(ladder_index, _)| *ladder_index));
+                if let Some((_, state_id)) = preferred {
+                    primary.record_pick_for(&state_id);
+                }
+            }
+            // No primary group: start at the ladder head (the
+            // first fallback rung when the primary is missing).
+            None => self.inner.set_preferred_start(None),
+        }
     }
 
     fn after_serve(&self, attempts_before: usize) {
         let attempts = self.inner.attempts();
-        self.serving
-            .mark_attempts(&attempts, attempts_before, self.inner.len());
+        let total_rungs = self.inner.len();
+        if let Some(primary) = &self.primary {
+            primary.mark_attempts(&attempts, attempts_before, total_rungs);
+        }
+        for group in &self.fallbacks {
+            group.mark_attempts(&attempts, attempts_before, total_rungs);
+            // The group's first reached rung in this call was its
+            // pick (the pool only gets there when earlier rungs
+            // failed): count it like a starting pick.
+            let reached = attempts[attempts_before.min(attempts.len())..]
+                .iter()
+                .find(|attempt| {
+                    group
+                        .rung_map
+                        .iter()
+                        .any(|(ladder_index, _)| *ladder_index == attempt.rung_index)
+                });
+            if let Some(attempt) = reached
+                && let Some((_, state_id)) = group
+                    .rung_map
+                    .iter()
+                    .find(|(ladder_index, _)| *ladder_index == attempt.rung_index)
+            {
+                group.record_pick_for(state_id);
+            }
+        }
     }
 }
 
@@ -2590,6 +2665,17 @@ fn fallback_base_for(
     )
 }
 
+/// One fallback rung candidate: its credential resolved as an
+/// (endpoint, secret) pair, plus the pooled state id when the
+/// credential is a disk pool row (`None` for an inline/env key,
+/// which gets an ephemeral serving state at push time).
+struct FallbackCandidate {
+    label: Option<String>,
+    secret: String,
+    base: String,
+    pooled_id: Option<String>,
+}
+
 /// Append one rung per usable fallback-chain entry (plus that
 /// provider's pooled credentials, non-Codex only) to the primary
 /// ladder: each entry resolves its own wire, credential (inline
@@ -2604,6 +2690,11 @@ fn fallback_base_for(
 /// provider-correct endpoint) are named once in a deduped
 /// stderr notice — never silently dropped, never with
 /// credential or endpoint values.
+///
+/// Returns one serving state per fallback slug that runged,
+/// owning its rungs' picks and failure markings under that
+/// slug's own pool rows (pooled candidates) or ephemeral states
+/// (inline/env keys, never persisted).
 fn append_fallback_rungs(
     entries: &mut Vec<hermes_providers::PoolEntry>,
     seen: &mut HashSet<(String, String, String, String)>,
@@ -2611,7 +2702,18 @@ fn append_fallback_rungs(
     secrets: &ProfileSecrets,
     primary_wire: JudgeWire,
     primary_base: &str,
-) {
+) -> Vec<Arc<PoolServingState>> {
+    // Per-slug group builders and pooled-row inits, filled as
+    // rungs push (ladder indices are known only then).
+    struct GroupBuilder {
+        model: String,
+        states: Vec<PoolEntryState>,
+        row_identities: HashMap<String, Option<usize>>,
+        rung_map: Vec<(usize, String)>,
+    }
+    type PooledInit = (Vec<PoolEntryState>, HashMap<String, Option<usize>>);
+    let mut groups: HashMap<String, GroupBuilder> = HashMap::new();
+    let mut pooled_inits: HashMap<String, PooledInit> = HashMap::new();
     let (chain, mut skipped) = fallback_chain_at(profile_home, secrets);
     for entry in &chain {
         let wire = match named_chat_wire(Some(&entry.provider)) {
@@ -2665,10 +2767,15 @@ fn append_fallback_rungs(
                 })
             })
             .or_else(|| resolve_judge_key(wire, "", profile_home, secrets));
-        let mut candidates: Vec<(Option<String>, String, String)> = Vec::new();
+        let mut candidates: Vec<FallbackCandidate> = Vec::new();
         if let Some(key) = &resolved_key {
             match base_for(None) {
-                Some(base) => candidates.push((None, key.clone(), base)),
+                Some(base) => candidates.push(FallbackCandidate {
+                    label: None,
+                    secret: key.clone(),
+                    base,
+                    pooled_id: None,
+                }),
                 None => no_endpoint(&mut skipped),
             }
         }
@@ -2688,6 +2795,17 @@ fn append_fallback_rungs(
                 .map(|(credential, fingerprint)| credential.state(fingerprint))
                 .collect();
             let pool_sole = hermes_providers::is_sole_credential(&pool_states);
+            // Serving-state seed for this slug: every pool row's
+            // state (siblings included for marking) and row map.
+            pooled_inits.entry(slug.to_owned()).or_insert_with(|| {
+                (
+                    pool_states.clone(),
+                    pool_rows
+                        .iter()
+                        .map(|c| (c.id.clone(), c.row_index))
+                        .collect(),
+                )
+            });
             for (credential, state) in pool_rows.into_iter().zip(pool_states.iter()) {
                 if credential.secret.is_empty()
                     || !state.is_available_at(pool_now, pool_sole, Some(&entry.model))
@@ -2699,7 +2817,7 @@ fn append_fallback_rungs(
                 }
                 if candidates
                     .iter()
-                    .any(|(_, secret, _)| secret == &credential.secret)
+                    .any(|candidate| candidate.secret == credential.secret)
                 {
                     continue;
                 }
@@ -2707,7 +2825,12 @@ fn append_fallback_rungs(
                     no_endpoint(&mut skipped);
                     continue;
                 };
-                candidates.push((Some(credential.label.clone()), credential.secret, base));
+                candidates.push(FallbackCandidate {
+                    label: Some(credential.label.clone()),
+                    pooled_id: Some(credential.id.clone()),
+                    secret: credential.secret,
+                    base,
+                });
             }
         }
         if candidates.is_empty() {
@@ -2717,27 +2840,72 @@ fn append_fallback_rungs(
             ));
             continue;
         }
-        for (label, secret, base) in candidates {
+        for candidate in candidates {
             if !seen.insert((
                 slug.to_owned(),
                 entry.model.clone(),
-                secret.clone(),
-                base.clone(),
+                candidate.secret.clone(),
+                candidate.base.clone(),
             )) {
                 continue;
             }
-            let transport = make_judge_transport(wire, base, secret, &entry.model, profile_home);
+            let ladder_index = entries.len();
+            let transport = make_judge_transport(
+                wire,
+                candidate.base.clone(),
+                candidate.secret.clone(),
+                &entry.model,
+                profile_home,
+            );
             let mut pool_entry =
                 hermes_providers::PoolEntry::new(slug, transport).with_model(entry.model.clone());
-            if let Some(label) = label {
-                pool_entry = pool_entry.with_credential_label(label);
+            if let Some(label) = &candidate.label {
+                pool_entry = pool_entry.with_credential_label(label.clone());
             }
             entries.push(pool_entry);
+            // Own the rung in its slug's serving group: pooled
+            // candidates mark their disk row (siblings included
+            // via the seeded states); inline/env keys get an
+            // ephemeral state that never persists.
+            let group = groups.entry(slug.to_owned()).or_insert_with(|| {
+                let (states, row_identities) = pooled_inits.remove(slug).unwrap_or_default();
+                GroupBuilder {
+                    model: entry.model.clone(),
+                    states,
+                    row_identities,
+                    rung_map: Vec::new(),
+                }
+            });
+            let state_id = match &candidate.pooled_id {
+                Some(id) => id.clone(),
+                None => {
+                    let id = format!("fallback-{slug}-{ladder_index}");
+                    group.states.push(PoolEntryState::new(id.clone(), 0));
+                    group.row_identities.insert(id.clone(), None);
+                    id
+                }
+            };
+            group.rung_map.push((ladder_index, state_id));
         }
     }
     if !skipped.is_empty() {
         notice_fallback_skipped(profile_home, &skipped);
     }
+    groups
+        .into_iter()
+        .filter(|(_, builder)| !builder.rung_map.is_empty())
+        .map(|(slug, builder)| {
+            Arc::new(PoolServingState {
+                profile_home: profile_home.to_path_buf(),
+                strategy: pool_strategy_at(profile_home, &slug),
+                slug,
+                model: builder.model,
+                states: std::sync::Mutex::new(builder.states),
+                row_identities: builder.row_identities,
+                rung_map: builder.rung_map,
+            })
+        })
+        .collect()
 }
 
 /// Real chat transport for the resolved provider wire when a
@@ -2894,7 +3062,13 @@ pub fn make_transport_with_provider(
         }
         let rung_indices = rung_indices_in_order(&prepared);
         let mut rungs: Vec<(Option<String>, String, String)> = Vec::new();
-        let mut rung_state_ids: Vec<String> = Vec::new();
+        // Primary rungs ladder first (appended at index 0): the
+        // rung's position in rung order is its ladder index.
+        let rung_map: Vec<(usize, String)> = rung_indices
+            .iter()
+            .enumerate()
+            .map(|(ladder_index, &index)| (ladder_index, prepared.credentials[index].id.clone()))
+            .collect();
         for &index in &rung_indices {
             let credential = &prepared.credentials[index];
             rungs.push((
@@ -2905,14 +3079,13 @@ pub fn make_transport_with_provider(
                     .clone()
                     .unwrap_or_else(|| base_url.clone()),
             ));
-            rung_state_ids.push(credential.id.clone());
         }
         primary_missing = if rungs.is_empty() {
             missing_key()
         } else {
             String::new()
         };
-        if !rung_state_ids.is_empty() {
+        if !rung_map.is_empty() {
             primary_serving = Some(Arc::new(PoolServingState {
                 profile_home: profile_home.to_path_buf(),
                 slug: slug.to_owned(),
@@ -2924,7 +3097,7 @@ pub fn make_transport_with_provider(
                     .iter()
                     .map(|c| (c.id.clone(), c.row_index))
                     .collect(),
-                rung_state_ids,
+                rung_map,
             }));
         }
         for (label, secret, rung_base) in rungs {
@@ -2942,8 +3115,9 @@ pub fn make_transport_with_provider(
             entries.push(entry);
         }
     }
+    let mut fallback_servings: Vec<Arc<PoolServingState>> = Vec::new();
     if !explicit_override {
-        append_fallback_rungs(
+        fallback_servings = append_fallback_rungs(
             &mut entries,
             &mut seen,
             profile_home,
@@ -2955,17 +3129,19 @@ pub fn make_transport_with_provider(
     if entries.is_empty() {
         return Err(primary_missing);
     }
-    if let Some(serving) = primary_serving {
-        // Pooled primary ladder (even a single rung): always run
-        // through `PoolTransport` so serves record picks and
-        // failures mark benches. A single-rung pool reports its
-        // failure as `Stopped` and returns the same (sanitized)
-        // error the bare transport would have.
+    if primary_serving.is_some() || !fallback_servings.is_empty() {
+        // Pooled primary ladder (even a single rung) and/or
+        // fallback groups with serving state: always run through
+        // `PoolTransport` so serves record picks and failures
+        // mark benches on every rung group. A single-rung pool
+        // reports its failure as `Stopped` and returns the same
+        // (sanitized) error the bare transport would have.
         let pool =
             hermes_providers::PoolTransport::new(entries).map_err(|error| error.to_string())?;
         return Ok(Arc::new(PoolRecordingTransport {
             inner: Arc::new(pool),
-            serving,
+            primary: primary_serving,
+            fallbacks: fallback_servings,
         }));
     }
     if entries.len() == 1 {
@@ -3668,7 +3844,39 @@ pub fn build_core_tool_registry_with_kanban_identity_and_model(
     kanban_identity: Option<KanbanWorkerIdentityResolver>,
     turn_model: Option<&str>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
-    let registry = Arc::new(HermesToolRegistry::new());
+    build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
+        skills_roots,
+        profile_home,
+        secrets,
+        kanban_identity,
+        turn_model,
+        None,
+    )
+}
+
+/// [`build_core_tool_registry_with_kanban_identity_and_model`]
+/// plus the registry base directory (phase-2 cwd channel): when
+/// `base_dir` names an existing directory, the registry — and
+/// with it the terminal tool, file tools, and `execute_code` —
+/// resolves relative paths and runs commands under it instead of
+/// the process cwd. The delegate `continue` path passes the
+/// stamped spawn cwd here (via the chat context's gate
+/// workspace) so a continued child runs in the directory its
+/// earlier generations stopped in (upstream
+/// `continuation.py` workspace restore). `None` (every legacy
+/// caller) keeps the process-cwd registry exactly as before.
+pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    kanban_identity: Option<KanbanWorkerIdentityResolver>,
+    turn_model: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<Arc<HermesToolRegistry>, String> {
+    let registry = Arc::new(match base_dir {
+        Some(dir) if dir.is_dir() => HermesToolRegistry::with_base_dir(dir),
+        _ => HermesToolRegistry::new(),
+    });
     registry.register_file_read().map_err(|e| e.to_string())?;
     // `register_file_tools` registers the whole family including
     // `search_files`; a separate `register_search_files` call
@@ -5501,6 +5709,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn core_registry_base_dir_channels_terminal_pwd_under_stamped_cwd() {
+        // Phase-2 cwd channel: a continued delegate child is
+        // built with its stamped spawn cwd as the registry base
+        // dir, so terminal calls run there, not in the process
+        // cwd. A missing dir falls back to the process cwd.
+        let home = tempfile::tempdir().expect("home tempdir");
+        let stamped_dir = tempfile::tempdir().expect("stamped cwd tempdir");
+        let stamped = stamped_dir.path().to_path_buf();
+        let registry = build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
+            &[],
+            home.path(),
+            None,
+            None,
+            None,
+            Some(&stamped),
+        )
+        .expect("registry builds");
+        assert_eq!(registry.base_dir(), stamped.as_path());
+        let out = registry
+            .dispatch(call("terminal", serde_json::json!({"command": "pwd"})))
+            .await
+            .expect("dispatch pwd");
+        let canonical = std::fs::canonicalize(&stamped)
+            .expect("canonical stamped")
+            .to_string_lossy()
+            .into_owned();
+        let rendered = out.to_string();
+        assert!(
+            rendered.contains(&canonical),
+            "terminal pwd must run under the stamped cwd {canonical}: {out}"
+        );
+        // Missing stamped dir: honest fallback to process cwd.
+        let missing = stamped.join("no-such-subdir");
+        let fallback = build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
+            &[],
+            home.path(),
+            None,
+            None,
+            None,
+            Some(&missing),
+        )
+        .expect("fallback registry builds");
+        assert_eq!(
+            fallback.base_dir(),
+            std::env::current_dir().expect("process cwd").as_path()
+        );
+    }
+
+    #[tokio::test]
     async fn core_registry_kanban_identity_scopes_task_default() {
         // Worker-identity wiring (B6-9 task 5): with a dispatcher
         // grant resolver, kanban tools default to the worker's own
@@ -6136,7 +6393,7 @@ mod tests {
             .collect();
         PoolRecordingTransport {
             inner: Arc::new(hermes_providers::PoolTransport::new(entries).expect("pool builds")),
-            serving: Arc::new(PoolServingState {
+            primary: Some(Arc::new(PoolServingState {
                 profile_home: home.to_path_buf(),
                 slug: slug.to_owned(),
                 model: model.to_owned(),
@@ -6147,11 +6404,15 @@ mod tests {
                     .iter()
                     .map(|c| (c.id.clone(), c.row_index))
                     .collect(),
-                rung_state_ids: rung_indices
+                rung_map: rung_indices
                     .iter()
-                    .map(|&index| prepared.credentials[index].id.clone())
+                    .enumerate()
+                    .map(|(ladder_index, &index)| {
+                        (ladder_index, prepared.credentials[index].id.clone())
+                    })
                     .collect(),
-            }),
+            })),
+            fallbacks: Vec::new(),
         }
     }
 
@@ -6625,6 +6886,323 @@ mod tests {
             until > now_unix_secs() as f64,
             "cooldown lies in the future"
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_401_reason_from_traffic_marks_dead_and_never_reenters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "access_token": "terminal-key-a"},
+                {"id": "b", "priority": 1, "access_token": "terminal-key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("gpt-4o"), 1000.0);
+        // The provider echoes a bearer value beside the terminal
+        // code; only the classifier strings may persist.
+        let echoed_value = "livesample97531";
+        let mut error_message =
+            "HTTP 401: {\"error\":{\"code\":\"token_revoked\",\"message\":\"Token revoked; presented Bearer "
+                .to_owned();
+        error_message.push_str(echoed_value);
+        error_message.push_str("\"}}");
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![fake_complete_err(&error_message), fake_complete_ok()],
+        );
+        transport
+            .complete(&pool_request("gpt-4o"))
+            .await
+            .expect("b answers after a is revoked");
+        let text = std::fs::read_to_string(dir.path().join("auth.json")).expect("read auth.json");
+        assert!(!text.contains(echoed_value), "echoed bearer leaked: {text}");
+        assert!(text.contains("token_revoked"), "{text}");
+        let rows = read_pool_rows(dir.path(), "openai");
+        let row_a = pool_row_by_id(&rows, "a");
+        assert_eq!(
+            row_a["last_status"], "dead",
+            "terminal reasons mark DEAD live"
+        );
+        assert_eq!(row_a["last_error_reason"], "token_revoked");
+        assert_eq!(row_a["last_error_code"], 401);
+        assert_eq!(pool_row_by_id(&rows, "b")["last_status"], "ok");
+        // DEAD never re-enters, however far the clock runs.
+        let secrets = secrets_with(&[], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("gpt-4o"),
+            9_999_999.0,
+        );
+        let ids: Vec<&str> = prepared
+            .ordered
+            .iter()
+            .map(|&i| prepared.credentials[i].id.as_str())
+            .collect();
+        assert_eq!(ids, ["b"]);
+    }
+
+    #[tokio::test]
+    async fn reset_at_from_traffic_sizes_the_bench() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "access_token": "reset-key-a"},
+                {"id": "b", "priority": 1, "access_token": "reset-key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("gpt-4o"), 1000.0);
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![
+                fake_complete_err(
+                    r#"HTTP 429: {"error":{"code":"rate_limit_exceeded","message":"slow down","retry_after":900}}"#,
+                ),
+                fake_complete_ok(),
+            ],
+        );
+        let before = now_unix_secs() as f64;
+        transport
+            .complete(&pool_request("gpt-4o"))
+            .await
+            .expect("b answers after a throttles");
+        let after = now_unix_secs() as f64;
+        let rows = read_pool_rows(dir.path(), "openai");
+        let row_a = pool_row_by_id(&rows, "a");
+        assert_eq!(row_a["last_status"], "exhausted");
+        assert_eq!(row_a["last_error_code"], 429);
+        assert_eq!(row_a["cooldown_kind"], "window");
+        let reset = row_a["last_error_reset_at"]
+            .as_f64()
+            .expect("provider reset persisted");
+        assert!(
+            reset >= before + 900.0 - 1.0 && reset <= after + 900.0 + 1.0,
+            "reset {reset} ≈ serve+900 in [{before}, {after}]"
+        );
+        // Exhausted until exactly the provider reset (injected now).
+        for (now, available) in [(reset - 1.0, false), (reset + 1.0, true)] {
+            let secrets = secrets_with(&[], dir.path());
+            let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+            let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("gpt-4o"), now);
+            let ids: Vec<&str> = prepared
+                .ordered
+                .iter()
+                .map(|&i| prepared.credentials[i].id.as_str())
+                .collect();
+            assert_eq!(ids.contains(&"a"), available, "at {now}: {ids:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_429_account_window_benches_credential_plain_scopes_model() {
+        // Spent account-wide window (unified status rejected +
+        // five_hour claim, echoed in the body): credential-wide.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "access_token": "window-key-a"},
+                {"id": "b", "priority": 1, "access_token": "window-key-b"},
+            ]),
+        );
+        let reset_epoch = now_unix_secs() + 7200;
+        let mut spent_message = "HTTP 429: {\"error\":{\"message\":\"slow down\",\"metadata\":{\"headers\":{\"anthropic-ratelimit-unified-status\":\"rejected\",\"anthropic-ratelimit-unified-representative-claim\":\"five_hour\",\"anthropic-ratelimit-unified-5h-reset\":\"".to_owned();
+        spent_message.push_str(&reset_epoch.to_string());
+        spent_message.push_str("\"}}}}");
+        let secrets = secrets_with(&[], dir.path());
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("claude-x"),
+            1000.0,
+        );
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "anthropic",
+            "claude-x",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![fake_complete_err(&spent_message), fake_complete_ok()],
+        );
+        transport
+            .complete(&pool_request("claude-x"))
+            .await
+            .expect("b answers after a's window is spent");
+        let rows = read_pool_rows(dir.path(), "anthropic");
+        let row_a = pool_row_by_id(&rows, "a");
+        assert_eq!(
+            row_a["last_status"], "exhausted",
+            "account-window 429 benches the whole credential"
+        );
+        assert_eq!(row_a["last_error_code"], 429);
+        assert_eq!(
+            row_a["last_error_reset_at"].as_f64(),
+            Some(reset_epoch as f64)
+        );
+        assert!(
+            row_a.get("model_cooldowns").is_none(),
+            "no per-model cooldown on a credential-wide bench: {row_a}"
+        );
+
+        // Plain anthropic 429 (no window signal): model-scoped only.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "access_token": "plain-key-a"},
+                {"id": "b", "priority": 1, "access_token": "plain-key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("claude-x"),
+            1000.0,
+        );
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "anthropic",
+            "claude-x",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![fake_complete_err("HTTP 429: slow down"), fake_complete_ok()],
+        );
+        transport
+            .complete(&pool_request("claude-x"))
+            .await
+            .expect("b answers after a throttles");
+        let rows = read_pool_rows(dir.path(), "anthropic");
+        let row_a = pool_row_by_id(&rows, "a");
+        assert_eq!(row_a["last_status"], "ok", "credential stays healthy");
+        assert!(
+            row_a["model_cooldowns"]["claude-x"].as_f64().is_some(),
+            "plain 429 scopes to the model: {row_a}"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_call_repick_skips_benched_starting_rung() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "access_token": "repick-key-a"},
+                {"id": "b", "priority": 1, "access_token": "repick-key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("gpt-4o"), 1000.0);
+        let fake_a = hermes_llm::FakeTransport::from_steps(vec![
+            hermes_llm::FakeStep::Error(TransportError::Provider("HTTP 500: boom".to_owned())),
+            hermes_llm::FakeStep::Error(TransportError::Provider("HTTP 500: boom".to_owned())),
+        ]);
+        let fake_b = hermes_llm::FakeTransport::from_steps(vec![
+            hermes_llm::FakeStep::Complete(hermes_llm::NormalizedResponse::text("b1")),
+            hermes_llm::FakeStep::Complete(hermes_llm::NormalizedResponse::text("b2")),
+        ]);
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![
+                Arc::new(fake_a.clone()) as Arc<dyn Transport>,
+                Arc::new(fake_b.clone()) as Arc<dyn Transport>,
+            ],
+        );
+        // Call 1 starts at a, fails over to b, benches a.
+        let first = transport
+            .complete(&pool_request("gpt-4o"))
+            .await
+            .expect("b answers call 1");
+        assert_eq!(first.text, "b1");
+        assert_eq!(fake_a.request_count(), 1);
+        // Call 2 re-picks from live availability: benched a is
+        // skipped as the start (the ladder still wraps to it last
+        // in-call if b were to fail).
+        let second = transport
+            .complete(&pool_request("gpt-4o"))
+            .await
+            .expect("b answers call 2");
+        assert_eq!(second.text, "b2");
+        assert_eq!(fake_a.request_count(), 1, "benched rung not retried first");
+        assert_eq!(fake_b.request_count(), 2);
+        let attempts = transport.inner.attempts();
+        assert_eq!(attempts.len(), 3, "{attempts:?}");
+        assert_eq!(
+            attempts[2].rung_index, 1,
+            "call 2 starts at the re-picked rung"
+        );
+        let rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(pool_row_by_id(&rows, "a")["last_status"], "exhausted");
+        assert_eq!(pool_row_by_id(&rows, "b")["request_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_rung_failure_marks_the_fallback_entry() {
+        // Primary (env key) 500s; the anthropic fallback entry's
+        // pooled credential rung 500s too. The fallback row must
+        // bench and count its pick under its own slug.
+        let (primary_base, _primary_cap) = fake_error_server();
+        let (fallback_base, _fallback_cap) = fake_error_server();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "model:\n  provider: openai\n  base_url: \"{primary_base}\"\n\
+                 fallback_providers:\n  - provider: anthropic\n    model: claude-x\n    base_url: \"{fallback_base}\"\n"
+            ),
+        )
+        .expect("write config");
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "fb1", "priority": 0, "access_token": "fallback-pool-key"},
+            ]),
+        );
+        let secrets = secrets_with(&[("OPENAI_API_KEY", "primary-key")], dir.path());
+        let transport = make_transport("gpt-4o", dir.path(), &secrets).expect("ladder builds");
+        let error = transport
+            .complete(&pool_request("gpt-4o"))
+            .await
+            .expect_err("every rung 500s");
+        assert!(error.to_string().contains("500"), "{error}");
+        let rows = read_pool_rows(dir.path(), "anthropic");
+        let fb1 = pool_row_by_id(&rows, "fb1");
+        assert_eq!(
+            fb1["last_status"], "exhausted",
+            "fallback entry benched: {fb1}"
+        );
+        assert_eq!(fb1["last_error_code"], 500);
+        assert_eq!(fb1["request_count"], 1, "fallback pick recorded: {fb1}");
     }
 
     #[test]

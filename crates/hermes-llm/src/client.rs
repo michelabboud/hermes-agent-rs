@@ -335,14 +335,60 @@ pub async fn post_codex_refresh_token(
 /// Truncated provider error body for `Provider` errors (512 chars).
 /// The key is header-only, but scrub it defensively if a broken
 /// gateway echoes it back.
+/// Rate-limit headers echoed into error text (`__rate_headers__`
+/// block) so the credential-pool classifier can recover
+/// Retry-After / reset / unified-window signals that live only
+/// in response headers, not the body. Values are sanitized
+/// (control chars stripped, capped) and the whole block passes
+/// secret redaction with the body.
+const RATE_LIMIT_HEADER_NAMES: [&str; 11] = [
+    "retry-after",
+    "x-ratelimit-reset",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-reset-tokens",
+    "anthropic-ratelimit-requests-reset",
+    "anthropic-ratelimit-tokens-reset",
+    "anthropic-ratelimit-unified-status",
+    "anthropic-ratelimit-unified-representative-claim",
+    "anthropic-ratelimit-unified-reset",
+    "anthropic-ratelimit-unified-5h-reset",
+    "anthropic-ratelimit-unified-7d-reset",
+];
+
+fn rate_headers_suffix(headers: &reqwest::header::HeaderMap) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for name in RATE_LIMIT_HEADER_NAMES {
+        if let Some(value) = headers.get(name) {
+            let raw = value.to_str().unwrap_or_default();
+            let clean: String = raw
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_owned();
+            if !clean.is_empty() {
+                lines.push(format!("{name}: {clean}"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n__rate_headers__\n{}", lines.join("\n"))
+    }
+}
+
 pub(crate) async fn error_body(resp: reqwest::Response, api_key: Option<&SecretString>) -> String {
+    let suffix = rate_headers_suffix(resp.headers());
     let text = resp.text().await.unwrap_or_default();
     let text = text.chars().take(512).collect::<String>();
+    let combined = format!("{text}{suffix}");
     match api_key {
         Some(key) if !key.expose_secret().is_empty() => {
-            text.replace(key.expose_secret(), "<redacted>")
+            combined.replace(key.expose_secret(), "<redacted>")
         }
-        _ => text,
+        _ => combined,
     }
 }
 

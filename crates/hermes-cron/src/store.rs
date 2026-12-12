@@ -113,7 +113,9 @@ CREATE TABLE IF NOT EXISTS delegations (
     endpoint_sha256 TEXT,
     route_json    TEXT,
     cwd           TEXT,
-    claim_owner   TEXT
+    claim_owner   TEXT,
+    subagent_id   TEXT,
+    root_session  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_delegations_state ON delegations (state, created_ts);
 ";
@@ -940,6 +942,8 @@ impl CronStore {
             "route_json",
             "cwd",
             "claim_owner",
+            "subagent_id",
+            "root_session",
         ] {
             let present: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('delegations') WHERE name = ?1",
@@ -950,6 +954,13 @@ impl CronStore {
                 tx.execute_batch(&format!("ALTER TABLE delegations ADD COLUMN {column} TEXT"))?;
             }
         }
+        // Latest-by-subagent lookup index (after the ALTERs above:
+        // a legacy table has no subagent_id column for the schema
+        // batch to index).
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_delegations_subagent \
+             ON delegations (subagent_id, created_ts);",
+        )?;
         tx.commit()?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -2283,15 +2294,86 @@ impl CronStore {
             .ok_or_else(|| CronError::NotFound(format!("delegation {id}")))
     }
 
-    /// Fetch one delegation row.
+    /// Fetch one delegation row by delegation id. Phase-2 stable
+    /// addressing: an exact-id miss resolves `id` as a stable
+    /// `subagent_id` to that subagent's LATEST row (newest
+    /// `created_ts`, then insertion `rowid` — upstream
+    /// `continuation.py`: the child keeps its `subagent_id` while
+    /// each continue is a new delegation row). Exact delegation-id
+    /// addressing always wins when it hits, so phase-1 callers are
+    /// unaffected. Ownership is the caller's check, never this
+    /// getter's.
     pub fn get_delegation(&self, id: &str) -> CronResult<Option<DelegationRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let exact = conn
+            .query_row(
+                "SELECT id, prompt, parent_session, state, result_text, error, \
+                 created_ts, started_ts, finished_ts, child_session_id, goal, context, \
+                 toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
+                 claim_owner, subagent_id, root_session FROM delegations WHERE id = ?1",
+                params![id],
+                delegation_from_row,
+            )
+            .optional()
+            .map_err(CronError::from)?;
+        match exact {
+            Some(row) => Ok(Some(row)),
+            None => {
+                let latest = conn
+                    .query_row(
+                        "SELECT id, prompt, parent_session, state, result_text, error, \
+                         created_ts, started_ts, finished_ts, child_session_id, goal, \
+                         context, toolsets_json, model, provider, endpoint_sha256, \
+                         route_json, cwd, claim_owner, subagent_id, root_session \
+                         FROM delegations WHERE subagent_id = ?1 \
+                         ORDER BY created_ts DESC, rowid DESC LIMIT 1",
+                        params![id],
+                        delegation_from_row,
+                    )
+                    .optional()
+                    .map_err(CronError::from)?;
+                Ok(latest)
+            }
+        }
+    }
+
+    /// Latest row carrying stable `subagent_id` (newest
+    /// `created_ts`, then insertion `rowid`), or `None` when no row
+    /// carries it. The writer-store half of phase-2 addressing;
+    /// delegation-id addressing stays [`Self::get_delegation`].
+    pub fn get_latest_delegation_by_subagent_id(
+        &self,
+        subagent_id: &str,
+    ) -> CronResult<Option<DelegationRecord>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT id, prompt, parent_session, state, result_text, error, \
              created_ts, started_ts, finished_ts, child_session_id, goal, context, \
              toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
-             claim_owner FROM delegations WHERE id = ?1",
-            params![id],
+             claim_owner, subagent_id, root_session FROM delegations \
+             WHERE subagent_id = ?1 ORDER BY created_ts DESC, rowid DESC LIMIT 1",
+            params![subagent_id],
+            delegation_from_row,
+        )
+        .optional()
+        .map_err(CronError::from)
+    }
+
+    /// Latest row whose stamped child session is `child_session_id`
+    /// (newest `created_ts`, then `rowid`), or `None`. Used to
+    /// inherit a parent child's stamped `root_session` at spawn.
+    pub fn get_latest_delegation_by_child_session(
+        &self,
+        child_session_id: &str,
+    ) -> CronResult<Option<DelegationRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, prompt, parent_session, state, result_text, error, \
+             created_ts, started_ts, finished_ts, child_session_id, goal, context, \
+             toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
+             claim_owner, subagent_id, root_session FROM delegations \
+             WHERE child_session_id = ?1 ORDER BY created_ts DESC, rowid DESC LIMIT 1",
+            params![child_session_id],
             delegation_from_row,
         )
         .optional()
@@ -2305,8 +2387,8 @@ impl CronStore {
             "SELECT id, prompt, parent_session, state, result_text, error, \
              created_ts, started_ts, finished_ts, child_session_id, goal, context, \
              toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
-             claim_owner FROM delegations \
-             ORDER BY created_ts DESC, id DESC",
+             claim_owner, subagent_id, root_session FROM delegations \
+             ORDER BY created_ts DESC, rowid DESC",
         )?;
         let rows = stmt
             .query_map([], delegation_from_row)?
@@ -2390,7 +2472,9 @@ impl CronStore {
              provider = COALESCE(?6, provider), \
              endpoint_sha256 = COALESCE(?7, endpoint_sha256), \
              route_json = COALESCE(?8, route_json), \
-             cwd = COALESCE(?9, cwd) \
+             cwd = COALESCE(?9, cwd), \
+             subagent_id = COALESCE(?10, subagent_id), \
+             root_session = COALESCE(?11, root_session) \
              WHERE id = ?1",
             params![
                 id,
@@ -2402,7 +2486,52 @@ impl CronStore {
                 stamps.endpoint_sha256,
                 stamps.route_json,
                 stamps.cwd,
+                stamps.subagent_id,
+                stamps.root_session,
             ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Stamp the stable `subagent_id` (`sa-<hex>`, minted at first
+    /// spawn, kept across continues) on a delegation row. `false`
+    /// when no delegation row matches `id`.
+    pub fn set_delegation_subagent_id(&self, id: &str, subagent_id: &str) -> CronResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE delegations SET subagent_id = ?2 WHERE id = ?1",
+            params![id, subagent_id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Stamp the stable `subagent_id` only when the row does not
+    /// carry one yet (legacy-row backfill on first continue): a
+    /// racing backfill's winner is never overwritten. `true` iff
+    /// THIS call stamped; callers read the row back for the
+    /// effective value.
+    pub fn set_delegation_subagent_id_if_unset(
+        &self,
+        id: &str,
+        subagent_id: &str,
+    ) -> CronResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE delegations SET subagent_id = ?2 \
+             WHERE id = ?1 AND subagent_id IS NULL",
+            params![id, subagent_id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Stamp the ancestor `root_session` a delegation's lineage
+    /// roots at (phase-2 ownership tier 2). `false` when no
+    /// delegation row matches `id`.
+    pub fn set_delegation_root_session(&self, id: &str, root_session: &str) -> CronResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE delegations SET root_session = ?2 WHERE id = ?1",
+            params![id, root_session],
         )?;
         Ok(changed == 1)
     }
@@ -2501,6 +2630,14 @@ pub struct DelegationStamps {
     pub route_json: Option<String>,
     /// Working directory at spawn.
     pub cwd: Option<String>,
+    /// Stable subagent identity (`sa-<hex>`), minted at first
+    /// spawn and kept across continues (upstream
+    /// `continuation.py`: same `subagent_id`, new delegation id).
+    /// `None` on legacy rows until first-continue backfill.
+    pub subagent_id: Option<String>,
+    /// Ancestor root session this child lineage roots at
+    /// (phase-2 ownership: exact parent OR stamped root).
+    pub root_session: Option<String>,
 }
 
 /// One persisted delegation row.
@@ -2531,6 +2668,13 @@ pub struct DelegationRecord {
     /// Live `continue` claim owner token; `Some` only between a
     /// winning claim and its release/clear.
     pub claim_owner: Option<String>,
+    /// Stable subagent identity (`sa-<hex>`); `None` until minted
+    /// at first spawn or backfilled on first continue.
+    pub subagent_id: Option<String>,
+    /// Ancestor root session stamped at spawn; `None` on rows
+    /// predating the column (ownership then rests on the exact
+    /// parent alone).
+    pub root_session: Option<String>,
 }
 
 /// Settle EVERY `claimed` attempt row of one job as `failed` with
@@ -2601,6 +2745,8 @@ fn delegation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationRe
         route_json: row.get(16)?,
         cwd: row.get(17)?,
         claim_owner: row.get(18)?,
+        subagent_id: row.get(19)?,
+        root_session: row.get(20)?,
     })
 }
 
@@ -3177,6 +3323,8 @@ mod tests {
                     .to_owned(),
             ),
             cwd: Some("/src".to_owned()),
+            subagent_id: Some("sa-0123456789abcdef".to_owned()),
+            root_session: Some("parent-1".to_owned()),
         }
     }
 
@@ -3221,6 +3369,8 @@ mod tests {
             assert_eq!(row.provider.as_deref(), Some("openai"));
             assert_eq!(row.endpoint_sha256.as_deref(), Some(TEST_DIGEST));
             assert_eq!(row.cwd.as_deref(), Some("/src"));
+            assert_eq!(row.subagent_id.as_deref(), Some("sa-0123456789abcdef"));
+            assert_eq!(row.root_session.as_deref(), Some("parent-1"));
             // The digest column holds 64 hex chars only — the raw
             // endpoint it was derived from appears nowhere in the row.
             let dump = format!("{row:?}");
@@ -3357,6 +3507,8 @@ mod tests {
         assert_eq!(row.goal, None);
         assert_eq!(row.endpoint_sha256, None);
         assert_eq!(row.claim_owner, None);
+        assert_eq!(row.subagent_id, None);
+        assert_eq!(row.root_session, None);
         // The migrated row accepts stamps and a claim.
         assert!(
             store
@@ -3371,5 +3523,109 @@ mod tests {
         let row = store.get_delegation("d-legacy").expect("get").expect("row");
         assert_eq!(row.goal.as_deref(), Some("write the parser"));
         assert_eq!(row.claim_owner.as_deref(), Some("tok"));
+        assert_eq!(row.subagent_id.as_deref(), Some("sa-0123456789abcdef"));
+    }
+
+    #[test]
+    fn delegation_stable_subagent_latest_row_and_backfill_cas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        // Two generations of one stable subagent, same created_ts
+        // second: insertion rowid breaks the tie towards the
+        // later continue row.
+        for id in ["d-first", "d-second"] {
+            store
+                .create_delegation(id, "prompt", Some("parent-1"), &at(T0))
+                .expect("create");
+            assert!(
+                store
+                    .set_delegation_subagent_id(id, "sa-aaaabbbbccccdddd")
+                    .expect("stamp subagent")
+            );
+            assert!(
+                store
+                    .set_delegation_child_session(id, "delegate-child-1")
+                    .expect("stamp child")
+            );
+        }
+        let latest = store
+            .get_latest_delegation_by_subagent_id("sa-aaaabbbbccccdddd")
+            .expect("latest")
+            .expect("row");
+        assert_eq!(latest.id, "d-second", "rowid breaks the created_ts tie");
+        // get_delegation: exact delegation id wins; a miss on the
+        // stable id resolves to the latest generation.
+        assert_eq!(
+            store
+                .get_delegation("d-first")
+                .expect("exact")
+                .expect("row")
+                .id,
+            "d-first"
+        );
+        assert_eq!(
+            store
+                .get_delegation("sa-aaaabbbbccccdddd")
+                .expect("stable")
+                .expect("row")
+                .id,
+            "d-second"
+        );
+        assert_eq!(
+            store
+                .get_latest_delegation_by_subagent_id("sa-nope")
+                .expect("miss"),
+            None
+        );
+        // Latest-by-child-session (root inheritance source row).
+        assert_eq!(
+            store
+                .get_latest_delegation_by_child_session("delegate-child-1")
+                .expect("by child")
+                .expect("row")
+                .id,
+            "d-second"
+        );
+        // Backfill CAS: first stamp wins, a second candidate never
+        // overwrites; unknown rows stamp false.
+        store
+            .create_delegation("d-legacy2", "old", Some("parent-1"), &at(T0))
+            .expect("create legacy");
+        assert!(
+            store
+                .set_delegation_subagent_id_if_unset("d-legacy2", "sa-1111222233334444")
+                .expect("backfill")
+        );
+        assert!(
+            !store
+                .set_delegation_subagent_id_if_unset("d-legacy2", "sa-9999888877776666")
+                .expect("backfill race loser")
+        );
+        assert!(
+            store
+                .set_delegation_root_session("d-legacy2", "root-1")
+                .expect("root stamp")
+        );
+        let row = store
+            .get_delegation("d-legacy2")
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.subagent_id.as_deref(), Some("sa-1111222233334444"));
+        assert_eq!(row.root_session.as_deref(), Some("root-1"));
+        assert!(
+            !store
+                .set_delegation_subagent_id("nope", "sa-x")
+                .expect("unknown")
+        );
+        assert!(
+            !store
+                .set_delegation_subagent_id_if_unset("nope", "sa-x")
+                .expect("unknown")
+        );
+        assert!(
+            !store
+                .set_delegation_root_session("nope", "root-x")
+                .expect("unknown")
+        );
     }
 }

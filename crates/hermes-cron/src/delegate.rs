@@ -55,6 +55,17 @@ pub struct DelegateRequest {
     /// and settles the row cancelled. `None` leaves the stamp
     /// columns NULL (legacy behavior).
     pub stamps: Option<DelegationStamps>,
+    /// Stable subagent identity to stamp at spawn (`sa-<hex>`).
+    /// `None` mints a fresh one at this FIRST spawn; a continue
+    /// passes the source row's id so every generation shares it
+    /// (upstream `continuation.py`: new delegation id, same
+    /// `subagent_id`). A stamps-carried id is honored when this is
+    /// `None`.
+    pub subagent_id: Option<String>,
+    /// Ancestor root session to stamp at spawn. `None` inherits
+    /// the parent child's stamped root, else the parent session
+    /// itself, else stays unstamped (no parent known).
+    pub root_session: Option<String>,
 }
 
 impl DelegateRequest {
@@ -66,6 +77,8 @@ impl DelegateRequest {
             parent_session: None,
             child_session_id: None,
             stamps: None,
+            subagent_id: None,
+            root_session: None,
         }
     }
 
@@ -80,6 +93,26 @@ impl DelegateRequest {
         self.stamps = Some(stamps);
         self
     }
+
+    /// Builder: stamp the stable subagent id at spawn (continues
+    /// pass the source row's id; fresh spawns leave `None` to mint).
+    pub fn with_subagent_id(mut self, subagent_id: impl Into<String>) -> Self {
+        self.subagent_id = Some(subagent_id.into());
+        self
+    }
+
+    /// Builder: stamp the ancestor root session at spawn.
+    pub fn with_root_session(mut self, root_session: impl Into<String>) -> Self {
+        self.root_session = Some(root_session.into());
+        self
+    }
+}
+
+/// Mint a fresh stable subagent id (`sa-<16 hex>`), distinct from
+/// the delegation row id minted in [`DelegateRunner::spawn`].
+#[must_use]
+pub fn mint_subagent_id() -> String {
+    format!("sa-{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
 }
 
 /// Terminal (or current, while running) view of one delegation.
@@ -92,6 +125,9 @@ pub struct DelegateResult {
     /// Persisted child session id, when stamped (see
     /// [`DelegateRequest::child_session_id`]).
     pub child_session_id: Option<String>,
+    /// Stable subagent id stamped on the row (`sa-<hex>`);
+    /// survives continues while `id` changes per generation.
+    pub subagent_id: Option<String>,
 }
 
 impl From<&DelegationRecord> for DelegateResult {
@@ -102,6 +138,7 @@ impl From<&DelegationRecord> for DelegateResult {
             text: record.result_text.clone(),
             error: record.error.clone(),
             child_session_id: record.child_session_id.clone(),
+            subagent_id: record.subagent_id.clone(),
         }
     }
 }
@@ -151,6 +188,11 @@ pub struct DelegateResumeSpec {
     /// Live continue-claim owner at read time (`Some` only while a
     /// continue holds the claim).
     pub claim_owner: Option<String>,
+    /// Stable subagent id stamped on the row, when minted or
+    /// backfilled (phase-2 addressing).
+    pub subagent_id: Option<String>,
+    /// Ancestor root session stamped on the row, when known.
+    pub root_session: Option<String>,
 }
 
 /// Overrides a `continue` hands the replay turn factory (upstream
@@ -166,6 +208,53 @@ pub struct DelegateReplayOverrides {
     pub provider: Option<String>,
     pub toolsets: Option<Vec<String>>,
     pub cwd: Option<String>,
+}
+
+/// Phase-2 ownership (upstream `registry.py`
+/// `_owns_subagent_record` tier 2, within the stamped data this
+/// build persists): the caller session owns a row when it is the
+/// exact stamped parent OR the stamped ancestor
+/// `root_session`. Legacy rows without a root rest on the exact
+/// parent alone.
+#[must_use]
+pub fn record_owned_by(record: &DelegationRecord, caller_session: &str) -> bool {
+    record.parent_session.as_deref() == Some(caller_session)
+        || record.root_session.as_deref() == Some(caller_session)
+}
+
+/// Latest row (first in the store's newest-first listing:
+/// `created_ts DESC, rowid DESC`) carrying stable `subagent_id`,
+/// or `None`. The in-memory twin of
+/// `CronStore::get_latest_delegation_by_subagent_id` for callers
+/// holding a record list (read-only listing paths).
+#[must_use]
+pub fn latest_by_subagent_id<'a>(
+    rows: &'a [DelegationRecord],
+    subagent_id: &str,
+) -> Option<&'a DelegationRecord> {
+    rows.iter()
+        .find(|row| row.subagent_id.as_deref() == Some(subagent_id))
+}
+
+/// Resolve a phase-2 address (`subagent_id` stable OR phase-1
+/// delegation id) to the owned row it names for `caller_session`:
+/// an exact delegation-id match wins for that generation;
+/// otherwise the stable id resolves to its LATEST owned row.
+/// `None` when unknown or not owned (callers refuse by name —
+/// never leak another conversation's row).
+#[must_use]
+pub fn resolve_delegation_ref<'a>(
+    rows: &'a [DelegationRecord],
+    sid: &str,
+    caller_session: &str,
+) -> Option<&'a DelegationRecord> {
+    rows.iter()
+        .find(|row| row.id == sid && record_owned_by(row, caller_session))
+        .or_else(|| {
+            rows.iter().find(|row| {
+                row.subagent_id.as_deref() == Some(sid) && record_owned_by(row, caller_session)
+            })
+        })
 }
 
 /// The injected child-turn seam. Wave 3 implements this over the agent
@@ -291,6 +380,63 @@ impl DelegateRunner {
                 return Err(err);
             }
         }
+        // Phase-2 identity stamps, same refuse-and-settle contract:
+        // the stable subagent id (request > stamps > freshly
+        // minted at this first spawn) and the ancestor root
+        // (request > stamps > inherited from the parent child's
+        // row > the parent session itself).
+        let effective_subagent_id = request
+            .subagent_id
+            .clone()
+            .or_else(|| {
+                request
+                    .stamps
+                    .as_ref()
+                    .and_then(|stamps| stamps.subagent_id.clone())
+            })
+            .unwrap_or_else(mint_subagent_id);
+        if let Err(err) = self
+            .store
+            .set_delegation_subagent_id(&id, &effective_subagent_id)
+        {
+            let _ = self.store.transition_delegation(
+                &id,
+                DelegationState::Pending,
+                DelegationState::Cancelled,
+                None,
+                Some(&format!("subagent id stamp failed at spawn: {err}")),
+                &Zoned::now(),
+            );
+            return Err(err);
+        }
+        let effective_root_session = request
+            .root_session
+            .clone()
+            .or_else(|| {
+                request
+                    .stamps
+                    .as_ref()
+                    .and_then(|stamps| stamps.root_session.clone())
+            })
+            .or_else(|| {
+                request
+                    .parent_session
+                    .as_deref()
+                    .map(|parent| self.root_session_for(parent))
+            });
+        if let Some(root_session) = &effective_root_session
+            && let Err(err) = self.store.set_delegation_root_session(&id, root_session)
+        {
+            let _ = self.store.transition_delegation(
+                &id,
+                DelegationState::Pending,
+                DelegationState::Cancelled,
+                None,
+                Some(&format!("root session stamp failed at spawn: {err}")),
+                &Zoned::now(),
+            );
+            return Err(err);
+        }
         let token = CancellationToken::new();
         self.tokens
             .lock()
@@ -312,6 +458,65 @@ impl DelegateRunner {
     pub fn record_child_session(&self, id: &str, child_session_id: &str) -> CronResult<bool> {
         self.store
             .set_delegation_child_session(id, child_session_id)
+    }
+
+    /// Effective stable subagent id for a delegation row, minting
+    /// and persisting one on first use (legacy-row backfill on
+    /// first continue): already-stamped rows return their id; an
+    /// unstamped row is stamped under a mint-if-unset CAS so a
+    /// racing continue never mints a second identity for the same
+    /// child. `Ok(None)` for an unknown delegation id.
+    pub fn ensure_subagent_id(&self, id: &str) -> CronResult<Option<String>> {
+        let Some(record) = self.store.get_delegation(id)? else {
+            return Ok(None);
+        };
+        if let Some(existing) = record.subagent_id {
+            return Ok(Some(existing));
+        }
+        let candidate = mint_subagent_id();
+        let _ = self
+            .store
+            .set_delegation_subagent_id_if_unset(id, &candidate)?;
+        Ok(self
+            .store
+            .get_delegation(id)?
+            .and_then(|row| row.subagent_id))
+    }
+
+    /// Ancestor root for a child spawned from `parent_session`:
+    /// the latest row run in that child session contributes its
+    /// stamped root when it has one; otherwise the parent session
+    /// itself is the root (top-level spawn). Mirrors upstream's
+    /// retained ancestor-owner set within stamped data.
+    #[must_use]
+    pub fn root_session_for(&self, parent_session: &str) -> String {
+        match self
+            .store
+            .get_latest_delegation_by_child_session(parent_session)
+        {
+            Ok(Some(row)) => row
+                .root_session
+                .unwrap_or_else(|| parent_session.to_owned()),
+            _ => parent_session.to_owned(),
+        }
+    }
+
+    /// Latest row carrying stable `subagent_id` (writer store),
+    /// or `None`. See [`latest_by_subagent_id`] for listing paths.
+    pub fn latest_by_subagent_id(&self, subagent_id: &str) -> CronResult<Option<DelegationRecord>> {
+        self.store.get_latest_delegation_by_subagent_id(subagent_id)
+    }
+
+    /// Resolve `sid` (stable subagent id OR delegation id) to the
+    /// latest/exact row owned by `caller_session` (exact parent
+    /// or stamped root; see [`resolve_delegation_ref`]).
+    pub fn resolve_owned(
+        &self,
+        sid: &str,
+        caller_session: &str,
+    ) -> CronResult<Option<DelegationRecord>> {
+        let rows = self.store.list_delegations()?;
+        Ok(resolve_delegation_ref(&rows, sid, caller_session).cloned())
     }
 
     /// CAS-claim a finished delegation for `continue` under
@@ -358,6 +563,8 @@ impl DelegateRunner {
                 route_json: record.route_json.clone(),
                 cwd: record.cwd.clone(),
                 claim_owner: record.claim_owner.clone(),
+                subagent_id: record.subagent_id.clone(),
+                root_session: record.root_session.clone(),
             }))
     }
 
@@ -778,6 +985,8 @@ mod tests {
             endpoint_sha256: Some(sha256_hex(b"https://spawn.invalid/v1")),
             route_json: Some("{\"wire\":\"openai\"}".to_owned()),
             cwd: Some("/src".to_owned()),
+            subagent_id: Some("sa-0123456789abcdef".to_owned()),
+            root_session: Some("parent-1".to_owned()),
         };
         let request = DelegateRequest::new("write the parser\n\nContext:\nrepo at /src")
             .with_child_session("delegate-stamped")
@@ -814,5 +1023,185 @@ mod tests {
         assert!(runner.claim_continue(&id, "tok").unwrap());
         let spec = runner.resume_spec(&id).unwrap().expect("resume spec");
         assert_eq!(spec.claim_owner.as_deref(), Some("tok"));
+        assert_eq!(spec.subagent_id.as_deref(), Some("sa-0123456789abcdef"));
+        assert_eq!(spec.root_session.as_deref(), Some("parent-1"));
+    }
+
+    #[tokio::test]
+    async fn spawn_mints_stable_subagent_id_once_distinct_from_delegation_id() {
+        let (_dir, store, runner) = setup();
+        let mut request =
+            DelegateRequest::new("first generation").with_child_session("delegate-gen1");
+        request.parent_session = Some("root-session".to_owned());
+        let id = runner.spawn(request, Arc::new(EchoTurn)).unwrap();
+        let result = runner.wait(&id, Duration::from_secs(5)).await.unwrap();
+        let sa = result.subagent_id.clone().expect("minted subagent id");
+        assert!(
+            sa.starts_with("sa-")
+                && sa.len() == 19
+                && sa[3..].chars().all(|c| c.is_ascii_hexdigit()),
+            "sa-<16hex> shape, got {sa}"
+        );
+        assert_ne!(sa, id, "subagent id is distinct from the delegation id");
+        let row = store.get_delegation(&id).unwrap().unwrap();
+        assert_eq!(row.subagent_id.as_deref(), Some(sa.as_str()));
+        assert_eq!(row.root_session.as_deref(), Some("root-session"));
+        // Minted once: ensure returns the same id, never a second.
+        assert_eq!(
+            runner.ensure_subagent_id(&id).unwrap().as_deref(),
+            Some(sa.as_str())
+        );
+        let spec = runner.resume_spec(&id).unwrap().expect("spec");
+        assert_eq!(spec.subagent_id.as_deref(), Some(sa.as_str()));
+        assert_eq!(spec.root_session.as_deref(), Some("root-session"));
+    }
+
+    #[tokio::test]
+    async fn sequential_generations_share_subagent_and_child_latest_resolves() {
+        let (_dir, store, runner) = setup();
+        let sa = "sa-aaaabbbbccccdddd".to_owned();
+        let mut first = DelegateRequest::new("gen one").with_child_session("delegate-shared");
+        first.parent_session = Some("parent-1".to_owned());
+        first.subagent_id = Some(sa.clone());
+        let id1 = runner.spawn(first, Arc::new(EchoTurn)).unwrap();
+        runner.wait(&id1, Duration::from_secs(5)).await.unwrap();
+        // Continue-shaped second generation: new delegation row,
+        // SAME stable subagent id + same child session.
+        let mut second = DelegateRequest::new("gen two").with_child_session("delegate-shared");
+        second.parent_session = Some("parent-1".to_owned());
+        second.subagent_id = Some(sa.clone());
+        let id2 = runner.spawn(second, Arc::new(EchoTurn)).unwrap();
+        assert_ne!(id1, id2, "each generation is a new delegation row");
+        runner.wait(&id2, Duration::from_secs(5)).await.unwrap();
+        for id in [&id1, &id2] {
+            let row = store.get_delegation(id).unwrap().unwrap();
+            assert_eq!(row.subagent_id.as_deref(), Some(sa.as_str()));
+            assert_eq!(row.child_session_id.as_deref(), Some("delegate-shared"));
+        }
+        // Stable addressing resolves the LATEST generation;
+        // delegation-id addressing still names its exact row.
+        let latest = runner.latest_by_subagent_id(&sa).unwrap().expect("latest");
+        assert_eq!(latest.id, id2);
+        let rows = runner.list_records().unwrap();
+        assert_eq!(
+            resolve_delegation_ref(&rows, &sa, "parent-1")
+                .expect("owned")
+                .id,
+            id2
+        );
+        assert_eq!(
+            resolve_delegation_ref(&rows, &id1, "parent-1")
+                .expect("owned")
+                .id,
+            id1,
+            "delegation-id addressing keeps working (phase 1)"
+        );
+        // Root = parent at top level, so the parent owns; a
+        // stranger resolves nothing.
+        assert!(record_owned_by(&rows[0], "parent-1"));
+        assert!(!record_owned_by(&rows[0], "stranger-session"));
+        assert!(resolve_delegation_ref(&rows, &sa, "stranger-session").is_none());
+        assert!(
+            runner
+                .resolve_owned(&sa, "stranger-session")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn ancestor_root_owns_and_inherits_at_spawn() {
+        let (_dir, store, runner) = setup();
+        // Depth-1 row roots at its parent (top-level spawn).
+        let mut mid = DelegateRequest::new("middle child").with_child_session("delegate-mid");
+        mid.parent_session = Some("root-session".to_owned());
+        let mid_id = runner.spawn(mid, Arc::new(EchoTurn)).unwrap();
+        runner.wait(&mid_id, Duration::from_secs(5)).await.unwrap();
+        // Depth-2 row spawned FROM the middle child inherits the
+        // stamped root instead of rooting at its immediate parent.
+        let mut leaf = DelegateRequest::new("leaf child").with_child_session("delegate-leaf");
+        leaf.parent_session = Some("delegate-mid".to_owned());
+        let leaf_id = runner.spawn(leaf, Arc::new(EchoTurn)).unwrap();
+        runner.wait(&leaf_id, Duration::from_secs(5)).await.unwrap();
+        let leaf_row = store.get_delegation(&leaf_id).unwrap().unwrap();
+        assert_eq!(leaf_row.root_session.as_deref(), Some("root-session"));
+        let rows = runner.list_records().unwrap();
+        // Ancestor (root) and exact parent both own the leaf; a
+        // stranger does not (registry.py tier-2 intent).
+        assert!(record_owned_by(&leaf_row, "delegate-mid"));
+        assert!(record_owned_by(&leaf_row, "root-session"));
+        assert!(!record_owned_by(&leaf_row, "other-session"));
+        let leaf_sa = leaf_row.subagent_id.clone().expect("leaf sa");
+        assert_eq!(
+            resolve_delegation_ref(&rows, &leaf_sa, "root-session")
+                .expect("ancestor resolves")
+                .id,
+            leaf_id
+        );
+        assert!(resolve_delegation_ref(&rows, &leaf_sa, "other-session").is_none());
+        assert_eq!(runner.root_session_for("delegate-mid"), "root-session");
+        assert_eq!(runner.root_session_for("never-a-child"), "never-a-child");
+    }
+
+    #[tokio::test]
+    async fn legacy_row_without_subagent_id_backfills_on_ensure() {
+        let (_dir, store, runner) = setup();
+        // Legacy row: created + child-stamped + finished through
+        // the store directly (no phase-2 stamp ever landed).
+        let created = store
+            .create_delegation(
+                "d-legacy-gen0",
+                "old prompt",
+                Some("parent-1"),
+                &Zoned::now(),
+            )
+            .unwrap();
+        assert_eq!(created.subagent_id, None);
+        assert!(
+            store
+                .set_delegation_child_session("d-legacy-gen0", "delegate-legacy")
+                .unwrap()
+        );
+        assert!(
+            store
+                .transition_delegation(
+                    "d-legacy-gen0",
+                    DelegationState::Pending,
+                    DelegationState::Done,
+                    Some("old result"),
+                    None,
+                    &Zoned::now(),
+                )
+                .unwrap()
+        );
+        let minted = runner
+            .ensure_subagent_id("d-legacy-gen0")
+            .unwrap()
+            .expect("backfilled");
+        assert!(
+            minted.starts_with("sa-") && minted.len() == 19,
+            "backfill mints sa-<16hex>, got {minted}"
+        );
+        let row = store.get_delegation("d-legacy-gen0").unwrap().unwrap();
+        assert_eq!(
+            row.subagent_id.as_deref(),
+            Some(minted.as_str()),
+            "persisted"
+        );
+        // Second ensure is stable (minted once).
+        assert_eq!(
+            runner
+                .ensure_subagent_id("d-legacy-gen0")
+                .unwrap()
+                .as_deref(),
+            Some(minted.as_str())
+        );
+        assert_eq!(runner.ensure_subagent_id("nope").unwrap(), None);
+        // Backfill is visible to addressing immediately.
+        let resolved = runner
+            .resolve_owned(&minted, "parent-1")
+            .unwrap()
+            .expect("owned");
+        assert_eq!(resolved.id, "d-legacy-gen0");
     }
 }

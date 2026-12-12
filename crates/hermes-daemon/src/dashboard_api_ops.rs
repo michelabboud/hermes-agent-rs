@@ -887,8 +887,98 @@ async fn set_curator_paused(
 }
 
 async fn run_curator(State(state): State<DashboardState>, uri: Uri) -> Response {
-    let _ = resolve(&state, &uri);
-    conflict("curator runner is not wired in this daemon")
+    use crate::cron_ticker::ProfileInfo;
+    use crate::curator_driver::{CuratorDriver, CuratorProfileOutcome};
+
+    let (name, home) = match resolve(&state, &uri) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let root = if name == "default" {
+        home.clone()
+    } else {
+        home.parent()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.clone())
+    };
+    let python_root = state.python_root();
+    let info = ProfileInfo {
+        name: name.clone(),
+        home: home.clone(),
+        root: root.clone(),
+        python_root: python_root.clone(),
+    };
+    let driver =
+        CuratorDriver::production_with_env_snapshot(root, python_root, state.env_snapshot());
+    let now = hermes_agent::turn_factory::now_unix_secs();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut driver = driver;
+        driver.run_now(&info, now)
+    })
+    .await;
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => return server_err(format!("curator run task failed: {e}")),
+    };
+    match outcome {
+        CuratorProfileOutcome::Ran {
+            summary,
+            counts,
+            duration_secs,
+            report_dir,
+            state_save_error,
+        } => Json(json!({
+            "ok": true,
+            "profile": name,
+            "status": "ran",
+            "summary": summary,
+            "checked": counts.checked,
+            "archived": counts.archived,
+            "marked_stale": counts.marked_stale,
+            "reactivated": counts.reactivated,
+            "duration_seconds": duration_secs,
+            "report_dir": report_dir.map(|d| d.display().to_string()),
+            "state_save_error": state_save_error,
+        }))
+        .into_response(),
+        CuratorProfileOutcome::SkippedDisabled => Json(json!({
+            "ok": true, "profile": name, "status": "skipped_disabled",
+            "summary": "curator.enabled is false",
+        }))
+        .into_response(),
+        CuratorProfileOutcome::SkippedPaused => Json(json!({
+            "ok": true, "profile": name, "status": "skipped_paused",
+            "summary": "curator is paused",
+        }))
+        .into_response(),
+        CuratorProfileOutcome::SkippedEstop => Json(json!({
+            "ok": true, "profile": name, "status": "skipped_estop",
+            "summary": "emergency stop engaged",
+        }))
+        .into_response(),
+        CuratorProfileOutcome::SkippedNoSkillsDir => Json(json!({
+            "ok": true, "profile": name, "status": "skipped_no_skills_dir",
+            "summary": "profile has no skills directory",
+        }))
+        .into_response(),
+        CuratorProfileOutcome::SkippedLocked => {
+            conflict("another process holds the curator-run claim")
+        }
+        CuratorProfileOutcome::RefusedUnreadableState { error } => {
+            server_err(format!("curator state unreadable: {error}"))
+        }
+        CuratorProfileOutcome::Failed { error } => {
+            server_err(format!("curator pass failed: {error}"))
+        }
+        // Manual runs never seed/defer and never gate on
+        // interval/idle, so these variants cannot occur here.
+        CuratorProfileOutcome::Seeded
+        | CuratorProfileOutcome::SkippedNotDue { .. }
+        | CuratorProfileOutcome::SkippedNotIdle { .. } => {
+            server_err("curator manual run returned a gated outcome")
+        }
+    }
 }
 
 // ---- GET /api/portal ----------------------------------------------------------
@@ -1617,7 +1707,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn curator_get_put_run409_and_malformed_400() {
+    async fn curator_get_put_run_gates_and_malformed_400() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         std::fs::write(
@@ -1653,10 +1743,36 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, err_body) =
+        // Manual run with curator disabled: named 200 skip, no pass.
+        let (status, run_body) =
             body_and_status(run_curator(State(state), uri("/api/curator/run")).await).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(err_body["error"], "api_error");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(run_body["ok"], true);
+        assert_eq!(run_body["status"], "skipped_disabled");
+    }
+
+    #[tokio::test]
+    async fn curator_manual_run_forces_pass_past_interval_and_idle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "curator:\n  enabled: true\n  interval_hours: 9999\n  min_idle_hours: 9999\n  consolidate: false\n",
+        )
+        .expect("config");
+        std::fs::create_dir_all(home.join("skills")).expect("skills dir");
+        let state = test_state(home);
+        let (status, body) =
+            body_and_status(run_curator(State(state), uri("/api/curator/run")).await).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["status"], "ran");
+        assert_eq!(body["ok"], true);
+        // The pass persisted curator state (run_count bumped).
+        let state_path = home.join("skills").join(".curator_state");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
+                .expect("state json");
+        assert_eq!(saved["run_count"], 1);
     }
 
     #[tokio::test]

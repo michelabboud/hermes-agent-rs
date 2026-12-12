@@ -886,6 +886,22 @@ pub fn curator_staging_root(skills_root: &Path) -> PathBuf {
     skills_root.join(CURATOR_STAGING_DIR_NAME)
 }
 
+/// Whether a skill directory is a support-file package: it
+/// carries a non-empty support subdir (`references/`,
+/// `templates/`, `assets/`, `scripts/` — [`crate::discovery::SUPPORT_DIRS`]).
+/// The consolidation fork stages `SKILL.md` bodies only, so such
+/// a skill is excluded from fork candidates rather than flattened
+/// with its support files silently dropped.
+pub fn skill_dir_has_support_files(dir: &Path) -> bool {
+    crate::discovery::SUPPORT_DIRS.iter().any(|name| {
+        let sub = dir.join(name);
+        sub.is_dir()
+            && std::fs::read_dir(&sub)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+    })
+}
+
 /// One fork staging run: `<skills_root>/.curator_staging/<run-id>/`.
 /// Scratch space owned by the consolidation stage; the orchestrator
 /// deletes it on every path and `Drop` deletes any remainder, so a
@@ -1161,8 +1177,10 @@ pub struct ForkConsolidationOutcome {
 /// Run the Design A fork end to end, parent-side:
 ///
 /// 1. Build fork candidates from `discovered` + ledger (profile
-///    tier, agent-created, non-archived — the same filter the
-///    single-shot stage used).
+///    tier, agent-created, non-archived, minus support-file
+///    packages — the same filter the single-shot stage used. An
+///    empty candidate set is an `Err` before the runner is
+///    invoked, so a fork turn never burns model calls on nothing.)
 /// 2. Invoke `runner` once (prompt from [`build_fork_prompt`]).
 /// 3. Adapt staged bytes via [`proposals_from_staging`].
 /// 4. Apply through the unchanged [`apply_consolidations`].
@@ -1231,12 +1249,18 @@ fn run_consolidation_fork_inner(
         if rec.created_by.as_deref() != Some("agent") || rec.state == "archived" {
             continue;
         }
+        if skill_dir_has_support_files(&entry.dir) {
+            continue;
+        }
         candidates.push(ForkCandidate {
             name: entry.name.clone(),
             state: rec.state.clone(),
             pinned: rec.pinned,
             path: entry.path.clone(),
         });
+    }
+    if candidates.is_empty() {
+        return Err("no consolidation candidates; fork not run".to_owned());
     }
     let (system, user) = build_fork_prompt(&candidates, staging.dir(), dry_run);
     let request = ConsolidationForkRequest {

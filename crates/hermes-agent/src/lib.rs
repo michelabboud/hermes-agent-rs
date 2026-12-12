@@ -32,6 +32,7 @@ pub mod agent;
 pub mod budget;
 pub mod classify;
 pub mod compact;
+pub mod curator_fork;
 pub mod error;
 pub mod gates;
 pub mod partial;

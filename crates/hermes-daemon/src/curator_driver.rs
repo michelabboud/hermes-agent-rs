@@ -46,14 +46,16 @@
 //! nothing; a failed state save after applied transitions is
 //! reported as such, never claimed as a clean run.
 //!
-//! Named limitation: the LLM consolidation fork
-//! (`curator.consolidate`) is not wired in this daemon — the fork
-//! runner (restricted staging registry + turn) lives in the CLI
-//! binary crate. When `curator.consolidate` is on, the prune pass
-//! still runs and the summary records
-//! `llm: skipped (consolidation fork not wired in daemon driver)`;
-//! no merge is ever claimed. Upstream default is consolidate-off,
-//! so prune-only is the normal path.
+//! LLM consolidation fork (`curator.consolidate`, upstream
+//! default off): after the prune transitions, still under the
+//! claim, a restricted fork turn (shared
+//! `hermes_agent::curator_fork` runner over an ephemeral session
+//! — no database opened, no transcript row written) stages
+//! umbrella drafts that the unchanged parent-side applier merges.
+//! Every failure mode degrades to prune-only with a named
+//! `llm: …` summary segment; no merge is ever claimed on a failed
+//! fork. Rust bounds are kept (25 fork iterations, 300 s aux
+//! timeout default) rather than the Python fork's 9999 iterations.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -87,11 +89,6 @@ pub const CURATOR_CLAIM_STALE_SECS: i64 = 3600;
 /// Seed summary persisted on first observation (upstream
 /// `should_run_now` seed text, verbatim).
 pub const CURATOR_SEED_SUMMARY: &str = "deferred first run \u{2014} curator seeded, will run after one interval; use `hermes curator run --dry-run` to preview now";
-/// Summary suffix recorded when consolidation is configured but
-/// the fork is not wired in this daemon (never a fake merge).
-pub const CURATOR_CONSOLIDATION_UNWIRED_NOTE: &str =
-    "llm: skipped (consolidation fork not wired in daemon driver)";
-
 /// `<home>/skills/.curator_state` (upstream `_state_file`).
 pub fn curator_state_path(home: &Path) -> PathBuf {
     home.join("skills").join(".curator_state")
@@ -676,6 +673,15 @@ pub type CuratorIdleFn = dyn Fn(&ProfileInfo, i64) -> f64 + Send + Sync;
 pub struct CuratorDriver {
     root: PathBuf,
     python_root: Option<PathBuf>,
+    /// Process-env snapshot captured once at construction (the
+    /// same snapshot `serve` shares with the cron/goals drivers);
+    /// per-profile judge secrets resolve against it in memory.
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    /// Injected consolidation-fork turn runner (tests install a
+    /// fake that stages drafts directly). `None` in production:
+    /// the stage builds the real restricted-registry fork runner
+    /// from the per-profile `auxiliary.curator` judge.
+    fork_runner: Option<Arc<hermes_skills::ConsolidationForkRunner>>,
     /// Injected idle seam (tests); `None` measures real session
     /// activity per profile (see [`measured_idle_secs`]).
     idle_fn: Option<Arc<CuratorIdleFn>>,
@@ -693,11 +699,29 @@ pub struct CuratorDriver {
 
 impl CuratorDriver {
     /// Production driver (real profile enumeration over the
-    /// effective root, measured idle).
+    /// effective root, measured idle), capturing the process env
+    /// at construction.
     pub fn production(root: PathBuf, python_root: Option<PathBuf>) -> Self {
+        Self::production_with_env_snapshot(
+            root,
+            python_root,
+            Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
+        )
+    }
+
+    /// Production driver over a process-env snapshot captured
+    /// once by the caller (daemon startup, shared with the other
+    /// unattended drivers).
+    pub fn production_with_env_snapshot(
+        root: PathBuf,
+        python_root: Option<PathBuf>,
+        env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    ) -> Self {
         Self {
             root,
             python_root,
+            env_snapshot,
+            fork_runner: None,
             idle_fn: None,
             process_start_epoch: hermes_agent::turn_factory::now_unix_secs(),
             image: new_image_token(),
@@ -709,6 +733,14 @@ impl CuratorDriver {
     /// Builder: inject the idle-measurement seam (tests).
     pub fn with_idle_fn(mut self, idle_fn: Arc<CuratorIdleFn>) -> Self {
         self.idle_fn = Some(idle_fn);
+        self
+    }
+
+    /// Builder: inject the consolidation-fork turn seam (tests
+    /// install a fake staging runner; the judge gate still runs
+    /// first). Mirrors the CLI context's `curator_fork_runner`.
+    pub fn with_fork_runner(mut self, runner: Arc<hermes_skills::ConsolidationForkRunner>) -> Self {
+        self.fork_runner = Some(runner);
         self
     }
 
@@ -765,6 +797,247 @@ struct PassOutcome {
 }
 
 impl CuratorDriver {
+    /// Consolidation stage after the prune transitions (still
+    /// under the claim): returns `(summary segment, run.json
+    /// fragment, REPORT.md lines)`. Every failure degrades to
+    /// prune-only with the named segment; the prune counts stand.
+    /// Gate order inside the stage: cron references readable →
+    /// judge configured → rescan → candidates (post-prune,
+    /// support-file packages excluded and named) → staging →
+    /// fork runner (injected in tests, else the shared
+    /// restricted turn over an ephemeral session) → applier.
+    #[allow(clippy::too_many_arguments)]
+    fn consolidation_stage(
+        &mut self,
+        info: &ProfileInfo,
+        roots: &[hermes_skills::SkillRoot],
+        ledger: &mut hermes_skills::UsageLedger,
+        protected: &HashSet<String>,
+        cron_error: Option<&str>,
+        now_epoch: i64,
+    ) -> (Option<String>, serde_json::Value, Vec<String>) {
+        let home = &info.home;
+        if cron_error.is_some() {
+            let note = "cron references unreadable; consolidation skipped, prune-only";
+            let segment = format!("llm: error ({note})");
+            return (
+                Some(segment.clone()),
+                serde_json::json!({
+                    "status": "error",
+                    "model": "",
+                    "applied": [],
+                    "refused": [],
+                    "errors": [note],
+                    "note": segment,
+                }),
+                vec![segment],
+            );
+        }
+        // Judge resolution per profile (shared builder; a `None`
+        // judge is prune-only with a named notice — never the
+        // Python main-model fallback).
+        let secrets = info.secrets(&self.env_snapshot);
+        let chat_model = hermes_agent::turn_factory::resolve_chat_model(
+            home,
+            info.python_root.as_deref(),
+            &secrets,
+        );
+        let Some(judge) =
+            hermes_agent::curator_fork::make_curator_consolidator(home, &chat_model, &secrets)
+        else {
+            let segment = "llm: skipped (no auxiliary.curator judge configured)".to_owned();
+            self.warn_once(
+                home,
+                "curator.consolidate is on but no auxiliary.curator judge is configured; prune-only this pass",
+            );
+            return (
+                Some(segment.clone()),
+                serde_json::json!({
+                    "status": "skipped",
+                    "model": "",
+                    "applied": [],
+                    "refused": [],
+                    "errors": [],
+                    "note": segment,
+                }),
+                vec![segment],
+            );
+        };
+        let model = judge.model().to_owned();
+        let error_outcome = |e: String| -> (Option<String>, serde_json::Value, Vec<String>) {
+            let segment = format!("llm: error ({e})");
+            (
+                Some(segment.clone()),
+                serde_json::json!({
+                    "status": "error",
+                    "model": model,
+                    "applied": [],
+                    "refused": [],
+                    "errors": [e],
+                }),
+                vec![segment],
+            )
+        };
+        // Rescan post-prune so candidates reflect archived sources.
+        let discovered = match hermes_skills::discover_skills(roots) {
+            Ok(report) => report.entries,
+            Err(e) => return error_outcome(format!("cannot rescan skills: {e}")),
+        };
+        let profile_skills = home.join("skills");
+        let mut excluded_support: Vec<String> = Vec::new();
+        let mut candidate_count = 0usize;
+        for entry in &discovered {
+            if entry.tier != hermes_skills::RootTier::Profile {
+                continue;
+            }
+            let Some(rec) = ledger.get(&entry.name) else {
+                continue;
+            };
+            if rec.created_by.as_deref() != Some("agent") || rec.state == "archived" {
+                continue;
+            }
+            if hermes_skills::curator::skill_dir_has_support_files(&entry.dir) {
+                excluded_support.push(entry.name.clone());
+            } else {
+                candidate_count += 1;
+            }
+        }
+        let excluded_line = |lines: &mut Vec<String>| {
+            if !excluded_support.is_empty() {
+                lines.push(format!(
+                    "support-file package(s) excluded from consolidation candidates: {}",
+                    excluded_support.join(", ")
+                ));
+            }
+        };
+        if candidate_count == 0 {
+            let segment = "llm: skipped (no candidates)".to_owned();
+            let mut lines = vec![segment.clone()];
+            excluded_line(&mut lines);
+            let mut json = serde_json::json!({
+                "status": "skipped",
+                "model": model,
+                "applied": [],
+                "refused": [],
+                "errors": [],
+                "note": segment,
+            });
+            if !excluded_support.is_empty() {
+                json["support_file_packages_excluded"] =
+                    serde_json::to_value(&excluded_support).unwrap_or(serde_json::Value::Null);
+            }
+            return (Some(segment), json, lines);
+        }
+        let staging = match hermes_skills::CuratorStaging::create(&profile_skills, now_epoch) {
+            Ok(staging) => staging,
+            Err(e) => return error_outcome(e),
+        };
+        let runner: Arc<hermes_skills::ConsolidationForkRunner> = match self.fork_runner.clone() {
+            Some(runner) => runner,
+            None => {
+                let judge = judge.clone();
+                let read_roots = info.skills_roots();
+                let profile_home = home.clone();
+                Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+                    // Sync adapter (the pass runs on the
+                    // blocking pool): scoped thread + own
+                    // runtime + judge timeout around the
+                    // shared async fork turn, over an
+                    // ephemeral session (no DB opened).
+                    let timeout = judge.timeout_duration();
+                    std::thread::scope(|scope| {
+                        let handle = scope.spawn(|| {
+                            let runtime = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| format!("cannot start curator fork runtime: {e}"))?;
+                            runtime.block_on(async {
+                                match tokio::time::timeout(
+                                    timeout,
+                                    hermes_agent::curator_fork::run_curator_fork_turn(
+                                        &judge,
+                                        req,
+                                        &read_roots,
+                                        hermes_agent::curator_fork::ephemeral_session_port(),
+                                        &profile_home,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(result) => result,
+                                    Err(_) => Err(format!(
+                                        "curator fork timed out after {:.1}s",
+                                        timeout.as_secs_f64()
+                                    )),
+                                }
+                            })
+                        });
+                        match handle.join() {
+                            Ok(result) => result,
+                            Err(_) => Err("curator fork thread panicked".to_owned()),
+                        }
+                    })
+                })
+            }
+        };
+        let scanner = hermes_security::RegexSecretScanner::new();
+        // `run_consolidation_fork` deletes the staging dir on
+        // every path (success, runner failure, malformed manifest).
+        let fork = match hermes_skills::run_consolidation_fork(
+            ledger,
+            &discovered,
+            protected,
+            &profile_skills,
+            &staging,
+            &*runner,
+            now_epoch,
+            false,
+            Some(&scanner),
+        ) {
+            Ok(fork) => fork,
+            Err(e) => return error_outcome(e),
+        };
+        let outcome = fork.outcome;
+        let segment = format!(
+            "llm: {} consolidated, {} refused",
+            outcome.applied.len(),
+            outcome.refused.len()
+        );
+        let mut lines = vec![segment.clone()];
+        let mut applied_json = Vec::new();
+        for a in &outcome.applied {
+            lines.push(format!("consolidated {} into {}", a.from, a.into));
+            applied_json.push(serde_json::json!({
+                "from": a.from, "into": a.into, "created": a.created,
+            }));
+        }
+        let mut refused_json = Vec::new();
+        for r in &outcome.refused {
+            lines.push(format!("consolidation refused {}: {}", r.name, r.reason));
+            refused_json.push(serde_json::json!({"name": r.name, "reason": r.reason}));
+        }
+        for e in &outcome.errors {
+            lines.push(format!("  ! {e}"));
+        }
+        excluded_line(&mut lines);
+        lines.push(
+            "consolidation fork stages SKILL.md bodies only; support files are not merged in this build."
+                .to_owned(),
+        );
+        let mut json = serde_json::json!({
+            "status": "ran",
+            "model": model,
+            "applied": applied_json,
+            "refused": refused_json,
+            "errors": outcome.errors,
+        });
+        if !excluded_support.is_empty() {
+            json["support_file_packages_excluded"] =
+                serde_json::to_value(&excluded_support).unwrap_or(serde_json::Value::Null);
+        }
+        (Some(segment), json, lines)
+    }
+
     /// One real prune pass for a due, idle, claimed profile: the
     /// CLI curator composition (snapshot → transitions → report →
     /// state bump) over the profile's own files. Errors before
@@ -801,14 +1074,19 @@ impl CuratorDriver {
             .map_err(|e| format!("cannot scan skills: {e}; nothing was changed"))?
             .entries;
         let known_names: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
-        let protected = match cron_referenced_skill_names(home, &known_names) {
-            Ok(set) => set,
+        // Cron-reference failure leaves the prune pass running
+        // unprotected (warned once, as before) but fails closed
+        // for consolidation below: the applier's cron-referenced
+        // refusal is kept, and with no readable reference set it
+        // cannot be honored — so the fork is skipped, named.
+        let (protected, cron_error) = match cron_referenced_skill_names(home, &known_names) {
+            Ok(set) => (set, None),
             Err(error) => {
                 self.warn_once(
                     home,
                     &format!("{error}; cron-referenced skills unprotected this pass"),
                 );
-                HashSet::new()
+                (HashSet::new(), Some(error))
             }
         };
         let started = std::time::Instant::now();
@@ -842,17 +1120,28 @@ impl CuratorDriver {
         )
         .map_err(|e| format!("transitions failed: {e}"))?;
         let counts = outcome.counts.clone();
+        // Consolidation stage (still under the claim; every gate
+        // in tick_profile already passed, so no model call can
+        // happen before this point). Duration below includes it.
+        let (llm_segment, consolidation_json, consolidation_lines) = if cfg.consolidate {
+            self.consolidation_stage(
+                info,
+                &roots,
+                &mut ledger,
+                &protected,
+                cron_error.as_deref(),
+                now_epoch,
+            )
+        } else {
+            (None, serde_json::json!({"status": "off"}), Vec::new())
+        };
         let duration_secs = started.elapsed().as_secs_f64();
         let mut summary = format!(
             "auto: {} marked stale, {} archived, {} reactivated",
             counts.marked_stale, counts.archived, counts.reactivated
         );
-        if cfg.consolidate {
-            summary.push_str(&format!("; {CURATOR_CONSOLIDATION_UNWIRED_NOTE}"));
-            self.warn_once(
-                home,
-                "curator.consolidate is on but the LLM consolidation fork is not wired in the daemon driver; prune pass only",
-            );
+        if let Some(segment) = &llm_segment {
+            summary.push_str(&format!("; {segment}"));
         }
         // Per-run report (best-effort, upstream/TUI shape): a
         // failed write is named and the previous report path
@@ -870,11 +1159,7 @@ impl CuratorDriver {
             "duration_seconds": duration_secs,
             "dry_run": false,
             "snapshot_id": snapshot_id,
-            "consolidation": if cfg.consolidate {
-                serde_json::json!({"status": "skipped", "note": CURATOR_CONSOLIDATION_UNWIRED_NOTE})
-            } else {
-                serde_json::json!({"status": "off"})
-            },
+            "consolidation": consolidation_json,
             "auto_transitions": {
                 "marked_stale": counts.marked_stale,
                 "archived": counts.archived,
@@ -898,6 +1183,12 @@ impl CuratorDriver {
         list_line("reanchored", &outcome.reanchored_names, &mut report_md);
         for err in &outcome.errors {
             report_md.push_str(&format!("- error: {err}\n"));
+        }
+        if !consolidation_lines.is_empty() {
+            report_md.push_str("\n## Consolidation\n\n");
+            for line in &consolidation_lines {
+                report_md.push_str(&format!("- {line}\n"));
+            }
         }
         let report_dir_written = (|| -> Result<(), String> {
             std::fs::create_dir_all(&report_dir)
@@ -1089,6 +1380,62 @@ impl CuratorDriver {
         }
     }
 
+    /// Manual one-profile run (dashboard POST /api/curator/run):
+    /// enabled/estop/paused/claim gates apply, but the interval
+    /// and idle gates are forced past (explicit operator action),
+    /// and first-observation seeding does not defer the pass.
+    pub fn run_now(&mut self, info: &ProfileInfo, now_epoch: i64) -> CuratorProfileOutcome {
+        let home = &info.home;
+        if !home.join("skills").is_dir() {
+            return CuratorProfileOutcome::SkippedNoSkillsDir;
+        }
+        let cfg = CuratorConfig::at(home);
+        self.warn_bad_bounds(home);
+        if !cfg.enabled {
+            return CuratorProfileOutcome::SkippedDisabled;
+        }
+        if hermes_agent::policy::estop_is_engaged(home) {
+            eprintln!(
+                "hermes-agent gateway: curator: profile={} skipped: emergency stop engaged ({})",
+                info.name,
+                hermes_agent::policy::estop_paused_notice(home)
+            );
+            return CuratorProfileOutcome::SkippedEstop;
+        }
+        let mut state = match load_curator_state(home) {
+            Ok(state) => state,
+            Err(error) => {
+                self.warn_once(home, &error);
+                return CuratorProfileOutcome::RefusedUnreadableState { error };
+            }
+        };
+        if state.get("paused").and_then(serde_json::Value::as_bool) == Some(true) {
+            return CuratorProfileOutcome::SkippedPaused;
+        }
+        let claim = match claim_run(home, now_epoch, &self.image) {
+            ClaimOutcome::Held(handle) => handle,
+            ClaimOutcome::Refused => {
+                eprintln!(
+                    "hermes-agent gateway: curator: profile={} skipped_locked: another process holds the curator-run claim",
+                    info.name
+                );
+                return CuratorProfileOutcome::SkippedLocked;
+            }
+        };
+        let result = self.run_pass(info, &cfg, &mut state, now_epoch);
+        claim.release();
+        match result {
+            Ok(pass) => CuratorProfileOutcome::Ran {
+                summary: pass.summary,
+                counts: pass.counts,
+                duration_secs: pass.duration_secs,
+                report_dir: pass.report_dir,
+                state_save_error: pass.state_save_error,
+            },
+            Err(error) => CuratorProfileOutcome::Failed { error },
+        }
+    }
+
     /// One cycle at `now_epoch`: re-enumerate profiles, tick each
     /// with a `skills/` tree. Returns per-profile outcomes.
     pub fn tick_cycle_at(&mut self, now_epoch: i64) -> CuratorCycleReport {
@@ -1179,6 +1526,112 @@ mod tests {
     fn driver_idle(root: PathBuf, idle_secs: f64) -> CuratorDriver {
         CuratorDriver::production(root, None)
             .with_idle_fn(Arc::new(move |_info: &ProfileInfo, _now: i64| idle_secs))
+    }
+
+    fn env_empty() -> Arc<hermes_agent::turn_factory::ProcessEnvSnapshot> {
+        Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(
+            Vec::<(&str, &str)>::new(),
+        ))
+    }
+
+    fn env_with_key() -> Arc<hermes_agent::turn_factory::ProcessEnvSnapshot> {
+        Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars([
+            ("OPENAI_API_KEY", "test-key-not-real"),
+        ]))
+    }
+
+    fn write_consolidate_judge_config(home: &Path) {
+        write_config(
+            home,
+            "curator:\n  consolidate: true\nauxiliary:\n  curator:\n    provider: openai\n    model: fake-judge\n",
+        );
+    }
+
+    fn write_due_state(home: &Path) {
+        write_state(
+            home,
+            serde_json::json!({
+                "last_run_at": iso(NOW - 200 * 3600),
+                "paused": false,
+                "run_count": 0,
+            }),
+        );
+    }
+
+    /// Two recent agent skills (prune leaves both active, so both
+    /// stay consolidation candidates).
+    fn seed_recent_pair(home: &Path) {
+        let mut records = serde_json::Map::new();
+        for name in ["src-a", "src-b"] {
+            let dir = home.join("skills").join(name);
+            std::fs::create_dir_all(&dir).expect("skill dir");
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\n---\n# {name}\nbody"),
+            )
+            .expect("skill body");
+            records.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "created_by": "agent",
+                    "use_count": 3,
+                    "last_used_at": iso(NOW),
+                    "created_at": iso(NOW - 90 * 86_400),
+                    "state": "active",
+                }),
+            );
+        }
+        std::fs::write(
+            home.join("skills").join(".usage.json"),
+            serde_json::to_string_pretty(&serde_json::Value::Object(records)).expect("ledger json"),
+        )
+        .expect("ledger");
+    }
+
+    fn fork_driver(
+        home: &Path,
+        env: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+        runner: Arc<hermes_skills::ConsolidationForkRunner>,
+        idle_secs: f64,
+    ) -> CuratorDriver {
+        CuratorDriver::production_with_env_snapshot(home.to_path_buf(), None, env)
+            .with_idle_fn(Arc::new(move |_info: &ProfileInfo, _now: i64| idle_secs))
+            .with_fork_runner(runner)
+    }
+
+    /// Spy fork runner staging `src-a` -> `umbrella` like the real
+    /// restricted turn would via confined writes.
+    fn staging_runner(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<hermes_skills::ConsolidationForkRunner> {
+        Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let dir = req.staging_dir.join("umbrella");
+            std::fs::create_dir_all(&dir).expect("staging umbrella dir");
+            std::fs::write(dir.join("SKILL.md"), "# Umbrella\nmerged body\n").expect("stage body");
+            std::fs::write(
+                req.staging_dir
+                    .join(hermes_skills::CONSOLIDATION_MANIFEST_NAME),
+                "[{\"from\":\"src-a\",\"into\":\"umbrella\",\"reason\":\"same topic\"}]",
+            )
+            .expect("stage manifest");
+            Ok(())
+        })
+    }
+
+    fn spy() -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::new(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    fn read_run_json(home: &Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(
+            home.join("logs")
+                .join("curator")
+                .join(format_stamp(NOW))
+                .join("run.json"),
+        )
+        .expect("run.json");
+        serde_json::from_str(&text).expect("run.json parses")
     }
 
     fn ledger_state(home: &Path, name: &str) -> String {
@@ -1415,20 +1868,19 @@ mod tests {
     }
 
     #[test]
-    fn consolidate_config_records_named_unwired_note_but_prunes() {
+    fn consolidate_without_judge_records_named_skip_but_prunes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         seed_skill(home, "old-one", NOW - 40 * 86_400);
         write_config(home, "curator:\n  consolidate: true\n");
-        write_state(
+        write_due_state(home);
+        let calls = spy();
+        let mut driver = fork_driver(
             home,
-            serde_json::json!({
-                "last_run_at": iso(NOW - 200 * 3600),
-                "paused": false,
-                "run_count": 0,
-            }),
+            env_empty(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
         );
-        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
         let report = driver.tick_cycle_at(NOW);
         let outcome = report.outcome_for("default").expect("outcome");
         let CuratorProfileOutcome::Ran {
@@ -1439,26 +1891,15 @@ mod tests {
         };
         assert_eq!(counts.archived, 1);
         assert!(
-            summary.contains(CURATOR_CONSOLIDATION_UNWIRED_NOTE),
+            summary.contains("llm: skipped (no auxiliary.curator judge configured)"),
             "{summary}"
         );
-        let state = read_state(home);
-        assert!(
-            state["last_run_summary"]
-                .as_str()
-                .expect("summary")
-                .contains(CURATOR_CONSOLIDATION_UNWIRED_NOTE)
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no judge means no fork call"
         );
-        let run_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(
-                home.join("logs")
-                    .join("curator")
-                    .join(format_stamp(NOW))
-                    .join("run.json"),
-            )
-            .expect("run.json"),
-        )
-        .expect("run.json parses");
+        let run_json = read_run_json(home);
         assert_eq!(
             run_json["consolidation"]["status"],
             serde_json::json!("skipped")
@@ -1604,5 +2045,463 @@ mod tests {
             state["last_run_summary"],
             serde_json::json!(CURATOR_SEED_SUMMARY)
         );
+    }
+
+    #[test]
+    fn consolidate_with_fake_fork_applies_and_releases_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+        let calls = spy();
+        let mut driver = fork_driver(
+            home,
+            env_with_key(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
+        );
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+            panic!("expected Ran, got {outcome:?}");
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            summary.contains("llm: 1 consolidated, 0 refused"),
+            "{summary}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("skills/umbrella/SKILL.md")).expect("umbrella"),
+            "# Umbrella\nmerged body\n"
+        );
+        assert!(!home.join("skills/src-a").exists());
+        assert!(home.join("skills/.archive/src-a/SKILL.md").exists());
+        assert_eq!(ledger_state(home, "src-a"), "archived");
+        let ledger = hermes_skills::UsageLedger::load(&home.join("skills/.usage.json"))
+            .expect("ledger loads");
+        assert!(ledger.get("umbrella").is_some(), "umbrella recorded");
+        let audit = hermes_skills::list_audit(home);
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.action == "consolidate" && e.skill == "src-a" && e.actor == "curator"),
+            "{audit:?}"
+        );
+        let run_json = read_run_json(home);
+        assert_eq!(
+            run_json["consolidation"]["status"],
+            serde_json::json!("ran")
+        );
+        assert_eq!(
+            run_json["consolidation"]["model"],
+            serde_json::json!("fake-judge")
+        );
+        assert_eq!(
+            run_json["consolidation"]["applied"][0]["from"],
+            serde_json::json!("src-a")
+        );
+        assert_eq!(
+            run_json["consolidation"]["applied"][0]["into"],
+            serde_json::json!("umbrella")
+        );
+        assert_eq!(
+            run_json["consolidation"]["applied"][0]["created"],
+            serde_json::json!(true)
+        );
+        assert!(run_json["duration_seconds"].is_number());
+        let staging_root = home.join("skills/.curator_staging");
+        if staging_root.exists() {
+            let leftovers: Vec<_> = std::fs::read_dir(&staging_root)
+                .expect("staging root")
+                .flatten()
+                .collect();
+            assert!(leftovers.is_empty(), "staging deleted: {leftovers:?}");
+        }
+        assert!(!curator_claim_path(home).exists(), "claim released");
+        let report_md = std::fs::read_to_string(
+            home.join("logs/curator")
+                .join(format_stamp(NOW))
+                .join("REPORT.md"),
+        )
+        .expect("REPORT.md");
+        assert!(
+            report_md.contains("consolidation fork stages SKILL.md bodies only"),
+            "{report_md}"
+        );
+    }
+
+    #[test]
+    fn consolidate_runner_error_keeps_prune_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+        let failing: Arc<hermes_skills::ConsolidationForkRunner> =
+            Arc::new(|_req: &hermes_skills::ConsolidationForkRequest| {
+                Err("provider error: provider down".to_owned())
+            });
+        let mut driver = fork_driver(home, env_with_key(), failing, f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+            panic!("expected Ran, got {outcome:?}");
+        };
+        assert!(
+            summary.contains("llm: error (provider error: provider down)"),
+            "{summary}"
+        );
+        assert!(home.join("skills/src-a").exists(), "source intact");
+        assert!(!home.join("skills/umbrella").exists());
+        let run_json = read_run_json(home);
+        assert_eq!(
+            run_json["consolidation"]["status"],
+            serde_json::json!("error")
+        );
+    }
+
+    #[test]
+    fn consolidate_off_never_calls_the_fork() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_config(home, "curator:\n  consolidate: false\n");
+        write_due_state(home);
+        let calls = spy();
+        let mut driver = fork_driver(
+            home,
+            env_with_key(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
+        );
+        let report = driver.tick_cycle_at(NOW);
+        assert!(matches!(
+            report.outcome_for("default"),
+            Some(CuratorProfileOutcome::Ran { .. })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let run_json = read_run_json(home);
+        assert_eq!(
+            run_json["consolidation"]["status"],
+            serde_json::json!("off")
+        );
+    }
+
+    #[test]
+    fn consolidate_without_candidates_skips_named() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Prune archives the only skill, leaving no candidates.
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+        let calls = spy();
+        let mut driver = fork_driver(
+            home,
+            env_with_key(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
+        );
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran {
+            summary, counts, ..
+        } = outcome
+        else {
+            panic!("expected Ran, got {outcome:?}");
+        };
+        assert_eq!(counts.archived, 1);
+        assert!(
+            summary.contains("llm: skipped (no candidates)"),
+            "{summary}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let run_json = read_run_json(home);
+        assert_eq!(
+            run_json["consolidation"]["status"],
+            serde_json::json!("skipped")
+        );
+    }
+
+    #[test]
+    fn consolidate_gates_estop_paused_not_idle_not_due_spy_zero() {
+        // estop
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path();
+            seed_recent_pair(home);
+            write_consolidate_judge_config(home);
+            write_due_state(home);
+            hermes_agent::policy::estop_engage(home, "test halt").expect("engage estop");
+            let calls = spy();
+            let mut driver = fork_driver(
+                home,
+                env_with_key(),
+                staging_runner(calls.clone()),
+                f64::INFINITY,
+            );
+            let report = driver.tick_cycle_at(NOW);
+            assert_eq!(
+                report.outcome_for("default"),
+                Some(&CuratorProfileOutcome::SkippedEstop),
+                "{report:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(hermes_agent::policy::estop_disengage(home));
+        }
+        // paused
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path();
+            seed_recent_pair(home);
+            write_consolidate_judge_config(home);
+            write_state(
+                home,
+                serde_json::json!({
+                    "last_run_at": iso(NOW - 200 * 3600),
+                    "paused": true,
+                    "run_count": 0,
+                }),
+            );
+            let calls = spy();
+            let mut driver = fork_driver(
+                home,
+                env_with_key(),
+                staging_runner(calls.clone()),
+                f64::INFINITY,
+            );
+            let report = driver.tick_cycle_at(NOW);
+            assert_eq!(
+                report.outcome_for("default"),
+                Some(&CuratorProfileOutcome::SkippedPaused),
+                "{report:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        // not idle
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path();
+            seed_recent_pair(home);
+            write_consolidate_judge_config(home);
+            write_due_state(home);
+            let calls = spy();
+            let mut driver = fork_driver(home, env_with_key(), staging_runner(calls.clone()), 60.0);
+            let report = driver.tick_cycle_at(NOW);
+            assert!(
+                matches!(
+                    report.outcome_for("default"),
+                    Some(CuratorProfileOutcome::SkippedNotIdle { .. })
+                ),
+                "{report:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        // not due
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path();
+            seed_recent_pair(home);
+            write_consolidate_judge_config(home);
+            write_state(
+                home,
+                serde_json::json!({
+                    "last_run_at": iso(NOW - 3600),
+                    "paused": false,
+                    "run_count": 3,
+                }),
+            );
+            let calls = spy();
+            let mut driver = fork_driver(
+                home,
+                env_with_key(),
+                staging_runner(calls.clone()),
+                f64::INFINITY,
+            );
+            let report = driver.tick_cycle_at(NOW);
+            assert!(
+                matches!(
+                    report.outcome_for("default"),
+                    Some(CuratorProfileOutcome::SkippedNotDue { .. })
+                ),
+                "{report:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn consolidate_locked_claim_spy_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+        let lock_path = curator_claim_path(home);
+        std::fs::create_dir_all(lock_path.parent().expect("locks dir")).expect("locks");
+        let owner = serde_json::json!({
+            "pid": 424242,
+            "start": "12345",
+            "machine": "other-machine",
+            "image": "other-image",
+        });
+        std::fs::write(&lock_path, format!("{owner}\n")).expect("claim file");
+        let aged = std::process::Command::new("touch")
+            .args(["-d", &format!("@{}", NOW - 60)])
+            .arg(&lock_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !aged {
+            return;
+        }
+        let calls = spy();
+        let mut driver = fork_driver(
+            home,
+            env_with_key(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
+        );
+        let report = driver.tick_cycle_at(NOW);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedLocked),
+            "{report:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn consolidate_with_unreadable_cron_store_skips_fork_named() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+        // The profile's own cron.db as garbage bytes: opening /
+        // listing it fails, so consolidation must fail closed.
+        std::fs::write(home.join("cron.db"), b"not a database at all").expect("corrupt cron.db");
+        let calls = spy();
+        let mut driver = fork_driver(
+            home,
+            env_with_key(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
+        );
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+            panic!("expected Ran (prune stands), got {outcome:?}");
+        };
+        assert!(
+            summary.contains(
+                "llm: error (cron references unreadable; consolidation skipped, prune-only)"
+            ),
+            "{summary}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(home.join("skills/src-a/SKILL.md").exists());
+        let run_json = read_run_json(home);
+        assert_eq!(
+            run_json["consolidation"]["status"],
+            serde_json::json!("error")
+        );
+    }
+
+    #[test]
+    fn consolidate_support_file_package_excluded_and_named() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        // src-pkg: a support-file package (references/) next to
+        // its SKILL.md; it must be excluded, never flattened.
+        let pkg = home.join("skills/src-pkg");
+        std::fs::create_dir_all(pkg.join("references")).expect("pkg refs");
+        std::fs::write(
+            pkg.join("SKILL.md"),
+            "---\nname: src-pkg\n---\n# src-pkg\nbody",
+        )
+        .expect("pkg body");
+        std::fs::write(pkg.join("references/guide.md"), "support detail").expect("support file");
+        {
+            let ledger_path = home.join("skills/.usage.json");
+            let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).expect("ledger");
+            ledger
+                .seed_record_if_missing("src-pkg", &iso(NOW))
+                .expect("seed pkg");
+            // seed_record_if_missing stamps now; created_by stays
+            // unset, so set the pair's shape via a fresh file merge.
+            let mut value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&ledger_path).expect("ledger text"))
+                    .expect("ledger json");
+            value["src-pkg"] = serde_json::json!({
+                "created_by": "agent",
+                "use_count": 1,
+                "last_used_at": iso(NOW),
+                "created_at": iso(NOW - 90 * 86_400),
+                "state": "active",
+            });
+            std::fs::write(
+                &ledger_path,
+                serde_json::to_string_pretty(&value).expect("ledger json"),
+            )
+            .expect("ledger rewrite");
+        }
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+        let calls = spy();
+        let prompts: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompts_seen = prompts.clone();
+        let base = staging_runner(calls.clone());
+        let runner: Arc<hermes_skills::ConsolidationForkRunner> =
+            Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+                prompts_seen
+                    .lock()
+                    .expect("prompts lock")
+                    .push(req.user.clone());
+                base(req)
+            });
+        let mut driver = fork_driver(home, env_with_key(), runner, f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+            panic!("expected Ran, got {outcome:?}");
+        };
+        assert!(
+            summary.contains("llm: 1 consolidated, 0 refused"),
+            "{summary}"
+        );
+        let seen = prompts.lock().expect("prompts lock");
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("src-a"),
+            "plain skill prompted: {}",
+            seen[0]
+        );
+        assert!(
+            !seen[0].contains("src-pkg"),
+            "support package excluded from fork prompt: {}",
+            seen[0]
+        );
+        drop(seen);
+        assert!(
+            home.join("skills/src-pkg/SKILL.md").exists(),
+            "package intact"
+        );
+        assert!(home.join("skills/src-pkg/references/guide.md").exists());
+        let run_json = read_run_json(home);
+        assert_eq!(
+            run_json["consolidation"]["support_file_packages_excluded"],
+            serde_json::json!(["src-pkg"])
+        );
+        let report_md = std::fs::read_to_string(
+            home.join("logs/curator")
+                .join(format_stamp(NOW))
+                .join("REPORT.md"),
+        )
+        .expect("REPORT.md");
+        assert!(report_md.contains("src-pkg"), "{report_md}");
     }
 }

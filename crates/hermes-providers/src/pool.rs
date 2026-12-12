@@ -18,6 +18,11 @@
 //! credentials, cooldowns, and Nous rate guards stay with the
 //! integrator/agent layers until those crates land; rung transports
 //! are constructed by the caller with credentials already resolved.
+//! Failure records carry the derived error signals
+//! ([`AttemptRecord::provider_error_code`] et al.) marking consumes,
+//! and a call may start at a caller-chosen rung
+//! ([`PoolTransport::set_preferred_start`]) so the owner can
+//! re-pick per call from live availability.
 
 use std::sync::{Arc, Mutex};
 
@@ -108,7 +113,30 @@ pub enum AttemptOutcome {
 }
 
 /// One recorded rung attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The signal fields (`provider_error_code`, `error_message`,
+/// `reset_at_unix`, `account_window_*`) are derived by the pool
+/// from the rung's error text at the boundary Python's
+/// `extract_api_error_context` + `_normalize_error_context` read
+/// (`agent_runtime_helpers.py:3061`, `credential_pool_errors.py:52`):
+/// a validated provider error-code token, a sanitized message
+/// excerpt, and a parsed reset epoch. They carry no raw body and
+/// no credential material (messages pass the same sanitizer as
+/// returned errors), so the credential-pool marking in
+/// `hermes-agent` can consume them directly: a terminal code on
+/// 401 marks DEAD, a reset sizes the bench, and an anthropic
+/// account-window signal scopes a 429 credential-wide instead of
+/// per-model. HTTP response headers do not cross the
+/// `hermes-llm` boundary today (transports keep only status +
+/// truncated body), so header-only signals (direct `Retry-After`,
+/// anthropic unified headers) arrive only when a gateway echoes
+/// them into the body (`error.metadata.headers`, read here) —
+/// absent that, the fields stay `None`/`false` and marking keeps
+/// its Batch2 defaults.
+///
+/// `reset_at_unix` is an epoch-seconds float, so this record is
+/// `PartialEq` but not `Eq`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttemptRecord {
     /// Pool call id grouping all rung attempts of one request.
     pub call_id: String,
@@ -124,6 +152,32 @@ pub struct AttemptRecord {
     pub complete: bool,
     /// Attempt outcome.
     pub outcome: AttemptOutcome,
+    /// Provider error code/reason token (Python normalized
+    /// `reason`: body `code`/`type`/`error`, else a terminal-auth
+    /// token named in the text), validated and sanitized; `None`
+    /// when the error named none. Never raw body text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error_code: Option<String>,
+    /// Sanitized provider message excerpt (Python normalized
+    /// `message`, capped), or `None` when the error carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    /// Provider-named reset epoch (from a body reset field, a
+    /// `retry_after` value, echoed rate-limit headers, or the
+    /// message reset grammar), when one was named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_unix: Option<f64>,
+    /// Provider says the anthropic unified account window stands
+    /// open (Python `account_window_open`): a transient throttle
+    /// whatever else was named.
+    #[serde(default)]
+    pub account_window_open: bool,
+    /// Provider names a spent account-wide anthropic plan window
+    /// (`five_hour`/`seven_day` representative claim on a rejected
+    /// unified status): the 429 benches the whole credential, not
+    /// one model (Python `account_window_spent`).
+    #[serde(default)]
+    pub account_window_spent: bool,
 }
 
 /// Same-provider credential-pool selection strategy (Python
@@ -985,9 +1039,21 @@ pub fn record_pick(
 }
 
 /// Fallback pool transport; see module docs.
+///
+/// Per-call starting-rung re-pick: [`set_preferred_start`] records
+/// where the next `complete`/`stream` call begins (the caller —
+/// `hermes-agent`'s recording wrapper — recomputes it from live
+/// credential-pool availability before every serve, mirroring
+/// Python's per-call pool selection). The call then walks forward
+/// from there and wraps to the skipped prefix last, so
+/// `pool_advances` ladder semantics within a call are unchanged:
+/// every rung is still tried at most once, in ladder order from
+/// the start, stopping on the same verdicts. `None` (the default)
+/// starts at rung 0, the pre-re-pick behavior.
 pub struct PoolTransport {
     entries: Vec<PoolEntry>,
     attempts: Arc<Mutex<Vec<AttemptRecord>>>,
+    preferred_start: Mutex<Option<usize>>,
 }
 
 impl std::fmt::Debug for PoolTransport {
@@ -1175,6 +1241,917 @@ fn redact_token_shapes(text: &str) -> String {
     out
 }
 
+/// Signals derived from one rung error for [`AttemptRecord`]
+/// (see its docs). Built by [`attempt_signals`] at the recording
+/// site from the same error text classification already read.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AttemptSignals {
+    provider_error_code: Option<String>,
+    error_message: Option<String>,
+    reset_at_unix: Option<f64>,
+    account_window_open: bool,
+    account_window_spent: bool,
+}
+
+/// Epoch seconds now (the pool's only wall-clock read; signal
+/// parsing itself takes `now` explicitly so tests inject it).
+fn now_unix_f64() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn error_inner_text(error: &TransportError) -> &str {
+    match error {
+        TransportError::Provider(message)
+        | TransportError::Transport(message)
+        | TransportError::InvalidResponse(message) => message,
+    }
+}
+
+/// Error body after a leading `HTTP NNN: ` status prefix (the
+/// transports' format), else the whole text.
+fn status_body_text(message: &str) -> &str {
+    let Some(rest) = message.trim_start().strip_prefix("HTTP ") else {
+        return message;
+    };
+    let digits: usize = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return message;
+    }
+    let after = &rest[digits..];
+    after.strip_prefix(": ").unwrap_or(after)
+}
+
+/// Days-from-civil (Howard Hinnant), inverse of the civil-from-days
+/// arithmetic the timestamp parsers below share.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn month_from_name(name: &str) -> Option<u32> {
+    match name.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Parse an ISO-8601 instant prefix (`YYYY-MM-DD[T ]HH:MM[:SS[.frac]]
+/// [Z|±HH[:MM]]`), returning the epoch and bytes consumed. A naive
+/// instant reads as UTC (Python reads the host-local zone for the
+/// message grammar; the pool has no zone source — documented
+/// subset).
+fn parse_iso_prefix(text: &str) -> Option<(f64, usize)> {
+    let b = text.as_bytes();
+    if b.len() < 16
+        || b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || !(b.get(10) == Some(&b'T') || b.get(10) == Some(&b't') || b.get(10) == Some(&b' '))
+        || b.get(13) != Some(&b':')
+    {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
+    let year = num(0..4)?;
+    let month = num(5..7)? as u32;
+    let day = num(8..10)? as u32;
+    let hour = num(11..13)?;
+    let minute = num(14..16)?;
+    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 {
+        return None;
+    }
+    let mut pos = 16;
+    let mut second = 0i64;
+    if b.get(pos) == Some(&b':') {
+        second = num(pos + 1..pos + 3)?;
+        if second > 60 {
+            return None;
+        }
+        pos += 3;
+    }
+    let mut fraction = 0.0f64;
+    if b.get(pos) == Some(&b'.') {
+        let start = pos + 1;
+        let mut end = start;
+        while b.get(end).is_some_and(|c| c.is_ascii_digit()) {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        fraction = text[start..end].parse::<f64>().ok()? / 10f64.powi((end - start) as i32);
+        pos = end;
+    }
+    let mut offset_secs = 0i64;
+    if matches!(b.get(pos), Some(&b'Z') | Some(&b'z')) {
+        pos += 1;
+    } else if matches!(b.get(pos), Some(&b'+') | Some(&b'-')) {
+        let sign: i64 = if b.get(pos) == Some(&b'-') { -1 } else { 1 };
+        let off_hour = num(pos + 1..pos + 3)?;
+        let mut adv = 3;
+        let off_min = if b.get(pos + 3) == Some(&b':') {
+            num(pos + 4..pos + 6)?
+        } else if b.len() >= pos + 5
+            && b.get(pos + 3).is_some_and(|c| c.is_ascii_digit())
+            && b.get(pos + 4).is_some_and(|c| c.is_ascii_digit())
+        {
+            num(pos + 3..pos + 5)?
+        } else {
+            0
+        };
+        if b.get(pos + 3) == Some(&b':') {
+            adv = 6;
+        } else if off_min != 0
+            || (b.len() >= pos + 5 && b.get(pos + 4).is_some_and(|c| c.is_ascii_digit()))
+        {
+            adv = 5;
+        }
+        if off_hour > 23 || off_min > 59 {
+            return None;
+        }
+        offset_secs = sign * (off_hour * 3600 + off_min * 60);
+        pos += adv;
+    }
+    let days = days_from_civil(year, month, day);
+    let epoch =
+        (days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs) as f64 + fraction;
+    Some((epoch, pos))
+}
+
+/// Parse an HTTP-date (IMF-fixdate, RFC 850, or asctime — the forms
+/// Python's `parsedate_to_datetime` accepts) to epoch seconds.
+fn parse_http_date(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let epoch =
+        |year: i64, month: u32, day: u32, hour: i64, minute: i64, second: i64| -> Option<f64> {
+            if !(1..=12).contains(&month)
+                || day == 0
+                || day > 31
+                || hour > 23
+                || minute > 59
+                || second > 60
+            {
+                return None;
+            }
+            Some(
+                (days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+                    as f64,
+            )
+        };
+    let clock = |s: &str| -> Option<(i64, i64, i64)> {
+        let mut parts = s.split(':');
+        Some((
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ))
+    };
+    // IMF-fixdate: Wed, 21 Oct 2015 07:28:00 GMT
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    if toks.len() == 6 && toks[0].ends_with(',') {
+        let day: u32 = toks[1].parse().ok()?;
+        let month = month_from_name(toks[2])?;
+        let year: i64 = toks[3].parse().ok()?;
+        let (h, m, s) = clock(toks[4])?;
+        return epoch(year, month, day, h, m, s);
+    }
+    // RFC 850: Wednesday, 21-Oct-15 07:28:00 GMT
+    if toks.len() == 4 && toks[0].ends_with(',') {
+        let mut date = toks[1].split('-');
+        let day: u32 = date.next()?.parse().ok()?;
+        let month = month_from_name(date.next()?)?;
+        let yy: i64 = date.next()?.parse().ok()?;
+        if date.next().is_some() {
+            return None;
+        }
+        let year = if yy < 70 { 2000 + yy } else { 1900 + yy };
+        let (h, m, s) = clock(toks[2])?;
+        return epoch(year, month, day, h, m, s);
+    }
+    // asctime: Wed Oct 21 07:28:00 2015
+    if toks.len() == 5 {
+        let month = month_from_name(toks[1])?;
+        let day: u32 = toks[2].parse().ok()?;
+        let (h, m, s) = clock(toks[3])?;
+        let year: i64 = toks[4].parse().ok()?;
+        return epoch(year, month, day, h, m, s);
+    }
+    None
+}
+
+/// Absolute-timestamp parse (Python `_parse_absolute_timestamp`):
+/// epoch seconds, epoch milliseconds (`> 1e12`), numeric strings,
+/// ISO instants; HTTP-dates are a superset courtesy of the
+/// `Retry-After` path that shares this helper.
+fn parse_absolute_text(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(numeric) = trimmed.parse::<f64>() {
+        if numeric <= 0.0 || !numeric.is_finite() {
+            return None;
+        }
+        return Some(if numeric > 1_000_000_000_000.0 {
+            numeric / 1000.0
+        } else {
+            numeric
+        });
+    }
+    if let Some((epoch, consumed)) = parse_iso_prefix(trimmed)
+        && consumed == trimmed.len()
+    {
+        return Some(epoch);
+    }
+    parse_http_date(trimmed)
+}
+
+fn parse_absolute_value(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(number) => {
+            let numeric = number.as_f64()?;
+            if numeric <= 0.0 || !numeric.is_finite() {
+                return None;
+            }
+            Some(if numeric > 1_000_000_000_000.0 {
+                numeric / 1000.0
+            } else {
+                numeric
+            })
+        }
+        serde_json::Value::String(text) => parse_absolute_text(text),
+        _ => None,
+    }
+}
+
+/// `Retry-After` value to seconds-until (Python
+/// `parse_retry_after_seconds`): a number or numeric string of
+/// seconds, or an HTTP-date, clamped at 0.
+fn parse_retry_after_text(text: &str, now: f64) -> Option<f64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        return Some(secs.max(0.0));
+    }
+    parse_http_date(trimmed).map(|epoch| (epoch - now).max(0.0))
+}
+
+fn parse_number_at(bytes: &[u8], mut pos: usize) -> Option<(f64, usize)> {
+    let start = pos;
+    while bytes.get(pos).is_some_and(|b| b.is_ascii_digit()) {
+        pos += 1;
+    }
+    if pos == start {
+        return None;
+    }
+    if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(|b| b.is_ascii_digit()) {
+        pos += 1;
+        while bytes.get(pos).is_some_and(|b| b.is_ascii_digit()) {
+            pos += 1;
+        }
+    }
+    std::str::from_utf8(&bytes[start..pos])
+        .ok()?
+        .parse()
+        .ok()
+        .map(|n| (n, pos))
+}
+
+/// Duration components at `pos` in lowercased text (Python
+/// `_RESETS_IN_RE` units): returns (seconds, end) for one
+/// `number+unit` pair, unit not run into a letter.
+fn duration_component_at(lower: &[u8], pos: usize) -> Option<(f64, usize)> {
+    let (value, after) = parse_number_at(lower, pos)?;
+    let mut p = after;
+    while lower.get(p) == Some(&b' ') || lower.get(p) == Some(&b'\t') {
+        p += 1;
+    }
+    let rest = &lower[p..];
+    let starts = |unit: &[u8]| rest.starts_with(unit);
+    let unit_end = |len: usize| lower.get(p + len).is_none_or(|b| !b.is_ascii_alphabetic());
+    for (unit, secs) in [
+        ("milliseconds", 0.001),
+        ("msec", 0.001),
+        ("ms", 0.001),
+        ("seconds", 1.0),
+        ("second", 1.0),
+        ("secs", 1.0),
+        ("sec", 1.0),
+        ("minutes", 60.0),
+        ("minute", 60.0),
+        ("mins", 60.0),
+        ("min", 60.0),
+        ("hours", 3600.0),
+        ("hour", 3600.0),
+        ("hrs", 3600.0),
+        ("hr", 3600.0),
+        ("days", 86_400.0),
+        ("day", 86_400.0),
+    ] {
+        if starts(unit.as_bytes()) && unit_end(unit.len()) {
+            return Some((value * secs, p + unit.len()));
+        }
+    }
+    for (unit, secs) in [("d", 86_400.0), ("h", 3600.0), ("m", 60.0), ("s", 1.0)] {
+        if starts(unit.as_bytes()) && unit_end(1) {
+            return Some((value * secs, p + 1));
+        }
+    }
+    None
+}
+
+/// Strict duration string (`6m0s`, `1.5s`, `20ms`, bare seconds —
+/// Python `_duration_string_seconds`): the whole trimmed text must
+/// be components of `ms|h|m|s` (or one bare number).
+fn duration_string_seconds(text: &str) -> Option<f64> {
+    let raw = text.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(value) = raw.parse::<f64>() {
+        return Some(value);
+    }
+    let bytes = raw.as_bytes();
+    let (mut pos, mut total, mut components) = (0usize, 0.0f64, 0usize);
+    while pos < bytes.len() {
+        let (value, after_num) = parse_number_at(bytes, pos)?;
+        let unit = if bytes[after_num..].starts_with(b"ms") {
+            (0.001, after_num + 2)
+        } else {
+            match bytes.get(after_num) {
+                Some(&b'h') => (3600.0, after_num + 1),
+                Some(&b'm') => (60.0, after_num + 1),
+                Some(&b's') => (1.0, after_num + 1),
+                _ => return None,
+            }
+        };
+        total += value * unit.0;
+        pos = unit.1;
+        components += 1;
+    }
+    (components > 0).then_some(total)
+}
+
+/// Vendor reset-header value to seconds-until (Python
+/// `_header_reset_seconds`): a duration string, or an absolute
+/// instant still in the future.
+fn header_reset_seconds(value: &str, now: f64) -> Option<f64> {
+    if let Some(secs) = duration_string_seconds(value) {
+        return (secs > 0.0).then_some(secs);
+    }
+    parse_absolute_text(value).and_then(|epoch| {
+        let secs = epoch - now;
+        (secs > 0.0).then_some(secs)
+    })
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    haystack[from.min(haystack.len())..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|off| from + off)
+}
+
+/// Seconds-until-reset from one `resets in ...` match starting at
+/// `pos` (just past the verb phrase).
+fn resets_in_delay_at(lower: &[u8], mut pos: usize) -> Option<f64> {
+    let mut total = 0.0f64;
+    let mut found = false;
+    for _ in 0..5 {
+        while matches!(lower.get(pos), Some(&b' ') | Some(&b'\t') | Some(&b',')) {
+            pos += 1;
+        }
+        let Some((secs, end)) = duration_component_at(lower, pos) else {
+            break;
+        };
+        total += secs;
+        found = true;
+        pos = end;
+    }
+    found.then_some(total)
+}
+
+/// Epoch of a `resets at ...` match (Python `_resets_at_seconds`):
+/// an ISO instant, or a bare clock time's next UTC occurrence
+/// (naive-zone subset — see [`parse_iso_prefix`]). A bare hour with
+/// no minutes and no meridiem is a number, not a time.
+fn resets_at_epoch_at(text: &str, lower: &[u8], mut pos: usize, now: f64) -> Option<f64> {
+    while matches!(lower.get(pos), Some(&b' ') | Some(&b'\t')) {
+        pos += 1;
+    }
+    let rest = text.get(pos..)?;
+    if rest.len() >= 8
+        && rest.as_bytes().get(4) == Some(&b'-')
+        && rest.as_bytes().get(7) == Some(&b'-')
+    {
+        let window = &rest[..rest.len().min(32)];
+        for len in (16..=window.len()).rev() {
+            if let Some((epoch, consumed)) = parse_iso_prefix(&window[..len])
+                && consumed == len
+            {
+                return Some(epoch);
+            }
+        }
+        return None;
+    }
+    let (hour, after_hour) = parse_number_at(lower, pos)?;
+    let mut p = after_hour;
+    let mut minute: Option<i64> = None;
+    if lower.get(p) == Some(&b':') {
+        minute = Some(parse_number_at(lower, p + 1)?.0 as i64);
+        p = parse_number_at(lower, p + 1)?.1;
+    }
+    while lower.get(p) == Some(&b' ') {
+        p += 1;
+    }
+    let mut meridiem_pm = false;
+    let mut has_meridiem = false;
+    for (token, pm) in [("p.m.", true), ("a.m.", false), ("pm", true), ("am", false)] {
+        if lower[p..].starts_with(token.as_bytes()) {
+            let after = p + token.len();
+            if lower.get(after).is_none_or(|b| !b.is_ascii_alphabetic()) {
+                has_meridiem = true;
+                meridiem_pm = pm;
+                break;
+            }
+        }
+    }
+    if minute.is_none() && !has_meridiem {
+        return None;
+    }
+    let mut hour_value = hour as i64;
+    if has_meridiem {
+        if !(1..=12).contains(&hour_value) {
+            return None;
+        }
+        hour_value %= 12;
+        if meridiem_pm {
+            hour_value += 12;
+        }
+    }
+    let minute_value = minute.unwrap_or(0);
+    if hour_value > 23 || minute_value > 59 {
+        return None;
+    }
+    // Optional zone word (`utc|gmt|z`, parenthesized or bare) —
+    // accepted and ignored: bare clocks read as UTC in this subset.
+    let day_start = (now.div_euclid(86_400.0) * 86_400.0) as i64;
+    let mut candidate = day_start + hour_value * 3600 + minute_value * 60;
+    if candidate <= now as i64 {
+        candidate += 86_400;
+    }
+    Some(candidate as f64)
+}
+
+/// Reset epoch named in free-text provider messages (Python
+/// `reset_delay_from_message`, `agent/retry_utils.py:154`):
+/// `quotaResetDelay`, explicit `retry after Ns`,
+/// `resets_in_seconds` fields, `resets in <duration>`, then
+/// `resets at <instant>` — first pattern with a match wins.
+fn reset_epoch_from_message(message: &str, now: f64) -> Option<f64> {
+    if message.is_empty() {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    // quotaResetDelay[:\s"]+<n><ms|s>
+    let mut search = 0;
+    while let Some(at) = find_bytes(b, b"quotaresetdelay", search) {
+        let mut p = at + "quotaresetdelay".len();
+        while matches!(
+            b.get(p),
+            Some(&b':') | Some(&b' ') | Some(&b'\t') | Some(&b'"')
+        ) {
+            p += 1;
+        }
+        if let Some((value, end)) = parse_number_at(b, p) {
+            if b[end..].starts_with(b"ms") {
+                return Some(now + value / 1000.0);
+            }
+            if b.get(end) == Some(&b's') {
+                return Some(now + value);
+            }
+        }
+        search = at + 1;
+    }
+    // retry\s+(?:after\s+)?<n>\s*(sec|secs|seconds|s)
+    let mut search = 0;
+    while let Some(at) = find_bytes(b, b"retry", search) {
+        let mut p = at + 5;
+        let ws = p;
+        while matches!(b.get(p), Some(&b' ') | Some(&b'\t')) {
+            p += 1;
+        }
+        if p > ws && b[p..].starts_with(b"after") {
+            let after_kw = p + 5;
+            let mut q = after_kw;
+            while matches!(b.get(q), Some(&b' ') | Some(&b'\t')) {
+                q += 1;
+            }
+            if q > after_kw {
+                p = q;
+            }
+        }
+        if p > at + 5
+            && let Some((value, num_end)) = parse_number_at(b, p)
+        {
+            let mut u = num_end;
+            while matches!(b.get(u), Some(&b' ') | Some(&b'\t')) {
+                u += 1;
+            }
+            let rest = &b[u..];
+            for unit in ["seconds", "secs", "sec"] {
+                if rest.starts_with(unit.as_bytes()) {
+                    return Some(now + value);
+                }
+            }
+            if rest.first() == Some(&b's') && b.get(u + 1).is_none_or(|c| !c.is_ascii_alphabetic())
+            {
+                return Some(now + value);
+            }
+        }
+        search = at + 5;
+    }
+    // resets_in_seconds\W{1,4}<n>
+    let mut search = 0;
+    while let Some(at) = find_bytes(b, b"resets_in_seconds", search) {
+        let mut p = at + "resets_in_seconds".len();
+        let mut skipped = 0;
+        while skipped < 4
+            && b.get(p)
+                .is_some_and(|c| !(c.is_ascii_alphanumeric() || *c == b'.'))
+        {
+            p += 1;
+            skipped += 1;
+        }
+        if skipped >= 1
+            && let Some((value, _)) = parse_number_at(b, p)
+        {
+            return Some(now + value);
+        }
+        search = at + 1;
+    }
+    // (resets?|try again|retry|available(again)?)\s+(in|after)\s+<duration>
+    for verb in [
+        "resets in",
+        "reset in",
+        "resets after",
+        "reset after",
+        "try again in",
+        "try again after",
+        "retry in",
+        "available again in",
+        "available again after",
+        "available in",
+        "available after",
+    ] {
+        let mut search = 0;
+        while let Some(at) = find_bytes(b, verb.as_bytes(), search) {
+            if let Some(secs) = resets_in_delay_at(b, at + verb.len()) {
+                return Some(now + secs);
+            }
+            search = at + verb.len();
+        }
+    }
+    // (resets?|try again|retry|available(again)?)\s+(at|on)\s+<instant>
+    for verb in [
+        "resets at",
+        "reset at",
+        "resets on",
+        "reset on",
+        "try again at",
+        "try again on",
+        "retry at",
+        "available again at",
+        "available again on",
+        "available at",
+        "available on",
+    ] {
+        let mut search = 0;
+        while let Some(at) = find_bytes(b, verb.as_bytes(), search) {
+            if let Some(epoch) = resets_at_epoch_at(message, b, at + verb.len(), now) {
+                return Some(epoch);
+            }
+            search = at + verb.len();
+        }
+    }
+    None
+}
+
+/// Validated provider error-code token: sanitized, 1..=64 chars of
+/// `[A-Za-z0-9_\-.]` (a code, never free text or a secret-bearing
+/// shape — a sanitizer hit introduces `[]` and fails here).
+fn validated_error_code(raw: &str) -> Option<String> {
+    let cleaned = sanitize_error_text(raw.trim());
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned.chars().count() > 64 {
+        return None;
+    }
+    cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .then(|| cleaned.to_owned())
+}
+
+/// Sanitized message excerpt capped for persistence (Python's
+/// normalized `message`): sanitize, trim, 256 chars.
+fn sanitized_message_excerpt(raw: &str) -> Option<String> {
+    let cleaned = sanitize_error_text(raw);
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(cleaned.chars().take(256).collect())
+}
+
+/// Header echoes a gateway copied into the error body
+/// (`error.metadata.headers`, plus any top-level unified-header
+/// keys), keyed by lowercased header name.
+fn echoed_headers(body: &serde_json::Value) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let error_obj = body.get("error").filter(|v| v.is_object());
+    for base in [error_obj, Some(body)] {
+        let Some(base) = base else { continue };
+        if let Some(headers) = base
+            .get("metadata")
+            .and_then(|m| m.get("headers"))
+            .and_then(serde_json::Value::as_object)
+        {
+            for (name, value) in headers {
+                let text = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    _ => continue,
+                };
+                out.entry(name.to_ascii_lowercase()).or_insert(text);
+            }
+        }
+        if let Some(obj) = base.as_object() {
+            for (name, value) in obj {
+                let lower_name = name.to_ascii_lowercase();
+                if lower_name.starts_with("anthropic-ratelimit-unified-") {
+                    let text = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    out.entry(lower_name).or_insert(text);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Merge `__rate_headers__` text lines (echoed by hermes-llm
+/// `error_body` from real response headers) into the header map:
+/// `name: value` lines after the marker, names restricted to
+/// header-token shape. JSON-echoed values win (insert-if-absent).
+fn text_echoed_headers(body_text: &str, out: &mut std::collections::BTreeMap<String, String>) {
+    let Some(at) = body_text.find("__rate_headers__") else {
+        return;
+    };
+    for line in body_text[at..].lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            continue;
+        }
+        let value = value.trim();
+        if !value.is_empty() {
+            out.entry(name).or_insert_with(|| value.to_owned());
+        }
+    }
+}
+
+/// Unified-window status/claim from echoed headers, else a text
+/// scan for stringified header pairs (aggregators echo both).
+fn unified_window_signals(
+    headers: &std::collections::BTreeMap<String, String>,
+    body_text: &str,
+) -> (bool, bool) {
+    let status = headers
+        .get("anthropic-ratelimit-unified-status")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let claim = headers
+        .get("anthropic-ratelimit-unified-representative-claim")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let scan_value = |needle: &str| -> Option<String> {
+        let lower = body_text.to_ascii_lowercase();
+        let at = lower.find(needle)?;
+        let rest = &body_text[at + needle.len()..];
+        let rest = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\''));
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .collect();
+        (!token.is_empty()).then(|| token.to_ascii_lowercase())
+    };
+    let status = status.or_else(|| scan_value("anthropic-ratelimit-unified-status"));
+    let claim = claim.or_else(|| scan_value("anthropic-ratelimit-unified-representative-claim"));
+    let open = status.as_deref() == Some("allowed");
+    let spent = status.as_deref() == Some("rejected")
+        && matches!(claim.as_deref(), Some("five_hour") | Some("seven_day"));
+    (open, spent)
+}
+
+/// Derive the [`AttemptRecord`] signals from a rung error at
+/// `now` (Python `extract_api_error_context` +
+/// `_normalize_error_context`, over the text the `hermes-llm`
+/// boundary preserved): body code/message/reset fields first,
+/// then echoed rate-limit headers, then the message reset
+/// grammar. Pure apart from the injected `now`.
+fn attempt_signals(error: &TransportError, now: f64) -> AttemptSignals {
+    let text = error_inner_text(error);
+    let body_text = status_body_text(text);
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body_text.trim()).ok();
+    let payloads: Vec<&serde_json::Value> = match &parsed {
+        Some(body) => {
+            let mut v = Vec::new();
+            if let Some(err) = body.get("error").filter(|e| e.is_object()) {
+                v.push(err);
+            }
+            v.push(body);
+            v
+        }
+        None => Vec::new(),
+    };
+    let field_str = |keys: &[&str]| -> Option<String> {
+        payloads.iter().find_map(|payload| {
+            keys.iter().find_map(|key| {
+                payload
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+        })
+    };
+    // Code: body code/type/error (Python order), else a terminal
+    // reason token named anywhere in the text.
+    let mut provider_error_code =
+        field_str(&["code", "type", "error"]).and_then(|raw| validated_error_code(&raw));
+    if provider_error_code.is_none() {
+        let lower = body_text.to_ascii_lowercase();
+        let mut best: Option<(usize, &str)> = None;
+        for reason in TERMINAL_AUTH_REASONS {
+            if let Some(at) = lower.find(reason)
+                && best.is_none_or(|(pos, _)| at < pos)
+            {
+                best = Some((at, reason));
+            }
+        }
+        if let Some((_, reason)) = best {
+            provider_error_code = validated_error_code(reason);
+        }
+    }
+    // Message: body message fields (string `error` only stands in
+    // when no message field exists, as in Python), else the
+    // sanitized body text.
+    let mut error_message = field_str(&["message", "error_description"]);
+    if error_message.is_none() {
+        error_message = field_str(&["error"]);
+    }
+    let error_message = match error_message {
+        Some(raw) => sanitized_message_excerpt(&raw),
+        None => sanitized_message_excerpt(body_text),
+    };
+    // Reset, in Python's source order over the available inputs.
+    let mut headers = parsed.as_ref().map(echoed_headers).unwrap_or_default();
+    text_echoed_headers(body_text, &mut headers);
+    let mut reset_at_unix: Option<f64> = None;
+    for payload in &payloads {
+        for key in ["resets_at", "reset_at"] {
+            if let Some(value) = payload.get(key) {
+                reset_at_unix = parse_absolute_value(value);
+                if reset_at_unix.is_some() {
+                    break;
+                }
+            }
+        }
+        if reset_at_unix.is_some() {
+            break;
+        }
+    }
+    if reset_at_unix.is_none() {
+        for payload in &payloads {
+            if let Some(secs) = payload
+                .get("resets_in_seconds")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                reset_at_unix = Some(now + secs);
+                break;
+            }
+        }
+    }
+    if reset_at_unix.is_none()
+        && let Some(raw) = headers.get("retry-after")
+    {
+        reset_at_unix = parse_retry_after_text(raw, now).map(|secs| now + secs);
+    }
+    if reset_at_unix.is_none() {
+        for payload in &payloads {
+            let secs = match payload.get("retry_after") {
+                Some(serde_json::Value::Number(n)) => {
+                    n.as_f64().filter(|v| v.is_finite()).map(|v| v.max(0.0))
+                }
+                Some(serde_json::Value::String(s)) => parse_retry_after_text(s, now),
+                _ => None,
+            };
+            if let Some(secs) = secs {
+                reset_at_unix = Some(now + secs);
+                break;
+            }
+        }
+    }
+    if reset_at_unix.is_none()
+        && let Some(raw) = headers.get("x-ratelimit-reset")
+    {
+        reset_at_unix = parse_absolute_text(raw);
+    }
+    let (account_window_open, account_window_spent) = unified_window_signals(&headers, body_text);
+    let unified_status = headers
+        .get("anthropic-ratelimit-unified-status")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let unified_blocking = matches!(
+        unified_status.as_deref(),
+        Some("rejected") | Some("blocked")
+    );
+    if reset_at_unix.is_none()
+        && unified_blocking
+        && let Some(raw) = headers.get("anthropic-ratelimit-unified-reset")
+    {
+        reset_at_unix = parse_absolute_text(raw);
+    }
+    if reset_at_unix.is_none() {
+        for name in [
+            "x-ratelimit-reset-requests",
+            "x-ratelimit-reset-tokens",
+            "anthropic-ratelimit-requests-reset",
+            "anthropic-ratelimit-tokens-reset",
+        ] {
+            if let Some(raw) = headers.get(name)
+                && let Some(secs) = header_reset_seconds(raw, now)
+            {
+                reset_at_unix = Some(now + secs);
+                break;
+            }
+        }
+    }
+    if reset_at_unix.is_none() && unified_blocking {
+        let mut earliest: Option<f64> = None;
+        for name in [
+            "anthropic-ratelimit-unified-5h-reset",
+            "anthropic-ratelimit-unified-7d-reset",
+        ] {
+            if let Some(raw) = headers.get(name)
+                && let Some(epoch) = parse_absolute_text(raw)
+                && epoch > now
+            {
+                earliest = Some(earliest.map_or(epoch, |b| b.min(epoch)));
+            }
+        }
+        reset_at_unix = earliest;
+    }
+    if reset_at_unix.is_none() {
+        reset_at_unix = reset_epoch_from_message(body_text, now);
+    }
+    AttemptSignals {
+        provider_error_code,
+        error_message,
+        reset_at_unix,
+        account_window_open,
+        account_window_spent,
+    }
+}
+
 impl PoolTransport {
     /// Build a pool from ordered rungs (primary first).
     pub fn new(entries: Vec<PoolEntry>) -> Result<Self, PoolError> {
@@ -1184,6 +2161,7 @@ impl PoolTransport {
         Ok(PoolTransport {
             entries,
             attempts: Arc::new(Mutex::new(Vec::new())),
+            preferred_start: Mutex::new(None),
         })
     }
 
@@ -1229,6 +2207,39 @@ impl PoolTransport {
             .push(record);
     }
 
+    /// Record the rung the next call should start at (`None` =
+    /// rung 0). Out-of-range values clamp to rung 0 at call time.
+    /// Intended to be recomputed by the owner before every serve
+    /// from live availability (see the type docs).
+    pub fn set_preferred_start(&self, start: Option<usize>) {
+        *self
+            .preferred_start
+            .lock()
+            .expect("pool preferred start poisoned") = start;
+    }
+
+    /// The recorded starting rung for the next call, when set.
+    pub fn preferred_start(&self) -> Option<usize> {
+        *self
+            .preferred_start
+            .lock()
+            .expect("pool preferred start poisoned")
+    }
+
+    /// Rung indices in the order the next call tries them:
+    /// preferred start forward, then the skipped prefix (wrap).
+    fn rung_order(&self) -> Vec<usize> {
+        let start = self
+            .preferred_start()
+            .filter(|index| *index < self.entries.len())
+            .unwrap_or(0);
+        (start..self.entries.len()).chain(0..start).collect()
+    }
+
+    fn signals_for(error: &TransportError) -> AttemptSignals {
+        attempt_signals(error, now_unix_f64())
+    }
+
     fn outcome_for(classified: &ClassifiedError, has_next_rung: bool) -> AttemptOutcome {
         let reason = classified.reason;
         let status_code = classified.status_code;
@@ -1253,8 +2264,10 @@ impl Transport for PoolTransport {
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
         let call_id = hermes_contracts::Uuid::new_v4().to_string();
-        let last_index = self.entries.len() - 1;
-        for (index, entry) in self.entries.iter().enumerate() {
+        let order = self.rung_order();
+        let last_position = order.len() - 1;
+        for (position, &index) in order.iter().enumerate() {
+            let entry = &self.entries[index];
             let rung_request = entry.request_for(req);
             let model_sent = rung_request.model.clone();
             match entry.transport.complete(&rung_request).await {
@@ -1267,13 +2280,19 @@ impl Transport for PoolTransport {
                         credential_label: entry.credential_label.clone(),
                         complete: true,
                         outcome: AttemptOutcome::Success,
+                        provider_error_code: None,
+                        error_message: None,
+                        reset_at_unix: None,
+                        account_window_open: false,
+                        account_window_spent: false,
                     });
                     return Ok(response);
                 }
                 Err(error) => {
                     let classified = classify_transport_error(&error, &entry.provider);
-                    let outcome = Self::outcome_for(&classified, index < last_index);
+                    let outcome = Self::outcome_for(&classified, position < last_position);
                     let advanced = matches!(outcome, AttemptOutcome::Advanced { .. });
+                    let signals = Self::signals_for(&error);
                     self.record(AttemptRecord {
                         call_id: call_id.clone(),
                         rung_index: index,
@@ -1282,6 +2301,11 @@ impl Transport for PoolTransport {
                         credential_label: entry.credential_label.clone(),
                         complete: true,
                         outcome,
+                        provider_error_code: signals.provider_error_code,
+                        error_message: signals.error_message,
+                        reset_at_unix: signals.reset_at_unix,
+                        account_window_open: signals.account_window_open,
+                        account_window_spent: signals.account_window_spent,
                     });
                     if advanced {
                         continue;
@@ -1298,8 +2322,10 @@ impl Transport for PoolTransport {
         req: &NormalizedRequest,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
         let call_id = hermes_contracts::Uuid::new_v4().to_string();
-        let last_index = self.entries.len() - 1;
-        for (index, entry) in self.entries.iter().enumerate() {
+        let order = self.rung_order();
+        let last_position = order.len() - 1;
+        for (position, &index) in order.iter().enumerate() {
+            let entry = &self.entries[index];
             let rung_request = entry.request_for(req);
             let model_sent = rung_request.model.clone();
             match entry.transport.stream(&rung_request).await {
@@ -1312,13 +2338,19 @@ impl Transport for PoolTransport {
                         credential_label: entry.credential_label.clone(),
                         complete: false,
                         outcome: AttemptOutcome::Success,
+                        provider_error_code: None,
+                        error_message: None,
+                        reset_at_unix: None,
+                        account_window_open: false,
+                        account_window_spent: false,
                     });
                     return Ok(events);
                 }
                 Err(error) => {
                     let classified = classify_transport_error(&error, &entry.provider);
-                    let outcome = Self::outcome_for(&classified, index < last_index);
+                    let outcome = Self::outcome_for(&classified, position < last_position);
                     let advanced = matches!(outcome, AttemptOutcome::Advanced { .. });
+                    let signals = Self::signals_for(&error);
                     self.record(AttemptRecord {
                         call_id: call_id.clone(),
                         rung_index: index,
@@ -1327,6 +2359,11 @@ impl Transport for PoolTransport {
                         credential_label: entry.credential_label.clone(),
                         complete: false,
                         outcome,
+                        provider_error_code: signals.provider_error_code,
+                        error_message: signals.error_message,
+                        reset_at_unix: signals.reset_at_unix,
+                        account_window_open: signals.account_window_open,
+                        account_window_spent: signals.account_window_spent,
                     });
                     if advanced {
                         continue;
@@ -2201,5 +3238,202 @@ mod tests {
         ] {
             assert_eq!(sanitize_error_text(benign), benign);
         }
+    }
+
+    fn signals(message: &str, now: f64) -> AttemptSignals {
+        attempt_signals(&TransportError::Provider(message.to_owned()), now)
+    }
+
+    #[test]
+    fn signals_parse_rate_headers_text_block() {
+        // Real response headers echoed by hermes-llm error_body:
+        // Retry-After seconds land in reset_at_unix.
+        let s = signals(
+            "HTTP 429: {\"error\":{\"code\":\"rate_limit_exceeded\"}}\n__rate_headers__\nretry-after: 45\nx-ratelimit-reset: 2000",
+            1_000.0,
+        );
+        assert_eq!(s.reset_at_unix, Some(1_045.0));
+        // HTTP-date Retry-After in the echoed block.
+        let s = signals(
+            "HTTP 429: slow down\n__rate_headers__\nretry-after: Thu, 01 Jan 1970 00:33:20 GMT",
+            1_000.0,
+        );
+        assert_eq!(s.reset_at_unix, Some(2_000.0));
+    }
+
+    #[test]
+    fn signals_extract_json_terminal_code_and_message() {
+        let s = signals(
+            r#"HTTP 401: {"error":{"code":"token_revoked","message":"Token revoked for this account"}}"#,
+            1_000.0,
+        );
+        assert_eq!(s.provider_error_code.as_deref(), Some("token_revoked"));
+        assert_eq!(
+            s.error_message.as_deref(),
+            Some("Token revoked for this account")
+        );
+        assert_eq!(s.reset_at_unix, None);
+        assert!(!s.account_window_open && !s.account_window_spent);
+        // Plain-text terminal tokens are found by scan.
+        let s = signals("HTTP 401: invalid_token", 1_000.0);
+        assert_eq!(s.provider_error_code.as_deref(), Some("invalid_token"));
+        let s = signals("HTTP 401: bad key", 1_000.0);
+        assert_eq!(s.provider_error_code, None);
+    }
+
+    #[test]
+    fn signals_parse_reset_sources_in_order() {
+        // Body retry_after seconds.
+        let s = signals(
+            r#"HTTP 429: {"error":{"code":"rate_limit_exceeded","retry_after":900}}"#,
+            1_000.0,
+        );
+        assert_eq!(s.reset_at_unix, Some(1_900.0));
+        // Body resets_in_seconds.
+        let s = signals(
+            r#"HTTP 429: {"error":{"resets_in_seconds":30995}}"#,
+            1_000.0,
+        );
+        assert_eq!(s.reset_at_unix, Some(31_995.0));
+        // Absolute reset_at wins over relative fields and grammar.
+        let s = signals(
+            r#"HTTP 429: {"error":{"reset_at":5000,"retry_after":900,"message":"resets in 2 hours"}}"#,
+            1_000.0,
+        );
+        assert_eq!(s.reset_at_unix, Some(5_000.0));
+        // Echoed Retry-After HTTP-date (2015-10-21T07:28:00Z = 1445412480).
+        let s = signals(
+            r#"HTTP 429: {"error":{"message":"slow down","metadata":{"headers":{"retry-after":"Wed, 21 Oct 2015 07:28:00 GMT"}}}}"#,
+            1_445_412_000.0,
+        );
+        assert_eq!(s.reset_at_unix, Some(1_445_412_480.0));
+        // Echoed x-ratelimit-reset epoch.
+        let s = signals(
+            r#"HTTP 429: {"error":{"metadata":{"headers":{"x-ratelimit-reset":"1700000000"}}}}"#,
+            1_000.0,
+        );
+        assert_eq!(s.reset_at_unix, Some(1_700_000_000.0));
+        // Message grammar: duration, explicit retry-after, ISO instant.
+        let s = signals("HTTP 429: usage limit reached, resets in 2 hours", 1_000.0);
+        assert_eq!(s.reset_at_unix, Some(1_000.0 + 7_200.0));
+        let s = signals("HTTP 429: Please try again in 6m0s", 1_000.0);
+        assert_eq!(s.reset_at_unix, Some(1_360.0));
+        let s = signals("HTTP 429: retry after 30 seconds", 1_000.0);
+        assert_eq!(s.reset_at_unix, Some(1_030.0));
+        let s = signals("HTTP 429: resets at 2023-11-14T22:13:20Z", 1_000.0);
+        assert_eq!(s.reset_at_unix, Some(1_700_000_000.0));
+        // No reset named anywhere.
+        let s = signals("HTTP 429: rate limit exceeded", 1_000.0);
+        assert_eq!(s.reset_at_unix, None);
+    }
+
+    #[test]
+    fn signals_read_anthropic_unified_echoes() {
+        let spent = signals(
+            r#"HTTP 429: {"error":{"message":"usage limit","metadata":{"headers":{"anthropic-ratelimit-unified-status":"rejected","anthropic-ratelimit-unified-representative-claim":"five_hour","anthropic-ratelimit-unified-5h-reset":"1700003600"}}}}"#,
+            1_700_000_000.0,
+        );
+        assert!(spent.account_window_spent, "{spent:?}");
+        assert!(!spent.account_window_open);
+        assert_eq!(spent.reset_at_unix, Some(1_700_003_600.0), "{spent:?}");
+        let open = signals(
+            r#"HTTP 429: {"error":{"message":"slow down","metadata":{"headers":{"anthropic-ratelimit-unified-status":"allowed"}}}}"#,
+            1_000.0,
+        );
+        assert!(open.account_window_open, "{open:?}");
+        assert!(!open.account_window_spent);
+        // A family claim rejected is not account-wide spent.
+        let family = signals(
+            r#"HTTP 429: {"error":{"metadata":{"headers":{"anthropic-ratelimit-unified-status":"rejected","anthropic-ratelimit-unified-representative-claim":"seven_day_opus"}}}}"#,
+            1_000.0,
+        );
+        assert!(!family.account_window_spent, "{family:?}");
+    }
+
+    #[test]
+    fn signals_never_carry_secrets() {
+        // Echoed-key shapes (sk- token run, bearer value) in the
+        // provider message must not survive into the excerpt.
+        let sk_secret = ["s", "k", "-"].concat() + "livingsample9876543210";
+        let bearer_secret = format!("bearervalue{}", "1357924680");
+        let raw = format!(
+            "HTTP 401: {{\"error\":{{\"code\":\"token_revoked\",\"message\":\"Invalid API key {sk_secret} echoed for Bearer {bearer_secret}\"}}}}"
+        );
+        let s = signals(&raw, 1_000.0);
+        assert_eq!(s.provider_error_code.as_deref(), Some("token_revoked"));
+        let message = s.error_message.expect("message excerpt present");
+        assert!(!message.contains(&sk_secret), "{message}");
+        assert!(!message.contains(&bearer_secret), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+    }
+
+    #[test]
+    fn attempt_record_signals_flow_to_records_and_old_json_reads() {
+        // Old payloads without the signal fields deserialize to defaults.
+        let legacy: AttemptRecord = serde_json::from_str(
+            r#"{"call_id":"c","rung_index":0,"provider":"openai","model":"m","credential_label":null,"complete":true,"outcome":"Success"}"#,
+        )
+        .expect("legacy record parses");
+        assert_eq!(legacy.provider_error_code, None);
+        assert_eq!(legacy.error_message, None);
+        assert_eq!(legacy.reset_at_unix, None);
+        assert!(!legacy.account_window_open && !legacy.account_window_spent);
+    }
+
+    #[tokio::test]
+    async fn pool_records_derived_signals_on_failure() {
+        let (primary, primary_t) = fake_with_error(TransportError::Provider(
+            r#"HTTP 401: {"error":{"code":"token_revoked","message":"revoked"}}"#.to_owned(),
+        ));
+        let second = FakeTransport::from_responses(vec![NormalizedResponse::text("ok")]);
+        let second_t: Arc<dyn Transport> = Arc::new(second.clone());
+        let pool = PoolTransport::new(vec![
+            PoolEntry::new("openai", primary_t),
+            PoolEntry::new("openai", second_t),
+        ])
+        .unwrap();
+        pool.complete(&req("m")).await.expect("second rung answers");
+        let attempts = pool.attempts();
+        assert_eq!(primary.request_count(), 1);
+        assert_eq!(
+            attempts[0].provider_error_code.as_deref(),
+            Some("token_revoked")
+        );
+        assert_eq!(attempts[0].error_message.as_deref(), Some("revoked"));
+        assert!(attempts[1].provider_error_code.is_none());
+    }
+
+    #[tokio::test]
+    async fn preferred_start_repicks_per_call_and_wraps() {
+        let primary = FakeTransport::from_steps(vec![
+            FakeStep::Error(TransportError::Provider("HTTP 500: boom".to_owned())),
+            FakeStep::Error(TransportError::Provider("HTTP 500: boom".to_owned())),
+        ]);
+        let primary_t: Arc<dyn Transport> = Arc::new(primary.clone());
+        let (secondary, secondary_t) =
+            fake_with_error(TransportError::Provider("HTTP 500: boom".to_owned()));
+        let pool = PoolTransport::new(vec![
+            PoolEntry::new("openai", primary_t),
+            PoolEntry::new("anthropic", secondary_t),
+        ])
+        .unwrap();
+        assert_eq!(pool.preferred_start(), None);
+        // Start at the second rung: it is tried first, then wrap to rung 0.
+        pool.set_preferred_start(Some(1));
+        assert_eq!(pool.preferred_start(), Some(1));
+        let error = pool.complete(&req("m")).await.unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        let attempts = pool.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].rung_index, 1, "call starts at preferred rung");
+        assert_eq!(attempts[1].rung_index, 0, "skipped prefix wraps last");
+        assert_eq!(secondary.request_count(), 1);
+        assert_eq!(primary.request_count(), 1);
+        // Out-of-range start clamps to rung 0.
+        pool.set_preferred_start(Some(99));
+        pool.complete(&req("m")).await.expect_err("both rungs fail");
+        let attempts = pool.attempts();
+        assert_eq!(attempts[2].rung_index, 0);
+        assert_eq!(attempts[3].rung_index, 1);
     }
 }

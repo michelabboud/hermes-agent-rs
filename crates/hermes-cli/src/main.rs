@@ -5161,7 +5161,7 @@ struct ChatContext {
     /// once at boot; `None` when no usable judge is configured,
     /// in which case `/curator run --consolidate` is prune-only
     /// with an explicit notice (never a fake merge).
-    curator_judge: Option<Arc<CuratorTransport>>,
+    curator_judge: Option<Arc<hermes_agent::curator_fork::CuratorTransport>>,
     /// Injected consolidation-fork turn runner (tests install a
     /// fake that stages drafts directly). `None` in production:
     /// the stage builds the real restricted-registry fork runner
@@ -5291,7 +5291,11 @@ fn build_chat_context_preflight<E: hermes_home::EnvSource>(
     let (gate_registry, gate_workspace) =
         gate_registry_for_workspace(&paths.profile_home, Some(&secrets));
     let goal_judge = make_goal_judge(&paths.profile_home, &model, &secrets);
-    let curator_judge = make_curator_consolidator(&paths.profile_home, &model, &secrets);
+    let curator_judge = hermes_agent::curator_fork::make_curator_consolidator(
+        &paths.profile_home,
+        &model,
+        &secrets,
+    );
     Ok(ChatContext {
         profile_name: profile.to_owned(),
         profile_home: paths.profile_home.clone(),
@@ -5527,20 +5531,6 @@ fn config_aux_goal_judge_at(home: &Path) -> AuxGoalJudgeConfig {
     }
 }
 
-/// `auxiliary.<task>.timeout` when a positive finite number;
-/// `None` keeps the caller's named default (upstream
-/// `_goal_judge_setting` falls back on non-positive/garbage).
-fn config_aux_timeout_at(home: &Path, task: &str) -> Option<f64> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    let timeout = value
-        .get("auxiliary")?
-        .get(task)?
-        .get("timeout")?
-        .as_f64()?;
-    (timeout.is_finite() && timeout > 0.0).then_some(timeout)
-}
-
 /// Default `auxiliary.goal_judge.timeout` in seconds (upstream
 /// `DEFAULT_JUDGE_TIMEOUT`, goals.py).
 const DEFAULT_GOAL_JUDGE_TIMEOUT_SECS: f64 = 30.0;
@@ -5624,139 +5614,10 @@ fn make_goal_judge(
     Some(Arc::new(GoalJudgeTransport {
         transport,
         model,
-        timeout_secs: config_aux_timeout_at(profile_home, "goal_judge")
+        timeout_secs: hermes_agent::curator_fork::config_aux_timeout_at(profile_home, "goal_judge")
             .unwrap_or(DEFAULT_GOAL_JUDGE_TIMEOUT_SECS),
         reasoning_effort,
         max_tokens: cfg.max_tokens.unwrap_or(DEFAULT_GOAL_JUDGE_MAX_TOKENS),
-    }))
-}
-
-/// `auxiliary.curator` resolution for the consolidation judge
-/// (upstream `agent/curator.py::_resolve_review_runtime`:
-/// `auxiliary.curator` first, legacy `curator.auxiliary` second,
-/// then the main chat model/provider at factory time).
-#[derive(Debug, Clone, Default)]
-struct AuxCuratorConfig {
-    provider: String,
-    model: String,
-    base_url: String,
-    api_key: String,
-    reasoning_effort: String,
-}
-
-fn config_aux_curator_at(home: &Path) -> AuxCuratorConfig {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok();
-    let value = text
-        .as_deref()
-        .and_then(|t| hermes_yaml::parse_yaml_to_value(t).ok());
-    let field = |path: &[&str], key: &str| {
-        let mut cur = value.as_ref();
-        for seg in path {
-            cur = cur.and_then(|v| v.get(*seg));
-        }
-        cur.and_then(|v| v.get(key))
-            .and_then(serde_json::Value::as_str)
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
-    };
-    let primary = |key: &str| field(&["auxiliary", "curator"], key);
-    let legacy = |key: &str| field(&["curator", "auxiliary"], key);
-    let pick = |key: &str| {
-        let v = primary(key);
-        if v.is_empty() { legacy(key) } else { v }
-    };
-    AuxCuratorConfig {
-        provider: pick("provider"),
-        model: pick("model"),
-        base_url: primary("base_url"),
-        api_key: primary("api_key"),
-        reasoning_effort: primary("reasoning_effort"),
-    }
-}
-
-/// Default `auxiliary.curator.timeout` in seconds (consolidation
-/// replies carry full umbrella bodies, so the budget is generous;
-/// overridable per profile via `config_aux_timeout_at`).
-const DEFAULT_CURATOR_TIMEOUT_SECS: f64 = 300.0;
-
-/// Curator consolidation wire: the `auxiliary.curator` transport
-/// plus its resolved model/effort/timeout. The consolidation fork
-/// turn runs the agent loop over this wire (see
-/// `tui::curator_fork_turn_sync`); transport errors/timeouts
-/// surface as `Err` strings the stage records as a prune-only
-/// consolidation failure.
-struct CuratorTransport {
-    transport: Arc<dyn Transport>,
-    model: String,
-    timeout_secs: f64,
-    reasoning_effort: Option<String>,
-}
-
-impl CuratorTransport {
-    /// Test constructor (fake-judge injection); production
-    /// construction goes through `make_curator_consolidator`.
-    #[cfg(test)]
-    pub(crate) fn new(transport: Arc<dyn Transport>, model: String, timeout_secs: f64) -> Self {
-        Self {
-            transport,
-            model,
-            timeout_secs,
-            reasoning_effort: None,
-        }
-    }
-
-    /// Inner wire transport (consolidation-fork turns run the
-    /// agent loop over it directly).
-    pub(crate) fn transport_arc(&self) -> Arc<dyn Transport> {
-        self.transport.clone()
-    }
-
-    /// Overall budget for one consolidation-fork turn (the
-    /// configured `auxiliary.curator` timeout).
-    pub(crate) fn timeout_duration(&self) -> Duration {
-        Duration::from_secs_f64(self.timeout_secs.max(0.0))
-    }
-}
-
-/// Build the consolidation judge from `auxiliary.curator`
-/// (legacy `curator.auxiliary` fallback), mirroring
-/// `make_goal_judge` resolution (same provider routing, key, and
-/// base rules via the shared judge helpers). Returns `None` —
-/// never a fake transport — for an unknown provider (one-time
-/// warning naming it) or when no API key resolves.
-fn make_curator_consolidator(
-    profile_home: &Path,
-    chat_model: &str,
-    secrets: &ProfileSecrets,
-) -> Option<Arc<CuratorTransport>> {
-    let cfg = config_aux_curator_at(profile_home);
-    let model = if cfg.model.is_empty() {
-        chat_model.to_owned()
-    } else {
-        cfg.model.clone()
-    };
-    let Some(wire) = judge_wire_for(&cfg.provider, &model) else {
-        let provider = cfg.provider.trim();
-        eprintln!(
-            "warning: auxiliary.curator provider '{provider}' is not available in \
-             this build (supported: openai, anthropic, openai-codex, auto); \
-             curator consolidation is unavailable."
-        );
-        return None;
-    };
-    let key = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets)?;
-    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
-    let effort_word = cfg.reasoning_effort.trim().to_lowercase();
-    let reasoning_effort = VALID_REASONING_EFFORTS
-        .contains(&effort_word.as_str())
-        .then(|| effort_word.clone());
-    let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
-    Some(Arc::new(CuratorTransport {
-        transport,
-        model,
-        timeout_secs: config_aux_timeout_at(profile_home, "curator")
-            .unwrap_or(DEFAULT_CURATOR_TIMEOUT_SECS),
-        reasoning_effort,
     }))
 }
 
@@ -7011,6 +6872,63 @@ fn cli_tool_registry_with_runner_and_clarify(
     secrets: Option<&ProfileSecrets>,
     clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
+    cli_tool_registry_with_runner_and_clarify_and_base_dir(
+        skills_roots,
+        profile_home,
+        store,
+        session_id,
+        turn_runner,
+        delegate_turn,
+        secrets,
+        clarify_prompt,
+        None,
+    )
+}
+
+/// [`cli_tool_registry_with_runner`] with an explicit registry
+/// base directory (phase-2 cwd channel): `Some(dir)` for an
+/// existing `dir` binds the core registry (terminal/file/
+/// execute_code) under it instead of the process cwd. The
+/// delegate-continue child turn passes the chat context's gate
+/// workspace here — `delegate_replay_turn` stamped it with the
+/// child's spawn cwd — so continued terminal calls run under
+/// the stamped cwd.
+#[allow(clippy::too_many_arguments)]
+fn cli_tool_registry_with_runner_and_base_dir(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    store: Arc<StoreHolder>,
+    session_id: &str,
+    turn_runner: Option<Arc<dyn CronTurnRunner>>,
+    delegate_turn: Option<DelegateTurnFactory>,
+    secrets: Option<&ProfileSecrets>,
+    base_dir: Option<&Path>,
+) -> Result<Arc<HermesToolRegistry>, String> {
+    cli_tool_registry_with_runner_and_clarify_and_base_dir(
+        skills_roots,
+        profile_home,
+        store,
+        session_id,
+        turn_runner,
+        delegate_turn,
+        secrets,
+        None,
+        base_dir,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cli_tool_registry_with_runner_and_clarify_and_base_dir(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    store: Arc<StoreHolder>,
+    session_id: &str,
+    turn_runner: Option<Arc<dyn CronTurnRunner>>,
+    delegate_turn: Option<DelegateTurnFactory>,
+    secrets: Option<&ProfileSecrets>,
+    clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
+    base_dir: Option<&Path>,
+) -> Result<Arc<HermesToolRegistry>, String> {
     // Wave 10 extraction: the core registry (file tools, search,
     // skill view, terminal) is built by the shared agent-crate
     // builder; the CLI layers its memory + cronjob tools on top.
@@ -7023,8 +6941,14 @@ fn cli_tool_registry_with_runner_and_clarify(
     // gate (`approval.rs`) still classifies its Python source
     // exactly like a terminal command before dispatch, so this
     // cannot bypass terminal approvals.
-    let registry =
-        hermes_agent::turn_factory::build_core_tool_registry(skills_roots, profile_home, secrets)?;
+    let registry = hermes_agent::turn_factory::build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
+        skills_roots,
+        profile_home,
+        secrets,
+        None,
+        None,
+        base_dir,
+    )?;
     register_memory_tool(&registry, profile_home).map_err(|e| e.to_string())?;
     register_cronjob_tool(&registry, profile_home, skills_roots, turn_runner)
         .map_err(|e| e.to_string())?;
@@ -8214,6 +8138,10 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             cwd: std::env::current_dir()
                 .ok()
                 .map(|dir| dir.to_string_lossy().into_owned()),
+            // Phase-2 identity is minted/stamped by the runner at
+            // spawn, never probed from the turn seam.
+            subagent_id: None,
+            root_session: None,
         })
     }
 
@@ -8247,10 +8175,12 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
     /// cloned context's model, stamped provider/toolsets replace
     /// the registration-time overrides, and a still-existing
     /// stamped cwd becomes the continued child's gate workspace.
-    /// (The terminal tool's base directory is built inside the
-    /// turn-factory registry builder, outside this seam; the
-    /// stamped cwd is carried here and applied to the one
-    /// workspace field this context owns.)
+    /// Phase-2 cwd channel: the child turn's registry builder
+    /// (`run_one_turn_inner_ex_steer`) threads this context's
+    /// `gate_workspace` into the core registry base dir, so
+    /// terminal/file calls in the continued child run under the
+    /// stamped cwd (see
+    /// `build_core_tool_registry_with_kanban_identity_and_model_and_base_dir`).
     fn delegate_replay_turn(
         &self,
         child_session_id: &str,
@@ -8615,8 +8545,9 @@ fn delegate_records_readonly(
                 "SELECT id, prompt, parent_session, state, result_text, error, \
                         created_ts, started_ts, finished_ts, child_session_id, goal, \
                         context, toolsets_json, model, provider, endpoint_sha256, \
-                        route_json, cwd, claim_owner FROM delegations \
-                        ORDER BY created_ts DESC, id DESC",
+                        route_json, cwd, claim_owner, subagent_id, root_session \
+                        FROM delegations \
+                        ORDER BY created_ts DESC, rowid DESC",
             )?;
             let mapped = stmt.query_map([], |row| {
                 // Read-only mirror of hermes-cron's row decoder
@@ -8647,6 +8578,8 @@ fn delegate_records_readonly(
                     route_json: row.get(16)?,
                     cwd: row.get(17)?,
                     claim_owner: row.get(18)?,
+                    subagent_id: row.get(19)?,
+                    root_session: row.get(20)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -8659,20 +8592,22 @@ fn delegate_records_readonly(
     Ok(rows)
 }
 
-/// This conversation's owned delegation row for `sid`, if any
-/// (ownership = persisted `parent_session`, upstream registry.py
-/// `_owns_subagent_record` durable-lineage tier). Read through
-/// [`delegate_records_readonly`] — never opens/caches a writer
-/// just to look a row up.
+/// This conversation's owned delegation row for `sid`, if any.
+/// Phase-2 addressing: `sid` may be the stable `subagent_id`
+/// (resolves to the latest owned generation) or a phase-1
+/// delegation id (exact row); ownership = exact stamped parent
+/// OR stamped ancestor `root_session` (upstream registry.py
+/// `_owns_subagent_record` durable-lineage tier, within stamped
+/// data). Read through [`delegate_records_readonly`] — never
+/// opens/caches a writer just to look a row up.
 fn delegate_owned_row(
     profile_home: &Path,
     parent_session: &str,
     cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
     sid: &str,
 ) -> Result<Option<hermes_cron::DelegationRecord>, String> {
-    Ok(delegate_records_readonly(profile_home, cell)?
-        .into_iter()
-        .find(|row| row.id == sid && row.parent_session.as_deref() == Some(parent_session)))
+    let rows = delegate_records_readonly(profile_home, cell)?;
+    Ok(hermes_cron::delegate::resolve_delegation_ref(&rows, sid, parent_session).cloned())
 }
 
 /// Release the shared runner (and its store's exclusive writer
@@ -8844,13 +8779,27 @@ fn delegate_list_payload(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .trim();
+    // Phase-2 addressing: a `subagent_id` filter resolves to the
+    // latest OWNED generation (or the exact row for a phase-1
+    // delegation id); an unfiltered list shows every owned row,
+    // newest first, ancestor-owned rows included.
+    let only_row_id = if only.is_empty() {
+        None
+    } else {
+        match hermes_cron::delegate::resolve_delegation_ref(&rows, only, parent_session) {
+            Some(row) => Some(row.id.clone()),
+            None => return delegate_not_live_error(only),
+        }
+    };
     let now_ts = jiff::ZonedDateTime::now().timestamp().as_second();
     let mut entries: Vec<serde_json::Value> = Vec::new();
     for row in &rows {
-        if row.parent_session.as_deref() != Some(parent_session) {
+        if !hermes_cron::delegate::record_owned_by(row, parent_session) {
             continue;
         }
-        if !only.is_empty() && row.id != only {
+        if let Some(resolved_id) = &only_row_id
+            && row.id != *resolved_id
+        {
             continue;
         }
         // Stamped goal wins over the flattened turn prompt (a
@@ -8860,7 +8809,8 @@ fn delegate_list_payload(
         let goal: String = goal_source.chars().take(200).collect();
         let since = row.started_ts.unwrap_or(row.created_ts);
         entries.push(serde_json::json!({
-            "subagent_id": row.id,
+            "subagent_id": row.subagent_id.clone().unwrap_or_else(|| row.id.clone()),
+            "delegation_id": row.id,
             "parent_id": row.parent_session,
             "goal": goal,
             "status": row.state.as_str(),
@@ -8924,11 +8874,14 @@ fn delegate_stop_payload(
         Ok(runner) => runner,
         Err(e) => return delegate_action_error(e),
     };
-    match runner.cancel(&sid) {
+    // Cancel the RESOLVED row (a stable subagent_id addresses its
+    // latest generation, whose delegation id owns the token).
+    match runner.cancel(&row.id) {
         Ok(true) => serde_json::json!({
             "success": true,
             "action": "stop",
             "subagent_id": sid,
+            "delegation_id": row.id,
             "status": "interrupt_requested",
             "note": "The subagent was cancelled: its record is 'cancelled' and its \
                      cancellation token was fired, so it stops at its next iteration \
@@ -9026,10 +8979,12 @@ fn delegate_steer_payload(
 ///    one continue wins; a loser gets a named refusal. Every
 ///    pre-run refusal below releases the claim, leaving the
 ///    resume spec unconsumed for a retry.
-/// 2. Ownership: the stamped `parent_session` must equal this
-///    conversation exactly (phase 1 keeps exact-parent addressing;
-///    ancestor-lineage ownership arrives with phase-2
-///    subagent-id addressing). A live child gets the steer-pointer
+/// 2. Addressing/ownership (phase 2): `subagent_id` resolves to
+///    the latest row owned by this conversation (exact stamped
+///    parent OR stamped ancestor `root_session`); a phase-1
+///    delegation id still names its exact row. A legacy source
+///    row without a stable id is backfilled (minted + persisted)
+///    before proceeding. A live child gets the steer-pointer
 ///    refusal.
 /// 3. Transcript: a probed-empty saved transcript refuses by name
 ///    (upstream `_start`); a seam that cannot probe keeps the
@@ -9079,9 +9034,39 @@ async fn delegate_continue_payload(
         Ok(runner) => runner,
         Err(e) => return delegate_action_error(e),
     };
-    // Resume spec from the writer store (the claim below needs
-    // the writer anyway; the read-only path cannot claim).
-    let spec = match runner.resume_spec(&sid) {
+    // Phase-2 resolution on the writer store (the claim below
+    // needs the writer anyway; the read-only path cannot claim):
+    // a stable subagent_id names its latest owned generation, a
+    // delegation id its exact row. Unknown or unowned resolves
+    // to the same named not-found refusal phase 1 used (and no
+    // claim is ever taken on a stranger's row).
+    let source = match runner.resolve_owned(&sid, parent_session) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return delegate_action_error(format!(
+                "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
+                 (unknown id, not yours, or no longer retained). Spawn a new task instead."
+            ));
+        }
+        Err(e) => return delegate_action_error(e.to_string()),
+    };
+    let source_id = source.id.clone();
+    // Legacy backfill: a source row predating stable identity
+    // mints + persists its subagent_id on this first continue, so
+    // the resumed generation (and every later one) shares it.
+    let effective_sid = match runner.ensure_subagent_id(&source_id) {
+        Ok(Some(sa)) => sa,
+        Ok(None) => {
+            return delegate_action_error(format!(
+                "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
+                 (unknown id, not yours, or no longer retained). Spawn a new task instead."
+            ));
+        }
+        Err(e) => return delegate_action_error(e.to_string()),
+    };
+    // Resume spec for the resolved source row (claim semantics
+    // below still gate on that row's CAS claim_owner).
+    let spec = match runner.resume_spec(&source_id) {
         Ok(Some(spec)) => spec,
         Ok(None) => {
             return delegate_action_error(format!(
@@ -9091,19 +9076,13 @@ async fn delegate_continue_payload(
                  Spawn a new task with action='spawn' instead. Nothing was run."
             ));
         }
-        Err(hermes_cron::CronError::NotFound(_)) => {
-            return delegate_action_error(format!(
-                "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
-                 (unknown id, not yours, or no longer retained). Spawn a new task instead."
-            ));
-        }
         Err(e) => return delegate_action_error(e.to_string()),
     };
     // Claim FIRST (upstream `resumable.claim`): one guarded UPDATE
-    // on the terminal row. The token is minted per call and never
-    // printed.
+    // on the terminal source row. The token is minted per call and
+    // never printed.
     let claim_token = delegate_child_session_id();
-    let claimed = match runner.claim_continue(&sid, &claim_token) {
+    let claimed = match runner.claim_continue(&source_id, &claim_token) {
         Ok(claimed) => claimed,
         Err(e) => {
             return delegate_action_error(format!(
@@ -9129,9 +9108,16 @@ async fn delegate_continue_payload(
     }
     // From here the claim is held: every refusal releases it.
     let release_claim = |runner: &hermes_cron::DelegateRunner| {
-        let _ = runner.release_claim(&sid, &claim_token);
+        let _ = runner.release_claim(&source_id, &claim_token);
     };
-    if spec.parent_session.as_deref() != Some(parent_session) {
+    // Ownership re-check on the claimed source (exact parent OR
+    // stamped ancestor root, the spec's two ownership fields):
+    // resolution already scoped to owned rows, so this only
+    // fires if the row changed under us — the claim is released
+    // either way, leaving the spec unconsumed.
+    if spec.parent_session.as_deref() != Some(parent_session)
+        && spec.root_session.as_deref() != Some(parent_session)
+    {
         release_claim(&runner);
         return delegate_action_error(format!(
             "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
@@ -9222,6 +9208,14 @@ async fn delegate_continue_payload(
     // The resumed row carries the same stamps forward (its own
     // later continue replays them), with the intersected toolsets
     // the replay actually runs under.
+    // Phase-2 identity carried to the new generation: same
+    // stable subagent_id (backfilled above when legacy), same
+    // ancestor root (the caller's own session when the source
+    // row was unstamped — a top-level parent continuing here).
+    let effective_root = spec
+        .root_session
+        .clone()
+        .unwrap_or_else(|| parent_session.to_owned());
     let resumed_stamps = hermes_cron::store::DelegationStamps {
         goal: spec.goal.clone().or_else(|| Some(spec.prompt.clone())),
         context: spec.context.clone(),
@@ -9231,6 +9225,8 @@ async fn delegate_continue_payload(
         endpoint_sha256: spec.endpoint_sha256.clone(),
         route_json: spec.route_json.clone(),
         cwd: spec.cwd.clone(),
+        subagent_id: Some(effective_sid.clone()),
+        root_session: Some(effective_root.clone()),
     };
     let request = hermes_cron::DelegateRequest {
         id: None,
@@ -9238,6 +9234,8 @@ async fn delegate_continue_payload(
         parent_session: Some(parent_session.to_owned()),
         child_session_id: Some(spec.child_session_id.clone()),
         stamps: Some(resumed_stamps),
+        subagent_id: Some(effective_sid.clone()),
+        root_session: Some(effective_root),
     };
     let new_id = match runner.spawn(request, turn) {
         Ok(id) => id,
@@ -9255,10 +9253,15 @@ async fn delegate_continue_payload(
             if result.state.is_terminal() {
                 delegate_drop_runner_if_idle(cell);
             }
+            // Phase-1 payload kept (`new_subagent_id` = the new
+            // delegation row id) alongside the stable identity:
+            // `subagent_id` is the child's stable sa- id, shared
+            // by every generation; `delegation_id` names this run.
             let mut payload = serde_json::json!({
                 "success": true,
                 "action": "continue",
-                "subagent_id": sid,
+                "subagent_id": effective_sid,
+                "delegation_id": new_id,
                 "child_session_id": spec.child_session_id,
                 "new_subagent_id": new_id,
                 "state": result.state.as_str(),
@@ -9451,12 +9454,17 @@ async fn delegate_tool_payload(
         let mut stamps = turn.delegate_stamps().unwrap_or_default();
         stamps.goal = Some(goal.clone());
         stamps.context = Some(context.clone());
+        // Phase-2 identity: subagent_id None mints at this first
+        // spawn in the runner; root None inherits from the
+        // parent child's row or roots at this parent session.
         let request = hermes_cron::DelegateRequest {
             id: None,
             prompt,
             parent_session: Some(parent_session.to_owned()),
             child_session_id: Some(child_session_id.clone()),
             stamps: Some(stamps),
+            subagent_id: None,
+            root_session: None,
         };
         match runner.spawn(request, turn) {
             Ok(id) => spawned.push((index, goal.clone(), id)),
@@ -9478,6 +9486,7 @@ async fn delegate_tool_payload(
                     "index": index,
                     "goal": goal,
                     "delegation_id": id,
+                    "subagent_id": result.subagent_id,
                     "state": result.state.as_str(),
                 });
                 if let Some(text) = &result.text {
@@ -10510,7 +10519,7 @@ async fn run_one_turn_inner_ex_steer(
     // not just the first hop.
     let gated = child_turn_registry(
         ctx,
-        cli_tool_registry_with_runner(
+        cli_tool_registry_with_runner_and_base_dir(
             &ctx.skills_roots,
             &ctx.profile_home,
             ctx.store.clone(),
@@ -10518,6 +10527,12 @@ async fn run_one_turn_inner_ex_steer(
             cron_turn_runner_for(ctx, depth, overrides, unattended),
             delegate_turn_fn_for(ctx, depth, overrides, unattended),
             Some(&ctx.secrets),
+            // Phase-2 cwd channel: a continued delegate child's
+            // context carries the stamped spawn cwd as its gate
+            // workspace (delegate_replay_turn); ordinary turns
+            // carry the canonical launch workspace, which is the
+            // process cwd the registry would use anyway.
+            ctx.gate_workspace.as_deref(),
         )?,
         unattended,
         None,
@@ -22982,7 +22997,10 @@ mod tests {
         let aux = config_aux_goal_judge_at(dir.path());
         assert_eq!(aux.provider, "OLLAMA");
         assert_eq!(aux.reasoning_effort, "HIGH");
-        assert_eq!(config_aux_timeout_at(dir.path(), "goal_judge"), Some(12.5));
+        assert_eq!(
+            hermes_agent::curator_fork::config_aux_timeout_at(dir.path(), "goal_judge"),
+            Some(12.5)
+        );
         // Non-OpenAI provider: honestly unavailable, never faked.
         assert!(make_goal_judge(dir.path(), "gpt-4o", &secrets_for(dir.path())).is_none());
         // Garbage values fall back to defaults (enabled, unset
@@ -22994,7 +23012,10 @@ mod tests {
         .expect("config");
         assert!(config_compression_enabled_at(dir.path()));
         assert_eq!(config_compression_threshold_at(dir.path()), None);
-        assert_eq!(config_aux_timeout_at(dir.path(), "goal_judge"), None);
+        assert_eq!(
+            hermes_agent::curator_fork::config_aux_timeout_at(dir.path(), "goal_judge"),
+            None
+        );
     }
 
     #[test]
@@ -24764,6 +24785,8 @@ mod tests {
                 .to_string(),
             ),
             cwd: Some("/nonexistent-probe-cwd".to_owned()),
+            subagent_id: None,
+            root_session: None,
         }
     }
 
@@ -25179,6 +25202,309 @@ mod tests {
         assert_eq!(out["success"], true, "{out}");
     }
 
+    /// Phase-2 stable identity: spawn mints `sa-<hex>` once,
+    /// distinct from the delegation id; two sequential continues
+    /// addressed by the stable id share it (and the child
+    /// session) with distinct delegation ids; status by stable
+    /// id resolves the latest generation while delegation-id
+    /// addressing still names its exact row (phase 1).
+    #[tokio::test]
+    async fn delegate_phase2_stable_id_survives_two_continues_latest_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let first_id = probe_spawn(&registry, "write the parser", "").await;
+        let first = probe_row(home, &first_id);
+        let sa = first.subagent_id.clone().expect("minted at spawn");
+        assert!(
+            sa.starts_with("sa-") && sa.len() == 19,
+            "sa-<16hex>, got {sa}"
+        );
+        assert_ne!(sa, first_id, "stable id distinct from delegation id");
+        assert_eq!(first.root_session.as_deref(), Some("parent-session"));
+        let child = first.child_session_id.clone().expect("child session");
+        // Continue #1 and #2 both addressed by the STABLE id.
+        let mut last_id = first_id.clone();
+        for message in ["follow up one", "follow up two"] {
+            let out = probe_dispatch(
+                &registry,
+                serde_json::json!({
+                    "action": "continue", "subagent_id": sa, "message": message,
+                }),
+            )
+            .await;
+            assert_eq!(out["success"], true, "{out}");
+            assert_eq!(out["subagent_id"], sa.as_str(), "{out}");
+            let new_id = out["new_subagent_id"].as_str().expect("new id").to_owned();
+            assert_eq!(out["delegation_id"], new_id.as_str(), "{out}");
+            assert_ne!(new_id, last_id, "{out}");
+            let row = probe_row(home, &new_id);
+            assert_eq!(row.subagent_id.as_deref(), Some(sa.as_str()));
+            assert_eq!(row.child_session_id.as_deref(), Some(child.as_str()));
+            last_id = new_id;
+        }
+        assert_eq!(probe_row_count(home), 3, "spawn + two continue rows");
+        // Status by stable id -> latest generation only.
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({"action": "status", "subagent_id": sa}),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["count"], 1, "{out}");
+        assert_eq!(out["subagents"][0]["subagent_id"], sa.as_str(), "{out}");
+        assert_eq!(
+            out["subagents"][0]["delegation_id"],
+            last_id.as_str(),
+            "{out}"
+        );
+        // Status by the FIRST delegation id still names that row.
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({"action": "status", "subagent_id": first_id}),
+        )
+        .await;
+        assert_eq!(out["count"], 1, "{out}");
+        assert_eq!(
+            out["subagents"][0]["delegation_id"],
+            first_id.as_str(),
+            "{out}"
+        );
+    }
+
+    /// Phase-2 ancestor ownership: a leaf row rooted at
+    /// `root-session` (parent = the middle child) is bendable by
+    /// the root ancestor but refused for a stranger — with no
+    /// claim left held after the refusal (owner retry succeeds).
+    #[tokio::test]
+    async fn delegate_phase2_ancestor_can_continue_stranger_cannot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Seed mid (root -> delegate-mid) and leaf (delegate-mid
+        // -> delegate-leaf) through a direct runner; the leaf
+        // inherits root_session=root-session at spawn.
+        let leaf_sa;
+        let leaf_id;
+        {
+            let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let runner = delegate_runner_for(home, &cell).expect("runner");
+            let echo: Arc<dyn hermes_cron::TurnFn> = Arc::new(FakeDelegateTurn {
+                seen: std::sync::Mutex::new(Vec::new()),
+            });
+            let mut mid =
+                hermes_cron::DelegateRequest::new("middle task").with_child_session("delegate-mid");
+            mid.parent_session = Some("root-session".to_owned());
+            let mid_id = runner.spawn(mid, echo.clone()).unwrap();
+            runner.wait(&mid_id, Duration::from_secs(5)).await.unwrap();
+            let mut leaf =
+                hermes_cron::DelegateRequest::new("leaf task").with_child_session("delegate-leaf");
+            leaf.parent_session = Some("delegate-mid".to_owned());
+            leaf_id = runner.spawn(leaf, echo).unwrap();
+            runner.wait(&leaf_id, Duration::from_secs(5)).await.unwrap();
+            let leaf_row = runner.result(&leaf_id).unwrap();
+            leaf_sa = leaf_row.subagent_id.clone().expect("leaf sa");
+            assert!(leaf_sa.starts_with("sa-"));
+            // Release the writer flock before probe registries open it.
+            *cell.lock().expect("cell") = None;
+            drop(runner);
+        }
+        let leaf = probe_row(home, &leaf_id);
+        assert_eq!(leaf.root_session.as_deref(), Some("root-session"));
+        assert_eq!(leaf.parent_session.as_deref(), Some("delegate-mid"));
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        // Stranger first: refused by name, nothing claimed, no row.
+        let stranger = probe_registry(home, "other-session", control.clone());
+        let out = probe_dispatch(
+            &stranger,
+            serde_json::json!({
+                "action": "continue", "subagent_id": leaf_sa, "message": "intrude",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("No finished subagent"),
+            "{out}"
+        );
+        assert_eq!(probe_row(home, &leaf_id).claim_owner, None, "no claim held");
+        assert_eq!(probe_row_count(home), 2, "nothing ran");
+        drop(stranger);
+        // Ancestor root continues the leaf by its stable id.
+        let root = probe_registry(home, "root-session", control.clone());
+        let out = probe_dispatch(
+            &root,
+            serde_json::json!({
+                "action": "continue", "subagent_id": leaf_sa, "message": "ancestor follow-up",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["subagent_id"], leaf_sa.as_str(), "{out}");
+        let resumed = probe_row(home, out["delegation_id"].as_str().expect("delegation id"));
+        assert_eq!(resumed.subagent_id.as_deref(), Some(leaf_sa.as_str()));
+        assert_eq!(resumed.child_session_id.as_deref(), Some("delegate-leaf"));
+        assert_eq!(resumed.root_session.as_deref(), Some("root-session"));
+        assert_eq!(resumed.parent_session.as_deref(), Some("root-session"));
+    }
+
+    /// Phase-2 legacy backfill: a pre-stamp row (no subagent_id)
+    /// addressed by delegation id mints + persists its stable id
+    /// on first continue; the resumed generation shares it.
+    #[tokio::test]
+    async fn delegate_phase2_legacy_row_backfills_subagent_id_on_first_continue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            store
+                .create_delegation(
+                    "d-legacy-phase2",
+                    "old prompt",
+                    Some("parent-session"),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .expect("legacy row");
+            assert!(
+                store
+                    .set_delegation_child_session("d-legacy-phase2", "delegate-legacy-x")
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .transition_delegation(
+                        "d-legacy-phase2",
+                        hermes_cron::DelegationState::Pending,
+                        hermes_cron::DelegationState::Done,
+                        Some("old result"),
+                        None,
+                        &jiff::ZonedDateTime::now(),
+                    )
+                    .unwrap()
+            );
+            assert_eq!(
+                store
+                    .get_delegation("d-legacy-phase2")
+                    .unwrap()
+                    .unwrap()
+                    .subagent_id,
+                None,
+                "legacy row starts unstamped"
+            );
+        }
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": "d-legacy-phase2", "message": "resume legacy",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        let sa = out["subagent_id"].as_str().expect("stable id").to_owned();
+        assert!(sa.starts_with("sa-") && sa.len() == 19, "backfilled {sa}");
+        let source = probe_row(home, "d-legacy-phase2");
+        assert_eq!(
+            source.subagent_id.as_deref(),
+            Some(sa.as_str()),
+            "persisted"
+        );
+        let resumed = probe_row(home, out["delegation_id"].as_str().expect("delegation id"));
+        assert_eq!(resumed.subagent_id.as_deref(), Some(sa.as_str()));
+        assert_eq!(
+            resumed.child_session_id.as_deref(),
+            Some("delegate-legacy-x")
+        );
+        // And the backfilled id addresses the latest generation.
+        let status = probe_dispatch(
+            &registry,
+            serde_json::json!({"action": "status", "subagent_id": sa}),
+        )
+        .await;
+        assert_eq!(status["count"], 1, "{status}");
+        assert_eq!(
+            status["subagents"][0]["delegation_id"],
+            resumed.id.as_str(),
+            "{status}"
+        );
+    }
+
+    /// Phase-2 cwd channel end-to-end at the CLI seams: a row
+    /// stamped with an existing cwd replays with that cwd (the
+    /// probe records the replay overrides), and the child-turn
+    /// registry builder actually binds terminal under it
+    /// (`pwd` prints the stamped dir, canonicalized).
+    #[tokio::test]
+    async fn delegate_phase2_continue_replays_stamped_cwd_into_child_registry() {
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let stamped = tempfile::tempdir().expect("stamped cwd");
+        let stamped_cwd = stamped.path().to_string_lossy().into_owned();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(stamped_cwd.clone());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "cwd task", "").await;
+        assert_eq!(
+            probe_row(home, &sid).cwd.as_deref(),
+            Some(stamped_cwd.as_str())
+        );
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "in stamped cwd",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        let replay_cwd = {
+            let replays = control.replays.lock().expect("replays lock");
+            assert_eq!(replays.len(), 1, "{replays:?}");
+            replays[0].1.cwd.clone()
+        };
+        assert_eq!(replay_cwd.as_deref(), Some(stamped_cwd.as_str()));
+        // The registry the continued child turn builds through
+        // (`run_one_turn_inner_ex_steer` -> base-dir wrapper)
+        // runs terminal pwd under the stamped cwd.
+        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let child_registry = cli_tool_registry_with_runner_and_base_dir(
+            &[],
+            home,
+            store,
+            "delegate-cwd-child",
+            None,
+            None,
+            None,
+            Some(stamped.path()),
+        )
+        .expect("child registry");
+        let canonical = std::fs::canonicalize(stamped.path())
+            .expect("canonical")
+            .to_string_lossy()
+            .into_owned();
+        let out = child_registry
+            .dispatch(hermes_contracts::ToolCall {
+                name: "terminal".to_owned(),
+                arguments: serde_json::json!({"command": "pwd"}),
+            })
+            .await
+            .expect("pwd dispatch");
+        assert!(
+            out.to_string().contains(&canonical),
+            "terminal pwd must be the stamped cwd {canonical}: {out}"
+        );
+    }
+
     #[test]
     fn delegate_child_stamps_resolve_provider_and_endpoint_digest() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -25336,6 +25662,8 @@ mod tests {
                     parent_session: Some("parent-session".to_owned()),
                     child_session_id: Some("delegate-settle-test".to_owned()),
                     stamps: None,
+                    subagent_id: None,
+                    root_session: None,
                 },
                 Arc::new(SettleBlockingTurn),
             )
@@ -25430,6 +25758,8 @@ mod tests {
                     parent_session: Some("parent-session".to_owned()),
                     child_session_id: Some(session.to_owned()),
                     stamps: None,
+                    subagent_id: None,
+                    root_session: None,
                 },
                 Arc::new(StubbornTurn {
                     session_id: session.to_owned(),

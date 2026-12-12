@@ -1214,19 +1214,23 @@ pub async fn serve_daemon_with(
     // per profile when the curator gates pass (enabled, not
     // paused, interval due with first-tick seeding, measured
     // idle, cross-process claim free, estop clear), on the
-    // hourly upstream housekeeping cadence. Named limitation:
-    // the LLM consolidation fork is not wired in this daemon —
-    // the prune pass only, recorded as such in every summary.
-    // Same diversion refusal as the other drivers.
+    // hourly upstream housekeeping cadence, followed under the
+    // same claim by the optional LLM consolidation fork
+    // (`curator.consolidate`) over the shared startup env
+    // snapshot. Same diversion refusal as the other drivers.
     let curator_task = if ticker_refused {
         None
     } else {
         let task = tokio::spawn(
-            crate::curator_driver::CuratorDriver::production(home.clone(), python_root.clone())
-                .run(shutdown_tx.subscribe()),
+            crate::curator_driver::CuratorDriver::production_with_env_snapshot(
+                home.clone(),
+                python_root.clone(),
+                env_snapshot.clone(),
+            )
+            .run(shutdown_tx.subscribe()),
         );
         eprintln!(
-            "hermes-agent gateway: curator driver active: idle skill-maintenance prune pass every {}s per profile (gates from curator config: interval_hours/min_idle_hours, .curator_state paused + last_run_at); note: LLM consolidation fork not wired in this daemon, prune pass only",
+            "hermes-agent gateway: curator driver active: idle skill-maintenance prune pass plus optional LLM consolidation fork every {}s per profile (gates from curator config: interval_hours/min_idle_hours, .curator_state paused + last_run_at)",
             crate::curator_driver::CURATOR_DRIVER_INTERVAL_SECS
         );
         Some(task)
