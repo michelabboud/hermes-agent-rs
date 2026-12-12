@@ -28,7 +28,15 @@
 //! (backup chunk/download, import, transfer), `cron.py`
 //! (runs/cancel/fire/blueprints), `messaging.py` catalog install,
 //! `messaging_relay.py`, and `gateway_connections_reach.py`
-//! (oauth/ssh). Page routes (`/webapp/*`) are deliberately not
+//! (oauth/ssh). Wave B6-1 adds named refusals for
+//! `backend_migration.py` (apply/restore/status), `config_env.py`
+//! egress status, `memory_providers.py`, the nous handoff in
+//! `oauth.py`, credentials-pool delete and hooks writes in
+//! `ops.py`, the profiles sessions views, the `sessions.py`
+//! management subroutes, skills writes and hub routes in
+//! `skills.py`, health idle/retirement and ops
+//! dump/debug-share/config-migrate in `status.py`, and chat
+//! file-upload in `uploads.py`. Page routes (`/webapp/*`) are deliberately not
 //! registered here: the SPA fallback in `http.rs` keeps serving
 //! them.
 
@@ -340,6 +348,230 @@ pub async fn gateway_connections_ssh_unavailable() -> Response {
     not_implemented(GATEWAY_CONNECTIONS_SSH_UNAVAILABLE)
 }
 
+// ---- wave B6-1: silent routes become named refusals ---------------------------
+//
+// Each route below exists upstream but had no Rust handler, so it
+// fell through to the SPA fallback's generic 404 (or a bare 405 on
+// a same-path GET route). Every one is now an explicit 501 naming
+// what is not wired. Routes whose static segment collides with a
+// real `/api/sessions/{id}` handler register only the upstream
+// method, so a real session id spelling the same word still
+// serves its GET/DELETE detail flows.
+
+const BACKEND_MIGRATION_UNAVAILABLE: &str = "backend migration is not available in this build";
+/// `/api/gateway/migrate/backends/{apply,restore,status}` —
+/// upstream `web_routers/backend_migration.py`. The real
+/// `GET .../plan` stays in `dashboard_api_migrate.rs`.
+pub async fn backend_migration_unavailable() -> Response {
+    not_implemented(BACKEND_MIGRATION_UNAVAILABLE)
+}
+
+const EGRESS_UNAVAILABLE: &str = "egress status is not available in this build";
+/// `GET /api/egress/status` — upstream `web_routers/config_env.py`.
+pub async fn egress_unavailable() -> Response {
+    not_implemented(EGRESS_UNAVAILABLE)
+}
+
+const MEMORY_PROVIDERS_UNAVAILABLE: &str = "memory provider config is not available in this build";
+/// `/api/memory/providers/{name}/{config,setup}` — upstream
+/// `web_routers/memory_providers.py`. The real `/api/memory`
+/// routes stay in `dashboard_api_ops.rs`.
+pub async fn memory_providers_unavailable() -> Response {
+    not_implemented(MEMORY_PROVIDERS_UNAVAILABLE)
+}
+
+const NOUS_HANDOFF_UNAVAILABLE: &str = "nous handoff is not available in this build";
+/// `GET /api/providers/oauth/nous/handoff` — upstream
+/// `web_routers/oauth.py`.
+pub async fn nous_handoff_unavailable() -> Response {
+    not_implemented(NOUS_HANDOFF_UNAVAILABLE)
+}
+
+const CREDENTIALS_POOL_DELETE_UNAVAILABLE: &str =
+    "credentials pool delete is not available in this build";
+/// `/api/credentials/pool/{provider}/{index}` — upstream
+/// `web_routers/ops.py` DELETE. The real pool list stays in
+/// `dashboard_api_models.rs`.
+pub async fn credentials_pool_delete_unavailable() -> Response {
+    not_implemented(CREDENTIALS_POOL_DELETE_UNAVAILABLE)
+}
+
+const HOOKS_WRITE_UNAVAILABLE: &str = "creating or deleting hooks is not available in this build";
+/// `POST`/`DELETE /api/ops/hooks` — upstream `web_routers/ops.py`.
+/// Registered on the real list route in `dashboard_api_ops.rs`;
+/// the GET list stays real there.
+pub async fn hooks_write_unavailable() -> Response {
+    not_implemented(HOOKS_WRITE_UNAVAILABLE)
+}
+
+const PROFILES_SESSIONS_SIDEBAR_UNAVAILABLE: &str =
+    "profile sessions sidebar is not available in this build";
+/// `GET /api/profiles/sessions/sidebar` — upstream
+/// `web_routers/profiles.py` sessions router.
+pub async fn profiles_sessions_sidebar_unavailable() -> Response {
+    not_implemented(PROFILES_SESSIONS_SIDEBAR_UNAVAILABLE)
+}
+
+const PROJECTS_TREE_UNAVAILABLE: &str = "projects tree is not available in this build";
+/// `GET /api/profiles/projects/tree` — upstream
+/// `web_routers/profiles.py` sessions router.
+pub async fn projects_tree_unavailable() -> Response {
+    not_implemented(PROJECTS_TREE_UNAVAILABLE)
+}
+
+const PROFILES_SESSIONS_PULL_REQUESTS_UNAVAILABLE: &str =
+    "profile sessions pull-requests is not available in this build";
+/// `POST /api/profiles/sessions/pull-requests` — upstream
+/// `web_routers/profiles.py` sessions router.
+pub async fn profiles_sessions_pull_requests_unavailable() -> Response {
+    not_implemented(PROFILES_SESSIONS_PULL_REQUESTS_UNAVAILABLE)
+}
+
+const SESSION_BULK_DELETE_UNAVAILABLE: &str = "session bulk-delete is not available in this build";
+/// `POST /api/sessions/bulk-delete` — upstream
+/// `web_routers/sessions.py`. POST-only registration: a real
+/// session id `bulk-delete` keeps its GET/DELETE detail flows.
+pub async fn session_bulk_delete_unavailable() -> Response {
+    not_implemented(SESSION_BULK_DELETE_UNAVAILABLE)
+}
+
+const SESSION_EMPTY_DELETE_UNAVAILABLE: &str =
+    "session empty-delete is not available in this build";
+/// `DELETE /api/sessions/empty` — upstream
+/// `web_routers/sessions.py`. DELETE-only registration, matching
+/// upstream's static-route shadowing of an id spelled `empty`;
+/// the real `GET /api/sessions/empty/count` stays in
+/// `dashboard_api_targets.rs`.
+pub async fn session_empty_delete_unavailable() -> Response {
+    not_implemented(SESSION_EMPTY_DELETE_UNAVAILABLE)
+}
+
+const SESSION_OWNER_BACKFILL_UNAVAILABLE: &str =
+    "session owner-backfill is not available in this build";
+/// `POST /api/sessions/owner-backfill` — upstream
+/// `web_routers/sessions.py`. POST-only registration (see
+/// [`session_bulk_delete_unavailable`]).
+pub async fn session_owner_backfill_unavailable() -> Response {
+    not_implemented(SESSION_OWNER_BACKFILL_UNAVAILABLE)
+}
+
+const SESSION_MUTATION_SNAPSHOT_UNAVAILABLE: &str =
+    "session mutation-snapshot is not available in this build";
+/// `GET /api/sessions/{id}/mutation-snapshot` — upstream
+/// `web_routers/sessions.py`.
+pub async fn session_mutation_snapshot_unavailable() -> Response {
+    not_implemented(SESSION_MUTATION_SNAPSHOT_UNAVAILABLE)
+}
+
+const SESSION_LATEST_DESCENDANT_UNAVAILABLE: &str =
+    "session latest-descendant is not available in this build";
+/// `GET /api/sessions/{id}/latest-descendant` — upstream
+/// `web_routers/sessions.py`.
+pub async fn session_latest_descendant_unavailable() -> Response {
+    not_implemented(SESSION_LATEST_DESCENDANT_UNAVAILABLE)
+}
+
+const SESSION_MESSAGES_AROUND_UNAVAILABLE: &str =
+    "session messages-around is not available in this build";
+/// `GET /api/sessions/{id}/messages/around` — upstream
+/// `web_routers/sessions.py`.
+pub async fn session_messages_around_unavailable() -> Response {
+    not_implemented(SESSION_MESSAGES_AROUND_UNAVAILABLE)
+}
+
+const SESSION_MESSAGE_BY_ID_UNAVAILABLE: &str =
+    "session message-by-id is not available in this build";
+/// `GET /api/sessions/{id}/messages/{message_id}` — upstream
+/// `web_routers/sessions.py`. The static `around` sibling above
+/// wins over this param segment in axum's routing.
+pub async fn session_message_by_id_unavailable() -> Response {
+    not_implemented(SESSION_MESSAGE_BY_ID_UNAVAILABLE)
+}
+
+const SESSION_PATCH_UNAVAILABLE: &str = "session patch is not available in this build";
+/// `PATCH /api/sessions/{id}` — upstream `web_routers/sessions.py`.
+/// Registered on the real detail route in `dashboard_api.rs`;
+/// GET/DELETE stay real there.
+pub async fn session_patch_unavailable() -> Response {
+    not_implemented(SESSION_PATCH_UNAVAILABLE)
+}
+
+const SKILL_CREATE_UNAVAILABLE: &str = "skill create is not available in this build";
+/// `POST /api/skills` — upstream `web_routers/skills.py`.
+/// Registered on the real list route in `dashboard_api.rs`.
+pub async fn skill_create_unavailable() -> Response {
+    not_implemented(SKILL_CREATE_UNAVAILABLE)
+}
+
+const SKILL_CONTENT_UPDATE_UNAVAILABLE: &str =
+    "skill content update is not available in this build";
+/// `PUT /api/skills/content` — upstream `web_routers/skills.py`.
+/// Registered on the real content route in `dashboard_api.rs`.
+pub async fn skill_content_update_unavailable() -> Response {
+    not_implemented(SKILL_CONTENT_UPDATE_UNAVAILABLE)
+}
+
+const SKILL_LOCK_UNAVAILABLE: &str = "skill lock is not available in this build";
+/// `PUT /api/skills/lock` — upstream `web_routers/skills.py`.
+pub async fn skill_lock_unavailable() -> Response {
+    not_implemented(SKILL_LOCK_UNAVAILABLE)
+}
+
+const SKILL_TOGGLE_UNAVAILABLE: &str = "skill toggle is not available in this build";
+/// `PUT /api/skills/toggle` — upstream `web_routers/skills.py`.
+pub async fn skill_toggle_unavailable() -> Response {
+    not_implemented(SKILL_TOGGLE_UNAVAILABLE)
+}
+
+const SKILLS_HUB_UNAVAILABLE: &str = "skills hub is not available in this build";
+/// `/api/skills/hub` and `/api/skills/hub/{*path}` — upstream
+/// `web_routers/skills.py` hub router (install, uninstall,
+/// update, updates, official, sources, search, preview, scan).
+pub async fn skills_hub_unavailable() -> Response {
+    not_implemented(SKILLS_HUB_UNAVAILABLE)
+}
+
+const HEALTH_IDLE_UNAVAILABLE: &str = "health idle is not available in this build";
+/// `GET /api/health/idle` — upstream `web_routers/status.py`.
+pub async fn health_idle_unavailable() -> Response {
+    not_implemented(HEALTH_IDLE_UNAVAILABLE)
+}
+
+const HEALTH_RETIREMENT_UNAVAILABLE: &str = "health retirement is not available in this build";
+/// `POST /api/health/retirement` — upstream
+/// `web_routers/status.py`.
+pub async fn health_retirement_unavailable() -> Response {
+    not_implemented(HEALTH_RETIREMENT_UNAVAILABLE)
+}
+
+const OPS_DUMP_UNAVAILABLE: &str = "ops dump is not available in this build";
+/// `POST /api/ops/dump` — upstream `web_routers/status.py`.
+pub async fn ops_dump_unavailable() -> Response {
+    not_implemented(OPS_DUMP_UNAVAILABLE)
+}
+
+const OPS_DEBUG_SHARE_UNAVAILABLE: &str = "ops debug-share is not available in this build";
+/// `POST /api/ops/debug-share` — upstream `web_routers/status.py`.
+pub async fn ops_debug_share_unavailable() -> Response {
+    not_implemented(OPS_DEBUG_SHARE_UNAVAILABLE)
+}
+
+const OPS_CONFIG_MIGRATE_UNAVAILABLE: &str = "ops config-migrate is not available in this build";
+/// `POST /api/ops/config-migrate` — upstream
+/// `web_routers/status.py`.
+pub async fn ops_config_migrate_unavailable() -> Response {
+    not_implemented(OPS_CONFIG_MIGRATE_UNAVAILABLE)
+}
+
+const CHAT_FILE_UPLOAD_UNAVAILABLE: &str = "chat file-upload is not available in this build";
+/// `POST /api/chat/file-upload` — upstream
+/// `web_routers/uploads.py`. The real
+/// `POST /api/chat/image-upload` stays in
+/// `dashboard_api_files.rs`.
+pub async fn chat_file_upload_unavailable() -> Response {
+    not_implemented(CHAT_FILE_UPLOAD_UNAVAILABLE)
+}
+
 // ---- route registration ----------------------------------------------------------------
 
 /// All wave-10 W2 stub routes (merged into the dashboard router by
@@ -348,7 +580,7 @@ pub async fn gateway_connections_ssh_unavailable() -> Response {
 /// handlers replace the stub at the same prefix; subroutes under
 /// groups with real handlers use exact upstream paths only.
 pub fn routes() -> axum::Router<DashboardState> {
-    use axum::routing::{any, patch};
+    use axum::routing::{any, delete, patch, post};
     axum::Router::new()
         // Whole route groups (no real handler exists under these
         // prefixes in this build).
@@ -475,6 +707,97 @@ pub fn routes() -> axum::Router<DashboardState> {
             "/api/gateway-connections/{connection_id}/ssh",
             any(gateway_connections_ssh_unavailable),
         )
+        // Wave B6-1 named refusals (backend-migration apply/restore/
+        // status, egress, memory providers, nous handoff,
+        // credentials-pool delete, profile-session views, session
+        // management subroutes, skills writes + hub, health
+        // idle/retirement, ops dump/debug-share/config-migrate,
+        // chat file-upload). Hooks writes, session PATCH, and
+        // skill create/content-update register on their real
+        // same-path routes in `dashboard_api_ops.rs` /
+        // `dashboard_api.rs` instead.
+        .route(
+            "/api/gateway/migrate/backends/apply",
+            any(backend_migration_unavailable),
+        )
+        .route(
+            "/api/gateway/migrate/backends/restore",
+            any(backend_migration_unavailable),
+        )
+        .route(
+            "/api/gateway/migrate/backends/status",
+            any(backend_migration_unavailable),
+        )
+        .route("/api/egress/status", any(egress_unavailable))
+        .route(
+            "/api/memory/providers/{name}/config",
+            any(memory_providers_unavailable),
+        )
+        .route(
+            "/api/memory/providers/{name}/setup",
+            any(memory_providers_unavailable),
+        )
+        .route(
+            "/api/providers/oauth/nous/handoff",
+            any(nous_handoff_unavailable),
+        )
+        .route(
+            "/api/credentials/pool/{provider}/{index}",
+            any(credentials_pool_delete_unavailable),
+        )
+        .route(
+            "/api/profiles/sessions/sidebar",
+            any(profiles_sessions_sidebar_unavailable),
+        )
+        .route(
+            "/api/profiles/projects/tree",
+            any(projects_tree_unavailable),
+        )
+        .route(
+            "/api/profiles/sessions/pull-requests",
+            any(profiles_sessions_pull_requests_unavailable),
+        )
+        .route(
+            "/api/sessions/bulk-delete",
+            post(session_bulk_delete_unavailable),
+        )
+        .route(
+            "/api/sessions/empty",
+            delete(session_empty_delete_unavailable),
+        )
+        .route(
+            "/api/sessions/owner-backfill",
+            post(session_owner_backfill_unavailable),
+        )
+        .route(
+            "/api/sessions/{id}/mutation-snapshot",
+            any(session_mutation_snapshot_unavailable),
+        )
+        .route(
+            "/api/sessions/{id}/latest-descendant",
+            any(session_latest_descendant_unavailable),
+        )
+        .route(
+            "/api/sessions/{id}/messages/around",
+            any(session_messages_around_unavailable),
+        )
+        .route(
+            "/api/sessions/{id}/messages/{message_id}",
+            any(session_message_by_id_unavailable),
+        )
+        .route("/api/skills/lock", any(skill_lock_unavailable))
+        .route("/api/skills/toggle", any(skill_toggle_unavailable))
+        .route("/api/skills/hub", any(skills_hub_unavailable))
+        .route("/api/skills/hub/{*path}", any(skills_hub_unavailable))
+        .route("/api/health/idle", any(health_idle_unavailable))
+        .route("/api/health/retirement", any(health_retirement_unavailable))
+        .route("/api/ops/dump", any(ops_dump_unavailable))
+        .route("/api/ops/debug-share", any(ops_debug_share_unavailable))
+        .route(
+            "/api/ops/config-migrate",
+            any(ops_config_migrate_unavailable),
+        )
+        .route("/api/chat/file-upload", any(chat_file_upload_unavailable))
 }
 
 #[cfg(test)]
@@ -610,8 +933,75 @@ mod tests {
                 "gateway-connections ssh",
                 gateway_connections_ssh_unavailable().await,
             ),
+            ("backend migration", backend_migration_unavailable().await),
+            ("egress status", egress_unavailable().await),
+            (
+                "memory provider config",
+                memory_providers_unavailable().await,
+            ),
+            ("nous handoff", nous_handoff_unavailable().await),
+            (
+                "credentials pool delete",
+                credentials_pool_delete_unavailable().await,
+            ),
+            (
+                "creating or deleting hooks",
+                hooks_write_unavailable().await,
+            ),
+            (
+                "profile sessions sidebar",
+                profiles_sessions_sidebar_unavailable().await,
+            ),
+            ("projects tree", projects_tree_unavailable().await),
+            (
+                "profile sessions pull-requests",
+                profiles_sessions_pull_requests_unavailable().await,
+            ),
+            (
+                "session bulk-delete",
+                session_bulk_delete_unavailable().await,
+            ),
+            (
+                "session empty-delete",
+                session_empty_delete_unavailable().await,
+            ),
+            (
+                "session owner-backfill",
+                session_owner_backfill_unavailable().await,
+            ),
+            (
+                "session mutation-snapshot",
+                session_mutation_snapshot_unavailable().await,
+            ),
+            (
+                "session latest-descendant",
+                session_latest_descendant_unavailable().await,
+            ),
+            (
+                "session messages-around",
+                session_messages_around_unavailable().await,
+            ),
+            (
+                "session message-by-id",
+                session_message_by_id_unavailable().await,
+            ),
+            ("session patch", session_patch_unavailable().await),
+            ("skill create", skill_create_unavailable().await),
+            (
+                "skill content update",
+                skill_content_update_unavailable().await,
+            ),
+            ("skill lock", skill_lock_unavailable().await),
+            ("skill toggle", skill_toggle_unavailable().await),
+            ("skills hub", skills_hub_unavailable().await),
+            ("health idle", health_idle_unavailable().await),
+            ("health retirement", health_retirement_unavailable().await),
+            ("ops dump", ops_dump_unavailable().await),
+            ("ops debug-share", ops_debug_share_unavailable().await),
+            ("ops config-migrate", ops_config_migrate_unavailable().await),
+            ("chat file-upload", chat_file_upload_unavailable().await),
         ];
-        assert_eq!(cases.len(), 32, "one direct case per stub handler");
+        assert_eq!(cases.len(), 60, "one direct case per stub handler");
         for (group, resp) in cases {
             let (status, body) = body_json(resp).await;
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{group}");
@@ -745,6 +1135,121 @@ mod tests {
                 "/api/gateway-connections/conn1/ssh".into(),
                 "gateway-connections ssh",
             ),
+            // Wave B6-1 named refusals, probed at upstream methods.
+            (
+                "POST",
+                "/api/gateway/migrate/backends/apply".into(),
+                "backend migration",
+            ),
+            (
+                "POST",
+                "/api/gateway/migrate/backends/restore".into(),
+                "backend migration",
+            ),
+            (
+                "GET",
+                "/api/gateway/migrate/backends/status".into(),
+                "backend migration",
+            ),
+            ("GET", "/api/egress/status".into(), "egress status"),
+            (
+                "GET",
+                "/api/memory/providers/honcho/config".into(),
+                "memory provider config",
+            ),
+            (
+                "PUT",
+                "/api/memory/providers/honcho/config".into(),
+                "memory provider config",
+            ),
+            (
+                "POST",
+                "/api/memory/providers/honcho/setup".into(),
+                "memory provider config",
+            ),
+            (
+                "GET",
+                "/api/providers/oauth/nous/handoff".into(),
+                "nous handoff",
+            ),
+            (
+                "DELETE",
+                "/api/credentials/pool/openrouter/0".into(),
+                "credentials pool delete",
+            ),
+            (
+                "POST",
+                "/api/ops/hooks".into(),
+                "creating or deleting hooks",
+            ),
+            (
+                "DELETE",
+                "/api/ops/hooks".into(),
+                "creating or deleting hooks",
+            ),
+            (
+                "GET",
+                "/api/profiles/sessions/sidebar".into(),
+                "profile sessions sidebar",
+            ),
+            ("GET", "/api/profiles/projects/tree".into(), "projects tree"),
+            (
+                "POST",
+                "/api/profiles/sessions/pull-requests".into(),
+                "profile sessions pull-requests",
+            ),
+            (
+                "POST",
+                "/api/sessions/bulk-delete".into(),
+                "session bulk-delete",
+            ),
+            (
+                "DELETE",
+                "/api/sessions/empty".into(),
+                "session empty-delete",
+            ),
+            (
+                "POST",
+                "/api/sessions/owner-backfill".into(),
+                "session owner-backfill",
+            ),
+            (
+                "GET",
+                "/api/sessions/abc/mutation-snapshot".into(),
+                "session mutation-snapshot",
+            ),
+            (
+                "GET",
+                "/api/sessions/abc/latest-descendant".into(),
+                "session latest-descendant",
+            ),
+            (
+                "GET",
+                "/api/sessions/abc/messages/around".into(),
+                "session messages-around",
+            ),
+            (
+                "GET",
+                "/api/sessions/abc/messages/42".into(),
+                "session message-by-id",
+            ),
+            ("PATCH", "/api/sessions/abc".into(), "session patch"),
+            ("POST", "/api/skills".into(), "skill create"),
+            ("PUT", "/api/skills/content".into(), "skill content update"),
+            ("PUT", "/api/skills/lock".into(), "skill lock"),
+            ("PUT", "/api/skills/toggle".into(), "skill toggle"),
+            ("POST", "/api/skills/hub/install".into(), "skills hub"),
+            ("GET", "/api/skills/hub/search".into(), "skills hub"),
+            ("GET", "/api/health/idle".into(), "health idle"),
+            ("POST", "/api/health/retirement".into(), "health retirement"),
+            ("POST", "/api/ops/dump".into(), "ops dump"),
+            ("POST", "/api/ops/debug-share".into(), "ops debug-share"),
+            (
+                "POST",
+                "/api/ops/config-migrate".into(),
+                "ops config-migrate",
+            ),
+            ("POST", "/api/chat/file-upload".into(), "chat file-upload"),
         ];
         for (method, path, group) in &probes {
             let req = match *method {

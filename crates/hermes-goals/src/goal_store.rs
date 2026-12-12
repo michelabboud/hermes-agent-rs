@@ -585,6 +585,22 @@ impl<S: StateMetaStore> GoalStore<S> {
         Ok(())
     }
 
+    /// Early generation check for fenced wait parks. The fenced
+    /// inners re-check inside the CAS update closure; this read
+    /// only preserves error precedence (a stale generation
+    /// refuses as [`GoalsError::Conflict`] before pid/session
+    /// validation, matching the evaluate driver's previous
+    /// pre-check order). Missing row → `GoalNotFound`, as in
+    /// [`Self::update_goal`].
+    fn require_generation_now(&self, session_id: &str, expected: &GoalGeneration) -> Result<()> {
+        let state = self
+            .get_goal(session_id)?
+            .ok_or_else(|| GoalsError::GoalNotFound {
+                session: session_id.trim().to_owned(),
+            })?;
+        Self::require_generation(&state, Some(expected), session_id)
+    }
+
     fn park(state: &mut GoalState, reason: &str, now: f64) {
         state.clear_wait();
         state.waiting_reason = {
@@ -609,6 +625,38 @@ impl<S: StateMetaStore> GoalStore<S> {
         now: f64,
         pid_alive: impl Fn(i64) -> bool,
     ) -> Result<GoalState> {
+        self.wait_on_pid_inner(session_id, pid, reason, now, pid_alive, None)
+    }
+
+    /// Generation-fenced [`Self::wait_on_pid`]: the park lands
+    /// only while the stored goal is still the incarnation the
+    /// caller captured (checked inside the CAS update); a goal
+    /// replaced mid-turn refuses with [`GoalsError::Conflict`]
+    /// and its row is left untouched.
+    pub fn wait_on_pid_fenced(
+        &self,
+        session_id: &str,
+        pid: i64,
+        reason: &str,
+        now: f64,
+        pid_alive: impl Fn(i64) -> bool,
+        expected: &GoalGeneration,
+    ) -> Result<GoalState> {
+        self.wait_on_pid_inner(session_id, pid, reason, now, pid_alive, Some(expected))
+    }
+
+    fn wait_on_pid_inner(
+        &self,
+        session_id: &str,
+        pid: i64,
+        reason: &str,
+        now: f64,
+        pid_alive: impl Fn(i64) -> bool,
+        expected: Option<&GoalGeneration>,
+    ) -> Result<GoalState> {
+        if let Some(expected) = expected {
+            self.require_generation_now(session_id, expected)?;
+        }
         if pid <= 0 {
             return Err(GoalsError::InvalidInput(
                 "pid must be a positive integer".into(),
@@ -620,7 +668,10 @@ impl<S: StateMetaStore> GoalStore<S> {
             ));
         }
         let reason = reason.to_owned();
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         self.update_goal(session_id, move |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             Self::require_active(s)?;
             Self::park(s, &reason, now);
             s.waiting_on_pid = Some(pid);
@@ -636,6 +687,36 @@ impl<S: StateMetaStore> GoalStore<S> {
         reason: &str,
         now: f64,
     ) -> Result<GoalState> {
+        self.wait_on_session_inner(session_id, waiting_session, reason, now, None)
+    }
+
+    /// Generation-fenced [`Self::wait_on_session`]: the park lands
+    /// only while the stored goal is still the incarnation the
+    /// caller captured (checked inside the CAS update); a goal
+    /// replaced mid-turn refuses with [`GoalsError::Conflict`]
+    /// and its row is left untouched.
+    pub fn wait_on_session_fenced(
+        &self,
+        session_id: &str,
+        waiting_session: &str,
+        reason: &str,
+        now: f64,
+        expected: &GoalGeneration,
+    ) -> Result<GoalState> {
+        self.wait_on_session_inner(session_id, waiting_session, reason, now, Some(expected))
+    }
+
+    fn wait_on_session_inner(
+        &self,
+        session_id: &str,
+        waiting_session: &str,
+        reason: &str,
+        now: f64,
+        expected: Option<&GoalGeneration>,
+    ) -> Result<GoalState> {
+        if let Some(expected) = expected {
+            self.require_generation_now(session_id, expected)?;
+        }
         let waiting_session = waiting_session.trim().to_owned();
         if waiting_session.is_empty() {
             return Err(GoalsError::InvalidInput(
@@ -643,7 +724,10 @@ impl<S: StateMetaStore> GoalStore<S> {
             ));
         }
         let reason = reason.to_owned();
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         self.update_goal(session_id, move |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             Self::require_active(s)?;
             Self::park(s, &reason, now);
             s.waiting_on_session = Some(waiting_session.clone());
@@ -661,13 +745,55 @@ impl<S: StateMetaStore> GoalStore<S> {
         now: f64,
         on_delegations: i64,
     ) -> Result<GoalState> {
+        self.wait_for_seconds_inner(session_id, seconds, reason, now, on_delegations, None)
+    }
+
+    /// Generation-fenced [`Self::wait_for_seconds`]: the park
+    /// lands only while the stored goal is still the incarnation
+    /// the caller captured (checked inside the CAS update); a
+    /// goal replaced mid-turn refuses with
+    /// [`GoalsError::Conflict`] and its row is left untouched.
+    pub fn wait_for_seconds_fenced(
+        &self,
+        session_id: &str,
+        seconds: i64,
+        reason: &str,
+        now: f64,
+        on_delegations: i64,
+        expected: &GoalGeneration,
+    ) -> Result<GoalState> {
+        self.wait_for_seconds_inner(
+            session_id,
+            seconds,
+            reason,
+            now,
+            on_delegations,
+            Some(expected),
+        )
+    }
+
+    fn wait_for_seconds_inner(
+        &self,
+        session_id: &str,
+        seconds: i64,
+        reason: &str,
+        now: f64,
+        on_delegations: i64,
+        expected: Option<&GoalGeneration>,
+    ) -> Result<GoalState> {
+        if let Some(expected) = expected {
+            self.require_generation_now(session_id, expected)?;
+        }
         if seconds <= 0 {
             return Err(GoalsError::InvalidInput(
                 "seconds must be a positive integer".into(),
             ));
         }
         let reason = reason.to_owned();
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         self.update_goal(session_id, move |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             Self::require_active(s)?;
             Self::park(s, &reason, now);
             s.waiting_until = now + seconds as f64;

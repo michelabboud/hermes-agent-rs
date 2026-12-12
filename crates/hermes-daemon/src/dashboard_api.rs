@@ -2665,7 +2665,12 @@ pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
         .route("/api/sessions/stats", get(get_session_stats))
         .route(
             "/api/sessions/{id}",
-            get(get_session).delete(delete_session),
+            get(get_session)
+                .delete(delete_session)
+                // Upstream PATCH renames/mutates a session; not
+                // wired here, so it answers the named 501 stub
+                // instead of a bare 405.
+                .patch(crate::dashboard_api_stubs::session_patch_unavailable),
         )
         .route("/api/sessions/{id}/messages", get(get_session_messages))
         .route("/api/cron/jobs", get(list_cron_jobs).post(create_cron_job))
@@ -2682,8 +2687,17 @@ pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
         .route("/api/cron/jobs/{id}/run", post(trigger_cron_job))
         .route("/api/cron/jobs/{id}/pause", post(pause_job_handler))
         .route("/api/cron/jobs/{id}/resume", post(resume_job_handler))
-        .route("/api/skills", get(list_skills))
-        .route("/api/skills/content", get(get_skill_content))
+        .route(
+            "/api/skills",
+            get(list_skills)
+                // POST creates a skill upstream; not wired here.
+                .post(crate::dashboard_api_stubs::skill_create_unavailable),
+        )
+        .route(
+            "/api/skills/content",
+            get(get_skill_content)
+                .put(crate::dashboard_api_stubs::skill_content_update_unavailable),
+        )
         .route("/api/system/stats", get(get_system_stats))
 }
 

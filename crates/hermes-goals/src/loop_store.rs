@@ -431,17 +431,51 @@ impl<S: StateMetaStore> LoopStore<S> {
     /// Pause an active|paused loop (clears any in-flight claim).
     /// Missing/done/cleared → `Ok(None)` (Python parity).
     pub fn pause_loop(&self, session_id: &str, reason: &str) -> Result<Option<LoopState>> {
-        let reason = reason.to_owned();
-        match self.get_loop(session_id)? {
-            None => Ok(None),
-            Some(s) if !s.status.has_loop() => Ok(None),
-            Some(_) => self.update_loop(session_id, move |s| {
-                s.status = LoopStatus::Paused;
-                s.paused_reason = Some(reason.clone());
-                s.awaiting_response = false;
-                s.queued_turn = String::new();
-                Ok(())
-            }),
+        self.pause_loop_inner(session_id, reason, None)
+    }
+
+    /// Claim-fenced [`Self::pause_loop`]: the pause lands only
+    /// while the row still carries THIS caller's `claim` as its
+    /// in-flight tick ([`Self::owns_tick_state`], checked against
+    /// the row the CAS write is fenced on). A stale claim (tick
+    /// settled, abandoned, paused, or re-fired under a new claim)
+    /// refuses without writing and returns `Ok(None)` — the same
+    /// "nothing paused" outcome as a missing/done/cleared row.
+    pub fn pause_loop_claimed(
+        &self,
+        session_id: &str,
+        claim: &str,
+        reason: &str,
+    ) -> Result<Option<LoopState>> {
+        self.pause_loop_inner(session_id, reason, Some(claim))
+    }
+
+    fn pause_loop_inner(
+        &self,
+        session_id: &str,
+        reason: &str,
+        claim: Option<&str>,
+    ) -> Result<Option<LoopState>> {
+        let key = loop_key(session_id)?;
+        let Some((mut s, raw)) = self.get_loop_raw(session_id)? else {
+            return Ok(None);
+        };
+        if !s.status.has_loop() {
+            return Ok(None);
+        }
+        if let Some(claim) = claim
+            && !Self::owns_tick_state(&s, claim)
+        {
+            return Ok(None);
+        }
+        s.status = LoopStatus::Paused;
+        s.paused_reason = Some(reason.to_owned());
+        s.awaiting_response = false;
+        s.queued_turn = String::new();
+        if self.save_claimed(&key, &raw, &s)? {
+            Ok(Some(s))
+        } else {
+            Err(GoalsError::conflict(key))
         }
     }
 
@@ -505,6 +539,30 @@ impl<S: StateMetaStore> LoopStore<S> {
                 session: session_id.trim().to_owned(),
             }),
         }
+    }
+
+    /// Claim-fenced [`Self::note_turn_completed`]: the cadence
+    /// increment lands only while the row still carries THIS
+    /// caller's `claim` as its in-flight tick (checked against
+    /// the row the CAS write is fenced on). Returns `true` when
+    /// the turn was counted; `false` when the claim is stale
+    /// (tick settled, paused, or re-fired under a new claim) or
+    /// the CAS lost — nothing is written on a refusal.
+    pub fn note_turn_completed_claimed(&self, session_id: &str, claim: &str) -> Result<bool> {
+        let key = loop_key(session_id)?;
+        let Some((mut s, raw)) = self.get_loop_raw(session_id)? else {
+            return Ok(false);
+        };
+        if !Self::owns_tick_state(&s, claim) {
+            return Ok(false);
+        }
+        s.turns_observed = s
+            .turns_observed
+            .checked_add(1)
+            .ok_or(GoalsError::CounterOverflow {
+                counter: "turns_observed",
+            })?;
+        self.save_claimed(&key, &raw, &s)
     }
 
     // --- tick lifecycle -------------------------------------------------

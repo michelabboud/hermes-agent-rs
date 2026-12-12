@@ -475,7 +475,9 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
 /// The listing itself is unfiltered, as in Python; the filter pair is
 /// validated first and unknown names error (divergence 3 in the module
 /// docs). Resolved lists intersect with registered tools (divergence
-/// 4). The legacy section groups registered tools by
+/// 4). Toolset rows that resolve to no registered tool are omitted
+/// (wave B6-1): a listing must not advertise a toolset whose tools
+/// dispatch cannot run in this build. The legacy section groups registered tools by
 /// [`toolset_for_tool`] in first-appearance order over the name-sorted
 /// tool list, with empty descriptions — Python's registry emits
 /// `description: ""` there (`tools/registry.py` `get_available_toolsets`)
@@ -519,20 +521,19 @@ pub async fn list_tools_text(
     out.push_str("\n📌 Basic Toolsets:\n");
     for def in &basic {
         let tools = resolve_toolset(def.name, &available).unwrap_or_default();
+        if tools.is_empty() {
+            continue;
+        }
         out.push_str(&format!("  • {:<15} - {}\n", def.name, def.description));
-        out.push_str(&format!(
-            "    Tools: {}\n",
-            if tools.is_empty() {
-                "none".to_owned()
-            } else {
-                tools.join(", ")
-            }
-        ));
+        out.push_str(&format!("    Tools: {}\n", tools.join(", ")));
     }
 
     out.push_str("\n📂 Composite Toolsets (built from other toolsets):\n");
     for def in &composite {
         let tools = resolve_toolset(def.name, &available).unwrap_or_default();
+        if tools.is_empty() {
+            continue;
+        }
         out.push_str(&format!("  • {:<15} - {}\n", def.name, def.description));
         out.push_str(&format!(
             "    Includes: {}\n",
@@ -548,6 +549,9 @@ pub async fn list_tools_text(
     out.push_str("\n🎭 Scenario-Specific Toolsets:\n");
     for def in &scenario {
         let tools = resolve_toolset(def.name, &available).unwrap_or_default();
+        if tools.is_empty() {
+            continue;
+        }
         out.push_str(&format!("  • {:<20} - {}\n", def.name, def.description));
         out.push_str(&format!("    Total tools: {}\n", tools.len()));
     }
@@ -890,27 +894,18 @@ mod tests {
             "--------------------------------------------------\n",
             "\n🎯 Predefined Toolsets (New System):\n",
             "----------------------------------------\n",
+            // Wave B6-1: toolsets resolving to no registered tool
+            // (web, vision, terminal, search, image_gen, cronjob,
+            // safe against this registry) are omitted entirely —
+            // the listing must not advertise what dispatch cannot
+            // run.
             "\n📌 Basic Toolsets:\n",
-            "  • web             - Web research and content extraction tools\n",
-            "    Tools: none\n",
-            "  • vision          - Image analysis and vision tools\n",
-            "    Tools: none\n",
-            "  • terminal        - Terminal/command execution and process management tools\n",
-            "    Tools: none\n",
             "\n📂 Composite Toolsets (built from other toolsets):\n",
             "\n🎭 Scenario-Specific Toolsets:\n",
-            "  • search               - Web search only (no content extraction/scraping)\n",
-            "    Total tools: 0\n",
-            "  • image_gen            - Creative generation tools (images)\n",
-            "    Total tools: 0\n",
-            "  • cronjob              - Cronjob management tool - create, list, update, pause, resume, remove, and trigger scheduled tasks\n",
-            "    Total tools: 0\n",
             "  • file                 - File manipulation tools: read, write, patch (with fuzzy matching), and search (content + files)\n",
             "    Total tools: 1\n",
             "  • debugging            - Debugging and troubleshooting toolkit\n",
             "    Total tools: 1\n",
-            "  • safe                 - Safe toolkit without terminal access\n",
-            "    Total tools: 0\n",
             "\n📦 Legacy Toolsets (for backward compatibility):\n",
             "  ✅ file: \n",
             "\n🔧 Individual Tools (1 available):\n",

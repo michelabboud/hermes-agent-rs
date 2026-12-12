@@ -131,6 +131,31 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
     }
 }
 
+/// Upstream `DEFAULT_CONFIG` (Python `hermes_cli/config_defaults.py`),
+/// embedded verbatim as JSON. `load_config()` deep-merges these defaults
+/// under the file values on every read; nothing is materialised to disk.
+const DEFAULT_CONFIG_JSON: &str = include_str!("default_config.json");
+
+/// The upstream `DEFAULT_CONFIG` defaults as a JSON value (each call
+/// returns a clone of the parsed static; callers may mutate freely).
+pub fn default_config() -> Value {
+    use std::sync::OnceLock;
+    static DEFAULTS: OnceLock<Value> = OnceLock::new();
+    DEFAULTS
+        .get_or_init(|| {
+            serde_json::from_str(DEFAULT_CONFIG_JSON)
+                .expect("embedded default_config.json is valid JSON")
+        })
+        .clone()
+}
+
+/// Deep-merge upstream [`default_config`] under `file`: file values win,
+/// missing keys keep their upstream defaults, and a `null` file section
+/// does not wipe a defaults section (see [`deep_merge`]).
+pub fn merge_with_defaults_under(file: &Value) -> Value {
+    deep_merge(&default_config(), file)
+}
+
 /// Merge layers lowest-precedence first. Every layer must be a mapping
 /// or `null` (treated as empty); anything else is an error mirroring
 /// Python's "top-level YAML must be a mapping" failure.
@@ -990,5 +1015,49 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(counter.load(Ordering::SeqCst), 200);
+    }
+
+    #[test]
+    fn default_config_matches_upstream_shape() {
+        let d = default_config();
+        assert_eq!(d["model"], json!(""));
+        assert_eq!(d["terminal"]["backend"], json!("local"));
+        assert_eq!(d["database"]["journal_mode"], json!("wal"));
+        assert_eq!(d["_config_version"], json!(57));
+        assert!(d.as_object().unwrap().len() >= 100);
+    }
+
+    #[test]
+    fn merge_with_defaults_under_file_wins_and_sections_survive_null() {
+        let merged = merge_with_defaults_under(&json!({
+            "terminal": {"backend": "docker"},
+            "database": {"journal_mode": "delete"},
+            "agent": null,
+        }));
+        assert_eq!(merged["terminal"]["backend"], json!("docker"));
+        assert_eq!(merged["database"]["journal_mode"], json!("delete"));
+        // Sibling defaults survive a partial override.
+        assert_eq!(
+            merged["terminal"]["cwd"],
+            default_config()["terminal"]["cwd"]
+        );
+        // A null section never wipes the defaults section.
+        assert_eq!(merged["agent"], default_config()["agent"]);
+        // Untouched defaults are present.
+        assert_eq!(merged["model"], json!(""));
+    }
+
+    #[test]
+    fn file_store_with_default_config_merges_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("config.yaml");
+        let original = "terminal:\n  backend: docker\n";
+        std::fs::write(&profile, original).unwrap();
+        let store = FileConfigStore::with_default_config(&profile);
+        let merged = store.load_merged().unwrap();
+        assert_eq!(merged["terminal"]["backend"], json!("docker"));
+        assert_eq!(merged["database"]["journal_mode"], json!("wal"));
+        // Read boundary only: file contents unchanged.
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), original);
     }
 }

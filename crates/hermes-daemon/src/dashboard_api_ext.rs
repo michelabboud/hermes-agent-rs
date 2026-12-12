@@ -943,7 +943,11 @@ pub async fn install_mcp_catalog() -> Response {
 // The toolset catalog mirrors Python `tools/toolsets.CONFIGURABLE_TOOLSETS`
 // (name/label/description); per-toolset tool names come from the real
 // `hermes-tools` registry specs this daemon can dispatch (file + terminal
-// tools), so unported toolsets honestly list no tools yet. Enabled state
+// tools). Wave B6-1: catalog rows are filtered to toolsets with at
+// least one dispatchable registered tool — the config-only `stt`
+// toolset (Python `_CONFIG_ONLY_TOOLSETS`, no tools by design) stays
+// listed because its toggle has a real effect. A row must never
+// advertise tools dispatch cannot run. Enabled state
 // is read from `platform_toolsets.<platform>` in the profile's own
 // `config.yaml` (Python `_get_platform_tools`/`_save_platform_tools`), with
 // `stt` toggling its own `stt.enabled` section (Python `_CONFIG_ONLY_TOOLSETS`).
@@ -1053,6 +1057,13 @@ fn registry_tool_names() -> BTreeSet<String> {
         let _ = registry.register(spec);
     }
     registry.list().into_iter().map(|s| s.name).collect()
+}
+
+/// Whether the catalog may list `name` at all (wave B6-1): it must
+/// resolve to at least one tool the registry builder above actually
+/// registers, or be the config-only `stt` toolset.
+fn toolset_dispatchable(name: &str, registry_names: &BTreeSet<String>) -> bool {
+    name == "stt" || !toolset_tools(name, registry_names).is_empty()
 }
 
 fn toolset_tools(name: &str, registry_names: &BTreeSet<String>) -> Vec<String> {
@@ -1188,6 +1199,7 @@ pub async fn list_toolsets(State(state): State<DashboardState>, uri: axum::http:
     let registry_names = registry_tool_names();
     let rows: Vec<Value> = TOOLSET_DEFS
         .iter()
+        .filter(|(name, _, _)| toolset_dispatchable(name, &registry_names))
         .map(|(name, label, desc)| {
             let platform = toolset_platform(name);
             let enabled = toolset_enabled(&config, name);
@@ -1230,6 +1242,7 @@ pub fn list_toolsets_at(home: &Path, platform: Option<&str>) -> Result<Vec<Tools
     let registry_names = registry_tool_names();
     Ok(TOOLSET_DEFS
         .iter()
+        .filter(|(name, _, _)| toolset_dispatchable(name, &registry_names))
         .filter(|(name, _, _)| platform.is_none_or(|p| toolset_platform(name) == p))
         .map(|(name, _label, description)| ToolsetRow {
             name: (*name).to_owned(),
@@ -1257,31 +1270,40 @@ pub async fn toggle_toolset(
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return bad("missing enabled boolean");
     };
+    // Wave B6-1: enabling a toolset with no dispatchable registered
+    // tool would persist an "enabled" claim dispatch cannot honor.
+    // Refuse by name and change nothing; disabling one stays allowed
+    // so a stale config entry can always be cleaned up. The
+    // config-only `stt` toolset is exempt (real effect, no tools).
+    if enabled && !toolset_dispatchable(&name, &registry_tool_names()) {
+        return unavailable(format!(
+            "toolset '{name}' has no tools this build can dispatch; nothing was changed"
+        ));
+    }
     let platform = toolset_platform(&name);
-    let config = match read_config(&home) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
     if name != "stt" {
         // Persist the full effective set (Python `_save_platform_tools`
         // writes the resolved platform list), so a toggle against a
         // defaults-only config keeps every other default-on toolset on.
-        let mut set = configured_platform_toolsets(&config, platform)
-            .unwrap_or_else(|| default_enabled_toolsets(platform));
-        if enabled {
-            set.insert(name.clone());
-        } else {
-            set.remove(&name);
-        }
-        let ordered: Vec<Value> = TOOLSET_DEFS
-            .iter()
-            .map(|(n, _, _)| *n)
-            .filter(|n| set.contains(*n))
-            .map(|n| json!(n))
-            .collect();
+        // The set is derived inside `mutate_config` from the config
+        // re-read under its flock (wave B6-1 lock-before-read), never
+        // from a stale pre-lock snapshot.
         let written = mutate_config(&home, |config| {
+            let mut set = configured_platform_toolsets(config, platform)
+                .unwrap_or_else(|| default_enabled_toolsets(platform));
+            if enabled {
+                set.insert(name.clone());
+            } else {
+                set.remove(&name);
+            }
+            let ordered: Vec<Value> = TOOLSET_DEFS
+                .iter()
+                .map(|(n, _, _)| *n)
+                .filter(|n| set.contains(*n))
+                .map(|n| json!(n))
+                .collect();
             section_mut(config, "platform_toolsets")
-                .insert(platform.to_owned(), Value::Array(ordered.clone()));
+                .insert(platform.to_owned(), Value::Array(ordered));
         });
         if let Err(e) = written {
             return e;
@@ -6097,6 +6119,70 @@ mod tests {
         assert!(cu["platform"].is_string());
         assert!(cu.get("ready").is_some());
         assert!(cu.get("can_grant").is_some());
+    }
+
+    /// Wave B6-1: the toolset catalog lists only toolsets whose
+    /// tools this build can actually dispatch (file, terminal)
+    /// plus the config-only `stt`; enabling any other toolset is a
+    /// named refusal that changes nothing, while disabling one
+    /// stays allowed as config cleanup.
+    #[tokio::test]
+    async fn toolset_catalog_only_dispatchable_and_enable_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let rows =
+            body_json(list_toolsets(State(state.clone()), uri("/api/tools/toolsets")).await).await;
+        let rows = rows.as_array().expect("toolsets array").clone();
+        let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(names, ["terminal", "file", "stt"], "filtered catalog");
+        for row in &rows {
+            let tools = row["tools"].as_array().expect("tools array");
+            assert!(
+                !tools.is_empty() || row["name"] == "stt",
+                "row advertises no dispatchable tool: {row}"
+            );
+        }
+        let at_rows = list_toolsets_at(dir.path(), None).expect("toolsets at");
+        assert_eq!(
+            at_rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["terminal", "file", "stt"],
+            "in-process twin filters identically"
+        );
+
+        let refused = toggle_toolset(
+            State(state.clone()),
+            uri("/api/tools/toolsets/web"),
+            AxPath("web".into()),
+            Json(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let body = body_json(refused).await;
+        assert_eq!(body["reason"], "not_available_in_rust_daemon");
+        assert!(
+            body["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("nothing was changed"),
+            "refusal names its no-op: {body}"
+        );
+        // Nothing was persisted for the refused enable.
+        let config = read_config(dir.path()).expect("config readable");
+        assert!(config.get("platform_toolsets").is_none(), "{config:?}");
+
+        // Disabling a non-dispatchable toolset is cleanup; allowed.
+        let disabled = body_json(
+            toggle_toolset(
+                State(state.clone()),
+                uri("/api/tools/toolsets/web"),
+                AxPath("web".into()),
+                Json(json!({ "enabled": false })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(disabled["ok"], true, "disable cleanup: {disabled}");
+        assert_eq!(disabled["enabled"], false);
     }
 
     fn write_plugin_fixture(home: &Path) -> PathBuf {

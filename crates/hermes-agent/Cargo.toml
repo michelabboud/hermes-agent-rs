@@ -9,6 +9,10 @@ license = "MIT OR Apache-2.0"
 hermes-contracts = { path = "../hermes-contracts" }
 hermes-llm = { path = "../hermes-llm" }
 hermes-media = { path = "../hermes-media", features = ["live-http"] }
+# PoolTransport for credential-pool-backed chat transports
+# (turn_factory); acyclic (hermes-providers depends only on
+# hermes-llm/hermes-contracts).
+hermes-providers = { path = "../hermes-providers" }
 # Turn factory (wave 10 extraction from hermes-cli): config readers,
 # core tool registry, deny-prompt gate, cron assembly + one-turn run.
 # All first-party path deps, acyclic (none depends on hermes-agent;

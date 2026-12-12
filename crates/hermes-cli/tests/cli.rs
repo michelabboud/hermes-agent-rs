@@ -451,12 +451,19 @@ fn legacy_list_tools_lists_registered_tools_without_home_work() {
 #[test]
 fn legacy_positional_and_query_require_key_and_conflict_errors() {
     let home = tempfile::tempdir().unwrap();
-    // Positional prompt words join into one query; without a key the
-    // run fails loudly instead of echoing.
+    // Bare positional words are an unknown command head since the
+    // prescan fix (wave 11.1): they refuse by name instead of
+    // falling through to a prompt. Quoted positional forms still
+    // reach chat (see quoted_multiword_prompt_routes_to_chat).
     let out = run(home.path(), &["hello", "wide", "world"]);
     assert!(!out.status.success(), "stderr: {}", stderr(&out));
     assert!(
-        stderr(&out).contains("no LLM API key configured"),
+        stderr(&out).contains("unknown command hermes hello"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("nothing was run"),
         "got: {}",
         stderr(&out)
     );
@@ -696,12 +703,13 @@ fn unknown_top_level_command_prints_one_honest_line_and_exits_1() {
     for name in ["gateway", "cron", "doctor", "model"] {
         assert!(text.contains(name), "help lists {name}: {text}");
     }
-    // A bare multi-word legacy prompt still routes to the legacy
-    // chat path (no-key failure), not the honest refusal.
+    // A bare multi-word argv is an unknown command head and
+    // refuses by name (prescan fix, wave 11.1) — it must neither
+    // reach the legacy chat path nor print usage spam.
     let out = run(home.path(), &["hello", "wide", "world"]);
     assert!(!out.status.success(), "stderr: {}", stderr(&out));
     assert!(
-        stderr(&out).contains("no LLM API key configured"),
+        stderr(&out).contains("unknown command hermes hello"),
         "got: {}",
         stderr(&out)
     );
@@ -710,17 +718,13 @@ fn unknown_top_level_command_prints_one_honest_line_and_exits_1() {
 #[test]
 fn quoted_multiword_prompt_routes_to_chat_not_unknown_command() {
     let home = tempfile::tempdir().unwrap();
-    // Both quoted forms reach the legacy chat path (no-key
-    // failure): one argv token holding a whole shell-quoted
-    // sentence, and one argv token holding literal quotes. A
-    // bare single word still refuses as an unknown command
-    // (pinned by the test above), and neither form may print
-    // the unknown-command refusal.
-    for args in [
-        &["hello wide world"][..],
-        &["\"hello wide world\""][..],
-        &["'hello wide world'"][..],
-    ] {
+    // Literal-quoted forms reach the legacy chat path (no-key
+    // failure): one argv token holding literal double quotes, one
+    // holding literal single quotes. Bare unquoted words (one
+    // token or many) refuse as unknown commands (pinned by the
+    // tests above, wave 11.1 prescan fix), and neither quoted
+    // form may print the unknown-command refusal.
+    for args in [&["\"hello wide world\""][..], &["'hello wide world'"][..]] {
         let out = run(home.path(), args);
         let err = stderr(&out);
         assert!(!out.status.success(), "{args:?} stderr: {err}");

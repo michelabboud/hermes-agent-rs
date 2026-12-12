@@ -21,9 +21,16 @@
 //! routine, 60 s for transcript writes.
 //!
 //! The version-gated *data* migration ladder (v16/v18/v20/v22/v25/
-//! v33–v35 row backfills), FTS rebuild/stale-detach machinery, the
-//! read pool, and the OFD WAL lock guard remain Wave 1+ work; column
-//! additions never need them (reconciliation is declarative).
+//! v33–v35 row backfills plus the bounded `message_uid` backfill and
+//! the v29/v30 trigram-exclusion gate) runs inside the same init
+//! transaction, each step gated on the stored version exactly as in
+//! Python `_run_data_migrations`. Migration failures are fail-closed
+//! here (unlike Python's best-effort swallowing): the transaction
+//! rolls back and the database stays at its prior version, so the
+//! version is never stamped past a backfill that did not land. FTS
+//! rebuild/stale-detach machinery, the read pool, and the OFD WAL
+//! lock guard remain Wave 1+ work; column additions never need them
+//! (reconciliation is declarative).
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -37,7 +44,8 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, Transactio
 
 use crate::schema::{
     DEFERRED_INDEX_SQL, FTS_SQL, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, PLATFORM_MESSAGE_INDEX_SQL,
-    SCHEMA_SQL, SCHEMA_VERSION, SESSIONS_LIST_REVISION_SQL, STATE_META_LINEAGE_INDEX_SQL,
+    SCHEMA_SQL, SCHEMA_VERSION, SESSION_MODEL_USAGE_HEAL_DDL, SESSION_MODEL_USAGE_INDEX_SQL,
+    SESSIONS_LIST_REVISION_SQL, STATE_META_LINEAGE_INDEX_SQL,
     STATE_META_LOCAL_POLICY_TARGET_INDEX_SQL, STATE_META_LOCAL_TARGET_INDEX_SQL,
     TITLE_UNIQUE_INDEX_SQL,
 };
@@ -308,7 +316,9 @@ impl StoreHolder {
         let init_result = loop {
             match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
                 Ok(tx) => {
-                    match init_schema(&tx).and_then(|()| tx.commit().map_err(StoreError::from)) {
+                    match init_schema(&tx, path)
+                        .and_then(|()| tx.commit().map_err(StoreError::from))
+                    {
                         Ok(()) => break Ok(()),
                         Err(err) if matches!(&err, StoreError::Sqlite(e) if is_busy_error(e)) => {
                             if !sleep_before_retry(started, WRITE_PATIENCE_S) {
@@ -1549,11 +1559,14 @@ fn sqlite_supports_fts5(tx: &Transaction<'_>) -> bool {
 /// version stamp/bump, unique-title index, then FTS.
 ///
 /// Mirrors `_init_schema` for a fresh store and for reopening a store
-/// this build created. Existing stores below SCHEMA_VERSION get the
-/// declarative DDL plus the version bump (gated on FTS5 availability,
-/// as in Python); the version-gated data-migration ladder and the
-/// settled-trigger skip are deferred (see module docs).
-fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
+/// this build created. Existing stores below SCHEMA_VERSION run the
+/// version-gated data-migration ladder (see [`run_data_migrations`])
+/// and only then stamp the new version (gated on FTS5 availability
+/// and trigram-migration completion, as in Python); any migration
+/// failure aborts the init transaction, leaving the stored version
+/// unchanged. `db_path` locates the v18 `sessions.json` backfill
+/// source next to the database.
+fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
     let fts5_available = sqlite_supports_fts5(tx);
 
     tx.execute_batch(SCHEMA_SQL)?;
@@ -1599,6 +1612,9 @@ fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
             row.get(0)
         })
         .optional()?;
+    // Set by the v29/v30 trigram migration when it replaced the view:
+    // the rebuild runs after the FTS DDL below recreates it.
+    let mut trigram_rebuild_needed = false;
     match existing {
         None => {
             // Fresh store: stamp SCHEMA_VERSION and provenance together,
@@ -1630,14 +1646,32 @@ fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
             return Err(StoreError::UnsupportedVersion { found });
         }
         Some(found) if found < SCHEMA_VERSION => {
-            // Declarative DDL above has landed; the Python version-gated
-            // data migrations are deferred. The bump itself stays gated
-            // on FTS5 availability so a no-FTS5 runtime never claims current.
-            if fts5_available {
+            // Declarative DDL above has landed; now the version-gated
+            // data backfills, then the bounded message_uid backfill.
+            // Any failure propagates and rolls the init transaction
+            // back: the stored version stays at `found` and the next
+            // open retries the whole ladder. The bump itself stays
+            // gated on FTS5 availability (and trigram completion) so
+            // a no-FTS5 runtime never claims current.
+            let fts_migrations_complete = run_data_migrations(
+                tx,
+                db_path,
+                found,
+                fts5_available,
+                &mut trigram_rebuild_needed,
+            )?;
+            advance_message_uid_backfill(tx)?;
+            if fts5_available && fts_migrations_complete {
                 tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
             }
         }
-        Some(_) => {}
+        Some(_) => {
+            // Already current: Python still runs the bounded
+            // message_uid backfill on every open until its done
+            // marker lands (stores stamped to v35 by older builds
+            // that skipped the ladder converge here).
+            advance_message_uid_backfill(tx)?;
+        }
     }
 
     tx.execute_batch(TITLE_UNIQUE_INDEX_SQL)?;
@@ -1650,8 +1684,696 @@ fn init_schema(tx: &Transaction<'_>) -> StoreResult<()> {
             Err(err) if err.to_string().contains("no such tokenizer: trigram") => {}
             Err(err) => return Err(err.into()),
         }
+        if trigram_rebuild_needed {
+            // v29/v30: purge historical rows the new source-filtered
+            // view excludes (cron/subagent/tool/delegate rows indexed
+            // by older view/trigger definitions) by rebuilding from
+            // the recreated view. A missing trigram tokenizer only
+            // disables the index (tolerated above), never the store.
+            match tx.execute(
+                "INSERT INTO messages_fts_trigram(messages_fts_trigram) VALUES('rebuild')",
+                [],
+            ) {
+                Ok(_) => {}
+                Err(err) if err.to_string().contains("no such tokenizer: trigram") => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         stamp_settled_fts_layout(tx)?;
     }
+    Ok(())
+}
+
+/// Named fail-closed migration failure: the init transaction rolls
+/// back and the database stays at its prior schema version.
+fn migration_error(step: &str, detail: String) -> StoreError {
+    StoreError::Contracts(ContractsError::Backend(format!(
+        "schema migration {step} failed; database left at its prior version: {detail}"
+    )))
+}
+
+/// Non-throwing JSON marker lookup (Python `_sql_json_extract`): an
+/// invalid-JSON `model_config` reads as an empty object instead of
+/// raising, so one malformed row never blocks the whole backfill.
+fn sql_json_extract(expression: &str, path: &str) -> String {
+    format!(
+        "json_extract((CASE WHEN json_valid({expression}) THEN {expression} \
+         ELSE json_object() END), '{path}')"
+    )
+}
+
+/// `  AND ...` clauses rejecting children that are NOT compression
+/// continuations of `parent` (branch/delegate/reset forks, tool
+/// sessions); Python `_non_continuation_child_sql`.
+fn non_continuation_child_sql(child: &str, parent: &str) -> String {
+    let mut sql = String::new();
+    for marker in ["_branched_from", "_delegate_from", "_reset_from"] {
+        sql.push_str(&format!(
+            "  AND COALESCE({}, '') != {parent}\n",
+            sql_json_extract(&format!("{child}model_config"), &format!("$.{marker}"))
+        ));
+    }
+    sql.push_str(&format!("  AND COALESCE({child}source, '') != 'tool'\n"));
+    sql
+}
+
+/// Subagent runs, not branch, reset, or compression children
+/// (Python `_ephemeral_child_sql` for the `sessions` alias).
+fn ephemeral_child_sql() -> String {
+    let branch = format!(
+        "{} IS NOT NULL OR EXISTS (SELECT 1 FROM sessions p WHERE p.id = sessions.parent_session_id AND p.end_reason = 'branched' AND sessions.started_at >= p.ended_at)",
+        sql_json_extract("sessions.model_config", "$._branched_from")
+    );
+    let compression = "EXISTS (SELECT 1 FROM sessions p WHERE p.id = sessions.parent_session_id AND p.end_reason = 'compression')";
+    let reset = format!(
+        "{} IS NOT NULL OR EXISTS (SELECT 1 FROM sessions p WHERE p.id = sessions.parent_session_id AND p.end_reason IN ('session_reset', 'session_switch', 'idle', 'daily', 'suspended', 'resume_pending_expired') AND sessions.session_key IS NOT NULL AND sessions.session_key != '' AND sessions.session_key = p.session_key)",
+        sql_json_extract("sessions.model_config", "$._reset_from")
+    );
+    format!(
+        "(sessions.parent_session_id IS NOT NULL AND NOT ({branch}) AND NOT ({compression}) AND NOT ({reset}))"
+    )
+}
+
+/// v20 seed (Python `_SESSION_MODEL_USAGE_V20_SEED_SQL`): seed
+/// `session_model_usage` from session aggregates; OR IGNORE keeps
+/// newer rows. The `task` column takes its `''` default (main loop).
+const SESSION_MODEL_USAGE_V20_SEED_SQL: &str = r##"INSERT OR IGNORE INTO session_model_usage (
+                               session_id, model, billing_provider,
+                               billing_base_url, billing_mode,
+                               api_call_count, input_tokens,
+                               output_tokens, cache_read_tokens,
+                               cache_write_tokens, reasoning_tokens,
+                               estimated_cost_usd, actual_cost_usd,
+                               cost_status, cost_source, first_seen, last_seen
+                           )
+                           SELECT id, COALESCE(model, 'unknown'),
+                                  COALESCE(billing_provider, ''),
+                                  COALESCE(billing_base_url, ''),
+                                  COALESCE(billing_mode, ''),
+                                  COALESCE(api_call_count, 0),
+                                  COALESCE(input_tokens, 0),
+                                  COALESCE(output_tokens, 0),
+                                  COALESCE(cache_read_tokens, 0),
+                                  COALESCE(cache_write_tokens, 0),
+                                  COALESCE(reasoning_tokens, 0),
+                                  COALESCE(estimated_cost_usd, 0),
+                                  COALESCE(actual_cost_usd, 0),
+                                  cost_status, cost_source,
+                                  started_at, COALESCE(ended_at, started_at)
+                           FROM sessions
+                           WHERE COALESCE(input_tokens, 0)
+                                 + COALESCE(output_tokens, 0)
+                                 + COALESCE(cache_read_tokens, 0)
+                                 + COALESCE(cache_write_tokens, 0)
+                                 + COALESCE(reasoning_tokens, 0) > 0"##;
+
+/// JSON truthiness as Python evaluates it for the v18 flag fields.
+fn json_truthy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// v18: best-effort gateway metadata backfill from `sessions.json`
+/// (Python `_backfill_gateway_metadata_from_sessions_json`). Only
+/// fills NULL columns — never overwrites newer data. A missing file
+/// is a no-op (as in Python); a present-but-unreadable file fails
+/// closed so the version never stamps past an unapplied backfill.
+fn backfill_gateway_metadata_from_sessions_json(
+    tx: &Transaction<'_>,
+    db_path: &Path,
+) -> StoreResult<()> {
+    let Some(parent) = db_path.parent() else {
+        return Ok(());
+    };
+    let sessions_file = parent.join("sessions").join("sessions.json");
+    if !sessions_file.exists() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&sessions_file).map_err(|e| {
+        migration_error(
+            "v18",
+            format!("cannot read {}: {e}", sessions_file.display()),
+        )
+    })?;
+    let data: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        migration_error(
+            "v18",
+            format!("{} does not parse ({e})", sessions_file.display()),
+        )
+    })?;
+    let Some(entries) = data.as_object() else {
+        return Ok(());
+    };
+    for (key, entry) in entries {
+        if key.starts_with('_') {
+            continue;
+        }
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(session_id) = entry_obj.get("session_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if session_id.is_empty() {
+            continue;
+        }
+        let origin = entry_obj.get("origin");
+        let origin_obj = origin.and_then(|v| v.as_object());
+        let origin_json = origin_obj.map(|o| serde_json::Value::Object(o.clone()).to_string());
+        fn text_field<'a>(
+            obj: &'a serde_json::Map<String, serde_json::Value>,
+            name: &str,
+        ) -> Option<&'a str> {
+            obj.get(name).and_then(|v| v.as_str())
+        }
+        tx.execute(
+            "UPDATE sessions \
+             SET session_key = COALESCE(session_key, ?1), \
+                 chat_id = COALESCE(chat_id, ?2), \
+                 chat_type = COALESCE(chat_type, ?3), \
+                 thread_id = COALESCE(thread_id, ?4), \
+                 display_name = COALESCE(display_name, ?5), \
+                 origin_json = COALESCE(origin_json, ?6), \
+                 expiry_finalized = CASE \
+                     WHEN COALESCE(expiry_finalized, 0) = 0 AND ?7 = 1 THEN 1 \
+                     ELSE expiry_finalized \
+                 END \
+             WHERE id = ?8",
+            rusqlite::params![
+                text_field(entry_obj, "session_key").unwrap_or(key.as_str()),
+                origin_obj.and_then(|o| text_field(o, "chat_id")),
+                text_field(entry_obj, "chat_type"),
+                origin_obj.and_then(|o| text_field(o, "thread_id")),
+                text_field(entry_obj, "display_name"),
+                origin_json,
+                i64::from(
+                    json_truthy(entry_obj.get("expiry_finalized"))
+                        || json_truthy(entry_obj.get("memory_flushed"))
+                ),
+                session_id,
+            ],
+        )
+        .map_err(|e| migration_error("v18", e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// v22: `task` joins the `session_model_usage` PRIMARY KEY (`''` =
+/// main loop). SQLite cannot ALTER a PK, so rebuild; existing rows
+/// copy with `task=''`. The reconciler's heal runs before this
+/// ladder and already rebuilds PKs lacking `task`, so this is the
+/// unreachable-in-practice second guard mirroring Python (which
+/// keeps both); it stays fail-closed.
+fn migrate_v22_session_model_usage(tx: &Transaction<'_>) -> StoreResult<()> {
+    let task_in_pk: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('session_model_usage') \
+         WHERE name = 'task' AND pk > 0",
+        [],
+        |row| row.get(0),
+    )?;
+    if task_in_pk > 0 {
+        return Ok(());
+    }
+    tx.execute_batch("ALTER TABLE session_model_usage RENAME TO session_model_usage_v21;")
+        .map_err(|e| migration_error("v22", e.to_string()))?;
+    tx.execute_batch(SESSION_MODEL_USAGE_HEAL_DDL)
+        .map_err(|e| migration_error("v22", e.to_string()))?;
+    tx.execute(
+        "INSERT INTO session_model_usage (\
+             session_id, model, billing_provider, billing_base_url, billing_mode, task, \
+             api_call_count, input_tokens, output_tokens, cache_read_tokens, \
+             cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd, \
+             cost_status, cost_source, first_seen, last_seen) \
+         SELECT session_id, model, billing_provider, billing_base_url, billing_mode, '', \
+             api_call_count, input_tokens, output_tokens, cache_read_tokens, \
+             cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd, \
+             cost_status, cost_source, first_seen, last_seen \
+         FROM session_model_usage_v21",
+        [],
+    )
+    .map_err(|e| migration_error("v22", e.to_string()))?;
+    tx.execute_batch("DROP TABLE session_model_usage_v21;")
+        .map_err(|e| migration_error("v22", e.to_string()))?;
+    for sql in SESSION_MODEL_USAGE_INDEX_SQL {
+        tx.execute_batch(sql)
+            .map_err(|e| migration_error("v22", e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// v25: move inline system-prompt snapshots into the shared
+/// content-addressed table (Python `_dedupe_legacy_system_prompts`).
+/// Python swallows mid-loop contention and leaves the legacy column
+/// as a read fallback; this port fails closed instead — every row
+/// either dedupes in this transaction or the version stays put.
+fn dedupe_legacy_system_prompts(tx: &Transaction<'_>) -> StoreResult<()> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, system_prompt FROM sessions WHERE system_prompt IS NOT NULL")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row?);
+        }
+        collected
+    };
+    for (session_id, prompt) in &rows {
+        let prompt_hash = sha256_hex(prompt.as_bytes());
+        tx.execute(
+            "INSERT OR IGNORE INTO system_prompts (hash, prompt) VALUES (?1, ?2)",
+            rusqlite::params![prompt_hash, prompt],
+        )
+        .map_err(|e| migration_error("v25", e.to_string()))?;
+        tx.execute(
+            "UPDATE sessions SET system_prompt_hash = ?1, system_prompt = NULL WHERE id = ?2",
+            rusqlite::params![prompt_hash, session_id],
+        )
+        .map_err(|e| migration_error("v25", e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// SHA-256 hex digest (Python `hashlib.sha256(...).hexdigest()`),
+/// implemented in-crate because `hermes-store` carries no digest
+/// dependency: the v25 dedupe hash must match rows Python wrote.
+/// Correctness is pinned by `sha256_hex_matches_python_vectors`.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded: Vec<u8> = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    // Padded length is a multiple of 64 by construction.
+    for chunk in padded.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+/// Text form of a JSON-extracted marker value (markers are stored
+/// as strings; numbers stringify as Python would compare them).
+fn marker_text(value: rusqlite::types::Value) -> Option<String> {
+    match value {
+        rusqlite::types::Value::Text(s) => Some(s),
+        rusqlite::types::Value::Integer(n) => Some(n.to_string()),
+        rusqlite::types::Value::Real(x) => Some(x.to_string()),
+        _ => None,
+    }
+}
+
+/// v35 candidates (Python `_first_segments_not_marked_with_their_
+/// parent`): `(session_id, parent_session_id)` pairs whose
+/// `_delegate_from` marker names another session and which prove
+/// to be the worker's first segment, not a compression continuation.
+fn first_segments_not_marked_with_their_parent(
+    tx: &Transaction<'_>,
+) -> StoreResult<Vec<(String, String)>> {
+    let marker = sql_json_extract("s.model_config", "$._delegate_from");
+    let own = sql_json_extract("s.model_config", "$._subagent_id");
+    let parent_own = sql_json_extract("p.model_config", "$._subagent_id");
+    let sql = format!(
+        "SELECT s.id, s.parent_session_id, {marker}, {own}, {parent_own} FROM sessions s LEFT JOIN sessions p ON p.id = s.parent_session_id WHERE s.parent_session_id IS NOT NULL AND COALESCE({marker}, '') NOT IN ('', s.parent_session_id)"
+    );
+    /// `(id, parent_id, named marker, own subagent id, parent's)`.
+    type V35CandidateRow = (
+        String,
+        String,
+        Option<rusqlite::types::Value>,
+        Option<rusqlite::types::Value>,
+        Option<rusqlite::types::Value>,
+    );
+    let rows: Vec<V35CandidateRow> = {
+        let mut stmt = tx.prepare(&sql)?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<rusqlite::types::Value>>(2)?,
+                row.get::<_, Option<rusqlite::types::Value>>(3)?,
+                row.get::<_, Option<rusqlite::types::Value>>(4)?,
+            ))
+        })?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row?);
+        }
+        collected
+    };
+    let segment_of_sql = format!(
+        "WITH RECURSIVE segment(id) AS (SELECT ?1 UNION SELECT p.id FROM segment \
+         JOIN sessions c ON c.id = segment.id \
+         JOIN sessions p ON p.id = c.parent_session_id \
+         WHERE p.end_reason = 'compression'{}) SELECT 1 FROM segment WHERE id = ?2",
+        non_continuation_child_sql("c.", "p.id")
+    );
+    let mut flagged = Vec::new();
+    for (id, parent_id, named, subagent, parent_subagent) in rows {
+        let named_text = named.and_then(marker_text).unwrap_or_default();
+        let sub_text = subagent.and_then(marker_text).unwrap_or_default();
+        let parent_sub_text = parent_subagent.and_then(marker_text).unwrap_or_default();
+        let different_workers =
+            sub_text != parent_sub_text && !sub_text.is_empty() && !parent_sub_text.is_empty();
+        let names_parent_segment = tx
+            .query_row(
+                &segment_of_sql,
+                rusqlite::params![named_text, parent_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        if different_workers || names_parent_segment {
+            flagged.push((id, parent_id));
+        }
+    }
+    Ok(flagged)
+}
+
+/// Set one `state_meta` key inside `tx` (upsert).
+fn set_meta_on_tx(tx: &Transaction<'_>, key: &str, value: &str) -> StoreResult<()> {
+    tx.execute(
+        "INSERT INTO state_meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
+}
+
+/// v29/v30 trigram gate (Python `_migrate_trigram_cron_exclusion`):
+/// returns `(complete, rebuild_needed)`. Legacy-inline indexes and
+/// trigram tables still projecting `tool_calls` stay opt-in (the
+/// `optimize-storage` transition owns them); an absent trigram
+/// table is created (and rebuilt here) by the FTS ensure step; a
+/// present current one has its triggers/view dropped so the ensure
+/// step recreates the source-filtered forms, and the caller
+/// rebuilds from the new view (purging historically indexed
+/// excluded rows). An uninspectable trigram tokenizer holds the
+/// version stamp back (`complete = false`) for the next open.
+fn plan_trigram_migration(tx: &Transaction<'_>) -> StoreResult<(bool, bool)> {
+    let base_sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    if base_sql.is_some_and(|sql| !sql.contains("tool_name")) {
+        return Ok((true, false));
+    }
+    let trigram_sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' \
+             AND name = 'messages_fts_trigram'",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    if trigram_sql
+        .as_deref()
+        .is_some_and(|sql| sql.to_lowercase().contains("tool_calls"))
+    {
+        return Ok((true, false));
+    }
+    match tx.prepare("SELECT * FROM messages_fts_trigram LIMIT 0") {
+        Ok(_) => {
+            for trigger in [
+                "messages_fts_trigram_insert",
+                "messages_fts_trigram_delete",
+                "messages_fts_trigram_update",
+            ] {
+                tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {trigger};"))
+                    .map_err(|e| migration_error("v29/v30", e.to_string()))?;
+            }
+            tx.execute_batch("DROP VIEW IF EXISTS messages_fts_trigram_src;")
+                .map_err(|e| migration_error("v29/v30", e.to_string()))?;
+            Ok((true, true))
+        }
+        Err(err) => {
+            let detail = err.to_string().to_lowercase();
+            if detail.contains("no such tokenizer: trigram") {
+                Ok((false, false))
+            } else if detail.contains("no such table") {
+                Ok((true, true))
+            } else {
+                Err(migration_error("v29/v30", err.to_string()))
+            }
+        }
+    }
+}
+
+/// Version-gated data-migration ladder (Python
+/// `_run_data_migrations`): each step runs only when the stored
+/// version predates it, in Python's order. Returns whether the FTS
+/// migrations completed (the stamp gate); sets
+/// `trigram_rebuild_needed` when the v29/v30 view replacement must
+/// rebuild after the FTS ensure step. Every failure is fail-closed
+/// (named [`migration_error`]); busy/lock errors propagate as-is so
+/// the open-level jittered retry replays the whole init.
+fn run_data_migrations(
+    tx: &Transaction<'_>,
+    db_path: &Path,
+    current_version: i64,
+    fts5_available: bool,
+    trigram_rebuild_needed: &mut bool,
+) -> StoreResult<bool> {
+    if current_version < 16 {
+        // v16: tag delegate subagent rows so pickers stay clean
+        // after parent deletes orphan them. The `json_valid` guard
+        // (upstream's v33 lesson) keeps one malformed model_config
+        // from failing the whole UPDATE via json_set.
+        let delegate_from = sql_json_extract("model_config", "$._delegate_from");
+        let branched_from = sql_json_extract("model_config", "$._branched_from");
+        let valid_json = "json_valid(COALESCE(model_config, '{}'))";
+        tx.execute(
+            &format!(
+                "UPDATE sessions SET model_config = json_set(COALESCE(model_config, '{{}}'), '$._delegate_from', parent_session_id) WHERE parent_session_id IS NOT NULL AND {delegate_from} IS NULL AND {} AND {valid_json}",
+                ephemeral_child_sql()
+            ),
+            [],
+        )
+        .map_err(|e| migration_error("v16", e.to_string()))?;
+        tx.execute(
+            &format!(
+                "UPDATE sessions SET model_config = json_set(COALESCE(model_config, '{{}}'), '$._delegate_from', '__orphaned__') WHERE parent_session_id IS NULL AND {delegate_from} IS NULL AND {branched_from} IS NULL AND title IS NULL AND message_count <= 25 AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id AND m.role = 'tool') AND NOT EXISTS (SELECT 1 FROM sessions ch WHERE ch.parent_session_id = sessions.id) AND {valid_json}"
+            ),
+            [],
+        )
+        .map_err(|e| migration_error("v16", e.to_string()))?;
+    }
+    if current_version < 18 {
+        backfill_gateway_metadata_from_sessions_json(tx, db_path)?;
+    }
+    if current_version < 20 {
+        tx.execute(SESSION_MODEL_USAGE_V20_SEED_SQL, [])
+            .map_err(|e| migration_error("v20", e.to_string()))?;
+    }
+    if current_version < 22 {
+        migrate_v22_session_model_usage(tx)?;
+    }
+    if current_version < 23 && fts5_available {
+        // v23 is opt-in (no automatic FTS rewrite, as in Python):
+        // record that the storage optimization is available when
+        // the stored layout is not the current external-content one.
+        let base_sql: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let layout_current = base_sql
+            .as_deref()
+            .is_some_and(|sql| sql.contains("messages_fts_src"));
+        if !layout_current {
+            set_meta_on_tx(tx, "fts_optimize_available", "1")
+                .map_err(|e| migration_error("v23", e.to_string()))?;
+        }
+    }
+    if current_version < 25 {
+        dedupe_legacy_system_prompts(tx)?;
+    }
+    let mut fts_migrations_complete = true;
+    if current_version < 30 && fts5_available {
+        // v29 cron exclusion + v30 subagent exclusion (one view
+        // replacement rebuilds for both, as in Python).
+        let (complete, rebuild) = plan_trigram_migration(tx)?;
+        fts_migrations_complete = complete;
+        *trigram_rebuild_needed = rebuild;
+    }
+    if current_version < 33 {
+        // v33: re-tag delegate subagent rows whose reservation-time
+        // row lost `_delegate_from` (see Python ladder comment).
+        let delegate_from = sql_json_extract("model_config", "$._delegate_from");
+        tx.execute(
+            &format!(
+                "UPDATE sessions SET model_config = json_set(COALESCE(model_config, '{{}}'), '$._delegate_from', parent_session_id) WHERE source = 'subagent' AND parent_session_id IS NOT NULL AND json_valid(COALESCE(model_config, '{{}}')) AND {delegate_from} IS NULL AND NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = sessions.parent_session_id AND p.source = 'subagent' AND p.end_reason = 'compression')"
+            ),
+            [],
+        )
+        .map_err(|e| migration_error("v33", e.to_string()))?;
+    }
+    if current_version < 34 {
+        // v34: adopt markerless subagent rows a user asked to hand
+        // off (`_chat_adopted`), excluding compression-closed rows
+        // with a continuation (see Python ladder comment).
+        let delegate_from = sql_json_extract("model_config", "$._delegate_from");
+        let chat_adopted = sql_json_extract("model_config", "$._chat_adopted");
+        tx.execute(
+            &format!(
+                "UPDATE sessions SET model_config = json_set(COALESCE(model_config, '{{}}'), '$._chat_adopted', json('true')) WHERE handoff_state IN ('pending', 'running', 'completed', 'failed') AND created_source = 'subagent' AND NOT (COALESCE(end_reason, '') = 'compression' AND EXISTS (SELECT 1 FROM sessions c WHERE c.parent_session_id = sessions.id{})) AND json_valid(COALESCE(model_config, '{{}}')) AND COALESCE({delegate_from}, '') = '' AND {chat_adopted} IS NULL",
+                non_continuation_child_sql("c.", "sessions.id")
+            ),
+            [],
+        )
+        .map_err(|e| migration_error("v34", e.to_string()))?;
+    }
+    if current_version < 35 {
+        // v35: re-bind a continued subagent's `_delegate_from` to
+        // the row's own parent (see Python ladder + helper docs).
+        for (session_id, parent_id) in first_segments_not_marked_with_their_parent(tx)? {
+            tx.execute(
+                "UPDATE sessions SET model_config = json_set(model_config, '$._delegate_from', ?1) \
+                 WHERE id = ?2",
+                rusqlite::params![parent_id, session_id],
+            )
+            .map_err(|e| migration_error("v35", e.to_string()))?;
+        }
+    }
+    Ok(fts_migrations_complete)
+}
+
+/// Bounded `message_uid` backfill (Python
+/// `_advance_message_uid_backfill`): mint uids onto pre-column rows
+/// in rowid chunks of 2000 under a ~1 s budget after the first
+/// chunk, persisting the cursor so later opens converge. Keyed on
+/// `rowid`, not `id` (legacy TEXT-id stores). No-op once the
+/// `message_uid_backfill` done marker exists (fresh stores stamp
+/// it at creation).
+fn advance_message_uid_backfill(tx: &Transaction<'_>) -> StoreResult<()> {
+    let done: Option<String> = tx
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = 'message_uid_backfill'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+    let cursor_value: Option<String> = tx
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = 'message_uid_backfill_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut done_through: i64 = cursor_value.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let high: i64 = tx
+        .query_row("SELECT MAX(rowid) FROM messages", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?
+        .unwrap_or(0);
+    let started = Instant::now();
+    let mut first_chunk = true;
+    while done_through < high {
+        let upper = done_through + 2000;
+        tx.execute(
+            "UPDATE messages SET message_uid = lower(hex(randomblob(16))) \
+             WHERE rowid > ?1 AND rowid <= ?2 AND message_uid IS NULL",
+            rusqlite::params![done_through, upper],
+        )
+        .map_err(|e| migration_error("message_uid backfill", e.to_string()))?;
+        done_through = upper;
+        if done_through < high && !first_chunk && started.elapsed().as_secs_f64() >= 1.0 {
+            set_meta_on_tx(tx, "message_uid_backfill_id", &done_through.to_string())
+                .map_err(|e| migration_error("message_uid backfill", e.to_string()))?;
+            return Ok(());
+        }
+        first_chunk = false;
+    }
+    set_meta_on_tx(tx, "message_uid_backfill", "1")
+        .map_err(|e| migration_error("message_uid backfill", e.to_string()))?;
+    tx.execute(
+        "DELETE FROM state_meta WHERE key = 'message_uid_backfill_id'",
+        [],
+    )
+    .map_err(|e| migration_error("message_uid backfill", e.to_string()))?;
     Ok(())
 }
 
@@ -1937,5 +2659,139 @@ mod tests {
             err.to_string().contains("was replaced after validation"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn sha256_hex_matches_python_vectors() {
+        // Expected digests are Python hashlib.sha256 hexdigests.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1000]),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+    }
+
+    #[test]
+    fn old_version_store_upgrades_with_backfills_applied() {
+        // Seed a current-layout store, downgrade its version stamp,
+        // plant pre-migration rows, and prove the reopen applies the
+        // ladder (v16 delegate tag, v20 usage seed, v25 prompt
+        // dedupe, message_uid backfill) before stamping v35.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "UPDATE schema_version SET version = 15;\
+             INSERT INTO sessions (id, source, started_at, model, input_tokens, system_prompt) \
+             VALUES ('parent-1', 'cli', 100.0, 'm1', 10, 'PERSONA-TEXT');\
+             INSERT INTO sessions (id, source, started_at, parent_session_id) \
+             VALUES ('child-1', 'subagent', 101.0, 'parent-1');\
+             INSERT INTO messages (session_id, role, content, timestamp) \
+             VALUES ('parent-1', 'user', 'hello', 100.5);\
+             UPDATE messages SET message_uid = NULL;\
+             DELETE FROM state_meta WHERE key = 'message_uid_backfill';",
+        )
+        .expect("seed pre-migration rows");
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("upgraded holder");
+        assert_eq!(holder.schema_version().expect("version"), SCHEMA_VERSION);
+        holder
+            .with_connection(|conn| {
+                let child_config: Option<String> = conn.query_row(
+                    "SELECT model_config FROM sessions WHERE id = 'child-1'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let config: serde_json::Value =
+                    serde_json::from_str(child_config.as_deref().expect("child config"))
+                        .expect("child config parses");
+                assert_eq!(config["_delegate_from"], "parent-1", "v16 tag");
+
+                let usage_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_model_usage \
+                     WHERE session_id = 'parent-1' AND task = '' AND input_tokens = 10",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(usage_rows, 1, "v20 usage seed");
+
+                let (prompt, hash): (Option<String>, Option<String>) = conn.query_row(
+                    "SELECT system_prompt, system_prompt_hash FROM sessions \
+                     WHERE id = 'parent-1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(prompt, None, "v25 clears inline prompt");
+                assert_eq!(
+                    hash.as_deref(),
+                    Some(sha256_hex(b"PERSONA-TEXT").as_str()),
+                    "v25 stores sha256 hash"
+                );
+                let stored_prompt: String = conn.query_row(
+                    "SELECT prompt FROM system_prompts WHERE hash = ?1",
+                    rusqlite::params![hash],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(stored_prompt, "PERSONA-TEXT");
+
+                let uid: Option<String> = conn.query_row(
+                    "SELECT message_uid FROM messages WHERE session_id = 'parent-1'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert!(uid.is_some_and(|u| !u.is_empty()), "message_uid backfilled");
+                Ok(())
+            })
+            .expect("upgrade assertions");
+    }
+
+    #[test]
+    fn refused_migration_step_leaves_version_unchanged() {
+        // A present-but-unparseable sessions.json makes the v18
+        // backfill fail closed: open refuses naming v18 and the
+        // stored version stays at 17 (never stamped past it).
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute("UPDATE schema_version SET version = 17", [])
+            .expect("downgrade stamp");
+        drop(raw);
+        std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions dir");
+        std::fs::write(
+            dir.path().join("sessions").join("sessions.json"),
+            "{not json",
+        )
+        .expect("malformed sessions.json");
+
+        let err = StoreHolder::open_own_db(&path)
+            .err()
+            .expect("v18 refusal must fail the open");
+        assert!(err.to_string().contains("v18"), "error names v18: {err}");
+        assert!(
+            err.to_string().contains("prior version"),
+            "error names the refusal: {err}"
+        );
+
+        let raw = Connection::open(&path).expect("raw conn after refusal");
+        let version: i64 = raw
+            .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .expect("version row");
+        assert_eq!(version, 17, "refused step leaves version unchanged");
     }
 }

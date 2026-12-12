@@ -805,3 +805,52 @@ fn runner_until_judge_stop_and_every_n_turns_bootstrap() {
     assert_eq!(report2.ticks_driven, 1);
     assert_eq!(report2.stop, StopReason::NotDue);
 }
+
+#[test]
+fn claimed_pause_and_cadence_note_refuse_stale_claim() {
+    let (loops, _store) = fresh_loops();
+    loops
+        .set_loop("s1", &interval_def("check the build"), 100.0)
+        .unwrap();
+    let claim_a = new_claim_token();
+    loops.fire_tick("s1", 100.0, &claim_a).unwrap().unwrap();
+    // Settle A, then fire a fresh tick under claim B (rescheduled
+    // to 130 + 30s interval = 160).
+    let outcome = loops
+        .complete_tick_claimed("s1", &claim_a, "still building", 130.0, None)
+        .unwrap();
+    assert!(!outcome.stopped && !outcome.claim_lost, "{outcome:?}");
+    let claim_b = new_claim_token();
+    loops.fire_tick("s1", 160.0, &claim_b).unwrap().unwrap();
+
+    // Stale claim A: cadence note refused, claim-fenced pause
+    // refused with Ok(None), and the row is byte-for-byte the
+    // state claim B left (still active, awaiting B).
+    assert!(!loops.note_turn_completed_claimed("s1", &claim_a).unwrap());
+    let before = loops.get_loop("s1").unwrap().unwrap();
+    assert!(
+        loops
+            .pause_loop_claimed("s1", &claim_a, "stale driver")
+            .unwrap()
+            .is_none(),
+        "stale claim pauses nothing"
+    );
+    let after = loops.get_loop("s1").unwrap().unwrap();
+    assert_eq!(before, after, "stale-claim pause must not write");
+    assert_eq!(after.status, LoopStatus::Active);
+    assert_eq!(after.queued_turn, claim_b);
+    assert!(after.awaiting_response);
+    assert_eq!(after.turns_observed, 0, "stale turn never counted");
+
+    // Current claim B: cadence counted, pause lands.
+    assert!(loops.note_turn_completed_claimed("s1", &claim_b).unwrap());
+    let paused = loops
+        .pause_loop_claimed("s1", &claim_b, "budget")
+        .unwrap()
+        .expect("current claim pauses");
+    assert_eq!(paused.status, LoopStatus::Paused);
+    assert_eq!(paused.paused_reason.as_deref(), Some("budget"));
+    assert_eq!(paused.turns_observed, 1);
+    assert!(!paused.awaiting_response);
+    assert!(paused.queued_turn.is_empty());
+}

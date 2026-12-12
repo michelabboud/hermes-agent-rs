@@ -96,12 +96,6 @@ fn read_config(home: &Path) -> ApiResult<Value> {
     }
 }
 
-fn write_config(home: &Path, value: &Value) -> ApiResult<()> {
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
-    write_config_locked(home, value)
-}
-
 fn write_config_locked(home: &Path, value: &Value) -> ApiResult<()> {
     let yaml_text =
         hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
@@ -848,6 +842,10 @@ async fn set_curator_paused(
     let Some(paused) = body.get("paused").and_then(Value::as_bool) else {
         return bad("paused must be a boolean");
     };
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config(&home) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -866,7 +864,7 @@ async fn set_curator_paused(
             .expect("object curator section")
             .insert("paused".to_owned(), json!(paused));
     }
-    if let Err(resp) = write_config(&home, &config) {
+    if let Err(resp) = write_config_locked(&home, &config) {
         return resp;
     }
     // Mirror into Python's scheduler state file when present in shape.
@@ -1289,6 +1287,10 @@ async fn set_memory_provider(
         return bad("provider must be a string");
     };
     let provider = provider.trim().to_owned();
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config(&home) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -1305,7 +1307,7 @@ async fn set_memory_provider(
             section_obj.insert("provider".to_owned(), json!(provider));
         }
     }
-    if let Err(resp) = write_config(&home, &config) {
+    if let Err(resp) = write_config_locked(&home, &config) {
         return resp;
     }
     Json(json!({ "ok": true, "active": provider })).into_response()
@@ -1354,7 +1356,14 @@ pub fn routes() -> axum::Router<crate::dashboard_api::DashboardState> {
         .route("/api/ops/doctor", get(doctor_handler).post(doctor_handler))
         .route("/api/ops/checkpoints", get(list_checkpoints))
         .route("/api/ops/checkpoints/prune", post(prune_checkpoints))
-        .route("/api/ops/hooks", get(list_hooks))
+        .route(
+            "/api/ops/hooks",
+            get(list_hooks)
+                // POST/DELETE write shell hooks upstream; not
+                // wired here, so they answer the named 501 stub.
+                .post(crate::dashboard_api_stubs::hooks_write_unavailable)
+                .delete(crate::dashboard_api_stubs::hooks_write_unavailable),
+        )
         .route("/api/ops/prompt-size", post(prompt_size))
         .route("/api/ops/backup", post(run_backup))
         .route("/api/ops/security-audit", post(security_audit))

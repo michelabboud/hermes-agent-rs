@@ -27,6 +27,7 @@
 //! `TempDir` files. Ports: none are reserved; the OAuth loopback
 //! listener binds port 0 and reads the assigned port back.
 
+mod bundled;
 mod classify;
 mod metadata_cache;
 mod pool;
@@ -38,6 +39,7 @@ mod prompt_cache;
 #[cfg(feature = "oauth2-pkce")]
 pub mod oauth_pkce;
 
+pub use bundled::bundled_profiles;
 pub use classify::{ClassifiedError, FailoverReason, classify_transport_error, pool_advances};
 pub use metadata_cache::{MetadataCache, MetadataCacheEntry};
 pub use pool::{AttemptOutcome, AttemptRecord, PoolEntry, PoolError, PoolTransport};

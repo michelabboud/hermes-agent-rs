@@ -1303,12 +1303,15 @@ fn lexical_word_count(token: &str) -> usize {
 /// (`-q`/`--oneshot`/`--list-tools`/…) mean prompt intent and
 /// always route legacy. A quoted head (`"hello wide world"` as
 /// one literal argument) is prompt intent too: command names
-/// are never quoted phrases. Otherwise a known upstream command
-/// name, or a single bare word, reads as a command attempt; a
-/// multi-word sentence stays a legacy prompt (one-word prompts
-/// still work via `-q`/`--query`/`--oneshot`). `positional_count`
-/// is the LEXICAL word count across the positional tokens (see
-/// [`lexical_word_count`]), not the argv slot count.
+/// are never quoted phrases. Otherwise ANY unquoted head that
+/// is not a known command refuses by name, regardless of word
+/// count: an unrecognized multiword argv must never fall through
+/// to the prompt paths and be sent to the model as a query
+/// (bare prompts stay available explicitly via
+/// `-q`/`--query`/`--oneshot`). `positional_count` is the
+/// LEXICAL word count across the positional tokens (see
+/// [`lexical_word_count`]), not the argv slot count; it only
+/// distinguishes "no words at all" here.
 fn unknown_head_is_unavailable(
     head: &str,
     positional_count: usize,
@@ -1321,11 +1324,12 @@ fn unknown_head_is_unavailable(
     if trimmed.starts_with('\'') || trimmed.starts_with('"') {
         return false;
     }
-    let head = trimmed.to_lowercase();
-    positional_count == 1
-        || UNIMPLEMENTED_TOP_LEVEL_COMMANDS
-            .iter()
-            .any(|name| *name == head)
+    // The named unimplemented list always refuses; every other
+    // unquoted head with words refuses too (see fn doc).
+    UNIMPLEMENTED_TOP_LEVEL_COMMANDS
+        .iter()
+        .any(|name| *name == trimmed.to_lowercase().as_str())
+        || positional_count >= 1
 }
 
 /// Tokens captured by the external-subcommand catch-all: see
@@ -1340,7 +1344,7 @@ fn unknown_tokens_are_unavailable(tokens: &[String], legacy_flags_present: bool)
 /// The one honest line for an unknown top-level command.
 fn unknown_command_notice(head: &str) -> String {
     format!(
-        "{head} is not available in this build: this command is not implemented in the Rust build yet (run `hermes-agent --help` for available commands). Nothing was changed."
+        "unknown command hermes {head}: nothing was run (this command is not available in this build; run `hermes-agent --help` for available commands). Nothing was changed."
     )
 }
 
@@ -1476,11 +1480,20 @@ fn prescan_unknown_command(raw: &[String]) -> Option<String> {
             continue;
         }
         if token.starts_with('-') && token.len() > 1 {
-            // Attached short profile (`-pcoder`) or an unknown
-            // flag: let clap answer for both.
+            // Attached short profile (`-pcoder`): skip its value.
             if !token.starts_with("--") && token.strip_prefix("-p").is_some_and(|v| !v.is_empty()) {
                 i += 1;
                 continue;
+            }
+            // An unknown flag AFTER an unknown head (`send --to x`)
+            // must not defer the head to clap/the prompt paths:
+            // evaluate the head now. Before any positional, or
+            // under a known command, let clap answer as before.
+            if let Some(head_word) = &head
+                && !KNOWN_TOP_LEVEL_COMMANDS.contains(&head_word.to_lowercase().as_str())
+                && unknown_head_is_unavailable(head_word, positional_count, legacy_flags)
+            {
+                return Some(head_word.clone());
             }
             return None;
         }
@@ -8806,12 +8819,15 @@ const DOCTOR_LIVE_TIMEOUT_SECS: u64 = 15;
 const DOCTOR_FIX_UNAVAILABLE: &[&str] =
     &["config drift repair", "state.db repair", "env file repair"];
 
-/// Read-only doctor report: resolve and print the selected
-/// profile's effective Rust paths (the same defaults every other
-/// command uses, Python-live fallback included). Creates nothing
-/// and opens no database. `--ack` exits through its own path,
-/// `--fix` additionally runs the backed repairs, `--live`
-/// additionally probes the configured provider endpoint for real.
+/// Doctor report: resolve and print the selected profile's
+/// effective Rust paths (the same defaults every other command
+/// uses, Python-live fallback included), then run the real
+/// per-check PASS/FAIL/SKIP lines (see [`doctor_checks`]; the
+/// existing database is only opened through the guard-respecting
+/// read-only door, and bare doctor creates nothing). `--ack`
+/// exits through its own path, `--fix` additionally runs the
+/// backed repairs, `--live` additionally probes the configured
+/// provider endpoint for real.
 /// Doctor paths must pass the store's canonical ownership guard
 /// before anything prints or writes: a symlinked profile home or
 /// `state.db` resolving onto the Python live DB refuses here
@@ -8820,6 +8836,318 @@ const DOCTOR_FIX_UNAVAILABLE: &[&str] =
 fn guard_doctor_paths(paths: &EffectivePaths) -> Result<(), String> {
     hermes_store::guard_owned_db_path(&paths.state_db)
         .map_err(|e| format!("{e}; nothing was changed"))
+}
+
+/// One bare-`doctor` check verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoctorVerdict {
+    Pass,
+    Fail,
+    Skip,
+}
+
+/// One bare-`doctor` check outcome (name, verdict, detail line).
+struct DoctorCheck {
+    name: &'static str,
+    verdict: DoctorVerdict,
+    detail: String,
+}
+
+/// First malformed `.env` line (1-based), if any: blank lines and
+/// `#` comments pass; every other line must be `[export ]KEY=value`
+/// with a shell-style key. Values are never inspected or printed.
+fn doctor_env_malformed_line(text: &str) -> Option<usize> {
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let assignment = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        let Some(eq) = assignment.find('=') else {
+            return Some(index + 1);
+        };
+        let key = assignment[..eq].trim();
+        let key_ok = !key.is_empty()
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !key.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if !key_ok {
+            return Some(index + 1);
+        }
+    }
+    None
+}
+
+/// Real bare-`doctor` checks within this build's scope: profile
+/// home exists/writable, own `state.db` opens guard-respecting
+/// (read-only door), `config.yaml` parses, `.env` parses, writer
+/// lock free-or-held-named, model/provider resolves. Missing
+/// optional pieces SKIP (a fresh profile is not a failure);
+/// present-but-broken pieces FAIL. Creates nothing except the
+/// transient writable-probe file inside an existing profile home
+/// (removed before returning).
+fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
+    let home = &paths.profile_home;
+    let mut checks: Vec<DoctorCheck> = Vec::new();
+    let check = |name, verdict, detail: String| DoctorCheck {
+        name,
+        verdict,
+        detail,
+    };
+
+    // Profile home exists and is writable.
+    if !home.exists() {
+        checks.push(check(
+            "profile_home",
+            DoctorVerdict::Skip,
+            format!(
+                "{} does not exist yet; skipped (doctor --fix or any command creates it)",
+                home.display()
+            ),
+        ));
+    } else if !home.is_dir() {
+        checks.push(check(
+            "profile_home",
+            DoctorVerdict::Fail,
+            format!("{} exists but is not a directory", home.display()),
+        ));
+    } else {
+        let probe = home.join(".doctor-writable-probe");
+        let _ = std::fs::remove_file(&probe);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                checks.push(check(
+                    "profile_home",
+                    DoctorVerdict::Pass,
+                    format!("{} exists and is writable", home.display()),
+                ));
+            }
+            Err(e) => checks.push(check(
+                "profile_home",
+                DoctorVerdict::Fail,
+                format!("{} is not writable: {e}", home.display()),
+            )),
+        }
+    }
+
+    // Own state.db opens (guard-respecting read-only door).
+    if !paths.state_db.exists() {
+        checks.push(check(
+            "state_db",
+            DoctorVerdict::Skip,
+            format!(
+                "{} not created yet; skipped (opens read-only, creates nothing)",
+                paths.state_db.display()
+            ),
+        ));
+    } else {
+        match hermes_store::ReadOnlyStore::open_read_only(&paths.state_db) {
+            Ok(store) => match store.schema_version() {
+                Ok(Some(version)) => checks.push(check(
+                    "state_db",
+                    DoctorVerdict::Pass,
+                    format!("state.db opens (schema_version {version})"),
+                )),
+                Ok(None) => checks.push(check(
+                    "state_db",
+                    DoctorVerdict::Pass,
+                    "state.db opens (no schema_version row yet)".to_owned(),
+                )),
+                Err(e) => checks.push(check(
+                    "state_db",
+                    DoctorVerdict::Fail,
+                    format!("state.db opens but schema_version unreadable: {e}"),
+                )),
+            },
+            Err(e) => checks.push(check(
+                "state_db",
+                DoctorVerdict::Fail,
+                format!("state.db does not open: {e}"),
+            )),
+        }
+    }
+
+    // config.yaml parses (parsed value reused for the model check).
+    let mut config_value: Option<serde_json::Value> = None;
+    if !paths.config.exists() {
+        checks.push(check(
+            "config",
+            DoctorVerdict::Skip,
+            format!("{} not present; defaults apply", paths.config.display()),
+        ));
+    } else {
+        match std::fs::read_to_string(&paths.config) {
+            Ok(text) if text.trim().is_empty() => checks.push(check(
+                "config",
+                DoctorVerdict::Pass,
+                "config.yaml present (empty; defaults apply)".to_owned(),
+            )),
+            Ok(text) => match hermes_yaml::parse_yaml_to_value(&text) {
+                Ok(value) => {
+                    config_value = Some(value);
+                    checks.push(check(
+                        "config",
+                        DoctorVerdict::Pass,
+                        "config.yaml parses".to_owned(),
+                    ));
+                }
+                Err(e) => checks.push(check(
+                    "config",
+                    DoctorVerdict::Fail,
+                    format!("config.yaml does not parse: {e}"),
+                )),
+            },
+            Err(e) => checks.push(check(
+                "config",
+                DoctorVerdict::Fail,
+                format!("cannot read {}: {e}", paths.config.display()),
+            )),
+        }
+    }
+
+    // .env parses (line shape only; values never printed).
+    let env_path = home.join(".env");
+    if !env_path.exists() {
+        checks.push(check(
+            "env",
+            DoctorVerdict::Skip,
+            ".env not present; skipped".to_owned(),
+        ));
+    } else {
+        match std::fs::read_to_string(&env_path) {
+            Ok(text) => match doctor_env_malformed_line(&text) {
+                Some(line_no) => checks.push(check(
+                    "env",
+                    DoctorVerdict::Fail,
+                    format!(".env line {line_no} is not KEY=value"),
+                )),
+                None => checks.push(check("env", DoctorVerdict::Pass, ".env parses".to_owned())),
+            },
+            Err(e) => checks.push(check(
+                "env",
+                DoctorVerdict::Fail,
+                format!("cannot read {}: {e}", env_path.display()),
+            )),
+        }
+    }
+
+    // Writer lock free-or-held-named (real non-blocking flock probe
+    // when a lock file exists; held is informational, not a fail).
+    let lock_path = {
+        let file_name = paths
+            .state_db
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "state.db".to_owned());
+        paths
+            .state_db
+            .with_file_name(format!("{file_name}.writer.lock"))
+    };
+    if !lock_path.exists() {
+        if home.is_dir() {
+            checks.push(check(
+                "writer_lock",
+                DoctorVerdict::Pass,
+                "writer lock free (no lock file)".to_owned(),
+            ));
+        } else {
+            checks.push(check(
+                "writer_lock",
+                DoctorVerdict::Skip,
+                "profile home missing; lock not probed".to_owned(),
+            ));
+        }
+    } else {
+        match hermes_cron::try_acquire_writer_lock(&paths.state_db) {
+            Ok(_guard) => checks.push(check(
+                "writer_lock",
+                DoctorVerdict::Pass,
+                "writer lock free".to_owned(),
+            )),
+            Err(_) => {
+                let holder = std::fs::read_to_string(&lock_path).ok().and_then(|text| {
+                    text.split_whitespace()
+                        .next()
+                        .and_then(|t| t.parse::<u32>().ok())
+                });
+                let detail = match holder {
+                    Some(pid) => format!("writer lock held by pid {pid}"),
+                    None => "writer lock held (holder pid not recorded)".to_owned(),
+                };
+                checks.push(check("writer_lock", DoctorVerdict::Pass, detail));
+            }
+        }
+    }
+
+    // Model/provider resolves (same resolution chat uses). An
+    // explicit config that does not resolve FAILs; no explicit
+    // model configured SKIPs (fresh profiles resolve defaults at
+    // first run, and --live owns the endpoint probe).
+    let secrets = ProfileSecrets::load_from_process_env(home, paths.python_root.as_deref());
+    let model = resolve_chat_model(home, paths.python_root.as_deref(), &secrets);
+    let configured = config_model_provider_at(home);
+    let explicit_model = configured.is_some()
+        || config_value.as_ref().is_some_and(|value| {
+            value.get("model").is_some_and(|m| match m {
+                serde_json::Value::Object(map) => !map.is_empty(),
+                serde_json::Value::String(s) => !s.trim().is_empty(),
+                _ => false,
+            })
+        });
+    if model.trim().is_empty() {
+        checks.push(check(
+            "model_provider",
+            DoctorVerdict::Skip,
+            "no model resolves yet; skipped".to_owned(),
+        ));
+    } else {
+        match chat_wire_for(configured.as_deref(), &model) {
+            Ok(wire) => checks.push(check(
+                "model_provider",
+                DoctorVerdict::Pass,
+                format!("model {model} resolves via {}", wire.label()),
+            )),
+            Err(e) => {
+                if explicit_model {
+                    checks.push(check(
+                        "model_provider",
+                        DoctorVerdict::Fail,
+                        format!("model/provider does not resolve: {e}"),
+                    ));
+                } else {
+                    checks.push(check(
+                        "model_provider",
+                        DoctorVerdict::Skip,
+                        format!("model not configured: {e}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    checks
+}
+
+/// Print one `doctor: PASS|FAIL|SKIP ...` line per check; returns
+/// false when any check FAILed (the caller then exits 1).
+fn doctor_print_checks(paths: &EffectivePaths) -> bool {
+    let mut ok = true;
+    for result in doctor_checks(paths) {
+        let verdict = match result.verdict {
+            DoctorVerdict::Pass => "PASS",
+            DoctorVerdict::Fail => {
+                ok = false;
+                "FAIL"
+            }
+            DoctorVerdict::Skip => "SKIP",
+        };
+        println!("doctor: {verdict} {}: {}", result.name, result.detail);
+    }
+    ok
 }
 
 async fn run_doctor(profile: &str, args: &DoctorArgs) -> Result<ExitCode, String> {
@@ -8837,7 +9165,8 @@ async fn run_doctor(profile: &str, args: &DoctorArgs) -> Result<ExitCode, String
     println!("profile_home: {}", paths.profile_home.display());
     println!("config: {}", paths.config.display());
     println!("state_db: {}", paths.state_db.display());
-    let mut failed = false;
+    // Real checks (PASS/FAIL/SKIP per line); any FAIL exits 1.
+    let mut failed = !doctor_print_checks(&paths);
     if args.fix {
         failed |= !doctor_fix(&paths);
     }
@@ -9040,7 +9369,7 @@ async fn doctor_live(paths: &EffectivePaths) -> bool {
         }
     };
     let label = wire.label();
-    let transport = match chat_transport_for_probe(&model, home, configured.as_deref(), &secrets) {
+    let transport = match chat_transport_for_probe(&model, home, &secrets) {
         Ok(t) => t,
         Err(e) => {
             println!("live probe: {label} (model {model}) not configured: {e}; skipped");
@@ -9072,16 +9401,17 @@ async fn doctor_live(paths: &EffectivePaths) -> bool {
     }
 }
 
-/// Build the probe transport for a model/profile/provider triple
-/// through the same shared constructor chat uses, without a
-/// `ChatContext` (doctor must not open the state DB).
+/// Build the probe transport through the same shared
+/// constructor chat uses, without a `ChatContext` (doctor must
+/// not open the state DB). No explicit provider override: the
+/// constructor applies the standard precedence (known prefix >
+/// configured provider), matching the wire label resolved above.
 fn chat_transport_for_probe(
     model: &str,
     profile_home: &Path,
-    configured_provider: Option<&str>,
     secrets: &ProfileSecrets,
 ) -> Result<Arc<dyn Transport>, String> {
-    make_transport_with_provider(model, profile_home, secrets, configured_provider)
+    make_transport_with_provider(model, profile_home, secrets, None)
 }
 
 /// Stable dashboard URL printed by `dashboard` before serving, when
@@ -9123,33 +9453,36 @@ const GATEWAY_STOP_GRACE_SECS: u64 = 5;
 const GATEWAY_START_POLL_MS: u64 = 100;
 const GATEWAY_START_POLL_ATTEMPTS: u32 = 100;
 
-/// Send `signal` (`-TERM`/`-KILL`) to `pid` via the kill binary.
-fn signal_pid(pid: u32, signal: &str) -> bool {
-    std::process::Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+/// SIGTERM signal number for `signal_verified` (POSIX 15 on
+/// Linux/macOS; the daemon's pidlock helpers use the same numbers
+/// off-Unix).
+fn signal_sigterm() -> i32 {
+    15
 }
 
-/// SIGTERM a captured identity, but only when its tuple
-/// (canonical exe, argv, starttime) still matches the live
-/// process immediately before the signal. Returns false (and
-/// signals nothing) when the tuple no longer matches.
+/// SIGKILL signal number for `signal_verified` (POSIX 9).
+fn signal_sigkill() -> i32 {
+    9
+}
+
+/// SIGTERM a captured identity via the daemon pidlock's verified
+/// delivery (pidfd on Linux, settled-tuple re-verification before
+/// any fallback kill): the signal goes only to the exact process
+/// the identity names. Returns false (and signals nothing) when
+/// the tuple no longer re-verifies. No external kill binary.
 fn term_verified(identity: &hermes_daemon::pid_lock::ProcIdentity) -> bool {
-    identity.still_matches() && signal_pid(identity.pid, "-TERM")
+    hermes_daemon::pid_lock::signal_verified(identity, signal_sigterm()).is_some()
 }
 
-/// SIGKILL a captured identity under the same immediate
-/// re-verification, then wait up to `timeout` for exit.
+/// SIGKILL a captured identity under the same verified delivery,
+/// then wait up to `timeout` for exit.
 fn sigkill_and_wait_verified(
     identity: &hermes_daemon::pid_lock::ProcIdentity,
     timeout: Duration,
 ) -> bool {
-    if !identity.still_matches() {
+    if hermes_daemon::pid_lock::signal_verified(identity, signal_sigkill()).is_none() {
         return false;
     }
-    let _ = signal_pid(identity.pid, "-KILL");
     wait_pid_exit(identity.pid, timeout)
 }
 
@@ -9177,7 +9510,7 @@ fn capture_spawn_identity(
     expected_argv1: &str,
 ) -> Option<hermes_daemon::pid_lock::ProcIdentity> {
     for _ in 0..40 {
-        if let Some(identity) = hermes_daemon::pid_lock::ProcIdentity::capture(pid)
+        if let Some(identity) = hermes_daemon::pid_lock::ProcIdentity::capture_settled(pid)
             && identity.is_service(&[expected_argv1])
         {
             return Some(identity);
@@ -9212,29 +9545,22 @@ enum GatewayReady {
 fn wait_gateway_ready(
     root: &Path,
     spawned_pid: u32,
-    spawned_identity: Option<&hermes_daemon::pid_lock::ProcIdentity>,
+    _spawned_identity: Option<&hermes_daemon::pid_lock::ProcIdentity>,
     listener: Option<std::net::SocketAddr>,
 ) -> GatewayReady {
-    let pid_path = root.join(hermes_daemon::pid_lock::PID_FILENAME);
+    // Shared single-poll semantics (settled service identity under
+    // the record's starttime guard, plus listener accept when the
+    // bind port is concrete); this loop owns only the cadence and
+    // budget. `_spawned_identity` is retained for call-site shape:
+    // the shared poll re-captures settled identities per poll
+    // rather than trusting a spawn-time capture.
     for _ in 0..GATEWAY_START_POLL_ATTEMPTS {
-        if let Some(record) = hermes_daemon::pid_lock::read_pid_record(&pid_path) {
-            if record.pid == spawned_pid {
-                let identity_ok = match spawned_identity {
-                    Some(identity) => identity.still_matches(),
-                    None => hermes_daemon::pid_lock::ProcIdentity::capture(spawned_pid)
-                        .is_some_and(|c| c.is_service(&hermes_daemon::pid_lock::SERVICE_ARGV1)),
-                };
-                if identity_ok
-                    && hermes_daemon::pid_lock::record_pid_is_live(&record)
-                    && listener.is_none_or(gateway_listener_accepts)
-                {
-                    return GatewayReady::Ready(spawned_pid);
-                }
-            } else if let Some(winner) = live_gateway_identity(root)
-                && winner.pid == record.pid
-            {
-                return GatewayReady::Winner(record.pid);
+        match hermes_daemon::pid_lock::gateway_ready_poll_once(root, spawned_pid, listener) {
+            hermes_daemon::pid_lock::GatewayReady::Ready(pid) => return GatewayReady::Ready(pid),
+            hermes_daemon::pid_lock::GatewayReady::Winner(pid) => {
+                return GatewayReady::Winner(pid);
             }
+            hermes_daemon::pid_lock::GatewayReady::NotReady => {}
         }
         std::thread::sleep(Duration::from_millis(GATEWAY_START_POLL_MS));
     }
@@ -9262,12 +9588,6 @@ fn concrete_gateway_bind() -> Option<std::net::SocketAddr> {
         .ok()
         .map(|binds| binds.gateway)
         .filter(|addr| addr.port() != 0)
-}
-
-/// One bounded TCP connect: true when something accepts on the
-/// gateway listener address.
-fn gateway_listener_accepts(addr: std::net::SocketAddr) -> bool {
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
 /// Best-effort cleanup of a spawned gateway that never proved
@@ -9848,9 +10168,9 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     if let Err(e) = opts.init_tracing_for(&ctx.profile_home.join("logs"), profile) {
         eprintln!("warning: logging setup failed: {e}");
     }
-    // No bundled provider profiles are loaded by this binary yet, so
-    // the registry is empty: known `provider/model` prefixes are kept
-    // whole instead of stripped (safe fallback, module contract step 6).
+    // ProviderRegistry::new() preloads the bundled upstream
+    // provider rows (wave 11.1); unknown `provider/model` prefixes
+    // are kept whole instead of stripped (safe fallback).
     let providers = hermes_providers::ProviderRegistry::new();
 
     let probe = match legacy_probe_registry() {
@@ -14961,13 +15281,13 @@ async fn main() -> ExitCode {
         Command::Dashboard(args) => run_dashboard_cmd(&profile, args, false).await,
         Command::Serve(args) => run_dashboard_cmd(&profile, args, true).await,
         Command::TuiGateway => {
-            match hermes_tui_gateway::run(hermes_tui_gateway::state::AppState::with_echo()).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("hermes-agent tui-gateway failed: {error}");
-                    ExitCode::FAILURE
-                }
-            }
+            // Not wired to real agent execution in this build: the
+            // only in-tree responder seam is the tui-gateway crate's
+            // synchronous `Responder` (echo by default), and no real
+            // turn-running responder exists behind it. Refuse by
+            // name at startup instead of listening with echo.
+            eprintln!("tui-gateway is not wired in this build; nothing was started");
+            ExitCode::FAILURE
         }
         Command::Tui => run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await,
         Command::Acp(args) => run_acp(&args, &profile).await,
@@ -15808,6 +16128,94 @@ mod tests {
         guard_doctor_paths(&owned).expect("owned db path passes");
     }
 
+    #[test]
+    fn doctor_checks_skip_missing_profile_without_fail() {
+        // A fresh profile (nothing created yet) skips every check
+        // instead of failing: bare doctor exits 0 on a new home.
+        let base = tempfile::tempdir().expect("tempdir");
+        let home = base.path().join("missing-profile");
+        let paths = EffectivePaths {
+            root: base.path().to_path_buf(),
+            profile_home: home.clone(),
+            config: home.join("config.yaml"),
+            state_db: home.join("state.db"),
+            python_root: None,
+        };
+        let checks = doctor_checks(&paths);
+        assert!(
+            checks.iter().all(|c| c.verdict != DoctorVerdict::Fail),
+            "fresh profile must not fail: {:?}",
+            checks
+                .iter()
+                .map(|c| (c.name, c.verdict))
+                .collect::<Vec<_>>()
+        );
+        assert!(!home.exists(), "bare checks create nothing");
+    }
+
+    #[test]
+    fn doctor_checks_fail_on_broken_config_and_env() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let home = base.path().to_path_buf();
+        std::fs::write(home.join("config.yaml"), "model: [unclosed\n").expect("bad config");
+        std::fs::write(home.join(".env"), "GOOD=1\nNOEQUALS\n").expect("bad env");
+        let paths = EffectivePaths {
+            root: home.clone(),
+            config: home.join("config.yaml"),
+            state_db: home.join("state.db"),
+            profile_home: home.clone(),
+            python_root: None,
+        };
+        let checks = doctor_checks(&paths);
+        let verdict = |name: &str| {
+            checks
+                .iter()
+                .find(|c| c.name == name)
+                .expect("check present")
+                .verdict
+        };
+        assert_eq!(verdict("config"), DoctorVerdict::Fail);
+        assert_eq!(verdict("env"), DoctorVerdict::Fail);
+        assert_eq!(verdict("profile_home"), DoctorVerdict::Pass);
+        assert_eq!(
+            doctor_env_malformed_line("A=1\n# comment\n\nexport B=2\n"),
+            None
+        );
+        assert_eq!(doctor_env_malformed_line("A=1\n9BAD=2\n"), Some(2));
+    }
+
+    #[test]
+    fn doctor_checks_pass_on_existing_store() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let home = base.path().to_path_buf();
+        let db_path = home.join("state.db");
+        {
+            let _holder = hermes_store::StoreHolder::open_own_db(&db_path).expect("seed store");
+        }
+        std::fs::write(home.join("config.yaml"), "model:\n  default: gpt-x\n").expect("config");
+        std::fs::write(home.join(".env"), "EXAMPLE_KEY=value\n").expect("env");
+        let paths = EffectivePaths {
+            root: home.clone(),
+            config: home.join("config.yaml"),
+            state_db: db_path,
+            profile_home: home.clone(),
+            python_root: None,
+        };
+        let checks = doctor_checks(&paths);
+        let verdict = |name: &str| {
+            checks
+                .iter()
+                .find(|c| c.name == name)
+                .expect("check present")
+                .verdict
+        };
+        assert_eq!(verdict("profile_home"), DoctorVerdict::Pass);
+        assert_eq!(verdict("state_db"), DoctorVerdict::Pass);
+        assert_eq!(verdict("config"), DoctorVerdict::Pass);
+        assert_eq!(verdict("env"), DoctorVerdict::Pass);
+        assert_eq!(verdict("writer_lock"), DoctorVerdict::Pass);
+    }
+
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
     }
@@ -16105,9 +16513,29 @@ mod tests {
             prescan_unknown_command(&words(&["-p", "coder", "bogus"])).as_deref(),
             Some("bogus")
         );
+        // Multiword unknown argv refuses by name regardless of
+        // word count — it must never fall through to a prompt
+        // path and be sent to the model as a query.
         assert_eq!(
-            prescan_unknown_command(&words(&["hello", "wide", "world"])),
-            None
+            prescan_unknown_command(&words(&["hello", "wide", "world"])).as_deref(),
+            Some("hello")
+        );
+        for argv in [
+            words(&["send", "--to", "x"]),
+            words(&["kanban", "boards", "list"]),
+            words(&["migrate", "x"]),
+            words(&["proxy", "start"]),
+            words(&["vault", "list"]),
+        ] {
+            assert_eq!(
+                prescan_unknown_command(&argv).as_deref(),
+                Some(argv[0].as_str()),
+                "{argv:?} must refuse by name before any prompt path"
+            );
+        }
+        assert!(
+            unknown_command_notice("send").contains("unknown command hermes send: nothing was run"),
+            "notice names the refused head"
         );
         assert_eq!(prescan_unknown_command(&words(&["-q", "hello"])), None);
         assert_eq!(prescan_unknown_command(&words(&["--oneshot", "hi"])), None);
@@ -16120,9 +16548,9 @@ mod tests {
         // both the shell-split form (one token, spaces inside)
         // and the literal-quotes form (one token, quotes inside).
         assert_eq!(
-            prescan_unknown_command(&words(&["hello wide world"])),
-            None,
-            "single argv token with spaces is a multiword prompt"
+            prescan_unknown_command(&words(&["hello wide world"])).as_deref(),
+            Some("hello wide world"),
+            "single unquoted argv token with spaces still refuses (use -q for prompts)"
         );
         assert_eq!(
             prescan_unknown_command(&words(&["\"hello wide world\""])),
@@ -16134,8 +16562,9 @@ mod tests {
             None
         );
         assert_eq!(
-            prescan_unknown_command(&words(&["say \"hi there\" now"])),
-            None
+            prescan_unknown_command(&words(&["say \"hi there\" now"])).as_deref(),
+            Some("say \"hi there\" now"),
+            "unquoted sentence token refuses; quoted phrases above stay prompts"
         );
         // A quoted upstream command name is still prompt text,
         // while the same bare words keep refusing above.
@@ -16584,11 +17013,13 @@ mod tests {
     #[test]
     fn chat_wire_routing_table() {
         use hermes_agent::turn_factory::JudgeWire::{Anthropic, Codex, OpenAi};
-        // Explicit config provider beats the model prefix.
+        // Known-wire model prefix beats the configured provider
+        // (wave 11.1 task 5: explicit --provider > prefix >
+        // configured); bare names still take the configured wire.
         assert_eq!(chat_wire_for(Some("anthropic"), "gpt-4o"), Ok(Anthropic));
         assert_eq!(
             chat_wire_for(Some("openai"), "anthropic/claude-x"),
-            Ok(OpenAi)
+            Ok(Anthropic)
         );
         assert_eq!(chat_wire_for(Some("openai-codex"), "gpt-4o"), Ok(Codex));
         assert_eq!(chat_wire_for(Some(" CODEX "), "gpt-4o"), Ok(Codex));
@@ -16764,14 +17195,24 @@ mod tests {
         );
         env.set("HERMES_LLM_API_KEY", "test-openai-key");
         assert!(make_transport("gpt-4o-mini", home, &secrets_for(home)).is_ok());
-        // Explicit openai provider keeps the OpenAI wire even for
-        // an anthropic-looking model id.
+        // Known-wire prefix beats the configured provider
+        // (wave 11.1 task 5): an anthropic-prefixed model routes
+        // Anthropic even when config provider is openai, so the
+        // missing-key error names the Anthropic vars; only an
+        // explicit --provider override (make_transport_with_
+        // provider) outranks the prefix.
         std::fs::write(
             home.join("config.yaml"),
             "model:\n  provider: openai\n  default: anthropic/claude-x\n",
         )
         .expect("write config");
+        let err = make_transport("anthropic/claude-x", home, &secrets_for(home))
+            .err()
+            .expect("prefixed model routes anthropic despite configured openai");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+        env.set("ANTHROPIC_API_KEY", "test-anthropic-key");
         assert!(make_transport("anthropic/claude-x", home, &secrets_for(home)).is_ok());
+        env.clear_one("ANTHROPIC_API_KEY");
         std::fs::remove_file(home.join("config.yaml")).ok();
         env.clear_one("HERMES_LLM_API_KEY");
         // Codex via auth.json (no env key involved); missing file

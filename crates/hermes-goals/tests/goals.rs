@@ -669,6 +669,63 @@ fn wait_barrier_pid_session_time_and_expiry() {
 }
 
 #[test]
+fn fenced_wait_parks_refuse_replaced_goal_and_leave_row_untouched() {
+    let goals = GoalStore::new(InMemoryStateMetaStore::new());
+    let first = goals.create_goal("s1", "first goal", 20, 100.0).unwrap();
+    let stale = first.generation();
+    // Mid-turn replacement: the generation moves before any
+    // fenced park runs. Every fenced setter must refuse with a
+    // typed Conflict and write nothing (park fields untouched);
+    // a stale generation also outranks pid validation.
+    let replacement = goals.create_goal("s1", "second goal", 20, 200.0).unwrap();
+    assert_ne!(stale, replacement.generation());
+    assert!(matches!(
+        goals.wait_on_session_fenced("s1", "proc-1", "watch", 300.0, &stale),
+        Err(GoalsError::Conflict { .. })
+    ));
+    assert!(matches!(
+        goals.wait_on_pid_fenced("s1", 4242, "build", 300.0, |_| true, &stale),
+        Err(GoalsError::Conflict { .. })
+    ));
+    assert!(
+        matches!(
+            goals.wait_on_pid_fenced("s1", 4242, "build", 300.0, |_| false, &stale),
+            Err(GoalsError::Conflict { .. })
+        ),
+        "stale generation refuses before the dead-pid check"
+    );
+    assert!(matches!(
+        goals.wait_for_seconds_fenced("s1", 60, "wait", 300.0, 0, &stale),
+        Err(GoalsError::Conflict { .. })
+    ));
+    let state = goals.get_goal("s1").unwrap().unwrap();
+    assert_eq!(state, replacement, "row unchanged by refused parks");
+    assert!(!state.has_wait_barrier(), "park fields untouched");
+    assert_eq!(state.waiting_since, 0.0);
+    assert_eq!(state.waiting_until, 0.0);
+
+    // The current generation parks normally through each setter.
+    let current = replacement.generation();
+    goals
+        .wait_on_session_fenced("s1", "proc-1", "watch", 300.0, &current)
+        .unwrap();
+    let state = goals.get_goal("s1").unwrap().unwrap();
+    assert_eq!(state.waiting_on_session.as_deref(), Some("proc-1"));
+    assert!(goals.stop_waiting("s1").unwrap());
+    goals
+        .wait_on_pid_fenced("s1", 4242, "build", 400.0, |_| true, &current)
+        .unwrap();
+    let state = goals.get_goal("s1").unwrap().unwrap();
+    assert_eq!(state.waiting_on_pid, Some(4242));
+    assert!(goals.stop_waiting("s1").unwrap());
+    goals
+        .wait_for_seconds_fenced("s1", 60, "wait", 500.0, 0, &current)
+        .unwrap();
+    let state = goals.get_goal("s1").unwrap().unwrap();
+    assert_eq!(state.waiting_until, 560.0);
+}
+
+#[test]
 fn migrate_goal_parent_to_child() {
     let goals = GoalStore::new(InMemoryStateMetaStore::new());
     goals.create_goal("parent", "ship it", 20, 0.0).unwrap();

@@ -96,12 +96,6 @@ fn read_config_file(home: &Path) -> ApiResult<Value> {
     }
 }
 
-fn write_config_file(home: &Path, value: &Value) -> ApiResult<()> {
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
-    write_config_file_locked(home, value)
-}
-
 fn write_config_file_locked(home: &Path, value: &Value) -> ApiResult<()> {
     let yaml_text =
         hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
@@ -234,6 +228,12 @@ pub async fn put_shared_metrics_consent(
         Ok(home) => home,
         Err(e) => return e,
     };
+    // Hold the shared config flock across re-read and write so a
+    // concurrent writer's edits merge, not clobber.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config_file(&home) {
         Ok(config) => config,
         Err(e) => return e,
@@ -245,7 +245,7 @@ pub async fn put_shared_metrics_consent(
         return server_err("config.yaml root is not a mapping");
     }
     set_answer(&mut config, enabled, send);
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     Json(consent_state(&config)).into_response()

@@ -89,6 +89,12 @@ impl FileConfigStore {
         }
     }
 
+    /// Upstream `DEFAULT_CONFIG` < profile file; env refs resolve via
+    /// the process env. Reading never rewrites the profile file.
+    pub fn with_default_config(profile_path: impl Into<PathBuf>) -> Self {
+        FileConfigStore::new(crate::default_config(), profile_path)
+    }
+
     /// Defaults < profile file < local file; env refs resolve via the
     /// process env.
     pub fn layered(

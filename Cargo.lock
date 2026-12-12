@@ -3093,6 +3093,7 @@ dependencies = [
  "hermes-cron",
  "hermes-llm",
  "hermes-media",
+ "hermes-providers",
  "hermes-security",
  "hermes-skills",
  "hermes-store",

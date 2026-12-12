@@ -18,7 +18,7 @@
 
 use std::cell::Cell;
 
-use crate::error::{GoalsError, Result};
+use crate::error::Result;
 use crate::goal_state::GoalStatus;
 use crate::judge::ParsedJudge;
 use crate::loop_store::{CompleteStop, LoopStore, new_claim_token};
@@ -112,8 +112,9 @@ pub struct RunReport {
 /// `clock` supplies epoch seconds (tests inject a fake clock the
 /// `TurnFn` advances). `goal_probe` reports the session goal's status
 /// for the goal-done stop. Every driven turn is also reported to the
-/// loop via `note_turn_completed` (every-n-turns accounting; CAS
-/// conflicts there are tolerated — time cadences don't depend on it).
+/// loop via `note_turn_completed_claimed` (every-n-turns accounting,
+/// fenced on this tick's claim — a stale claim counts nothing;
+/// time cadences don't depend on it).
 pub fn run_loop<S: StateMetaStore>(
     loops: &LoopStore<S>,
     session_id: &str,
@@ -193,23 +194,13 @@ pub fn run_loop<S: StateMetaStore>(
         };
         ticks_driven += 1;
         last_response = text.clone();
-        // Cadence accounting belongs to THIS tick: count the turn
-        // only while the row still carries our claim. A loop
-        // paused/re-fired mid-turn must not absorb the stale
-        // turn into its cadence (the claimed settle below is
-        // the authoritative fence; this keeps the counter
-        // consistent with it). Best-effort against races after
-        // the check — the store CAS still guards the write.
-        let still_owns = match loops.get_loop(session_id)? {
-            Some(current) => LoopStore::<S>::owns_tick_state(&current, &claim),
-            None => false,
-        };
-        if still_owns {
-            match loops.note_turn_completed(session_id) {
-                Ok(()) | Err(GoalsError::Conflict { .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        // Cadence accounting belongs to THIS tick: the claimed
+        // store call counts the turn only while the row still
+        // carries our claim (ownership checked inside its CAS).
+        // A loop paused/re-fired mid-turn must not absorb the
+        // stale turn into its cadence; the claimed settle below
+        // then reports ClaimLost as before.
+        let _ = loops.note_turn_completed_claimed(session_id, &claim)?;
 
         let until_active = !state.until.is_empty();
         let outcome = if until_active && let Some(judge_fn) = judge {
@@ -231,33 +222,34 @@ pub fn run_loop<S: StateMetaStore>(
                 _ => fail_streak.set(fail_streak.get().saturating_add(1)),
             }
             if cfg.judge_fail_budget > 0 && fail_streak.get() >= cfg.judge_fail_budget {
-                // Fence the budget pause on our claim: only pause
-                // while the row still carries THIS tick. A loop
-                // paused/re-fired mid-turn is left to its new
-                // owner (complete below reports ClaimLost).
-                let still_owns = match loops.get_loop(session_id)? {
-                    Some(current) => LoopStore::<S>::owns_tick_state(&current, &claim),
-                    None => false,
-                };
-                if !still_owns {
-                    return Ok(RunReport {
-                        ticks_driven,
-                        stop: StopReason::ClaimLost,
-                        last_response,
-                    });
-                }
-                loops.pause_loop(
+                // Fence the budget pause on our claim inside the
+                // store CAS: only pause while the row still
+                // carries THIS tick. A loop paused/re-fired
+                // mid-turn is left to its new owner and reports
+                // ClaimLost, exactly as the old pre-check did.
+                match loops.pause_loop_claimed(
                     session_id,
+                    &claim,
                     &format!(
                         "judge failure budget exhausted ({} consecutive failures)",
                         fail_streak.get()
                     ),
-                )?;
-                return Ok(RunReport {
-                    ticks_driven,
-                    stop: StopReason::JudgeFailBudget,
-                    last_response,
-                });
+                )? {
+                    Some(_) => {
+                        return Ok(RunReport {
+                            ticks_driven,
+                            stop: StopReason::JudgeFailBudget,
+                            last_response,
+                        });
+                    }
+                    None => {
+                        return Ok(RunReport {
+                            ticks_driven,
+                            stop: StopReason::ClaimLost,
+                            last_response,
+                        });
+                    }
+                }
             }
             loops.complete_tick_claimed(session_id, &claim, &text, clock(), None)?
         } else {

@@ -98,12 +98,6 @@ fn read_config_file(home: &Path) -> ApiResult<Value> {
     }
 }
 
-fn write_config_file(home: &Path, value: &Value) -> ApiResult<()> {
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
-    write_config_file_locked(home, value)
-}
-
 fn write_config_file_locked(home: &Path, value: &Value) -> ApiResult<()> {
     let yaml_text =
         hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
@@ -423,6 +417,10 @@ pub async fn enable_webhooks(
         Ok(home) => home,
         Err(e) => return e,
     };
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config_file(&home) {
         Ok(v) => v,
         Err(e) => return e,
@@ -449,7 +447,7 @@ pub async fn enable_webhooks(
         .as_object_mut()
         .expect("webhook object checked above")
         .insert("enabled".to_owned(), json!(true));
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     Json(json!({
@@ -2867,6 +2865,10 @@ pub async fn select_delegation_backend(
     if name != DEFAULT_BACKEND {
         return bad(format!("unknown delegation backend: {name}"));
     }
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config_file(&home) {
         Ok(v) => v,
         Err(e) => return e,
@@ -2887,7 +2889,7 @@ pub async fn select_delegation_backend(
             .expect("delegation object checked above")
             .insert("backend".to_owned(), json!(name.clone()));
     }
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     Json(json!({ "ok": true, "backend": name })).into_response()
@@ -2913,6 +2915,10 @@ pub async fn save_delegation_model_map(
     };
     let Some(options) = body.get("options").and_then(Value::as_array) else {
         return bad("missing options");
+    };
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
     };
     let mut config = match read_config_file(&home) {
         Ok(v) => v,
@@ -3031,7 +3037,7 @@ pub async fn save_delegation_model_map(
         new_block["default"] = json!(default);
     }
     *block = new_block;
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     let saved = delegation_section(&config)
@@ -3100,6 +3106,10 @@ pub async fn save_delegation_profile_routes(
     {
         return bad(format!("Default profile '{default}' is not in the list."));
     }
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config_file(&home) {
         Ok(v) => v,
         Err(e) => return e,
@@ -3113,7 +3123,7 @@ pub async fn save_delegation_profile_routes(
         new_block["default"] = json!(default);
     }
     *block = new_block.clone();
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     Json(json!({
@@ -3325,7 +3335,8 @@ mod tests {
     }
 
     fn seed_webhook_enabled(home: &Path) {
-        write_config_file(
+        let _lock = hermes_config::ConfigWriteLock::acquire(home).expect("seed config lock");
+        write_config_file_locked(
             home,
             &json!({ "platforms": { "webhook": { "enabled": true } } }),
         )

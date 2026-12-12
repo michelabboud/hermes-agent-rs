@@ -12,8 +12,10 @@
 //! leased here. Secrets (verifier, client secret, tokens) travel as
 //! [`SecretString`] and never appear in error text.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use oauth2::basic::BasicClient;
 use oauth2::{
@@ -311,6 +313,77 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Single-use, expiring store for in-flight PKCE authorizations,
+/// keyed by the CSRF `state`. The integrator stores the
+/// [`PkceAuthorization`] returned by [`begin_pkce`] when the flow
+/// starts and [`take`](PkceFlowStore::take)s it exactly once when
+/// the provider redirects back: a taken or expired entry can never
+/// be replayed, and the verifier inside is dropped with the entry.
+/// Expired entries are pruned lazily on store/take.
+#[derive(Debug, Default)]
+pub struct PkceFlowStore {
+    entries: Mutex<HashMap<String, (PkceAuthorization, Instant)>>,
+}
+
+impl PkceFlowStore {
+    /// Empty store.
+    pub fn new() -> Self {
+        PkceFlowStore::default()
+    }
+
+    /// Store `authorization` under its `state`, expiring after `ttl`.
+    /// Storing under an existing state replaces the previous entry.
+    pub fn store(&self, authorization: PkceAuthorization, ttl: Duration) {
+        let deadline = Instant::now() + ttl;
+        let mut entries = self.entries.lock().expect("pkce flow store poisoned");
+        prune_expired(&mut entries, Instant::now());
+        entries.insert(authorization.state.clone(), (authorization, deadline));
+    }
+
+    /// Begin a flow and store it: returns the stored authorization
+    /// (open `authorization_url` in the browser), keyed for a later
+    /// single-use [`take`](PkceFlowStore::take) by its `state`.
+    pub fn begin_and_store(
+        &self,
+        config: &PkceConfig,
+        redirect_uri: &str,
+        ttl: Duration,
+    ) -> Result<PkceAuthorization, PkceError> {
+        let authorization = begin_pkce(config, redirect_uri)?;
+        self.store(authorization.clone(), ttl);
+        Ok(authorization)
+    }
+
+    /// Take (and remove) the authorization for `state`. Returns
+    /// `None` for unknown, already-taken, or expired states; the
+    /// wrong-state probe never consumes the real entry.
+    pub fn take(&self, state: &str) -> Option<PkceAuthorization> {
+        let mut entries = self.entries.lock().expect("pkce flow store poisoned");
+        let (authorization, deadline) = entries.remove(state)?;
+        if Instant::now() >= deadline {
+            None
+        } else {
+            Some(authorization)
+        }
+    }
+
+    /// Number of live (unexpired, untaken) entries.
+    pub fn len(&self) -> usize {
+        let mut entries = self.entries.lock().expect("pkce flow store poisoned");
+        prune_expired(&mut entries, Instant::now());
+        entries.len()
+    }
+
+    /// Whether no live entries remain.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn prune_expired(entries: &mut HashMap<String, (PkceAuthorization, Instant)>, now: Instant) {
+    entries.retain(|_, (_, deadline)| *deadline > now);
+}
+
 /// Exchange an authorization code for tokens using the caller's HTTP
 /// client (any [`AsyncHttpClient`](oauth2::AsyncHttpClient), e.g. a
 /// closure over `reqwest::Client`). Error text is the oauth2 error's
@@ -494,5 +567,37 @@ mod tests {
             !debug.contains("tok-abc") && !debug.contains("ref-xyz"),
             "{debug}"
         );
+    }
+
+    #[tokio::test]
+    async fn flow_store_take_is_single_use_and_state_keyed() {
+        let store = PkceFlowStore::new();
+        let (_listener, redirect_uri) = bind_loopback().await.unwrap();
+        let auth = store
+            .begin_and_store(&config(), &redirect_uri, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(store.len(), 1);
+        // Wrong state: no entry, real entry untouched.
+        assert!(store.take("wrong-state").is_none());
+        assert_eq!(store.len(), 1);
+        let taken = store.take(&auth.state).expect("live entry");
+        assert_eq!(taken.state, auth.state);
+        assert_eq!(
+            taken.verifier.expose_secret(),
+            auth.verifier.expose_secret()
+        );
+        // Single-use: the same state can never be taken twice.
+        assert!(store.take(&auth.state).is_none());
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flow_store_expired_entries_are_refused() {
+        let store = PkceFlowStore::new();
+        let (_listener, redirect_uri) = bind_loopback().await.unwrap();
+        let auth = begin_pkce(&config(), &redirect_uri).unwrap();
+        store.store(auth.clone(), Duration::ZERO);
+        assert!(store.take(&auth.state).is_none(), "expired at store time");
+        assert!(store.is_empty());
     }
 }

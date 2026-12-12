@@ -128,13 +128,13 @@ fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> ApiResult<
     result.map_err(|e| server_err(e.to_string()))
 }
 
-fn write_env_file(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
+/// `.env` write for callers already holding the config write lock
+/// across their read–modify–write (the lock is not re-entrant).
+fn write_env_file_locked(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
     let mut text = String::new();
     for (key, value) in values {
         text.push_str(&format!("{key}={value}\n"));
     }
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
     hermes_config::atomic_write_preserving_mode(&env_path_of(home), text.as_bytes(), 0o600)
         .map_err(|e| server_err(e.to_string()))
 }
@@ -1311,15 +1311,24 @@ pub async fn update_messaging_platform(
         }
         updates.push((key.clone(), trimmed.to_owned()));
     }
-    let mut env = read_env_file(&home);
-    for key in &clear_env {
-        env.remove(key);
-    }
-    for (key, value) in &updates {
-        env.insert(key.clone(), value.clone());
-    }
-    if let Err(e) = write_env_file(&home, &env) {
-        return e;
+    // Hold the shared config flock across the `.env` re-read,
+    // merge, and write; the lock drops before
+    // `set_platform_enabled` takes its own for the config write.
+    {
+        let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+            Ok(lock) => lock,
+            Err(e) => return server_err(e.to_string()),
+        };
+        let mut env = read_env_file(&home);
+        for key in &clear_env {
+            env.remove(key);
+        }
+        for (key, value) in &updates {
+            env.insert(key.clone(), value.clone());
+        }
+        if let Err(e) = write_env_file_locked(&home, &env) {
+            return e;
+        }
     }
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool)
         && let Err(e) = set_platform_enabled(&home, &platform_id, enabled)
@@ -1926,6 +1935,8 @@ fn random_id() -> String {
 }
 
 fn save_env_updates(home: &Path, updates: &[(&str, &str)], removes: &[&str]) -> ApiResult<()> {
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
     let mut env = read_env_file(home);
     for key in removes {
         env.remove(*key);
@@ -1933,7 +1944,7 @@ fn save_env_updates(home: &Path, updates: &[(&str, &str)], removes: &[&str]) -> 
     for (key, value) in updates {
         env.insert((*key).to_owned(), (*value).to_owned());
     }
-    write_env_file(home, &env)
+    write_env_file_locked(home, &env)
 }
 
 const ONBOARDING_TTL_SECONDS: u64 = 600;

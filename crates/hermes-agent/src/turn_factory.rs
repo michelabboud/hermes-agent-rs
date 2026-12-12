@@ -57,23 +57,37 @@ pub fn config_catch_up_missed_at(home: &Path) -> Option<bool> {
     value.get("cron.catch_up_missed").and_then(|v| v.as_bool())
 }
 
+/// One home's parsed `config.yaml` with upstream `DEFAULT_CONFIG`
+/// deep-merged underneath the file values (Python `load_config`
+/// semantics): file values win, missing keys keep their upstream
+/// defaults, and the file itself is never rewritten on read.
+/// `None` when the file is missing, unparseable, or not a mapping —
+/// the pre-merge readers' behavior for those shapes.
+fn merged_profile_config_at(home: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    Some(hermes_config::merge_with_defaults_under(&value))
+}
+
 /// `model.base_url` from one home's `config.yaml` (trimmed,
 /// non-empty). Only the OpenAI wire falls through to it (see
 /// `resolve_judge_base`); Anthropic/Codex chat wires use their
 /// provider defaults so a chat endpoint can never poison them.
 pub fn config_base_url_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    let value = merged_profile_config_at(home)?;
     let base = value.get("model")?.get("base_url")?.as_str()?.trim();
     (!base.is_empty()).then(|| base.to_owned())
 }
 
 /// `model.provider` from one home's `config.yaml` (map form only,
-/// trimmed, non-empty). This is the explicit chat-routing key:
-/// when set it beats model-prefix inference in [`chat_wire_for`].
+/// trimmed, non-empty). This is the configured chat-routing key:
+/// an explicit model prefix beats it in [`chat_wire_for`], and it
+/// beats bare-model inference.
 pub fn config_model_provider_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    let value = merged_profile_config_at(home)?;
     let provider = value.get("model")?.get("provider")?.as_str()?.trim();
     (!provider.is_empty()).then(|| provider.to_owned())
 }
@@ -82,11 +96,7 @@ pub fn config_model_provider_at(home: &Path) -> Option<String> {
 /// non-empty; `local` when unset/invalid — the only backend
 /// this build's terminal tool registers for).
 pub fn config_terminal_backend_at(home: &Path) -> String {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok();
-    let value = text
-        .as_deref()
-        .and_then(|t| hermes_yaml::parse_yaml_to_value(t).ok());
-    value
+    merged_profile_config_at(home)
         .and_then(|v| {
             v.get("terminal")?
                 .get("backend")?
@@ -524,28 +534,82 @@ pub fn chat_wire_for_model(model: &str) -> JudgeWire {
     }
 }
 
-/// Chat provider routing: an explicit `model.provider` config
-/// value wins (named providers reuse [`judge_wire_for`]
-/// semantics); `auto` and the no-config case infer from the model
-/// prefix via [`chat_wire_for_model`] (which, unlike the judge
-/// helper, can infer Codex). An unknown named provider is an
-/// error — fail-closed, never a silent OpenAI fallback. The
-/// error names the provider only (provider names are not
-/// credentials).
-pub fn chat_wire_for(configured_provider: Option<&str>, model: &str) -> Result<JudgeWire, String> {
-    let Some(provider) = configured_provider.map(str::trim).filter(|p| !p.is_empty()) else {
-        return Ok(chat_wire_for_model(model));
+/// Wire named by an explicit `slug/model` prefix on the model
+/// string itself (`anthropic/...`, `openai-codex/...`, `codex/...`,
+/// `openai/...`, `claude/...`), case-insensitive. `None` for bare
+/// model names and unknown heads — those are inference territory
+/// ([`chat_wire_for_model`]), not an explicit choice.
+fn explicit_prefix_wire(model: &str) -> Option<JudgeWire> {
+    let (head, _rest) = model.trim().split_once('/')?;
+    match head.trim().to_lowercase().as_str() {
+        "anthropic" | "claude" => Some(JudgeWire::Anthropic),
+        "openai-codex" | "codex" => Some(JudgeWire::Codex),
+        "openai" => Some(JudgeWire::OpenAi),
+        _ => None,
+    }
+}
+
+/// Resolve one named provider tier (`explicit` override or
+/// configured `model.provider`): `None`/empty/`auto` abstains,
+/// known names map to their wire, unknown names are an error —
+/// fail-closed, never a silent OpenAI fallback. The error names
+/// the provider only (provider names are not credentials).
+fn named_chat_wire(provider: Option<&str>) -> Result<Option<JudgeWire>, String> {
+    let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(None);
     };
     match provider.to_lowercase().as_str() {
-        "anthropic" | "claude" => Ok(JudgeWire::Anthropic),
-        "openai-codex" | "codex" => Ok(JudgeWire::Codex),
-        "openai" => Ok(JudgeWire::OpenAi),
-        "auto" => Ok(chat_wire_for_model(model)),
+        "anthropic" | "claude" => Ok(Some(JudgeWire::Anthropic)),
+        "openai-codex" | "codex" => Ok(Some(JudgeWire::Codex)),
+        "openai" => Ok(Some(JudgeWire::OpenAi)),
+        "auto" => Ok(None),
         other => Err(format!(
             "chat provider '{other}' is not available in this build \
              (supported: openai, anthropic, openai-codex)"
         )),
     }
+}
+
+/// Full chat provider routing, highest precedence first:
+///
+/// 1. an explicit provider override (`--provider`, aux slot
+///    provider) — [`named_chat_wire`] semantics, unknown errors;
+/// 2. an explicit known-wire slug prefix on the model string
+///    (`anthropic/claude-x` picked for one session/turn) —
+///    [`explicit_prefix_wire`];
+/// 3. the configured `model.provider` — [`named_chat_wire`]
+///    semantics, unknown errors;
+/// 4. model-prefix inference via [`chat_wire_for_model`] (which,
+///    unlike the judge helper, can infer Codex), covering bare
+///    `claude*` names and the OpenAI default.
+///
+/// `auto`/empty abstains at tiers 1 and 3.
+pub fn chat_wire_for_at(
+    explicit_provider: Option<&str>,
+    configured_provider: Option<&str>,
+    model: &str,
+) -> Result<JudgeWire, String> {
+    if let Some(wire) = named_chat_wire(explicit_provider)? {
+        return Ok(wire);
+    }
+    if let Some(wire) = explicit_prefix_wire(model) {
+        return Ok(wire);
+    }
+    if let Some(wire) = named_chat_wire(configured_provider)? {
+        return Ok(wire);
+    }
+    Ok(chat_wire_for_model(model))
+}
+
+/// Chat provider routing with no explicit override: an explicit
+/// known-wire slug prefix on the model wins over the configured
+/// `model.provider` for that turn; the configured provider still
+/// wins for bare model names; `auto`/no-config infers from the
+/// model via [`chat_wire_for_model`]. An unknown named configured
+/// provider on a bare model is an error — fail-closed, never a
+/// silent OpenAI fallback.
+pub fn chat_wire_for(configured_provider: Option<&str>, model: &str) -> Result<JudgeWire, String> {
+    chat_wire_for_at(None, configured_provider, model)
 }
 
 /// Effective provider slug for model listing: the configured
@@ -1177,18 +1241,77 @@ impl Transport for CodexRefreshingTransport {
     }
 }
 
+/// One `auth.json` `credential_pool` entry resolved for transport
+/// construction. `label` is the entry id/source (never the
+/// secret); `secret` is the pooled credential; `base_url` is the
+/// entry's own endpoint override when present.
+struct PoolCredential {
+    label: String,
+    secret: String,
+    base_url: Option<String>,
+}
+
+/// Credential-pool entries for `provider_slug` (`openai` /
+/// `anthropic`) from the profile's `auth.json`, in file order.
+/// Upstream stores every pooled credential — OAuth access tokens
+/// and manual API keys alike — in the entry's `access_token`
+/// field (`api_key` is read as a fallback spelling). Entries
+/// without a usable secret are skipped; a missing or unparseable
+/// store reads as no pool. Secret values never appear in labels.
+fn pool_credentials_at(profile_home: &Path, provider_slug: &str) -> Vec<PoolCredential> {
+    let text = std::fs::read_to_string(profile_home.join("auth.json")).ok();
+    let value: Option<serde_json::Value> =
+        text.as_deref().and_then(|t| serde_json::from_str(t).ok());
+    let Some(entries) = value
+        .as_ref()
+        .and_then(|v| v.get("credential_pool"))
+        .and_then(|pool| pool.get(provider_slug))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let text_of = |entry: &serde_json::Value, fields: &[&str]| -> Option<String> {
+        fields
+            .iter()
+            .find_map(|f| entry.get(*f).and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let mut out = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(secret) = text_of(entry, &["access_token", "api_key"]) else {
+            continue;
+        };
+        let label = text_of(entry, &["id", "source"]).unwrap_or_else(|| format!("pool-{index}"));
+        out.push(PoolCredential {
+            label,
+            secret,
+            base_url: text_of(entry, &["base_url", "inference_base_url"]),
+        });
+    }
+    out
+}
+
 /// Real chat transport for the resolved provider wire when a
 /// provider key is configured (from the profile's
 /// [`ProfileSecrets`] snapshot: captured process env over the
 /// profile/Python `.env` layering; Codex reads the profile
-/// `auth.json` OAuth token). Routing:
-/// `model.provider` config wins, else model-prefix inference
-/// (see [`chat_wire_for`]); key and base resolve per wire via
+/// `auth.json` OAuth token). Routing: explicit `--provider`
+/// override, else an explicit model-slug prefix, else the
+/// configured `model.provider`, else model-prefix inference
+/// (see [`chat_wire_for_at`]); key and base resolve per wire via
 /// the judge helpers ([`resolve_judge_key`] /
 /// [`resolve_judge_base`]), so the default OpenAI models keep
-/// byte-identical requests. Without a key — or for an unknown
-/// configured provider — the turn fails loudly naming only
-/// env-var/file names, never values: no fake replies.
+/// byte-identical requests. When the profile's `auth.json`
+/// credential pool holds entries for the wire's provider, the
+/// transport is the providers crate's fallback ladder
+/// ([`hermes_providers::PoolTransport`]): the env-resolved key
+/// first, then each distinct pooled credential, advancing on
+/// classified auth/rate-limit/provider errors. Without any key
+/// — or for an unknown configured provider — the turn fails
+/// loudly naming only env-var/file names, never values: no
+/// fake replies.
 pub fn make_transport(
     model: &str,
     profile_home: &Path,
@@ -1198,49 +1321,23 @@ pub fn make_transport(
 }
 
 /// [`make_transport`] with an explicit provider override: the
-/// override wins over the profile's `model.provider` config,
-/// which wins over model-prefix inference (see [`chat_wire_for`]).
-/// The one constructor every surface shares (chat `--provider`,
-/// doctor `--live` probe, plain chat): wire, key, base-url, and
+/// override wins over everything (explicit `--provider` is
+/// highest precedence); below it, an explicit model-slug prefix
+/// wins over the profile's `model.provider` config, which wins
+/// over bare-model inference (see [`chat_wire_for_at`]). The one
+/// constructor every surface shares (chat `--provider`, doctor
+/// `--live` probe, plain chat): wire, key, base-url, and
 /// missing-key errors are identical everywhere by construction.
+/// The Codex wire keeps its single-OAuth-token path unchanged;
+/// credential-pool ladders apply to the OpenAI/Anthropic wires.
 pub fn make_transport_with_provider(
     model: &str,
     profile_home: &Path,
     secrets: &ProfileSecrets,
     provider_override: Option<&str>,
 ) -> Result<Arc<dyn Transport>, String> {
-    let configured = provider_override
-        .map(str::to_owned)
-        .or_else(|| config_model_provider_at(profile_home));
-    let wire = chat_wire_for(configured.as_deref(), model)?;
-    let key = match wire {
-        JudgeWire::OpenAi => {
-            resolve_judge_key(wire, "", profile_home, secrets).ok_or_else(|| {
-                format!(
-                    "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
-                 in {} or your shell environment to chat with model {model}",
-                    profile_home.join(".env").display()
-                )
-            })?
-        }
-        JudgeWire::Anthropic => {
-            resolve_judge_key(wire, "", profile_home, secrets).ok_or_else(|| {
-                format!(
-                    "no Anthropic API key configured: set ANTHROPIC_API_KEY \
-                 (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
-                 or your shell environment to chat with model {model}",
-                    profile_home.join(".env").display()
-                )
-            })?
-        }
-        JudgeWire::Codex => codex_oauth_key(profile_home).ok_or_else(|| {
-            format!(
-                "no Codex OAuth token configured: sign in so {} holds \
-                 providers.openai-codex tokens to chat with model {model}",
-                profile_home.join("auth.json").display()
-            )
-        })?,
-    };
+    let configured = config_model_provider_at(profile_home);
+    let wire = chat_wire_for_at(provider_override, configured.as_deref(), model)?;
     // Chat endpoint: the Anthropic wire honors the configured
     // `model.base_url` (a self-hosted/proxied Anthropic-compatible
     // endpoint must be reachable), passed as the aux base so the
@@ -1252,13 +1349,100 @@ pub fn make_transport_with_provider(
         _ => String::new(),
     };
     let base_url = resolve_judge_base(wire, &aux_base, profile_home, secrets);
-    Ok(make_judge_transport(
-        wire,
-        base_url,
-        key,
-        model,
-        profile_home,
-    ))
+    if wire == JudgeWire::Codex {
+        let key = codex_oauth_key(profile_home).ok_or_else(|| {
+            format!(
+                "no Codex OAuth token configured: sign in so {} holds \
+                 providers.openai-codex tokens to chat with model {model}",
+                profile_home.join("auth.json").display()
+            )
+        })?;
+        return Ok(make_judge_transport(
+            wire,
+            base_url,
+            key,
+            model,
+            profile_home,
+        ));
+    }
+    let slug = match wire {
+        JudgeWire::OpenAi => "openai",
+        JudgeWire::Anthropic => "anthropic",
+        JudgeWire::Codex => unreachable!("codex returned above"),
+    };
+    let missing_key = || match wire {
+        JudgeWire::OpenAi => format!(
+            "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
+             in {} or your shell environment to chat with model {model}",
+            profile_home.join(".env").display()
+        ),
+        JudgeWire::Anthropic => format!(
+            "no Anthropic API key configured: set ANTHROPIC_API_KEY \
+             (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
+             or your shell environment to chat with model {model}",
+            profile_home.join(".env").display()
+        ),
+        JudgeWire::Codex => unreachable!("codex returned above"),
+    };
+    // Rung ladder (label, secret, base): the env-resolved primary
+    // key first — today's single-key rung — then each distinct
+    // pooled credential in `auth.json` file order. A pool entry
+    // duplicating the primary (or an earlier rung) is not rung
+    // twice. With no env key but a non-empty pool, the pool alone
+    // rungs up; with neither, the missing-key refusal fires
+    // exactly as before.
+    let primary_key = resolve_judge_key(wire, "", profile_home, secrets);
+    let pool = pool_credentials_at(profile_home, slug);
+    let mut rungs: Vec<(Option<String>, String, String)> = Vec::new();
+    if let Some(key) = &primary_key {
+        rungs.push((None, key.clone(), base_url.clone()));
+    }
+    for credential in &pool {
+        if primary_key.as_deref() == Some(credential.secret.as_str()) {
+            continue;
+        }
+        if rungs
+            .iter()
+            .any(|(_, secret, _)| secret == &credential.secret)
+        {
+            continue;
+        }
+        rungs.push((
+            Some(credential.label.clone()),
+            credential.secret.clone(),
+            credential
+                .base_url
+                .clone()
+                .unwrap_or_else(|| base_url.clone()),
+        ));
+    }
+    if rungs.is_empty() {
+        return Err(missing_key());
+    }
+    if rungs.len() == 1 {
+        let (_, secret, rung_base) = rungs.into_iter().next().expect("one rung");
+        return Ok(make_judge_transport(
+            wire,
+            rung_base,
+            secret,
+            model,
+            profile_home,
+        ));
+    }
+    let entries = rungs
+        .into_iter()
+        .map(|(label, secret, rung_base)| {
+            let transport = make_judge_transport(wire, rung_base, secret, model, profile_home);
+            let mut entry = hermes_providers::PoolEntry::new(slug, transport);
+            if let Some(label) = label {
+                entry = entry.with_credential_label(label);
+            }
+            entry
+        })
+        .collect();
+    hermes_providers::PoolTransport::new(entries)
+        .map(|pool| Arc::new(pool) as Arc<dyn Transport>)
+        .map_err(|error| error.to_string())
 }
 
 /// Whether a `terminal.backend` value permits registering the
@@ -1358,12 +1542,12 @@ fn notice_vision_omitted(profile_home: &Path, reason: &str) {
     }
 }
 
-/// Parsed profile `config.yaml` as a JSON value (missing or
-/// unparseable file reads as no config, matching
-/// [`config_terminal_backend_at`]).
+/// Parsed profile `config.yaml` as a JSON value with upstream
+/// `DEFAULT_CONFIG` merged underneath (see
+/// `merged_profile_config_at`); missing or unparseable file reads
+/// as no config, matching [`config_terminal_backend_at`].
 fn profile_config_value_at(home: &Path) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    hermes_yaml::parse_yaml_to_value(&text).ok()
+    merged_profile_config_at(home)
 }
 
 /// `web.search_backend`, else `web.backend`, from the profile
@@ -1414,14 +1598,14 @@ fn aux_vision_slot(config: Option<&serde_json::Value>) -> AuxVisionSlot {
 }
 
 /// Wire for the auxiliary vision model: the slot's explicit
-/// `provider` wins; with no explicit provider the model's
-/// prefix decides (`anthropic/...`, bare `claude*`, Codex
-/// prefixes) via [`chat_wire_for`] with no configured provider
-/// — the MAIN `model.provider` never leaks into aux routing,
-/// so an OpenAI main route can no longer send an Anthropic
-/// vision selection to the wrong service (M6).
+/// `provider` wins (tier 1 of [`chat_wire_for_at`]); with no
+/// explicit provider the model's prefix decides
+/// (`anthropic/...`, bare `claude*`, Codex prefixes) — the MAIN
+/// `model.provider` never leaks into aux routing, so an OpenAI
+/// main route can no longer send an Anthropic vision selection
+/// to the wrong service (M6).
 fn vision_wire_for(slot_provider: Option<&str>, model: &str) -> Result<JudgeWire, String> {
-    chat_wire_for(slot_provider, model)
+    chat_wire_for_at(slot_provider, None, model)
 }
 
 /// Missing-key reason for an aux vision wire, naming only
@@ -3460,6 +3644,162 @@ mod tests {
             None,
         );
         assert_eq!(bare.get("OPENAI_API_KEY"), None);
+    }
+
+    #[test]
+    fn chat_wire_prefix_beats_configured_and_explicit_beats_prefix() {
+        use JudgeWire::{Anthropic, Codex, OpenAi};
+        // Explicit known-wire slug prefix wins over configured provider.
+        assert_eq!(
+            chat_wire_for(Some("openai"), "anthropic/claude-x"),
+            Ok(Anthropic)
+        );
+        assert_eq!(
+            chat_wire_for(Some("anthropic"), "openai/gpt-4o"),
+            Ok(OpenAi)
+        );
+        assert_eq!(chat_wire_for(Some("openai"), "codex/gpt-5"), Ok(Codex));
+        assert_eq!(
+            chat_wire_for(Some("openai"), "openai-codex/gpt-5-codex"),
+            Ok(Codex)
+        );
+        // Configured provider still wins for bare model names.
+        assert_eq!(chat_wire_for(Some("anthropic"), "gpt-4o"), Ok(Anthropic));
+        assert_eq!(chat_wire_for(Some("openai"), "gpt-4o"), Ok(OpenAi));
+        assert_eq!(chat_wire_for(Some("openai-codex"), "gpt-4o"), Ok(Codex));
+        // Explicit --provider override beats both prefix and config.
+        assert_eq!(
+            chat_wire_for_at(Some("openai"), Some("anthropic"), "anthropic/claude-x"),
+            Ok(OpenAi)
+        );
+        assert_eq!(
+            chat_wire_for_at(Some("anthropic"), Some("openai"), "gpt-4o"),
+            Ok(Anthropic)
+        );
+        assert_eq!(
+            chat_wire_for_at(Some("auto"), Some("openai"), "anthropic/claude-x"),
+            Ok(Anthropic)
+        );
+        // Unknown configured provider errors on bare models but an
+        // explicit session prefix still routes that turn.
+        let err = chat_wire_for(Some("bogus"), "gpt-4o").unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+        assert_eq!(
+            chat_wire_for(Some("bogus"), "anthropic/claude-x"),
+            Ok(Anthropic)
+        );
+        // Unknown explicit override always errors (highest tier).
+        assert!(chat_wire_for_at(Some("bogus"), None, "anthropic/claude-x").is_err());
+        // No-config inference unchanged.
+        assert_eq!(chat_wire_for(None, "claude-sonnet-4-5"), Ok(Anthropic));
+        assert_eq!(chat_wire_for(None, "gpt-4o-mini"), Ok(OpenAi));
+        assert_eq!(chat_wire_for(Some("auto"), "gpt-4o"), Ok(OpenAi));
+    }
+
+    #[test]
+    fn pool_credentials_extract_labels_and_skip_secretless_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"version":1,"providers":{},"credential_pool":{"anthropic":[
+                {"id":"k1","auth_type":"oauth","source":"device_code","access_token":"pool-secret-1"},
+                {"source":"manual:api_key","api_key":" pool-secret-2 "},
+                {"id":"no-secret","source":"device_code"},
+                {"id":"blank","access_token":"  "},
+                "not-an-object"
+            ]}}"#,
+        )
+        .expect("write auth.json");
+        let pool = pool_credentials_at(dir.path(), "anthropic");
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool[0].label, "k1");
+        assert_eq!(pool[0].secret, "pool-secret-1");
+        assert_eq!(pool[1].label, "manual:api_key");
+        assert_eq!(pool[1].secret, "pool-secret-2");
+        assert!(pool_credentials_at(dir.path(), "openai").is_empty());
+        let bare = tempfile::tempdir().expect("tempdir");
+        assert!(pool_credentials_at(bare.path(), "anthropic").is_empty());
+    }
+
+    #[test]
+    fn make_transport_pool_only_key_chats_and_no_key_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            dir.path(),
+            None,
+        );
+        // No env key, no pool: the missing-key refusal is unchanged.
+        let err = make_transport("anthropic/claude-x", dir.path(), &secrets)
+            .err()
+            .expect("missing-key refusal");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+        // Pool-only credential (env key absent) now builds a transport.
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"credential_pool":{"anthropic":[{"id":"k1","access_token":"pool-secret-1"}]}}"#,
+        )
+        .expect("write auth.json");
+        assert!(make_transport("anthropic/claude-x", dir.path(), &secrets).is_ok());
+        // Env key + pool entry: ladder construction succeeds too.
+        let env = ProcessEnvSnapshot::from_vars([("ANTHROPIC_API_KEY", "env-key")]);
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        assert!(make_transport("anthropic/claude-x", dir.path(), &secrets).is_ok());
+        assert!(make_transport("claude-sonnet-4-5", dir.path(), &secrets).is_ok());
+    }
+
+    #[test]
+    fn make_transport_explicit_override_beats_model_prefix() {
+        // Configured provider openai + prefixed anthropic model route
+        // Anthropic (prefix tier); explicit --provider anthropic on a
+        // bare OpenAI model routes Anthropic as well. Both need the
+        // Anthropic key, so a keyless home refuses naming Anthropic,
+        // proving the wire before any network use.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\n",
+        )
+        .expect("write config");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            dir.path(),
+            None,
+        );
+        let err = make_transport("anthropic/claude-x", dir.path(), &secrets)
+            .err()
+            .expect("missing-key refusal");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+        let err = make_transport_with_provider("gpt-4o", dir.path(), &secrets, Some("anthropic"))
+            .err()
+            .expect("missing-key refusal");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+    }
+
+    #[test]
+    fn merged_config_defaults_under_file_values_without_rewrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = "model:\n  provider: anthropic\n";
+        std::fs::write(dir.path().join("config.yaml"), original).expect("write config");
+        // File value wins for provider; upstream defaults fill the rest.
+        assert_eq!(
+            config_model_provider_at(dir.path()).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(config_terminal_backend_at(dir.path()), "local");
+        let merged = profile_config_value_at(dir.path()).expect("merged config");
+        assert_eq!(merged["database"]["journal_mode"], "wal");
+        assert_eq!(merged["model"]["provider"], "anthropic");
+        // Reads never rewrite the file.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.yaml")).unwrap(),
+            original
+        );
+        // String-form model carries no provider key (defaults model is
+        // the empty string, so the overlay string still wins wholly).
+        std::fs::write(dir.path().join("config.yaml"), "model: gpt-4o\n").expect("write config");
+        assert_eq!(config_model_provider_at(dir.path()), None);
+        assert_eq!(config_base_url_at(dir.path()), None);
     }
 
     /// Loopback fake OpenAI server: records every raw request and

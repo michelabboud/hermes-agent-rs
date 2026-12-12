@@ -18,8 +18,10 @@
 //! callable profile hooks (`create_client`, `fetch_models`,
 //! `refresh_runtime_credentials`, PKCE/device login hooks), lazy
 //! per-home plugin discovery, and `LazyHeaders` callable header
-//! values. Registration is explicit: the integrator registers the
-//! bundled profiles, and transports are supplied per pool rung.
+//! values. [`ProviderRegistry::new`] preloads the bundled upstream
+//! rows ([`crate::bundled_profiles`]); per-home/plugin profiles are
+//! registered explicitly on top, and transports are supplied per
+//! pool rung.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -381,10 +383,12 @@ pub struct ResolvedRoute {
 
 /// Provider registry: canonical profiles plus an alias index.
 ///
-/// Registration is explicit (the integrator registers bundled and
-/// per-home profiles); there is no plugin discovery in this crate.
-/// Later registration wins on name or alias collision, and
-/// [`ProviderRegistry::generation`] increments per registration.
+/// [`ProviderRegistry::new`] preloads the bundled upstream rows
+/// ([`crate::bundled_profiles`]); there is no plugin discovery in
+/// this crate, so per-home/plugin profiles are still registered
+/// explicitly on top. Later registration wins on name or alias
+/// collision, and [`ProviderRegistry::generation`] increments per
+/// registration. [`ProviderRegistry::empty`] starts from nothing.
 #[derive(Debug, Default)]
 pub struct ProviderRegistry {
     profiles: HashMap<String, ProviderProfile>,
@@ -397,8 +401,20 @@ fn normalize_key(value: &str) -> String {
 }
 
 impl ProviderRegistry {
-    /// Empty registry.
+    /// Registry preloaded with the bundled provider rows
+    /// ([`crate::bundled_profiles`]). Unknown providers stay
+    /// unknown: resolution never synthesizes a profile for a name
+    /// outside the bundled rows (except the `custom:` fallback).
     pub fn new() -> Self {
+        let mut registry = ProviderRegistry::default();
+        for profile in crate::bundled_profiles() {
+            registry.register(profile);
+        }
+        registry
+    }
+
+    /// Empty registry (no bundled rows); registration is explicit.
+    pub fn empty() -> Self {
         ProviderRegistry::default()
     }
 
@@ -523,7 +539,7 @@ mod tests {
 
     #[test]
     fn register_resolve_alias_case_insensitive() {
-        let mut reg = ProviderRegistry::new();
+        let mut reg = ProviderRegistry::empty();
         reg.register(profile("openai", &["openai-api"]));
         assert_eq!(reg.resolve_provider("OPENAI").unwrap().name, "openai");
         assert_eq!(reg.resolve_provider(" openai-api ").unwrap().name, "openai");
@@ -533,7 +549,7 @@ mod tests {
 
     #[test]
     fn later_registration_wins_and_bumps_generation() {
-        let mut reg = ProviderRegistry::new();
+        let mut reg = ProviderRegistry::empty();
         reg.register(profile("acme", &["ac"]));
         let mut replacement = profile("acme", &["ac"]);
         replacement.display_name = "Acme Two".to_owned();
@@ -547,7 +563,7 @@ mod tests {
 
     #[test]
     fn hidden_listed_out_but_still_resolves() {
-        let mut reg = ProviderRegistry::new();
+        let mut reg = ProviderRegistry::empty();
         reg.register(profile("visible", &[]));
         let mut secret = profile("secret", &[]);
         secret.hidden = true;
@@ -559,7 +575,7 @@ mod tests {
 
     #[test]
     fn custom_selector_falls_back_to_generic() {
-        let reg = ProviderRegistry::new();
+        let reg = ProviderRegistry::empty();
         let generic = reg.resolve_provider("custom:my-endpoint").unwrap();
         assert_eq!(generic.name, "custom");
         assert_eq!(reg.resolve_provider("custom").unwrap().name, "custom");
@@ -567,7 +583,7 @@ mod tests {
 
     #[test]
     fn resolve_splits_provider_and_model() {
-        let mut reg = ProviderRegistry::new();
+        let mut reg = ProviderRegistry::empty();
         let mut anthropic = profile("anthropic", &[]);
         anthropic
             .model_aliases
@@ -611,5 +627,45 @@ mod tests {
         );
         p.models_url = "https://elsewhere.example/models".to_owned();
         assert_eq!(p.effective_models_url(), "https://elsewhere.example/models");
+    }
+
+    #[test]
+    fn new_preloads_bundled_upstream_rows() {
+        let reg = ProviderRegistry::new();
+        assert_eq!(reg.len(), 46);
+        assert_eq!(reg.generation(), 46);
+        assert_eq!(reg.listed().len(), 46);
+        let anthropic = reg.resolve_provider("claude").unwrap();
+        assert_eq!(anthropic.name, "anthropic");
+        assert_eq!(anthropic.api_mode, ApiMode::AnthropicMessages);
+        assert_eq!(anthropic.base_url, "https://api.anthropic.com");
+        assert_eq!(anthropic.env_vars[0], "ANTHROPIC_API_KEY");
+        let codex = reg.resolve_provider("openai-codex").unwrap();
+        assert_eq!(codex.api_mode, ApiMode::CodexResponses);
+        assert_eq!(codex.auth_type, AuthType::OauthExternal);
+        assert_eq!(
+            reg.resolve_provider("nous").unwrap().auth_type,
+            AuthType::OauthDeviceCode
+        );
+        let minimax = reg.resolve_provider("minimax-oauth").unwrap();
+        assert_eq!(minimax.auth_type, AuthType::OauthExternal);
+        assert_eq!(minimax.base_url, "https://api.minimax.io/anthropic");
+        assert_eq!(
+            reg.resolve_provider("kimi-coding")
+                .unwrap()
+                .fixed_temperature,
+            FixedTemperature::Omit
+        );
+        // Unknown providers stay unknown (no synthesized rows).
+        assert!(reg.resolve_provider("definitely-not-a-provider").is_none());
+        assert!(reg.resolve_provider("acme-llama").is_none());
+    }
+
+    #[test]
+    fn empty_registry_starts_blank() {
+        let reg = ProviderRegistry::empty();
+        assert!(reg.is_empty());
+        assert_eq!(reg.generation(), 0);
+        assert!(reg.resolve_provider("anthropic").is_none());
     }
 }

@@ -5,8 +5,13 @@
 //! `/runs` and `/v1/runs` (alias), `/health` and `/v1/health` (alias),
 //! with bearer/room auth, durable idempotency, authority projection,
 //! and run controls explicitly deferred to later packages. Agent
-//! execution sits behind the [`RunStarter`] seam; [`InMemoryRunStarter`]
-//! is the scripted default used by tests and the daemon skeleton.
+//! execution sits behind the [`RunStarter`] seam. No production serve
+//! path in this build constructs a real starter, so the default
+//! starter is [`UnwiredRunStarter`], which refuses every run by name
+//! (HTTP 503) instead of faking execution. [`InMemoryRunStarter`] is
+//! an explicit scripted test double only — never a production
+//! default: it echoes input as completed deltas and must stay out of
+//! serve wiring.
 //!
 //! Binding: [`gateway_addr_from_env`] reads `PORT_GATEWAY` (a bare port
 //! number or a full socket address) and falls back to `127.0.0.1:0`.
@@ -96,10 +101,37 @@ struct RunState {
 /// Subscriber queue depth (Python: 256/run subscriber).
 const SUBSCRIBER_QUEUE: usize = 256;
 
-/// Scripted in-memory [`RunStarter`]: each run immediately publishes
-/// `run.started`, one `message.delta` echoing the input, and
-/// `run.completed`. Real agent execution replaces this behind the same
-/// trait in the daemon package.
+/// Refusal detail for runs on a listener with no real starter
+/// wired; the HTTP layer maps it to 503 (not a generic 500).
+pub const UNWIRED_RUNS_DETAIL: &str = "runs are not wired on this listener: no agent execution starter is configured in this build; nothing was run";
+
+/// Honest default [`RunStarter`]: refuses every run by name and
+/// records nothing. Production listeners use this (via
+/// [`ApiState::unwired`] / [`ApiState::default`]) until a real
+/// agent-execution starter is wired by a serve path.
+#[derive(Debug, Default)]
+pub struct UnwiredRunStarter;
+
+#[async_trait]
+impl RunStarter for UnwiredRunStarter {
+    async fn start_run(&self, _request: StartRunRequest) -> Result<RunStarted, String> {
+        Err(UNWIRED_RUNS_DETAIL.to_owned())
+    }
+
+    fn replay_events(&self, _run_id: &str) -> Option<Vec<RunEvent>> {
+        None
+    }
+
+    fn subscribe_events(&self, _run_id: &str) -> Option<mpsc::Receiver<RunEvent>> {
+        None
+    }
+}
+
+/// Scripted in-memory [`RunStarter`] TEST DOUBLE: each run
+/// immediately publishes `run.started`, one `message.delta` echoing
+/// the input, and `run.completed`. It fakes execution by design and
+/// is for tests only; production default wiring is
+/// [`UnwiredRunStarter`].
 #[derive(Default)]
 pub struct InMemoryRunStarter {
     next_run: AtomicU64,
@@ -179,11 +211,30 @@ impl ApiState {
         Self { starter }
     }
 
-    /// State over the scripted [`InMemoryRunStarter`].
+    /// State over the scripted [`InMemoryRunStarter`] test double.
+    /// Tests only: it echoes input as completed runs and fakes
+    /// execution. Production listeners must use [`Self::unwired`]
+    /// (or [`Self::default`]) until a real starter is wired.
     pub fn with_in_memory_starter() -> Self {
         Self {
             starter: Arc::new(InMemoryRunStarter::new()),
         }
+    }
+
+    /// Production-default state: runs refuse by name
+    /// ([`UNWIRED_RUNS_DETAIL`], HTTP 503) because no serve path in
+    /// this build wires a real agent-execution starter.
+    pub fn unwired() -> Self {
+        Self {
+            starter: Arc::new(UnwiredRunStarter),
+        }
+    }
+}
+
+impl Default for ApiState {
+    /// The honest production default: [`ApiState::unwired`].
+    fn default() -> Self {
+        Self::unwired()
     }
 }
 
@@ -221,10 +272,17 @@ async fn post_runs(
                 "replayed": false,
             })),
         ),
-        Err(detail) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": detail })),
-        ),
+        Err(detail) => {
+            // The unwired-starter refusal is a named 503 (service
+            // not available on this listener), never a fake success
+            // and never a generic 500-shaped internal failure.
+            let status = if detail == UNWIRED_RUNS_DETAIL {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({ "error": detail })))
+        }
     }
 }
 
@@ -495,6 +553,30 @@ mod tests {
         .expect("loopback bind succeeds");
         assert!(local.ip().is_loopback());
         handle.abort();
+    }
+
+    #[test]
+    fn unwired_starter_refuses_by_name_and_records_nothing() {
+        // The production default must never echo-complete a run:
+        // start refuses with the named detail and no run exists.
+        let starter = UnwiredRunStarter;
+        let err = futures::executor::block_on(starter.start_run(StartRunRequest {
+            input: "hello".to_owned(),
+            session_key: None,
+        }))
+        .expect_err("unwired starter must refuse");
+        assert_eq!(err, UNWIRED_RUNS_DETAIL);
+        assert!(err.contains("not wired"), "{err}");
+        assert!(starter.replay_events("run-1").is_none());
+        assert!(starter.subscribe_events("run-1").is_none());
+
+        let default_state = ApiState::default();
+        let err = futures::executor::block_on(default_state.starter.start_run(StartRunRequest {
+            input: "hello".to_owned(),
+            session_key: None,
+        }))
+        .expect_err("default ApiState starter must refuse");
+        assert_eq!(err, UNWIRED_RUNS_DETAIL);
     }
 
     #[test]

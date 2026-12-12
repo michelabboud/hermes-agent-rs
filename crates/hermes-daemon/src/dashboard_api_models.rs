@@ -80,12 +80,6 @@ fn read_config_file(home: &Path) -> ApiResult<Value> {
     }
 }
 
-fn write_config_file(home: &Path, value: &Value) -> ApiResult<()> {
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
-    write_config_file_locked(home, value)
-}
-
 fn write_config_file_locked(home: &Path, value: &Value) -> ApiResult<()> {
     let yaml_text =
         hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
@@ -122,12 +116,6 @@ fn read_env_file(home: &Path) -> BTreeMap<String, String> {
     out
 }
 
-fn write_env_file(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
-    write_env_file_locked(home, values)
-}
-
 /// `.env` write for callers already holding the config write lock
 /// across their read–modify–write (the lock is not re-entrant).
 fn write_env_file_locked(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
@@ -139,23 +127,18 @@ fn write_env_file_locked(home: &Path, values: &BTreeMap<String, String>) -> ApiR
         .map_err(|e| server_err(e.to_string()))
 }
 
-fn env_set(home: &Path, key: &str, value: &str) -> ApiResult<()> {
-    let mut values = read_env_file(home);
-    values.insert(key.to_owned(), value.to_owned());
-    write_env_file(home, &values)
-}
-
-/// [`env_set`] for callers already holding the config write lock.
+/// `.env` set for callers already holding the config write lock.
 fn env_set_locked(home: &Path, key: &str, value: &str) -> ApiResult<()> {
     let mut values = read_env_file(home);
     values.insert(key.to_owned(), value.to_owned());
     write_env_file_locked(home, &values)
 }
 
-fn env_remove(home: &Path, key: &str) -> ApiResult<()> {
+/// `.env` remove for callers already holding the config write lock.
+fn env_remove_locked(home: &Path, key: &str) -> ApiResult<()> {
     let mut values = read_env_file(home);
     values.remove(key);
-    write_env_file(home, &values)
+    write_env_file_locked(home, &values)
 }
 
 fn str_of(value: &Value, key: &str) -> String {
@@ -967,6 +950,12 @@ pub async fn put_moa(
         Ok(h) => h,
         Err(e) => return e,
     };
+    // Hold the shared config flock across re-read, merge, and
+    // write so a concurrent writer's edits merge, not clobber.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
         Err(e) => return e,
@@ -1053,7 +1042,7 @@ pub async fn put_moa(
     if let Some(obj) = config.as_object_mut() {
         obj.insert("moa".into(), normalized.clone());
     }
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     let mut out = normalized;
@@ -1700,6 +1689,13 @@ pub async fn upsert_custom_endpoint(
         if i.is_empty() { name.clone() } else { i }
     };
 
+    // Hold the shared config flock across re-read, merge, `.env`
+    // key writes (locked variants; the flock is not re-entrant),
+    // and the config write.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
         Err(e) => return e,
@@ -1929,7 +1925,7 @@ pub async fn upsert_custom_endpoint(
             if is_env_ref(key) || is_redacted_preview(key) {
                 return bad("redacted credential preview cannot be saved; enter the real API key");
             }
-            if let Err(e) = env_set(&home, &env_var, key) {
+            if let Err(e) = env_set_locked(&home, &env_var, key) {
                 return e;
             }
             let obj = entry.as_object_mut().expect("entry object");
@@ -1937,7 +1933,7 @@ pub async fn upsert_custom_endpoint(
             obj.remove("api_key");
         }
         Some(Value::String(_)) => {
-            if let Err(e) = env_remove(&home, &env_var) {
+            if let Err(e) = env_remove_locked(&home, &env_var) {
                 return e;
             }
             let obj = entry.as_object_mut().expect("entry object");
@@ -1948,7 +1944,7 @@ pub async fn upsert_custom_endpoint(
         None => {
             let plaintext = str_of(&existing_entry, "api_key");
             if !plaintext.is_empty() && !is_env_ref(&plaintext) {
-                if let Err(e) = env_set(&home, &env_var, &plaintext) {
+                if let Err(e) = env_set_locked(&home, &env_var, &plaintext) {
                     return e;
                 }
                 let obj = entry.as_object_mut().expect("entry object");
@@ -1974,7 +1970,7 @@ pub async fn upsert_custom_endpoint(
         apply_main_model_for_endpoint(&mut config, &endpoint_id, &model, &base_url, &entry);
     }
 
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     let mut out = custom_endpoint_response(&config);
@@ -2029,6 +2025,11 @@ pub async fn activate_custom_endpoint(
         Ok(h) => h,
         Err(e) => return e,
     };
+    // Hold the shared config flock across re-read and write.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
         Err(e) => return e,
@@ -2081,7 +2082,7 @@ pub async fn activate_custom_endpoint(
         return bad("custom endpoint is incomplete");
     }
     apply_main_model_for_endpoint(&mut config, &provider_key, &model, &base_url, &entry);
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     Json(json!({ "ok": true, "provider": provider_key, "model": model })).into_response()
@@ -2114,6 +2115,12 @@ pub async fn delete_custom_endpoint(
     let home = match profile_home(&state, query.profile.as_deref()) {
         Ok(h) => h,
         Err(e) => return e,
+    };
+    // Hold the shared config flock across re-read, the `.env`
+    // key removal (locked variant), and the config write.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
     };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
@@ -2163,12 +2170,12 @@ pub async fn delete_custom_endpoint(
         }
     };
     if !env_var_still_referenced(&config, &env_var)
-        && let Err(e) = env_remove(&home, &env_var)
+        && let Err(e) = env_remove_locked(&home, &env_var)
     {
         return e;
     }
 
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     let mut out = custom_endpoint_response(&config);
@@ -2726,6 +2733,56 @@ mod tests {
         assert!(
             env_text.contains("HERMES_AUX_VISION_API_KEY=aux-secret-key-1"),
             ".env carries the key: {env_text}"
+        );
+    }
+
+    /// Regression (B6-1/M3 residual): `upsert_custom_endpoint`
+    /// acquires the config flock BEFORE re-reading config (its
+    /// `.env` key write goes through the locked variant), so while
+    /// an external holder owns the flock the handler must block —
+    /// never read-then-clobber — and completes once released.
+    /// Multi-threaded runtime: the flock wait blocks a worker
+    /// thread, which would deadlock a current-thread test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_endpoint_upsert_blocks_on_config_flock_until_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let lock = hermes_config::ConfigWriteLock::acquire(dir.path()).expect("hold flock in test");
+        let task_state = state.clone();
+        let home = dir.path().to_path_buf();
+        let mut task = tokio::spawn(async move {
+            upsert_custom_endpoint(
+                State(task_state),
+                uri("/api/providers/custom-endpoints"),
+                Json(json!({
+                    "name": "My Host",
+                    "base_url": "http://127.0.0.1/v1",
+                    "model": "host-model",
+                    "api_key": "holder-test-secret-1",
+                })),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !task.is_finished(),
+            "upsert must wait on the config flock, not read-then-clobber"
+        );
+        drop(lock);
+        let resp = tokio::time::timeout(Duration::from_secs(10), &mut task)
+            .await
+            .expect("upsert completes after release")
+            .expect("task panicked");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let env_text = std::fs::read_to_string(home.join(".env")).expect(".env");
+        assert!(
+            env_text.contains("holder-test-secret-1"),
+            ".env key written under held flock: {env_text}"
+        );
+        let config_text = std::fs::read_to_string(home.join("config.yaml")).expect("config");
+        assert!(
+            config_text.contains("my-host"),
+            "endpoint persisted after release: {config_text}"
         );
     }
 
