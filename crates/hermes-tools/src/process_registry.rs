@@ -21,6 +21,19 @@
 //! `process_manage` schema therefore omits `handoff` and
 //! `acknowledge`; sending them draws the registry's
 //! unknown-argument warning instead of being accepted silently.
+//!
+//! Lifecycle honesty (H3/M8): the registry is per-turn, so
+//! dropping it best-effort SIGKILLs every still-live direct
+//! child (non-blocking `start_kill`) — background processes do
+//! NOT survive the turn that started them, and their session
+//! ids were unusable after turn end anyway. `kill` reports
+//! `killed` + a real `exit_code` only when the exit is actually
+//! observed within a bounded wait; a delivered-but-unobserved
+//! signal reports `kill_sent_unobserved`, and a failed signal
+//! reports `kill_failed`. Finished sessions are retained up
+//! to [`MAX_FINISHED_SESSIONS`]; running sessions are never
+//! evicted. Descendants of a killed shell can still outlive
+//! it (no process-group supervision in this build).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +59,10 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long `wait`/`kill` let reader tasks drain the final output
 /// after the child exits before returning the snapshot.
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap on retained finished sessions (M8): once more finished
+/// entries accumulate, the oldest finished are evicted at the
+/// next `start`. Running sessions are never evicted.
+pub const MAX_FINISHED_SESSIONS: usize = 32;
 
 /// One tracked background process.
 pub struct ProcessSession {
@@ -109,6 +126,67 @@ where
 pub struct ProcessRegistry {
     sessions: Mutex<HashMap<String, Arc<ProcessSession>>>,
     counter: AtomicU64,
+}
+
+impl Drop for ProcessRegistry {
+    /// Best-effort termination of still-live direct children
+    /// (H3): the registry is created per turn and children are
+    /// spawned with `kill_on_drop(false)`, so without this a
+    /// turn ending (or losing its lease) would orphan the
+    /// process with an unusable session id. Non-blocking
+    /// `start_kill` only — no waiting, no reaping here; the
+    /// exit is simply no longer ours to observe. Grandchildren
+    /// can still survive (no process-group supervision).
+    fn drop(&mut self) {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for session in sessions.values() {
+            if ProcessRegistry::refresh_exit(session).is_some() {
+                continue;
+            }
+            let mut guard = session.child.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(child) = guard.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
+/// Allocate an id not already present in `sessions` (M8: an
+/// id collision must never overwrite a live entry). `next`
+/// supplies candidates; collisions retry.
+fn allocate_unique_id(
+    sessions: &HashMap<String, Arc<ProcessSession>>,
+    mut next: impl FnMut() -> String,
+) -> String {
+    loop {
+        let candidate = next();
+        if !sessions.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+}
+
+/// Evict oldest finished sessions beyond [`MAX_FINISHED_SESSIONS`]
+/// (M8 retention bound). Caller holds the sessions lock.
+/// Running sessions are never evicted; "finished" means the
+/// exit was actually observed (`refresh_exit` reaps first).
+fn evict_finished_locked(sessions: &mut HashMap<String, Arc<ProcessSession>>) {
+    let mut finished: Vec<(Instant, String)> = sessions
+        .values()
+        .filter(|s| ProcessRegistry::refresh_exit(s).is_some())
+        .map(|s| (s.started_at, s.id.clone()))
+        .collect();
+    if finished.len() <= MAX_FINISHED_SESSIONS {
+        return;
+    }
+    finished.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let excess = finished.len() - MAX_FINISHED_SESSIONS;
+    for (_, id) in finished.into_iter().take(excess) {
+        sessions.remove(&id);
+    }
 }
 
 impl ProcessRegistry {
@@ -188,8 +266,14 @@ impl ProcessRegistry {
         if let Some(err) = stderr {
             readers.push(spawn_reader(err, output.clone()));
         }
+        // Allocate the id and insert under the sessions lock
+        // so a collision can never overwrite an existing entry
+        // (M8) even with concurrent starts; then enforce the
+        // finished-entry retention bound.
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let id = allocate_unique_id(&sessions, || self.next_id());
         let session = Arc::new(ProcessSession {
-            id: self.next_id(),
+            id,
             command: command.to_string(),
             cwd: cwd.to_path_buf(),
             pid,
@@ -200,10 +284,9 @@ impl ProcessRegistry {
             readers: Mutex::new(readers),
             exit_code: Mutex::new(None),
         });
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session.id.clone(), session.clone());
+        sessions.insert(session.id.clone(), session.clone());
+        evict_finished_locked(&mut sessions);
+        drop(sessions);
         Ok(session)
     }
 
@@ -381,8 +464,14 @@ impl ProcessRegistry {
     }
 
     /// `kill`: SIGKILL the child and reap it, returning the
-    /// output snapshot. An already-exited session reports
-    /// `already_exited` with its real exit code.
+    /// output snapshot. Honest states only (M8): an
+    /// already-exited session reports `already_exited` with
+    /// its real exit code; a failed signal reports
+    /// `kill_failed` with the error; a delivered signal whose
+    /// exit is not observed within the bounded wait reports
+    /// `kill_sent_unobserved` (the process may still be
+    /// running). `killed` + `exit_code` appear only when the
+    /// exit was actually observed.
     pub async fn kill(&self, query: &str) -> Value {
         let Some(session) = self.resolve(query) else {
             return Self::not_found(query);
@@ -393,35 +482,45 @@ impl ProcessRegistry {
         }
         // `start_kill` is synchronous (SIGKILL on Unix), so the
         // child lock is never held across an await point.
-        let killed = {
+        let signal_result = {
             let mut guard = session.child.lock().unwrap_or_else(|p| p.into_inner());
-            match guard.as_mut() {
-                Some(child) => child.start_kill().is_ok(),
-                None => false,
-            }
+            guard.as_mut().map(|child| child.start_kill())
         };
-        // Reap through wait() so the exit code is the child's own.
-        {
-            let mut guard = session.child.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(child) = guard.as_mut()
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                *session.exit_code.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some(exit_code_of(&status));
+        match signal_result {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                let mut value = Self::snapshot(&session, "kill_failed");
+                value["error"] = json!(format!("failed to kill process {}: {error}", session.id));
+                return value;
             }
+            None => {
+                let mut value = Self::snapshot(&session, "kill_failed");
+                value["error"] = json!(format!(
+                    "process {} has no live child handle to kill",
+                    session.id
+                ));
+                return value;
+            }
+        }
+        // Bounded wait for the observed exit — never report a
+        // guessed code or an unobserved kill as done.
+        let deadline = Instant::now() + READER_DRAIN_TIMEOUT;
+        while Instant::now() < deadline && Self::refresh_exit(&session).is_none() {
+            tokio::time::sleep(WAIT_POLL_INTERVAL).await;
         }
         Self::drain_readers(&session).await;
-        if Self::refresh_exit(&session).is_none() {
-            // kill() was delivered but try_wait has not observed
-            // the exit yet; wait briefly for the real reap rather
-            // than reporting a guessed code.
-            let deadline = Instant::now() + READER_DRAIN_TIMEOUT;
-            while Instant::now() < deadline && Self::refresh_exit(&session).is_none() {
-                tokio::time::sleep(WAIT_POLL_INTERVAL).await;
-            }
+        if Self::refresh_exit(&session).is_some() {
+            Self::snapshot(&session, "killed")
+        } else {
+            let mut value = Self::snapshot(&session, "kill_sent_unobserved");
+            value["error"] = json!(format!(
+                "kill signal sent to process {} but no exit was observed within {}s; \
+                 the process may still be running",
+                session.id,
+                READER_DRAIN_TIMEOUT.as_secs()
+            ));
+            value
         }
-        let _ = killed;
-        Self::snapshot(&session, "killed")
     }
 
     /// Write raw bytes to the child's stdin (no newline added).
@@ -601,4 +700,130 @@ pub fn process_manage_handler(registry: Arc<ProcessRegistry>) -> crate::registry
         let registry = registry.clone();
         async move { Ok(process_manage_payload(&registry, &args).await) }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_session(id: &str, exited: Option<i64>) -> Arc<ProcessSession> {
+        Arc::new(ProcessSession {
+            id: id.to_string(),
+            command: "true".to_string(),
+            cwd: PathBuf::from("."),
+            pid: None,
+            started_at: Instant::now(),
+            child: Mutex::new(None),
+            stdin: tokio::sync::Mutex::new(None),
+            output: Arc::new(Mutex::new(String::new())),
+            readers: Mutex::new(Vec::new()),
+            exit_code: Mutex::new(exited),
+        })
+    }
+
+    #[test]
+    fn id_allocation_retries_until_unused() {
+        // Regression (M8): a generated id colliding with an
+        // existing entry must retry, never overwrite it. The
+        // old `start` inserted unconditionally.
+        let mut sessions: HashMap<String, Arc<ProcessSession>> = HashMap::new();
+        sessions.insert("proc_dup".to_string(), fake_session("proc_dup", None));
+        let candidates = ["proc_dup", "proc_dup", "proc_new"];
+        let mut iter = candidates.into_iter();
+        let allocated =
+            allocate_unique_id(&sessions, || iter.next().expect("candidates").to_string());
+        assert_eq!(allocated, "proc_new");
+        assert!(
+            sessions.contains_key("proc_dup"),
+            "existing entry untouched by allocation"
+        );
+    }
+
+    #[test]
+    fn finished_eviction_caps_and_never_evicts_running() {
+        // Regression (M8): retention was unbounded for the
+        // registry's lifetime. Finished entries beyond the cap
+        // evict oldest-first; running entries always stay.
+        let mut sessions: HashMap<String, Arc<ProcessSession>> = HashMap::new();
+        for i in 0..(MAX_FINISHED_SESSIONS + 5) {
+            let id = format!("proc_done_{i:03}");
+            sessions.insert(id.clone(), fake_session(&id, Some(0)));
+        }
+        for i in 0..3 {
+            let id = format!("proc_live_{i}");
+            sessions.insert(id.clone(), fake_session(&id, None));
+        }
+        evict_finished_locked(&mut sessions);
+        let finished_left = sessions
+            .values()
+            .filter(|s| ProcessRegistry::refresh_exit(s).is_some())
+            .count();
+        assert_eq!(finished_left, MAX_FINISHED_SESSIONS, "finished capped");
+        for i in 0..3 {
+            assert!(
+                sessions.contains_key(&format!("proc_live_{i}")),
+                "running entry proc_live_{i} retained"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_reports_killed_only_with_observed_exit() {
+        // Regression (M8): the old kill discarded the signal
+        // result and reported `killed` even with no observed
+        // exit. A real SIGKILLed `sleep` must come back
+        // `killed` WITH its observed exit code, and a second
+        // kill must report `already_exited`, not `killed` again.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = ProcessRegistry::new();
+        let session = registry
+            .start("sleep 30", dir.path(), "/bin/sh", "-c")
+            .await
+            .expect("start sleep");
+        let killed = registry.kill(&session.id).await;
+        assert_eq!(killed["status"], "killed", "{killed}");
+        assert!(
+            killed.get("exit_code").is_some(),
+            "observed exit code present: {killed}"
+        );
+        assert!(
+            ProcessRegistry::refresh_exit(&session).is_some(),
+            "exit actually observed/reaped"
+        );
+        let again = registry.kill(&session.id).await;
+        assert_eq!(again["status"], "already_exited", "{again}");
+        assert!(again.get("exit_code").is_some(), "{again}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registry_drop_terminates_live_children() {
+        // Regression (H3): children are spawned with
+        // kill_on_drop(false) and the registry is per-turn, so
+        // turn end orphaned them. Dropping the registry must
+        // best-effort kill still-live direct children.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = {
+            let registry = ProcessRegistry::new();
+            let session = registry
+                .start("sleep 30", dir.path(), "/bin/sh", "-c")
+                .await
+                .expect("start sleep");
+            assert!(
+                ProcessRegistry::refresh_exit(&session).is_none(),
+                "still running inside the turn"
+            );
+            session
+            // registry drops here
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && ProcessRegistry::refresh_exit(&session).is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            ProcessRegistry::refresh_exit(&session).is_some(),
+            "child terminated on registry drop instead of surviving orphaned"
+        );
+    }
 }

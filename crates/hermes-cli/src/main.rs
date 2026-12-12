@@ -10383,30 +10383,39 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Re
     Ok(())
 }
 
-/// Publish a staged backup tree into the live profile (fresh
-/// process only: no store holder is open on this path, so file
-/// rename cannot split a live inode). All-or-nothing gate:
-/// every member is validated (including a `PRAGMA
-/// integrity_check` on a staged `state.db`) and copied to a
-/// sibling temp *before* the first rename, so any failure leaves
-/// the live profile byte-identical. WAL/SHM/journal sidecars and
-/// the `backups/` subtree are never published; stale live
-/// `state.db` sidecars are removed after the database rename so
-/// the old WAL cannot replay onto the restored database.
+/// Publish a staged backup tree into the live profile.
+/// All-or-nothing gate before the first rename: every member
+/// is validated (including a `PRAGMA integrity_check` on a
+/// staged `state.db`, re-verified under the live writer locks
+/// immediately before publishing) and copied to a sibling
+/// temp, and every publishable database's live writer lock
+/// is taken — any failure leaves the live profile untouched.
+/// WAL/SHM/journal sidecars, `*.lock` files, and the
+/// `backups/` subtree are never published; each database
+/// swaps together with its sidecars (see
+/// [`publish_db_locked`]) so the old WAL cannot replay onto
+/// the restored database.
 /// Root-level files `--keep-host` preserves from the live
 /// profile instead of overwriting with the backup's copies.
 const KEEP_HOST_FILES: [&str; 3] = ["config.yaml", ".env", "auth.json"];
 
-/// Swap one staged `cron.db` temp into its live target while
-/// the caller holds the live writer lock: the live database and
-/// its WAL/SHM/journal sidecars move aside first, the staged
-/// file renames in, and the aside trio is deleted — so the old
-/// WAL can never replay onto the restored database, and no
-/// ticker can observe a half-swapped trio. When no live file
-/// exists, stray live sidecars are removed after the rename.
-/// Aside-rename failures are honest partial-failure reports
-/// naming the aside paths (never a silent success).
-fn publish_cron_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
+/// Swap one staged database temp (`cron.db` or `state.db`)
+/// into its live target while the caller holds the live
+/// writer lock: the live database and its WAL/SHM/journal
+/// sidecars move aside TOGETHER first, the staged file
+/// renames in, and the aside set is deleted — so the old WAL
+/// can never replay onto the restored database, and no ticker
+/// can observe a half-swapped set. The install is
+/// all-or-nothing per database: when the staged rename fails,
+/// EVERY moved-aside piece (main and each sidecar) is
+/// attempted back, and the error claims "restored" only when
+/// every piece actually restored — otherwise it names each
+/// unrestored aside path. When no live file existed, stray
+/// live sidecars are removed after the rename and any unlink
+/// failure is propagated (a leftover live `-wal` would replay
+/// onto the new database). Aside cleanup failures after a
+/// successful swap are likewise reported, never swallowed.
+fn publish_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
     let mut aside_os = target.to_path_buf().into_os_string();
     aside_os.push(".import-old");
     let aside = PathBuf::from(aside_os);
@@ -10415,53 +10424,175 @@ fn publish_cron_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
         os.push(suffix);
         PathBuf::from(os)
     };
+    const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+    // Attempt to put every moved-aside piece back at its live
+    // name; returns the aside paths that could NOT be restored.
+    let restore_aside =
+        |moved_aside: bool, moved_sidecars: &[(PathBuf, PathBuf)]| -> Vec<PathBuf> {
+            let mut unrestored: Vec<PathBuf> = Vec::new();
+            if moved_aside && std::fs::rename(&aside, target).is_err() {
+                unrestored.push(aside.clone());
+            }
+            for (live_sidecar, aside_sidecar) in moved_sidecars {
+                if std::fs::rename(aside_sidecar, live_sidecar).is_err() {
+                    unrestored.push(aside_sidecar.clone());
+                }
+            }
+            unrestored
+        };
     let mut moved_aside = false;
+    // `(live sidecar, aside sidecar)` pairs successfully moved.
+    let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
     if target.exists() {
         std::fs::rename(target, &aside).map_err(|e| {
             format!(
-                "cannot move live {} aside for publish ({e}); already-published files were NOT rolled back — restore from the staging directory",
+                "cannot move live {} aside for publish ({e}); nothing was moved for this database; already-published files were NOT rolled back — restore from the staging directory",
                 target.display()
             )
         })?;
         moved_aside = true;
-        for suffix in ["-wal", "-shm", "-journal"] {
+        for suffix in SIDECAR_SUFFIXES {
             let live_sidecar = sidecar(target, suffix);
-            if live_sidecar.exists()
-                && let Err(e) = std::fs::rename(&live_sidecar, sidecar(&aside, suffix))
-            {
-                return Err(format!(
-                    "cannot move live sidecar {} aside for publish ({e}); the live database is at {} — restore it manually from there before restarting Hermes processes",
-                    live_sidecar.display(),
-                    aside.display()
-                ));
+            if live_sidecar.exists() {
+                let aside_sidecar = sidecar(&aside, suffix);
+                if let Err(e) = std::fs::rename(&live_sidecar, &aside_sidecar) {
+                    // Roll the whole set back before reporting;
+                    // claim restored only if EVERY piece landed.
+                    let unrestored = restore_aside(moved_aside, &moved_sidecars);
+                    let note = if unrestored.is_empty() {
+                        "the previous live database and its sidecars were fully restored".to_owned()
+                    } else {
+                        format!(
+                            "rollback is INCOMPLETE: unrestored pieces remain at {}; restore the live database and sidecars manually from there before restarting Hermes processes",
+                            unrestored
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    return Err(format!(
+                        "cannot move live sidecar {} aside for publish ({e}); {note}; already-published files were NOT rolled back — restore from the staging directory",
+                        live_sidecar.display()
+                    ));
+                }
+                moved_sidecars.push((live_sidecar, aside_sidecar));
             }
         }
     }
     if let Err(e) = std::fs::rename(tmp, target) {
-        // Best effort: put the live database back so the profile
-        // is not left without its cron.db.
-        let restored = moved_aside && std::fs::rename(&aside, target).is_ok();
-        let note = if restored {
-            "the previous live database was restored from its aside copy".to_owned()
-        } else if moved_aside {
-            format!("the previous live database is at {}", aside.display())
-        } else {
-            "no previous live database existed".to_owned()
-        };
+        if moved_aside {
+            let unrestored = restore_aside(moved_aside, &moved_sidecars);
+            let note = if unrestored.is_empty() {
+                "the previous live database and its sidecars were fully restored from their aside copies".to_owned()
+            } else {
+                format!(
+                    "rollback is INCOMPLETE: unrestored pieces remain at {}; restore the live database and sidecars manually from there before restarting Hermes processes",
+                    unrestored
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            return Err(format!(
+                "cannot publish {} ({e}); {note}; already-published files were NOT rolled back — restore from the staging directory",
+                target.display()
+            ));
+        }
         return Err(format!(
-            "cannot publish {} ({e}); {note}; already-published files were NOT rolled back — restore from the staging directory",
+            "cannot publish {} ({e}); no previous live database existed; already-published files were NOT rolled back — restore from the staging directory",
             target.display()
         ));
     }
+    // The staged database is live. Remove the aside set (or,
+    // with no prior database, stray live sidecars) and report
+    // every unlink failure: a leftover live `-wal`/`-shm`
+    // would corrupt the freshly published database on next
+    // open, and a leftover aside `-wal` would split the set.
+    let mut cleanup_failures: Vec<String> = Vec::new();
     if moved_aside {
-        let _ = std::fs::remove_file(&aside);
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let _ = std::fs::remove_file(sidecar(&aside, suffix));
+        let mut aside_set: Vec<PathBuf> = std::iter::once(aside.clone()).collect();
+        aside_set.extend(
+            moved_sidecars
+                .iter()
+                .map(|(_, aside_sidecar)| aside_sidecar.clone()),
+        );
+        for stale in &aside_set {
+            if let Err(e) = std::fs::remove_file(stale) {
+                cleanup_failures.push(format!("{} ({e})", stale.display()));
+            }
         }
     } else {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let _ = std::fs::remove_file(sidecar(target, suffix));
+        for suffix in SIDECAR_SUFFIXES {
+            let live_sidecar = sidecar(target, suffix);
+            if live_sidecar.exists()
+                && let Err(e) = std::fs::remove_file(&live_sidecar)
+            {
+                cleanup_failures.push(format!("{} ({e})", live_sidecar.display()));
+            }
         }
+    }
+    if cleanup_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "published {} but could not remove stale file(s) {}: a leftover live WAL/SHM sidecar can corrupt the restored database on next open — remove them manually before restarting Hermes processes; already-published files were NOT rolled back",
+            target.display(),
+            cleanup_failures.join(", ")
+        ))
+    }
+}
+
+/// Whether one staged relative path belongs to the publish
+/// set: never the `backups/` subtree, never `--keep-host`
+/// files the host already has, never WAL/SHM/journal
+/// sidecars, and never any `*.lock` file — a staged
+/// `config.yaml.lock` (or any other lockfile) must not
+/// replace the live lock inode another writer still holds.
+fn import_member_publishable(rel: &Path, keep_host: bool, profile_home: &Path) -> bool {
+    let first = rel.components().next().map(|c| c.as_os_str());
+    if first == Some(std::ffi::OsStr::new("backups")) {
+        return false;
+    }
+    // `--keep-host`: the host's own root files win over the
+    // backup's (only when the host file actually exists —
+    // a host with no config still receives the backup's).
+    if keep_host
+        && rel.parent().is_none_or(|p| p.as_os_str().is_empty())
+        && KEEP_HOST_FILES
+            .iter()
+            .any(|name| rel.as_os_str() == std::ffi::OsStr::new(name))
+        && profile_home.join(rel).is_file()
+    {
+        return false;
+    }
+    let name = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    !(name.ends_with("-wal")
+        || name.ends_with("-shm")
+        || name.ends_with("-journal")
+        || name.ends_with(".lock"))
+}
+
+/// Integrity gate for one staged `state.db`: opens the staged
+/// copy under its own holder and requires
+/// `PRAGMA integrity_check = ok`.
+fn verify_staged_state_db(staged_db: &Path) -> Result<(), String> {
+    let holder = StoreHolder::open_own_db(staged_db)
+        .map_err(|e| format!("staged state.db cannot be opened ({e}); nothing was changed"))?;
+    let verdict: String = holder
+        .with_connection(|conn| Ok(conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?))
+        .map_err(|e| {
+            format!("staged state.db integrity check failed ({e}); nothing was changed")
+        })?;
+    drop(holder);
+    if verdict != "ok" {
+        return Err(format!(
+            "staged state.db failed integrity_check ({verdict}); nothing was changed"
+        ));
     }
     Ok(())
 }
@@ -10475,32 +10606,7 @@ fn publish_staged_import(
     collect_relative_files(staging_dir, staging_dir, &mut members)?;
     let publishable: Vec<PathBuf> = members
         .iter()
-        .filter(|rel| {
-            let first = rel.components().next().map(|c| c.as_os_str());
-            if first == Some(std::ffi::OsStr::new("backups")) {
-                return false;
-            }
-            // `--keep-host`: the host's own root files win over the
-            // backup's (only when the host file actually exists —
-            // a host with no config still receives the backup's).
-            if keep_host
-                && rel.parent().is_none_or(|p| p.as_os_str().is_empty())
-                && KEEP_HOST_FILES
-                    .iter()
-                    .any(|name| rel.as_os_str() == std::ffi::OsStr::new(name))
-                && profile_home.join(rel).is_file()
-            {
-                return false;
-            }
-            let name = rel
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            !(name.ends_with("-wal")
-                || name.ends_with("-shm")
-                || name.ends_with("-journal")
-                || name.ends_with(".writer.lock"))
-        })
+        .filter(|rel| import_member_publishable(rel, keep_host, profile_home))
         .cloned()
         .collect();
     if publishable.is_empty() {
@@ -10509,21 +10615,7 @@ fn publish_staged_import(
     // Integrity gate on the staged database before anything moves.
     let staged_db = staging_dir.join("state.db");
     if staged_db.is_file() {
-        let holder = StoreHolder::open_own_db(&staged_db)
-            .map_err(|e| format!("staged state.db cannot be opened ({e}); nothing was changed"))?;
-        let verdict: String = holder
-            .with_connection(|conn| {
-                Ok(conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?)
-            })
-            .map_err(|e| {
-                format!("staged state.db integrity check failed ({e}); nothing was changed")
-            })?;
-        drop(holder);
-        if verdict != "ok" {
-            return Err(format!(
-                "staged state.db failed integrity_check ({verdict}); nothing was changed"
-            ));
-        }
+        verify_staged_state_db(&staged_db)?;
     }
     // Write every temp first (state.db last), then rename in the
     // same order, so a failed copy publishes nothing.
@@ -10555,41 +10647,60 @@ fn publish_staged_import(
         }
         temps.push((tmp, target));
     }
-    // Coordinate with any live cron ticker BEFORE the first
-    // rename: take the live CronStore writer lock (the same
-    // `<db>.writer.lock` flock `CronStore::open` holds) for every
-    // publishable cron.db. A live holder means the publish
-    // refuses here — naming the holder — with every temp cleaned
-    // up and the live profile untouched. Winning the lock means
-    // a ticker starting mid-swap waits in `CronStore::open`
-    // until the swap completes and then opens the new file.
-    let mut cron_locks: Vec<hermes_cron::WriterLockGuard> = Vec::new();
-    for (_tmp, target) in &temps {
-        let is_cron_db = target
+    // Coordinate with any live writer BEFORE the first rename:
+    // take the live writer lock (the same `<db>.writer.lock`
+    // flock `CronStore::open` / `StoreHolder` hold — both derive
+    // the lock path as `<file_name>.writer.lock`, so
+    // `try_acquire_writer_lock` on a `state.db` path takes the
+    // store holder's lock) for every publishable `cron.db` AND
+    // `state.db` (root and `profiles/*`). A live holder means
+    // the publish refuses here — naming the holder — with every
+    // temp cleaned up and the live profile untouched. Winning
+    // the locks means a writer starting mid-swap waits in its
+    // `open` until the swap completes and then opens the new
+    // file.
+    let is_db_target = |target: &Path| -> Option<&'static str> {
+        match target
             .file_name()
-            .map(|n| n.to_string_lossy() == "cron.db")
-            .unwrap_or(false);
-        if is_cron_db {
+            .map(|n| n.to_string_lossy().into_owned())
+            .as_deref()
+        {
+            Some("cron.db") => Some("cron store"),
+            Some("state.db") => Some("state store"),
+            _ => None,
+        }
+    };
+    let mut db_locks: Vec<hermes_cron::WriterLockGuard> = Vec::new();
+    for (_tmp, target) in &temps {
+        if let Some(kind) = is_db_target(target) {
             match hermes_cron::try_acquire_writer_lock(target) {
-                Ok(guard) => cron_locks.push(guard),
+                Ok(guard) => db_locks.push(guard),
                 Err(e) => {
                     cleanup(&temps);
                     return Err(format!(
-                        "cannot lock live cron store {} for publish ({e}); nothing was published",
+                        "cannot lock live {kind} {} for publish ({e}); nothing was published",
                         target.display()
                     ));
                 }
             }
         }
     }
+    // Re-verify the staged state.db immediately before the
+    // rename loop, while the live writer locks are held: the
+    // pre-temp integrity gate above ran before the locks, and
+    // a staged file altered in between must not publish.
+    if staged_db.is_file()
+        && let Err(e) = verify_staged_state_db(&staged_db)
+    {
+        cleanup(&temps);
+        return Err(format!(
+            "staged state.db re-verification under lock failed ({e}); nothing was published"
+        ));
+    }
     let mut published = 0usize;
     for (tmp, target) in &temps {
-        let is_cron_db = target
-            .file_name()
-            .map(|n| n.to_string_lossy() == "cron.db")
-            .unwrap_or(false);
-        if is_cron_db {
-            publish_cron_db_locked(tmp, target)?;
+        if is_db_target(target).is_some() {
+            publish_db_locked(tmp, target)?;
         } else if let Err(e) = std::fs::rename(tmp, target) {
             return Err(format!(
                 "cannot publish {} ({e}); already-published files were NOT rolled back — restore from the staging directory",
@@ -10598,15 +10709,11 @@ fn publish_staged_import(
         }
         published += 1;
     }
-    if staged_db.is_file() {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = profile_home.join(format!("state.db{suffix}"));
-            let _ = std::fs::remove_file(sidecar);
-        }
-    }
-    // All swaps are complete; releasing the cron writer locks
-    // lets a waiting ticker open the freshly published store.
-    drop(cron_locks);
+    // All swaps are complete (database sidecars moved with
+    // their databases inside `publish_db_locked`); releasing
+    // the writer locks lets a waiting writer open the freshly
+    // published stores.
+    drop(db_locks);
     Ok(published)
 }
 
@@ -11590,16 +11697,40 @@ fn config_leaf_display(value: &serde_json::Value) -> String {
     }
 }
 
-/// The masked-or-raw display value for `key`: a credential-shaped
-/// string leaf masks to [`CONFIG_SECRET_MASK`] unless `raw`.
-fn config_display_value(key: &str, value: &serde_json::Value, raw: bool) -> serde_json::Value {
-    if !raw
-        && config_key_is_secret(key)
-        && let serde_json::Value::String(_) = value
-    {
-        return serde_json::Value::String(CONFIG_SECRET_MASK.to_owned());
+/// Recursively mask credential-shaped leaves under `name`
+/// (the last key segment the value sits under): strings under
+/// a secret-shaped name mask, objects recurse per child key,
+/// and arrays recurse per element under the same name (so
+/// `api_keys: ["…"]` masks every element). Reading a parent
+/// object therefore never prints nested credentials.
+fn config_redact_value(name: &str, value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(_) if config_key_is_secret(name) => {
+            serde_json::Value::String(CONFIG_SECRET_MASK.to_owned())
+        }
+        serde_json::Value::String(s) => serde_json::Value::String(s.clone()),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(|v| config_redact_value(name, v)).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), config_redact_value(k, v)))
+                .collect(),
+        ),
+        other => other.clone(),
     }
-    value.clone()
+}
+
+/// The masked-or-raw display value for `key`: credential-shaped
+/// leaves mask to [`CONFIG_SECRET_MASK`] unless `raw`,
+/// recursively through containers so a parent-object read
+/// cannot leak nested credentials.
+fn config_display_value(key: &str, value: &serde_json::Value, raw: bool) -> serde_json::Value {
+    if raw {
+        return value.clone();
+    }
+    let last = key.rsplit('.').next().unwrap_or(key);
+    config_redact_value(last, value)
 }
 
 /// Coerce a CLI scalar the way upstream `config set` does:
@@ -11730,28 +11861,70 @@ fn config_unset_dotted(doc: &mut serde_json::Value, segments: &[String]) -> bool
         .is_some_and(|map| map.remove(last).is_some())
 }
 
+/// Apply every `(segments, value)` set to a trial clone,
+/// collecting EVERY invalid entry (a later set still sees
+/// earlier valid ones; a failed entry leaves the trial at its
+/// last valid state). `Ok(())` only when all entries applied;
+/// the error names each invalid key with its reason.
+fn config_validate_sets(
+    doc: &serde_json::Value,
+    sets: &[(Vec<String>, serde_json::Value)],
+    force: bool,
+) -> Result<(), String> {
+    let mut trial = doc.clone();
+    let mut failures: Vec<String> = Vec::new();
+    for (segments, value) in sets {
+        let mut next = trial.clone();
+        match config_set_dotted(&mut next, segments, value.clone(), force) {
+            Ok(()) => trial = next,
+            Err(e) => failures.push(format!("{}: {e}", segments.join("."))),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("invalid config set(s): {}", failures.join("; ")))
+    }
+}
+
 /// Validate-then-write one or more `(segments, value)` sets
-/// through the locked atomic writer. Validation runs against a
-/// snapshot first (all sets, in order, so a later set sees
-/// earlier ones); the locked re-read then reapplies under the
-/// lock. Any refusal leaves the file untouched.
+/// through the locked atomic writer, all-or-nothing: EVERY
+/// entry is validated against the document re-read UNDER the
+/// shared config write lock before anything is applied. On
+/// any invalid entry nothing is written and the error names
+/// every invalid key. The locked apply itself works on a
+/// trial clone for the same reason — a late failure from a
+/// concurrent edit landing between validation and apply
+/// leaves the document value-unchanged (the writer still
+/// rewrites identical content; see unresolved note in the
+/// wave report — a fallible patch closure in
+/// `tui::update_profile_config` would avoid even that).
 fn config_write_sets(
     home: &Path,
     sets: &[(Vec<String>, serde_json::Value)],
     force: bool,
 ) -> Result<(), String> {
     std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
-    let mut snapshot = tui::read_profile_config(home)?;
-    for (segments, value) in sets {
-        config_set_dotted(&mut snapshot, segments, value.clone(), force)?;
+    {
+        let _lock = hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string())?;
+        let doc = tui::read_profile_config(home)?;
+        config_validate_sets(&doc, sets, force)?;
     }
     let mut late_err: Option<String> = None;
     let result = tui::update_profile_config(home, |root| {
+        let mut trial = root.clone();
+        let mut failures: Vec<String> = Vec::new();
         for (segments, value) in sets {
-            if let Err(e) = config_set_dotted(root, segments, value.clone(), force) {
-                late_err = Some(e);
-                break;
+            let mut next = trial.clone();
+            match config_set_dotted(&mut next, segments, value.clone(), force) {
+                Ok(()) => trial = next,
+                Err(e) => failures.push(format!("{}: {e}", segments.join("."))),
             }
+        }
+        if failures.is_empty() {
+            *root = trial;
+        } else {
+            late_err = Some(format!("invalid config set(s): {}", failures.join("; ")));
         }
     });
     match late_err {
@@ -15397,12 +15570,18 @@ fn run_restart_services(args: &RestartServicesArgs) -> ExitCode {
 
 /// Per-turn agent factory for the model-backed ACP server: wires
 /// the shared chat context (own-profile store, secrets snapshot,
-/// skills roots) into one real gated `Agent` per prompt, exactly
-/// like the chat path (`run_turn_with_result` + deny-prompt gate,
-/// no human at a prompt), with the session source stamped `acp`.
-/// Skill-body preloading (`preloaded_prefix`) is a chat-repl
-/// concern and is not applied to ACP prompts; the skill tools
-/// still ride the registry.
+/// skills roots) into one real gated `Agent` per prompt, with
+/// the session source stamped `acp`. ACP turns are UNATTENDED:
+/// they run under the deny-prompt gate (`unattended=true`, the
+/// same `DenyPromptRegistry` posture as cron/delegate child
+/// turns), never the interactive gate — a `DenyPrompt` prompt
+/// surface over interactive state still honors configured
+/// smart/yolo auto-approvals, which no human is present to
+/// grant. Nested cron/delegate runners inherit the same
+/// unattended posture. Skill-body preloading
+/// (`preloaded_prefix`) is a chat-repl concern and is not
+/// applied to ACP prompts; the skill tools still ride the
+/// registry.
 struct AcpChatAgentFactory {
     ctx: Arc<ChatContext>,
 }
@@ -15412,6 +15591,7 @@ impl hermes_acp::AgentFactory for AcpChatAgentFactory {
     async fn build_agent(
         &self,
         session_id: &str,
+        cwd: &str,
         cancel: hermes_agent::CancellationToken,
         observer: Arc<dyn hermes_agent::TurnObserver>,
     ) -> Result<Agent, String> {
@@ -15419,6 +15599,43 @@ impl hermes_acp::AgentFactory for AcpChatAgentFactory {
         if estop_is_engaged(&ctx.profile_home) {
             return Err(estop_paused_notice(&ctx.profile_home));
         }
+        // The session's requested working directory (stored by
+        // the ACP server from `session/new`/`load`/`resume`):
+        // resolve it (a relative path reads against the
+        // launcher's directory, matching the server's `.`
+        // default) and refuse the turn when it is not an
+        // existing directory — silently running tools in the
+        // launcher's directory instead is the failure this
+        // wiring exists to prevent. The resolved directory
+        // becomes the gate's base dir below, so terminal
+        // approval judges relative workdirs from the session
+        // workspace. Residual: the concrete registry's own
+        // executor base dir stays the process cwd
+        // (`build_core_tool_registry` constructs
+        // `HermesToolRegistry::new()` and exposes no setter);
+        // rebasing the executor needs a builder variant in
+        // hermes-agent (unowned here).
+        let cwd_path = {
+            let raw = PathBuf::from(cwd);
+            let joined = if raw.is_absolute() {
+                raw
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| format!("ACP session cwd {cwd:?} cannot be resolved ({e})"))?
+                    .join(raw)
+            };
+            let canonical = joined.canonicalize().map_err(|e| {
+                format!(
+                    "ACP session cwd {cwd:?} is not an existing directory ({e}); refusing to run tools in the launcher's directory"
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err(format!(
+                    "ACP session cwd {cwd:?} is not an existing directory; refusing to run tools in the launcher's directory"
+                ));
+            }
+            canonical
+        };
         let overrides = ChatOverrides {
             provider: None,
             toolsets: None,
@@ -15429,11 +15646,22 @@ impl hermes_acp::AgentFactory for AcpChatAgentFactory {
             &ctx.profile_home,
             ctx.store.clone(),
             session_id,
-            cron_turn_runner_for(ctx, 0, &overrides, false),
-            delegate_turn_fn_for(ctx, 0, &overrides, false),
+            cron_turn_runner_for(ctx, 0, &overrides, true),
+            delegate_turn_fn_for(ctx, 0, &overrides, true),
             Some(&ctx.secrets),
         )?;
-        let gated = child_turn_registry(ctx, concrete, false, Some(cancel.clone()));
+        // Unattended deny-prompt gate (same construction as
+        // `child_turn_registry(unattended=true)`) but based at
+        // the session cwd resolved above.
+        let gated: Arc<dyn hermes_contracts::ToolRegistry> = Arc::new(
+            hermes_agent::turn_factory::DenyPromptRegistry::new_with_secrets(
+                concrete,
+                ctx.profile_home.clone(),
+                cwd_path,
+                &ctx.secrets,
+            )
+            .with_cancel_token(cancel.clone()),
+        );
         let transport = chat_transport_for(ctx, None)?;
         let tool_names: Vec<String> = gated.list().iter().map(|s| s.name.clone()).collect();
         seed_system_once(ctx, &SessionId::new(session_id), &tool_names).await?;
@@ -17612,6 +17840,214 @@ mod tests {
         );
     }
 
+    #[test]
+    fn import_member_excludes_lockfiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        for rel in [
+            "config.yaml.lock",
+            "state.db.writer.lock",
+            "cron.db.writer.lock",
+            "profiles/work/state.db.writer.lock",
+            "nested/deep/gateway.lock",
+            "state.db-wal",
+            "state.db-shm",
+            "cron.db-journal",
+            "backups/old.zip",
+        ] {
+            assert!(
+                !import_member_publishable(Path::new(rel), false, home),
+                "{rel} must never publish"
+            );
+        }
+        for rel in [
+            "config.yaml",
+            "state.db",
+            "cron.db",
+            "profiles/work/state.db",
+        ] {
+            assert!(
+                import_member_publishable(Path::new(rel), false, home),
+                "{rel} must publish"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_staged_import_never_replaces_live_lockfiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        std::fs::write(home.join("config.yaml.lock"), "live-lock\n").expect("live lock");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).expect("staging");
+        std::fs::write(staging.join("config.yaml"), "model: staged\n").expect("staged config");
+        std::fs::write(staging.join("config.yaml.lock"), "staged-lock\n").expect("staged lock");
+        std::fs::write(staging.join("state.db.writer.lock"), "staged-writer-lock\n")
+            .expect("staged writer lock");
+
+        let published = publish_staged_import(&home, &staging, false).expect("publish");
+        assert_eq!(published, 1, "only config.yaml publishes");
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml.lock")).expect("live lock after"),
+            "live-lock\n",
+            "live lockfile inode/content must never be replaced by a staged lock"
+        );
+        assert!(
+            !home.join("state.db.writer.lock").exists(),
+            "staged writer lock never publishes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_db_locked_rollback_restores_main_and_sidecars_together() {
+        // Staged rename fails after the live set moved aside
+        // (tmp lives on another device, so rename is EXDEV):
+        // the all-or-nothing install must put the main DB AND
+        // its WAL/SHM back at their live names — never restore
+        // the main file alone and claim success with WAL
+        // contents stranded aside.
+        use std::os::unix::fs::MetadataExt as _;
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        if std::fs::metadata(dir.path()).expect("home meta").dev()
+            == std::fs::metadata(shm).expect("shm meta").dev()
+        {
+            return; // rename would succeed; injection unavailable here
+        }
+        let home = dir.path();
+        let target = home.join("cron.db");
+        std::fs::write(&target, "live-main").expect("live main");
+        std::fs::write(home.join("cron.db-wal"), "live-wal").expect("live wal");
+        std::fs::write(home.join("cron.db-shm"), "live-shm").expect("live shm");
+        let stage_dir = tempfile::tempdir_in(shm).expect("foreign-device staging");
+        let tmp = stage_dir.path().join("cron.db.import-tmp");
+        std::fs::write(&tmp, "staged-main").expect("staged tmp");
+
+        let err = publish_db_locked(&tmp, &target).expect_err("install must fail");
+        assert!(err.contains("fully restored"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("main back"),
+            "live-main"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("cron.db-wal")).expect("wal back"),
+            "live-wal",
+            "WAL restored together with the main DB, not stranded aside"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("cron.db-shm")).expect("shm back"),
+            "live-shm"
+        );
+        for name in [
+            "cron.db.import-old",
+            "cron.db.import-old-wal",
+            "cron.db.import-old-shm",
+        ] {
+            assert!(!home.join(name).exists(), "no aside leftover: {name}");
+        }
+    }
+
+    #[test]
+    fn publish_db_locked_sidecar_aside_failure_rolls_back_whole_set() {
+        // Moving the live WAL aside fails (aside WAL path is a
+        // non-empty directory): the main DB must go back too —
+        // the profile must never be left with no live database
+        // while its aside copy sits under an `.import-old` name.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let target = home.join("cron.db");
+        std::fs::write(&target, "live-main").expect("live main");
+        std::fs::write(home.join("cron.db-wal"), "live-wal").expect("live wal");
+        let blocked_aside = home.join("cron.db.import-old-wal");
+        std::fs::create_dir_all(&blocked_aside).expect("blocking aside dir");
+        std::fs::write(blocked_aside.join("occupant"), "x").expect("occupant");
+        let tmp = home.join("cron.db.import-tmp");
+        std::fs::write(&tmp, "staged-main").expect("staged tmp");
+
+        let err = publish_db_locked(&tmp, &target).expect_err("aside move must fail");
+        assert!(err.contains("fully restored"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("main back live"),
+            "live-main",
+            "main DB restored to its live name, not stranded aside"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("cron.db-wal")).expect("wal still live"),
+            "live-wal"
+        );
+        assert!(
+            !home.join("cron.db.import-old").exists(),
+            "no aside main leftover"
+        );
+    }
+
+    #[test]
+    fn publish_db_locked_no_prior_db_stray_sidecar_unlink_failure_errors() {
+        // No live main DB, stray live `-wal` that cannot be
+        // unlinked (it is a directory): the failure must
+        // propagate, never a silent Ok with a stale WAL left
+        // to replay onto the new database.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let target = home.join("cron.db");
+        std::fs::create_dir_all(home.join("cron.db-wal")).expect("stray wal dir blocks unlink");
+        let tmp = home.join("cron.db.import-tmp");
+        std::fs::write(&tmp, "staged-main").expect("staged tmp");
+
+        let err = publish_db_locked(&tmp, &target).expect_err("unlink failure must surface");
+        assert!(err.contains("could not remove stale"), "{err}");
+        assert!(err.contains("cron.db-wal"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("staged published"),
+            "staged-main",
+            "database itself published; only the stale-sidecar cleanup failed"
+        );
+    }
+
+    #[test]
+    fn publish_refuses_while_live_state_holder_holds_lock() {
+        // A live StoreHolder on the target state.db: the
+        // publish must refuse BEFORE any rename, name the
+        // holder, and leave the live profile untouched.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        seed_holder_db(&home.join("state.db"), "live-session");
+        let live_db = std::fs::read(home.join("state.db")).expect("live db bytes");
+        std::fs::write(home.join("config.yaml"), "model: live\n").expect("live config");
+        let _live_holder = StoreHolder::open_own_db(&home.join("state.db")).expect("live holder");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).expect("staging");
+        seed_holder_db(&staging.join("state.db"), "staged-session");
+        std::fs::write(staging.join("config.yaml"), "model: staged\n").expect("staged config");
+
+        let err = publish_staged_import(&home, &staging, false)
+            .expect_err("live state writer lock must refuse the publish");
+        assert!(err.contains("cannot lock live state store"), "{err}");
+        assert!(
+            err.contains(&std::process::id().to_string()),
+            "refusal names the holder pid: {err}"
+        );
+        assert_eq!(
+            std::fs::read(home.join("state.db")).expect("live db after"),
+            live_db,
+            "live state.db untouched on refusal"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).expect("live config after"),
+            "model: live\n",
+            "no file publishes when the state lock refuses"
+        );
+        drop(_live_holder);
+        publish_staged_import(&home, &staging, false).expect("publish after release");
+        assert!(holder_has_session(&home.join("state.db"), "staged-session"));
+    }
+
     /// Unwrap a dispatch envelope to the handler payload object
     /// (success payloads nest under `content`; error payloads are
     /// hoisted with `error`/`content` siblings).
@@ -19541,6 +19977,99 @@ mod tests {
         assert!(text.contains("docker"), "other keys survive unset: {text}");
         let gone = config_remove_key(&root, &["custom_top".to_owned()]).expect_err("double unset");
         assert!(gone.contains("not set"), "{gone}");
+    }
+
+    #[test]
+    fn config_multi_set_with_invalid_entries_writes_nothing_and_names_all() {
+        // All-or-nothing multi-set: a valid first entry must
+        // NOT land when later entries are invalid, the file
+        // stays byte-identical, and the error names EVERY
+        // invalid key (pre-fix the locked closure applied the
+        // valid prefix, published it, and the CLI reported
+        // "Nothing was changed").
+        let (home, config_path) = seed_config_home();
+        let root = home.path().to_path_buf();
+        let before = std::fs::read(&config_path).expect("config before");
+        let err = config_write_sets(
+            &root,
+            &[
+                (vec!["custom_top".to_owned()], serde_json::json!("changed")),
+                (
+                    vec![
+                        "terminal".to_owned(),
+                        "backend".to_owned(),
+                        "marker".to_owned(),
+                    ],
+                    serde_json::json!("x"),
+                ),
+                (
+                    vec![
+                        "model".to_owned(),
+                        "default".to_owned(),
+                        "marker".to_owned(),
+                    ],
+                    serde_json::json!("y"),
+                ),
+            ],
+            false,
+        )
+        .expect_err("invalid multi-set must refuse");
+        assert!(err.contains("terminal.backend.marker"), "{err}");
+        assert!(
+            err.contains("model.default.marker"),
+            "every invalid key named, not just the first: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&config_path).expect("config after"),
+            before,
+            "file byte-identical after refused multi-set (valid prefix not applied)"
+        );
+    }
+
+    #[test]
+    fn config_get_redacts_nested_credentials_recursively() {
+        // Parent-object reads must mask credential-shaped
+        // leaves at any depth (objects and arrays) unless
+        // --raw; pre-fix only a directly-read string leaf masked.
+        let home = tempfile::tempdir().expect("tempdir");
+        let root = home.path().to_path_buf();
+        std::fs::write(
+            root.join("config.yaml"),
+            "model:\n  default: gpt-test\n  api_key: sk-secret-1\nllm:\n  default: gpt-test\n  api_key: sk-secret-1\nproviders:\n  nested:\n    password: pw-secret\n    token: tok-secret\n    keep: visible\napi_keys:\n  - k1-secret\n  - k2-secret\n",
+        )
+        .expect("seed config");
+        // Bare `model` redirects to `model.default`, so the
+        // parent-object read goes through the `llm` section.
+        let model = config_get_value(&root, "llm", false).expect("get parent object");
+        let model_text = model.to_string();
+        assert!(
+            !model_text.contains("sk-secret-1"),
+            "nested api_key leaked: {model_text}"
+        );
+        assert!(model_text.contains(CONFIG_SECRET_MASK), "{model_text}");
+        assert!(
+            model_text.contains("gpt-test"),
+            "non-secret sibling intact: {model_text}"
+        );
+        let providers = config_get_value(&root, "providers", false).expect("get providers object");
+        let providers_text = providers.to_string();
+        assert!(!providers_text.contains("pw-secret"), "{providers_text}");
+        assert!(!providers_text.contains("tok-secret"), "{providers_text}");
+        assert!(providers_text.contains("visible"), "{providers_text}");
+        assert_eq!(
+            config_get_value(&root, "api_keys", false).expect("get api_keys array"),
+            serde_json::json!(["***", "***"]),
+            "array elements under a secret-shaped key mask recursively"
+        );
+        assert_eq!(
+            config_get_value(&root, "model.api_key", false).expect("direct leaf"),
+            serde_json::json!("***")
+        );
+        let raw = config_get_value(&root, "llm", true).expect("raw read");
+        assert!(
+            raw.to_string().contains("sk-secret-1"),
+            "--raw still prints the real value: {raw}"
+        );
     }
 
     #[test]

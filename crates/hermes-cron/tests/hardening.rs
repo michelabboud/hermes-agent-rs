@@ -303,9 +303,10 @@ fn conditional_release_preserves_operator_edit_made_during_claim() {
 #[test]
 fn recovery_fails_every_claimed_row_after_takeover() {
     // Owner A claims and vanishes; the lease expires and owner B
-    // takes over, leaving A's attempt row claimed beside B's.
-    // Recovery of B's expired claim must fail BOTH rows — the
-    // takeover fences A at settle time via the token mismatch.
+    // takes over. The takeover settles A's superseded row failed
+    // in the claim transaction (M1c); recovery of B's expired
+    // claim then fails the still-claimed row (B's). Neither row
+    // may strand in `claimed`.
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
     let job = store
@@ -327,13 +328,23 @@ fn recovery_fails_every_claimed_row_after_takeover() {
 
     let recovered = store.recover_expired_claims(&at(T0 + 500)).unwrap();
     assert_eq!(
-        recovered.len(),
-        2,
-        "both claimed rows recovered: {recovered:?}"
+        recovered,
+        vec![(job.id.clone(), second.attempt_id.clone())],
+        "recovery fails the still-claimed row: {recovered:?}"
     );
-    assert!(recovered.contains(&(job.id.clone(), first.attempt_id.clone())));
-    assert!(recovered.contains(&(job.id.clone(), second.attempt_id.clone())));
     let rows = store.list_attempts(&job.id).unwrap();
+    let first_row = rows
+        .iter()
+        .find(|r| r.id == first.attempt_id)
+        .expect("first attempt row");
+    assert_eq!(first_row.status, "failed");
+    assert!(
+        first_row
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("superseded")),
+        "takeover settled A: {first_row:?}"
+    );
     assert!(
         rows.iter().all(|r| r.status == "failed"),
         "no claimed row strands: {rows:?}"

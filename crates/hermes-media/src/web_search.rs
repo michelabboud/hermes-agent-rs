@@ -86,6 +86,24 @@ impl WebSearchClient {
         )
     }
 
+    /// Production client: default endpoints over a no-redirect live
+    /// transport. Brave sends its key in `x-subscription-token`, which
+    /// reqwest does not strip on cross-origin redirects — a redirect
+    /// from the configured endpoint must therefore surface as an
+    /// honest 3xx error, never be followed with the credential
+    /// attached to whatever host the redirect names.
+    ///
+    /// The registering layer (`turn_factory`, not owned by this fix)
+    /// should adopt this constructor for the production `web_search`
+    /// registration instead of sharing a default-policy transport.
+    #[cfg(feature = "live-http")]
+    pub fn production(brave_api_key: Option<String>) -> Result<Self> {
+        Self::new(
+            Arc::new(crate::transport::ReqwestTransport::no_redirect()),
+            brave_api_key,
+        )
+    }
+
     /// Client with injected endpoint bases (tests point these at a
     /// loopback fake server; production uses the defaults).
     pub fn with_endpoints(

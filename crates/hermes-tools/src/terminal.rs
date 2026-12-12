@@ -173,6 +173,17 @@ pub fn strip_ansi(text: &str) -> String {
 /// Resolve and confine the working directory. `Ok(cwd)` or an
 /// `error` payload value (exit 126 = refused to run, Python's
 /// `_refuse_missing_local_workdir` code).
+///
+/// Workdir resolution contract (M2): leading `~`/`~/` expands
+/// against `$HOME`; every other character — `$VAR` and glob
+/// metacharacters included — is literal; relative paths join
+/// the base and normalize lexically. The approval gates in
+/// `hermes-agent::policy` (`resolve_workdir_lexically`) apply
+/// the identical algorithm before judging the command, and
+/// this executor then canonicalizes + confines inside the
+/// base. The bodies are mirrored (crate direction forbids
+/// `hermes-tools` depending on `hermes-agent`) and pinned by
+/// matching unit tests on both sides.
 fn resolve_workdir(base_dir: &Path, args: &Value) -> Result<PathBuf, Value> {
     let base_canonical = base_dir
         .canonicalize()
@@ -377,6 +388,35 @@ fn shell_program() -> (String, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workdir_resolution_treats_dollar_and_glob_literally() {
+        // Regression (M2), executor side of the agreement
+        // contract: a real directory named `$weird` or `a*b`
+        // under the base must resolve to itself — the gate
+        // (`hermes-agent::policy::resolve_workdir_lexically`)
+        // judges these literally too; env/glob expansion on
+        // either side would judge/run different directories.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+        for name in ["$weird", "a*b", "$HOME"] {
+            let created = base.join(name);
+            std::fs::create_dir_all(&created).expect("literal-named dir");
+            let args = serde_json::json!({"workdir": name});
+            let resolved = resolve_workdir(base, &args)
+                .unwrap_or_else(|e| panic!("workdir {name:?} must resolve literally: {e}"));
+            assert_eq!(
+                resolved,
+                created.canonicalize().expect("canonical"),
+                "workdir {name:?} resolves to the literal directory"
+            );
+        }
+        // `..` normalization agrees with the gate's lexical form.
+        std::fs::create_dir_all(base.join("sub")).expect("sub");
+        let args = serde_json::json!({"workdir": "$weird/../sub"});
+        let resolved = resolve_workdir(base, &args).expect("normalized workdir resolves");
+        assert_eq!(resolved, base.join("sub").canonicalize().unwrap());
+    }
 
     #[test]
     fn strips_ansi_sequences() {

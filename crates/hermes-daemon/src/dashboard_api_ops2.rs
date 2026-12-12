@@ -8,8 +8,8 @@
 //!   Python gateway hot-reloads) + `<home>/webhook-deliveries.jsonl`
 //!   delivery log appended by the test-post endpoint;
 //! - gateway lifecycle: the own `gateway.pid` record via
-//!   [`crate::pid_lock`] plus a `/proc/<pid>/cmdline` identity check
-//!   before any signal is sent;
+//!   [`crate::pid_lock`] plus a settled identity-tuple check
+//!   (pidfd signaling where available) before any signal is sent;
 //! - delegation routing: the own `config.yaml` `delegation` section;
 //!   delegation records: the own `cron.db` via `hermes-cron`.
 //!
@@ -34,7 +34,8 @@ use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
 use crate::pid_lock::{
-    PID_FILENAME, PidRecord, SERVICE_ARGV1, read_pid_record, record_pid_is_live,
+    GatewayReady, PID_FILENAME, PidRecord, ProcIdentity, SERVICE_ARGV1, gateway_ready_poll_once,
+    read_pid_record, record_pid_is_live, signal_verified,
 };
 
 type ApiResult<T> = Result<T, Response>;
@@ -762,80 +763,114 @@ enum StopVerdict {
     NoRecord,
     /// A record exists but its pid is dead (or reused; start-time differs).
     Dead(u32),
-    /// Pid is alive but its cmdline does not prove `hermes-agent`.
+    /// Pid is alive but its identity does not prove `hermes-agent`.
     AliveUnverified(u32),
-    /// Pid is alive and verified as a hermes-agent process.
-    Verified(u32),
+    /// Pid is alive and verified as a hermes-agent process; the
+    /// settled identity tuple is the ONLY handle signaling may
+    /// use (never the bare numeric pid).
+    Verified(ProcIdentity),
 }
 
-/// Pure stop guard: record, liveness, plus cmdline evidence in, verdict
-/// out. `live` is caller-supplied (real `kill(pid, 0)` + start-time
-/// fingerprint in production, scripted in tests); `cmdline` is the
-/// `/proc/<pid>/cmdline` content (NUL-separated) when the pid is alive,
-/// else `None`. Never signals anything by itself.
-fn stop_guard(record: Option<&PidRecord>, live: bool, cmdline: Option<&str>) -> StopVerdict {
+/// Pure stop guard: record, liveness, plus identity evidence in,
+/// verdict out. `live` is caller-supplied (real `kill(pid, 0)` +
+/// start-time fingerprint in production, scripted in tests);
+/// `identity` is the settled-capture tuple when the pid is
+/// alive, else `None`. Never signals anything by itself.
+fn stop_guard(
+    record: Option<&PidRecord>,
+    live: bool,
+    identity: Option<&ProcIdentity>,
+) -> StopVerdict {
     let Some(record) = record else {
         return StopVerdict::NoRecord;
     };
     if !live {
         return StopVerdict::Dead(record.pid);
     }
-    match cmdline {
-        Some(cmdline) if cmdline_is_service_flat(cmdline, &SERVICE_ARGV1) => {
-            StopVerdict::Verified(record.pid)
+    match identity {
+        Some(identity) if identity.is_service(&SERVICE_ARGV1) => {
+            StopVerdict::Verified(identity.clone())
         }
         _ => StopVerdict::AliveUnverified(record.pid),
     }
-}
-
-/// Position-exact service test for a flattened cmdline (tokens[0]
-/// is the `hermes-agent` executable basename, tokens[1] is the
-/// service subcommand). A service word anywhere else in argv
-/// (prompt text, later flag values) never verifies a pid; all
-/// three serving subcommands verify, since they run the same
-/// daemon behind the one pid record.
-fn cmdline_is_service_flat(cmdline: &str, services: &[&str]) -> bool {
-    let mut tokens = cmdline.split_whitespace();
-    let arg0_ok = tokens.next().is_some_and(|arg0| {
-        Path::new(arg0)
-            .file_name()
-            .is_some_and(|name| name == "hermes-agent")
-    });
-    arg0_ok && tokens.next().is_some_and(|token| services.contains(&token))
 }
 
 /// Process effects for gateway control. Production uses
 /// [`LivePidControl`]; tests inject a fake that records terminations
 /// and scripts liveness, so no test ever signals a real process.
 trait PidControl: Send + Sync {
-    fn cmdline(&self, pid: u32) -> Option<String>;
     fn is_live(&self, pid: u32) -> bool;
     fn start_time(&self, _pid: u32) -> Option<u64> {
         None
     }
-    fn terminate(&self, pid: u32) -> bool;
-    /// SIGKILL escalation for a verified pid that ignored SIGTERM.
-    fn kill(&self, pid: u32) -> bool;
+    /// Settled identity tuple for `pid` (two agreeing captures
+    /// ~25 ms apart), or `None` when the tuple never settles.
+    /// Service-argv predicates stay with callers (gateway stop
+    /// requires a serving daemon; the updater cancel requires
+    /// the `update` argv; self-restart requires only a settled
+    /// tuple for this process). Production never derives
+    /// identity from a flattened cmdline string.
+    fn verified_identity(&self, pid: u32) -> Option<ProcIdentity>;
+    fn terminate(&self, identity: &ProcIdentity) -> bool;
+    /// SIGKILL escalation for a verified identity that ignored
+    /// SIGTERM.
+    fn kill(&self, identity: &ProcIdentity) -> bool;
+    /// One spawn-readiness poll (post-bind record + live settled
+    /// service identity + TCP probe when the listener is
+    /// known). Defaults to the shared real helper; fakes script
+    /// the verdict instead.
+    fn gateway_ready(
+        &self,
+        home: &Path,
+        spawned_pid: u32,
+        listener: Option<std::net::SocketAddr>,
+    ) -> GatewayReady {
+        gateway_ready_poll_once(home, spawned_pid, listener)
+    }
 }
 
-/// Real `/proc` + `kill` backed control.
+/// Real `/proc` + pidfd backed control.
 struct LivePidControl;
 
 impl PidControl for LivePidControl {
-    fn cmdline(&self, pid: u32) -> Option<String> {
-        read_cmdline(pid)
-    }
     fn is_live(&self, pid: u32) -> bool {
         crate::pid_lock::pid_is_live(pid)
     }
     fn start_time(&self, pid: u32) -> Option<u64> {
         crate::pid_lock::process_start_time(pid)
     }
-    fn terminate(&self, pid: u32) -> bool {
-        send_sigterm(pid)
+    fn verified_identity(&self, pid: u32) -> Option<ProcIdentity> {
+        ProcIdentity::capture_settled(pid)
     }
-    fn kill(&self, pid: u32) -> bool {
-        send_sigkill(pid)
+    fn terminate(&self, identity: &ProcIdentity) -> bool {
+        signal_verified(identity, signal_sigterm()).is_some()
+    }
+    fn kill(&self, identity: &ProcIdentity) -> bool {
+        signal_verified(identity, signal_sigkill()).is_some()
+    }
+}
+
+/// SIGTERM signal number for [`signal_verified`].
+fn signal_sigterm() -> i32 {
+    #[cfg(unix)]
+    {
+        libc::SIGTERM
+    }
+    #[cfg(not(unix))]
+    {
+        15
+    }
+}
+
+/// SIGKILL signal number for [`signal_verified`].
+fn signal_sigkill() -> i32 {
+    #[cfg(unix)]
+    {
+        libc::SIGKILL
+    }
+    #[cfg(not(unix))]
+    {
+        9
     }
 }
 
@@ -909,33 +944,36 @@ enum TermOutcome {
 /// no replacement: escalation guarantees the exit the wait depends on.
 async fn terminate_and_wait(
     home: &Path,
-    pid: u32,
+    identity: &ProcIdentity,
     control: &dyn PidControl,
     timeout: std::time::Duration,
     poll: std::time::Duration,
 ) -> TermOutcome {
+    let pid = identity.pid;
     // Re-verify immediately before SIGTERM (the caller's verdict
     // may be stale by the time this runs): only a currently
     // verified recorded pid is signalled. A pid that already
     // exited on its own counts as exited; a live-but-unverified
     // pid (recycled) refuses the signal.
-    if !matches!(current_stop_verdict(home, control), StopVerdict::Verified(p) if p == pid) {
+    if !matches!(current_stop_verdict(home, control), StopVerdict::Verified(ref current) if current == identity)
+    {
         return if control.is_live(pid) {
             TermOutcome::SignalFailed
         } else {
             TermOutcome::Exited { escalated: false }
         };
     }
-    if !control.terminate(pid) {
+    if !control.terminate(identity) {
         return TermOutcome::SignalFailed;
     }
     if wait_for_pid_exit(pid, control, timeout, poll).await {
         return TermOutcome::Exited { escalated: false };
     }
-    if !matches!(current_stop_verdict(home, control), StopVerdict::Verified(p) if p == pid) {
+    if !matches!(current_stop_verdict(home, control), StopVerdict::Verified(ref current) if current == identity)
+    {
         return TermOutcome::StillAlive;
     }
-    if !control.kill(pid) {
+    if !control.kill(identity) {
         return TermOutcome::StillAlive;
     }
     if wait_for_pid_exit(pid, control, timeout, poll).await {
@@ -945,24 +983,36 @@ async fn terminate_and_wait(
     }
 }
 
-/// Read `/proc/<pid>/cmdline` (NULs flattened to spaces); `None` when the
-/// process is gone or unreadable.
-fn read_cmdline(pid: u32) -> Option<String> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    Some(text.replace('\0', " "))
+/// Concrete gateway listener for the readiness TCP probe,
+/// resolved from this process's environment exactly as the
+/// spawned child resolves it (CLI `concrete_gateway_bind`
+/// parity): `None` when the bind is ephemeral (port 0).
+fn concrete_gateway_listener() -> Option<std::net::SocketAddr> {
+    crate::config::BindConfig::from_env()
+        .ok()
+        .map(|binds| binds.gateway)
+        .filter(|addr| addr.port() != 0)
 }
 
 /// Current stop verdict for `home` from disk evidence under `control`.
 fn current_stop_verdict(home: &Path, control: &dyn PidControl) -> StopVerdict {
     let record = read_pid_record(&home.join(PID_FILENAME));
     let live = record.as_ref().is_some_and(|r| record_live(r, control));
-    let cmdline = if live {
-        record.as_ref().and_then(|r| control.cmdline(r.pid))
+    let identity = if live {
+        record.as_ref().and_then(|r| {
+            // Record start-time guard rides along: a settled
+            // tuple whose fingerprint disagrees with the record
+            // is a recycled pid, never a verified daemon.
+            let settled = control.verified_identity(r.pid)?;
+            match (r.start_time, settled.start_time) {
+                (Some(recorded), Some(current)) if recorded != current => None,
+                _ => Some(settled),
+            }
+        })
     } else {
         None
     };
-    stop_guard(record.as_ref(), live, cmdline.as_deref())
+    stop_guard(record.as_ref(), live, identity.as_ref())
 }
 
 fn action_conflict(name: &str, pid: Option<u32>, error: &str, detail: String) -> Response {
@@ -1207,7 +1257,7 @@ async fn spawn_and_wait_ready(
         status: StatusCode::INTERNAL_SERVER_ERROR,
         value: json!({ "detail": detail.clone(), "error": "api_error", "ok": false, "pid": null, "name": name, "message": detail }),
     })?;
-    let pid_path = home.join(PID_FILENAME);
+    let listener = concrete_gateway_listener();
     let started = std::time::Instant::now();
     loop {
         if !control.is_live(pid) {
@@ -1225,29 +1275,25 @@ async fn spawn_and_wait_ready(
                 ),
             });
         }
-        if let Some(record) = read_pid_record(&pid_path)
-            && record_live(&record, control)
-            && control
-                .cmdline(record.pid)
-                .is_some_and(|cmdline| cmdline_is_service_flat(&cmdline, &SERVICE_ARGV1))
-        {
-            if record.pid == pid {
-                return Ok(pid);
-            }
-            let tail =
-                last_log_line(&plan.log_path).unwrap_or_else(|| "no output captured".to_owned());
-            return Err(ActionError {
-                status: StatusCode::CONFLICT,
-                value: conflict_value(
-                    name,
-                    Some(record.pid),
-                    "already_running",
-                    format!(
-                        "gateway already running (pid {}) for this home; spawned pid {pid} did not publish first and was not claimed: {tail}",
-                        record.pid
+        match control.gateway_ready(home, pid, listener) {
+            GatewayReady::Ready(ready_pid) => return Ok(ready_pid),
+            GatewayReady::Winner(winner_pid) => {
+                let tail = last_log_line(&plan.log_path)
+                    .unwrap_or_else(|| "no output captured".to_owned());
+                return Err(ActionError {
+                    status: StatusCode::CONFLICT,
+                    value: conflict_value(
+                        name,
+                        Some(winner_pid),
+                        "already_running",
+                        format!(
+                            "gateway already running (pid {}) for this home; spawned pid {pid} did not publish first and was not claimed: {tail}",
+                            winner_pid
+                        ),
                     ),
-                ),
-            });
+                });
+            }
+            GatewayReady::NotReady => {}
         }
         if started.elapsed() >= budget {
             let tail =
@@ -1307,8 +1353,9 @@ async fn do_stop_gateway(
     poll: std::time::Duration,
 ) -> CoreResult<Value> {
     match current_stop_verdict(home, control) {
-        StopVerdict::Verified(pid) => {
-            match terminate_and_wait(home, pid, control, timeout, poll).await {
+        StopVerdict::Verified(identity) => {
+            let pid = identity.pid;
+            match terminate_and_wait(home, &identity, control, timeout, poll).await {
                 TermOutcome::Exited { escalated } => Ok(json!({
                     "ok": true, "pid": pid, "name": "gateway-stop",
                     "stopped": true, "drained": !escalated, "escalated": escalated,
@@ -1379,9 +1426,10 @@ async fn do_restart_gateway(
     let mut previous_pid: Option<u32> = None;
     let mut escalated = false;
     match current_stop_verdict(home, control) {
-        StopVerdict::Verified(pid) => {
+        StopVerdict::Verified(identity) => {
+            let pid = identity.pid;
             previous_pid = Some(pid);
-            match terminate_and_wait(home, pid, control, timeout, poll).await {
+            match terminate_and_wait(home, &identity, control, timeout, poll).await {
                 TermOutcome::Exited { escalated: esc } => {
                     escalated = esc;
                 }
@@ -1436,33 +1484,6 @@ async fn do_restart_gateway(
 
 fn current_exe_or_500() -> Result<PathBuf, Response> {
     std::env::current_exe().map_err(|e| server_err(format!("current exe: {e}")))
-}
-
-/// Send SIGTERM to `pid` (Unix). Caller must hold a `Verified` verdict.
-#[cfg(unix)]
-fn send_sigterm(pid: u32) -> bool {
-    // SAFETY: pid comes from the verified gateway.pid record; signal 15
-    // is SIGTERM. The return value only reports delivery.
-    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
-}
-
-/// Send SIGKILL to `pid` (Unix). Caller must hold a `Verified` verdict
-/// re-checked immediately before escalation.
-#[cfg(unix)]
-fn send_sigkill(pid: u32) -> bool {
-    // SAFETY: pid comes from the verified gateway.pid record, re-verified
-    // before escalation; signal 9 is SIGKILL.
-    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) == 0 }
-}
-
-#[cfg(not(unix))]
-fn send_sigterm(_pid: u32) -> bool {
-    false
-}
-
-#[cfg(not(unix))]
-fn send_sigkill(_pid: u32) -> bool {
-    false
 }
 
 pub async fn get_gateway_status(
@@ -1907,19 +1928,18 @@ fn cancel_update_core(home: &Path, control: &dyn PidControl) -> CoreResult<Value
             "hermes-update already replaced the binary; it cannot be cancelled".to_owned(),
         ));
     }
-    let verified = control.cmdline(pid).is_some_and(|cmdline| {
-        cmdline.contains("hermes-agent")
-            && cmdline.split_whitespace().any(|token| token == "update")
-    });
-    if !verified {
+    let identity = control
+        .verified_identity(pid)
+        .filter(|identity| identity.is_service(&["update"]));
+    let Some(identity) = identity else {
         return Err(conflict(
             "update_pid_unverified",
             format!(
                 "update lock holder pid {pid} is not verified as a hermes-agent update process; refusing to signal it"
             ),
         ));
-    }
-    if !control.terminate(pid) {
+    };
+    if !control.terminate(&identity) {
         let detail = format!("failed to signal hermes-update pid {pid}");
         return Err(ActionError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -2198,8 +2218,8 @@ fn new_daemon_ready(home: &Path, control: &dyn PidControl, target_pid: u32) -> b
     record.pid != target_pid
         && record_live(&record, control)
         && control
-            .cmdline(record.pid)
-            .is_some_and(|cmdline| cmdline_is_service_flat(&cmdline, &SERVICE_ARGV1))
+            .verified_identity(record.pid)
+            .is_some_and(|identity| identity.is_service(&SERVICE_ARGV1))
 }
 
 /// Status value for one named action: Python shape
@@ -2565,7 +2585,11 @@ async fn dispatch_action_with(
                             exit_code: None,
                         },
                     );
-                    if !control.terminate(self_pid) {
+                    let self_identity = control.verified_identity(self_pid);
+                    if !self_identity
+                        .as_ref()
+                        .is_some_and(|identity| control.terminate(identity))
+                    {
                         return finish_dispatch(
                             home,
                             name,
@@ -3613,14 +3637,23 @@ mod tests {
             hermes_home: String::new(),
             argv: Vec::new(),
         };
+        let identity = |pid: u32, argv: &[&str]| ProcIdentity {
+            pid,
+            exe: PathBuf::from(argv[0]),
+            argv1: argv[1].to_owned(),
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            start_time: None,
+        };
         assert_eq!(stop_guard(None, false, None), StopVerdict::NoRecord);
         let fake = 31337;
+        let service = identity(fake, &["/usr/bin/hermes-agent", "gateway"]);
         assert_eq!(
-            stop_guard(Some(&record(fake)), false, Some("hermes-agent gateway")),
+            stop_guard(Some(&record(fake)), false, Some(&service)),
             StopVerdict::Dead(fake)
         );
+        let chatty = identity(fake, &["cargo", "test"]);
         assert_eq!(
-            stop_guard(Some(&record(fake)), true, Some("cargo test")),
+            stop_guard(Some(&record(fake)), true, Some(&chatty)),
             StopVerdict::AliveUnverified(fake)
         );
         assert_eq!(
@@ -3628,12 +3661,8 @@ mod tests {
             StopVerdict::AliveUnverified(fake)
         );
         assert_eq!(
-            stop_guard(
-                Some(&record(fake)),
-                true,
-                Some("/usr/bin/hermes-agent gateway")
-            ),
-            StopVerdict::Verified(fake)
+            stop_guard(Some(&record(fake)), true, Some(&service)),
+            StopVerdict::Verified(service)
         );
     }
 
@@ -4119,25 +4148,66 @@ mod tests {
     }
 
     impl PidControl for FakeControl {
-        fn cmdline(&self, _pid: u32) -> Option<String> {
-            self.cmdline.clone()
-        }
         fn is_live(&self, pid: u32) -> bool {
             self.live.lock().expect("live lock").contains(&pid)
         }
-        fn terminate(&self, pid: u32) -> bool {
+        fn verified_identity(&self, pid: u32) -> Option<ProcIdentity> {
+            // Scripted identity from the fake's flattened
+            // cmdline tokens (production derives the tuple from
+            // settled /proc captures, never from a string).
+            let cmdline = self.cmdline.as_ref()?;
+            let argv: Vec<String> = cmdline.split_whitespace().map(ToOwned::to_owned).collect();
+            if argv.len() < 2 {
+                return None;
+            }
+            Some(ProcIdentity {
+                pid,
+                exe: PathBuf::from(&argv[0]),
+                argv1: argv[1].clone(),
+                argv,
+                start_time: None,
+            })
+        }
+        fn terminate(&self, identity: &ProcIdentity) -> bool {
+            let pid = identity.pid;
             self.terminated.lock().expect("terminated lock").push(pid);
             if self.die_after_terminate {
                 self.set_live(pid, false);
             }
             true
         }
-        fn kill(&self, pid: u32) -> bool {
+        fn kill(&self, identity: &ProcIdentity) -> bool {
+            let pid = identity.pid;
             self.killed.lock().expect("killed lock").push(pid);
             if self.die_after_kill {
                 self.set_live(pid, false);
             }
             true
+        }
+        fn gateway_ready(
+            &self,
+            home: &Path,
+            spawned_pid: u32,
+            _listener: Option<std::net::SocketAddr>,
+        ) -> GatewayReady {
+            // Scripted verdict from the published record + fake
+            // liveness/identity (the TCP probe is a production
+            // concern; fakes omit it).
+            let Some(record) = read_pid_record(&home.join(PID_FILENAME)) else {
+                return GatewayReady::NotReady;
+            };
+            let verified = record_live(&record, self)
+                && self
+                    .verified_identity(record.pid)
+                    .is_some_and(|identity| identity.is_service(&SERVICE_ARGV1));
+            if !verified {
+                return GatewayReady::NotReady;
+            }
+            if record.pid == spawned_pid {
+                GatewayReady::Ready(spawned_pid)
+            } else {
+                GatewayReady::Winner(record.pid)
+            }
         }
     }
 

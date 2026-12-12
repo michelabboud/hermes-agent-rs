@@ -340,6 +340,13 @@ fn load_or_create_dashboard_token(home: &std::path::Path) -> String {
     if let Ok(existing) = std::fs::read_to_string(&path) {
         let existing = existing.trim();
         if !existing.is_empty() && !existing.chars().any(char::is_whitespace) {
+            // Tighten a pre-existing looser file too (best
+            // effort; failing to chmod never blocks the load).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
             return existing.to_owned();
         }
     }
@@ -377,11 +384,14 @@ fn persist_dashboard_token(path: &std::path::Path, token: &str) {
 /// Constant-time string equality (no early exit on byte mismatch).
 pub(crate) fn token_eq(expected: &str, candidate: &str) -> bool {
     let (a, b) = (expected.as_bytes(), candidate.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    // Full-length fold: narrowing the length XOR to one byte
+    // would let length differences that are multiples of 256
+    // cancel out of the comparison.
+    let mut diff: usize = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
+        diff |= usize::from(x ^ y);
     }
     diff == 0
 }

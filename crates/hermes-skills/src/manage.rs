@@ -1040,6 +1040,79 @@ fn validate_create_containment(ctx: &ManageContext, op: &ManageOp) -> Result<Pat
     Ok(skill_dir)
 }
 
+/// Preflight occupancy check for a batch `create`: the planned
+/// target dir must not already exist as anything but an empty
+/// directory. A nonempty (or non-directory, or symlinked, or
+/// unreadable) target without a discoverable skill entry is a
+/// validation error here — before any snapshot is taken — so
+/// rollback is never handed a recorded path to a pre-existing
+/// directory the batch does not own. Mirrors the refusal the
+/// single-create path applies at write time.
+fn validate_create_target_unoccupied(op_name: &str, target: &Path) -> Result<(), String> {
+    let occupied = || {
+        format!(
+            "Cannot create skill '{op_name}': {} already exists (not an empty directory, \
+             or unreadable). Choose another name, or move/remove that path and retry.",
+            target.display()
+        )
+    };
+    match std::fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot check create target {} for skill '{op_name}': {e}",
+            target.display()
+        )),
+        Ok(meta) if meta.file_type().is_symlink() => Err(occupied()),
+        Ok(meta) if meta.is_dir() => match std::fs::read_dir(target) {
+            Ok(mut rd) => {
+                if rd.next().is_none() {
+                    Ok(())
+                } else {
+                    Err(occupied())
+                }
+            }
+            Err(_) => Err(occupied()),
+        },
+        Ok(_) => Err(occupied()),
+    }
+}
+
+/// Final canonical containment check before a create writes:
+/// both the create root and the skill dir must canonicalize,
+/// and the skill dir must stay inside the root. A
+/// canonicalization failure on either side is a refusal —
+/// never a fall-through to the write attempt.
+fn validate_final_create_containment(
+    ctx: &ManageContext,
+    op_name: &str,
+    skill_dir: &Path,
+) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(&ctx.create_root).map_err(|e| {
+        format!(
+            "refusing to create skill '{op_name}': the skills create root {} cannot be \
+             resolved ({e}); nothing was written",
+            ctx.create_root.display()
+        )
+    })?;
+    let canonical_skill = std::fs::canonicalize(skill_dir).map_err(|e| {
+        format!(
+            "refusing to create skill '{op_name}': {} cannot be resolved ({e}); nothing \
+             was written",
+            skill_dir.display()
+        )
+    })?;
+    if !canonical_skill.starts_with(&canonical_root) {
+        return Err(format!(
+            "refusing to create skill '{op_name}': {} resolves to {}, outside the skills \
+             create root {}; nothing was written",
+            skill_dir.display(),
+            canonical_skill.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(())
+}
+
 fn create_skill(ctx: &ManageContext, scanner: Option<&dyn SecretScanner>, op: &ManageOp) -> Value {
     let content = op.content.as_deref().unwrap_or("");
     if let Some(err) = validate_name(&op.name)
@@ -1105,20 +1178,10 @@ fn create_skill(ctx: &ManageContext, scanner: Option<&dyn SecretScanner>, op: &M
     }
     // Final canonical check on the skill dir itself before the
     // write: a parent swapped to an outside target after the
-    // re-validation above must not receive the file.
-    if let (Ok(canonical_root), Ok(canonical_skill)) = (
-        std::fs::canonicalize(&ctx.create_root),
-        std::fs::canonicalize(&skill_dir),
-    ) && !canonical_skill.starts_with(&canonical_root)
-    {
-        let mut msg = format!(
-            "refusing to create skill '{}': {} resolves to {}, outside the skills create \
-             root {}; nothing was written",
-            op.name,
-            skill_dir.display(),
-            canonical_skill.display(),
-            canonical_root.display()
-        );
+    // re-validation above must not receive the file, and a
+    // canonicalization failure on either side refuses rather
+    // than falling through to the write.
+    if let Err(mut msg) = validate_final_create_containment(ctx, &op.name, &skill_dir) {
         if created_dir && let Err(cleanup) = std::fs::remove_dir(&skill_dir) {
             msg.push_str(&format!(
                 "; cleanup of the created directory {} also failed: {cleanup}",
@@ -1614,6 +1677,14 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 /// operates on these recorded paths only — never on a fresh
 /// discovery lookup, which skips symlinked/pruned skills and
 /// could report "rolled back" while a created file remains.
+///
+/// Rollback is journaled: a recorded path alone does not make it
+/// the batch's to remove or restore. `applied` is set only when
+/// an op for this skill actually succeeded during apply, and
+/// rollback touches `pre_dir` only then. A skill whose op was
+/// never reached, or whose create was refused at apply, is left
+/// exactly as it was — its recorded path may be a pre-existing
+/// directory this batch never owned.
 struct Snapshot {
     pre_dir: Option<PathBuf>,
     snap_dir: Option<PathBuf>,
@@ -1627,6 +1698,16 @@ struct Snapshot {
     /// before apply, shallow-first; removed (deepest first) on
     /// rollback when empty.
     created_parent_dirs: Vec<PathBuf>,
+    /// Journal: an op for this skill succeeded in this batch.
+    /// Only then may rollback remove `pre_dir` (no-snapshot case)
+    /// or restore it from `snap_dir`.
+    applied: bool,
+    /// Journal: an op for this skill reached apply, success or
+    /// failure. Gates `created_parent_dirs` cleanup only: a
+    /// failed create may have brought empty parent dirs into
+    /// existence (removed with `remove_dir`, empty only), but a
+    /// skill-dir removal/restore still requires `applied`.
+    attempted: bool,
 }
 
 /// Walk `root` recording mode bits for real directories only
@@ -1682,12 +1763,15 @@ fn remove_recorded_path(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Roll back every touched skill from its recorded snapshot
-/// identity. Returns `(note, failed, remaining_paths)`: the note
-/// claims "all touched skills rolled back" only when every
-/// recorded path was actually restored/removed; any failure is
-/// collected per skill with the paths that may remain unrestored,
-/// and the caller keeps the snapshots for manual recovery.
+/// Roll back every journaled (applied) skill from its recorded
+/// snapshot identity; snapshots the batch never applied an op
+/// to are left untouched and are not failures. Returns
+/// `(note, failed, remaining_paths)`: the note claims "all
+/// touched skills rolled back" only when every applied recorded
+/// path was actually restored/removed, and says plainly when
+/// there was nothing to roll back; any failure is collected per
+/// skill with the paths that may remain unrestored, and the
+/// caller keeps the snapshots for manual recovery.
 fn rollback_batch(
     snapshots: &BTreeMap<String, Snapshot>,
     snap_root: &Path,
@@ -1699,8 +1783,20 @@ fn rollback_batch(
     // share one new category dir, and removing it after the first
     // skill would falsely report a partial rollback.
     let mut created_parent_dirs: Vec<PathBuf> = Vec::new();
+    let mut any_applied = false;
     for (name, snapshot) in snapshots {
-        created_parent_dirs.extend(snapshot.created_parent_dirs.iter().cloned());
+        if snapshot.attempted {
+            created_parent_dirs.extend(snapshot.created_parent_dirs.iter().cloned());
+        }
+        if !snapshot.applied {
+            // Journaled rollback: this batch never created or
+            // changed this skill (its op was never reached, or
+            // its apply was refused), so its recorded path is
+            // not ours to remove or restore — leave it exactly
+            // as it was, even if it is a pre-existing directory.
+            continue;
+        }
+        any_applied = true;
         let mut errors: Vec<String> = Vec::new();
         let mut own_remaining: Vec<String> = Vec::new();
         let mut fail = |error: String, path: &Path| {
@@ -1788,8 +1884,10 @@ fn rollback_batch(
         remaining.extend(parent_remaining);
     }
     (
-        if notes.is_empty() {
+        if notes.is_empty() && any_applied {
             "all touched skills rolled back".to_owned()
+        } else if notes.is_empty() {
+            "no applied batch effects to roll back; untouched paths left unchanged".to_owned()
         } else {
             notes.join("; ")
         },
@@ -1938,12 +2036,17 @@ fn validate_batch_op(
             // Same category containment as the single-create path,
             // enforced during preflight so an escaping create
             // aborts the batch before any snapshot or effect.
-            validate_create_containment(ctx, op)?;
+            let target_dir = validate_create_containment(ctx, op)?;
+            // Occupancy: an existing target that is not an empty
+            // dir (a nonempty nondiscoverable dir, a file, a link)
+            // aborts preflight before any snapshot records its
+            // path for rollback.
+            validate_create_target_unoccupied(&op.name, &target_dir)?;
             overlay.insert(
                 (op.name.clone(), "SKILL.md".to_owned()),
                 Some(content.to_owned()),
             );
-            create_dirs.insert(op.name.clone(), resolve_create_dir(ctx, op));
+            create_dirs.insert(op.name.clone(), target_dir);
             Ok(())
         }
         "edit" => validate_full_rewrite(scanner, op, entry, create_dirs, overlay),
@@ -2301,6 +2404,11 @@ pub fn apply_manage_batch(
                 dir_pre_existed_empty: pre_existed_empty,
                 dir_modes,
                 created_parent_dirs,
+                // Journal starts empty: apply sets these as ops
+                // are attempted/succeed, so rollback only ever
+                // touches paths this batch actually changed.
+                applied: false,
+                attempted: false,
             },
         );
     }
@@ -2313,6 +2421,13 @@ pub fn apply_manage_batch(
         // every op succeeds (below), so a batch that fails here
         // and rolls back leaves no usage-ledger or audit trace of
         // the reverted ops.
+        // Journal the attempt before applying: rollback may
+        // clean up empty parent dirs this attempt created, but
+        // may remove/restore the skill dir only once an op for
+        // it has succeeded (`applied`, set below).
+        if let Some(snapshot) = snapshots.get_mut(&names[i]) {
+            snapshot.attempted = true;
+        }
         let payload = apply_manage_op_inner(ctx, scanner, &resolved, false);
         if payload.get("success").and_then(Value::as_bool) != Some(true) {
             let (note, rollback_failed, remaining_paths) =
@@ -2331,8 +2446,11 @@ pub fn apply_manage_batch(
                 "failed_index": i,
                 "completed_before_failure": i,
                 // Honest rollback accounting: a partial rollback
-                // never reads as a complete one.
-                "rolled_back": !rollback_failed,
+                // never reads as a complete one, and a batch that
+                // applied nothing rolled back nothing — untouched
+                // paths are never claimed as rolled back.
+                "rolled_back": !rollback_failed
+                    && snapshots.values().any(|snapshot| snapshot.applied),
                 "rollback_remaining_paths": remaining_paths,
             });
             if let (Some(map), Some(extra)) = (failure.as_object_mut(), payload.as_object()) {
@@ -2351,6 +2469,11 @@ pub fn apply_manage_batch(
                 std::mem::forget(snap_root);
             }
             return failure;
+        }
+        // The op succeeded: journal it as an applied effect so
+        // a later op's failure may roll this skill back.
+        if let Some(snapshot) = snapshots.get_mut(&names[i]) {
+            snapshot.applied = true;
         }
         payloads.push(payload);
         results.push(json!({
@@ -2712,6 +2835,11 @@ mod tests {
                 dir_pre_existed_empty: false,
                 dir_modes: Vec::new(),
                 created_parent_dirs: Vec::new(),
+                // This snapshot simulates a skill the batch itself
+                // created (applied), so rollback must attempt the
+                // removal and report the failure honestly.
+                applied: true,
+                attempted: true,
             },
         );
         let (note, failed, remaining) = rollback_batch(&snapshots, dir.path());
@@ -2731,5 +2859,243 @@ mod tests {
             pre_dir.exists(),
             "unremovable tree remains for the operator"
         );
+    }
+
+    #[test]
+    fn batch_create_into_occupied_nondiscoverable_dir_changes_nothing_and_leaves_it_intact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let create_root = home.join("skills");
+        let blocked = create_root.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("blocked dir");
+        std::fs::write(blocked.join("keep.txt"), "keep me").expect("keep file");
+        let ctx = ManageContext::new(vec![create_root.clone()], &home);
+        assert!(
+            find_skill(&ctx, "blocked").is_none(),
+            "precondition: occupied dir has no discoverable skill"
+        );
+        let ops = vec![ManageOp {
+            action: "create".to_owned(),
+            name: "blocked".to_owned(),
+            content: Some(test_skill_md("blocked", "blocked body")),
+            ..ManageOp::default()
+        }];
+        let payload = apply_manage_batch(&ctx, None, &ops, None);
+        assert_eq!(payload["success"], false, "{payload}");
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("keep.txt")).expect("keep file survives"),
+            "keep me",
+            "rollback must never delete a pre-existing dir the batch did not create: {payload}"
+        );
+        assert!(
+            payload.get("rolled_back") != Some(&Value::Bool(true)),
+            "refused create with no effect must not claim rolled_back:true: {payload}"
+        );
+    }
+
+    #[test]
+    fn mixed_batch_with_occupied_create_target_leaves_preexisting_dir_intact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let create_root = home.join("skills");
+        let blocked = create_root.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("blocked dir");
+        std::fs::write(blocked.join("keep.txt"), "keep me").expect("keep file");
+        let ctx = ManageContext::new(vec![create_root.clone()], &home);
+        let ops = vec![
+            ManageOp {
+                action: "create".to_owned(),
+                name: "good".to_owned(),
+                content: Some(test_skill_md("good", "good body")),
+                ..ManageOp::default()
+            },
+            ManageOp {
+                action: "create".to_owned(),
+                name: "blocked".to_owned(),
+                content: Some(test_skill_md("blocked", "blocked body")),
+                ..ManageOp::default()
+            },
+        ];
+        let payload = apply_manage_batch(&ctx, None, &ops, None);
+        assert_eq!(payload["success"], false, "{payload}");
+        assert_eq!(payload["failed_index"], 1, "{payload}");
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("keep.txt")).expect("keep file survives"),
+            "keep me",
+            "mixed-batch rollback must leave the pre-existing target intact: {payload}"
+        );
+        assert!(
+            payload.get("rolled_back") != Some(&Value::Bool(true)),
+            "validation refusal applied nothing, so no rolled_back:true: {payload}"
+        );
+        assert!(
+            !create_root.join("good").exists(),
+            "preflight refusal happens before any effect, so 'good' was never created: {payload}"
+        );
+    }
+
+    #[test]
+    fn rollback_only_touches_journaled_applied_effects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A pre-existing dir the batch never applied an op to
+        // (e.g. its create was refused at apply, or a later op
+        // was never reached): rollback must not remove it.
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir_all(&blocked).expect("blocked dir");
+        std::fs::write(blocked.join("keep.txt"), "keep me").expect("keep file");
+        // A pre-existing skill whose op was attempted but failed:
+        // also not applied, so no snapshot restore may overwrite it.
+        let existing = dir.path().join("existing");
+        std::fs::create_dir_all(&existing).expect("existing dir");
+        std::fs::write(existing.join("SKILL.md"), "current body").expect("existing skill");
+        let snap = dir.path().join("snap-existing");
+        std::fs::create_dir_all(&snap).expect("snap dir");
+        std::fs::write(snap.join("SKILL.md"), "snap body").expect("snap skill");
+        // A skill this batch created (applied): rollback removes it.
+        let created = dir.path().join("created");
+        std::fs::create_dir_all(&created).expect("created dir");
+        std::fs::write(created.join("SKILL.md"), "created body").expect("created skill");
+        let mut snapshots: BTreeMap<String, Snapshot> = BTreeMap::new();
+        snapshots.insert(
+            "blocked".to_owned(),
+            Snapshot {
+                pre_dir: Some(blocked.clone()),
+                snap_dir: None,
+                dir_pre_existed_empty: false,
+                dir_modes: Vec::new(),
+                created_parent_dirs: Vec::new(),
+                applied: false,
+                attempted: false,
+            },
+        );
+        snapshots.insert(
+            "existing".to_owned(),
+            Snapshot {
+                pre_dir: Some(existing.clone()),
+                snap_dir: Some(snap),
+                dir_pre_existed_empty: false,
+                dir_modes: Vec::new(),
+                created_parent_dirs: Vec::new(),
+                applied: false,
+                attempted: true,
+            },
+        );
+        snapshots.insert(
+            "created".to_owned(),
+            Snapshot {
+                pre_dir: Some(created.clone()),
+                snap_dir: None,
+                dir_pre_existed_empty: false,
+                dir_modes: Vec::new(),
+                created_parent_dirs: Vec::new(),
+                applied: true,
+                attempted: true,
+            },
+        );
+        let (_note, failed, remaining) = rollback_batch(&snapshots, dir.path());
+        assert!(!failed, "untouched snapshots are not rollback failures");
+        assert!(
+            remaining.is_empty(),
+            "nothing remains unrestored: {remaining:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("keep.txt")).expect("keep file survives"),
+            "keep me",
+            "never-applied recorded path must not be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(existing.join("SKILL.md")).expect("existing survives"),
+            "current body",
+            "never-applied skill must not be snapshot-restored"
+        );
+        assert!(!created.exists(), "applied creation is rolled back");
+    }
+
+    #[test]
+    fn batch_rollback_removes_only_parent_dirs_the_batch_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let create_root = home.join("skills");
+        std::fs::create_dir_all(&create_root).expect("create root");
+        // Pre-existing empty category: not batch-created, must survive.
+        std::fs::create_dir_all(create_root.join("emptycat")).expect("emptycat");
+        // Existing skill `other` with a regular FILE where a
+        // support dir will be requested (apply-time failure).
+        let other_dir = create_root.join("other");
+        std::fs::create_dir_all(&other_dir).expect("other dir");
+        std::fs::write(
+            other_dir.join("SKILL.md"),
+            test_skill_md("other", "other body"),
+        )
+        .expect("other skill");
+        std::fs::write(other_dir.join("references"), "not a dir").expect("references file");
+        let ctx = ManageContext::new(vec![create_root.clone()], &home);
+        let ops = vec![
+            ManageOp {
+                action: "create".to_owned(),
+                name: "kid".to_owned(),
+                content: Some(test_skill_md("kid", "kid body")),
+                category: Some("newcat".to_owned()),
+                ..ManageOp::default()
+            },
+            ManageOp {
+                action: "create".to_owned(),
+                name: "kid2".to_owned(),
+                content: Some(test_skill_md("kid2", "kid2 body")),
+                category: Some("emptycat".to_owned()),
+                ..ManageOp::default()
+            },
+            ManageOp {
+                action: "write_file".to_owned(),
+                name: "other".to_owned(),
+                file_path: Some("references/api.md".to_owned()),
+                file_content: Some("api notes".to_owned()),
+                ..ManageOp::default()
+            },
+        ];
+        let payload = apply_manage_batch(&ctx, None, &ops, None);
+        assert_eq!(payload["success"], false, "{payload}");
+        assert_eq!(payload["rolled_back"], true, "{payload}");
+        assert!(
+            !create_root.join("newcat").exists(),
+            "batch-created empty parent dir is cleaned up: {payload}"
+        );
+        assert!(
+            create_root.join("emptycat").is_dir(),
+            "pre-existing parent dir must survive rollback: {payload}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other_dir.join("references")).expect("references file"),
+            "not a dir",
+            "failed op's skill is left intact: {payload}"
+        );
+    }
+
+    #[test]
+    fn final_create_containment_refuses_unresolvable_and_outside_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let create_root = home.join("skills");
+        std::fs::create_dir_all(&create_root).expect("create root");
+        let ctx = ManageContext::new(vec![create_root.clone()], &home);
+        // Canonicalization failure must refuse, not fall through.
+        let missing = create_root.join("ghost");
+        let err = validate_final_create_containment(&ctx, "ghost", &missing)
+            .expect_err("unresolvable skill dir refused");
+        assert!(err.contains("cannot be resolved"), "{err}");
+        assert!(err.contains("nothing was written"), "{err}");
+        // A real dir inside the root passes.
+        let real = create_root.join("real");
+        std::fs::create_dir_all(&real).expect("real dir");
+        assert!(
+            validate_final_create_containment(&ctx, "real", &real).is_ok(),
+            "contained dir passes"
+        );
+        // A real dir outside the root is refused.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let err = validate_final_create_containment(&ctx, "outside", &outside)
+            .expect_err("outside dir refused");
+        assert!(err.contains("outside the skills create root"), "{err}");
     }
 }

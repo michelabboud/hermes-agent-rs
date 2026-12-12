@@ -760,6 +760,12 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
 
     /// Drive one session's goal until it stops continuing;
     /// returns real turns run this cycle (0 when parked/busy).
+    ///
+    /// The pending prompt carries the goal generation captured
+    /// when the prompt was queued: a chained continuation whose
+    /// goal was replaced between iterations is dropped (logged)
+    /// instead of executing against the new goal, and the fenced
+    /// evaluation settles only against the carried generation.
     fn drive_goal(
         &self,
         info: &ProfileInfo,
@@ -769,7 +775,7 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
         now: f64,
         shared_holder: Option<Arc<hermes_store::StoreHolder>>,
     ) -> i64 {
-        let mut pending: Option<String> = None;
+        let mut pending: Option<(String, hermes_goals::GoalGeneration)> = None;
         let mut turns: i64 = 0;
         loop {
             let state = match goals.get_goal(session_id) {
@@ -786,15 +792,32 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
             if !state.is_active() {
                 return turns;
             }
+            // Stale queued prompt: its goal incarnation is gone.
+            // Drop it and recompute from the fresh goal below
+            // rather than executing an old prompt on a new goal.
+            if let Some((_, queued_generation)) = &pending
+                && *queued_generation != state.generation()
+            {
+                eprintln!(
+                    "hermes-agent gateway: goals: profile {} session {} skipping stale continuation queued for a replaced goal; recomputing from the current goal",
+                    info.name, session_id
+                );
+                pending = None;
+            }
             if pending.is_none() {
                 if state.turns_used >= state.max_turns {
-                    match goals.pause_goal(
+                    // Generation-fenced exhausted-budget pause: a
+                    // goal replaced since this read is never
+                    // paused by the stale incarnation's driver.
+                    let generation = state.generation();
+                    match goals.pause_goal_fenced(
                         session_id,
                         &format!(
                             "turn budget exhausted ({}/{})",
                             state.turns_used, state.max_turns
                         ),
                         now,
+                        &generation,
                     ) {
                         Ok(_) => eprintln!(
                             "hermes-agent gateway: goals: profile {} session {} paused: turn budget exhausted ({}/{})",
@@ -826,16 +849,14 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
                         }
                     }
                 }
-                pending = next_continuation_prompt(&state);
+                // Capture the generation WITH the prompt, at
+                // queue time — never from a later re-read.
+                pending =
+                    next_continuation_prompt(&state).map(|prompt| (prompt, state.generation()));
             }
-            let Some(prompt) = pending.take() else {
+            let Some((prompt, generation)) = pending.take() else {
                 return turns;
             };
-            // Incarnation captured BEFORE the turn runs: the
-            // fenced evaluation below settles only if the stored
-            // goal is still this one when the reply returns (a
-            // goal replaced mid-turn refuses at the bump).
-            let generation = state.generation();
             // No fake firing: evaluation below only ever sees a
             // reply a real turn seam actually returned. The turn
             // runs on the cycle's shared holder (this cycle holds
@@ -880,7 +901,11 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
                     info.name, session_id
                 );
             }
-            pending = effect.enqueue;
+            // The chained prompt belongs to the same incarnation
+            // the fenced evaluation just settled (bump/record do
+            // not change the generation), so it carries the same
+            // captured generation forward.
+            pending = effect.enqueue.map(|prompt| (prompt, generation.clone()));
             if pending.is_none() {
                 return turns;
             }
@@ -1556,5 +1581,99 @@ mod tests {
             judge.transport_for(&info).is_some(),
             "key written after the miss must resolve on the next cycle"
         );
+    }
+
+    /// Turn port that replaces the session goal mid-turn (the
+    /// user re-sets /goal while a continuation turn runs).
+    struct ReplacingTurnPort {
+        prompts: Arc<Mutex<Vec<String>>>,
+        store: hermes_goals::store::InMemoryStateMetaStore,
+        replaced: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl GoalsTurnPort for ReplacingTurnPort {
+        fn run_turn(
+            &self,
+            _info: &ProfileInfo,
+            session_id: &str,
+            _source: &str,
+            prompt: &str,
+        ) -> Result<String, String> {
+            self.prompts.lock().unwrap().push(prompt.to_owned());
+            if !self
+                .replaced
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                hermes_goals::GoalStore::new(self.store.clone())
+                    .create_goal(session_id, "new goal", 20, 20.0)
+                    .expect("mid-turn replacement lands");
+            }
+            Ok("reply".to_owned())
+        }
+    }
+
+    #[test]
+    fn mid_turn_replacement_never_settles_against_the_new_goal() {
+        // The queued prompt carries the OLD generation; the
+        // replacement landing mid-turn must refuse at the fenced
+        // bump — the new goal keeps turns_used=0 and no chained
+        // turn executes against it this cycle.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let store = hermes_goals::store::InMemoryStateMetaStore::new();
+        let goals = hermes_goals::GoalStore::new(store.clone());
+        goals.create_goal("sess1", "old goal", 20, 10.0).unwrap();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let port = ReplacingTurnPort {
+            prompts: prompts.clone(),
+            store: store.clone(),
+            replaced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let judged: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let judge = scripted_judge(vec![Ok(JudgeVerdict::Continue)], judged.clone());
+        let factory_store = store.clone();
+        let watcher = GoalsWatcher::with_seams(
+            root.clone(),
+            None,
+            Arc::new(move |_info: &ProfileInfo| Ok(factory_store.clone())),
+            Arc::new(port),
+            judge,
+            Arc::new(|_info, _goal, _reply, _now| {
+                Ok(ParsedJudge {
+                    verdict: JudgeVerdict::Continue,
+                    reason: "loop scripted".into(),
+                    parse_failed: false,
+                })
+            }),
+            fake_gate_factory(),
+        );
+        let info = ProfileInfo {
+            name: "default".to_owned(),
+            home: root.clone(),
+            root: root.clone(),
+            python_root: None,
+        };
+        let turns = watcher.drive_goal(&info, &goals, &FakeGateRunner, "sess1", 100.0, None);
+        assert_eq!(turns, 1, "the old goal's turn ran exactly once");
+        assert_eq!(
+            prompts.lock().unwrap().len(),
+            1,
+            "no chained turn executed against the replacement"
+        );
+        assert!(
+            prompts.lock().unwrap()[0].contains("old goal"),
+            "the executed prompt was the old goal's"
+        );
+        let state = goals
+            .get_goal("sess1")
+            .unwrap()
+            .expect("replacement exists");
+        assert_eq!(state.goal, "new goal");
+        assert_eq!(
+            state.turns_used, 0,
+            "replacement never absorbed the stale turn"
+        );
+        assert_eq!(state.status, hermes_goals::GoalStatus::Active);
+        assert!(judged.lock().unwrap().is_empty(), "judge never called");
     }
 }

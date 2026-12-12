@@ -9,8 +9,8 @@
 //!   (`{ticket, ttl_seconds}`), backed by the `hermes-desktop-bridge`
 //!   ticket types under a per-process random key. On loopback the
 //!   ticket binds no user: subject `loopback`, scopes `chat-ws`/`pty`.
-//! - `GET /api/ws` verifies the `?ticket=` credential (or the loopback
-//!   `?token=` the SPA injects ungated), then proxies frames verbatim
+//! - `GET /api/ws` verifies the `?ticket=` credential (or a
+//!   `?token=` value matching the dashboard token), then proxies frames verbatim
 //!   to the tui-gateway at `PORT_TUI_WS` (tui-ws component; bare port
 //!   or `host:port`). Unset/invalid env is a structured 503 before the
 //!   upgrade; an unreachable upstream after upgrade is a JSON error
@@ -55,7 +55,7 @@ use axum::extract::State;
 use axum::extract::ws::{
     CloseFrame as AxCloseFrame, Message as AxMessage, WebSocket, WebSocketUpgrade,
 };
-use axum::http::{StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -148,18 +148,42 @@ fn verify_ticket_with<C: Clock>(
 
 /// Authenticate a chat query credential and return the ticket subject
 /// (gated identity passthrough): a verified ticket yields its minted
-/// subject, the loopback `?token=` yields `loopback`. Pub/events and
-/// the attach registry key by this subject, so named subjects and
-/// loopback never cross-deliver. `None` = rejected.
-fn authenticate_subject(query: &HashMap<String, String>) -> Option<String> {
+/// subject, and a `?token=` whose value actually matches the
+/// dashboard token (constant-time compare in `RuntimeState`) yields
+/// `loopback`. Mere presence of the `token` key is NOT a credential:
+/// browsers cannot set `Authorization` on a websocket handshake, so
+/// the ticket flow (minted only behind the guarded
+/// `POST /api/auth/ws-ticket`) is primary and the token value is the
+/// fallback. Pub/events and the attach registry key by this subject,
+/// so named subjects and loopback never cross-deliver. `None` =
+/// rejected.
+fn authenticate_subject(state: &DashboardState, query: &HashMap<String, String>) -> Option<String> {
     if let Some(ticket) = query.get("ticket") {
         let claims = verify_ticket_with(ticket_verifier(), ticket).ok()?;
         Some(claims.subject)
-    } else if query.contains_key("token") {
+    } else if query
+        .get("token")
+        .is_some_and(|value| state.dashboard_token_matches(value))
+    {
         Some(LOOPBACK_SUBJECT.to_string())
     } else {
         None
     }
+}
+
+/// Browser-origin refusal for a chat upgrade/subscription, applied
+/// BEFORE `on_upgrade`: a present `Origin` must be same-origin with
+/// the `Host` authority, and `Sec-Fetch-Site: cross-site` or
+/// `same-site` refuses (absent headers stay allowed for
+/// non-browser clients; the credential check still gates them).
+/// Shares the router guard's helper so direct handler calls and
+/// routed calls agree.
+fn ws_browser_refusal(headers: &HeaderMap) -> Option<Response> {
+    let host_authority = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok());
+    crate::http::browser_request_refusal(headers, host_authority)
+        .map(|detail| err_response(StatusCode::FORBIDDEN, detail))
 }
 
 /// `POST /api/auth/ws-ticket` — SPA shape `{ticket, ttl_seconds}`.
@@ -241,21 +265,24 @@ enum Credential {
     Rejected,
 }
 
-/// Loopback-ungated daemon (status reports `auth_required: false`):
-/// a presented ticket must verify (single-use); when no ticket is
-/// presented the SPA's injected `?token=` (possibly empty on this
-/// host) is accepted as the loopback credential, mirroring Python's
-/// loopback mode. No credential at all is rejected. `?internal=` is
-/// rejected: this daemon mints no internal credential (the PTY child
-/// attaches to the tui-gateway directly via `HERMES_TUI_GATEWAY_URL`).
-fn ws_credential(query: &HashMap<String, String>) -> Credential {
+/// A presented ticket must verify (single-use); when no ticket is
+/// presented the SPA's injected `?token=` is accepted only when its
+/// value matches the dashboard token. A wrong or empty token value
+/// is rejected — presence of the key alone authenticates nothing.
+/// `?internal=` is rejected: this daemon mints no internal
+/// credential (the PTY child attaches to the tui-gateway directly
+/// via `HERMES_TUI_GATEWAY_URL`).
+fn ws_credential(state: &DashboardState, query: &HashMap<String, String>) -> Credential {
     if query.contains_key("ticket") {
-        if authenticate_subject(query).is_some() {
+        if authenticate_subject(state, query).is_some() {
             Credential::Ticket
         } else {
             Credential::Rejected
         }
-    } else if query.contains_key("token") {
+    } else if query
+        .get("token")
+        .is_some_and(|value| state.dashboard_token_matches(value))
+    {
         Credential::LoopbackToken
     } else {
         Credential::Rejected
@@ -686,9 +713,18 @@ async fn proxy_socket(
     let _ = upstream_tx.send(tungstenite::Message::Close(None)).await;
 }
 
-async fn ws_with_upstream(uri: Uri, ws: WebSocketUpgrade, upstream: Option<String>) -> Response {
+async fn ws_with_upstream(
+    state: &DashboardState,
+    headers: &HeaderMap,
+    uri: Uri,
+    ws: WebSocketUpgrade,
+    upstream: Option<String>,
+) -> Response {
+    if let Some(refusal) = ws_browser_refusal(headers) {
+        return refusal;
+    }
     let query = parse_query_map(uri.query().unwrap_or(""));
-    let Some(subject) = authenticate_subject(&query) else {
+    let Some(subject) = authenticate_subject(state, &query) else {
         return err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
@@ -718,11 +754,12 @@ async fn ws_with_upstream(uri: Uri, ws: WebSocketUpgrade, upstream: Option<Strin
 
 /// `GET /api/ws` — proxy to the Rust tui-gateway (`PORT_TUI_WS`).
 pub async fn get_ws(
-    State(_state): State<DashboardState>,
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws_with_upstream(uri, ws, upstream_url()).await
+    ws_with_upstream(&state, &headers, uri, ws, upstream_url()).await
 }
 
 // ---- /api/pty --------------------------------------------------------------
@@ -1113,12 +1150,16 @@ fn pty_plan(
 
 async fn get_pty_with_program(
     state: DashboardState,
+    headers: &HeaderMap,
     uri: Uri,
     ws: WebSocketUpgrade,
     program: (String, Vec<String>),
 ) -> Response {
+    if let Some(refusal) = ws_browser_refusal(headers) {
+        return refusal;
+    }
     let query = parse_query_map(uri.query().unwrap_or(""));
-    if ws_credential(&query) == Credential::Rejected {
+    if ws_credential(&state, &query) == Credential::Rejected {
         return err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
@@ -1132,18 +1173,22 @@ async fn get_pty_with_program(
 /// `GET /api/pty` — terminal websocket over the configured TUI command.
 pub async fn get_pty(
     State(state): State<DashboardState>,
+    headers: HeaderMap,
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
-    get_pty_with_program(state, uri, ws, resolve_tui_command()).await
+    get_pty_with_program(state, &headers, uri, ws, resolve_tui_command()).await
 }
 
 // ---- /api/pub + /api/events ------------------------------------------------
 
 /// Resolve `(subject, channel)` for a pub/events request, or the
 /// pre-upgrade error response (401 bad credential, 400 bad channel).
-fn pub_events_key(query: &HashMap<String, String>) -> Result<(String, String), Response> {
-    let Some(subject) = authenticate_subject(query) else {
+fn pub_events_key(
+    state: &DashboardState,
+    query: &HashMap<String, String>,
+) -> Result<(String, String), Response> {
+    let Some(subject) = authenticate_subject(state, query) else {
         return Err(err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
@@ -1158,9 +1203,17 @@ fn pub_events_key(query: &HashMap<String, String>) -> Result<(String, String), R
 
 /// `POST /api/pub?channel=<id>` — publish one raw-text event into the
 /// `(subject, channel)` bus. Returns `202 {id, channel}`.
-pub async fn post_pub(State(_state): State<DashboardState>, uri: Uri, body: String) -> Response {
+pub async fn post_pub(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: String,
+) -> Response {
+    if let Some(refusal) = ws_browser_refusal(&headers) {
+        return refusal;
+    }
     let query = parse_query_map(uri.query().unwrap_or(""));
-    let (subject, channel) = match pub_events_key(&query) {
+    let (subject, channel) = match pub_events_key(&state, &query) {
         Ok(key) => key,
         Err(resp) => return resp,
     };
@@ -1182,12 +1235,16 @@ pub async fn post_pub(State(_state): State<DashboardState>, uri: Uri, body: Stri
 /// every text frame is fanned out verbatim to `(subject, channel)`
 /// subscribers, mirroring Python `pub_ws`.
 pub async fn get_pub_ws(
-    State(_state): State<DashboardState>,
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if let Some(refusal) = ws_browser_refusal(&headers) {
+        return refusal;
+    }
     let query = parse_query_map(uri.query().unwrap_or(""));
-    let (subject, channel) = match pub_events_key(&query) {
+    let (subject, channel) = match pub_events_key(&state, &query) {
         Ok(key) => key,
         Err(resp) => return resp,
     };
@@ -1249,8 +1306,11 @@ pub async fn get_events(
     req: axum::extract::Request,
 ) -> Response {
     let headers = req.headers().clone();
+    if let Some(refusal) = ws_browser_refusal(&headers) {
+        return refusal;
+    }
     let query = parse_query_map(req.uri().query().unwrap_or(""));
-    let (subject, channel) = match pub_events_key(&query) {
+    let (subject, channel) = match pub_events_key(&state, &query) {
         Ok(key) => key,
         Err(resp) => return resp,
     };
@@ -1469,31 +1529,42 @@ mod tests {
     async fn ws_ticket_handler_shape_and_production_verify() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
-        let body = body_json(post_ws_ticket(State(state)).await).await;
+        let body = body_json(post_ws_ticket(State(state.clone())).await).await;
         assert_eq!(body["ttl_seconds"], TICKET_TTL_SECONDS);
         let ticket = body["ticket"].as_str().expect("ticket string").to_string();
         assert!(!ticket.is_empty());
         // Production verifier accepts once, then replay-rejects.
         let mut q = HashMap::new();
         q.insert("ticket".to_string(), ticket.clone());
-        assert_eq!(ws_credential(&q), Credential::Ticket);
+        assert_eq!(ws_credential(&state, &q), Credential::Ticket);
         let mut q2 = HashMap::new();
         q2.insert("ticket".to_string(), ticket);
-        assert_eq!(ws_credential(&q2), Credential::Rejected);
+        assert_eq!(ws_credential(&state, &q2), Credential::Rejected);
     }
 
     #[test]
     fn credential_rules_never_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
         let mut q: HashMap<String, String> = HashMap::new();
-        assert_eq!(ws_credential(&q), Credential::Rejected);
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
+        // Empty and wrong token values authenticate nothing; only
+        // the actual dashboard token value does.
         q.insert("token".to_string(), String::new());
-        assert_eq!(ws_credential(&q), Credential::LoopbackToken);
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
+        q.insert("token".to_string(), "not-the-dashboard-token".to_string());
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
+        q.insert(
+            "token".to_string(),
+            state.dashboard_session_token().to_owned(),
+        );
+        assert_eq!(ws_credential(&state, &q), Credential::LoopbackToken);
         q.clear();
         q.insert("ticket".to_string(), "garbage.ticket".to_string());
-        assert_eq!(ws_credential(&q), Credential::Rejected);
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
         q.clear();
         q.insert("internal".to_string(), "whatever".to_string());
-        assert_eq!(ws_credential(&q), Credential::Rejected);
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
     }
 
     #[test]
@@ -1652,11 +1723,13 @@ mod tests {
     }
 
     async fn proxy_test_handler(
+        State(state): State<DashboardState>,
+        headers: HeaderMap,
         axum::extract::Extension(upstream): axum::extract::Extension<String>,
         uri: Uri,
         ws: WebSocketUpgrade,
     ) -> Response {
-        ws_with_upstream(uri, ws, Some(upstream)).await
+        ws_with_upstream(&state, &headers, uri, ws, Some(upstream)).await
     }
 
     #[tokio::test]
@@ -1664,10 +1737,12 @@ mod tests {
         let upstream_addr =
             serve_on_ephemeral(Router::new().route("/ws", get(echo_ws_handler))).await;
         let upstream_url = format!("ws://{upstream_addr}/ws");
+        let dir = tempfile::tempdir().expect("tempdir");
         let proxy_addr = serve_on_ephemeral(
             Router::new()
                 .route("/api/ws", get(proxy_test_handler))
-                .layer(axum::extract::Extension(upstream_url)),
+                .layer(axum::extract::Extension(upstream_url))
+                .with_state(test_state(dir.path())),
         )
         .await;
 
@@ -1699,9 +1774,12 @@ mod tests {
         assert_eq!(second, tungstenite::Message::Binary(vec![1, 2, 3].into()));
         let _ = client.send(tungstenite::Message::Close(None)).await;
 
-        // Bad ticket / no credential: handshake refused before upgrade.
+        // Bad ticket / wrong token value / no credential: handshake
+        // refused before upgrade.
         for bad_url in [
             format!("ws://{proxy_addr}/api/ws?ticket=bogus.ticket"),
+            format!("ws://{proxy_addr}/api/ws?token=wrong-token-value"),
+            format!("ws://{proxy_addr}/api/ws?token="),
             format!("ws://{proxy_addr}/api/ws"),
         ] {
             assert!(
@@ -1713,18 +1791,19 @@ mod tests {
 
     async fn pty_test_handler(
         State(state): State<DashboardState>,
+        headers: HeaderMap,
         axum::extract::Extension(program): axum::extract::Extension<(String, Vec<String>)>,
         uri: Uri,
         ws: WebSocketUpgrade,
     ) -> Response {
-        get_pty_with_program(state, uri, ws, program).await
+        get_pty_with_program(state, &headers, uri, ws, program).await
     }
 
-    fn pty_test_router(home: &Path, program: (String, Vec<String>)) -> Router {
+    fn pty_test_router(state: DashboardState, program: (String, Vec<String>)) -> Router {
         Router::new()
             .route("/api/pty", get(pty_test_handler))
             .layer(axum::extract::Extension(program))
-            .with_state(test_state(home))
+            .with_state(state)
     }
 
     #[tokio::test]
@@ -1734,8 +1813,10 @@ mod tests {
             "/bin/sh".to_string(),
             vec!["-c".to_string(), "echo pty-ws-marker".to_string()],
         );
-        let addr = serve_on_ephemeral(pty_test_router(dir.path(), program)).await;
-        let url = format!("ws://{addr}/api/pty?token=test");
+        let state = test_state(dir.path());
+        let token = state.dashboard_session_token().to_owned();
+        let addr = serve_on_ephemeral(pty_test_router(state, program)).await;
+        let url = format!("ws://{addr}/api/pty?token={token}");
         let (mut client, _resp) = tokio_tungstenite::connect_async(&url)
             .await
             .expect("connect pty");
@@ -1771,8 +1852,10 @@ mod tests {
             "/nonexistent/hermes-no-such-bin-xyz".to_string(),
             vec!["chat".to_string()],
         );
-        let addr = serve_on_ephemeral(pty_test_router(dir.path(), program)).await;
-        let url = format!("ws://{addr}/api/pty?token=test");
+        let state = test_state(dir.path());
+        let token = state.dashboard_session_token().to_owned();
+        let addr = serve_on_ephemeral(pty_test_router(state, program)).await;
+        let url = format!("ws://{addr}/api/pty?token={token}");
         let (mut client, _resp) = tokio_tungstenite::connect_async(&url)
             .await
             .expect("connect pty");
@@ -1798,6 +1881,87 @@ mod tests {
             }
             other => panic!("expected close 1011, got {other:?}"),
         }
+    }
+
+    /// Regression (C1): a PTY upgrade with a wrong `?token=` value,
+    /// a cross-origin `Origin`, or a same-site fetch metadata
+    /// header is refused before the upgrade; a verified ticket
+    /// (minted behind the guarded ticket POST) and a same-origin
+    /// upgrade are accepted.
+    #[tokio::test]
+    async fn pty_upgrade_rejects_wrong_token_and_cross_origin_accepts_valid_ticket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let program = (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "echo pty-gate-marker".to_string()],
+        );
+        let addr = serve_on_ephemeral(pty_test_router(state.clone(), program)).await;
+
+        // Wrong and empty token values refuse the handshake.
+        for bad_url in [
+            format!("ws://{addr}/api/pty?token=wrong-token-value"),
+            format!("ws://{addr}/api/pty?token="),
+            format!("ws://{addr}/api/pty"),
+        ] {
+            assert!(
+                tokio_tungstenite::connect_async(&bad_url).await.is_err(),
+                "must reject: {bad_url}"
+            );
+        }
+
+        // Cross-origin Origin refuses even with the valid token value.
+        // (Upgrade headers are set explicitly: a hand-built client
+        // request does not get them synthesized.)
+        let valid_token = state.dashboard_session_token();
+        let host = addr.to_string();
+        let upgrade_request = |uri: String| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .header("host", host.clone())
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("sec-websocket-version", "13")
+        };
+        let cross_origin = upgrade_request(format!("ws://{addr}/api/pty?token={valid_token}"))
+            .header("origin", "http://evil.example")
+            .body(())
+            .expect("request");
+        assert!(
+            tokio_tungstenite::connect_async(cross_origin)
+                .await
+                .is_err(),
+            "cross-origin upgrade must be refused"
+        );
+
+        // Same-site fetch metadata refuses likewise.
+        let same_site = upgrade_request(format!("ws://{addr}/api/pty?token={valid_token}"))
+            .header("sec-fetch-site", "same-site")
+            .body(())
+            .expect("request");
+        assert!(
+            tokio_tungstenite::connect_async(same_site).await.is_err(),
+            "same-site upgrade must be refused"
+        );
+
+        // A verified ticket is accepted (handshake succeeds).
+        let ticket = issue_ticket_with(ticket_issuer(), &random_jti()).expect("mint ticket");
+        let (mut client, _resp) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/api/pty?ticket={ticket}"))
+                .await
+                .expect("connect pty with ticket");
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+
+        // A same-origin Origin with the valid token value is accepted.
+        let same_origin = upgrade_request(format!("ws://{addr}/api/pty?token={valid_token}"))
+            .header("origin", format!("http://{addr}"))
+            .body(())
+            .expect("request");
+        let (mut client, _resp) = tokio_tungstenite::connect_async(same_origin)
+            .await
+            .expect("connect pty same-origin with token");
+        let _ = client.send(tungstenite::Message::Close(None)).await;
     }
 
     #[test]
@@ -2053,7 +2217,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         // Test command seam: an interactive /bin/sh behind the PTY.
         let program = ("/bin/sh".to_string(), Vec::<String>::new());
-        let addr = serve_on_ephemeral(pty_test_router(dir.path(), program)).await;
+        let addr = serve_on_ephemeral(pty_test_router(test_state(dir.path()), program)).await;
 
         // PTY connects carry the same single-use ticket credential
         // (scope `pty`) the SPA mints via buildWsUrl in gated mode.
@@ -2209,14 +2373,16 @@ mod tests {
     #[tokio::test]
     async fn pub_post_to_sse_events_roundtrip_with_last_event_id_resume() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let addr = serve_on_ephemeral(routes().with_state(test_state(dir.path()))).await;
+        let state = test_state(dir.path());
+        let token = state.dashboard_session_token().to_owned();
+        let addr = serve_on_ephemeral(routes().with_state(state)).await;
         let channel = "sse-chan-01";
         let client = reqwest::Client::new();
 
         // Publish before subscribing; Last-Event-ID resume replays it.
         let resp = client
             .post(format!(
-                "http://{addr}/api/pub?channel={channel}&token=test"
+                "http://{addr}/api/pub?channel={channel}&token={token}"
             ))
             .body("first-event-payload")
             .send()
@@ -2228,7 +2394,7 @@ mod tests {
 
         let sse = client
             .get(format!(
-                "http://{addr}/api/events?channel={channel}&token=test"
+                "http://{addr}/api/events?channel={channel}&token={token}"
             ))
             .header("Last-Event-ID", "0")
             .send()
@@ -2249,7 +2415,7 @@ mod tests {
         // Live publish while subscribed arrives on the same stream.
         let resp = client
             .post(format!(
-                "http://{addr}/api/pub?channel={channel}&token=test"
+                "http://{addr}/api/pub?channel={channel}&token={token}"
             ))
             .body("second-event-payload")
             .send()
@@ -2264,7 +2430,9 @@ mod tests {
 
         // Bad channel / missing credential are rejected, never panicked.
         let bad_channel = client
-            .post(format!("http://{addr}/api/pub?channel=bad!chan&token=test"))
+            .post(format!(
+                "http://{addr}/api/pub?channel=bad!chan&token={token}"
+            ))
             .body("x")
             .send()
             .await
@@ -2277,20 +2445,32 @@ mod tests {
             .await
             .expect("no credential request");
         assert_eq!(no_cred.status(), reqwest::StatusCode::UNAUTHORIZED);
+        // A wrong token value is not a credential either.
+        let wrong_token = client
+            .post(format!(
+                "http://{addr}/api/pub?channel={channel}&token=wrong-token-value"
+            ))
+            .body("x")
+            .send()
+            .await
+            .expect("wrong token request");
+        assert_eq!(wrong_token.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn ws_pub_fans_out_to_ws_events_subscriber() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let addr = serve_on_ephemeral(routes().with_state(test_state(dir.path()))).await;
+        let state = test_state(dir.path());
+        let token = state.dashboard_session_token().to_owned();
+        let addr = serve_on_ephemeral(routes().with_state(state)).await;
         let channel = "ws-chan-01";
         let (mut publisher, _resp) = tokio_tungstenite::connect_async(&format!(
-            "ws://{addr}/api/pub?channel={channel}&token=test"
+            "ws://{addr}/api/pub?channel={channel}&token={token}"
         ))
         .await
         .expect("connect ws pub");
         let (mut subscriber, _resp) = tokio_tungstenite::connect_async(&format!(
-            "ws://{addr}/api/events?channel={channel}&token=test"
+            "ws://{addr}/api/events?channel={channel}&token={token}"
         ))
         .await
         .expect("connect ws events");
@@ -2316,7 +2496,7 @@ mod tests {
         // Invalid channel is refused before upgrade.
         assert!(
             tokio_tungstenite::connect_async(&format!(
-                "ws://{addr}/api/events?channel=bad!chan&token=test"
+                "ws://{addr}/api/events?channel=bad!chan&token={token}"
             ))
             .await
             .is_err(),
@@ -2327,11 +2507,13 @@ mod tests {
     }
 
     async fn attach_test_handler(
+        State(state): State<DashboardState>,
+        headers: HeaderMap,
         axum::extract::Extension(upstream): axum::extract::Extension<String>,
         uri: Uri,
         ws: WebSocketUpgrade,
     ) -> Response {
-        ws_with_upstream(uri, ws, Some(upstream)).await
+        ws_with_upstream(&state, &headers, uri, ws, Some(upstream)).await
     }
 
     async fn recv_until_session_id(client: &mut TestWsClient, session_id: &str, what: &str) {
@@ -2353,17 +2535,21 @@ mod tests {
         .await
         .expect("serve tui gateway");
         let upstream = format!("ws://{gw_addr}/ws");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let token = state.dashboard_session_token().to_owned();
         let addr = serve_on_ephemeral(
             Router::new()
                 .route("/api/ws", get(attach_test_handler))
-                .layer(axum::extract::Extension(upstream.clone())),
+                .layer(axum::extract::Extension(upstream.clone()))
+                .with_state(state),
         )
         .await;
         let attach = "attach-resume-1";
 
         let session_id = {
             let (mut client, _resp) = tokio_tungstenite::connect_async(&format!(
-                "ws://{addr}/api/ws?token=test&attach={attach}"
+                "ws://{addr}/api/ws?token={token}&attach={attach}"
             ))
             .await
             .expect("first attach connect");
@@ -2401,7 +2587,7 @@ mod tests {
         // Reattach with the same token: buffered outbound frames
         // replay first, then the same gateway session answers.
         let (mut client, _resp) = tokio_tungstenite::connect_async(&format!(
-            "ws://{addr}/api/ws?token=test&attach={attach}"
+            "ws://{addr}/api/ws?token={token}&attach={attach}"
         ))
         .await
         .expect("reattach connect");
@@ -2431,7 +2617,7 @@ mod tests {
         // Implicit resume: a plain connect (no attach) for the same
         // subject/upstream also replays the active entry's frames.
         let (mut plain, _resp) =
-            tokio_tungstenite::connect_async(&format!("ws://{addr}/api/ws?token=test"))
+            tokio_tungstenite::connect_async(&format!("ws://{addr}/api/ws?token={token}"))
                 .await
                 .expect("plain reconnect");
         recv_until_session_id(&mut plain, &session_id, "implicit resume replay").await;

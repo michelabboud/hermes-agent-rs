@@ -57,6 +57,31 @@ fn pause_maybe_fenced<S: StateMetaStore>(
     }
 }
 
+/// Generation re-check before a wait-barrier park. The bump,
+/// gate-record, and judge-record writes are generation-CAS
+/// fenced when `expected` is carried, but the wait setters in
+/// `GoalStore` are session-id CAS only, so a goal replaced
+/// between the judge record and the park would be parked by a
+/// stale verdict. This re-read refuses that window's common
+/// case (replacement already landed); a replacement landing
+/// between this check and the park write itself remains a
+/// documented residual until the store grows
+/// generation-fenced wait setters. `None` (unfenced caller)
+/// always passes.
+fn generation_still_matches<S: StateMetaStore>(
+    store: &GoalStore<S>,
+    session_id: &str,
+    expected: Option<&GoalGeneration>,
+) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    matches!(
+        store.get_goal(session_id),
+        Ok(Some(state)) if state.generation() == *expected
+    )
+}
+
 fn continue_or_pause<S: StateMetaStore>(
     store: &GoalStore<S>,
     session_id: &str,
@@ -135,8 +160,10 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
 /// terminal transition land only while the stored goal is still
 /// that incarnation; a goal replaced mid-turn refuses at the
 /// first fenced write (the bump) and settles nothing. Wait-barrier
-/// parking (`wait_on_*`) keeps its session-id CAS — it rechecks
-/// `require_active` inside the write and parks nothing terminal.
+/// parking (`wait_on_*`) keeps its session-id CAS but is preceded
+/// by a generation re-read ([`generation_still_matches`]); it
+/// rechecks `require_active` inside the write and parks nothing
+/// terminal.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_after_turn_fenced<S: StateMetaStore>(
     store: &GoalStore<S>,
@@ -378,6 +405,13 @@ fn evaluate_after_turn_inner<S: StateMetaStore>(
                 .push(format!("Goal driver stopped: cannot pause goal ({e}).")),
         },
         JudgeVerdict::Wait(WaitDirective::Session(wait_session)) => {
+            if !generation_still_matches(store, session_id, expected) {
+                effect.lines.push(
+                    "Goal driver stopped: goal changed during evaluation; not parking the replacement goal."
+                        .to_owned(),
+                );
+                return effect;
+            }
             probe.note_parked(&wait_session, 0);
             match store.wait_on_session(session_id, &wait_session, &parsed.reason, now) {
                 Ok(_) => effect.lines.push(format!(
@@ -393,6 +427,13 @@ fn evaluate_after_turn_inner<S: StateMetaStore>(
             }
         }
         JudgeVerdict::Wait(WaitDirective::Pid(pid)) => {
+            if !generation_still_matches(store, session_id, expected) {
+                effect.lines.push(
+                    "Goal driver stopped: goal changed during evaluation; not parking the replacement goal."
+                        .to_owned(),
+                );
+                return effect;
+            }
             match store.wait_on_pid(session_id, pid, &parsed.reason, now, |p: i64| pid_alive(p)) {
                 Ok(_) => effect.lines.push(format!(
                     "⏳ Goal parked (judge) — waiting on pid {pid}: {}",
@@ -409,6 +450,13 @@ fn evaluate_after_turn_inner<S: StateMetaStore>(
             }
         }
         JudgeVerdict::Wait(WaitDirective::Seconds(secs)) => {
+            if !generation_still_matches(store, session_id, expected) {
+                effect.lines.push(
+                    "Goal driver stopped: goal changed during evaluation; not parking the replacement goal."
+                        .to_owned(),
+                );
+                return effect;
+            }
             match store.wait_for_seconds(session_id, secs, &parsed.reason, now, 0) {
                 Ok(_) => effect.lines.push(format!(
                     "⏳ Goal parked (judge) — waiting on {secs}s: {}",
@@ -693,5 +741,52 @@ mod tests {
         let state = goals.get_goal("s1").unwrap().unwrap();
         assert_eq!(state.gates[0].attempts, 1, "attempt persisted");
         assert_eq!(state.gates[0].last_exit_code, Some(1));
+    }
+
+    #[test]
+    fn fenced_wait_with_matching_generation_still_parks() {
+        // The generation re-check before parking must not block
+        // the happy path: captured gen == stored gen parks.
+        let (goals, _store) = setup();
+        let expected = goals.get_goal("s1").unwrap().unwrap().generation();
+        let runner = FakeRunner {
+            passed: true,
+            calls: AtomicUsize::new(0),
+        };
+        let judge = judge_with(JudgeVerdict::Wait(WaitDirective::Seconds(30)));
+        let effect = evaluate_after_turn_fenced(
+            &goals,
+            "s1",
+            "waiting on ci",
+            20.0,
+            &judge,
+            &runner,
+            None,
+            None,
+            &NeverWaitingProbe,
+            &|_pid| false,
+            &expected,
+        );
+        assert_eq!(effect.enqueue, None, "{effect:?}");
+        assert!(
+            effect.lines.iter().any(|l| l.contains("parked")),
+            "{effect:?}"
+        );
+        let state = goals.get_goal("s1").unwrap().unwrap();
+        assert_eq!(state.waiting_until, 50.0, "parked until now+30");
+        assert_eq!(state.turns_used, 1, "turn counted under the fence");
+    }
+
+    #[test]
+    fn generation_recheck_refuses_replaced_goal() {
+        let (goals, _store) = setup();
+        let expected = goals.get_goal("s1").unwrap().unwrap().generation();
+        assert!(generation_still_matches(&goals, "s1", Some(&expected)));
+        // Replace the goal (new incarnation): the captured
+        // generation no longer matches, so a stale Wait verdict
+        // must not park the replacement.
+        goals.create_goal("s1", "ship it", 20, 99.0).unwrap();
+        assert!(!generation_still_matches(&goals, "s1", Some(&expected)));
+        assert!(generation_still_matches(&goals, "s1", None));
     }
 }

@@ -3,6 +3,10 @@
 //! source, through the same shared gated path — through
 //! `hermes-security` floors before the inner registry ever sees
 //! them, so execute_code cannot bypass terminal approvals.
+//! `process_manage` stdin writes (`write`/`submit`) enter the
+//! same gated path with their payload classified as a shell
+//! command (H3): bytes fed to an already-running interpreter
+//! are instructions that never received launch-time review.
 //!
 //! Non-terminal tools delegate untouched. Terminal calls without a
 //! usable `command` argument also delegate, so the inner terminal
@@ -1217,6 +1221,19 @@ impl ToolRegistry for GatedRegistry {
             let code = code.to_owned();
             return self.dispatch_gated_command(call, code, true).await;
         }
+        if call.name == hermes_tools::PROCESS_MANAGE_NAME {
+            // Stdin writes carry instructions to an
+            // already-running interpreter (H3): gate the
+            // payload through the same shell classification,
+            // lock guard, and prompt race as a terminal
+            // command. Non-write actions (list/poll/log/wait/
+            // kill/close) and empty payloads delegate
+            // untouched so the tool emits its own validation.
+            let Some(data) = process_stdin_payload(&call.arguments) else {
+                return self.inner.dispatch(call).await;
+            };
+            return self.dispatch_gated_command(call, data, false).await;
+        }
         if call.name != hermes_tools::TERMINAL_NAME {
             return self.inner.dispatch(call).await;
         }
@@ -1235,11 +1252,38 @@ impl ToolRegistry for GatedRegistry {
     }
 }
 
+/// Stdin payload of a `process_manage` write-shaped call
+/// (actual schema actions `write`/`submit`; `send`/`stdin`/
+/// `input` accepted defensively, mirroring the unattended
+/// gate in `hermes-agent::turn_factory`). `None` for every
+/// other action and for missing/empty payloads.
+fn process_stdin_payload(arguments: &serde_json::Value) -> Option<String> {
+    let action = arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)?;
+    let normalized = action.trim().to_ascii_lowercase();
+    if !matches!(
+        normalized.as_str(),
+        "write" | "submit" | "send" | "stdin" | "input"
+    ) {
+        return None;
+    }
+    arguments
+        .get("data")
+        .or_else(|| arguments.get("stdin"))
+        .or_else(|| arguments.get("input"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|data| !data.trim().is_empty())
+        .map(str::to_owned)
+}
+
 impl GatedRegistry {
     /// The shared gate over one command string: lock hard-deny,
     /// classification, session grants, policy floors, smart
     /// guardian, then the raced prompt. `terminal` calls arrive
     /// with their `command` (`python=false`, shell classifier);
+    /// `process_manage` stdin writes arrive with their payload
+    /// (`python=false`, same shell classifier, no `workdir`);
     /// `execute_code` calls arrive with their Python source
     /// (`python=true`, Python classifier, no guardian, no
     /// session-grant pre-approval, one-shot prompt answers).
@@ -1738,6 +1782,98 @@ mod tests {
             .unwrap();
         assert_eq!(out["content"], "ran", "{out}");
         assert_eq!(spy.count(), 1);
+    }
+
+    fn process_call(action: &str, data: &str) -> ToolCall {
+        ToolCall {
+            name: hermes_tools::PROCESS_MANAGE_NAME.to_owned(),
+            arguments: serde_json::json!({
+                "action": action,
+                "session_id": "proc_1",
+                "data": data,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn process_stdin_dangerous_write_prompts_and_denies() {
+        // Regression (H3): process_manage stdin writes used to
+        // delegate untouched — unreviewed instructions into a
+        // running interpreter. The payload now enters the same
+        // gated path as a terminal command: Dangerous prompts,
+        // and Deny blocks before dispatch.
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(process_call("submit", "rm -rf /tmp/doomed"))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).starts_with("BLOCKED: user denied"),
+            "{out}"
+        );
+        assert_eq!(spy.count(), 0, "denied stdin never dispatched");
+        assert_eq!(prompt.count(), 1);
+        assert_eq!(prompt.last_command(), "rm -rf /tmp/doomed");
+        assert_eq!(prompt.last_risk(), Some(RiskClass::Dangerous));
+        // Missing/empty payload delegates (tool validation).
+        let out = reg.dispatch(process_call("write", "")).await.unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn process_stdin_safe_write_and_nonstdin_actions_delegate() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        // Safe stdin classifies Allow: runs without prompting.
+        let out = reg.dispatch(process_call("write", "ls -la")).await.unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 1);
+        assert_eq!(prompt.count(), 0, "safe stdin needs no prompt");
+        // Non-stdin actions delegate untouched even when a
+        // dangerous-looking data field rides along.
+        let out = reg
+            .dispatch(process_call("poll", "rm -rf /tmp/doomed"))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 2);
+        assert_eq!(prompt.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn process_stdin_once_runs_after_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Once);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(process_call("submit", "rm -rf /tmp/doomed"))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 1, "approved stdin dispatched");
+        assert_eq!(prompt.count(), 1);
     }
 
     #[tokio::test]

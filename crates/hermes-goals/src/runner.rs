@@ -193,10 +193,22 @@ pub fn run_loop<S: StateMetaStore>(
         };
         ticks_driven += 1;
         last_response = text.clone();
-        // Cadence accounting is best-effort against interleaved writers.
-        match loops.note_turn_completed(session_id) {
-            Ok(()) | Err(GoalsError::Conflict { .. }) => {}
-            Err(e) => return Err(e),
+        // Cadence accounting belongs to THIS tick: count the turn
+        // only while the row still carries our claim. A loop
+        // paused/re-fired mid-turn must not absorb the stale
+        // turn into its cadence (the claimed settle below is
+        // the authoritative fence; this keeps the counter
+        // consistent with it). Best-effort against races after
+        // the check — the store CAS still guards the write.
+        let still_owns = match loops.get_loop(session_id)? {
+            Some(current) => LoopStore::<S>::owns_tick_state(&current, &claim),
+            None => false,
+        };
+        if still_owns {
+            match loops.note_turn_completed(session_id) {
+                Ok(()) | Err(GoalsError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
         }
 
         let until_active = !state.until.is_empty();
@@ -219,6 +231,21 @@ pub fn run_loop<S: StateMetaStore>(
                 _ => fail_streak.set(fail_streak.get().saturating_add(1)),
             }
             if cfg.judge_fail_budget > 0 && fail_streak.get() >= cfg.judge_fail_budget {
+                // Fence the budget pause on our claim: only pause
+                // while the row still carries THIS tick. A loop
+                // paused/re-fired mid-turn is left to its new
+                // owner (complete below reports ClaimLost).
+                let still_owns = match loops.get_loop(session_id)? {
+                    Some(current) => LoopStore::<S>::owns_tick_state(&current, &claim),
+                    None => false,
+                };
+                if !still_owns {
+                    return Ok(RunReport {
+                        ticks_driven,
+                        stop: StopReason::ClaimLost,
+                        last_response,
+                    });
+                }
                 loops.pause_loop(
                     session_id,
                     &format!(
@@ -256,6 +283,22 @@ pub fn run_loop<S: StateMetaStore>(
             });
         }
         if until_active && cfg.judge_fail_budget > 0 && fail_streak.get() >= cfg.judge_fail_budget {
+            // The claim already settled above; pause only a loop
+            // that is still active (never resurrect/override a
+            // row another writer paused, completed, or cleared
+            // in the meantime — pause_loop's own CAS guards the
+            // write itself).
+            let still_active = matches!(
+                loops.get_loop(session_id)?,
+                Some(current) if current.is_active()
+            );
+            if !still_active {
+                return Ok(RunReport {
+                    ticks_driven,
+                    stop: StopReason::ClaimLost,
+                    last_response,
+                });
+            }
             loops.pause_loop(
                 session_id,
                 &format!(
@@ -269,5 +312,71 @@ pub fn run_loop<S: StateMetaStore>(
                 last_response,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::InMemoryStateMetaStore;
+    use crate::{LoopCadence, LoopDefinition};
+
+    /// Turn double that pauses the loop mid-turn (user pauses
+    /// while the wakeup turn runs), then returns a reply.
+    struct PausingTurn {
+        loops: LoopStore<InMemoryStateMetaStore>,
+        session: String,
+        paused: std::cell::Cell<bool>,
+    }
+
+    impl TurnFn for PausingTurn {
+        fn run_turn(&self, _prompt: &str) -> std::result::Result<String, String> {
+            if !self.paused.replace(true) {
+                self.loops
+                    .pause_loop(&self.session, "user paused mid-turn")
+                    .expect("pause lands mid-turn");
+            }
+            Ok("reply".to_owned())
+        }
+    }
+
+    #[test]
+    fn mid_turn_pause_skips_cadence_note_and_reports_claim_lost() {
+        // A loop paused mid-turn no longer carries our claim:
+        // its cadence counter must not absorb the stale turn,
+        // and the claimed settle reports ClaimLost.
+        let store = InMemoryStateMetaStore::new();
+        let loops = LoopStore::new(store);
+        loops
+            .set_loop(
+                "s1",
+                &LoopDefinition::new("do work", LoopCadence::IntervalSeconds(60.0)),
+                100.0,
+            )
+            .unwrap();
+        let turn = PausingTurn {
+            loops: loops.clone(),
+            session: "s1".to_owned(),
+            paused: std::cell::Cell::new(false),
+        };
+        let report = run_loop(
+            &loops,
+            "s1",
+            &turn,
+            None,
+            None,
+            &|| 100.0,
+            &RunConfig::default(),
+        )
+        .unwrap();
+        // The claimed settle finds the tick gone (no claim to
+        // complete); the next loop pass reports the paused loop.
+        assert_eq!(report.stop, StopReason::LoopNotActive, "{report:?}");
+        assert_eq!(report.ticks_driven, 1);
+        let state = loops.get_loop("s1").unwrap().expect("loop exists");
+        assert_eq!(
+            state.turns_observed, 0,
+            "paused-mid-turn loop never counts the stale turn"
+        );
     }
 }

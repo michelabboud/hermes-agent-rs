@@ -193,7 +193,7 @@ pub fn proc_exe(pid: u32) -> Option<PathBuf> {
 /// immediately before any signal is sent to that pid. PID reuse
 /// after capture changes at least the starttime (and usually the
 /// exe/argv), so a stale tuple never authorises a signal.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcIdentity {
     pub pid: u32,
     pub exe: PathBuf,
@@ -233,6 +233,170 @@ impl ProcIdentity {
     /// (`argv[1]` in `services` with a `hermes-agent` argv0).
     pub fn is_service(&self, services: &[&str]) -> bool {
         argv_is_service(&self.argv, services)
+    }
+
+    /// Settled capture for SIGNALING paths: [`Self::capture`]
+    /// reads argv, exe, and starttime as three separate reads,
+    /// so a process caught mid-exec can yield a tuple mixed
+    /// across two images. This captures twice ~25 ms apart and
+    /// returns the tuple only when both captures are identical
+    /// (retrying a few times for a just-forked child still in
+    /// its exec transition); `None` when the tuple never
+    /// settles — callers must then REFUSE to signal.
+    pub fn capture_settled(pid: u32) -> Option<Self> {
+        for _ in 0..3 {
+            let first = Self::capture(pid)?;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let second = Self::capture(pid)?;
+            if first == second {
+                return Some(second);
+            }
+        }
+        None
+    }
+}
+
+/// How a verified signal was delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalDelivery {
+    /// Via a pidfd held open across verification
+    /// (`pidfd_open` + `pidfd_send_signal`): the fd pins the
+    /// process, so PID reuse after verification cannot divert
+    /// the signal to a different process.
+    Pidfd,
+    /// Via numeric `kill(2)` immediately after a settled-tuple
+    /// re-verification (pidfd unavailable on this kernel or
+    /// platform). Residual: a PID recycled in the tiny window
+    /// between verification and `kill` could still receive the
+    /// signal; the settled tuple makes that window require an
+    /// exec-complete replacement process, not just a recycled
+    /// number.
+    KillFallback,
+}
+
+/// Signal the process named by `identity`, but only when a
+/// fresh settled capture still equals `identity` exactly.
+/// On Linux the signal goes through a pidfd opened BEFORE
+/// verification and held across it, so the verified process
+/// and the signalled process are the same by construction;
+/// when pidfd is unavailable (old kernel, non-Linux) it falls
+/// back to `kill(2)` immediately after verification (see
+/// [`SignalDelivery::KillFallback`] for the residual).
+/// Returns `None` — signalling nothing — when the tuple does
+/// not re-verify or delivery fails.
+pub fn signal_verified(identity: &ProcIdentity, signal: i32) -> Option<SignalDelivery> {
+    #[cfg(target_os = "linux")]
+    if let Some(delivery) = signal_via_pidfd(identity, signal) {
+        return delivery;
+    }
+    if ProcIdentity::capture_settled(identity.pid).as_ref() != Some(identity) {
+        return None;
+    }
+    // SAFETY: pid is the re-verified identity's pid; `signal`
+    // is the caller's SIGTERM/SIGKILL-class signal number.
+    let rc = unsafe { libc::kill(identity.pid as libc::pid_t, signal) };
+    (rc == 0).then_some(SignalDelivery::KillFallback)
+}
+
+/// Linux pidfd delivery: `Some(Some(Pidfd))` on delivery,
+/// `Some(None)` when this path owns the attempt but refuses
+/// or fails (never fall through to a racy numeric kill after
+/// a pidfd was held), `None` only when no pidfd could be
+/// opened at all (caller falls back to `kill(2)`).
+#[cfg(target_os = "linux")]
+fn signal_via_pidfd(identity: &ProcIdentity, signal: i32) -> Option<Option<SignalDelivery>> {
+    // SAFETY: pidfd_open with a plain pid and flags 0. The fd
+    // pins the process identity for as long as it is open.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, identity.pid as libc::pid_t, 0u32) };
+    if fd < 0 {
+        return None;
+    }
+    let verified = ProcIdentity::capture_settled(identity.pid).as_ref() == Some(identity);
+    let delivered = if verified {
+        // SAFETY: fd is a live pidfd for the verified process;
+        // NULL siginfo asks for plain signal delivery.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd,
+                signal as libc::c_int,
+                std::ptr::null_mut::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        rc == 0
+    } else {
+        false
+    };
+    // SAFETY: fd is owned by this call and closed exactly once.
+    unsafe { libc::close(fd as libc::c_int) };
+    Some(delivered.then_some(SignalDelivery::Pidfd))
+}
+
+/// Settled identity for `pid` restricted to a serving-daemon
+/// argv under `services`, additionally requiring the record's
+/// start-time fingerprint to agree when the record carries
+/// one (legacy bare records carry none). `None` — refuse to
+/// signal — when any check fails.
+pub fn settled_service_identity(record: &PidRecord, services: &[&str]) -> Option<ProcIdentity> {
+    let identity = ProcIdentity::capture_settled(record.pid)?;
+    if !identity.is_service(services) {
+        return None;
+    }
+    if let (Some(recorded), Some(current)) = (record.start_time, identity.start_time)
+        && recorded != current
+    {
+        return None;
+    }
+    Some(identity)
+}
+
+/// One readiness poll for a spawned gateway (mirrors the CLI
+/// `wait_gateway_ready` semantics in `hermes-cli`): the
+/// post-bind pid record, a live settled service identity under
+/// its start-time guard, and — when the concrete listener is
+/// known — a successful TCP accept probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayReady {
+    /// The record names THIS spawned pid and it serves.
+    Ready(u32),
+    /// A concurrent daemon's verified record published first.
+    Winner(u32),
+    /// Neither: keep polling until the caller's budget ends.
+    NotReady,
+}
+
+/// One bounded TCP connect: true when something accepts on
+/// `addr` (the CLI readiness helper's 200 ms probe).
+fn listener_accepts(addr: std::net::SocketAddr) -> bool {
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok()
+}
+
+/// Single readiness poll (see [`GatewayReady`]); sleep-free so
+/// callers keep their own poll cadence and budget handling.
+pub fn gateway_ready_poll_once(
+    home: &Path,
+    spawned_pid: u32,
+    listener: Option<std::net::SocketAddr>,
+) -> GatewayReady {
+    let Some(record) = read_pid_record(&home.join(PID_FILENAME)) else {
+        return GatewayReady::NotReady;
+    };
+    if record.pid == spawned_pid {
+        let ready = record_pid_is_live(&record)
+            && settled_service_identity(&record, &SERVICE_ARGV1).is_some()
+            && listener.is_none_or(listener_accepts);
+        if ready {
+            GatewayReady::Ready(spawned_pid)
+        } else {
+            GatewayReady::NotReady
+        }
+    } else if record_pid_is_live(&record)
+        && settled_service_identity(&record, &SERVICE_ARGV1).is_some()
+    {
+        GatewayReady::Winner(record.pid)
+    } else {
+        GatewayReady::NotReady
     }
 }
 
@@ -853,6 +1017,95 @@ mod tests {
             std::process::id()
         );
         lock.publish_record().expect("own republish allowed");
+    }
+
+    /// Polls until `pid`'s capture shows `argv1` (a just-spawned
+    /// child transits fork→exec with parent-shaped readings).
+    #[cfg(target_os = "linux")]
+    fn wait_sleeper_identity(pid: u32, argv1: &str) -> ProcIdentity {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(identity) = ProcIdentity::capture(pid)
+                && identity.argv1 == argv1
+            {
+                return identity;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sleeper identity never appeared"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settled_capture_agrees_and_signal_verified_terminates_sleeper() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let _ = wait_sleeper_identity(pid, "30");
+        let settled = ProcIdentity::capture_settled(pid).expect("stable sleeper tuple settles");
+        assert_eq!(settled.argv1, "30");
+        let delivery = signal_verified(&settled, libc::SIGTERM).expect("verified signal delivered");
+        assert_eq!(delivery, SignalDelivery::Pidfd, "pidfd path on Linux");
+        let status = child.wait().expect("wait sleeper");
+        assert!(!status.success(), "sleeper terminated by signal: {status}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signal_verified_refuses_mismatched_identity() {
+        let mut a = std::process::Command::new("sleep")
+            .arg("31")
+            .spawn()
+            .expect("spawn sleep a");
+        let mut b = std::process::Command::new("sleep")
+            .arg("32")
+            .spawn()
+            .expect("spawn sleep b");
+        let identity_a = wait_sleeper_identity(a.id(), "31");
+        let _ = wait_sleeper_identity(b.id(), "32");
+        // A's tuple transplanted onto B's pid must refuse: the
+        // settled capture of B never equals A's tuple.
+        let transplanted = ProcIdentity {
+            pid: b.id(),
+            ..identity_a.clone()
+        };
+        assert_eq!(signal_verified(&transplanted, libc::SIGTERM), None);
+        assert!(pid_is_live(b.id()), "bystander b was not signalled");
+        let _ = signal_verified(
+            &ProcIdentity::capture_settled(b.id()).expect("b settles"),
+            libc::SIGTERM,
+        );
+        let _ = signal_verified(&identity_a, libc::SIGTERM);
+        let _ = a.wait();
+        let _ = b.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settled_capture_none_for_dead_pid() {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        let _ = child.wait();
+        assert!(ProcIdentity::capture_settled(pid).is_none());
+    }
+
+    #[test]
+    fn listener_accepts_probes_live_and_closed_ports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+        let addr = listener.local_addr().expect("probe addr");
+        assert!(listener_accepts(addr), "listening socket accepts");
+        // A just-released ephemeral port refuses (nothing bound).
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let dead_addr = probe.local_addr().expect("dead addr");
+        drop(probe);
+        assert!(!listener_accepts(dead_addr), "closed port refuses");
     }
 
     #[test]

@@ -123,12 +123,18 @@ fn read_env_file(home: &Path) -> BTreeMap<String, String> {
 }
 
 fn write_env_file(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
+    write_env_file_locked(home, values)
+}
+
+/// `.env` write for callers already holding the config write lock
+/// across their read–modify–write (the lock is not re-entrant).
+fn write_env_file_locked(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
     let mut text = String::new();
     for (key, value) in values {
         text.push_str(&format!("{key}={value}\n"));
     }
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
     hermes_config::atomic_write_preserving_mode(&env_path_of(home), text.as_bytes(), 0o600)
         .map_err(|e| server_err(e.to_string()))
 }
@@ -137,6 +143,13 @@ fn env_set(home: &Path, key: &str, value: &str) -> ApiResult<()> {
     let mut values = read_env_file(home);
     values.insert(key.to_owned(), value.to_owned());
     write_env_file(home, &values)
+}
+
+/// [`env_set`] for callers already holding the config write lock.
+fn env_set_locked(home: &Path, key: &str, value: &str) -> ApiResult<()> {
+    let mut values = read_env_file(home);
+    values.insert(key.to_owned(), value.to_owned());
+    write_env_file_locked(home, &values)
 }
 
 fn env_remove(home: &Path, key: &str) -> ApiResult<()> {
@@ -392,7 +405,7 @@ fn apply_aux_entry(
                         "_"
                     )
                 );
-                env_set(home, &env_name, key.trim())?;
+                env_set_locked(home, &env_name, key.trim())?;
                 slot_obj.insert("api_key".into(), json!(format!("${{{env_name}}}")));
             }
             Some(_) => {
@@ -415,6 +428,14 @@ pub async fn put_auxiliary(
     let home = match profile_home(&state, profile.as_deref()) {
         Ok(h) => h,
         Err(e) => return e,
+    };
+    // Hold the shared config flock across re-read, merge, and
+    // write so a concurrent writer's edits merge, not clobber.
+    // (`apply_aux_entry` writes `.env` through the locked variant;
+    // the flock is not re-entrant.)
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
     };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
@@ -453,7 +474,7 @@ pub async fn put_auxiliary(
         if let Some(obj) = config.as_object_mut() {
             obj.insert("auxiliary".into(), Value::Object(aux));
         }
-        if let Err(e) = write_config_file(&home, &config) {
+        if let Err(e) = write_config_file_locked(&home, &config) {
             return e;
         }
         let mut out = auxiliary_response(&config);
@@ -531,7 +552,7 @@ pub async fn put_auxiliary(
     if let Some(obj) = config.as_object_mut() {
         obj.insert("auxiliary".into(), Value::Object(aux));
     }
-    if let Err(e) = write_config_file(&home, &config) {
+    if let Err(e) = write_config_file_locked(&home, &config) {
         return e;
     }
     let mut out = auxiliary_response(&config);
@@ -2673,6 +2694,39 @@ mod tests {
         )
         .await;
         assert_eq!(bad2.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Regression (M3): `put_auxiliary` holds the config flock
+    /// across re-read and write; an entry carrying `api_key` must
+    /// still complete (its `.env` write goes through the locked
+    /// variant — the flock is not re-entrant) and persist both the
+    /// config env reference and the `.env` value.
+    #[tokio::test]
+    async fn aux_put_with_api_key_writes_env_under_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let put = body_json(
+            put_auxiliary(
+                State(state.clone()),
+                uri("/api/model/auxiliary"),
+                Json(json!({ "tasks": [
+                    { "task": "vision", "provider": "anthropic", "model": "claude-x", "api_key": "aux-secret-key-1" },
+                ] })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(put["ok"], true, "put with api_key: {put}");
+        let on_disk = std::fs::read_to_string(dir.path().join("config.yaml")).expect("config");
+        assert!(
+            on_disk.contains("${HERMES_AUX_VISION_API_KEY}"),
+            "config carries env reference: {on_disk}"
+        );
+        let env_text = std::fs::read_to_string(dir.path().join(".env")).expect(".env");
+        assert!(
+            env_text.contains("HERMES_AUX_VISION_API_KEY=aux-secret-key-1"),
+            ".env carries the key: {env_text}"
+        );
     }
 
     #[tokio::test]

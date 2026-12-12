@@ -45,7 +45,14 @@ pub const VISION_ANALYZE_NAME: &str = "vision_analyze";
 /// applied to both fetched bodies and local files before decoding.
 pub const VISION_MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
 /// Upstream HTTP download timeout default (`_VISION_DOWNLOAD_TIMEOUT`).
+/// One deadline for the whole download: it is computed before the
+/// first guard resolution, so DNS time counts against it, and the
+/// remaining budget is what each hop's transport call gets.
 pub const VISION_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum redirects followed manually per download. Every hop's
+/// `Location` is resolved and revalidated through the SSRF guard
+/// before it is requested; exceeding this count refuses the download.
+pub const VISION_MAX_REDIRECTS: usize = 5;
 /// Legacy env override for the auxiliary vision model (upstream
 /// `_configured_aux_model` env rung).
 pub const AUXILIARY_VISION_MODEL_ENV: &str = "AUXILIARY_VISION_MODEL";
@@ -113,7 +120,11 @@ pub struct VisionToolConfig {
     /// Roots local image paths must stay under (canonicalized;
     /// conventionally the workspace base dir and the profile home).
     pub roots: Vec<PathBuf>,
-    /// HTTP transport for https image downloads.
+    /// HTTP transport for https image downloads. It must not follow
+    /// redirects itself (redirect policy `none`, as
+    /// `ReqwestTransport::new()`/`no_redirect()` provide): the
+    /// download path follows 3xx responses manually and revalidates
+    /// every hop, which a redirect-following transport would defeat.
     pub download_transport: Arc<dyn HttpTransport>,
     /// DNS resolver for the SSRF guard; `None` uses the system
     /// resolver ([`crate::url_guard::validate_public_https_url`]).
@@ -264,44 +275,174 @@ async fn prepare_image(config: &VisionToolConfig, input: &str) -> Result<Prepare
     bytes_to_data_url(&bytes)
 }
 
-/// SSRF-guarded download: guard first (refusals never reach the
-/// transport), then one GET under the timeout and byte caps.
+/// SSRF-guarded download with manual, per-hop redirect handling.
+///
+/// One deadline ([`VISION_DOWNLOAD_TIMEOUT`]) is computed before the
+/// first guard resolution, so DNS time counts against it; each hop
+/// then runs the guard under the remaining budget and the transport
+/// call gets whatever budget remains. Redirects are followed here,
+/// not by the transport (see the `download_transport` field doc):
+/// every `Location` is resolved against the current URL and
+/// revalidated through the guard (https only, SSRF rules) before it
+/// is requested, at most [`VISION_MAX_REDIRECTS`] times. Bodies are
+/// read through `execute_limited`, which caps retained bytes while
+/// streaming instead of after buffering.
 async fn download_image(config: &VisionToolConfig, url: &str) -> Result<Vec<u8>, String> {
-    match &config.dns_resolver {
-        Some(resolver) => validate_public_https_url_with(url, resolver.as_ref()).await?,
-        None => crate::url_guard::validate_public_https_url(url).await?,
-    };
-    let req = HttpRequest {
-        method: "GET".into(),
-        url: url.to_string(),
-        headers: vec![
-            ("user-agent".into(), DOWNLOAD_USER_AGENT.into()),
-            ("accept".into(), "image/*,*/*;q=0.8".into()),
-        ],
-        body: HttpBody::Empty,
-    };
-    let resp = tokio::time::timeout(
-        VISION_DOWNLOAD_TIMEOUT,
-        config.download_transport.execute(&req),
-    )
-    .await
-    .map_err(|_| {
+    let deadline = std::time::Instant::now() + VISION_DOWNLOAD_TIMEOUT;
+    let timeout_message = || {
         format!(
             "image download timed out after {}s",
             VISION_DOWNLOAD_TIMEOUT.as_secs()
         )
-    })?
-    .map_err(|e| format!("image download failed: {e}"))?;
-    if !(200..300).contains(&resp.status) {
-        return Err(format!("image download returned HTTP {}", resp.status));
+    };
+    let remaining = |deadline: std::time::Instant| {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+    };
+    let mut current_url = url.to_string();
+    for hop in 0..=VISION_MAX_REDIRECTS {
+        let budget = remaining(deadline).ok_or_else(timeout_message)?;
+        let guarded: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
+        > = match &config.dns_resolver {
+            Some(resolver) => Box::pin(validate_public_https_url_with(
+                &current_url,
+                resolver.as_ref(),
+            )),
+            None => Box::pin(crate::url_guard::validate_public_https_url(&current_url)),
+        };
+        tokio::time::timeout(budget, guarded)
+            .await
+            .map_err(|_| timeout_message())??;
+        let budget = remaining(deadline).ok_or_else(timeout_message)?;
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: current_url.clone(),
+            headers: vec![
+                ("user-agent".into(), DOWNLOAD_USER_AGENT.into()),
+                ("accept".into(), "image/*,*/*;q=0.8".into()),
+            ],
+            body: HttpBody::Empty,
+        };
+        let resp = tokio::time::timeout(
+            budget,
+            config
+                .download_transport
+                .execute_limited(&req, VISION_MAX_DOWNLOAD_BYTES),
+        )
+        .await
+        .map_err(|_| timeout_message())?
+        .map_err(|e| format!("image download failed: {e}"))?;
+        if is_redirect_status(resp.status) {
+            if hop >= VISION_MAX_REDIRECTS {
+                return Err(format!(
+                    "image download exceeded {VISION_MAX_REDIRECTS} redirects"
+                ));
+            }
+            let location = resp.header("location").ok_or_else(|| {
+                format!(
+                    "image download redirect HTTP {} had no Location header",
+                    resp.status
+                )
+            })?;
+            current_url = resolve_redirect_location(&current_url, location)?;
+            continue;
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("image download returned HTTP {}", resp.status));
+        }
+        if resp.body.len() > VISION_MAX_DOWNLOAD_BYTES {
+            return Err(format!(
+                "image too large ({} bytes, max {VISION_MAX_DOWNLOAD_BYTES})",
+                resp.body.len()
+            ));
+        }
+        return Ok(resp.body);
     }
-    if resp.body.len() > VISION_MAX_DOWNLOAD_BYTES {
-        return Err(format!(
-            "image too large ({} bytes, max {VISION_MAX_DOWNLOAD_BYTES})",
-            resp.body.len()
+    Err(format!(
+        "image download exceeded {VISION_MAX_REDIRECTS} redirects"
+    ))
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Resolve a redirect `Location` against the current URL, without a
+/// URL crate: absolute URLs pass through (the guard revalidates them
+/// next hop), scheme-relative and path-relative references inherit
+/// scheme/authority/path from the current URL, and fragments are
+/// dropped. The result is only ever a candidate — it is requested
+/// solely after passing [`validate_public_https_url_with`].
+fn resolve_redirect_location(current_url: &str, location: &str) -> Result<String, String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("image download redirect had an empty Location".to_string());
+    }
+    if location.starts_with('#') {
+        return Err("image download redirect to a fragment-only Location is refused".to_string());
+    }
+    let location = location.split('#').next().unwrap_or(location);
+    if location.contains("://") {
+        return Ok(location.to_string());
+    }
+    let Some((scheme, rest)) = current_url.split_once("://") else {
+        return Err("image download redirect could not be resolved".to_string());
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let current_path = rest[authority_end..].split(['?', '#']).next().unwrap_or("");
+    if let Some(after_slashes) = location.strip_prefix("//") {
+        return Ok(format!("{scheme}://{after_slashes}"));
+    }
+    if let Some(query) = location.strip_prefix('?') {
+        let base_path = if current_path.is_empty() {
+            "/"
+        } else {
+            current_path
+        };
+        return Ok(format!("{scheme}://{authority}{base_path}?{query}"));
+    }
+    let (location_path, location_suffix) = match location.find('?') {
+        Some(idx) => (&location[..idx], &location[idx..]),
+        None => (location, ""),
+    };
+    if location_path.starts_with('/') {
+        return Ok(format!(
+            "{scheme}://{authority}{}{location_suffix}",
+            normalize_absolute_path(location_path)
         ));
     }
-    Ok(resp.body)
+    let directory = match current_path.rfind('/') {
+        Some(idx) => &current_path[..=idx],
+        None => "/",
+    };
+    Ok(format!(
+        "{scheme}://{authority}{}{location_suffix}",
+        normalize_absolute_path(&format!("{directory}{location_path}"))
+    ))
+}
+
+/// Remove `.`/`..` segments from an absolute path (RFC 3986
+/// `remove_dot_segments`, stack form; `..` never climbs above root).
+fn normalize_absolute_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
 }
 
 /// Sniff, decode-validate, downscale to the upstream 1568px cap, and
@@ -363,5 +504,220 @@ async fn resolve_local_image(roots: &[PathBuf], input: &str) -> Result<PathBuf, 
         ))
     } else {
         Err(format!("image file not found: {input}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_media::transport::HttpResponse;
+    use hermes_media::{MediaError, Result as MediaResult};
+    use std::collections::VecDeque;
+    use std::net::IpAddr;
+    use std::sync::Mutex;
+
+    /// Recording fake download transport with queued responses. It
+    /// does not follow redirects (like a policy-`none` transport):
+    /// a 302 is returned to the caller for manual hop handling.
+    struct FakeHttp {
+        requests: Arc<Mutex<Vec<HttpRequest>>>,
+        responses: Mutex<VecDeque<HttpResponse>>,
+    }
+
+    impl FakeHttp {
+        fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                responses: Mutex::new(responses.into()),
+            })
+        }
+        fn captured_urls(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.url.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for FakeHttp {
+        async fn execute(&self, req: &HttpRequest) -> MediaResult<HttpResponse> {
+            self.requests.lock().unwrap().push(req.clone());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| MediaError::Transport {
+                    provider: "fake-http".into(),
+                    detail: "no queued response".into(),
+                })
+        }
+    }
+
+    fn config_for(fake: &Arc<FakeHttp>) -> VisionToolConfig {
+        let mut config = VisionToolConfig::new(
+            Arc::new(hermes_llm::FakeTransport::new()),
+            "vision-model",
+            vec![],
+            fake.clone(),
+        );
+        // Public answers for ordinary hosts; a private answer for the
+        // "evil" host a redirect might steer the download toward.
+        config.dns_resolver = Some(Arc::new(|host: String| {
+            Box::pin(async move {
+                if host == "evil.example.test" {
+                    Ok(vec!["192.168.1.9".parse::<IpAddr>().unwrap()])
+                } else {
+                    Ok(vec!["93.184.216.34".parse::<IpAddr>().unwrap()])
+                }
+            })
+        }));
+        config
+    }
+
+    fn redirect_to(location: &str) -> HttpResponse {
+        HttpResponse {
+            status: 302,
+            headers: vec![("location".into(), location.to_string())],
+            body: vec![],
+        }
+    }
+
+    fn ok_body(body: Vec<u8>) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: vec![],
+            body,
+        }
+    }
+
+    /// Regression (H1a): a redirect to a private/metadata/http/userinfo
+    /// target is refused by re-running the guard on the hop, and the
+    /// target is never requested. Before the fix the transport either
+    /// followed such redirects unchecked or the download failed only
+    /// as a bare "HTTP 302" with no per-hop refusal.
+    #[tokio::test]
+    async fn vision_redirect_to_private_url_refused_per_hop() {
+        for (location, needle) in [
+            ("https://evil.example.test/secret.png", "non-public"),
+            ("https://169.254.169.254/latest/meta-data", "IP literal"),
+            (
+                "https://metadata.google.internal/computeMetadata/v1",
+                "metadata",
+            ),
+            ("http://images.example.test/dog.png", "https"),
+            ("https://user:pass@images.example.test/dog.png", "userinfo"),
+        ] {
+            let fake = FakeHttp::new(vec![redirect_to(location)]);
+            let config = config_for(&fake);
+            let err = download_image(&config, "https://images.example.test/dog.png")
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains(needle),
+                "Location {location}: refusal {err:?} should mention {needle}"
+            );
+            assert_eq!(
+                fake.captured_urls(),
+                ["https://images.example.test/dog.png"],
+                "Location {location}: refused hop must never be requested"
+            );
+        }
+    }
+
+    /// Regression (H1a): a redirect to another public URL is followed
+    /// manually (relative resolves against the current URL) and the
+    /// final body is returned. Before the fix this failed as HTTP 302.
+    #[tokio::test]
+    async fn vision_redirect_to_public_url_followed_manually() {
+        let fake = FakeHttp::new(vec![
+            redirect_to("/final/dog.png"),
+            ok_body(b"png-bytes".to_vec()),
+        ]);
+        let config = config_for(&fake);
+        let bytes = download_image(&config, "https://images.example.test/start/dog.png")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"png-bytes");
+        assert_eq!(
+            fake.captured_urls(),
+            [
+                "https://images.example.test/start/dog.png",
+                "https://images.example.test/final/dog.png",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn vision_redirect_loop_is_bounded() {
+        let fake = FakeHttp::new(
+            (0..=VISION_MAX_REDIRECTS)
+                .map(|_| redirect_to("https://images.example.test/loop.png"))
+                .collect(),
+        );
+        let config = config_for(&fake);
+        let err = download_image(&config, "https://images.example.test/loop.png")
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
+        assert_eq!(
+            fake.captured_urls().len(),
+            VISION_MAX_REDIRECTS + 1,
+            "initial request plus one per followed redirect"
+        );
+    }
+
+    /// Regression (H1c): an oversized download body is refused by the
+    /// capped transport read (`execute_limited` with the 50 MiB const),
+    /// not accepted and measured only after buffering by the caller.
+    #[tokio::test]
+    async fn vision_oversized_body_refused_under_cap() {
+        let fake = FakeHttp::new(vec![ok_body(vec![0u8; VISION_MAX_DOWNLOAD_BYTES + 1])]);
+        let config = config_for(&fake);
+        let err = download_image(&config, "https://images.example.test/big.png")
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(
+            err.contains(&VISION_MAX_DOWNLOAD_BYTES.to_string()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn redirect_location_resolution() {
+        let base = "https://images.example.test/a/b/pic.png?x=1";
+        assert_eq!(
+            resolve_redirect_location(base, "https://cdn.example.test/i.png").unwrap(),
+            "https://cdn.example.test/i.png"
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "//cdn.example.test/i.png").unwrap(),
+            "https://cdn.example.test/i.png"
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "/rooted.png").unwrap(),
+            "https://images.example.test/rooted.png"
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "next.png").unwrap(),
+            "https://images.example.test/a/b/next.png"
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "../up.png").unwrap(),
+            "https://images.example.test/a/up.png"
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "?y=2").unwrap(),
+            "https://images.example.test/a/b/pic.png?y=2"
+        );
+        assert_eq!(
+            resolve_redirect_location(base, "next.png#frag").unwrap(),
+            "https://images.example.test/a/b/next.png"
+        );
+        assert!(resolve_redirect_location(base, "").is_err());
+        assert!(resolve_redirect_location(base, "#only").is_err());
     }
 }

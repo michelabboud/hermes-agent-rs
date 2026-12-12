@@ -75,6 +75,11 @@ pub type DeltaSender = mpsc::Sender<String>;
 pub struct RespondRequest {
     /// ACP session id (also the mapped hermes session id in gateway mode).
     pub session_id: String,
+    /// Session working directory captured at
+    /// `session/new` / `session/load` / `session/resume` (`"."` when
+    /// the client sent none). The production factory binds the
+    /// turn's tools to this directory instead of the launcher's.
+    pub cwd: String,
     /// Prompt content blocks, in order.
     pub prompt: Vec<PromptBlock>,
     /// Cancellation signal for this turn.
@@ -122,13 +127,16 @@ pub trait AcpResponder: Send + Sync {
         false
     }
 
-    /// Stored history for `session_id`, in transcript order, or
-    /// `None` when the session is unknown (or loading fails — the
-    /// server reports both honestly as "session not found" for
-    /// `session/load` and mints a fresh session for
-    /// `session/resume`, matching upstream).
-    async fn load_history(&self, _session_id: &str) -> Option<Vec<MessageRecord>> {
-        None
+    /// Stored history for `session_id`, in transcript order:
+    /// `Ok(Some(records))` when a non-empty history exists,
+    /// `Ok(None)` when the session is unknown or has no stored
+    /// messages, and `Err(detail)` when the store itself failed.
+    /// The server maps those honestly: unknown is "session not
+    /// found" for `session/load` (fresh session for resume,
+    /// upstream semantics), while a store failure is an internal
+    /// error and never a synthesized empty session.
+    async fn load_history(&self, _session_id: &str) -> Result<Option<Vec<MessageRecord>>, String> {
+        Ok(None)
     }
 }
 
@@ -206,12 +214,16 @@ impl AcpResponder for EchoResponder {
 pub trait AgentFactory: Send + Sync {
     /// Agent for one turn in `session_id`, already carrying
     /// `cancel` (fired by the ACP cancel watcher) and `observer`
-    /// (streaming text deltas back). Errors are surfaced to the
-    /// client as a `refusal` turn carrying the error text — never
-    /// a fake reply.
+    /// (streaming text deltas back). `cwd` is the session working
+    /// directory from `session/new` / `session/load` /
+    /// `session/resume`; the factory must bind the turn's tools to
+    /// it (never silently fall back to the launcher's directory).
+    /// Errors are surfaced to the client as a `refusal` turn
+    /// carrying a short error detail — never a fake reply.
     async fn build_agent(
         &self,
         session_id: &str,
+        cwd: &str,
         cancel: CancellationToken,
         observer: Arc<dyn TurnObserver>,
     ) -> Result<Agent, String>;
@@ -249,6 +261,33 @@ impl TurnObserver for ChannelObserver {
     fn on_tool_result(&self, _name: &str, _is_error: bool, _preview: &str) {}
 }
 
+/// Short failure detail for a refusal payload: the first line of
+/// `raw`, capped at 200 chars. Callers prefix the failure kind
+/// (`auth_failed: HTTP 401 …`); implementations must not embed
+/// secret values in the strings they pass here — the cap bounds
+/// length, it is not a redactor.
+pub(crate) fn short_error_detail(raw: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let first = raw.lines().next().unwrap_or("").trim();
+    if first.chars().count() <= MAX_CHARS {
+        first.to_string()
+    } else {
+        let mut out: String = first.chars().take(MAX_CHARS - 3).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// `kind: detail` refusal text, capped via [`short_error_detail`].
+fn refusal_detail(kind: &str, raw: &str) -> String {
+    let detail = short_error_detail(raw);
+    if detail.is_empty() {
+        short_error_detail(kind)
+    } else {
+        short_error_detail(&format!("{kind}: {detail}"))
+    }
+}
+
 /// Map a finished agent turn onto an ACP stop reason.
 fn stop_reason_for(result: &TurnResult) -> StopReason {
     if result.interrupted {
@@ -263,8 +302,10 @@ fn stop_reason_for(result: &TurnResult) -> StopReason {
         hermes_agent::REASON_TRUNCATED => StopReason::MaxTokens,
         // ACP has no error stop reason; every other failure (auth,
         // billing, retries exhausted, persistence, …) ends the
-        // turn as a refusal. The failure text itself is streamed
-        // as a delta by the responder when nothing else streamed.
+        // turn as a refusal. The responder returns the failure
+        // kind + short detail as a `ResponderError` so the server
+        // attaches it to the refusal payload even when text
+        // already streamed this turn.
         _ => StopReason::Refusal,
     }
 }
@@ -292,10 +333,11 @@ impl AcpResponder for AgentResponder {
         true
     }
 
-    async fn load_history(&self, session_id: &str) -> Option<Vec<MessageRecord>> {
+    async fn load_history(&self, session_id: &str) -> Result<Option<Vec<MessageRecord>>, String> {
         match self.factory.load_messages(session_id).await {
-            Ok(records) if !records.is_empty() => Some(records),
-            _ => None,
+            Ok(records) if !records.is_empty() => Ok(Some(records)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -314,15 +356,19 @@ impl AcpResponder for AgentResponder {
         let cancel = CancellationToken::new();
         let agent = match self
             .factory
-            .build_agent(&request.session_id, cancel.clone(), observer)
+            .build_agent(&request.session_id, &request.cwd, cancel.clone(), observer)
             .await
         {
             Ok(agent) => agent,
             Err(error) => {
                 // Surface the honest failure (missing key, paused,
-                // …) as the turn's text; never a fabricated reply.
-                let _ = deltas.send(error).await;
-                return Ok(StopReason::Refusal);
+                // …) as the turn's text and as the refusal detail;
+                // never a fabricated reply.
+                let detail = refusal_detail("agent_build_failed", &error);
+                if deltas.send(short_error_detail(&error)).await.is_err() {
+                    return Ok(StopReason::Cancelled);
+                }
+                return Err(ResponderError(detail));
             }
         };
 
@@ -355,6 +401,25 @@ impl AcpResponder for AgentResponder {
         match outcome {
             Ok(result) => {
                 let stop = stop_reason_for(&result);
+                if stop == StopReason::Refusal {
+                    // Provider/infrastructure/content-policy failure:
+                    // carry kind + short detail on the refusal even
+                    // when text already streamed (previously the
+                    // detail was lost in exactly that case). When
+                    // nothing streamed, also surface the short
+                    // detail as the turn's text.
+                    let raw = result.final_response.as_deref().unwrap_or("");
+                    if forwarded.load(Ordering::SeqCst) == 0
+                        && !raw.is_empty()
+                        && deltas.send(short_error_detail(raw)).await.is_err()
+                    {
+                        return Ok(StopReason::Cancelled);
+                    }
+                    return Err(ResponderError(refusal_detail(
+                        &result.turn_exit_reason,
+                        raw,
+                    )));
+                }
                 // Burst paths that never reached the observer (none
                 // in the agent loop today, but keep the contract):
                 // stream the final text once instead of losing it.
@@ -368,13 +433,16 @@ impl AcpResponder for AgentResponder {
                 Ok(stop)
             }
             Err(error) => {
-                if forwarded.load(Ordering::SeqCst) > 0 {
-                    Ok(StopReason::Refusal)
-                } else if deltas.send(error.to_string()).await.is_err() {
-                    Ok(StopReason::Cancelled)
-                } else {
-                    Ok(StopReason::Refusal)
+                let detail = refusal_detail("transport_failed", &error.to_string());
+                if forwarded.load(Ordering::SeqCst) == 0
+                    && deltas
+                        .send(short_error_detail(&error.to_string()))
+                        .await
+                        .is_err()
+                {
+                    return Ok(StopReason::Cancelled);
                 }
+                Err(ResponderError(detail))
             }
         }
     }
@@ -405,11 +473,25 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn short_error_detail_caps_at_200_chars_first_line() {
+        let long = format!("{}\nsecond line must not leak", "x".repeat(300));
+        let short = short_error_detail(&long);
+        assert_eq!(short.chars().count(), 200);
+        assert!(short.ends_with("..."), "{short}");
+        assert_eq!(
+            short_error_detail("  HTTP 401 unauthorized  \nignored"),
+            "HTTP 401 unauthorized"
+        );
+        assert_eq!(refusal_detail("auth_failed", ""), "auth_failed");
+    }
+
     #[tokio::test]
     async fn echo_streams_words_then_end_turn() {
         let (tx, mut rx) = mpsc::channel(8);
         let req = RespondRequest {
             session_id: "s1".into(),
+            cwd: ".".into(),
             prompt: vec![PromptBlock {
                 kind: "text".into(),
                 text: "hello brave world".into(),

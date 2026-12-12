@@ -296,13 +296,13 @@ fn read_env_file(home: &Path) -> BTreeMap<String, String> {
     out
 }
 
-fn write_env_file(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
+/// `.env` write for callers holding the config write lock across
+/// their read–modify–write (the lock is not re-entrant).
+fn write_env_file_locked(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
     let mut text = String::new();
     for (key, value) in values {
         text.push_str(&format!("{key}={value}\n"));
     }
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
     hermes_config::atomic_write_preserving_mode(&env_path_of(home), text.as_bytes(), 0o600)
         .map_err(|e| server_err(e.to_string()))
 }
@@ -1285,7 +1285,6 @@ pub async fn put_env(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let mut values = read_env_file(&home);
     let updates: Vec<(String, Option<String>)> = if let (Some(key), Some(value)) =
         (body.get("key").and_then(Value::as_str), body.get("value"))
     {
@@ -1308,6 +1307,13 @@ pub async fn put_env(
     } else {
         return bad("env body must be an object or {key, value}");
     };
+    // Hold the shared config flock across re-read, merge, and
+    // write so a concurrent writer's edits merge, not clobber.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
+    let mut values = read_env_file(&home);
     for (key, value) in updates {
         match value {
             Some(v) => {
@@ -1318,7 +1324,7 @@ pub async fn put_env(
             }
         }
     }
-    if let Err(e) = write_env_file(&home, &values) {
+    if let Err(e) = write_env_file_locked(&home, &values) {
         return e;
     }
     Json(env_rows(&home)).into_response()
@@ -1339,9 +1345,15 @@ pub async fn delete_env(State(state): State<DashboardState>, uri: axum::http::Ur
     let Some(key) = key else {
         return bad("missing key");
     };
+    // Hold the shared config flock across re-read and write so a
+    // concurrent writer's edits merge, not clobber.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
     let mut values = read_env_file(&home);
     values.remove(&key);
-    if let Err(e) = write_env_file(&home, &values) {
+    if let Err(e) = write_env_file_locked(&home, &values) {
         return e;
     }
     Json(env_rows(&home)).into_response()

@@ -1241,6 +1241,20 @@ impl CronStore {
         if changed != 1 {
             return Ok(None);
         }
+        if snapshot.claim_token.is_some() {
+            // Takeover of an expired claim: settle the superseded
+            // owner's claimed attempt(s) failed in THIS transaction
+            // (before our own attempt row exists), so no stale
+            // `claimed` row survives beside the new one and a later
+            // settle by the old owner cannot clear the only token
+            // expiry recovery would search for.
+            fail_all_claimed_attempts(
+                &tx,
+                job_id,
+                "claim superseded by takeover after lease expiry",
+                now_s,
+            )?;
+        }
         if skip {
             // Book missed, fast-forward/retire, release the just-taken claim.
             let missed_count = slots;
@@ -1377,6 +1391,17 @@ impl CronStore {
         if changed != 1 {
             return Ok(None);
         }
+        if snapshot.claim_token.is_some() {
+            // Takeover of an expired claim: settle the superseded
+            // owner's claimed attempt(s) failed in THIS transaction
+            // (before our own attempt row exists) — see `claim_due`.
+            fail_all_claimed_attempts(
+                &tx,
+                job_id,
+                "claim superseded by takeover after lease expiry",
+                now_s,
+            )?;
+        }
         tx.execute(
             "INSERT INTO attempts (id, job_id, scheduled_ts, claimed_ts, status, missed_count) \
              VALUES (?1, ?2, ?3, ?4, 'claimed', 0)",
@@ -1395,10 +1420,15 @@ impl CronStore {
     }
 
     /// Refresh a live claim's lease (Python `heartbeat_fire_claim`):
-    /// compare-and-refresh on the token AND the attempt id, so a stale
-    /// runner cannot extend a claim another owner has since taken —
-    /// nor keep one alive after its own attempt row was settled or
-    /// superseded by a takeover. Returns whether we still own it.
+    /// compare-and-refresh on the token AND the attempt id AND a
+    /// still-unexpired lease, so a stale runner cannot extend a
+    /// claim another owner has since taken, keep one alive after
+    /// its own attempt row was settled or superseded by a takeover,
+    /// or resurrect a claim whose lease already expired (a beat
+    /// arriving after `claim_expires_ts` — e.g. after heartbeat
+    /// backoff outlived the TTL — returns `false` and the caller
+    /// cancels instead of extending a dead claim). Returns whether
+    /// we still own it.
     pub fn heartbeat_claim(
         &self,
         job_id: &str,
@@ -1412,6 +1442,7 @@ impl CronStore {
         let changed = conn.execute(
             "UPDATE jobs SET claim_at_ts = ?3, claim_expires_ts = ?4, updated_ts = ?3 \
              WHERE id = ?1 AND claim_token = ?2 \
+               AND claim_expires_ts IS NOT NULL AND claim_expires_ts > ?3 \
                AND EXISTS (SELECT 1 FROM attempts \
                            WHERE id = ?5 AND job_id = jobs.id AND status = 'claimed')",
             params![job_id, token, now_s, now_s + claim_ttl_seconds, attempt_id],
@@ -2000,12 +2031,15 @@ pub struct DelegationRecord {
 /// Settle EVERY `claimed` attempt row of one job as `failed` with
 /// `error` inside an open transaction, returning the settled ids in
 /// claim order. A job holds at most one live claim token, but a
-/// takeover (lease expired, next owner claimed) can leave the prior
-/// owner's attempt row still `claimed` beside the new one — failing
-/// only the latest row would strand the older row `claimed` forever
-/// and let its owner believe it still holds the job. Selection is by
-/// job + claimed state, never latest-row. Callers still clear the
-/// claim fields so a legacy half-claim (no claimed row) cannot wedge.
+/// crashed owner's attempt row can still be `claimed` when its
+/// lease expires — failing only the latest row would strand the
+/// older row `claimed` forever and let its owner believe it still
+/// holds the job. Selection is by job + claimed state, never
+/// latest-row. Callers still clear the claim fields so a legacy
+/// half-claim (no claimed row) cannot wedge. The claim paths
+/// (`claim_due`/`claim_manual`) also settle superseded rows here
+/// in the takeover transaction itself; expiry recovery remains
+/// the backstop for claims no takeover ever replaced.
 fn fail_all_claimed_attempts(
     tx: &rusqlite::Transaction<'_>,
     job_id: &str,
@@ -2141,6 +2175,46 @@ fn guard_cron_db_path(path: &Path) -> CronResult<PathBuf> {
             path.display(),
             resolved.display()
         )));
+    }
+    // Sibling-alias refusal (H5): the basename check in `open`
+    // examines the SUPPLIED name, so an in-home `cron.db` symlink
+    // onto `state.db` (same directory, so the parent check below
+    // passes) would slip through and open the sibling's database
+    // under cron's writer lock. Refuse when the canonical target
+    // IS a sibling-owned database in the canonical parent dir —
+    // by resolved path, or by (device, inode) identity.
+    for sibling in SIBLING_DB_BASENAMES {
+        let sibling_path = canonical_parent.join(sibling);
+        if resolved == sibling_path {
+            return Err(cron_guard_refusal(format!(
+                "refusing to open cron database at {}: it resolves to {}, the sibling-owned \
+                 {sibling} in the same home; hermes-cron owns only its cron.db (open the \
+                 injected cron.db path instead)",
+                path.display(),
+                resolved.display()
+            )));
+        }
+        #[cfg(unix)]
+        if entry_exists
+            && let (Ok(target), Ok(sibling_meta)) = (
+                std::fs::metadata(&resolved),
+                std::fs::metadata(&sibling_path),
+            )
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if target.dev() == sibling_meta.dev() && target.ino() == sibling_meta.ino() {
+                return Err(cron_guard_refusal(format!(
+                    "refusing to open cron database at {}: it resolves to {} (device {}, \
+                     inode {}), the same file as the sibling-owned {}; hermes-cron owns \
+                     only its cron.db",
+                    path.display(),
+                    resolved.display(),
+                    target.dev(),
+                    target.ino(),
+                    sibling_path.display()
+                )));
+            }
+        }
     }
     if entry_exists
         && let Some(resolved_parent) = resolved.parent()
@@ -2280,5 +2354,133 @@ mod tests {
         assert!(err.to_string().contains("hard links"), "{err}");
         std::fs::remove_file(&alias).expect("remove alias");
         guard_cron_db_path(&db).expect("single-link opens");
+    }
+
+    const T0: i64 = 1_767_225_600;
+
+    fn at(secs: i64) -> Zoned {
+        jiff::Timestamp::new(secs, 0)
+            .expect("ts")
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+    }
+
+    fn temp_store(dir: &Path) -> CronStore {
+        CronStore::open(&dir.join("cron.db")).expect("open temp store")
+    }
+
+    fn one_minute_job() -> NewJob {
+        NewJob::prompt(Schedule::interval(1).expect("interval"), "hello")
+    }
+
+    /// M1(b): heartbeat renewal is bound to a LIVE lease — a beat
+    /// arriving after `claim_expires_ts` must return `false` and
+    /// leave the expiry untouched instead of extending a dead claim.
+    #[test]
+    fn heartbeat_refuses_to_extend_expired_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        let job = store.create_job(&one_minute_job(), &at(T0)).expect("job");
+        let claim = store
+            .claim_manual(&job.id, "owner-a", &at(T0 + 10), 300)
+            .expect("claim")
+            .expect("won");
+        assert_eq!(
+            store
+                .get_job(&job.id)
+                .expect("row")
+                .expect("row")
+                .claim_expires_ts,
+            Some(T0 + 310)
+        );
+        assert!(
+            !store
+                .heartbeat_claim(&job.id, &claim.token, &claim.attempt_id, &at(T0 + 400), 300)
+                .expect("heartbeat"),
+            "heartbeat after lease expiry must be refused"
+        );
+        assert_eq!(
+            store
+                .get_job(&job.id)
+                .expect("row")
+                .expect("row")
+                .claim_expires_ts,
+            Some(T0 + 310),
+            "expired claim expiry must not be extended"
+        );
+        // A live heartbeat on a fresh claim still renews.
+        let claim_b = store
+            .claim_manual(&job.id, "owner-b", &at(T0 + 401), 300)
+            .expect("claim b")
+            .expect("won b");
+        assert!(
+            store
+                .heartbeat_claim(
+                    &job.id,
+                    &claim_b.token,
+                    &claim_b.attempt_id,
+                    &at(T0 + 450),
+                    300
+                )
+                .expect("heartbeat b")
+        );
+    }
+
+    /// M1(c): a takeover claim settles the superseded owner's
+    /// `claimed` attempt `failed` in the same transaction, so no
+    /// stale `claimed` row survives beside the new owner's row.
+    #[test]
+    fn takeover_settles_superseded_attempt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        let job = store.create_job(&one_minute_job(), &at(T0)).expect("job");
+        let claim_a = store
+            .claim_manual(&job.id, "owner-a", &at(T0 + 10), 300)
+            .expect("claim a")
+            .expect("won a");
+        let claim_b = store
+            .claim_manual(&job.id, "owner-b", &at(T0 + 400), 300)
+            .expect("claim b")
+            .expect("won b");
+        let attempts = store.list_attempts(&job.id).expect("attempts");
+        let a = attempts
+            .iter()
+            .find(|row| row.id == claim_a.attempt_id)
+            .expect("attempt a");
+        assert_eq!(a.status, "failed", "superseded attempt settled: {a:?}");
+        assert!(
+            a.error.as_deref().is_some_and(|e| e.contains("superseded")),
+            "superseded error recorded: {a:?}"
+        );
+        assert_eq!(a.finished_ts, Some(T0 + 400));
+        let b = attempts
+            .iter()
+            .find(|row| row.id == claim_b.attempt_id)
+            .expect("attempt b");
+        assert_eq!(b.status, "claimed", "new attempt live: {b:?}");
+    }
+
+    /// H5 concrete bug: a `cron.db` symlink (in-home) onto the
+    /// sibling-owned `state.db` must be refused at the cron open
+    /// boundary even though the supplied basename is `cron.db`.
+    #[cfg(unix)]
+    #[test]
+    fn open_refuses_cron_db_symlink_to_sibling_state_db() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state.db");
+        std::fs::write(&state, b"").expect("seed state.db");
+        let cron = dir.path().join("cron.db");
+        std::os::unix::fs::symlink(&state, &cron).expect("symlink cron.db -> state.db");
+        let err = match CronStore::open(&cron) {
+            Ok(_) => panic!("sibling symlink alias must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("state.db"), "{err}");
+        // A real, independent cron.db sitting beside a real
+        // state.db still opens (no false positive).
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&profile).expect("profile dir");
+        std::fs::write(profile.join("state.db"), b"").expect("seed sibling");
+        std::fs::write(profile.join("cron.db"), b"").expect("seed real cron.db");
+        CronStore::open(&profile.join("cron.db")).expect("real cron.db opens");
     }
 }

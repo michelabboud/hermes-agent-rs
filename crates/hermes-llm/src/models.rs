@@ -10,12 +10,36 @@
 //! its built-in names are labelled as such. Any other provider
 //! slug gets an honest no-live-catalog subset (the current model).
 //! Key values never appear in notices or errors: HTTP failures
-//! report the status code only.
+//! report the status code only, and transport failures report a
+//! kind (`connection failed`, `request timed out`, …) — never the
+//! raw reqwest error, whose display embeds the request URL.
+//!
+//! Credentialed catalog fetches never follow redirects
+//! (`Policy::none()` on both clients): reqwest strips
+//! `Authorization` cross-origin but keeps Anthropic's `x-api-key`,
+//! so a redirect must fail honestly to the curated fallback rather
+//! than forward the key. Base URLs carrying userinfo or naming a
+//! cloud-metadata endpoint are refused before any request
+//! (loopback bases stay allowed for tests and local proxies).
 
 use crate::anthropic::ANTHROPIC_VERSION;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 /// Timeout for one live model-list request, in seconds.
 pub const MODEL_LIST_FETCH_TIMEOUT_SECS: u64 = 10;
+
+/// Total wall-clock deadline for one whole live catalog listing,
+/// across every page, in seconds. The per-request timeout above
+/// bounds a single page; without this cap, twenty Anthropic pages
+/// could stack twenty per-request waits into minutes.
+pub const MODEL_CATALOG_DEADLINE_SECS: u64 = 30;
+
+/// Hard cap on one catalog page response body, in bytes. A page of
+/// model ids is never legitimately near this; the cap bounds parse
+/// memory on a hostile or broken endpoint (enforced while reading,
+/// not after the body is buffered).
+pub const MODEL_CATALOG_MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Built-in OpenAI model names with context windows, shown when no
 /// live list is reachable (or its entries' windows are otherwise
@@ -147,6 +171,124 @@ fn models_url(base_url: &str) -> String {
     } else {
         format!("{base}/v1/models")
     }
+}
+
+/// Hostnames that name a cloud metadata service directly (the
+/// name-based complement to the literal-IP checks below; mirrors
+/// `hermes-media`'s `validate_base_url` metadata rule, widened to
+/// the `169.254.0.0/16` range and the Alibaba metadata address).
+const CLOUD_METADATA_HOSTNAMES: &[&str] =
+    &["metadata.google.internal", "metadata.goog", "metadata"];
+
+/// Refuse a catalog base URL that carries userinfo or targets a
+/// cloud-metadata endpoint, before any request is made. Loopback
+/// bases (IP literals and `localhost` names) are explicitly allowed
+/// — tests and local proxies are a documented feature — so only the
+/// metadata literals/names are refused, not private ranges in
+/// general. Error text is static: it never echoes the base URL, so
+/// credentials stored in it cannot surface in a notice.
+///
+/// Residual: a DNS name that *resolves* to a metadata address is not
+/// caught here (no resolver pinning at this layer, same as
+/// `validate_base_url`); redirect policy `none` closes the
+/// redirect-steered variant of that hole.
+fn validate_catalog_base_url(base_url: &str) -> Result<(), String> {
+    let trimmed = base_url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    else {
+        return Err("provider base URL must be http(s)".to_string());
+    };
+    if rest.is_empty() || rest.chars().any(|c| c.is_whitespace()) {
+        return Err("provider base URL host is invalid".to_string());
+    }
+    if rest.contains('@') {
+        return Err("provider base URL must not contain userinfo".to_string());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("provider base URL host is invalid".to_string());
+    }
+    let host: &str = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.to_lowercase();
+    if host.is_empty() {
+        return Err("provider base URL host is invalid".to_string());
+    }
+    if CLOUD_METADATA_HOSTNAMES.contains(&host.as_str())
+        || host.ends_with(".metadata.google.internal")
+    {
+        return Err("provider base URL targets a cloud metadata endpoint".to_string());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let is_metadata = match ip {
+            IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                // 169.254.0.0/16 link-local (AWS/GCP/Azure IMDS lives
+                // at 169.254.169.254) and the Alibaba metadata host.
+                (octets[0] == 169 && octets[1] == 254) || octets == [100, 100, 100, 200]
+            }
+            IpAddr::V6(v6) => {
+                // fd00:ec2::254 — the IPv6 IMDS address.
+                let seg = v6.segments();
+                seg[0] == 0xfd00 && seg[1] == 0x0ec2 && seg[2..] == [0, 0, 0, 0, 0, 0x254]
+            }
+        };
+        if is_metadata {
+            return Err("provider base URL targets a cloud metadata endpoint".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Kind-only text for a reqwest failure. The raw error display
+/// embeds the request URL (`error sending request for url (…)`),
+/// which for a configured base could carry userinfo credentials —
+/// notices must never contain it, so failures are classified to a
+/// status/kind here and the original is dropped.
+fn catalog_error_kind(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "request timed out".to_string()
+    } else if e.is_redirect() {
+        "redirect refused".to_string()
+    } else if let Some(status) = e.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if e.is_connect() {
+        "connection failed".to_string()
+    } else if e.is_dns() {
+        "DNS resolution failed".to_string()
+    } else if e.is_body() || e.is_decode() {
+        "response body failed".to_string()
+    } else {
+        "request failed".to_string()
+    }
+}
+
+/// Remaining budget until `deadline`, or `None` once it has passed
+/// (a zero budget is exhaustion, not a request).
+fn remaining_before(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+}
+
+/// Per-request timeout for the next page: the smaller of the
+/// per-request cap and the remaining total-deadline budget.
+fn page_request_timeout(deadline: Instant) -> Option<Duration> {
+    let per_request = Duration::from_secs(MODEL_LIST_FETCH_TIMEOUT_SECS);
+    remaining_before(deadline).map(|remaining| remaining.min(per_request))
+}
+
+fn catalog_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(MODEL_CATALOG_DEADLINE_SECS)
+}
+
+fn page_cap_error() -> String {
+    format!("response body exceeds {MODEL_CATALOG_MAX_PAGE_BYTES} byte cap")
 }
 
 /// One page of a model list: its deduped ids plus the Anthropic
@@ -309,47 +451,98 @@ fn page_url(wire: LiveWire, base_url: &str, after_id: Option<&str>) -> String {
 /// returned order) and decide the next cursor: Anthropic only,
 /// at most [`ANTHROPIC_MODELS_MAX_PAGES`] pages, stopping on a
 /// repeated cursor (upstream `_anthropic_next_cursor`).
+///
+/// Returns `(next_cursor, truncation_notice)`: when the page
+/// reports more results but pagination stops anyway (page cap or
+/// repeated cursor), the notice says the live list is incomplete —
+/// a truncated listing must never silently pose as complete.
 fn absorb_page(
     wire: LiveWire,
     page: (Vec<String>, Option<String>),
     ids: &mut Vec<String>,
     seen_cursors: &mut Vec<String>,
     fetched_pages: usize,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     let (page_ids, cursor) = page;
     for id in page_ids {
         if !ids.iter().any(|seen| seen == &id) {
             ids.push(id);
         }
     }
-    if wire != LiveWire::Anthropic || fetched_pages >= ANTHROPIC_MODELS_MAX_PAGES {
-        return None;
+    if wire != LiveWire::Anthropic {
+        return (None, None);
     }
-    let cursor = cursor?;
+    let Some(cursor) = cursor else {
+        return (None, None);
+    };
+    if fetched_pages >= ANTHROPIC_MODELS_MAX_PAGES {
+        return (
+            None,
+            Some(format!(
+                "Live list incomplete: provider pagination stopped at the \
+                 {ANTHROPIC_MODELS_MAX_PAGES}-page cap; remaining models are not shown."
+            )),
+        );
+    }
     if seen_cursors.iter().any(|seen| seen == &cursor) {
-        return None;
+        return (
+            None,
+            Some(
+                "Live list incomplete: provider repeated a pagination cursor; \
+                 remaining models are not shown."
+                    .to_string(),
+            ),
+        );
     }
     seen_cursors.push(cursor.clone());
-    Some(cursor)
+    (Some(cursor), None)
 }
+
+fn deadline_truncation_notice() -> String {
+    format!(
+        "Live list incomplete: catalog deadline ({MODEL_CATALOG_DEADLINE_SECS}s) reached; \
+         remaining models are not shown."
+    )
+}
+
+/// Live fetch outcome: the ids, plus an incompleteness notice when
+/// pagination stopped before the provider's catalog ended (page
+/// cap, repeated cursor, or the total deadline).
+type FetchedCatalog = (Vec<String>, Option<String>);
 
 async fn fetch_live_ids_async(
     wire: LiveWire,
     base_url: &str,
     api_key: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<FetchedCatalog, String> {
+    validate_catalog_base_url(base_url)?;
+    let deadline = catalog_deadline();
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(
-            MODEL_LIST_FETCH_TIMEOUT_SECS,
-        ))
+        .timeout(Duration::from_secs(MODEL_LIST_FETCH_TIMEOUT_SECS))
+        // Credentialed fetch: never follow redirects (reqwest keeps
+        // `x-api-key` cross-origin). A 3xx surfaces as a status
+        // error and falls back honestly instead of forwarding the key.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("client build failed: {e}"))?;
+        .map_err(|_| "client build failed".to_string())?;
     let mut ids: Vec<String> = Vec::new();
     let mut seen_cursors: Vec<String> = Vec::new();
     let mut after_id: Option<String> = None;
     let mut fetched_pages = 0usize;
+    let mut notice: Option<String> = None;
     loop {
-        let mut request = client.get(page_url(wire, base_url, after_id.as_deref()));
+        let Some(page_timeout) = page_request_timeout(deadline) else {
+            if ids.is_empty() {
+                return Err(format!(
+                    "catalog deadline ({MODEL_CATALOG_DEADLINE_SECS}s) exceeded"
+                ));
+            }
+            notice = Some(deadline_truncation_notice());
+            break;
+        };
+        let mut request = client
+            .get(page_url(wire, base_url, after_id.as_deref()))
+            .timeout(page_timeout);
         request = match wire {
             LiveWire::OpenAi => {
                 request.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
@@ -358,25 +551,56 @@ async fn fetch_live_ids_async(
                 .header("x-api-key", api_key)
                 .header("anthropic-version", ANTHROPIC_VERSION),
         };
-        let response = request
+        let mut response = request
             .send()
             .await
-            .map_err(|e| format!("request failed: {e}"))?;
+            .map_err(|e| format!("request failed: {}", catalog_error_kind(&e)))?;
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status().as_u16()));
         }
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("body read failed: {e}"))?;
+        if let Some(declared) = response.content_length()
+            && declared > MODEL_CATALOG_MAX_PAGE_BYTES as u64
+        {
+            return Err(page_cap_error());
+        }
+        let mut body_bytes: Vec<u8> = Vec::new();
+        loop {
+            if remaining_before(deadline).is_none() {
+                if ids.is_empty() && fetched_pages == 0 {
+                    return Err(format!(
+                        "catalog deadline ({MODEL_CATALOG_DEADLINE_SECS}s) exceeded"
+                    ));
+                }
+                notice = Some(deadline_truncation_notice());
+                break;
+            }
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|e| format!("body read failed: {}", catalog_error_kind(&e)))?;
+            let Some(chunk) = chunk else { break };
+            if body_bytes.len() + chunk.len() > MODEL_CATALOG_MAX_PAGE_BYTES {
+                return Err(page_cap_error());
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+        if notice.is_some() {
+            break;
+        }
+        let body =
+            String::from_utf8(body_bytes).map_err(|_| "response was not UTF-8".to_string())?;
         fetched_pages += 1;
-        after_id = absorb_page(
+        let (next, truncated) = absorb_page(
             wire,
             parse_model_page(&body)?,
             &mut ids,
             &mut seen_cursors,
             fetched_pages,
         );
+        if let Some(text) = truncated {
+            notice = Some(text);
+        }
+        after_id = next;
         if after_id.is_none() {
             break;
         }
@@ -384,7 +608,7 @@ async fn fetch_live_ids_async(
     if ids.is_empty() {
         return Err("provider returned no models".to_owned());
     }
-    Ok(ids)
+    Ok((ids, notice))
 }
 
 /// Runs the blocking fetch on a dedicated thread. A
@@ -399,12 +623,20 @@ fn fetch_live_ids_blocking(
     wire: LiveWire,
     base_url: &str,
     api_key: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<FetchedCatalog, String> {
+    // `thread::scope`'s `spawn` panics when the OS refuses thread
+    // creation; the scoped `Builder` spawn reports that as an
+    // `io::Error` instead, which maps to the same honest fallback
+    // as a panicked fetch thread.
     std::thread::scope(|scope| {
-        let handle = scope.spawn(|| fetch_live_ids_blocking_on_thread(wire, base_url, api_key));
-        match handle.join() {
-            Ok(result) => result,
-            Err(_) => Err("live model list fetch thread panicked".to_owned()),
+        match std::thread::Builder::new().spawn_scoped(scope, || {
+            fetch_live_ids_blocking_on_thread(wire, base_url, api_key)
+        }) {
+            Ok(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err("live model list fetch thread panicked".to_owned()),
+            },
+            Err(_) => Err("live model list fetch thread spawn failed".to_owned()),
         }
     })
 }
@@ -413,19 +645,32 @@ fn fetch_live_ids_blocking_on_thread(
     wire: LiveWire,
     base_url: &str,
     api_key: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<FetchedCatalog, String> {
+    validate_catalog_base_url(base_url)?;
+    let deadline = catalog_deadline();
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(
-            MODEL_LIST_FETCH_TIMEOUT_SECS,
-        ))
+        .timeout(Duration::from_secs(MODEL_LIST_FETCH_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("client build failed: {e}"))?;
+        .map_err(|_| "client build failed".to_string())?;
     let mut ids: Vec<String> = Vec::new();
     let mut seen_cursors: Vec<String> = Vec::new();
     let mut after_id: Option<String> = None;
     let mut fetched_pages = 0usize;
+    let mut notice: Option<String> = None;
     loop {
-        let mut request = client.get(page_url(wire, base_url, after_id.as_deref()));
+        let Some(page_timeout) = page_request_timeout(deadline) else {
+            if ids.is_empty() {
+                return Err(format!(
+                    "catalog deadline ({MODEL_CATALOG_DEADLINE_SECS}s) exceeded"
+                ));
+            }
+            notice = Some(deadline_truncation_notice());
+            break;
+        };
+        let mut request = client
+            .get(page_url(wire, base_url, after_id.as_deref()))
+            .timeout(page_timeout);
         request = match wire {
             LiveWire::OpenAi => {
                 request.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
@@ -434,21 +679,48 @@ fn fetch_live_ids_blocking_on_thread(
                 .header("x-api-key", api_key)
                 .header("anthropic-version", ANTHROPIC_VERSION),
         };
-        let response = request.send().map_err(|e| format!("request failed: {e}"))?;
+        let response = request
+            .send()
+            .map_err(|e| format!("request failed: {}", catalog_error_kind(&e)))?;
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status().as_u16()));
         }
-        let body = response
-            .text()
-            .map_err(|e| format!("body read failed: {e}"))?;
+        if let Some(declared) = response.content_length()
+            && declared > MODEL_CATALOG_MAX_PAGE_BYTES as u64
+        {
+            return Err(page_cap_error());
+        }
+        // Capped read: `take` stops one byte past the cap so an
+        // oversized page is refused from the length alone, without
+        // buffering the whole declared body first. (The blocking
+        // body read itself is bounded by the per-request timeout;
+        // the total deadline is rechecked between pages.)
+        let body_bytes = {
+            use std::io::Read as _;
+            let mut limited = response.take(MODEL_CATALOG_MAX_PAGE_BYTES as u64 + 1);
+            let mut buf: Vec<u8> = Vec::new();
+            limited
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("body read failed: {}", e.kind()))?;
+            buf
+        };
+        if body_bytes.len() > MODEL_CATALOG_MAX_PAGE_BYTES {
+            return Err(page_cap_error());
+        }
+        let body =
+            String::from_utf8(body_bytes).map_err(|_| "response was not UTF-8".to_string())?;
         fetched_pages += 1;
-        after_id = absorb_page(
+        let (next, truncated) = absorb_page(
             wire,
             parse_model_page(&body)?,
             &mut ids,
             &mut seen_cursors,
             fetched_pages,
         );
+        if let Some(text) = truncated {
+            notice = Some(text);
+        }
+        after_id = next;
         if after_id.is_none() {
             break;
         }
@@ -456,7 +728,7 @@ fn fetch_live_ids_blocking_on_thread(
     if ids.is_empty() {
         return Err("provider returned no models".to_owned());
     }
-    Ok(ids)
+    Ok((ids, notice))
 }
 
 /// List models for one provider slug. `base_url`/`api_key` are the
@@ -490,7 +762,7 @@ pub async fn list_provider_models(
         );
     };
     match fetch_live_ids_async(wire, base_url, key).await {
-        Ok(ids) => ModelListing {
+        Ok((ids, notice)) => ModelListing {
             provider: slug,
             source: ModelSource::Live,
             models: ids
@@ -503,7 +775,7 @@ pub async fn list_provider_models(
                     id,
                 })
                 .collect(),
-            notice: None,
+            notice,
         },
         Err(reason) => fallback_listing(&slug, current_model, reason),
     }
@@ -540,7 +812,7 @@ pub fn list_provider_models_blocking(
         );
     };
     match fetch_live_ids_blocking(wire, base_url, key) {
-        Ok(ids) => ModelListing {
+        Ok((ids, notice)) => ModelListing {
             provider: slug,
             source: ModelSource::Live,
             models: ids
@@ -553,7 +825,7 @@ pub fn list_provider_models_blocking(
                     id,
                 })
                 .collect(),
-            notice: None,
+            notice,
         },
         Err(reason) => fallback_listing(&slug, current_model, reason),
     }
@@ -801,6 +1073,11 @@ mod tests {
             list_provider_models_blocking("anthropic", &base, Some("test-key-value"), "claude-a");
         assert_eq!(listing.source, ModelSource::Live);
         assert_eq!(ids(&listing), ["claude-a", "claude-b", "claude-c"]);
+        // Regression (M5/W11-1): cursor-repeat truncation keeps live
+        // provenance but must say the list is incomplete.
+        let notice = listing.notice.expect("incomplete notice");
+        assert!(notice.contains("incomplete"), "{notice}");
+        assert!(notice.contains("repeated a pagination cursor"), "{notice}");
         let first = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("first request");
@@ -862,6 +1139,247 @@ mod tests {
         let notice = listing.notice.expect("notice");
         assert!(notice.contains("(live list unavailable:"), "{notice}");
         assert!(!notice.contains("test-key-value"), "{notice}");
+    }
+
+    /// Multi-request fake server: accepts connections in a loop,
+    /// reports each request head on the channel, and replies with
+    /// `respond(index, request, port)`. The thread leaks blocked on
+    /// `accept` once the client stops asking, like `fake_models_server`.
+    fn fake_multi_server<F>(respond: F) -> (String, mpsc::Receiver<String>)
+    where
+        F: Fn(usize, &str, u16) -> String + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().expect("local addr").port();
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for index in 0..64usize {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = [0u8; 8192];
+                let mut request = String::new();
+                if let Ok(n) = stream.read(&mut buf) {
+                    request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                }
+                let _ = tx.send(request.clone());
+                let response = respond(index, &request, port);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), rx)
+    }
+
+    fn http_response(status_line: &str, extra_headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn catalog_base_url_policy_rejects_userinfo_and_metadata_allows_loopback() {
+        // Regression (H2a): userinfo and cloud-metadata bases are
+        // refused before any request; loopback stays allowed.
+        for (base, needle) in [
+            ("https://user:pass@api.example.com/v1", "userinfo"),
+            ("http://user@127.0.0.1:9/v1", "userinfo"),
+            ("http://169.254.169.254/v1", "metadata"),
+            ("http://169.254.170.2:80/v1", "metadata"),
+            ("http://100.100.100.200/v1", "metadata"),
+            ("https://metadata.google.internal/v1", "metadata"),
+            ("https://metadata.goog/v1", "metadata"),
+            ("http://[fd00:ec2::254]/v1", "metadata"),
+            ("ftp://api.example.com/v1", "http(s)"),
+        ] {
+            let err = validate_catalog_base_url(base).expect_err(base);
+            assert!(
+                err.contains(needle),
+                "{base}: {err} should mention {needle}"
+            );
+            assert!(!err.contains(base), "{base}: error must not echo the URL");
+        }
+        for base in [
+            "http://127.0.0.1:9/v1",
+            "http://127.0.0.1/v1",
+            "http://[::1]:9/v1",
+            "http://localhost:9/v1",
+            "https://api.openai.com/v1",
+            "https://api.anthropic.com/v1",
+        ] {
+            assert!(validate_catalog_base_url(base).is_ok(), "{base}");
+        }
+    }
+
+    #[test]
+    fn userinfo_base_rejected_before_any_request() {
+        // Regression (H2a): with a live loopback server behind a
+        // userinfo base, validation must stop the fetch entirely —
+        // no request (and no credential) reaches the server.
+        let (base_with_port, rx) = fake_multi_server(|_, _, _| {
+            http_response("200 OK", "", "{\"data\":[{\"id\":\"should-not-list\"}]}")
+        });
+        let port = base_with_port
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .trim_end_matches("/v1");
+        let base = format!("http://user:pass@127.0.0.1:{port}/v1");
+        let listing =
+            list_provider_models_blocking("openai", &base, Some("test-key-value"), "gpt-4o");
+        assert_eq!(listing.source, ModelSource::Curated);
+        let notice = listing.notice.expect("notice");
+        assert!(notice.contains("userinfo"), "{notice}");
+        assert!(!notice.contains("user:pass"), "{notice}");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "no request may reach the server for a userinfo base"
+        );
+    }
+
+    #[test]
+    fn catalog_redirect_not_followed_and_key_not_resent_blocking() {
+        // Regression (H2b): Anthropic sends `x-api-key`, which reqwest
+        // does not strip cross-origin. With redirect policy `none` a
+        // 302 catalog response fails honestly to the curated fallback
+        // and no second request (with the key) is ever made. Before
+        // the fix the client followed the redirect and listed the
+        // turned-to page as live.
+        let (base, rx) = fake_multi_server(|index, _, port| {
+            if index == 0 {
+                http_response(
+                    "302 Found",
+                    &format!("location: http://127.0.0.1:{port}/v1/models\r\n"),
+                    "",
+                )
+            } else {
+                http_response(
+                    "200 OK",
+                    "",
+                    "{\"data\":[{\"id\":\"claude-stolen\"}],\"has_more\":false}",
+                )
+            }
+        });
+        let listing = list_provider_models_blocking(
+            "anthropic",
+            &base,
+            Some("test-key-value"),
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(listing.source, ModelSource::Curated, "{listing:?}");
+        assert_eq!(ids(&listing), ANTHROPIC_CURATED_MODELS);
+        let notice = listing.notice.expect("notice");
+        assert!(notice.contains("HTTP 302"), "{notice}");
+        let first = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first request");
+        assert!(first.to_lowercase().contains("x-api-key: test-key-value"));
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "redirect must not be followed (no second request with the key)"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_redirect_not_followed_async() {
+        // Regression (H2b) async twin: same policy on the async client.
+        let (base, rx) = fake_multi_server(|index, _, port| {
+            if index == 0 {
+                http_response(
+                    "302 Found",
+                    &format!("location: http://127.0.0.1:{port}/v1/models\r\n"),
+                    "",
+                )
+            } else {
+                http_response("200 OK", "", "{\"data\":[{\"id\":\"gpt-stolen\"}]}")
+            }
+        });
+        let listing = list_provider_models("openai", &base, Some("test-key-value"), "gpt-4o").await;
+        assert_eq!(listing.source, ModelSource::Curated, "{listing:?}");
+        assert!(listing.notice.expect("notice").contains("HTTP 302"));
+        let _first = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first request");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "async redirect must not be followed"
+        );
+    }
+
+    #[test]
+    fn catalog_error_strings_never_contain_request_url() {
+        // Regression (H2c): reqwest's raw error display embeds the
+        // request URL. A connection failure against a loopback base
+        // must report kind only — no host, port, or URL in the notice.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let listing =
+            list_provider_models_blocking("openai", &base, Some("test-key-value"), "gpt-4o");
+        let notice = listing.notice.expect("notice");
+        assert!(notice.contains("(live list unavailable:"), "{notice}");
+        assert!(!notice.contains("127.0.0.1"), "{notice}");
+        assert!(!notice.contains(&port.to_string()), "{notice}");
+        assert!(!notice.contains("http"), "{notice}");
+        assert!(!notice.contains("test-key-value"), "{notice}");
+    }
+
+    #[test]
+    fn catalog_oversized_page_body_refused_under_cap() {
+        // Regression (M5): a page body over the named cap is refused
+        // while reading, falling back with a cap notice — not parsed
+        // (and not reported as generic non-JSON).
+        let body = "x".repeat(MODEL_CATALOG_MAX_PAGE_BYTES + 16);
+        let (base, _rx) = fake_models_server("200 OK", &body);
+        let listing =
+            list_provider_models_blocking("openai", &base, Some("test-key-value"), "gpt-4o");
+        assert_eq!(listing.source, ModelSource::Curated);
+        let notice = listing.notice.expect("notice");
+        assert!(
+            notice.contains(&format!(
+                "response body exceeds {MODEL_CATALOG_MAX_PAGE_BYTES} byte cap"
+            )),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn catalog_page_cap_truncation_keeps_live_source_with_incomplete_notice() {
+        // Regression (M5/W11-1): stopping at the page cap must keep
+        // live provenance AND say the list is incomplete. Before the
+        // fix the truncated listing carried `Live` with no notice.
+        let (base, rx) = fake_multi_server(|index, _, _| {
+            let body = format!(
+                "{{\"data\":[{{\"id\":\"claude-m{index}\"}}],\"has_more\":true,\"last_id\":\"claude-m{index}\"}}"
+            );
+            http_response("200 OK", "", &body)
+        });
+        let listing =
+            list_provider_models_blocking("anthropic", &base, Some("test-key-value"), "claude-m0");
+        assert_eq!(listing.source, ModelSource::Live, "{listing:?}");
+        assert_eq!(listing.models.len(), ANTHROPIC_MODELS_MAX_PAGES);
+        let notice = listing.notice.expect("incomplete notice");
+        assert!(notice.contains("incomplete"), "{notice}");
+        assert!(
+            notice.contains(&ANTHROPIC_MODELS_MAX_PAGES.to_string()),
+            "{notice}"
+        );
+        let mut count = 1usize; // the first request drained below
+        let _ = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first");
+        while rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_ok()
+        {
+            count += 1;
+        }
+        assert_eq!(count, ANTHROPIC_MODELS_MAX_PAGES);
     }
 
     #[test]

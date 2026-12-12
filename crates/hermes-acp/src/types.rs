@@ -62,6 +62,13 @@ pub enum ErrorCode {
     /// `-32000`: ACP `auth_required` — the `authenticate` method id is
     /// unknown, or no credentials are configured for it.
     AuthRequired,
+    /// `-32002`: a session method arrived before `initialize`
+    /// completed (JSON-RPC "server not initialized" convention).
+    ServerNotInitialized,
+    /// `-32003`: the session already has a prompt in flight; this
+    /// server runs one active prompt per session. Implementation-
+    /// defined within the JSON-RPC server-error range.
+    SessionBusy,
 }
 
 impl ErrorCode {
@@ -74,6 +81,8 @@ impl ErrorCode {
             ErrorCode::InvalidParams => -32602,
             ErrorCode::InternalError => -32603,
             ErrorCode::AuthRequired => -32000,
+            ErrorCode::ServerNotInitialized => -32002,
+            ErrorCode::SessionBusy => -32003,
         }
     }
 
@@ -86,6 +95,8 @@ impl ErrorCode {
             ErrorCode::InvalidParams => "Invalid params",
             ErrorCode::InternalError => "Internal error",
             ErrorCode::AuthRequired => "Authentication required",
+            ErrorCode::ServerNotInitialized => "Server not initialized",
+            ErrorCode::SessionBusy => "Session busy",
         }
     }
 }
@@ -215,6 +226,13 @@ pub struct PromptParams {
 pub struct PromptResult {
     /// How the turn stopped.
     pub stop_reason: StopReason,
+    /// Short failure detail (`kind: first-line status`, capped at
+    /// 200 chars) when the turn failed in the responder or the
+    /// provider/infrastructure layer and streamed text may not
+    /// carry it. Additive extension over ACP v1's `stopReason`-only
+    /// response; omitted unless a failure detail exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
 }
 
 /// Params of `session/cancel`.
@@ -387,6 +405,8 @@ mod tests {
         assert_eq!(ErrorCode::MethodNotFound.code(), -32601);
         assert_eq!(ErrorCode::InvalidParams.code(), -32602);
         assert_eq!(ErrorCode::InternalError.code(), -32603);
+        assert_eq!(ErrorCode::ServerNotInitialized.code(), -32002);
+        assert_eq!(ErrorCode::SessionBusy.code(), -32003);
     }
 
     #[test]

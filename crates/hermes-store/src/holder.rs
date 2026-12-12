@@ -259,7 +259,7 @@ impl StoreHolder {
     /// budget in seconds. The public open uses [`WRITE_PATIENCE_S`]; tests
     /// pass a short budget so contention fails fast instead of waiting.
     fn open_own_db_patience(path: &Path, lock_patience_s: f64) -> StoreResult<Self> {
-        let resolved = guard_owned_db_path_resolved(path)?;
+        let (resolved, identity) = guard_owned_db_path_bound(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -280,8 +280,10 @@ impl StoreHolder {
         // reopened here, so a symlink swapped in after the guard ran
         // could steer SQLite at a different file than the one the
         // guard validated. Refuse before any pragma or schema write
-        // touches the wrong file.
-        verify_opened_db_identity(&conn, &resolved)?;
+        // touches the wrong file. The identity recorded by the
+        // guard BEFORE this open binds the check (see
+        // `verify_opened_db_identity_bound` for the residual).
+        verify_opened_db_identity_bound(&conn, &resolved, identity.as_ref())?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;\
              PRAGMA foreign_keys=ON;\
@@ -1182,8 +1184,12 @@ pub(crate) fn writer_lock_path(path: &Path) -> PathBuf {
 /// still passes this guard — daemon-side enumeration (trusted
 /// canonical roots) is the mitigation at that layer, not this
 /// guard. Reopening the lexical path after validation leaves a
-/// TOCTOU window between guard and SQLite open; both doors close
-/// most of it with [`verify_opened_db_identity`] after opening.
+/// TOCTOU window between guard and SQLite open; the writer door
+/// records the file's (device, inode, link count) here and binds
+/// the post-open check to that record
+/// ([`verify_opened_db_identity_bound`]); the read-only door uses
+/// the unbound form. A swap between verification and first write
+/// remains a documented residual (see the bound verifier).
 pub fn guard_owned_db_path(path: &Path) -> StoreResult<()> {
     guard_owned_db_path_resolved(path)?;
     Ok(())
@@ -1194,6 +1200,29 @@ pub fn guard_owned_db_path(path: &Path) -> StoreResult<()> {
 /// file name for an absent file) so both doors can compare the
 /// actually-opened file against it after the SQLite open.
 pub(crate) fn guard_owned_db_path_resolved(path: &Path) -> StoreResult<PathBuf> {
+    Ok(guard_owned_db_path_bound(path)?.0)
+}
+
+/// File identity recorded BEFORE the SQLite open (H5): the
+/// (device, inode, link count) of the guard-validated file, so the
+/// post-open check can prove the directory entry still names the
+/// same file (and is still singly linked) instead of re-deriving
+/// the "expected" inode from the path after opening — which a
+/// swapped-in alias would satisfy by construction.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DbFileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+}
+
+/// [`guard_owned_db_path_resolved`] plus the pre-open identity of
+/// an existing file (`None` when the file is absent at guard time
+/// and will be created by the SQLite open, or on non-Unix).
+pub(crate) fn guard_owned_db_path_bound(
+    path: &Path,
+) -> StoreResult<(PathBuf, Option<DbFileIdentity>)> {
     if is_python_live_db_path(path) {
         return Err(python_live_refusal(path, path));
     }
@@ -1248,9 +1277,20 @@ pub(crate) fn guard_owned_db_path_resolved(path: &Path) -> StoreResult<PathBuf> 
     // multiply-linked existing file outright. A fresh copy (the
     // import/publish path) has its own inode with link count 1.
     #[cfg(unix)]
+    let mut recorded_identity: Option<DbFileIdentity> = None;
+    #[cfg(not(unix))]
+    let recorded_identity: Option<DbFileIdentity> = None;
+    #[cfg(unix)]
     if entry_exists {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::metadata(&resolved).map_err(StoreError::from)?;
+        if meta.is_file() {
+            recorded_identity = Some(DbFileIdentity {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                nlink: meta.nlink(),
+            });
+        }
         if meta.is_file() && meta.nlink() != 1 {
             return Err(StoreError::Contracts(
                 hermes_contracts::ContractsError::InvalidInput(format!(
@@ -1265,23 +1305,46 @@ pub(crate) fn guard_owned_db_path_resolved(path: &Path) -> StoreResult<PathBuf> 
             ));
         }
     }
-    Ok(resolved)
+    Ok((resolved, recorded_identity))
+}
+
+/// Post-open identity verification (unbound form, used by the
+/// read-only door): like [`verify_opened_db_identity_bound`] but
+/// without a pre-open identity record — the post-open stat must
+/// still show a singly-linked file.
+pub(crate) fn verify_opened_db_identity(conn: &Connection, resolved: &Path) -> StoreResult<()> {
+    verify_opened_db_identity_bound(conn, resolved, None)
 }
 
 /// Post-open identity verification for both doors: after rusqlite
 /// opens the lexical path, prove SQLite actually opened the file
 /// the guard validated (`resolved`). The `database_list` pragma
-/// names the file SQLite opened; on Linux we additionally require
-/// an open fd in this process whose (device, inode) is the
-/// validated file's, which catches a symlink swapped in between
-/// the guard and the open even when the swapped target is itself
-/// a multiply-linked alias the nlink check could not see at guard
-/// time. On non-Linux platforms the pragma check is best-effort
-/// only (no `/proc/self/fd` to scan). Residual: another fd in this
-/// same process legitimately holding the validated file can satisfy
-/// the scan while our connection points elsewhere; the pragma
-/// equality check is what binds our connection specifically.
-pub(crate) fn verify_opened_db_identity(conn: &Connection, resolved: &Path) -> StoreResult<()> {
+/// names the file SQLite opened and its canonical form must equal
+/// the validated path's canonical form; on Unix we additionally
+/// re-stat the validated path and require the SAME (device,
+/// inode) recorded BEFORE the open (when one was recorded) with
+/// link count 1 — so a directory entry swapped between guard and
+/// open is caught even if the replacement is itself singly
+/// linked. On Linux we further require an open fd in this
+/// process referencing that inode. On non-Unix platforms the
+/// pragma check is best-effort only (no `/proc/self/fd` to scan).
+///
+/// Residual TOCTOU (documented, not hidden): rusqlite exposes no
+/// file descriptor for its connection, so the fd scan is
+/// process-wide — another holder in this same process holding the
+/// validated file can satisfy it while our connection points
+/// elsewhere; the pragma equality + pre-open (device, inode)
+/// identity are what bind our connection and the guarded entry.
+/// A swap landing BETWEEN this verification and the first write
+/// is outside what pathname-based checks can close; the writer
+/// lock sidecar and trusted-root enumeration at the daemon layer
+/// are the mitigations there.
+#[allow(unused_variables)]
+pub(crate) fn verify_opened_db_identity_bound(
+    conn: &Connection,
+    resolved: &Path,
+    identity: Option<&DbFileIdentity>,
+) -> StoreResult<()> {
     // Force the main file open so the fd scan below sees SQLite's fd.
     let _: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
     let opened: Option<String> = conn
@@ -1308,9 +1371,13 @@ pub(crate) fn verify_opened_db_identity(conn: &Connection, resolved: &Path) -> S
             resolved.display()
         )))
     })?;
-    let expected = resolved
-        .canonicalize()
-        .unwrap_or_else(|_| resolved.to_path_buf());
+    let expected = resolved.canonicalize().map_err(|source| {
+        StoreError::Contracts(hermes_contracts::ContractsError::InvalidInput(format!(
+            "refusing to use opened database for {}: the validated path cannot be \
+             resolved now ({source}), so the opened file cannot be bound to it",
+            resolved.display()
+        )))
+    })?;
     if opened_canonical != expected {
         return Err(StoreError::Contracts(
             hermes_contracts::ContractsError::InvalidInput(format!(
@@ -1321,6 +1388,39 @@ pub(crate) fn verify_opened_db_identity(conn: &Connection, resolved: &Path) -> S
                 expected.display()
             )),
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let post_meta = std::fs::metadata(&expected).map_err(StoreError::from)?;
+        if let Some(recorded) = identity
+            && (post_meta.dev() != recorded.dev || post_meta.ino() != recorded.ino)
+        {
+            return Err(StoreError::Contracts(
+                hermes_contracts::ContractsError::InvalidInput(format!(
+                    "refusing to use opened database for {}: the validated path now resolves \
+                     to device {}, inode {} but the guard recorded device {}, inode {} \
+                     before opening; the file was replaced after validation, so nothing \
+                     was read or written through this connection",
+                    expected.display(),
+                    post_meta.dev(),
+                    post_meta.ino(),
+                    recorded.dev,
+                    recorded.ino
+                )),
+            ));
+        }
+        if post_meta.is_file() && post_meta.nlink() != 1 {
+            return Err(StoreError::Contracts(
+                hermes_contracts::ContractsError::InvalidInput(format!(
+                    "refusing to use opened database for {}: it now has {} hard links; \
+                     a singly-linked owned database is required (a hardlink alias \
+                     cannot be trusted)",
+                    expected.display(),
+                    post_meta.nlink()
+                )),
+            ));
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -1796,6 +1896,46 @@ mod tests {
         assert!(
             (0.015..=0.160).contains(&elapsed),
             "fast jitter slept {elapsed}s, want ~20-150ms"
+        );
+    }
+
+    /// H5: the pre-open (device, inode) record binds the post-open
+    /// check — replacing the file between guard and open (a fresh,
+    /// singly-linked inode at the same path) must be refused,
+    /// while an untouched file passes.
+    #[cfg(unix)]
+    #[test]
+    fn bound_identity_detects_file_replaced_after_guard() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        std::fs::write(&path, b"").expect("seed db file");
+        let (resolved, identity) = guard_owned_db_path_bound(&path).expect("guard");
+        let identity = identity.expect("existing file records identity");
+
+        // Untouched file: bound verification passes.
+        let conn = Connection::open(&path).expect("open untouched");
+        conn.execute_batch("CREATE TABLE t (x INTEGER);")
+            .expect("force file use");
+        verify_opened_db_identity_bound(&conn, &resolved, Some(&identity))
+            .expect("untouched file matches recorded identity");
+        drop(conn);
+
+        // Replace the entry with a DIFFERENT inode (rename the
+        // original aside first so the inode cannot be recycled),
+        // then open the replacement: the recorded identity no
+        // longer matches the validated path and must refuse.
+        let aside = dir.path().join("state.db.aside");
+        std::fs::rename(&path, &aside).expect("move original aside");
+        std::fs::write(&path, b"").expect("replacement file");
+        let conn2 = Connection::open(&path).expect("open replacement");
+        conn2
+            .execute_batch("CREATE TABLE t (x INTEGER);")
+            .expect("force file use");
+        let err = verify_opened_db_identity_bound(&conn2, &resolved, Some(&identity))
+            .expect_err("replaced file must refuse");
+        assert!(
+            err.to_string().contains("was replaced after validation"),
+            "{err}"
         );
     }
 }

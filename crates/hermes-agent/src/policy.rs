@@ -819,22 +819,46 @@ fn lock_is_interpreter(verb: &str) -> bool {
             && verb.len() > 6)
 }
 
-/// Effective starting cwd for a `terminal` call: the call's
-/// `workdir` argument resolved lexically against the registry
-/// base dir (absolute stays absolute, relative joins the base,
-/// `..`/`.` normalized, `~`/`$VAR` expanded like a lock word).
-/// Gates judge relative command paths against THIS cwd — the
-/// executor runs there — never against the base alone, so a
-/// `workdir` pointing into a locked skill cannot smuggle a
-/// relative write past the lock guard. Lexical only by design:
-/// the executor independently canonicalizes and confines the
-/// workdir inside the base dir before running anything.
-pub fn effective_terminal_cwd(base_dir: &Path, workdir: Option<&str>) -> PathBuf {
+/// The ONE workdir resolver both gates and the terminal
+/// executor must agree on: leading-`~`/`~/` expansion against
+/// `$HOME` only (the executor's `expand_tilde` semantics);
+/// every other character — `$VAR` references and glob
+/// metacharacters included — is treated LITERALLY, never
+/// env- or glob-expanded. Relative paths join `base_dir`,
+/// absolute paths stay absolute, and `.`/`..` normalize
+/// lexically. This is deliberately NOT [`expand_lock_word`]
+/// (which env/glob-expands shell command words for lock
+/// judgment): a real workspace directory whose name contains
+/// a `$` or `*` must be judged as the directory the executor
+/// will actually enter. The executor (`hermes-tools`
+/// `terminal`) implements this same algorithm and then
+/// canonicalizes + confines inside the base dir; crate
+/// direction (`hermes-agent` depends on `hermes-tools`, never
+/// the reverse) is the only reason the body is mirrored
+/// there instead of called — agreement is pinned by matching
+/// unit tests on both sides.
+pub fn resolve_workdir_lexically(base_dir: &Path, workdir: Option<&str>) -> PathBuf {
     let Some(workdir) = workdir.filter(|w| !w.trim().is_empty()) else {
         return base_dir.to_path_buf();
     };
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    expand_lock_word(workdir, base_dir, &env)
+    let expanded = expand_tilde_path(workdir);
+    if expanded.is_absolute() {
+        normalize_lexically(&expanded)
+    } else {
+        normalize_lexically(&base_dir.join(expanded))
+    }
+}
+
+/// Effective starting cwd for a `terminal` call: the call's
+/// `workdir` argument resolved lexically against the registry
+/// base dir via [`resolve_workdir_lexically`] (the same
+/// resolution the executor applies before canonical
+/// confinement). Gates judge relative command paths against
+/// THIS cwd — the executor runs there — never against the
+/// base alone, so a `workdir` pointing into a locked skill
+/// cannot smuggle a relative write past the lock guard.
+pub fn effective_terminal_cwd(base_dir: &Path, workdir: Option<&str>) -> PathBuf {
+    resolve_workdir_lexically(base_dir, workdir)
 }
 
 /// Terminal lock subset at an explicit starting cwd (see
@@ -1465,6 +1489,65 @@ mod tests {
             effective_terminal_cwd(&base, Some("./skills/./alpha")),
             base.join("skills").join("alpha")
         );
+    }
+
+    #[test]
+    fn workdir_resolver_tilde_only_rest_literal() {
+        // Regression (M2): the gate must resolve `workdir`
+        // exactly like the executor — leading `~` expanded,
+        // `$VAR` and glob characters literal, never env/glob
+        // expanded. Before the fix the gate env-expanded
+        // `$HOME/...` and glob-truncated `a/*/b`, judging a
+        // different directory than the executor enters.
+        let base = PathBuf::from("/tmp/hermes-test-base");
+        assert_eq!(
+            resolve_workdir_lexically(&base, Some("$HOME/notes")),
+            base.join("$HOME").join("notes"),
+            "$VAR stays literal (executor treats it literally)"
+        );
+        assert_eq!(
+            resolve_workdir_lexically(&base, Some("${HOME}/notes")),
+            base.join("${HOME}").join("notes"),
+            "${{VAR}} stays literal"
+        );
+        assert_eq!(
+            resolve_workdir_lexically(&base, Some("a/*/b")),
+            base.join("a").join("*").join("b"),
+            "glob metacharacters stay literal, no prefix truncation"
+        );
+        assert_eq!(
+            resolve_workdir_lexically(&base, Some("$weird/../plain")),
+            base.join("plain"),
+            "literal $ segment still normalizes with `..`"
+        );
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            assert_eq!(
+                resolve_workdir_lexically(&base, Some("~")),
+                PathBuf::from(&home),
+                "bare `~` expands to $HOME like the executor"
+            );
+            assert_eq!(
+                resolve_workdir_lexically(&base, Some("~/notes")),
+                PathBuf::from(&home).join("notes")
+            );
+        }
+        assert_eq!(
+            resolve_workdir_lexically(&base, Some("~user/notes")),
+            base.join("~user").join("notes"),
+            "`~user` is not expanded (executor parity)"
+        );
+        // The gate entry points consumers actually call must
+        // agree with the resolver (this is what regressed:
+        // `effective_terminal_cwd` env/glob-expanded).
+        for workdir in ["$HOME/notes", "a/*/b", "skills/alpha/../beta"] {
+            assert_eq!(
+                effective_terminal_cwd(&base, Some(workdir)),
+                resolve_workdir_lexically(&base, Some(workdir)),
+                "effective_terminal_cwd({workdir:?}) must use the literal resolver"
+            );
+        }
     }
 
     #[test]

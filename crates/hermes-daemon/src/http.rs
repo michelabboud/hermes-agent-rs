@@ -261,8 +261,19 @@ fn guard_refusal(status: StatusCode, detail: &str) -> Response {
         .into_response()
 }
 
+/// Whether a port suffix is a well-formed port number: non-empty
+/// ASCII digits parsing into the `u16` range (an empty or
+/// out-of-range port is a malformed authority, never trimmed away).
+fn valid_port_suffix(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
 /// Host part of an authority (`host`, `host:port`, `[::1]:port`):
 /// brackets/port stripped, lowercased. `None` when unparseable.
+/// Bracketed form must be an IPv6 literal (bracketed IPv4 is not a
+/// valid authority) and any port must satisfy
+/// [`valid_port_suffix`]; a non-bracket authority carries at most
+/// one colon, introducing that same well-formed port.
 fn authority_host(authority: &str) -> Option<String> {
     let authority = authority.trim();
     if authority.is_empty() {
@@ -272,21 +283,18 @@ fn authority_host(authority: &str) -> Option<String> {
         let end = rest.find(']')?;
         // Anything after `]` must be empty or `:port`.
         let after = &rest[end + 1..];
-        if !after.is_empty()
-            && !after
-                .strip_prefix(':')
-                .is_some_and(|p| p.chars().all(|c| c.is_ascii_digit()))
-        {
+        if !after.is_empty() && !after.strip_prefix(':').is_some_and(valid_port_suffix) {
             return None;
         }
         let host = &rest[..end];
         return host
             .parse::<std::net::IpAddr>()
             .ok()
+            .filter(|ip| ip.is_ipv6())
             .map(|_| host.to_ascii_lowercase());
     }
     let host = match authority.rsplit_once(':') {
-        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => host,
+        Some((host, port)) if valid_port_suffix(port) => host,
         _ => authority,
     };
     if host.is_empty() || host.contains(':') || host.contains('/') || host.contains('@') {
@@ -307,17 +315,65 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Whether an `Origin` header value is same-origin with the request
-/// `Host` authority (scheme ignored; authority compared exactly,
-/// case-insensitively). Opaque (`null`) and unparseable origins are
-/// never same-origin.
+/// `Host` authority: the scheme must be `http` or `https` and the
+/// authority must match exactly, case-insensitively. Opaque
+/// (`null`), non-http(s), and unparseable origins are never
+/// same-origin.
 fn origin_matches_host(origin: &str, host_authority: &str) -> bool {
-    let Some((_, authority)) = origin.split_once("://") else {
+    let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
-    if authority.is_empty() || authority.contains('/') {
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
         return false;
     }
     authority.eq_ignore_ascii_case(host_authority.trim())
+}
+
+/// Browser-write refusal detail for a request, shared by the router
+/// guard and the chat websocket handlers (which must apply the same
+/// checks before upgrading, since a `GET` upgrade otherwise rides
+/// the guard's read-only exemption): a present `Origin` must be
+/// same-origin with `Host` (an unparseable/non-text `Origin`, or an
+/// `Origin` with no `Host` to match, refuses), and a present
+/// `Sec-Fetch-Site` of `cross-site` or `same-site` refuses. Absent
+/// headers stay allowed — non-browser clients present neither, and
+/// the dashboard token/ticket still gates those requests. Returns
+/// the refusal detail, or `None` when the request may proceed.
+pub(crate) fn browser_request_refusal(
+    headers: &HeaderMap,
+    host_authority: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let same_origin = origin
+            .to_str()
+            .ok()
+            .and_then(|o| host_authority.map(|h| origin_matches_host(o, h)))
+            .unwrap_or(false);
+        if !same_origin {
+            return Some("cross-origin Origin header; refusing dashboard request");
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site") {
+        let refused = site.to_str().ok().is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("cross-site") || v.eq_ignore_ascii_case("same-site")
+        });
+        // A present but non-text fetch-site value cannot be
+        // classified safe; refuse it like the values above.
+        if refused || site.to_str().is_err() {
+            return Some("cross-site or same-site Sec-Fetch-Site; refusing dashboard request");
+        }
+    }
+    None
 }
 
 /// Dashboard token presented by a mutating request: `Authorization:
@@ -366,12 +422,23 @@ fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
 ///    (`localhost`, `127.0.0.0/8`, `::1`) — 403 otherwise.
 /// 2. Browser-write protection on mutating `/api/*` methods
 ///    (anything but GET/HEAD/OPTIONS): a present `Origin` must be
-///    same-origin with `Host`, and `Sec-Fetch-Site: cross-site`
-///    refuses outright — 403. The request must then present the
-///    dashboard token (cookie from the index response for the SPA,
-///    or `Authorization: Bearer` / `X-Hermes-Token` for CLI
-///    clients) — 401 without it. Read-only GETs stay open on
-///    loopback, like the Python dashboard's loopback mode.
+///    same-origin with `Host`, and `Sec-Fetch-Site: cross-site` or
+///    `same-site` refuses outright — 403. The request must then
+///    present the dashboard token (cookie from the index response
+///    for the SPA, or `Authorization: Bearer` / `X-Hermes-Token`
+///    for CLI clients) — 401 without it.
+/// 3. The chat websocket/SSE paths (`/api/ws`, `/api/pty`,
+///    `/api/pub`, `/api/events`) are `GET` upgrades, so they ride
+///    the read-only exemption above: the same browser checks (2)
+///    apply to them before the upgrade, while the credential
+///    itself (verified ws-ticket or a `?token=` value matching the
+///    dashboard token) is enforced by the chat handlers, which a
+///    browser `Authorization` header cannot reach.
+/// 4. `GET /api/model/options` requires the dashboard token even
+///    though it is a `GET`: it drives outbound provider listing
+///    requests, which a tokenless loopback `GET` must not trigger.
+///    Other read-only GETs stay open on loopback, like the Python
+///    dashboard's loopback mode.
 async fn dashboard_guard(State(state): State<HttpState>, request: Request, next: Next) -> Response {
     let headers = request.headers().clone();
     let Some(host_authority) = headers
@@ -401,32 +468,39 @@ async fn dashboard_guard(State(state): State<HttpState>, request: Request, next:
     let path = request.uri().path().to_owned();
     let mutating_api = path.starts_with("/api/")
         && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
-    if mutating_api {
-        if let Some(origin) = headers
-            .get(axum::http::header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            && !origin_matches_host(origin, &host_authority)
-        {
-            return guard_refusal(
-                StatusCode::FORBIDDEN,
-                "cross-origin Origin header; refusing mutating dashboard request",
-            );
-        }
-        if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
-            && site.trim().eq_ignore_ascii_case("cross-site")
-        {
-            return guard_refusal(
-                StatusCode::FORBIDDEN,
-                "cross-site Sec-Fetch-Site; refusing mutating dashboard request",
-            );
-        }
-        if !request_token_matches(&state, &headers) {
-            return guard_refusal(
-                StatusCode::UNAUTHORIZED,
-                "missing or invalid dashboard token; \
+    // Chat websocket/SSE upgrades are GETs that can write (PTY
+    // input, pub fan-out), so the browser checks apply to them
+    // before the upgrade even though the credential check itself
+    // lives in the chat handlers (verified ticket / matching
+    // token query value).
+    let websocket_api = matches!(method, Method::GET | Method::HEAD)
+        && matches!(
+            path.as_str(),
+            "/api/ws" | "/api/pty" | "/api/pub" | "/api/events"
+        );
+    if (mutating_api || websocket_api)
+        && let Some(detail) = browser_request_refusal(&headers, Some(&host_authority))
+    {
+        return guard_refusal(StatusCode::FORBIDDEN, detail);
+    }
+    if mutating_api && !request_token_matches(&state, &headers) {
+        return guard_refusal(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid dashboard token; \
                  send the hermes_dashboard_token cookie or an Authorization: Bearer token",
-            );
-        }
+        );
+    }
+    // Model options drives outbound provider requests, so the
+    // token is required here even on GET (other GETs stay open
+    // on loopback).
+    if path == "/api/model/options"
+        && matches!(method, Method::GET | Method::HEAD)
+        && !request_token_matches(&state, &headers)
+    {
+        return guard_refusal(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid dashboard token for model options",
+        );
     }
     next.run(request).await
 }
@@ -783,6 +857,15 @@ mod tests {
             ("", None),
             ("[::1", None),
             ("user@127.0.0.1:9131", None),
+            // Malformed authorities: empty or out-of-range ports
+            // and bracketed IPv4 are not loopback authorities.
+            ("[::1]:", None),
+            ("[::1]:99999", None),
+            ("[127.0.0.1]:9131", None),
+            ("127.0.0.1:", None),
+            ("127.0.0.1:99999", None),
+            ("127.0.0.1:9131x", None),
+            ("[::1]:9131", Some("::1")),
         ] {
             assert_eq!(
                 authority_host(authority),
@@ -819,6 +902,23 @@ mod tests {
         assert!(!origin_matches_host(
             "http://127.0.0.1:9131",
             "127.0.0.1:9999"
+        ));
+        // Scheme must be http/https; userinfo never matches.
+        assert!(origin_matches_host(
+            "https://127.0.0.1:9131",
+            "127.0.0.1:9131"
+        ));
+        assert!(!origin_matches_host(
+            "ftp://127.0.0.1:9131",
+            "127.0.0.1:9131"
+        ));
+        assert!(!origin_matches_host(
+            "http://user@127.0.0.1:9131",
+            "127.0.0.1:9131"
+        ));
+        assert!(!origin_matches_host(
+            "ws://127.0.0.1:9131",
+            "127.0.0.1:9131"
         ));
     }
 
@@ -1002,6 +1102,29 @@ mod tests {
             .expect("cross-site trigger transport");
         assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
 
+        // Same-site fetch metadata refuses on mutating requests too.
+        let resp = client
+            .post(&trigger_url)
+            .header("cookie", &cookie)
+            .header("sec-fetch-site", "same-site")
+            .body("{}")
+            .send()
+            .await
+            .expect("same-site trigger transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // A non-http(s) Origin scheme refuses even with matching
+        // authority and a valid cookie.
+        let resp = client
+            .post(&trigger_url)
+            .header("cookie", &cookie)
+            .header("origin", format!("ftp://{addr}"))
+            .body("{}")
+            .send()
+            .await
+            .expect("ftp-origin trigger transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
         // Bad Host (raw request): 403 DNS-rebinding defense.
         let status_line = raw_status_line(
             addr,
@@ -1026,6 +1149,81 @@ mod tests {
         assert!(
             status_line.contains(" 403 "),
             "missing Host refused: {status_line}"
+        );
+    }
+
+    /// Regression (H2 dashboard part + C1 guard): `GET
+    /// /api/model/options` requires the dashboard token (it drives
+    /// outbound provider listing), and a cross-origin websocket
+    /// upgrade to `/api/pty` is refused at the guard before the
+    /// handler upgrades.
+    #[tokio::test]
+    async fn dashboard_model_options_get_requires_token_and_ws_upgrade_browser_checks() {
+        let dir = tempfile::tempdir().expect("tempdir home");
+        let state = Arc::new(RuntimeState::new(31337, dir.path().to_path_buf()));
+        let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+        let token = state.dashboard_session_token().to_owned();
+        let cookie = format!("{DASHBOARD_TOKEN_COOKIE}={token}");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("client");
+
+        // Tokenless model-options GET: 401 at the guard, before any
+        // outbound listing request can be driven.
+        let resp = client
+            .get(format!("{base}/api/model/options"))
+            .send()
+            .await
+            .expect("model options without token transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Wrong token: still 401.
+        let resp = client
+            .get(format!("{base}/api/model/options"))
+            .bearer_auth("not-the-token")
+            .send()
+            .await
+            .expect("model options wrong token transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Valid cookie: reaches the handler.
+        let resp = client
+            .get(format!("{base}/api/model/options"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .expect("model options with cookie transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // Other read-only GETs stay open without a token.
+        let resp = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("status without token transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // Cross-origin websocket upgrade: 403 at the guard (raw
+        // request, since reqwest cannot send upgrade headers).
+        let status_line = raw_status_line(
+            addr,
+            &format!(
+                "GET /api/pty?token=wrong-token-value HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: close\r\n\
+                 Origin: http://evil.example\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Content-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            status_line.contains(" 403 "),
+            "cross-origin WS upgrade refused at guard: {status_line}"
         );
     }
 }

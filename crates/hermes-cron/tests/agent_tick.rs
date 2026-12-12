@@ -433,8 +433,12 @@ async fn manual_preflight_failure_claims_nothing() {
 
 #[tokio::test]
 async fn tick_heartbeat_extends_the_claim_lease_during_a_long_turn() {
+    // Turn must outlast one whole second: leases are stamped in
+    // whole seconds in the tick-clock domain (fresh_now advances
+    // by real elapsed), so a sub-second turn beats within the
+    // claim's own second and now+TTL equals the original expiry.
     let port = FakePort::new(TurnScript::SleepThenText(
-        Duration::from_millis(300),
+        Duration::from_millis(1200),
         "slow report".into(),
     ));
     let log = port.log.clone();

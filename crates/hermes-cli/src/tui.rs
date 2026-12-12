@@ -1767,7 +1767,23 @@ fn setup_model_values_at(
     effective_model: &str,
 ) -> Vec<String> {
     let listing = hermes_agent::turn_factory::model_listing_at(home, secrets, effective_model);
-    let mut values: Vec<String> = listing.models.into_iter().map(|m| m.id).collect();
+    // Carry the listing provider with each pick: a bare id under
+    // a non-OpenAI listing provider would be written into the
+    // draft unqualified and silently route to OpenAI
+    // (`setup_split_model` treats bare ids as OpenAI). OpenAI
+    // listings stay bare (OpenAI is the unqualified default).
+    let provider = listing.provider.clone();
+    let mut values: Vec<String> = listing
+        .models
+        .into_iter()
+        .map(|m| {
+            if provider == "openai" {
+                m.id
+            } else {
+                format!("{provider}/{}", m.id)
+            }
+        })
+        .collect();
     values.push(SETUP_MODEL_CUSTOM.to_owned());
     values.push(SETUP_MODEL_KEEP.to_owned());
     values
@@ -5560,7 +5576,11 @@ fn draw_setup(
                     SETUP_MODEL_CUSTOM => "Custom OpenAI-compatible model…".to_owned(),
                     SETUP_MODEL_KEEP => format!("Keep current ({})", wizard.draft.model),
                     name => {
-                        let marker = if name == base { "  <- current" } else { "" };
+                        let marker = if model_basename(name) == base {
+                            "  <- current"
+                        } else {
+                            ""
+                        };
                         format!("{name}{marker}")
                     }
                 };
@@ -7830,7 +7850,7 @@ fn build_setup_wizard(
     } else {
         model_values
             .iter()
-            .position(|value| *value == base)
+            .position(|value| *value == base || model_basename(value) == base)
             .unwrap_or(0)
     };
     let terminal_items = setup_terminal_items(&draft.terminal);
@@ -10751,6 +10771,7 @@ fn production_loop_judge<'a>(
 /// as transcript lines plus an enqueued continuation prompt.
 /// Callers guarantee a real, non-suppressed, non-empty completed
 /// turn.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn goal_after_turn(
     store: &hermes_goals::GoalStore<ShimMetaStore>,
@@ -10763,7 +10784,7 @@ fn goal_after_turn(
     gate_refusal: Option<String>,
     probe: &dyn hermes_goals::SessionProbe,
 ) -> DriverEffect {
-    let effect = hermes_goals::evaluate_after_turn(
+    goal_after_turn_fenced(
         store,
         session_id,
         reply,
@@ -10773,12 +10794,84 @@ fn goal_after_turn(
         gate_cwd,
         gate_refusal,
         probe,
-        &|pid: i64| pid_alive(pid),
-    );
+        None,
+    )
+}
+
+/// Generation-checked [`goal_after_turn`]: when `expected` is
+/// carried (captured BEFORE the turn ran, by the run loop at
+/// submit time), the evaluation settles only against that goal
+/// incarnation — a goal replaced mid-turn refuses at the bump
+/// instead of absorbing the stale turn. Without a carried
+/// generation it is captured at evaluation entry, which still
+/// fences replacements landing during the evaluation itself.
+#[allow(clippy::too_many_arguments)]
+fn goal_after_turn_fenced(
+    store: &hermes_goals::GoalStore<ShimMetaStore>,
+    session_id: &str,
+    reply: &str,
+    now: f64,
+    judge: &JudgeCall<'_>,
+    gate_runner: &dyn hermes_goals::GateRunner,
+    gate_cwd: Option<&std::path::Path>,
+    gate_refusal: Option<String>,
+    probe: &dyn hermes_goals::SessionProbe,
+    expected: Option<&hermes_goals::GoalGeneration>,
+) -> DriverEffect {
+    let captured;
+    let expected = match expected {
+        Some(expected) => Some(expected),
+        None => {
+            captured = store
+                .get_goal(session_id)
+                .ok()
+                .flatten()
+                .map(|state| state.generation());
+            captured.as_ref()
+        }
+    };
+    let effect = match expected {
+        Some(expected) => hermes_goals::evaluate_after_turn_fenced(
+            store,
+            session_id,
+            reply,
+            now,
+            judge,
+            gate_runner,
+            gate_cwd,
+            gate_refusal,
+            probe,
+            &|pid: i64| pid_alive(pid),
+            expected,
+        ),
+        None => hermes_goals::evaluate_after_turn(
+            store,
+            session_id,
+            reply,
+            now,
+            judge,
+            gate_runner,
+            gate_cwd,
+            gate_refusal,
+            probe,
+            &|pid: i64| pid_alive(pid),
+        ),
+    };
     DriverEffect {
         lines: effect.lines,
         enqueue: effect.enqueue,
     }
+}
+
+/// Goal generation captured at turn-submit time (the fence
+/// token for [`goal_after_turn_fenced`]); `None` when no goal
+/// row is readable (evaluation then captures at entry).
+fn goal_generation_at(ctx: &ChatContext) -> Option<hermes_goals::GoalGeneration> {
+    goal_store(ctx)
+        .get_goal(&ctx.session_id)
+        .ok()
+        .flatten()
+        .map(|state| state.generation())
 }
 
 /// Idle resume check for a parked goal: when the barrier has
@@ -13602,6 +13695,20 @@ struct PendingModelSwitch {
     once: bool,
 }
 
+/// Split a `provider/model` switch target at a known wire slug
+/// (`openai`, `anthropic`/`claude`, `openai-codex`/`codex`):
+/// returns `(provider, bare_model)`. Unknown prefixes stay part
+/// of the model id (custom endpoints name their own models).
+fn model_provider_prefix(value: &str) -> Option<(String, String)> {
+    let (prefix, rest) = value.split_once('/')?;
+    let known = ["openai", "anthropic", "claude", "openai-codex", "codex"];
+    if known.contains(&prefix.to_lowercase().as_str()) && !rest.is_empty() {
+        Some((prefix.to_lowercase(), rest.to_owned()))
+    } else {
+        None
+    }
+}
+
 /// Apply a model switch (the `--once`, `--global`, and session
 /// paths share this tail; `extra` lines lead the report).
 fn apply_model_switch(
@@ -13619,10 +13726,20 @@ fn apply_model_switch(
             pending.effective_switch
         ));
     } else if pending.global {
+        // A `provider/model` target overrides the configured
+        // provider at apply time: persist BOTH the bare model
+        // default and its provider, so the saved route is the
+        // wire the pick was listed for (an explicit configured
+        // provider otherwise wins over the model prefix at
+        // transport resolution and silently reroutes).
+        let (default_model, provider_override) = match model_provider_prefix(&pending.target) {
+            Some((provider, bare)) => (bare, Some(provider)),
+            None => (pending.target.clone(), pending.provider.clone()),
+        };
         match write_model_config(
             &ctx.profile_home,
-            Some(pending.target.as_str()),
-            pending.provider.as_deref(),
+            Some(default_model.as_str()),
+            provider_override.as_deref(),
         ) {
             Ok(()) => {
                 *model_override = Some(pending.effective_switch.clone());
@@ -13888,10 +14005,6 @@ fn handle_tui_command(
                     )]);
                 }
                 let current_base = model_basename(&effective_model);
-                let effective_slug = hermes_agent::turn_factory::effective_model_provider_at(
-                    &ctx.profile_home,
-                    &effective_model,
-                );
                 let items: Vec<(String, String)> = listing
                     .models
                     .iter()
@@ -13912,14 +14025,14 @@ fn handle_tui_command(
                             ),
                             None => format!("{}{marker}", model.id),
                         };
-                        // A cross-provider pick carries its slug
-                        // prefix so the switch routes to the wire
-                        // the model was listed for.
-                        let value = if listing.provider == effective_slug {
-                            model.id.clone()
-                        } else {
-                            format!("{}/{}", listing.provider, model.id)
-                        };
+                        // Every pick carries the listing entry's
+                        // explicit `provider/id`: a bare id loses
+                        // routing the listing knew — an inferred
+                        // `openai-codex/` prefix (same-provider
+                        // case) would fall back to the OpenAI wire,
+                        // and a cross-provider pick must override
+                        // the configured provider at apply time.
+                        let value = format!("{}/{}", listing.provider, model.id);
                         (value, label)
                     })
                     .collect();
@@ -19868,6 +19981,10 @@ async fn run_loop<W: Write>(
     let mut turn_interrupted = false;
     // Loop wakeup claim owning the in-flight turn, if any.
     let mut active_tick_claim: Option<String> = None;
+    // Goal generation captured at submit time for the in-flight
+    // turn (fences its post-turn evaluation; see
+    // `goal_after_turn_fenced`).
+    let mut pending_goal_generation: Option<hermes_goals::GoalGeneration> = None;
     let mut pending_loop_slash_complete = false;
     let mut loop_judge_fail_streak: u32 = 0;
     let mut last_goal_barrier_check = 0.0f64;
@@ -19943,6 +20060,7 @@ async fn run_loop<W: Write>(
                         if app.model_once.is_some() {
                             turn_used_once = true;
                         }
+                        pending_goal_generation = goal_generation_at(ctx);
                         break;
                     }
                     SlashDispatch::Turnless => continue,
@@ -19953,6 +20071,7 @@ async fn run_loop<W: Write>(
                     RewindOutcome::Handled => break,
                     RewindOutcome::Started | RewindOutcome::NotPending => {
                         app.begin_turn_with_images(&text, &images);
+                        pending_goal_generation = goal_generation_at(ctx);
                         let spawn_model = effective_spawn_model(&app.model_once, &model_override);
                         if app.model_once.is_some() {
                             turn_used_once = true;
@@ -20083,6 +20202,7 @@ async fn run_loop<W: Write>(
                                     if app.model_once.is_some() {
                                         turn_used_once = true;
                                     }
+                                    pending_goal_generation = goal_generation_at(ctx);
                                     current_cancel = Some(spawn_turn(
                                         &turn_tx,
                                         &live_tx,
@@ -20143,6 +20263,7 @@ async fn run_loop<W: Write>(
                                             if app.model_once.is_some() {
                                                 turn_used_once = true;
                                             }
+                                            pending_goal_generation = goal_generation_at(ctx);
                                             current_cancel = Some(spawn_turn(
                                                 &turn_tx,
                                                 &live_tx,
@@ -20166,6 +20287,7 @@ async fn run_loop<W: Write>(
                                             if app.model_once.is_some() {
                                                 turn_used_once = true;
                                             }
+                                            pending_goal_generation = goal_generation_at(ctx);
                                             current_cancel = Some(spawn_turn(
                                                 &turn_tx,
                                                 &live_tx,
@@ -20298,6 +20420,9 @@ async fn run_loop<W: Write>(
                 // its tick instead of the goal judge; a slash
                 // wakeup completes with an empty response.
                 if let Some(claim) = active_tick_claim.take() {
+                    // Loop-owned turns never evaluate goals; drop
+                    // any generation captured for this turn.
+                    pending_goal_generation = None;
                     let loops = loop_store(ctx);
                     let judge = production_loop_judge(ctx, now_epoch_s());
                     let reply_arg = if pending_loop_slash_complete {
@@ -20345,7 +20470,7 @@ async fn run_loop<W: Write>(
                                     app.is_busy(),
                                 )),
                             );
-                            let effect = goal_after_turn(
+                            let effect = goal_after_turn_fenced(
                                 &goals,
                                 &ctx.session_id,
                                 reply_text,
@@ -20355,6 +20480,7 @@ async fn run_loop<W: Write>(
                                 gate_cwd.as_deref(),
                                 gate_refusal,
                                 &probe,
+                                pending_goal_generation.take().as_ref(),
                             );
                             if !effect.lines.is_empty() {
                                 app.push_system(&effect.lines);
@@ -21810,10 +21936,17 @@ mod tests {
         let overlay = app.overlay.as_ref().expect("picker opens");
         assert_eq!(overlay.kind, OverlayKind::Model);
         let values: Vec<&str> = overlay.items.iter().map(|(v, _)| v.as_str()).collect();
+        let expected_values: Vec<String> = hermes_llm::ANTHROPIC_CURATED_MODELS
+            .iter()
+            .map(|m| format!("anthropic/{m}"))
+            .collect();
         assert_eq!(
             values,
-            hermes_llm::ANTHROPIC_CURATED_MODELS,
-            "effective-provider (anthropic) models, not the static OpenAI list"
+            expected_values
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            "effective-provider (anthropic) models with explicit provider prefix, not the static OpenAI list"
         );
         assert!(overlay.title.contains("anthropic"), "{}", overlay.title);
         assert!(overlay.title.contains("curated"), "{}", overlay.title);
@@ -21834,7 +21967,7 @@ mod tests {
         // Enter on the pre-selected row confirms the current model.
         assert_eq!(
             app.handle_key(key(KeyCode::Enter)),
-            Action::OverlaySelect(OverlayKind::Model, "claude-sonnet-4-6".to_owned())
+            Action::OverlaySelect(OverlayKind::Model, "anthropic/claude-sonnet-4-6".to_owned())
         );
     }
 
@@ -21859,11 +21992,11 @@ mod tests {
             &mut model_override,
             &tx,
             OverlayKind::Model,
-            "claude-opus-4-8".to_owned(),
+            "anthropic/claude-opus-4-8".to_owned(),
         );
-        assert_eq!(model_override.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(model_override.as_deref(), Some("anthropic/claude-opus-4-8"));
         assert!(
-            joined(&app).contains("Model switched to claude-opus-4-8"),
+            joined(&app).contains("Model switched to anthropic/claude-opus-4-8"),
             "{}",
             joined(&app)
         );
@@ -21900,6 +22033,124 @@ mod tests {
             "anthropic/claude-opus-4-8".to_owned(),
         );
         assert_eq!(model_override.as_deref(), Some("anthropic/claude-opus-4-8"));
+    }
+
+    #[test]
+    fn picker_codex_same_provider_pick_keeps_explicit_prefix() {
+        // Effective model openai-codex/... with NO configured
+        // provider: same-provider picks used to go bare and lose
+        // the inferred Codex routing (bare ids route OpenAI).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = offline_ctx(dir.path(), "openai-codex/gpt-5.6-sol");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/model");
+        let overlay = app.overlay.as_ref().expect("picker opens");
+        assert_eq!(overlay.kind, OverlayKind::Model);
+        assert!(overlay.title.contains("openai-codex"), "{}", overlay.title);
+        let values: Vec<&str> = overlay.items.iter().map(|(v, _)| v.as_str()).collect();
+        assert!(!values.is_empty(), "codex curated listing expected");
+        assert!(
+            values.iter().all(|v| v.starts_with("openai-codex/")),
+            "every pick explicit: {values:?}"
+        );
+        // Selecting the pre-selected current-model row keeps the
+        // prefix end-to-end (override, not a bare id).
+        let picked = values[overlay.selected].to_owned();
+        let mut session_override = None;
+        let mut model_override = None;
+        let (tx, _rx) = mpsc::channel(1);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &tx,
+            OverlayKind::Model,
+            picked.clone(),
+        );
+        assert_eq!(model_override.as_deref(), Some(picked.as_str()));
+        assert!(
+            picked.starts_with("openai-codex/"),
+            "codex prefix preserved: {picked}"
+        );
+    }
+
+    #[test]
+    fn model_global_prefixed_target_overrides_configured_provider() {
+        // Configured provider=openai must not win over an explicit
+        // anthropic/ target at apply time: the saved config gets
+        // provider=anthropic with the BARE model default.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-4o\n",
+        )
+        .expect("seed config");
+        let ctx = offline_ctx(dir.path(), "gpt-4o");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/model --global anthropic/claude-opus-4-8");
+        let config = read_profile_config_value(dir.path()).expect("config parses");
+        assert_eq!(config["model"]["provider"], serde_json::json!("anthropic"));
+        assert_eq!(
+            config["model"]["default"],
+            serde_json::json!("claude-opus-4-8")
+        );
+        assert!(
+            joined(&app).contains("Model switched to anthropic/claude-opus-4-8 (saved)"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn wizard_pick_writes_provider_prefixed_draft() {
+        // Listing provider is anthropic (config): picking a row
+        // must land `anthropic/<id>` in the draft so confirm
+        // writes provider=anthropic — never a bare claude id
+        // silently routed to OpenAI.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+        )
+        .expect("seed config");
+        let ctx = offline_ctx(dir.path(), "anthropic/claude-sonnet-4-6");
+        let wizard = build_setup_wizard(
+            dir.path(),
+            &ctx.secrets,
+            "anthropic/claude-sonnet-4-6",
+            None,
+        )
+        .expect("wizard");
+        assert!(
+            wizard
+                .model_values
+                .iter()
+                .any(|v| v == "anthropic/claude-opus-4-8"),
+            "listing values carry provider: {:?}",
+            wizard.model_values
+        );
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        let index = app
+            .setup
+            .as_ref()
+            .expect("wizard")
+            .model_values
+            .iter()
+            .position(|v| v == "anthropic/claude-opus-4-8")
+            .expect("opus row present");
+        app.setup.as_mut().expect("wizard").model_selected = index;
+        app.handle_key(key(KeyCode::Enter));
+        let draft = &app.setup.as_ref().expect("wizard").draft;
+        assert_eq!(draft.model, "anthropic/claude-opus-4-8");
+        assert_eq!(setup_effective_model(draft), "anthropic/claude-opus-4-8");
+        let config = build_setup_config(&serde_json::json!({}), draft);
+        assert_eq!(config["model"]["provider"], serde_json::json!("anthropic"));
+        assert_eq!(
+            config["model"]["default"],
+            serde_json::json!("claude-opus-4-8")
+        );
     }
 
     #[test]
@@ -21953,7 +22204,7 @@ mod tests {
         run_cmd(&mut app, &ctx, "/model");
         let overlay = app.overlay.as_ref().expect("picker opens");
         let values: Vec<&str> = overlay.items.iter().map(|(v, _)| v.as_str()).collect();
-        assert_eq!(values, ["gpt-live-a", "gpt-live-b"]);
+        assert_eq!(values, ["openai/gpt-live-a", "openai/gpt-live-b"]);
         assert!(overlay.title.contains("live"), "{}", overlay.title);
         assert!(
             !joined(&app).contains("live list unavailable"),
@@ -26578,6 +26829,54 @@ mod tests {
         assert_eq!(record["ticks_fired"], serde_json::json!(2));
         assert!(record.get("cadence").is_none(), "{record}");
         assert_eq!(record["next_due_at"], serde_json::json!(2800.0));
+    }
+
+    #[test]
+    fn goal_after_turn_fenced_refuses_goal_replaced_mid_turn() {
+        // Generation captured before the turn; the goal is then
+        // replaced (new created_at). The fenced evaluation must
+        // refuse at the bump: replacement keeps turns_used=0 and
+        // nothing enqueues.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let store = goal_store(&ctx);
+        let sid = "test-session";
+        store.create_goal(sid, "ship it", 0, 100.0).expect("goal");
+        let captured = store
+            .get_goal(sid)
+            .expect("load")
+            .expect("goal")
+            .generation();
+        store
+            .create_goal(sid, "ship it", 0, 200.0)
+            .expect("replacement");
+        let effect = goal_after_turn_fenced(
+            &store,
+            sid,
+            "working",
+            210.0,
+            &|_, _| {
+                Ok(judge_json(
+                    r#"{"verdict":"continue","reason":"more to do"}"#,
+                ))
+            },
+            &FakeGateRunner::passing(),
+            None,
+            None,
+            &hermes_goals::NeverWaitingProbe,
+            Some(&captured),
+        );
+        assert_eq!(effect.enqueue, None, "{effect:?}");
+        assert!(
+            effect
+                .lines
+                .iter()
+                .any(|line| line.contains("cannot count this turn")),
+            "{effect:?}"
+        );
+        let state = store.get_goal(sid).expect("load").expect("goal");
+        assert_eq!(state.turns_used, 0, "replacement absorbed nothing");
+        assert_eq!(state.created_at, 200.0);
     }
 
     #[test]

@@ -46,7 +46,9 @@
 //! platform (never fake-delivered, and the turn never runs). An
 //! engaged emergency-stop sentinel skips the whole tick (and
 //! refuses manual runs) BEFORE any claim: no attempt is booked
-//! and no schedule advances.
+//! and no schedule advances. The sentinel is also rechecked at
+//! claim time (after the assemble await), so a pause engaged
+//! during setup still stops the claim.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -58,7 +60,9 @@ use hermes_contracts::{DeliveryPort, OutboundMessage};
 use jiff::ZonedDateTime as Zoned;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{ClaimedJob, CronStore, Job, schedule_payload_fingerprint, validate_job_id};
+use crate::store::{
+    Attempt, ClaimedJob, CronStore, Job, schedule_payload_fingerprint, validate_job_id,
+};
 use crate::{CronError, CronResult};
 
 /// Default fire-claim lease (Python `FIRE_CLAIM_TTL_SECONDS`).
@@ -504,6 +508,7 @@ struct HeartbeatGuard {
 }
 
 impl HeartbeatGuard {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         home: PathBuf,
         job_id: String,
@@ -511,6 +516,8 @@ impl HeartbeatGuard {
         attempt_id: String,
         ttl: i64,
         interval: Duration,
+        tick_now: &Zoned,
+        started: Instant,
     ) -> Self {
         let cancel = CancellationToken::new();
         let handle = tokio::spawn(AgentCronRunner::heartbeat_loop(
@@ -520,6 +527,8 @@ impl HeartbeatGuard {
             attempt_id,
             ttl,
             interval,
+            tick_now.clone(),
+            started,
             cancel.clone(),
         ));
         Self {
@@ -617,6 +626,46 @@ impl AgentCronRunner {
             )
         })?;
         let output_root = home.join("cron").join("output");
+        // Containment BEFORE creation (H4): walk the existing
+        // components below the home first — a symlinked `cron/` or
+        // `output/` escaping the profile home is refused here,
+        // before `create_dir_all` can mint directories outside.
+        // A missing component ends the walk: everything below it
+        // will be created fresh under a verified ancestor. The
+        // canonical check after creation below stays as defence
+        // in depth (residual race: a component swapped between
+        // this walk and creation is caught there if it escapes).
+        {
+            let mut probe = home.to_path_buf();
+            for component in ["cron", "output"] {
+                probe.push(component);
+                match probe.symlink_metadata() {
+                    Ok(md) if md.file_type().is_symlink() => {
+                        let canonical = probe.canonicalize().map_err(|e| {
+                            format!("cannot resolve output dir {}: {e}", probe.display())
+                        })?;
+                        if !canonical.starts_with(&canonical_home) {
+                            return Err(format!(
+                                "refusing output dir {}: it resolves to {}, outside the \
+                                 profile home {}; a symlinked cron/output dir must not \
+                                 publish output outside the profile",
+                                probe.display(),
+                                canonical.display(),
+                                canonical_home.display()
+                            ));
+                        }
+                    }
+                    Ok(md) if !md.is_dir() => {
+                        return Err(format!(
+                            "refusing output dir {}: it exists and is not a directory",
+                            probe.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
         std::fs::create_dir_all(&output_root)
             .map_err(|e| format!("cannot create output dir {}: {e}", output_root.display()))?;
         let canonical_root = output_root
@@ -721,6 +770,7 @@ impl AgentCronRunner {
     /// retried with exponential backoff capped at
     /// [`HEARTBEAT_MAX_BACKOFF`]; a persistent failure cancels the
     /// turn instead of retrying forever.
+    #[allow(clippy::too_many_arguments)]
     async fn heartbeat_loop(
         home: PathBuf,
         job_id: String,
@@ -728,6 +778,8 @@ impl AgentCronRunner {
         attempt_id: String,
         ttl: i64,
         interval: Duration,
+        tick_now: Zoned,
+        started: Instant,
         cancel: CancellationToken,
     ) {
         let db = home.join("cron.db");
@@ -748,10 +800,22 @@ impl AgentCronRunner {
             if cancel.is_cancelled() {
                 return;
             }
+            // Beat in the claim's own clock domain: claims are
+            // stamped from the tick clock (`fresh_now(now,
+            // started)` at claim time), so renewals must compare
+            // against that same domain — a wall-clock beat against
+            // an injected tick clock would read every live lease
+            // as expired (or extend a dead one). In production the
+            // tick clock IS the wall clock (daemon passes
+            // `Zoned::now()` per tick), so this is identical there.
             let beat = match CronStore::open(&db) {
-                Ok(store) => {
-                    store.heartbeat_claim(&job_id, &token, &attempt_id, &Zoned::now(), ttl)
-                }
+                Ok(store) => store.heartbeat_claim(
+                    &job_id,
+                    &token,
+                    &attempt_id,
+                    &fresh_now(&tick_now, started),
+                    ttl,
+                ),
                 Err(error) => Err(error),
             };
             match beat {
@@ -783,6 +847,7 @@ impl AgentCronRunner {
     /// lives in a [`HeartbeatGuard`] so every exit path — normal,
     /// cancellation, or a panic unwinding through the select —
     /// stops it instead of detaching it.
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn_guarded(
         &self,
         home: &Path,
@@ -791,6 +856,8 @@ impl AgentCronRunner {
         attempt_id: &str,
         session_id: &str,
         prompt: &str,
+        tick_now: &Zoned,
+        started: Instant,
     ) -> Result<String, String> {
         let guard = HeartbeatGuard::spawn(
             home.to_path_buf(),
@@ -799,6 +866,8 @@ impl AgentCronRunner {
             attempt_id.to_owned(),
             self.claim_ttl_seconds,
             self.heartbeat_interval,
+            tick_now,
+            started,
         );
         let turn = tokio::select! {
             result = self.port.run_turn(home, session_id, prompt) => result,
@@ -812,7 +881,11 @@ impl AgentCronRunner {
 
     /// Interpret one finished turn and settle its claim in a fresh
     /// store scope. `manual` selects the extra-fire finish (no
-    /// repeat budget consumed, pending slot preserved).
+    /// repeat budget consumed, pending slot preserved). `now` +
+    /// `started` are the caller's tick clock: the publish-path
+    /// ownership re-read stamps a FRESH time from them after the
+    /// temp sync (see the publish block), never the settle-entry
+    /// snapshot.
     #[allow(clippy::too_many_arguments)]
     fn settle_turn(
         &self,
@@ -821,6 +894,7 @@ impl AgentCronRunner {
         manual: bool,
         turn: Result<String, String>,
         now: &Zoned,
+        started: Instant,
     ) -> CronResult<SettledTurn> {
         let store = Self::open_store(home)?;
         let finish = |delivered: bool, receipt: Option<&str>, error: Option<&str>| {
@@ -896,7 +970,16 @@ impl AgentCronRunner {
                 ) {
                     Ok((temp, final_canonical, final_lexical)) => {
                         let receipt = final_lexical.display().to_string();
-                        let now_s = now.timestamp().as_second();
+                        // Fresh clock at the ownership re-read —
+                        // stamped AFTER the temp write+sync above
+                        // (`prepare_output_temp`), immediately
+                        // before the rename. A timestamp captured
+                        // before the store open + sync could still
+                        // show the lease live after it lapsed
+                        // during the sync and publish under a dead
+                        // claim. `fresh_now` keeps the caller's
+                        // tick clock domain (injected in tests).
+                        let now_s = fresh_now(now, started).timestamp().as_second();
                         // Re-read through this settle scope's own
                         // store: opening a second store here would
                         // block on the writer lock this scope holds.
@@ -1070,6 +1153,22 @@ impl AgentCronRunner {
                 }
             };
             for round in 0..2u8 {
+                // Claim-time emergency-stop recheck: the pre-tick
+                // fence ran before assemble (an await), so a pause
+                // engaged during setup must still stop the claim —
+                // no attempt booked, no schedule advanced.
+                if let Some(notice) = estop_notice(home) {
+                    fired.push(TurnDueJob {
+                        scheduled_ts: job.next_due_ts.unwrap_or_default(),
+                        job,
+                        attempt_id: None,
+                        missed_count: 0,
+                        outcome: TurnTickOutcome::SkippedEstop,
+                        delivery_file: None,
+                        error: Some(notice),
+                    });
+                    continue 'jobs;
+                }
                 let claim_now = fresh_now(now, started);
                 let claim = {
                     let store = Self::open_store(home)?;
@@ -1223,10 +1322,12 @@ impl AgentCronRunner {
                         &claim.attempt_id,
                         &session_id,
                         &assembled,
+                        now,
+                        started,
                     )
                     .await;
                 let settled =
-                    self.settle_turn(home, &claim, false, turn, &fresh_now(now, started))?;
+                    self.settle_turn(home, &claim, false, turn, &fresh_now(now, started), started)?;
                 let outcome = settled.outcome;
                 let delivery_file = settled.delivery_file;
                 let error = settled.error;
@@ -1288,6 +1389,13 @@ impl AgentCronRunner {
             .await
             .map_err(ManualRunRefusal::Blocked)?;
         for round in 0..2u8 {
+            // Claim-time emergency-stop recheck (manual path): the
+            // fence above ran before preflight+assemble (awaits),
+            // so a pause engaged during setup still refuses here,
+            // booking nothing.
+            if let Some(notice) = estop_notice(home) {
+                return Err(ManualRunRefusal::Estop(notice));
+            }
             let claim = {
                 let store =
                     Self::open_store(home).map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
@@ -1378,10 +1486,12 @@ impl AgentCronRunner {
                     &claim.attempt_id,
                     &session_id,
                     &assembled,
+                    now,
+                    started,
                 )
                 .await;
             let settled = self
-                .settle_turn(home, &claim, true, turn, &fresh_now(now, started))
+                .settle_turn(home, &claim, true, turn, &fresh_now(now, started), started)
                 .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
             let outcome = settled.outcome;
             let delivery_file = settled.delivery_file;
@@ -1423,24 +1533,67 @@ impl AgentCronRunner {
     /// naming them (the crash window between publish-rename and
     /// settle, or a deleted job's leftovers), plus staged
     /// `.{ts}.{attempt}.tmp` files whose attempt is neither
-    /// `claimed` nor `delivered`. Only regular files are removed —
-    /// directories (including a directory squatting on a final
-    /// name) and symlinks are left for an operator. Returns the
-    /// number of files deleted; the caller logs it.
+    /// `claimed` nor `delivered`. Returns the number of files
+    /// deleted; the caller logs it.
+    ///
+    /// Containment (H4): every level is inspected with
+    /// `symlink_metadata` and symlinks are NEVER followed — a
+    /// symlinked output root skips the whole sweep, a symlinked
+    /// job dir is skipped whole, and a symlinked file is left in
+    /// place; each skip is reported on stderr for the operator.
+    /// Only regular files with recognized attempt-report names
+    /// ([`attempt_report_attempt_id`] / [`attempt_temp_attempt_id`])
+    /// are removed — any other `.md` (operator notes, exports) is
+    /// not ours to delete. And the sweep is two-phase: every job's
+    /// ledger is read BEFORE anything is deleted, so a ledger
+    /// read failure aborts the whole sweep with an error and zero
+    /// deletions (never an empty receipt set acted on).
     pub fn sweep_orphan_outputs(&self, home: &Path) -> CronResult<usize> {
         let store = Self::open_store(home)?;
         let output_root = home.join("cron").join("output");
+        match output_root.symlink_metadata() {
+            Ok(md) if md.file_type().is_symlink() => {
+                eprintln!(
+                    "hermes-agent cron: sweep skipped symlinked output root {}; \
+                     refusing to delete through a symlink (left for an operator)",
+                    output_root.display()
+                );
+                return Ok(0);
+            }
+            Ok(md) if !md.is_dir() => return Ok(0),
+            Ok(_) => {}
+            Err(_) => return Ok(0),
+        }
         let Ok(job_entries) = std::fs::read_dir(&output_root) else {
             return Ok(0);
         };
-        let mut deleted = 0usize;
+        // Phase 1: collect real (non-symlink) job dirs and read
+        // EVERY job's ledger. Any read failure aborts here, before
+        // a single file is deleted.
+        let mut jobs: Vec<(PathBuf, Vec<Attempt>)> = Vec::new();
         for job_entry in job_entries.flatten() {
             let job_dir = job_entry.path();
-            if !job_dir.is_dir() {
+            let Ok(metadata) = job_dir.symlink_metadata() else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                eprintln!(
+                    "hermes-agent cron: sweep skipped symlinked job dir {}; \
+                     refusing to delete through a symlink (left for an operator)",
+                    job_dir.display()
+                );
+                continue;
+            }
+            if !metadata.is_dir() {
                 continue;
             }
             let job_id = job_entry.file_name().to_string_lossy().into_owned();
-            let attempts = store.list_attempts(&job_id).unwrap_or_default();
+            let attempts = store.list_attempts(&job_id)?;
+            jobs.push((job_dir, attempts));
+        }
+        // Phase 2: delete recognized orphans in real job dirs only.
+        let mut deleted = 0usize;
+        for (job_dir, attempts) in &jobs {
             let delivered_files: HashSet<String> = attempts
                 .iter()
                 .filter(|a| a.status == "delivered")
@@ -1456,25 +1609,28 @@ impl AgentCronRunner {
                 .filter(|a| a.status == "claimed" || a.status == "delivered")
                 .map(|a| a.id.as_str())
                 .collect();
-            let Ok(files) = std::fs::read_dir(&job_dir) else {
+            let Ok(files) = std::fs::read_dir(job_dir) else {
                 continue;
             };
             for file in files.flatten() {
                 let Ok(metadata) = file.path().symlink_metadata() else {
                     continue;
                 };
+                if metadata.file_type().is_symlink() {
+                    eprintln!(
+                        "hermes-agent cron: sweep skipped symlinked output file {}; \
+                         refusing to delete through a symlink (left for an operator)",
+                        file.path().display()
+                    );
+                    continue;
+                }
                 if !metadata.file_type().is_file() {
                     continue;
                 }
                 let name = file.file_name().to_string_lossy().into_owned();
-                let orphan = if let Some(rest) =
-                    name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp"))
-                {
-                    match rest.rsplit_once('.') {
-                        Some((_, attempt)) => !live_attempts.contains(attempt),
-                        None => false,
-                    }
-                } else if name.ends_with(".md") {
+                let orphan = if let Some(attempt) = attempt_temp_attempt_id(&name) {
+                    !live_attempts.contains(attempt)
+                } else if attempt_report_attempt_id(&name).is_some() {
                     !delivered_files.contains(&name)
                 } else {
                     false
@@ -1501,9 +1657,263 @@ impl AgentCronRunner {
     }
 }
 
+/// Recognized final attempt-report name `<scheduled_ts>-<attempt>.md`
+/// (the publisher's scheme in [`AgentCronRunner::prepare_output_temp`]:
+/// decimal timestamp — optionally negative — then a hex attempt id,
+/// which the store mints as a UUID-simple 32-hex string; the sweep
+/// accepts any hex attempt id of at least 8 chars so crash-window
+/// files from older/shorter fixtures still qualify). Returns the
+/// attempt id. Anything else (`notes.md`, `operator-notes.md`, …)
+/// is not a name this publisher ever writes and the sweep leaves it.
+fn attempt_report_attempt_id(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".md")?;
+    let rest = stem.strip_prefix('-').unwrap_or(stem);
+    let (ts, attempt) = rest.split_once('-')?;
+    if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if attempt.len() < 8 || !attempt.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(attempt)
+}
+
+/// Recognized staged-temp name `.{scheduled_ts}.{attempt}.tmp`
+/// (see [`attempt_report_attempt_id`] for the minting scheme).
+/// Returns the attempt id.
+fn attempt_temp_attempt_id(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (ts, attempt) = rest.rsplit_once('.')?;
+    let ts_digits = ts.strip_prefix('-').unwrap_or(ts);
+    if ts_digits.is_empty() || !ts_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if attempt.is_empty() || !attempt.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(attempt)
+}
+
 /// Fresh snapshot of one job in a short-lived store scope.
 fn jobs_fresh(home: &Path, job_id: &str) -> CronResult<Job> {
     AgentCronRunner::open_store(home)?
         .get_job(job_id)?
         .ok_or_else(|| CronError::NotFound(format!("job {job_id} vanished")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::NewJob;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const T0: i64 = 1_767_225_600;
+
+    fn at(secs: i64) -> Zoned {
+        jiff::Timestamp::new(secs, 0)
+            .expect("ts")
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+    }
+
+    /// Stub turn port: `run_turn` records that it ran; assemble can
+    /// engage the emergency stop mid-setup (the M1(d) window between
+    /// the pre-tick estop fence and the claim).
+    struct StubPort {
+        turn_called: Arc<AtomicBool>,
+        estop_on_assemble: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CronTurnPort for StubPort {
+        async fn assemble(
+            &self,
+            home: &Path,
+            _job: &Job,
+            _extra_prompt: Option<&str>,
+        ) -> Result<String, String> {
+            if self.estop_on_assemble {
+                std::fs::write(
+                    home.join(ESTOP_SENTINEL_NAME),
+                    "{\"reason\": \"halt during setup\"}\n",
+                )
+                .expect("write ESTOP");
+            }
+            Ok("prompt".to_owned())
+        }
+
+        async fn run_turn(
+            &self,
+            _home: &Path,
+            _session_id: &str,
+            _prompt: &str,
+        ) -> Result<String, String> {
+            self.turn_called.store(true, Ordering::SeqCst);
+            Ok("report".to_owned())
+        }
+    }
+
+    fn stub_runner(turn_called: Arc<AtomicBool>, estop_on_assemble: bool) -> AgentCronRunner {
+        AgentCronRunner::new(
+            Arc::new(StubPort {
+                turn_called,
+                estop_on_assemble,
+            }),
+            "unit-test-owner",
+        )
+    }
+
+    fn seed_store(home: &Path) {
+        drop(CronStore::open(&home.join("cron.db")).expect("seed store"));
+    }
+
+    /// H4: the sweep must never follow a symlinked job dir or file,
+    /// and must delete only recognized `<ts>-<attempt>.md` reports —
+    /// unrelated Markdown in a job dir is the operator's, not ours.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_skips_symlinks_and_unrecognized_markdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_store(home);
+        let runner = stub_runner(Arc::new(AtomicBool::new(false)), false);
+        let output = home.join("cron").join("output");
+        let job_dir = output.join("job1");
+        std::fs::create_dir_all(&job_dir).expect("job dir");
+        let orphan = job_dir.join("1735689600-deadbeefcafe.md");
+        std::fs::write(&orphan, "never settled").expect("orphan");
+        let notes = job_dir.join("notes.md");
+        std::fs::write(&notes, "operator notes").expect("notes");
+        let hyphenated = job_dir.join("operator-notes.md");
+        std::fs::write(&hyphenated, "operator notes").expect("hyphenated");
+        // Symlinked report file inside a real job dir: never deleted
+        // through, and its target is never removed.
+        let victim_file = home.join("victim.txt");
+        std::fs::write(&victim_file, "keep").expect("victim file");
+        let linked_file = job_dir.join("1735689600-cafebabe1234.md");
+        std::os::unix::fs::symlink(&victim_file, &linked_file).expect("symlink file");
+        // Symlinked job dir pointing at a victim dir holding a
+        // recognized-name orphan: the sweep must not enter it.
+        let victim_dir = home.join("victim-job-dir");
+        std::fs::create_dir_all(&victim_dir).expect("victim dir");
+        let victim_orphan = victim_dir.join("1735689600-deadbeefcafe.md");
+        std::fs::write(&victim_orphan, "keep").expect("victim orphan");
+        std::os::unix::fs::symlink(&victim_dir, output.join("badjob")).expect("symlink job dir");
+
+        let deleted = runner.sweep_orphan_outputs(home).expect("sweep");
+        assert_eq!(deleted, 1, "only the real recognized orphan is deleted");
+        assert!(!orphan.exists(), "recognized orphan removed");
+        assert!(notes.exists(), "unrecognized .md kept");
+        assert!(hyphenated.exists(), "unrecognized hyphenated .md kept");
+        assert!(victim_file.exists(), "symlink target kept");
+        assert!(victim_orphan.exists(), "file behind symlinked job dir kept");
+    }
+
+    /// H4: a symlinked output root is skipped whole (reported on
+    /// stderr), never swept through.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_skips_symlinked_output_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_store(home);
+        let runner = stub_runner(Arc::new(AtomicBool::new(false)), false);
+        let outside = home.join("outside-output");
+        let outside_job = outside.join("job1");
+        std::fs::create_dir_all(&outside_job).expect("outside job dir");
+        let orphan = outside_job.join("1735689600-deadbeefcafe.md");
+        std::fs::write(&orphan, "keep").expect("outside orphan");
+        std::fs::create_dir_all(home.join("cron")).expect("cron dir");
+        std::os::unix::fs::symlink(&outside, home.join("cron").join("output"))
+            .expect("symlink output root");
+
+        let deleted = runner.sweep_orphan_outputs(home).expect("sweep");
+        assert_eq!(deleted, 0, "symlinked output root deletes nothing");
+        assert!(orphan.exists(), "file behind symlinked root kept");
+    }
+
+    /// H4: a ledger read failure aborts the sweep with an error and
+    /// ZERO deletions (never an empty receipt set acted on).
+    #[test]
+    fn sweep_aborts_without_deleting_when_ledger_read_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_store(home);
+        // Poison one attempt row so `list_attempts` fails on decode.
+        {
+            let conn = rusqlite::Connection::open(home.join("cron.db")).expect("raw conn");
+            conn.execute_batch("PRAGMA foreign_keys=OFF;")
+                .expect("fk off for poison row");
+            conn.execute(
+                "INSERT INTO attempts (id, job_id, scheduled_ts, claimed_ts, status, \
+                 missed_count) VALUES ('poison', 'job1', 1, 'bogus', 'claimed', 0)",
+                [],
+            )
+            .expect("poison row");
+        }
+        let runner = stub_runner(Arc::new(AtomicBool::new(false)), false);
+        let job_dir = home.join("cron").join("output").join("job1");
+        std::fs::create_dir_all(&job_dir).expect("job dir");
+        let orphan = job_dir.join("1735689600-deadbeefcafe.md");
+        std::fs::write(&orphan, "keep").expect("orphan");
+
+        let result = runner.sweep_orphan_outputs(home);
+        assert!(
+            result.is_err(),
+            "ledger failure must abort the sweep: {result:?}"
+        );
+        assert!(orphan.exists(), "nothing deleted on ledger failure");
+    }
+
+    /// H4: publishing containment is verified BEFORE `create_dir_all`
+    /// — a `cron/` symlink escaping the profile home is refused and
+    /// creates nothing outside.
+    #[cfg(unix)]
+    #[test]
+    fn verified_output_dir_refuses_escaping_symlink_without_creating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, home.join("cron")).expect("symlink cron");
+
+        let result = AgentCronRunner::verified_output_dir(&home, "job1");
+        assert!(result.is_err(), "escaping symlink refused: {result:?}");
+        assert!(
+            !outside.join("output").exists(),
+            "no directory created outside the profile home"
+        );
+    }
+
+    /// M1(d): an emergency stop engaged during setup (assemble) is
+    /// rechecked at claim time — no claim, no attempt, no turn.
+    #[tokio::test]
+    async fn estop_engaged_during_setup_blocks_the_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let job_id = {
+            let store = CronStore::open(&home.join("cron.db")).expect("store");
+            let job = NewJob::prompt(
+                crate::schedule::Schedule::interval(1).expect("interval"),
+                "hello",
+            );
+            store.create_job(&job, &at(T0)).expect("job").id
+        };
+        let turn_called = Arc::new(AtomicBool::new(false));
+        let runner = stub_runner(Arc::clone(&turn_called), true);
+
+        let fired = runner.tick_profile(home, &at(T0 + 61)).await.expect("tick");
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].outcome, TurnTickOutcome::SkippedEstop);
+        assert_eq!(fired[0].attempt_id, None);
+        assert!(
+            !turn_called.load(Ordering::SeqCst),
+            "no turn may run after claim-time estop recheck"
+        );
+        let store = CronStore::open(&home.join("cron.db")).expect("store");
+        assert!(
+            store.list_attempts(&job_id).expect("attempts").is_empty(),
+            "no attempt booked"
+        );
+    }
 }

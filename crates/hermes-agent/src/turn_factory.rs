@@ -127,7 +127,9 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 }
 
 /// Process-env keys the resolution plumbing reads: the transport
-/// keys, plus `HERMES_NO_TERMINAL_TOOL` (terminal registration) and
+/// keys, `BRAVE_SEARCH_API_KEY` (web search),
+/// `AUXILIARY_VISION_MODEL` (vision aux model), plus
+/// `HERMES_NO_TERMINAL_TOOL` (terminal registration) and
 /// `SUDO_PASSWORD` (sudo-stdin presence). Only these are captured
 /// into a [`ProcessEnvSnapshot`]: the daemon holds other variables
 /// (tokens for unrelated surfaces) in the real process env only,
@@ -135,7 +137,7 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 /// two gating keys is what lets a snapshot-backed caller resolve
 /// them per profile (`.env` layer included) instead of reading
 /// live process env at dispatch time.
-pub const CAPTURED_ENV_KEYS: [&str; 9] = [
+pub const CAPTURED_ENV_KEYS: [&str; 11] = [
     "OPENAI_API_KEY",
     "HERMES_LLM_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -145,6 +147,8 @@ pub const CAPTURED_ENV_KEYS: [&str; 9] = [
     "HERMES_LLM_MODEL",
     "HERMES_NO_TERMINAL_TOOL",
     "SUDO_PASSWORD",
+    "BRAVE_SEARCH_API_KEY",
+    "AUXILIARY_VISION_MODEL",
 ];
 
 /// Captured value for one key: `Some(value)` when readable UTF-8,
@@ -1329,7 +1333,30 @@ pub fn assemble_cron_prompt(
 /// the terminal tool out of a registry (fail closed, never silent).
 static TERMINAL_BACKEND_NOTICE: std::sync::Once = std::sync::Once::new();
 
-static VISION_OMITTED_NOTICE: std::sync::Once = std::sync::Once::new();
+/// Per-(profile, reason) dedup for vision-omission notices
+/// (M6): the old single process-wide `Once` hid omissions on
+/// later profiles and misattributed unsupported routing to a
+/// missing key. Each distinct profile+reason pair notices
+/// exactly once per process; the notice names the real reason.
+static VISION_OMITTED_NOTICES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn notice_vision_omitted(profile_home: &Path, reason: &str) {
+    let seen = VISION_OMITTED_NOTICES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let key = format!("{}: {reason}", profile_home.display());
+    let fresh = seen
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key);
+    if fresh {
+        eprintln!(
+            "notice: vision_analyze is not registered for {}: {reason}",
+            profile_home.display()
+        );
+    }
+}
 
 /// Parsed profile `config.yaml` as a JSON value (missing or
 /// unparseable file reads as no config, matching
@@ -1357,35 +1384,138 @@ fn config_web_search_backend_at(home: &Path) -> Option<String> {
     }
 }
 
+/// The upstream auxiliary slot fields beyond the model:
+/// `auxiliary.vision.provider` / `.base_url` / `.api_key`
+/// (trimmed, non-empty strings only). These route the aux
+/// vision call independently of the main chat route (M6).
+struct AuxVisionSlot {
+    provider: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+}
+
+fn aux_vision_slot(config: Option<&serde_json::Value>) -> AuxVisionSlot {
+    let vision = config
+        .and_then(|c| c.get("auxiliary"))
+        .and_then(|a| a.get("vision"));
+    let field = |key: &str| {
+        vision
+            .and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    AuxVisionSlot {
+        provider: field("provider"),
+        base_url: field("base_url"),
+        api_key: field("api_key"),
+    }
+}
+
+/// Wire for the auxiliary vision model: the slot's explicit
+/// `provider` wins; with no explicit provider the model's
+/// prefix decides (`anthropic/...`, bare `claude*`, Codex
+/// prefixes) via [`chat_wire_for`] with no configured provider
+/// — the MAIN `model.provider` never leaks into aux routing,
+/// so an OpenAI main route can no longer send an Anthropic
+/// vision selection to the wrong service (M6).
+fn vision_wire_for(slot_provider: Option<&str>, model: &str) -> Result<JudgeWire, String> {
+    chat_wire_for(slot_provider, model)
+}
+
+/// Missing-key reason for an aux vision wire, naming only
+/// env-var/file names (never values), mirroring
+/// [`make_transport_with_provider`]'s errors.
+fn aux_vision_missing_key_reason(wire: JudgeWire, model: &str, profile_home: &Path) -> String {
+    match wire {
+        JudgeWire::OpenAi => format!(
+            "no API key for auxiliary vision provider openai (model {model}): set \
+             OPENAI_API_KEY (or HERMES_LLM_API_KEY) or auxiliary.vision.api_key in {}",
+            profile_home.join(".env").display()
+        ),
+        JudgeWire::Anthropic => format!(
+            "no API key for auxiliary vision provider anthropic (model {model}): set \
+             ANTHROPIC_API_KEY (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) or \
+             auxiliary.vision.api_key in {}",
+            profile_home.join(".env").display()
+        ),
+        JudgeWire::Codex => format!(
+            "no Codex OAuth token for auxiliary vision provider openai-codex \
+             (model {model}): sign in so {} holds providers.openai-codex tokens",
+            profile_home.join("auth.json").display()
+        ),
+    }
+}
+
 /// Vision tool config for the core registry: transport for the
 /// auxiliary vision model (`auxiliary.vision.model` /
-/// `AUXILIARY_VISION_MODEL`) when configured, else for the main
-/// chat model (upstream's router fallback). `None` when no
-/// transport resolves (missing key) — the caller then omits the
-/// tool with a notice instead of registering a handler that can
-/// only fail.
+/// `AUXILIARY_VISION_MODEL`) when configured — routed by the
+/// aux slot's own provider/base_url/api_key (see
+/// [`aux_vision_slot`] / [`vision_wire_for`]) — else for the
+/// main chat model (upstream's router fallback, main routing).
+/// `Err(reason)` when no transport resolves (missing key,
+/// unsupported slot provider): the caller omits the tool with
+/// a notice naming the actual reason instead of registering a
+/// handler that can only fail.
 fn vision_config_at(
     profile_home: &Path,
     secrets: &ProfileSecrets,
     roots: Vec<PathBuf>,
     http_transport: Arc<dyn hermes_media::HttpTransport>,
-) -> Option<hermes_tools::VisionToolConfig> {
+) -> Result<hermes_tools::VisionToolConfig, String> {
     let config_value = profile_config_value_at(profile_home);
     let aux = hermes_tools::resolve_vision_model(
         config_value.as_ref(),
         secrets.get(hermes_tools::AUXILIARY_VISION_MODEL_ENV),
     );
-    let model = match aux {
-        Some(model) => model,
-        None => resolve_chat_model(profile_home, None, secrets),
-    };
-    let transport = make_transport(&model, profile_home, secrets).ok()?;
-    Some(hermes_tools::VisionToolConfig::new(
-        transport,
-        model,
-        roots,
-        http_transport,
-    ))
+    match aux {
+        Some(model) => {
+            let slot = aux_vision_slot(config_value.as_ref());
+            let wire = vision_wire_for(slot.provider.as_deref(), &model).map_err(|error| {
+                format!(
+                    "auxiliary vision provider {:?} is not available in this build \
+                     (model {model}): {error}",
+                    slot.provider.as_deref().unwrap_or("(prefix-inferred)")
+                )
+            })?;
+            let key = resolve_judge_key(
+                wire,
+                slot.api_key.as_deref().unwrap_or(""),
+                profile_home,
+                secrets,
+            )
+            .ok_or_else(|| aux_vision_missing_key_reason(wire, &model, profile_home))?;
+            // Slot `base_url` wins on every wire; without one
+            // the Anthropic wire keeps the chat path's
+            // `model.base_url` honoring and the rest fall to
+            // their existing resolution defaults.
+            let aux_base = slot.base_url.clone().unwrap_or_else(|| match wire {
+                JudgeWire::Anthropic => config_base_url_at(profile_home).unwrap_or_default(),
+                _ => String::new(),
+            });
+            let base_url = resolve_judge_base(wire, &aux_base, profile_home, secrets);
+            let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
+            Ok(hermes_tools::VisionToolConfig::new(
+                transport,
+                model,
+                roots,
+                http_transport,
+            ))
+        }
+        None => {
+            let model = resolve_chat_model(profile_home, None, secrets);
+            let transport = make_transport(&model, profile_home, secrets).map_err(|error| {
+                format!("main-model fallback transport unresolved (model {model}): {error}")
+            })?;
+            Ok(hermes_tools::VisionToolConfig::new(
+                transport,
+                model,
+                roots,
+                http_transport,
+            ))
+        }
+    }
 }
 
 /// The core turn registry shared by the CLI and the daemon cron
@@ -1468,27 +1598,15 @@ pub fn build_core_tool_registry(
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
             .collect();
             match vision_config_at(profile_home, secs, roots, http_transport) {
-                Some(config) => {
+                Ok(config) => {
                     registry
                         .register_vision_analyze(config)
                         .map_err(|e| e.to_string())?;
                 }
-                None => {
-                    VISION_OMITTED_NOTICE.call_once(|| {
-                        eprintln!(
-                            "notice: no vision transport resolves for this profile (missing API key for the vision/main model); the vision_analyze tool is not registered."
-                        );
-                    });
-                }
+                Err(reason) => notice_vision_omitted(profile_home, &reason),
             }
         }
-        None => {
-            VISION_OMITTED_NOTICE.call_once(|| {
-                eprintln!(
-                    "notice: no profile secrets supplied; the vision_analyze tool is not registered."
-                );
-            });
-        }
+        None => notice_vision_omitted(profile_home, "no profile secrets supplied"),
     }
     Ok(registry)
 }
@@ -1771,6 +1889,202 @@ impl DenyPromptRegistry {
             ),
         }
     }
+
+    /// Gate one `process_manage` stdin write unattended (H3):
+    /// the bytes are instructions to an already-running
+    /// interpreter/shell that never received launch-time
+    /// review, so they go through the SAME lock guard +
+    /// shell classification + unattended decision as a
+    /// `terminal` command. Only an outright Allow passes;
+    /// Ask-tier (cannot prompt) and Deny both refuse and
+    /// nothing is written.
+    fn gate_stdin(&self, data: &str) -> Option<serde_json::Value> {
+        let snapshot = self.snapshot();
+        let cwd = crate::policy::effective_terminal_cwd(&self.base_dir, None);
+        if let Some(text) = crate::policy::locked_terminal_refusal_at(data, &cwd, &snapshot) {
+            return Some(blocked_envelope(format!(
+                "BLOCKED: {text} The stdin write was not made."
+            )));
+        }
+        let policy = Self::unattended_policy(&snapshot);
+        let assessment = hermes_security::classify_command(data);
+        match hermes_security::decide(data, &assessment, &policy) {
+            hermes_security::ApprovalDecision::Allow => None,
+            hermes_security::ApprovalDecision::Deny => {
+                let reasons = assessment.reasons.join("; ");
+                if reasons.is_empty() {
+                    Some(blocked_envelope(
+                        "BLOCKED: stdin write denied by approval policy. \
+                         Nothing was written to the process stdin."
+                            .to_owned(),
+                    ))
+                } else {
+                    Some(blocked_envelope(format!(
+                        "BLOCKED: stdin write denied by approval policy ({reasons}). \
+                         Nothing was written to the process stdin."
+                    )))
+                }
+            }
+            hermes_security::ApprovalDecision::Ask => Some(blocked_envelope(
+                "BLOCKED: unattended turns cannot prompt for approval; stdin write denied by default. \
+                 Nothing was written to the process stdin."
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Gate one `vision_analyze` call unattended (H1 local
+    /// part): a LOCAL image path must canonicalize inside the
+    /// profile home before it may be uploaded to the vision
+    /// provider — the shared registry's base-dir root alone is
+    /// not an unattended egress decision. `data:` and
+    /// `http(s):` URLs pass untouched (the egress worker owns
+    /// URL/SSRF policy); a local path that cannot be verified
+    /// inside the profile home denies rather than guessing.
+    fn gate_vision_local(&self, call: &ToolCall) -> Option<serde_json::Value> {
+        let url = call
+            .arguments
+            .get("image_url")
+            .and_then(serde_json::Value::as_str)?
+            .trim();
+        if url.is_empty()
+            || url.starts_with("data:")
+            || url.starts_with("http://")
+            || url.starts_with("https://")
+        {
+            return None;
+        }
+        let denied = |message: String| Some(blocked_envelope(message));
+        let expanded = expand_leading_tilde(url);
+        let candidate = Path::new(&expanded);
+        let candidates: Vec<PathBuf> = if candidate.is_absolute() {
+            vec![candidate.to_path_buf()]
+        } else {
+            vec![
+                self.base_dir.join(candidate),
+                self.profile_home.join(candidate),
+            ]
+        };
+        let profile_canonical = self
+            .profile_home
+            .canonicalize()
+            .unwrap_or_else(|_| self.profile_home.clone());
+        for path in &candidates {
+            if let Ok(canonical) = path.canonicalize() {
+                if canonical.starts_with(&profile_canonical) {
+                    return None;
+                }
+                return denied(format!(
+                    "BLOCKED: unattended turns may not upload local images from outside \
+                     the profile home through vision_analyze (image: {url}). The image \
+                     was not sent. Pass an image inside {} or an https/data URL.",
+                    self.profile_home.display()
+                ));
+            }
+        }
+        denied(format!(
+            "BLOCKED: unattended vision_analyze local image {url:?} could not be verified \
+             inside the profile home {} (missing or inaccessible); denied by default. \
+             The image was not sent.",
+            self.profile_home.display()
+        ))
+    }
+}
+
+/// Leading `~`/`~/` expansion against `$HOME` (the vision
+/// tool's own `expand_tilde` semantics); `~user` stays literal.
+fn expand_leading_tilde(path: &str) -> String {
+    if (path == "~" || path.starts_with("~/"))
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return format!("{home}{}", &path[1..]);
+    }
+    path.to_string()
+}
+
+/// Stdin payload of a `process_manage` write-shaped call
+/// (actual schema actions `write`/`submit`; `send`/`stdin`/
+/// `input` accepted defensively). `None` for every other
+/// action (list/poll/log/wait/kill/close need no stdin gate)
+/// and for missing/empty payloads (the tool's own validation
+/// answers those).
+fn stdin_write_data(arguments: &serde_json::Value) -> Option<String> {
+    let action = arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)?;
+    let normalized = action.trim().to_ascii_lowercase();
+    if !matches!(
+        normalized.as_str(),
+        "write" | "submit" | "send" | "stdin" | "input"
+    ) {
+        return None;
+    }
+    arguments
+        .get("data")
+        .or_else(|| arguments.get("stdin"))
+        .or_else(|| arguments.get("input"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|data| !data.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Read-only actions under nominally-mutating tool names
+/// (H7): actual shapes are `cronjob_manage` `list` (enum in
+/// the CLI registration) and the `memory`/`cronjob_manage`
+/// read verbs from upstream (`read`/`list`/`search`/`get`/
+/// `view`/`status`); successful calls with these actions
+/// observe state and are never completion evidence.
+const READ_ONLY_ACTION_NAMES: &[&str] = &["read", "list", "search", "get", "view", "status"];
+
+/// The payload object inside a registry envelope
+/// (`{"content": <payload>, "is_error": …}`), or the value
+/// itself when it is not enveloped that way.
+fn evidence_payload_view(value: &serde_json::Value) -> &serde_json::Value {
+    match value.get("content") {
+        Some(content @ serde_json::Value::Object(_)) => content,
+        _ => value,
+    }
+}
+
+/// Shape half of the completion-evidence predicate (H7),
+/// applied at record time where call arguments and the raw
+/// result are both visible (the recorded `success` flag is
+/// evidence-grade: settled + successful + effect-bearing):
+/// (a) a background terminal launch (`status: "running"` /
+/// `background: true`) is NOT evidence — nothing has settled;
+/// (b) known read-only actions under `memory` /
+/// `cronjob_manage` are NOT evidence; (c) explicit failure
+/// markers (`success: false`, nonzero terminal `exit_code`)
+/// are NOT evidence. Residual ambiguity, stated plainly: a
+/// settled zero-exit READ-ONLY shell command still counts
+/// (no trustworthy read-only classifier for arbitrary shell),
+/// and an errored-but-partial mutation records failure —
+/// partial effects are never booked as completed work.
+fn evidence_shape_counts(name: &str, action: Option<&str>, value: &serde_json::Value) -> bool {
+    let payload = evidence_payload_view(value);
+    if payload.get("success") == Some(&serde_json::Value::Bool(false)) {
+        return false;
+    }
+    if matches!(name, "memory" | "cronjob_manage")
+        && let Some(action) = action
+        && READ_ONLY_ACTION_NAMES.contains(&action.trim().to_ascii_lowercase().as_str())
+    {
+        return false;
+    }
+    if name == hermes_tools::TERMINAL_NAME {
+        let background_started = payload.get("background") == Some(&serde_json::Value::Bool(true))
+            || payload.get("status").and_then(serde_json::Value::as_str) == Some("running");
+        if background_started {
+            return false;
+        }
+        if let Some(code) = payload.get("exit_code").and_then(serde_json::Value::as_i64)
+            && code != 0
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[async_trait::async_trait]
@@ -1851,15 +2165,48 @@ impl ToolRegistry for DenyPromptRegistry {
             self.record_evidence(&name, false);
             return Ok(blocked);
         }
+        // process_manage stdin writes carry unreviewed
+        // instructions to a running interpreter (H3): classify
+        // the payload exactly like a terminal command.
+        if call.name == hermes_tools::PROCESS_MANAGE_NAME
+            && let Some(data) = stdin_write_data(&call.arguments)
+            && let Some(blocked) = self.gate_stdin(&data)
+        {
+            self.blocked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.record_evidence(&name, false);
+            return Ok(blocked);
+        }
+        // Local-image vision uploads need canonical containment
+        // inside the profile home unattended (H1); URL/data
+        // images are untouched here.
+        if call.name == hermes_tools::VISION_ANALYZE_NAME
+            && let Some(blocked) = self.gate_vision_local(&call)
+        {
+            self.blocked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.record_evidence(&name, false);
+            return Ok(blocked);
+        }
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         let result = self.inner.dispatch(call).await;
-        // Success means the tool actually succeeded: an `Ok`
+        // Success means evidence-grade success (H7): an `Ok`
         // carrying an error envelope (unknown tool, argument
-        // error, nonzero terminal exit, …) is a failed call,
-        // and a dispatch `Err` is a failed call too. Counting
-        // gate-passed calls as evidence would book Done on work
-        // that never happened.
+        // error, nonzero terminal exit, …) is a failed call, a
+        // dispatch `Err` is a failed call, and a successful but
+        // unsettled/read-only-shaped result (background launch,
+        // read action) is not completion evidence either.
+        // Counting gate-passed calls as evidence would book
+        // Done on work that never happened.
         let success = match &result {
-            Ok(value) => !hermes_tools::tool_result_is_error(value),
+            Ok(value) => {
+                !hermes_tools::tool_result_is_error(value)
+                    && evidence_shape_counts(&name, action.as_deref(), value)
+            }
             Err(_) => false,
         };
         self.record_evidence(&name, success);
@@ -2111,11 +2458,13 @@ async fn seed_cron_system_once(
 }
 
 /// One dispatched tool call's recorded outcome: the tool name
-/// and whether it actually succeeded. `success` is false for
-/// gate-blocked calls, error envelopes (unknown tool, argument
-/// errors, nonzero `terminal` exits), dispatch errors, and
-/// calls refused after cancellation — gate passage alone never
-/// counts as success.
+/// and whether it counts as evidence-grade success. `success`
+/// is false for gate-blocked calls, error envelopes (unknown
+/// tool, argument errors, nonzero `terminal` exits), dispatch
+/// errors, calls refused after cancellation, unsettled
+/// background launches, and read-only actions under mutating
+/// tool names (see `evidence_shape_counts`) — gate passage
+/// alone never counts as success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEvidence {
     pub name: String,
@@ -2127,9 +2476,12 @@ pub struct ToolEvidence {
 /// management). Reads, search, and views are deliberately
 /// absent: observing the workspace is not doing the work, so a
 /// turn that only read files carries no completion evidence.
-/// (`terminal` counts only on success — a nonzero exit records
-/// `success: false`; `memory` and `cronjob_manage` are the
-/// CLI-registered write tools of those names.)
+/// (`terminal` counts only on a SETTLED success — a background
+/// launch records `success: false` (H7); `memory` and
+/// `cronjob_manage` count per action, read actions recording
+/// `success: false` at the gate. Residual ambiguity: a settled
+/// zero-exit read-only shell command still counts, and an
+/// errored-but-partial mutation never does.)
 pub const MUTATING_TOOLS: &[&str] = &[
     hermes_tools::WRITE_FILE_NAME,
     hermes_tools::PATCH_NAME,
@@ -3599,6 +3951,354 @@ mod tests {
             }],
             "nonzero terminal exit is not completion evidence"
         );
+    }
+
+    #[tokio::test]
+    async fn gate_background_terminal_launch_is_not_evidence() {
+        // Regression (H7): a background launch returns a
+        // successful `{status: "running", background: true}`
+        // result, which the name-only predicate booked as Done
+        // before the process even ran. Unsettled launches must
+        // record failed evidence.
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, seen) = gated_scripted(dir.path(), |_name| {
+            Ok(serde_json::json!({
+                "content": {
+                    "session_id": "proc_1",
+                    "pid": 4242,
+                    "status": "running",
+                    "background": true,
+                    "command": "sleep 5",
+                },
+                "is_error": false,
+            }))
+        });
+        gate.dispatch(call(
+            "terminal",
+            serde_json::json!({"command": "ls -la", "background": true}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1, "launch dispatched");
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "terminal".to_owned(),
+                success: false,
+            }],
+            "background launch is not settled evidence"
+        );
+        assert!(!completion_evidence_satisfied(&gate.evidence()));
+    }
+
+    #[tokio::test]
+    async fn gate_settled_terminal_success_is_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, _seen) = gated_scripted(dir.path(), |_name| {
+            Ok(serde_json::json!({
+                "content": {"output": "done", "exit_code": 0},
+                "is_error": false,
+            }))
+        });
+        gate.dispatch(call("terminal", serde_json::json!({"command": "ls -la"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "terminal".to_owned(),
+                success: true,
+            }],
+            "settled zero-exit terminal counts"
+        );
+        assert!(completion_evidence_satisfied(&gate.evidence()));
+    }
+
+    #[tokio::test]
+    async fn gate_read_actions_under_mutating_names_are_not_evidence() {
+        // Regression (H7): successful read actions under
+        // `cronjob_manage`/`memory` counted as mutations by
+        // name alone. Action-aware recording excludes them
+        // while real writes still count.
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, _seen) = gated_scripted(dir.path(), |_name| {
+            Ok(serde_json::json!({
+                "content": {"success": true},
+                "is_error": false,
+            }))
+        });
+        for (tool, args, expected) in [
+            (
+                "cronjob_manage",
+                serde_json::json!({"action": "list"}),
+                false,
+            ),
+            (
+                "cronjob_manage",
+                serde_json::json!({"action": "get"}),
+                false,
+            ),
+            (
+                "cronjob_manage",
+                serde_json::json!({"action": "create", "schedule": "0 9 * * *"}),
+                true,
+            ),
+            ("memory", serde_json::json!({"action": "search"}), false),
+            (
+                "memory",
+                serde_json::json!({"action": "add", "content": "fact"}),
+                true,
+            ),
+        ] {
+            gate.dispatch(call(tool, args)).await.unwrap();
+            assert_eq!(
+                gate.evidence().last().map(|e| e.success),
+                Some(expected),
+                "{tool} evidence success"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unattended_process_stdin_write_is_gated_like_terminal() {
+        // Regression (H3): `process_manage` writes used to
+        // pass both gates untouched, letting an unattended
+        // turn feed unreviewed instructions to a running
+        // interpreter. Dangerous stdin denies before dispatch;
+        // benign stdin and non-stdin actions pass.
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, seen) = gated_scripted(dir.path(), |_name| {
+            Ok(serde_json::json!({"content": "ok", "is_error": false}))
+        });
+        let out = gate
+            .dispatch(call(
+                "process_manage",
+                serde_json::json!({
+                    "action": "submit",
+                    "session_id": "proc_1",
+                    "data": "rm -rf /tmp/doomed",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(
+            out["error"].as_str().unwrap_or_default().contains("stdin"),
+            "{out}"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "dangerous stdin never dispatched"
+        );
+        assert!(!gate.evidence().last().unwrap().success);
+        // Benign stdin classifies Allow and passes.
+        gate.dispatch(call(
+            "process_manage",
+            serde_json::json!({"action": "write", "session_id": "proc_1", "data": "ls -la"}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1, "benign stdin dispatched");
+        // Non-stdin actions are not stdin-gated even with a
+        // dangerous-looking payload field present.
+        gate.dispatch(call(
+            "process_manage",
+            serde_json::json!({
+                "action": "poll",
+                "session_id": "proc_1",
+                "data": "rm -rf /tmp/doomed",
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2, "poll is not a stdin write");
+    }
+
+    #[tokio::test]
+    async fn unattended_vision_local_image_outside_profile_home_denied() {
+        // H1 (local part): an unattended local-image upload
+        // from outside the profile home denies with nothing
+        // sent; inside-profile, https, and data URLs pass.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("pic.png"), b"png").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("pic.png"), b"png").unwrap();
+        let outside_png = outside.path().join("pic.png");
+        let (gate, seen) = gated_scripted(home, |_name| {
+            Ok(serde_json::json!({"content": "ok", "is_error": false}))
+        });
+        let vision = |image_url: &str| {
+            call(
+                "vision_analyze",
+                serde_json::json!({"image_url": image_url, "question": "what?"}),
+            )
+        };
+        let out = gate
+            .dispatch(vision(outside_png.to_str().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        let text = out["error"].as_str().unwrap_or_default();
+        assert!(text.contains("not sent"), "{out}");
+        assert!(seen.lock().unwrap().is_empty(), "outside image never sent");
+        gate.dispatch(vision(home.join("pic.png").to_str().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1, "inside-profile image passes");
+        gate.dispatch(vision("pic.png")).await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "relative inside image passes"
+        );
+        gate.dispatch(vision("https://example.com/pic.png"))
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "https image passes untouched"
+        );
+        gate.dispatch(vision("data:image/png;base64,iVBORw0KGgo="))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 4, "data URL passes untouched");
+    }
+
+    #[test]
+    fn snapshot_keys_include_brave_and_aux_vision() {
+        // Regression (M6): shell-only BRAVE_SEARCH_API_KEY /
+        // AUXILIARY_VISION_MODEL vanished from the startup
+        // snapshot while the same `.env` settings worked.
+        assert!(CAPTURED_ENV_KEYS.contains(&"BRAVE_SEARCH_API_KEY"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"AUXILIARY_VISION_MODEL"));
+        assert_eq!(CAPTURED_ENV_KEYS.len(), 11);
+    }
+
+    #[test]
+    fn vision_wire_for_uses_slot_then_prefix_never_main_provider() {
+        // Regression (M6): aux vision routing read the MAIN
+        // `model.provider`; an anthropic aux model on an openai
+        // main route went to the wrong service. Slot provider
+        // wins, else the model prefix decides.
+        assert_eq!(
+            vision_wire_for(None, "anthropic/claude-x").unwrap(),
+            JudgeWire::Anthropic
+        );
+        assert_eq!(
+            vision_wire_for(None, "claude-x").unwrap(),
+            JudgeWire::Anthropic
+        );
+        assert_eq!(
+            vision_wire_for(None, "gpt-4o-mini").unwrap(),
+            JudgeWire::OpenAi
+        );
+        assert_eq!(
+            vision_wire_for(Some("openai"), "anthropic/claude-x").unwrap(),
+            JudgeWire::OpenAi,
+            "explicit slot provider beats the model prefix"
+        );
+        assert_eq!(
+            vision_wire_for(Some("anthropic"), "gpt-4o-mini").unwrap(),
+            JudgeWire::Anthropic
+        );
+        assert_eq!(
+            vision_wire_for(Some("auto"), "anthropic/claude-x").unwrap(),
+            JudgeWire::Anthropic,
+            "`auto` falls back to prefix inference"
+        );
+        assert!(vision_wire_for(Some("bogus"), "gpt-4o-mini").is_err());
+    }
+
+    #[test]
+    fn aux_vision_slot_reads_provider_base_key_trimmed() {
+        let config = serde_json::json!({
+            "auxiliary": {"vision": {
+                "provider": " anthropic ",
+                "base_url": "https://example.invalid/v1",
+                "api_key": " slot-key ",
+                "model": "claude-x",
+            }}
+        });
+        let slot = aux_vision_slot(Some(&config));
+        assert_eq!(slot.provider.as_deref(), Some("anthropic"));
+        assert_eq!(slot.base_url.as_deref(), Some("https://example.invalid/v1"));
+        assert_eq!(slot.api_key.as_deref(), Some("slot-key"));
+        let empty = aux_vision_slot(Some(&serde_json::json!({
+            "auxiliary": {"vision": {"provider": "  ", "api_key": ""}}
+        })));
+        assert!(empty.provider.is_none() && empty.api_key.is_none());
+        assert!(aux_vision_slot(None).provider.is_none());
+    }
+
+    #[test]
+    fn vision_config_at_honors_aux_slot_provider_and_key() {
+        // Regression (M6): with main provider=openai and no
+        // OpenAI key, an anthropic aux slot carrying its own
+        // key must still resolve (slot routing), where the old
+        // main-route transport failed and omitted the tool.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\nauxiliary:\n  vision:\n    provider: anthropic\n    model: claude-test\n    api_key: slot-secret\n",
+        )
+        .unwrap();
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let config = vision_config_at(
+            dir.path(),
+            &secrets,
+            vec![dir.path().to_path_buf()],
+            Arc::new(hermes_media::ReqwestTransport::new()),
+        )
+        .expect("aux slot routes independently of the main provider");
+        assert_eq!(config.model, "claude-test");
+    }
+
+    #[test]
+    fn vision_config_at_missing_key_reason_names_aux_provider() {
+        // Regression (M6): the omission reason must name the
+        // aux provider actually missing its key, not blame the
+        // main route's key.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\nauxiliary:\n  vision:\n    provider: anthropic\n    model: claude-test\n",
+        )
+        .unwrap();
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let err = match vision_config_at(
+            dir.path(),
+            &secrets,
+            vec![dir.path().to_path_buf()],
+            Arc::new(hermes_media::ReqwestTransport::new()),
+        ) {
+            Ok(_) => panic!("no anthropic key anywhere must fail"),
+            Err(reason) => reason,
+        };
+        assert!(err.contains("anthropic"), "{err}");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+        assert!(!err.contains("OPENAI_API_KEY"), "{err}");
+        // Prefixed aux model with NO slot provider resolves its
+        // wire by prefix even though the main provider is openai.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\nauxiliary:\n  vision:\n    model: anthropic/claude-test\n",
+        )
+        .unwrap();
+        let err = match vision_config_at(
+            dir.path(),
+            &secrets,
+            vec![dir.path().to_path_buf()],
+            Arc::new(hermes_media::ReqwestTransport::new()),
+        ) {
+            Ok(_) => panic!("prefix-routed anthropic still needs its key"),
+            Err(reason) => reason,
+        };
+        assert!(err.contains("anthropic"), "{err}");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
     }
 
     #[tokio::test]

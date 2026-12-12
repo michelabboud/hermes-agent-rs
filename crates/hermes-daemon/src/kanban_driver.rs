@@ -35,18 +35,24 @@
 //! exists in this build, so the profile is skipped (warned
 //! once) and nothing is claimed. `kanban.max_in_progress`
 //! (host-wide) is enforced across profiles when set in any
-//! profile's `config.yaml`: this driver's ticks are sequential,
-//! so the cap bounds the total claims across all profile boards
-//! in one cycle (earlier profiles' claims consume later ones'
-//! slots, logged when a profile is skipped for it); when unset,
-//! only the per-profile caps bound dispatch (the serve startup
-//! line says so). `kanban.max_spawn` (per-tick spawns) is not
-//! honored on this path — flagged here, not silent.
+//! profile's `config.yaml`: at each board decision the accounted
+//! total is RUNNING rows across ALL boards (persisted claims,
+//! including other drivers' and still-running work) plus the
+//! shared in-flight worker count plus claims this driver
+//! already made this cycle; a profile whose share would exceed
+//! the cap is skipped (logged). Board order rotates per cycle
+//! so a busy first profile cannot starve later ones. When
+//! unset, only the per-profile caps bound dispatch (the serve
+//! startup line says so). `kanban.max_spawn` (per-tick spawns)
+//! is not honored on this path — flagged here, not silent.
+//! Shutdown latches: once latched, no further board is claimed
+//! and no new worker turn starts (a claimed-but-not-started
+//! worker returns a free-requeue `Cancelled`).
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -85,6 +91,34 @@ pub fn dispatch_lock_path(db_path: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "kanban.db".to_owned());
     db_path.with_file_name(format!("{file_name}{KANBAN_DISPATCH_LOCK_SUFFIX}"))
+}
+
+/// Total RUNNING rows across every existing board (fresh DB
+/// reads). A board that fails to open/count is logged and
+/// counts 0 for that board — the cap is a concurrency bound,
+/// and the CAS claim + lease remain the correctness backstop.
+fn running_across_boards(board_paths: &[PathBuf]) -> i64 {
+    let mut total: i64 = 0;
+    for path in board_paths {
+        match KanbanDb::open(path) {
+            Ok(db) => match db.count_status(hermes_kanban::TaskStatus::Running) {
+                Ok(n) => total += n,
+                Err(error) => {
+                    eprintln!(
+                        "hermes-agent gateway: kanban: cannot count running tasks on {} for host cap: {error}",
+                        path.display()
+                    );
+                }
+            },
+            Err(error) => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: cannot open board {} for host cap count: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+    total
 }
 
 /// `kanban:` config section of one profile home (positive ints
@@ -178,6 +212,17 @@ struct KanbanWorkerSlot {
     /// the driver before each dispatch); stamped into the
     /// in-flight run at `begin` for driver-side booking.
     failure_limit: Mutex<i64>,
+    /// Latched shutdown: once true it stays true. Checked by
+    /// the driver before claiming each board and by the
+    /// production worker before starting each turn, so a
+    /// blocking cycle in its shutdown grace cannot start
+    /// another worker after cancellation.
+    shutdown: AtomicBool,
+    /// Workers currently between `begin` and settle across
+    /// all boards (host-cap accounting input; incremented at
+    /// claim-start in `begin`, decremented when the tracked
+    /// run clears — normal settle or driver crash booking).
+    in_flight: AtomicI64,
 }
 
 impl KanbanWorkerSlot {
@@ -185,7 +230,31 @@ impl KanbanWorkerSlot {
         Self {
             current: Mutex::new(None),
             failure_limit: Mutex::new(DEFAULT_FAILURE_LIMIT),
+            shutdown: AtomicBool::new(false),
+            in_flight: AtomicI64::new(0),
         }
+    }
+
+    /// Latch shutdown (one-way): no new claims, no new worker
+    /// turns; the current worker is cancelled cooperatively.
+    fn latch_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    fn in_flight_count(&self) -> i64 {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    fn dec_in_flight(&self) {
+        let _ = self
+            .in_flight
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1).max(0))
+            });
     }
 
     fn set_failure_limit(&self, limit: i64) {
@@ -219,12 +288,15 @@ impl KanbanWorkerSlot {
             failure_limit,
             cancel: cancel.clone(),
         });
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
         cancel
     }
 
-    /// Clear the in-flight run this worker just settled. A
-    /// panicking worker never reaches this — its snapshot
-    /// stays for the driver's fenced crash booking.
+    /// Clear the in-flight run this worker just settled (or
+    /// the driver just booked crashed) and drop the in-flight
+    /// count exactly once for it. A panicking worker never
+    /// reaches this — its snapshot stays for the driver's
+    /// fenced crash booking, which calls this after booking.
     fn end(&self, run_id: i64) {
         let mut current = self
             .current
@@ -232,6 +304,8 @@ impl KanbanWorkerSlot {
             .unwrap_or_else(|poison| poison.into_inner());
         if current.as_ref().is_some_and(|run| run.run_id == run_id) {
             *current = None;
+            drop(current);
+            self.dec_in_flight();
         }
     }
 
@@ -360,10 +434,15 @@ impl ProductionKanbanWorker {
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let Ok(db) = KanbanDb::open(&db_path) else {
+                // No board, no heartbeat: the turn must not keep
+                // executing tools under a lease nobody renews.
+                // Cancel it (the run-id fence stops its booking;
+                // only cancellation stops the work itself).
                 eprintln!(
-                    "hermes-agent gateway: kanban: cannot open board {} for heartbeat; lease may expire mid-turn",
+                    "hermes-agent gateway: kanban: cannot open board {} for heartbeat; cancelling worker turn",
                     db_path.display()
                 );
+                cancel.cancel();
                 return;
             };
             let mut waited: u64 = 0;
@@ -413,6 +492,17 @@ impl ProductionKanbanWorker {
 
 impl WorkerFn for ProductionKanbanWorker {
     fn run(&self, ctx: &WorkerContext) -> WorkerOutcome {
+        // Latched shutdown: never start a new turn during the
+        // grace window (the claim already landed in the
+        // dispatcher; the free-requeue Cancelled books it back
+        // to ready untouched by tools).
+        if self.slot.as_ref().is_some_and(|slot| slot.is_shutdown()) {
+            return WorkerOutcome::Cancelled {
+                reason:
+                    "kanban driver shutdown latched before worker start; not starting a new turn"
+                        .to_owned(),
+            };
+        }
         // Register the in-flight run before the turn starts so
         // the driver can cancel it (shutdown) and settle it
         // (panic/grace expiry) even if this thread dies. The
@@ -540,6 +630,9 @@ pub struct KanbanDriver {
     warned: HashSet<PathBuf>,
     dry_run_warned: HashSet<PathBuf>,
     cap_noted: HashSet<PathBuf>,
+    /// Cycle counter driving per-cycle board-order rotation
+    /// (starting profile index advances each cycle).
+    cycle_counter: usize,
 }
 
 impl KanbanDriver {
@@ -572,6 +665,7 @@ impl KanbanDriver {
             warned: HashSet::new(),
             dry_run_warned: HashSet::new(),
             cap_noted: HashSet::new(),
+            cycle_counter: 0,
         }
     }
 
@@ -592,6 +686,7 @@ impl KanbanDriver {
             warned: HashSet::new(),
             dry_run_warned: HashSet::new(),
             cap_noted: HashSet::new(),
+            cycle_counter: 0,
         }
     }
 
@@ -618,16 +713,42 @@ impl KanbanDriver {
     /// [`Self::run`] loop dispatches cycles via `spawn_blocking`.
     pub fn tick_cycle_at(&mut self, now: i64) -> Vec<(String, KanbanTickOutcome)> {
         let mut outcomes = Vec::new();
-        let infos = enumerate_profiles(&self.root, self.python_root.as_deref());
+        if self.slot.is_shutdown() {
+            eprintln!(
+                "hermes-agent gateway: kanban: shutdown latched; claiming nothing this cycle"
+            );
+            return outcomes;
+        }
+        let mut infos = enumerate_profiles(&self.root, self.python_root.as_deref());
+        // Rotate the starting profile per cycle: without this a
+        // busy first profile consumes the host-wide slots every
+        // cycle and later profiles starve.
+        if !infos.is_empty() {
+            let start = self.cycle_counter % infos.len();
+            infos.rotate_left(start);
+        }
+        self.cycle_counter = self.cycle_counter.wrapping_add(1);
+        // Every board that exists (for host-wide RUNNING totals).
+        let board_paths: Vec<PathBuf> = infos
+            .iter()
+            .map(|info| info.home.join("kanban.db"))
+            .filter(|path| path.exists())
+            .collect();
         // Host-wide cap: the first profile (enumeration order) that
-        // sets `kanban.max_in_progress` wins for the whole cycle;
-        // earlier profiles' claims consume later profiles' slots
-        // (sequential ticks — see module docs).
+        // sets `kanban.max_in_progress` wins for the whole cycle
+        // (see module docs for the accounted-total formula).
         let host_cap: Option<usize> = infos
             .iter()
             .find_map(|info| KanbanDaemonConfig::at(&info.home).max_in_progress);
         let mut host_claimed: i64 = 0;
         for info in infos {
+            if self.slot.is_shutdown() {
+                eprintln!(
+                    "hermes-agent gateway: kanban: shutdown latched mid-cycle; stopping before profile {} (nothing further claimed)",
+                    info.name
+                );
+                break;
+            }
             let db_path = info.home.join("kanban.db");
             if !db_path.exists() {
                 continue;
@@ -703,11 +824,23 @@ impl KanbanDriver {
                 .unwrap_or(DEFAULT_KANBAN_PER_PROFILE_CAP);
             let effective_cap = match host_cap {
                 Some(cap) => {
-                    let remaining = (cap as i64).saturating_sub(host_claimed);
+                    // Accounted = RUNNING rows across all boards
+                    // (fresh DB count, incl. other drivers') +
+                    // in-flight workers + claims already made
+                    // by this driver this cycle. Counting only
+                    // this-cycle claims would over-dispatch
+                    // whenever other boards already run work.
+                    let running = running_across_boards(&board_paths);
+                    let accounted = running + self.slot.in_flight_count() + host_claimed;
+                    let remaining = (cap as i64).saturating_sub(accounted);
                     if remaining <= 0 {
                         eprintln!(
-                            "hermes-agent gateway: kanban: profile {} skipped: host-wide kanban.max_in_progress={} already consumed by earlier profiles this cycle ({} claimed); retrying next cycle",
-                            info.name, cap, host_claimed
+                            "hermes-agent gateway: kanban: profile {} skipped: host-wide kanban.max_in_progress={} already accounted ({} running across boards, {} in flight, {} claimed this cycle); retrying next cycle",
+                            info.name,
+                            cap,
+                            running,
+                            self.slot.in_flight_count(),
+                            host_claimed
                         );
                         continue;
                     }
@@ -799,6 +932,10 @@ impl KanbanDriver {
                 );
             }
         }
+        // Driver took responsibility for this run: clear the
+        // slot (and drop the in-flight count) exactly once. A
+        // detached worker settling later finds no matching run.
+        slot.end(run.run_id);
     }
 
     /// Surface a blocking cycle's join result: a worker panic
@@ -854,6 +991,11 @@ impl KanbanDriver {
                     Self::handle_cycle_join(&slot, joined);
                 }
                 _ = shutdown_waited(shutdown_rx.clone()) => {
+                    // Latch BEFORE cancelling: the blocking cycle
+                    // checks the latch before each new worker
+                    // turn, so the grace window cannot start
+                    // fresh work after this point.
+                    slot.latch_shutdown();
                     slot.cancel_current();
                     match tokio::time::timeout(grace, &mut handle).await {
                         Ok(joined) => Self::handle_cycle_join(&slot, joined),
@@ -1654,5 +1796,189 @@ mod tests {
             .await
             .expect("driver exits on shutdown after panic booking")
             .expect("driver task must not panic");
+    }
+
+    #[test]
+    fn latched_shutdown_skips_cycle_claims_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let task_id = seed_task(&root, "latched work");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen.clone());
+        drv.slot.latch_shutdown();
+        assert!(drv.slot.is_shutdown());
+        let outcomes = drv.tick_cycle_at(T0 + 60);
+        assert!(
+            outcomes.is_empty(),
+            "latched cycle ticks nothing: {outcomes:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "worker never ran");
+        let db = KanbanDb::open(&root.join("kanban.db")).unwrap();
+        assert_eq!(
+            db.get_task(&task_id).unwrap().unwrap().status,
+            TaskStatus::Ready
+        );
+    }
+
+    #[test]
+    fn slot_in_flight_counts_begin_to_settle_exactly_once() {
+        let slot = KanbanWorkerSlot::new();
+        let dir = tempfile::tempdir().unwrap();
+        let _token = slot.begin("t1".to_owned(), 42, dir.path().join("kanban.db"));
+        assert_eq!(slot.in_flight_count(), 1);
+        slot.end(999);
+        assert_eq!(slot.in_flight_count(), 1, "foreign run_id never decrements");
+        slot.end(42);
+        assert_eq!(slot.in_flight_count(), 0);
+        slot.end(42);
+        assert_eq!(
+            slot.in_flight_count(),
+            0,
+            "double settle never goes negative"
+        );
+    }
+
+    #[test]
+    fn heartbeat_board_open_failure_cancels_worker_token() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file as the parent dir makes board open fail.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad_db = blocker.join("kanban.db");
+        let cancel = hermes_agent::CancellationToken::new();
+        let handle = ProductionKanbanWorker::spawn_heartbeat(
+            bad_db,
+            "t1".to_owned(),
+            "claim".to_owned(),
+            Arc::new(AtomicBool::new(false)),
+            cancel.clone(),
+            60,
+        );
+        handle.join().expect("heartbeat thread exits");
+        assert!(
+            cancel.is_cancelled(),
+            "board-open failure cancels the worker turn instead of only logging"
+        );
+    }
+
+    #[test]
+    fn host_cap_counts_running_rows_on_other_boards() {
+        // Host cap 1 already consumed by a RUNNING claim on the
+        // other board: neither board may claim this cycle.
+        // (Pre-fix accounting counted only this-cycle claims,
+        // so the default board claimed anyway.)
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        seed_task(&root, "default work");
+        let other_home = root.join("profiles").join("other");
+        let other_task = seed_task(&other_home, "other work");
+        {
+            let db = KanbanDb::open(&other_home.join("kanban.db")).unwrap();
+            let claim = db
+                .claim_task(&other_task, Some("external-worker"), 3600, None, T0)
+                .unwrap()
+                .expect("external claim lands");
+            assert_eq!(claim.claim_expires, T0 + 3600);
+        }
+        std::fs::write(
+            root.join("config.yaml"),
+            "kanban:\n  max_in_progress: 1\n  max_in_progress_per_profile: 4\n",
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen.clone());
+        drv.tick_cycle_at(T0 + 60);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "host cap already consumed by running work elsewhere"
+        );
+        let db = KanbanDb::open(&root.join("kanban.db")).unwrap();
+        assert_eq!(db.count_status(TaskStatus::Ready).unwrap(), 1);
+        assert_eq!(db.count_status(TaskStatus::Done).unwrap(), 0);
+    }
+
+    #[test]
+    fn board_order_rotates_per_cycle_so_later_profiles_are_not_starved() {
+        // Host cap 1 per cycle. Cycle 1: default (counter start)
+        // claims. Cycle 2 (rotated): other first claims, the new
+        // default task waits. Cycle 3 (rotated back): default.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        seed_task(&root, "default one");
+        let other_home = root.join("profiles").join("other");
+        seed_task(&other_home, "other work");
+        std::fs::write(
+            root.join("config.yaml"),
+            "kanban:\n  max_in_progress: 1\n  max_in_progress_per_profile: 4\n",
+        )
+        .unwrap();
+        let done = |home: &Path| {
+            KanbanDb::open(&home.join("kanban.db"))
+                .unwrap()
+                .count_status(TaskStatus::Done)
+                .unwrap()
+        };
+        let ready = |home: &Path| {
+            KanbanDb::open(&home.join("kanban.db"))
+                .unwrap()
+                .count_status(TaskStatus::Ready)
+                .unwrap()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen.clone());
+        drv.tick_cycle_at(T0 + 60);
+        assert_eq!(
+            (done(&root), done(&other_home)),
+            (1, 0),
+            "cycle 1: default first"
+        );
+        seed_task(&root, "default two");
+        drv.tick_cycle_at(T0 + 120);
+        assert_eq!(
+            (done(&root), done(&other_home), ready(&root)),
+            (1, 1, 1),
+            "cycle 2 rotated: other first claims, default waits"
+        );
+        drv.tick_cycle_at(T0 + 180);
+        assert_eq!(
+            (done(&root), done(&other_home)),
+            (2, 1),
+            "cycle 3 rotated back: default claims"
+        );
+    }
+
+    #[test]
+    fn production_worker_refuses_to_start_when_shutdown_latched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let slot = Arc::new(KanbanWorkerSlot::new());
+        slot.latch_shutdown();
+        let factory = production_worker_factory_with_slot(
+            Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
+            slot.clone(),
+        );
+        let info = ProfileInfo {
+            name: "default".to_owned(),
+            home: root.clone(),
+            root: root.clone(),
+            python_root: None,
+        };
+        let worker = factory(&info, &root.join("kanban.db"));
+        let ctx = WorkerContext {
+            task_id: "t1".to_owned(),
+            run_id: 7,
+            claim_lock: "lock".to_owned(),
+            claim_expires: T0 + 900,
+            assignee: None,
+            title: "work".to_owned(),
+            body: None,
+            attempt_failures: 0,
+        };
+        let outcome = worker.run(&ctx);
+        assert!(
+            matches!(outcome, WorkerOutcome::Cancelled { .. }),
+            "latched worker must not start a turn: {outcome:?}"
+        );
+        assert_eq!(slot.in_flight_count(), 0, "no run registered");
     }
 }

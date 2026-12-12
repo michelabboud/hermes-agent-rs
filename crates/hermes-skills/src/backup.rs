@@ -21,10 +21,19 @@
 //! - Only the newest `keep` snapshots are retained (default
 //!   [`DEFAULT_BACKUP_KEEP`]); the rollback target and its safety
 //!   snapshot are protected from pruning during a rollback.
+//! - Snapshot creation, retention pruning, and rollback/restore
+//!   serialize on ONE shared advisory lock
+//!   (`<skills>/.curator_backups/.backup.lock`, std exclusive file
+//!   lock): a retention sweep that finds the lock held skips
+//!   `.rollback-staging-*` entirely instead of deleting a live
+//!   restore's only staged copies. Staging dirs are created
+//!   exclusively (never reused), and the backups root must
+//!   resolve canonically under the skills root.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::ledger::format_iso;
 use crate::tar;
@@ -95,6 +104,171 @@ pub fn backups_root(skills_root: &Path) -> PathBuf {
     skills_root.join(".curator_backups")
 }
 
+/// Shared backup lock file name inside the backups root.
+const BACKUP_LOCK_FILE: &str = ".backup.lock";
+/// How long snapshot/restore poll for the shared backup lock
+/// before refusing honestly (naming the holder when stamped).
+const BACKUP_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll interval while waiting for the shared backup lock.
+const BACKUP_LOCK_POLL: Duration = Duration::from_millis(50);
+
+fn backup_lock_path(skills_root: &Path) -> PathBuf {
+    backups_root(skills_root).join(BACKUP_LOCK_FILE)
+}
+
+/// Stamp this process's PID into the lock file (best-effort,
+/// the lock is already held) so a contender can name the holder.
+fn stamp_lock_pid(file: &std::fs::File) {
+    let mut view: &std::fs::File = file;
+    if view.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = view.set_len(0);
+        let _ = write!(view, "{}", std::process::id());
+    }
+}
+
+/// Read the holder PID stamped in the lock file, if parsable.
+fn read_lock_pid(lock_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(lock_path).ok()?;
+    let pid = text.split_whitespace().next()?;
+    pid.parse::<u32>().ok()?;
+    Some(pid.to_owned())
+}
+
+fn open_lock_file(lock_path: &Path) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|e| format!("cannot open backup lock {}: {e}", lock_path.display()))
+}
+
+/// Owned guard for the ONE shared backup lock. Holding it
+/// serializes snapshot creation/publish, retention pruning,
+/// and rollback/restore across processes. `Drop` unlocks;
+/// the lock file itself is never unlinked, and the kernel
+/// releases the lock when the holder process dies.
+struct BackupLockGuard {
+    file: std::fs::File,
+}
+
+impl Drop for BackupLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Single non-blocking attempt at the shared backup lock.
+/// `Ok(None)` means another process holds it (callers that
+/// cannot safely proceed — the retention sweep — skip).
+/// The backups root must already exist.
+fn try_acquire_backup_lock(skills_root: &Path) -> Result<Option<BackupLockGuard>, String> {
+    let path = backup_lock_path(skills_root);
+    let file = open_lock_file(&path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            stamp_lock_pid(&file);
+            Ok(Some(BackupLockGuard { file }))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
+    }
+}
+
+/// Acquire the shared backup lock, polling until
+/// [`BACKUP_LOCK_TIMEOUT`]. On refusal the error names the
+/// lock file and stamped holder PID and states nothing was
+/// changed. The backups root must already exist.
+fn acquire_backup_lock(skills_root: &Path) -> Result<BackupLockGuard, String> {
+    let path = backup_lock_path(skills_root);
+    let file = open_lock_file(&path)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                stamp_lock_pid(&file);
+                return Ok(BackupLockGuard { file });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if started.elapsed() >= BACKUP_LOCK_TIMEOUT {
+                    let holder = read_lock_pid(&path)
+                        .map(|pid| format!(" (held by pid {pid})"))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "skills backup lock {} is held by another process{holder}; \
+                         wait for it to finish and retry — nothing was changed",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(BACKUP_LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// Resolve the backups root and refuse when it already exists
+/// in a form whose canonical target escapes the skills root
+/// (a symlinked `.curator_backups` must never redirect
+/// snapshot writes outside the profile). Creates the root
+/// when absent, then re-checks containment after creation.
+fn ensure_backups_root_contained(skills_root: &Path) -> Result<PathBuf, String> {
+    let backups = backups_root(skills_root);
+    let canon_root = skills_root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", skills_root.display()))?;
+    let check = |backups: &Path| -> Result<(), String> {
+        let canon = backups
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve {}: {e}", backups.display()))?;
+        if !canon.starts_with(&canon_root) {
+            return Err(format!(
+                "refusing to use backup destination {}: it resolves to {} \
+                 outside the skills root {} — nothing was changed",
+                backups.display(),
+                canon.display(),
+                canon_root.display()
+            ));
+        }
+        Ok(())
+    };
+    if backups.symlink_metadata().is_ok() {
+        check(&backups)?;
+    }
+    std::fs::create_dir_all(&backups)
+        .map_err(|e| format!("cannot create {}: {e}", backups.display()))?;
+    check(&backups)?;
+    Ok(backups)
+}
+
+/// Create a staging directory EXCLUSIVELY under `parent` with
+/// a `{prefix}-{pid}-{n}` name, retrying the next suffix when
+/// a name is taken. A pre-existing directory with a colliding
+/// name (a live sibling's staging, or a planted entry) is
+/// never reused, emptied, or deleted.
+fn create_staging_dir_exclusive(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!("{prefix}-{}-{attempt}", std::process::id()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create staging {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "cannot create a unique staging directory under {}: every candidate name is taken",
+        parent.display()
+    ))
+}
+
 /// Snapshot id for `now_epoch`: `YYYY-MM-DDTHH-MM-SSZ` (upstream
 /// uses dashes so ids are filename-safe on every filesystem).
 pub fn snapshot_id(now_epoch: i64) -> String {
@@ -144,6 +318,37 @@ fn snapshot_skills_protected(
     if !skills_root.is_dir() {
         return Ok(None);
     }
+    // Serialize against a concurrent rollback/restore and other
+    // snapshot writers for the whole archive+publish, so the
+    // tree being archived can never be mid-restore staging.
+    ensure_backups_root_contained(skills_root)?;
+    let lock = acquire_backup_lock(skills_root)?;
+    let result = snapshot_skills_locked(skills_root, reason, now_epoch);
+    let info = match result {
+        Ok(Some(info)) => info,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Prune only after releasing the lock, through the
+    // detecting sweep: if a restore claimed the lock in the
+    // gap, the sweep skips entirely (its staging dirs may
+    // hold the only copies of omitted live files).
+    drop(lock);
+    prune_snapshots(skills_root, keep.max(1), protect);
+    Ok(Some(info))
+}
+
+/// Archive + publish one snapshot. The caller must hold the
+/// shared backup lock (see [`acquire_backup_lock`]); retention
+/// pruning is the caller's job after releasing it.
+fn snapshot_skills_locked(
+    skills_root: &Path,
+    reason: &str,
+    now_epoch: i64,
+) -> Result<Option<SnapshotInfo>, String> {
+    if !skills_root.is_dir() {
+        return Ok(None);
+    }
     let root = skills_root.to_path_buf();
     let bytes = tar::archive_tree(skills_root, &|rel| is_excluded_rel(&root, rel))?;
     let members = tar::parse_archive(&bytes)?;
@@ -161,12 +366,10 @@ fn snapshot_skills_protected(
         suffix += 1;
         id = format!("{base_id}-{suffix:02}");
     }
-    let staging = backups.join(format!(".tmp-{id}-{}", std::process::id()));
+    let staging = create_staging_dir_exclusive(&backups, &format!(".tmp-{id}"))?;
     let dest_dir = backups.join(&id);
     let gz_bytes = tar::gzip_bytes(&bytes)?;
     let result = (|| -> Result<SnapshotInfo, String> {
-        std::fs::create_dir_all(&staging)
-            .map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
         let archive_path = staging.join(SNAPSHOT_ARCHIVE_NAME);
         {
             let mut f = std::fs::File::create(&archive_path)
@@ -198,6 +401,13 @@ fn snapshot_skills_protected(
         if let Ok(d) = std::fs::File::open(&staging) {
             let _ = d.sync_all();
         }
+        if dest_dir.symlink_metadata().is_ok() {
+            return Err(format!(
+                "cannot publish snapshot {}: destination {} already exists",
+                staging.display(),
+                dest_dir.display()
+            ));
+        }
         std::fs::rename(&staging, &dest_dir).map_err(|e| {
             format!(
                 "cannot publish snapshot {} -> {}: {e}",
@@ -219,12 +429,24 @@ fn snapshot_skills_protected(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.clone());
     }
-    let info = result?;
-    prune_snapshots(skills_root, keep.max(1), protect);
-    Ok(Some(info))
+    Ok(Some(result?))
 }
 
+/// Retention sweep entry point: detect an active
+/// snapshot/restore through the shared backup lock and skip
+/// the sweep ENTIRELY while it is held — in particular never
+/// remove `.rollback-staging-*` dirs, which may hold the only
+/// staged copies of live files a restore has moved aside.
+/// When the lock is free, sweep under a freshly held guard.
 fn prune_snapshots(skills_root: &Path, keep: usize, protect: &[String]) {
+    match try_acquire_backup_lock(skills_root) {
+        Ok(Some(_guard)) => prune_snapshots_locked(skills_root, keep, protect),
+        Ok(None) => {}
+        Err(_) => {}
+    }
+}
+
+fn prune_snapshots_locked(skills_root: &Path, keep: usize, protect: &[String]) {
     let protect: HashSet<&str> = protect.iter().map(String::as_str).collect();
     let snapshots = list_snapshots(skills_root); // newest first
     let mut kept = 0usize;
@@ -371,6 +593,38 @@ pub fn rollback_snapshot(
     id: Option<&str>,
     now_epoch: i64,
 ) -> Result<RollbackOutcome, String> {
+    if !skills_root.is_dir() {
+        return Err("no curator snapshots to roll back to".to_string());
+    }
+    // Hold the shared backup lock for the whole restore
+    // (validate, safety snapshot, staging, extract) so a
+    // concurrent snapshot/retention sweep can neither archive
+    // a half-staged tree nor delete the staging copies below.
+    ensure_backups_root_contained(skills_root)?;
+    let lock = acquire_backup_lock(skills_root)?;
+    let outcome = rollback_snapshot_locked(skills_root, id, now_epoch, &lock);
+    match outcome {
+        Ok(out) => {
+            // Retention runs only after the lock drops, through
+            // the detecting sweep, protecting target + safety.
+            drop(lock);
+            prune_snapshots(
+                skills_root,
+                DEFAULT_BACKUP_KEEP,
+                &[out.restored_from.clone(), out.safety_snapshot.clone()],
+            );
+            Ok(out)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn rollback_snapshot_locked(
+    skills_root: &Path,
+    id: Option<&str>,
+    now_epoch: i64,
+    _lock: &BackupLockGuard,
+) -> Result<RollbackOutcome, String> {
     let snapshots = list_snapshots(skills_root);
     let target = match id {
         Some(want) => {
@@ -394,12 +648,10 @@ pub fn rollback_snapshot(
     for m in &members {
         tar::validate_member_name(&m.name)?;
     }
-    let safety = snapshot_skills_protected(
+    let safety = snapshot_skills_locked(
         skills_root,
         &format!("pre-rollback to {}", target.id),
-        DEFAULT_BACKUP_KEEP,
         now_epoch,
-        std::slice::from_ref(&target.id),
     )?
     .ok_or_else(|| {
         format!(
@@ -409,12 +661,12 @@ pub fn rollback_snapshot(
     })?;
 
     let backups = backups_root(skills_root);
-    let staging = backups.join(format!(".rollback-staging-{}", target.id));
-    if staging.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-    std::fs::create_dir_all(&staging)
-        .map_err(|e| format!("cannot create staging {}: {e}", staging.display()))?;
+    // Exclusive staging: never reuse or delete a pre-existing
+    // `.rollback-staging-<id>` entry (under the lock it can
+    // only be a crashed restore's leftovers, which retention
+    // — not this restore — owns).
+    let staging =
+        create_staging_dir_exclusive(&backups, &format!(".rollback-staging-{}", target.id))?;
 
     // Stage current top-level entries (except excluded state).
     let mut staged_tops: Vec<String> = Vec::new();
@@ -471,12 +723,23 @@ pub fn rollback_snapshot(
                 }
             }
             if unrestored {
-                let keep = backups.join(format!(".rollback-unrestored-{}", target.id));
-                let _ = std::fs::rename(&staging, &keep);
-                Err(format!(
-                    "rollback extraction failed ({e}); some originals could not be moved back and are preserved at {}",
-                    keep.display()
-                ))
+                let mut keep = backups.join(format!(".rollback-unrestored-{}", target.id));
+                let mut attempt = 0u32;
+                while keep.symlink_metadata().is_ok() {
+                    attempt += 1;
+                    keep = backups.join(format!(".rollback-unrestored-{}-{attempt}", target.id));
+                }
+                match std::fs::rename(&staging, &keep) {
+                    Ok(()) => Err(format!(
+                        "rollback extraction failed ({e}); some originals could not be moved back and are preserved at {}",
+                        keep.display()
+                    )),
+                    Err(rename_err) => Err(format!(
+                        "rollback extraction failed ({e}); some originals could not be moved back and could not be preserved either (rename to {} failed: {rename_err}); the staged originals remain at {}",
+                        keep.display(),
+                        staging.display()
+                    )),
+                }
             } else {
                 let _ = std::fs::remove_dir_all(&staging);
                 Err(format!(
@@ -498,6 +761,10 @@ pub fn restore_single_skill(
     if name.is_empty() || name.contains('/') || name.contains('\\') || name == ".." || name == "." {
         return Err(format!("invalid skill name {name:?}"));
     }
+    // Serialize against snapshot/rollback churn on the same
+    // shared backup lock.
+    ensure_backups_root_contained(skills_root)?;
+    let _lock = acquire_backup_lock(skills_root)?;
     let archive_root = skills_root.join(".archive");
     let exact = archive_root.join(name);
     let src = if exact.is_dir() {
@@ -724,6 +991,112 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(skills.join("alpha/SKILL.md")).expect("alpha intact"),
             "live-v1"
+        );
+    }
+
+    #[test]
+    fn retention_skips_rollback_staging_while_backup_lock_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills = dir.path().join("skills");
+        write(&skills.join("alpha/SKILL.md"), "v1");
+        snapshot_skills(&skills, "test", 2, NOW).expect("snapshot");
+        // Simulate a live restore's staging dir holding the
+        // only staged copies of moved-aside live files.
+        let staging = backups_root(&skills).join(".rollback-staging-live");
+        write(&staging.join("alpha/SKILL.md"), "staged-only-copy");
+        let lock = acquire_backup_lock(&skills).expect("hold backup lock");
+        prune_snapshots(&skills, 2, &[]);
+        assert_eq!(
+            std::fs::read_to_string(staging.join("alpha/SKILL.md")).expect("staging alive"),
+            "staged-only-copy",
+            "retention must skip .rollback-staging-* while the shared lock is held"
+        );
+        drop(lock);
+        prune_snapshots(&skills, 2, &[]);
+        assert!(
+            !staging.exists(),
+            "stale staging is swept once no restore holds the lock"
+        );
+    }
+
+    #[test]
+    fn snapshot_staging_created_exclusively_never_reuses_tmp_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills = dir.path().join("skills");
+        write(&skills.join("alpha/SKILL.md"), "v1");
+        // Plant a regular FILE at the pre-fix staging path
+        // (`.tmp-{id}-{pid}`): create_dir_all reuse failed on
+        // it; exclusive creation must sidestep it entirely.
+        let backups = backups_root(&skills);
+        std::fs::create_dir_all(&backups).expect("backups");
+        let planted = backups.join(format!(".tmp-{}-{}", snapshot_id(NOW), std::process::id()));
+        std::fs::write(&planted, "planted").expect("planted file");
+        let snap = snapshot_skills(&skills, "test", 2, NOW)
+            .expect("snapshot over planted staging name")
+            .expect("some");
+        assert_eq!(
+            std::fs::read_to_string(&planted).expect("planted intact"),
+            "planted",
+            "pre-existing staging-name entry is never reused or removed"
+        );
+        let mut entries: Vec<String> = std::fs::read_dir(&snap.dir)
+            .expect("snap dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec!["manifest.json".to_owned(), SNAPSHOT_ARCHIVE_NAME.to_owned()],
+            "published snapshot contains only archive + manifest"
+        );
+    }
+
+    #[test]
+    fn rollback_staging_created_exclusively_never_reuses_staging_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills = dir.path().join("skills");
+        write(&skills.join("alpha/SKILL.md"), "v1");
+        let snap = snapshot_skills(&skills, "test", 2, NOW)
+            .expect("snapshot")
+            .expect("some");
+        // Plant a regular FILE at the pre-fix rollback staging
+        // path (`.rollback-staging-{id}`): remove_dir_all +
+        // create_dir_all reuse failed on it and could delete a
+        // live sibling's staging; exclusive creation sidesteps.
+        let planted = backups_root(&skills).join(format!(".rollback-staging-{}", snap.id));
+        std::fs::write(&planted, "planted").expect("planted file");
+        write(&skills.join("alpha/SKILL.md"), "v2");
+        let out = rollback_snapshot(&skills, Some(&snap.id), NOW + 60)
+            .expect("rollback over planted staging name");
+        assert_eq!(out.restored_from, snap.id);
+        assert_eq!(
+            std::fs::read_to_string(skills.join("alpha/SKILL.md")).expect("alpha"),
+            "v1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&planted).expect("planted intact"),
+            "planted",
+            "pre-existing staging-name entry is never reused or removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_backups_root_escaping_skills_root_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills = dir.path().join("skills");
+        write(&skills.join("alpha/SKILL.md"), "v1");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::os::unix::fs::symlink(outside.path(), backups_root(&skills)).expect("symlink");
+        let err = snapshot_skills(&skills, "test", 2, NOW)
+            .expect_err("symlinked backup root escaping the profile must refuse");
+        assert!(err.contains("outside the skills root"), "{err}");
+        assert!(
+            std::fs::read_dir(outside.path())
+                .expect("outside list")
+                .next()
+                .is_none(),
+            "nothing may be written through the escaping symlink"
         );
     }
 }

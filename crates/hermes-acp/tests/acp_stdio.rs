@@ -1,9 +1,11 @@
 //! Wire-level ACP tests over `tokio::io::duplex` (in-memory, no ports,
-//! no stdio capture). Client framing here is hand-rolled independently
-//! of the crate's reader so the `Content-Length` format itself is under
-//! test.
+//! no stdio capture). The client speaks NDJSON (one JSON object per
+//! line) with hand-rolled line framing, independently of the crate's
+//! reader, so the ACP v1 stdio format itself is under test. One
+//! test at the end exercises the explicit `Content-Length` entry.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hermes_acp::framing::FrameReader;
@@ -14,14 +16,14 @@ use hermes_contracts::{
     SessionId, SessionPort, SessionRecord,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::Mutex;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Client {
     write: tokio::io::WriteHalf<DuplexStream>,
-    reader: FrameReader<tokio::io::ReadHalf<DuplexStream>>,
+    reader: BufReader<tokio::io::ReadHalf<DuplexStream>>,
 }
 
 impl Client {
@@ -31,23 +33,25 @@ impl Client {
     }
 
     async fn send(&mut self, value: &Value) {
-        let body = serde_json::to_vec(value).unwrap();
-        let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
-        frame.extend_from_slice(&body);
-        self.send_raw(&frame).await;
+        let mut body = serde_json::to_vec(value).unwrap();
+        body.push(b'\n');
+        self.send_raw(&body).await;
+    }
+
+    /// Half-close the write side: the server sees EOF on input
+    /// while this client can still read its replies.
+    async fn close_write(&mut self) {
+        let _ = self.write.shutdown().await;
     }
 
     async fn recv(&mut self) -> Value {
-        let frame = tokio::time::timeout(TIMEOUT, self.reader.read_frame())
+        let mut line = Vec::new();
+        let n = tokio::time::timeout(TIMEOUT, self.reader.read_until(b'\n', &mut line))
             .await
-            .expect("timed out waiting for a frame (server hung?)")
-            .expect("frame read io error");
-        match frame {
-            hermes_acp::framing::Frame::Body(body) => {
-                serde_json::from_slice(&body).expect("server sent invalid JSON")
-            }
-            other => panic!("expected a body frame, got {other:?}"),
-        }
+            .expect("timed out waiting for a line (server hung?)")
+            .expect("line read io error");
+        assert!(n > 0, "server closed the stream unexpectedly");
+        serde_json::from_slice(&line).expect("server sent invalid JSON line")
     }
 
     /// Read until the response carrying `id` arrives, collecting any
@@ -107,16 +111,14 @@ impl Client {
     }
 }
 
-fn spawn_pair(server: AcpServer) -> (Client, tokio::task::JoinHandle<()>) {
+fn spawn_pair(server: AcpServer) -> (Client, tokio::task::JoinHandle<std::io::Result<()>>) {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (client_read, client_write) = tokio::io::split(client_io);
     let (server_read, server_write) = tokio::io::split(server_io);
-    let handle = tokio::spawn(async move {
-        server.run(server_read, server_write).await;
-    });
+    let handle = tokio::spawn(async move { server.run(server_read, server_write).await });
     let client = Client {
         write: client_write,
-        reader: FrameReader::new(client_read),
+        reader: BufReader::new(client_read),
     };
     (client, handle)
 }
@@ -146,10 +148,11 @@ async fn full_handshake_negotiates_protocol() {
     );
     assert!(result["authMethods"].is_array());
     drop(client);
-    tokio::time::timeout(TIMEOUT, handle)
+    let res = tokio::time::timeout(TIMEOUT, handle)
         .await
         .unwrap()
         .unwrap();
+    assert!(res.is_ok(), "clean EOF must serve Ok, got {res:?}");
 }
 
 #[tokio::test]
@@ -269,17 +272,20 @@ async fn unknown_method_gets_method_not_found() {
 }
 
 #[tokio::test]
-async fn malformed_json_frame_recovers_to_valid_request() {
+async fn malformed_ndjson_line_recovers_to_valid_request() {
     let (mut client, _handle) = spawn_pair(echo_server());
 
-    // Body is not JSON, but framing (Content-Length) is correct.
-    client.send_raw(b"Content-Length: 8\r\n\r\nnotjson!").await;
+    // A garbage line is not JSON: one parse error, null id, and
+    // the next line is a fresh message (NDJSON resync).
+    client.send_raw(b"notjson!\n").await;
     let err = client.recv().await;
     assert_eq!(err["error"]["code"], -32700);
     assert_eq!(err["id"], serde_json::Value::Null);
 
-    // Garbage header block, then a valid frame: resynchronise.
-    client.send_raw(b"Garbage-Header\r\n\r\n").await;
+    // Garbage again, then a blank separator line (silently
+    // skipped: the next message read must be the parse error for
+    // the second garbage line, nothing for the blank line).
+    client.send_raw(b"Garbage-Header\n\n").await;
     let err = client.recv().await;
     assert_eq!(err["error"]["code"], -32700);
 
@@ -289,16 +295,90 @@ async fn malformed_json_frame_recovers_to_valid_request() {
 }
 
 #[tokio::test]
+async fn partial_final_line_at_eof_is_processed() {
+    let (mut client, handle) = spawn_pair(echo_server());
+
+    // A complete JSON message without its trailing newline,
+    // followed by EOF, is still processed (only a blank partial
+    // final line is dropped).
+    let body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": { "name": "t", "version": "0" } }
+    }))
+    .unwrap();
+    client.send_raw(&body).await;
+    client.close_write().await;
+
+    let msg = client.recv().await;
+    assert_eq!(msg["id"], 1);
+    assert_eq!(msg["result"]["protocolVersion"], 1);
+    let res = tokio::time::timeout(TIMEOUT, handle)
+        .await
+        .expect("server did not exit on EOF")
+        .expect("server task panicked");
+    assert!(res.is_ok(), "clean EOF must serve Ok, got {res:?}");
+}
+
+#[tokio::test]
+async fn oversized_ndjson_line_closes_stream_and_errors() {
+    let (mut client, handle) = spawn_pair(echo_server());
+    client.initialize().await;
+
+    let Client {
+        mut write,
+        mut reader,
+    } = client;
+    tokio::spawn(async move {
+        // ~70 MiB with no newline: past the 64 MiB line cap.
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..1100 {
+            if write.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let _ = write.flush().await;
+    });
+
+    // One parse error, then the server closes the stream instead
+    // of retrying the remaining bytes as fresh lines.
+    let mut line = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(15), reader.read_until(b'\n', &mut line))
+        .await
+        .expect("timed out waiting for oversized parse error")
+        .expect("read io error");
+    assert!(n > 0, "expected a parse error line before close");
+    let err: Value = serde_json::from_slice(&line).expect("parse error line is JSON");
+    assert_eq!(err["error"]["code"], -32700);
+
+    let mut extra = Vec::new();
+    let n = tokio::time::timeout(TIMEOUT, reader.read_until(b'\n', &mut extra))
+        .await
+        .expect("timed out waiting for stream close")
+        .expect("read io error");
+    assert_eq!(n, 0, "stream must close after an oversized line");
+
+    let res = tokio::time::timeout(TIMEOUT, handle)
+        .await
+        .expect("server did not exit")
+        .expect("server task panicked");
+    assert!(
+        res.is_err(),
+        "oversized line must not be reported as clean success"
+    );
+}
+
+#[tokio::test]
 async fn eof_on_input_shuts_down_cleanly() {
     let (mut client, handle) = spawn_pair(echo_server());
     client.initialize().await;
     client.new_session().await;
     // Drop the write half: the server sees EOF and its loop ends.
     drop(client);
-    tokio::time::timeout(TIMEOUT, handle)
+    let res = tokio::time::timeout(TIMEOUT, handle)
         .await
         .expect("server did not exit on EOF")
         .expect("server task panicked");
+    assert!(res.is_ok(), "clean EOF must serve Ok, got {res:?}");
 }
 
 #[tokio::test]
@@ -530,8 +610,8 @@ impl hermes_acp::AcpResponder for HistoryResponder {
         true
     }
 
-    async fn load_history(&self, session_id: &str) -> Option<Vec<MessageRecord>> {
-        self.histories.get(session_id).cloned()
+    async fn load_history(&self, session_id: &str) -> Result<Option<Vec<MessageRecord>>, String> {
+        Ok(self.histories.get(session_id).cloned())
     }
 
     async fn respond(
@@ -655,6 +735,8 @@ async fn resume_unknown_mints_fresh_session_known_keeps_id() {
     assert_ne!(fresh, "never-seen");
     assert!(updates.is_empty(), "fresh session has nothing to replay");
 
+    // ACP v1 resume registers WITHOUT replaying history (only
+    // session/load replays).
     let (resp, updates) = client
         .request_with_updates(
             35,
@@ -663,7 +745,10 @@ async fn resume_unknown_mints_fresh_session_known_keeps_id() {
         )
         .await;
     assert_eq!(resp["result"]["sessionId"], "known-session");
-    assert_eq!(updates.len(), 2);
+    assert!(
+        updates.is_empty(),
+        "resume must not replay history updates: {updates:?}"
+    );
 }
 
 #[tokio::test]
@@ -723,6 +808,7 @@ struct TestFactory {
     transport: Arc<hermes_llm::FakeTransport>,
     port: Arc<FakeSessionPort>,
     build_error: Option<String>,
+    seen_cwd: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -730,9 +816,11 @@ impl hermes_acp::AgentFactory for TestFactory {
     async fn build_agent(
         &self,
         _session_id: &str,
+        cwd: &str,
         cancel: hermes_agent::CancellationToken,
         observer: Arc<dyn hermes_agent::TurnObserver>,
     ) -> Result<hermes_agent::Agent, String> {
+        *self.seen_cwd.lock().unwrap() = Some(cwd.to_owned());
         if let Some(error) = &self.build_error {
             return Err(error.clone());
         }
@@ -780,10 +868,12 @@ async fn agent_responder_runs_real_turn_and_persists() {
             reason: Some("stop".to_owned()),
         },
     ])]);
+    let seen_cwd = Arc::new(std::sync::Mutex::new(None));
     let factory = TestFactory {
         transport,
         port: Arc::new(FakeSessionPort::default()),
         build_error: None,
+        seen_cwd: Arc::clone(&seen_cwd),
     };
     let (server, _transport, port) = agent_server(factory);
     let (mut client, _handle) = spawn_pair(server);
@@ -803,6 +893,8 @@ async fn agent_responder_runs_real_turn_and_persists() {
         )
         .await;
     assert_eq!(resp["result"]["stopReason"], "end_turn", "resp: {resp}");
+    // The session cwd from session/new reached the agent factory.
+    assert_eq!(seen_cwd.lock().unwrap().as_deref(), Some("/tmp"));
     let combined: String = updates
         .iter()
         .map(|u| u["params"]["update"]["content"]["text"].as_str().unwrap())
@@ -849,6 +941,7 @@ async fn agent_responder_factory_error_surfaces_as_refusal_text() {
         transport: Arc::new(hermes_llm::FakeTransport::new()),
         port: Arc::new(FakeSessionPort::default()),
         build_error: Some("no LLM API key configured: set OPENAI_API_KEY".to_owned()),
+        seen_cwd: Arc::new(std::sync::Mutex::new(None)),
     };
     let (server, _, _port) = agent_server(factory);
     let (mut client, _handle) = spawn_pair(server);
@@ -874,4 +967,605 @@ async fn agent_responder_factory_error_surfaces_as_refusal_text() {
         combined.contains("no LLM API key configured"),
         "error text must reach the client, got: {combined:?}"
     );
+    // The refusal payload also carries the short failure detail.
+    let detail = resp["result"]["errorDetail"]
+        .as_str()
+        .expect("refusal must carry errorDetail");
+    assert!(detail.contains("agent_build_failed"), "{detail}");
+    assert!(detail.contains("no LLM API key configured"), "{detail}");
+    assert!(detail.chars().count() <= 200, "{detail}");
+}
+
+// ---- session control / method honesty regressions ---------------------------
+
+/// Counts how many turns actually ran.
+struct CountingResponder {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl hermes_acp::AcpResponder for CountingResponder {
+    async fn respond(
+        &self,
+        _request: hermes_acp::RespondRequest,
+        deltas: hermes_acp::DeltaSender,
+    ) -> Result<hermes_acp::StopReason, hermes_acp::responder::ResponderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = deltas.send("ok".to_owned()).await;
+        Ok(hermes_acp::StopReason::EndTurn)
+    }
+}
+
+/// Slow responder whose post-cancel cleanup is observable: between
+/// noticing cancellation and actually exiting it sleeps `cleanup`,
+/// then sets `exited`. A cancel path that replies without joining
+/// loses that race deterministically.
+struct SlowCleanupResponder {
+    exited: Arc<AtomicBool>,
+    delay: Duration,
+    cleanup: Duration,
+}
+
+#[async_trait::async_trait]
+impl hermes_acp::AcpResponder for SlowCleanupResponder {
+    async fn respond(
+        &self,
+        request: hermes_acp::RespondRequest,
+        deltas: hermes_acp::DeltaSender,
+    ) -> Result<hermes_acp::StopReason, hermes_acp::responder::ResponderError> {
+        for word in request.prompt_text().split_whitespace() {
+            if request.cancel.is_cancelled() {
+                tokio::time::sleep(self.cleanup).await;
+                self.exited.store(true, Ordering::SeqCst);
+                return Ok(hermes_acp::StopReason::Cancelled);
+            }
+            if deltas.send(word.to_owned()).await.is_err() {
+                tokio::time::sleep(self.cleanup).await;
+                self.exited.store(true, Ordering::SeqCst);
+                return Ok(hermes_acp::StopReason::Cancelled);
+            }
+            tokio::time::sleep(self.delay).await;
+        }
+        if request.cancel.is_cancelled() {
+            tokio::time::sleep(self.cleanup).await;
+            self.exited.store(true, Ordering::SeqCst);
+            return Ok(hermes_acp::StopReason::Cancelled);
+        }
+        self.exited.store(true, Ordering::SeqCst);
+        Ok(hermes_acp::StopReason::EndTurn)
+    }
+}
+
+/// Slow echo responder that can also load a stored history.
+struct SlowHistoryResponder {
+    delay: Duration,
+    histories: std::collections::HashMap<String, Vec<MessageRecord>>,
+}
+
+#[async_trait::async_trait]
+impl hermes_acp::AcpResponder for SlowHistoryResponder {
+    fn supports_load(&self) -> bool {
+        true
+    }
+
+    async fn load_history(&self, session_id: &str) -> Result<Option<Vec<MessageRecord>>, String> {
+        Ok(self.histories.get(session_id).cloned())
+    }
+
+    async fn respond(
+        &self,
+        request: hermes_acp::RespondRequest,
+        deltas: hermes_acp::DeltaSender,
+    ) -> Result<hermes_acp::StopReason, hermes_acp::responder::ResponderError> {
+        for word in request.prompt_text().split_whitespace() {
+            if request.cancel.is_cancelled() {
+                return Ok(hermes_acp::StopReason::Cancelled);
+            }
+            if deltas.send(word.to_owned()).await.is_err() {
+                return Ok(hermes_acp::StopReason::Cancelled);
+            }
+            tokio::time::sleep(self.delay).await;
+        }
+        Ok(hermes_acp::StopReason::EndTurn)
+    }
+}
+
+/// Responder whose history store always fails.
+struct FailingHistoryResponder;
+
+#[async_trait::async_trait]
+impl hermes_acp::AcpResponder for FailingHistoryResponder {
+    fn supports_load(&self) -> bool {
+        true
+    }
+
+    async fn load_history(&self, _session_id: &str) -> Result<Option<Vec<MessageRecord>>, String> {
+        Err("fake store down".to_owned())
+    }
+
+    async fn respond(
+        &self,
+        _request: hermes_acp::RespondRequest,
+        deltas: hermes_acp::DeltaSender,
+    ) -> Result<hermes_acp::StopReason, hermes_acp::responder::ResponderError> {
+        let _ = deltas.send("ok".to_owned()).await;
+        Ok(hermes_acp::StopReason::EndTurn)
+    }
+}
+
+/// Streams one delta, then fails with a long error.
+struct ErrAfterDeltaResponder {
+    error: String,
+}
+
+#[async_trait::async_trait]
+impl hermes_acp::AcpResponder for ErrAfterDeltaResponder {
+    async fn respond(
+        &self,
+        _request: hermes_acp::RespondRequest,
+        deltas: hermes_acp::DeltaSender,
+    ) -> Result<hermes_acp::StopReason, hermes_acp::responder::ResponderError> {
+        let _ = deltas.send("partial reply".to_owned()).await;
+        Err(hermes_acp::responder::ResponderError(self.error.clone()))
+    }
+}
+
+#[tokio::test]
+async fn session_methods_before_initialize_are_refused() {
+    let (mut client, _handle) = spawn_pair(echo_server());
+
+    let msg = client
+        .request_no_updates(1, "session/new", json!({ "cwd": "/tmp" }))
+        .await;
+    assert_eq!(msg["error"]["code"], -32002, "{msg}");
+
+    let msg = client
+        .request_no_updates(
+            2,
+            "session/prompt",
+            json!({
+                "sessionId": "whatever",
+                "prompt": [{ "type": "text", "text": "hi" }]
+            }),
+        )
+        .await;
+    assert_eq!(msg["error"]["code"], -32002, "{msg}");
+
+    // After initialize the same methods work.
+    client.initialize().await;
+    let session_id = client.new_session().await;
+    assert!(!session_id.is_empty());
+}
+
+#[tokio::test]
+async fn notification_form_prompt_is_not_executed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = AcpServer::in_process(Arc::new(CountingResponder {
+        calls: Arc::clone(&calls),
+    }));
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+
+    // session/prompt WITHOUT an id: a notification-shaped request.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "must not run" }]
+            }
+        }))
+        .await;
+    // A following ordinary request proves what the server did with it.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 99, "method": "session/new",
+            "params": { "cwd": "/tmp" }
+        }))
+        .await;
+
+    let mut saw_updates = false;
+    loop {
+        let msg = client.recv().await;
+        if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+            saw_updates = true;
+            continue;
+        }
+        if msg.get("id") == Some(&json!(99)) {
+            assert!(msg["result"]["sessionId"].is_string(), "{msg}");
+            break;
+        }
+        // The only other lawful message is the null-id refusal.
+        assert_eq!(msg["id"], Value::Null, "{msg}");
+        assert_eq!(msg["error"]["code"], -32600, "{msg}");
+    }
+    assert!(!saw_updates, "notification-form prompt must not stream");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "notification-form prompt must not execute a turn"
+    );
+
+    // A real prompt request still runs exactly one turn.
+    let (resp, _updates) = client
+        .request_with_updates(
+            50,
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "hi" }]
+            }),
+        )
+        .await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_prompt_rejected_first_completes() {
+    let server = AcpServer::in_process(Arc::new(EchoResponder::with_delay(Duration::from_millis(
+        100,
+    ))));
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 10, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "one two three four five six" }]
+            }
+        }))
+        .await;
+    // First streamed delta proves turn 10 is active.
+    let first = client.recv().await;
+    assert_eq!(first["method"], "session/update");
+
+    // A second prompt on the same session is refused, busy.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 11, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "second prompt here" }]
+            }
+        }))
+        .await;
+    let (resp11, updates1) = client.recv_until_response(&json!(11)).await;
+    assert_eq!(resp11["error"]["code"], -32003, "{resp11}");
+    assert!(
+        resp11["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("busy"),
+        "{resp11}"
+    );
+
+    // The first turn was not replaced or cancelled: it completes.
+    let (resp10, updates2) = client.recv_until_response(&json!(10)).await;
+    assert_eq!(resp10["result"]["stopReason"], "end_turn", "{resp10}");
+    let combined: String = updates1
+        .iter()
+        .chain(updates2.iter())
+        .chain(std::iter::once(&first))
+        .filter_map(|u| {
+            u["params"]["update"]["content"]["text"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    for word in ["one", "two", "three", "four", "five", "six"] {
+        assert!(
+            combined.contains(word),
+            "first turn lost {word}: {combined:?}"
+        );
+    }
+    assert!(
+        !combined.contains("second"),
+        "rejected prompt must not stream: {combined:?}"
+    );
+
+    // The slot is free again afterwards (generation cleanup).
+    let (resp12, _updates) = client
+        .request_with_updates(
+            12,
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "again now" }]
+            }),
+        )
+        .await;
+    assert_eq!(resp12["result"]["stopReason"], "end_turn", "{resp12}");
+}
+
+#[tokio::test]
+async fn cancel_joins_responder_before_replying() {
+    let exited = Arc::new(AtomicBool::new(false));
+    let server = AcpServer::in_process(Arc::new(SlowCleanupResponder {
+        exited: Arc::clone(&exited),
+        delay: Duration::from_millis(80),
+        cleanup: Duration::from_millis(300),
+    }));
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 30, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "one two three four five six seven eight" }]
+            }
+        }))
+        .await;
+    let first = client.recv().await;
+    assert_eq!(first["method"], "session/update");
+
+    // Cancel as a request: its reply must wait for the join.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 31, "method": "session/cancel",
+            "params": { "sessionId": session_id }
+        }))
+        .await;
+
+    // The prompt reply and the cancel reply race each other after
+    // the join; either order is lawful. What must hold: the
+    // responder had exited by the time the cancel reply arrived.
+    let mut saw_prompt_response = false;
+    let mut exited_at_cancel_reply: Option<bool> = None;
+    loop {
+        let msg = client.recv().await;
+        if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+            continue;
+        }
+        if msg.get("id") == Some(&json!(30)) {
+            assert_eq!(msg["result"]["stopReason"], "cancelled", "{msg}");
+            saw_prompt_response = true;
+            if exited_at_cancel_reply.is_some() {
+                break;
+            }
+            continue;
+        }
+        if msg.get("id") == Some(&json!(31)) {
+            assert_eq!(msg["result"], Value::Null, "{msg}");
+            exited_at_cancel_reply = Some(exited.load(Ordering::SeqCst));
+            if saw_prompt_response {
+                break;
+            }
+            continue;
+        }
+        panic!("unexpected message: {msg}");
+    }
+    assert!(saw_prompt_response, "prompt must reply cancelled");
+    assert_eq!(
+        exited_at_cancel_reply,
+        Some(true),
+        "cancel replied before the responder actually exited"
+    );
+}
+
+#[tokio::test]
+async fn load_and_resume_refused_while_prompt_active() {
+    let mut histories = std::collections::HashMap::new();
+    histories.insert(
+        "known-session".to_string(),
+        vec![
+            stored_record("user", "earlier question"),
+            stored_record("assistant", "earlier answer"),
+        ],
+    );
+    let server = AcpServer::in_process(Arc::new(SlowHistoryResponder {
+        delay: Duration::from_millis(120),
+        histories,
+    }));
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+
+    let (resp, updates) = client
+        .request_with_updates(
+            31,
+            "session/load",
+            json!({ "sessionId": "known-session", "cwd": "/tmp" }),
+        )
+        .await;
+    assert_eq!(resp["result"], json!({}));
+    assert_eq!(updates.len(), 2);
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 32, "method": "session/prompt",
+            "params": {
+                "sessionId": "known-session",
+                "prompt": [{ "type": "text", "text": "one two three four" }]
+            }
+        }))
+        .await;
+    let first = client.recv().await;
+    assert_eq!(first["method"], "session/update");
+
+    for (id, method) in [(33, "session/load"), (34, "session/resume")] {
+        client
+            .send(&json!({
+                "jsonrpc": "2.0", "id": id, "method": method,
+                "params": { "sessionId": "known-session", "cwd": "/tmp" }
+            }))
+            .await;
+        let (resp, _updates) = client.recv_until_response(&json!(id)).await;
+        assert_eq!(resp["error"]["code"], -32003, "{method}: {resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("refused"),
+            "{resp}"
+        );
+    }
+
+    let (resp32, _updates) = client.recv_until_response(&json!(32)).await;
+    assert_eq!(resp32["result"]["stopReason"], "end_turn", "{resp32}");
+
+    // Idle again: load succeeds and replays.
+    let (resp, updates) = client
+        .request_with_updates(
+            35,
+            "session/load",
+            json!({ "sessionId": "known-session", "cwd": "/tmp" }),
+        )
+        .await;
+    assert_eq!(resp["result"], json!({}));
+    assert_eq!(updates.len(), 2);
+}
+
+#[tokio::test]
+async fn load_store_failure_is_internal_error_and_registers_nothing() {
+    let server = AcpServer::in_process(Arc::new(FailingHistoryResponder));
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+
+    let msg = client
+        .request_no_updates(
+            41,
+            "session/load",
+            json!({ "sessionId": "known-session", "cwd": "/tmp" }),
+        )
+        .await;
+    assert_eq!(msg["error"]["code"], -32603, "{msg}");
+
+    // No synthesized empty session was registered for the id.
+    let msg = client
+        .request_no_updates(
+            42,
+            "session/prompt",
+            json!({
+                "sessionId": "known-session",
+                "prompt": [{ "type": "text", "text": "hi" }]
+            }),
+        )
+        .await;
+    assert_eq!(msg["error"]["code"], -32602, "{msg}");
+
+    let msg = client
+        .request_no_updates(
+            43,
+            "session/resume",
+            json!({ "sessionId": "known-session", "cwd": "/tmp" }),
+        )
+        .await;
+    assert_eq!(msg["error"]["code"], -32603, "{msg}");
+}
+
+#[tokio::test]
+async fn refusal_after_partial_stream_carries_error_detail() {
+    let error = format!("HTTP 401 unauthorized: {}", "x".repeat(150));
+    let server = AcpServer::in_process(Arc::new(ErrAfterDeltaResponder { error }));
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+
+    let (resp, updates) = client
+        .request_with_updates(
+            60,
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "hi" }]
+            }),
+        )
+        .await;
+    assert_eq!(resp["result"]["stopReason"], "refusal", "{resp}");
+    let combined: String = updates
+        .iter()
+        .map(|u| u["params"]["update"]["content"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(combined, "partial reply");
+    let detail = resp["result"]["errorDetail"]
+        .as_str()
+        .expect("refusal after streaming must carry errorDetail");
+    assert!(detail.starts_with("HTTP 401"), "{detail}");
+    assert!(detail.chars().count() <= 200, "{detail}");
+}
+
+#[tokio::test]
+async fn eof_cancels_and_joins_active_turn() {
+    let exited = Arc::new(AtomicBool::new(false));
+    let server = AcpServer::in_process(Arc::new(SlowCleanupResponder {
+        exited: Arc::clone(&exited),
+        delay: Duration::from_millis(80),
+        cleanup: Duration::from_millis(300),
+    }));
+    let (mut client, handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 70, "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "one two three four five six seven eight" }]
+            }
+        }))
+        .await;
+    let first = client.recv().await;
+    assert_eq!(first["method"], "session/update");
+
+    // EOF: the serve loop must cancel + join, not abandon the turn.
+    client.close_write().await;
+    let res = tokio::time::timeout(TIMEOUT, handle)
+        .await
+        .expect("server did not exit on EOF")
+        .expect("server task panicked");
+    assert!(res.is_ok(), "clean EOF must serve Ok, got {res:?}");
+    assert!(
+        exited.load(Ordering::SeqCst),
+        "server returned before the cancelled responder exited"
+    );
+}
+
+#[tokio::test]
+async fn framed_entry_point_still_serves_content_length() {
+    let server = echo_server();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, mut client_write) = tokio::io::split(client_io);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move { server.run_framed(server_read, server_write).await });
+    let mut framed = FrameReader::new(client_read);
+
+    let body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": { "name": "t", "version": "0" } }
+    }))
+    .unwrap();
+    let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    frame.extend_from_slice(&body);
+    client_write.write_all(&frame).await.unwrap();
+    client_write.flush().await.unwrap();
+
+    let resp = tokio::time::timeout(TIMEOUT, framed.read_frame())
+        .await
+        .expect("timed out waiting for framed response")
+        .expect("framed read io error");
+    match resp {
+        hermes_acp::framing::Frame::Body(bytes) => {
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["result"]["protocolVersion"], 1);
+        }
+        other => panic!("expected framed body, got {other:?}"),
+    }
+    // Shutdown (not mere drop) delivers EOF to the server's read
+    // half while the framed reader still exists.
+    let _ = client_write.shutdown().await;
+    drop(client_write);
+    let res = tokio::time::timeout(TIMEOUT, handle)
+        .await
+        .expect("framed server did not exit")
+        .expect("server task panicked");
+    assert!(res.is_ok(), "clean EOF must serve Ok, got {res:?}");
 }
