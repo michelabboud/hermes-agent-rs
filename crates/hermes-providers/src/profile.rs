@@ -190,6 +190,26 @@ pub struct PkceProfileConfig {
     /// How exchanged tokens are saved (`oauth_tokens` by default).
     #[serde(default)]
     pub save_kind: PkceSaveKind,
+    /// Fixed HTTPS redirect URI for manual-paste flows (the
+    /// provider's registered web callback, where the user copies
+    /// `code#state` back — Anthropic's
+    /// `https://console.anthropic.com/oauth/code/callback` in
+    /// Python `anthropic_credentials.py`). `Some(..)` replaces the
+    /// loopback redirect entirely: no loopback listener is bound,
+    /// and the URI is used verbatim in the authorize URL and the
+    /// token exchange. `None` (the default) is the loopback flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_redirect_uri: Option<String>,
+    /// Extra authorize-endpoint query parameters (Anthropic's
+    /// `code=true`, which selects its paste-the-code callback
+    /// page). Empty by default; never carries secrets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub authorize_extra_params: BTreeMap<String, String>,
+    /// Secondary token endpoints tried in order after the primary
+    /// when it fails non-fatally (Python `_OAUTH_TOKEN_URLS`
+    /// fallback leg). Empty by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_token_urls: Vec<String>,
 }
 
 fn is_default_pkce_redirect_path(value: &str) -> bool {
@@ -208,7 +228,26 @@ impl Default for PkceProfileConfig {
             redirect_host: default_pkce_redirect_host(),
             timeout_seconds: default_pkce_timeout_seconds(),
             save_kind: PkceSaveKind::default(),
+            manual_redirect_uri: None,
+            authorize_extra_params: BTreeMap::new(),
+            fallback_token_urls: Vec::new(),
         }
+    }
+}
+
+impl PkceProfileConfig {
+    /// Whether this config uses a fixed manual-paste redirect URI
+    /// instead of the loopback listener.
+    pub fn is_manual_paste(&self) -> bool {
+        self.manual_redirect_uri.is_some()
+    }
+
+    /// Token endpoints in try order: primary first, then the
+    /// configured fallbacks (Python `_OAUTH_TOKEN_URLS` order).
+    pub fn all_token_urls(&self) -> Vec<String> {
+        let mut urls = vec![self.token_url.clone()];
+        urls.extend(self.fallback_token_urls.iter().cloned());
+        urls
     }
 }
 
@@ -323,11 +362,12 @@ pub struct ProviderProfile {
     #[serde(default)]
     pub proactive_refresh_margin_seconds: Option<i64>,
     /// Optional OAuth2 authorization-code + PKCE configuration.
-    /// `None` (the default for every bundled profile today) is
-    /// exactly the pre-PKCE behavior; `Some(..)` makes the provider
-    /// programmatically distinguishable via
+    /// `None` is exactly the pre-PKCE behavior; `Some(..)` makes
+    /// the provider programmatically distinguishable via
     /// [`ProviderProfile::pkce_config`] without changing
-    /// [`ProviderProfile::auth_type`] handling.
+    /// [`ProviderProfile::auth_type`] handling. Anthropic is the
+    /// one bundled carrier (its Hermes-native manual-paste flow);
+    /// no bundled plugin profile registers `start_pkce_login`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pkce: Option<PkceProfileConfig>,
 }
@@ -370,7 +410,7 @@ impl ProviderProfile {
     }
 
     /// PKCE configuration when this profile declares one, else
-    /// `None` (today's behavior for every bundled profile).
+    /// `None` (every bundled profile except Anthropic).
     pub fn pkce_config(&self) -> Option<&PkceProfileConfig> {
         self.pkce.as_ref()
     }
@@ -830,11 +870,14 @@ mod tests {
         let resolved = reg.resolve_provider("PKCE-ALIAS").unwrap();
         assert!(resolved.pkce_config().is_some());
         // Registration capability surface sees exactly this profile;
-        // the bundled preload sees none.
+        // the bundled preload sees only Anthropic (Hermes-native
+        // manual-paste PKCE, no plugin start_pkce_login carrier).
         let pkce_providers = reg.pkce_providers();
         assert_eq!(pkce_providers.len(), 1);
         assert_eq!(pkce_providers[0].name, "pkce-provider");
-        assert!(ProviderRegistry::new().pkce_providers().is_empty());
+        let bundled_pkce = ProviderRegistry::new().pkce_providers();
+        assert_eq!(bundled_pkce.len(), 1);
+        assert_eq!(bundled_pkce[0].name, "anthropic");
     }
 
     #[test]

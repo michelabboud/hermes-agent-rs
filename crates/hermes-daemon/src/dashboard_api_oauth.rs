@@ -46,15 +46,33 @@
 //! the four `device_code` cards (Nous, OpenAI Codex, MiniMax, xAI),
 //! credential state saved to the profile's own `auth.json` in
 //! Python's shapes, and Python's error/status mapping (`pending` →
-//! `approved`/`error`/`expired`/`cancelled`). Divergences: no PKCE
-//! submit flow exists (no indexed provider carries one; submit
-//! answers Python's `submit not supported` 400), the Nous account
+//! `approved`/`error`/`expired`/`cancelled`), plus the Anthropic
+//! Hermes-native PKCE login (manual paste, see below). Divergences:
+//! the Nous account
 //! state is built from the token response without Python's
 //! refresh/enrichment round-trip, free-tier guest handoff, and
 //! post-sign-in model settle; xAI discovery endpoints are not
 //! host-pinned beyond requiring https; provider-profile
 //! (`start_device_login`) plug-ins have no Rust registry entries to
 //! dispatch to (the registry is empty, as for the catalog).
+//!
+//! Anthropic PKCE (`agent/anthropic_credentials.py:951`
+//! `run_hermes_oauth_login_pure`): Python's dashboard deliberately
+//! keeps the Anthropic card `external` (`web_routers/oauth.py`
+//! start-route comment: no unattended minting of Claude
+//! subscription tokens), but the Hermes-native login itself is a
+//! public-client PKCE flow with a *fixed* redirect
+//! (`https://console.anthropic.com/oauth/code/callback`,
+//! `code=true`): Anthropic registers no loopback redirect for
+//! this client, so completion is the manual paste of
+//! `code#state` (or the callback URL), exchanged as JSON at
+//! `platform.claude.com` (console fallback) and saved to the
+//! profile's own `.anthropic_oauth.json`
+//! (`{accessToken, refreshToken, expiresAt}`) — the exact shape
+//! [`anthropic_status`] already reads. This port exposes that
+//! flow on the token-protected start/submit/poll surface (card
+//! `flow: "pkce"` when the bundled Anthropic profile carries its
+//! PKCE config); no loopback listener is bound for Anthropic.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
@@ -70,6 +88,9 @@ use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
+use hermes_providers::oauth_pkce::{
+    ExposeSecret as _, PkceAuthorization, PkceConfig, begin_pkce_manual, parse_pasted_code,
+};
 use hermes_providers::{AuthType, ProviderRegistry};
 use serde_json::{Value, json};
 use sha2::Digest as _;
@@ -106,9 +127,26 @@ fn card(
     }
 }
 
+/// Whether the bundled Anthropic profile carries a usable PKCE
+/// config (the catalog emits `flow: "pkce"` for Anthropic only
+/// once it does; without one the card stays Python's `external`).
+fn anthropic_pkce_configured() -> bool {
+    ProviderRegistry::new()
+        .resolve_provider("anthropic")
+        .and_then(|profile| profile.pkce_config().cloned())
+        .is_some_and(|cfg| !cfg.client_id.trim().is_empty())
+}
+
 /// The seven curated cards, verbatim from Python
-/// `web_server_oauth.py:234-263` (order is display order).
+/// `web_server_oauth.py:234-263` (order is display order) —
+/// except Anthropic's flow, which is `pkce` while its bundled
+/// Hermes-native PKCE config is present (see module docs).
 fn curated_catalog() -> Vec<CatalogCard> {
+    let anthropic_flow = if anthropic_pkce_configured() {
+        "pkce"
+    } else {
+        "external"
+    };
     vec![
         card(
             "nous",
@@ -153,7 +191,7 @@ fn curated_catalog() -> Vec<CatalogCard> {
         card(
             "anthropic",
             "Anthropic Account",
-            "external",
+            anthropic_flow,
             "hermes auth add anthropic",
             "https://docs.claude.com/en/api/getting-started",
             None,
@@ -177,10 +215,16 @@ fn registry_catalog() -> Vec<CatalogCard> {
     let registry = ProviderRegistry::new();
     let mut cards = Vec::new();
     for profile in registry.listed() {
-        let flow = match profile.auth_type {
-            AuthType::OauthDeviceCode => "device_code",
-            AuthType::OauthExternal | AuthType::ExternalProcess => "external",
-            _ => continue,
+        // A profile carrying PKCE config is a pkce card whatever
+        // its auth_type (Anthropic stays `api_key` upstream).
+        let flow = if profile.pkce_config().is_some() {
+            "pkce"
+        } else {
+            match profile.auth_type {
+                AuthType::OauthDeviceCode => "device_code",
+                AuthType::OauthExternal | AuthType::ExternalProcess => "external",
+                _ => continue,
+            }
         };
         let cli_command = if profile.auth_type == AuthType::ExternalProcess
             && !profile.process_command.is_empty()
@@ -903,6 +947,18 @@ struct OauthSession {
     handoff_status: Option<Value>,
     retryable: Option<Value>,
     retry_after: Option<Value>,
+    /// `device_code` | `pkce` (Python session `flow`).
+    flow: String,
+    /// PKCE verifier/state/challenge for manual-paste sessions
+    /// (Anthropic). `Debug` on the authorization redacts secrets.
+    pkce_auth: Option<PkceAuthorization>,
+    /// Engine config captured at start (endpoints, client,
+    /// manual redirect) so submit never re-reads the registry.
+    pkce_config: Option<PkceConfig>,
+    /// Single-exchange claim (Python `_CLAIM`): set by the one
+    /// submit that owns the exchange; later submits observe the
+    /// settled verdict instead of exchanging again.
+    exchange_claimed: bool,
 }
 
 type SessionRef = Arc<Mutex<OauthSession>>;
@@ -993,6 +1049,48 @@ fn register_session(
         handoff_status: None,
         retryable: None,
         retry_after: None,
+        flow: "device_code".to_owned(),
+        pkce_auth: None,
+        pkce_config: None,
+        exchange_claimed: false,
+    }));
+    oauth_sessions()
+        .lock()
+        .expect("oauth sessions lock")
+        .insert(session_id.clone(), Arc::clone(&sess));
+    (session_id, sess)
+}
+
+/// Register a pending manual-paste PKCE session (Anthropic) and
+/// return its id + handle.
+fn register_pkce_session(
+    provider: &str,
+    profile_name: Option<String>,
+    home: PathBuf,
+    expires_at: Option<f64>,
+    authorization: PkceAuthorization,
+    config: PkceConfig,
+) -> (String, SessionRef) {
+    let session_id = random_hex(16);
+    let sess = Arc::new(Mutex::new(OauthSession {
+        provider: provider.to_owned(),
+        profile_name,
+        home,
+        status: "pending".to_owned(),
+        error_message: None,
+        expires_at,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        reason: None,
+        account_email: None,
+        model: None,
+        handoff: None,
+        handoff_status: None,
+        retryable: None,
+        retry_after: None,
+        flow: "pkce".to_owned(),
+        pkce_auth: Some(authorization),
+        pkce_config: Some(config),
+        exchange_claimed: false,
     }));
     oauth_sessions()
         .lock()
@@ -1271,6 +1369,280 @@ fn clear_anthropic_auth(home: &Path) -> Result<bool, String> {
         cleared = clear_provider_auth(home, "anthropic")? || cleared;
     }
     Ok(cleared)
+}
+
+// ---- Anthropic Hermes-native PKCE (manual paste) -----------------------------
+
+/// Anthropic token-endpoint User-Agent (Python
+/// `anthropic_credentials.py:43`): the endpoint 429s `claude-code/`
+/// and browser UAs there.
+const ANTHROPIC_TOKEN_USER_AGENT: &str = "axios/1.7.9";
+
+/// OAuth error codes marking a dead grant at every token endpoint
+/// (Python `_OAUTH_GRANT_DEAD_CODES`): replaying the exchange at
+/// the fallback endpoint would be wrong.
+const ANTHROPIC_OAUTH_DEAD_CODES: [&str; 3] =
+    ["invalid_grant", "invalid_token", "refresh_token_reused"];
+
+/// Bundled Anthropic PKCE config as an engine config, when the
+/// bundled profile carries one (it does — see `bundled.rs`).
+fn anthropic_pkce_engine_config() -> Option<PkceConfig> {
+    ProviderRegistry::new()
+        .resolve_provider("anthropic")
+        .and_then(|profile| profile.pkce_config().cloned())
+        .map(PkceConfig::from)
+}
+
+/// Save exchanged Anthropic tokens to the profile's own
+/// `.anthropic_oauth.json` in Python's singleton shape
+/// (`_write_hermes_oauth_credentials`: `accessToken`,
+/// `refreshToken`, `expiresAt` epoch-ms), written atomically with
+/// owner-only permissions, then mark Anthropic active if unset
+/// (Python `oauth_pkce.finish`). Token values never enter errors.
+fn save_anthropic_pkce_credentials(
+    home: &Path,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at_ms: i64,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(home)?;
+    let creds = json!({
+        "accessToken": access_token,
+        "refreshToken": refresh_token,
+        "expiresAt": expires_at_ms,
+    });
+    let text = serde_json::to_string_pretty(&creds).unwrap_or_else(|_| "{}".to_owned());
+    let tmp = home.join(format!(
+        ".anthropic_oauth.json.tmp.{}.{}",
+        std::process::id(),
+        random_hex(6)
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, &text)?;
+    std::fs::rename(&tmp, home.join(".anthropic_oauth.json"))?;
+    update_auth_store(home, |store| {
+        mark_provider_active_if_unset(store, "anthropic");
+    })
+}
+
+/// Python `_oauth_token_state` expiry leg: a finite numeric
+/// `expires_in` in `[0, 10 years]` wins, anything else counts as
+/// 3600s; result is epoch milliseconds.
+fn anthropic_expires_at_ms(payload: &Value, now_ms: i64) -> i64 {
+    const MAX_EXPIRES_IN_S: f64 = 10.0 * 365.0 * 86_400.0;
+    let expires_in_s = payload
+        .get("expires_in")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_EXPIRES_IN_S)
+        .unwrap_or(3600.0);
+    now_ms + (expires_in_s * 1000.0) as i64
+}
+
+/// Python `AnthropicOAuthError.relogin_required`: HTTP 400/401
+/// with a dead-grant error code.
+fn anthropic_relogin_required(status: u16, payload: &Value) -> bool {
+    if status != 400 && status != 401 {
+        return false;
+    }
+    let code = json_str(payload, "error").unwrap_or("");
+    ANTHROPIC_OAUTH_DEAD_CODES.contains(&code)
+}
+
+/// Anthropic code exchange (`run_hermes_oauth_login_pure` +
+/// `_post_oauth_token`): JSON POST `{grant_type, client_id, code,
+/// state, redirect_uri, code_verifier}` to each token endpoint in
+/// order, stopping at a dead grant. Error text carries the
+/// provider's error code/description only — never token material.
+async fn anthropic_exchange_code(
+    client: &reqwest::Client,
+    token_urls: &[String],
+    config: &PkceConfig,
+    authorization: &PkceAuthorization,
+    code: &str,
+) -> Result<Value, String> {
+    let redirect_uri = config
+        .manual_redirect_uri
+        .clone()
+        .ok_or_else(|| "anthropic pkce config has no manual redirect uri".to_owned())?;
+    let body = json!({
+        "grant_type": "authorization_code",
+        "client_id": config.client_id,
+        "code": code,
+        "state": authorization.state,
+        "redirect_uri": redirect_uri,
+        "code_verifier": authorization.verifier.expose_secret(),
+    });
+    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let mut last_error: Option<String> = None;
+    for url in token_urls {
+        let sent = client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::USER_AGENT, ANTHROPIC_TOKEN_USER_AGENT)
+            .body(bytes.clone())
+            .send()
+            .await;
+        match sent {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = body_text_capped(resp, 1 << 20).await;
+                if status == 200 {
+                    let payload: Value = serde_json::from_str(&text).map_err(|e| {
+                        format!("anthropic token exchange returned invalid JSON: {e}")
+                    })?;
+                    if json_str(&payload, "access_token").is_none_or(|s| s.is_empty()) {
+                        return Err(
+                            "anthropic token exchange did not return access_token".to_owned()
+                        );
+                    }
+                    return Ok(payload);
+                }
+                let payload: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let error_code = json_str(&payload, "error").unwrap_or("");
+                let detail = http_error_detail_from_value(&payload);
+                let message = match (error_code, detail.as_str()) {
+                    ("", "") => format!("anthropic token exchange failed (HTTP {status})"),
+                    (_, "") => format!("{error_code} (HTTP {status})"),
+                    ("", _) => format!("{detail} (HTTP {status})"),
+                    _ => format!("{error_code}: {detail} (HTTP {status})"),
+                };
+                last_error = Some(message);
+                if anthropic_relogin_required(status, &payload) {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_error = Some(e.to_string());
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "anthropic token exchange failed".to_owned()))
+}
+
+/// Verdict of one Anthropic manual-paste submit.
+enum PkceSubmitVerdict {
+    /// Exchanged and saved in this call; the session is approved.
+    Approved,
+    /// The session was already approved (repeat submit observes
+    /// the settled verdict; nothing is exchanged again).
+    AlreadyApproved,
+    /// Refused or failed; the session is settled unless another
+    /// submit owns the in-flight exchange.
+    Failed(String),
+}
+
+/// Anthropic submit core (Python `oauth_pkce.submit` + `finish`
+/// legs, single-exchange claim included): parse the pasted
+/// `code#state` / callback URL (constant-time state), claim the
+/// one exchange, exchange, and save credentials exactly once
+/// under the cancel-aware saver. A settled or claimed session
+/// never exchanges twice.
+async fn submit_anthropic_pkce(
+    sess: &SessionRef,
+    raw_code: &str,
+    token_urls: &[String],
+    client: &reqwest::Client,
+) -> PkceSubmitVerdict {
+    let (authorization, config, home) = {
+        let mut s = sess.lock().expect("oauth session lock");
+        if s.cancelled.load(Ordering::SeqCst) {
+            if s.status == "pending" {
+                s.status = "cancelled".to_owned();
+            }
+            return PkceSubmitVerdict::Failed("OAuth session was cancelled.".to_owned());
+        }
+        if s.status == "approved" {
+            return PkceSubmitVerdict::AlreadyApproved;
+        }
+        if s.status != "pending" {
+            return PkceSubmitVerdict::Failed(
+                s.error_message
+                    .clone()
+                    .unwrap_or_else(|| format!("OAuth session is {}", s.status)),
+            );
+        }
+        if s.exchange_claimed {
+            return PkceSubmitVerdict::Failed(
+                "OAuth exchange already in progress for this session.".to_owned(),
+            );
+        }
+        let (Some(authorization), Some(config)) = (s.pkce_auth.clone(), s.pkce_config.clone())
+        else {
+            return PkceSubmitVerdict::Failed(format!("submit not supported for {}", s.provider));
+        };
+        (authorization, config, s.home.clone())
+    };
+    let code = match parse_pasted_code(raw_code, &authorization.state) {
+        Ok(code) => code,
+        Err(e) => {
+            let mut s = sess.lock().expect("oauth session lock");
+            if s.cancelled.load(Ordering::SeqCst) {
+                s.status = "cancelled".to_owned();
+            } else if s.status == "pending" {
+                s.status = "error".to_owned();
+                s.error_message = Some(e.to_string());
+            }
+            return PkceSubmitVerdict::Failed(e.to_string());
+        }
+    };
+    {
+        let mut s = sess.lock().expect("oauth session lock");
+        if s.cancelled.load(Ordering::SeqCst) {
+            if s.status == "pending" {
+                s.status = "cancelled".to_owned();
+            }
+            return PkceSubmitVerdict::Failed("OAuth session was cancelled.".to_owned());
+        }
+        if s.status == "approved" {
+            return PkceSubmitVerdict::AlreadyApproved;
+        }
+        if s.status != "pending" || s.exchange_claimed {
+            return PkceSubmitVerdict::Failed(s.error_message.clone().unwrap_or_else(|| {
+                "OAuth exchange already in progress for this session.".to_owned()
+            }));
+        }
+        s.exchange_claimed = true;
+    }
+    match anthropic_exchange_code(client, token_urls, &config, &authorization, &code).await {
+        Ok(payload) => {
+            let access_token = json_str(&payload, "access_token").unwrap_or("").to_owned();
+            let refresh_token = json_str(&payload, "refresh_token").map(str::to_owned);
+            let expires_at_ms = anthropic_expires_at_ms(&payload, now_unix_ms());
+            if save_unless_cancelled(sess, &home, |home| {
+                save_anthropic_pkce_credentials(
+                    home,
+                    &access_token,
+                    refresh_token.as_deref(),
+                    expires_at_ms,
+                )
+            }) {
+                PkceSubmitVerdict::Approved
+            } else {
+                let s = sess.lock().expect("oauth session lock");
+                PkceSubmitVerdict::Failed(
+                    s.error_message
+                        .clone()
+                        .unwrap_or_else(|| "OAuth session was cancelled.".to_owned()),
+                )
+            }
+        }
+        Err(message) => {
+            finish_session_error(sess, message.clone());
+            PkceSubmitVerdict::Failed(message)
+        }
+    }
 }
 
 // ---- provider HTTP (device-code endpoints) -----------------------------------
@@ -2344,6 +2716,16 @@ pub async fn start_oauth_login(
             ),
         );
     }
+    if card.flow == "pkce" {
+        if provider_id == "anthropic" {
+            return start_anthropic(profile_name, home).await;
+        }
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "pkce_unsupported",
+            format!("Provider {provider_id} does not support PKCE flow"),
+        );
+    }
     if card.flow != "device_code" {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -2568,25 +2950,134 @@ async fn start_nous(profile_name: Option<String>, home: PathBuf) -> Response {
     .into_response()
 }
 
+/// Anthropic manual-paste PKCE start (`oauth_pkce.start` shape):
+/// build the authorize URL from the bundled Hermes-native config
+/// and register the pending session. No network and no listener —
+/// completion arrives via submit. Without a bundled PKCE config
+/// this is Python's named external refusal.
+async fn start_anthropic(profile_name: Option<String>, home: PathBuf) -> Response {
+    let Some(config) = anthropic_pkce_engine_config() else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "external_flow",
+            "anthropic uses an external CLI; run `hermes auth add anthropic` manually".to_owned(),
+        );
+    };
+    let authorization = match begin_pkce_manual(&config) {
+        Ok(authorization) => authorization,
+        Err(e) => {
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                e.to_string(),
+            );
+        }
+    };
+    let expires_in = config.timeout.as_secs();
+    let expires_at = now_unix_f64() + expires_in as f64;
+    let auth_url = authorization.authorization_url.clone();
+    let (session_id, _sess) = register_pkce_session(
+        "anthropic",
+        profile_name,
+        home,
+        Some(expires_at),
+        authorization,
+        config,
+    );
+    Json(json!({
+        "session_id": session_id,
+        "flow": "pkce",
+        "auth_url": auth_url,
+        "expires_in": expires_in,
+        "poll_interval": 2,
+    }))
+    .into_response()
+}
+
 /// `POST /api/providers/oauth/{provider_id}/submit` — PKCE code
-/// submission. No indexed provider carries a PKCE flow in this port,
-/// so this is Python's `submit not supported` rejection for every
-/// provider (after profile validation, as in Python).
+/// submission (`oauth.py:886`): Anthropic's manual paste finishes
+/// the session (exchange + save, once); every other provider gets
+/// Python's `submit not supported` rejection (after profile
+/// validation, as in Python).
 pub async fn submit_oauth_code(
     State(state): State<DashboardState>,
     AxumPath(provider_id): AxumPath<String>,
     uri: Uri,
-    Json(_body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     if let Err(e) = profile_home_or_response(&state, query.profile.as_deref()) {
         return e;
     }
-    oauth_error(
-        StatusCode::BAD_REQUEST,
-        "submit_not_supported",
-        format!("submit not supported for {provider_id}"),
-    )
+    if provider_id != "anthropic" {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "submit_not_supported",
+            format!("submit not supported for {provider_id}"),
+        );
+    }
+    let Some(session_id) = body.get("session_id").and_then(Value::as_str) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "session_id is required".to_owned(),
+        );
+    };
+    let Some(raw_code) = body.get("code").and_then(Value::as_str) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "code is required".to_owned(),
+        );
+    };
+    let requested = normalized_profile_name(query.profile.as_deref());
+    let Some(sess) = find_session(session_id) else {
+        return oauth_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Session not found or expired".to_owned(),
+        );
+    };
+    let token_urls = {
+        let s = sess.lock().expect("oauth session lock");
+        if s.provider != provider_id {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "provider_mismatch",
+                "Provider mismatch for session".to_owned(),
+            );
+        }
+        if s.profile_name != requested {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "profile_mismatch",
+                "OAuth session profile mismatch".to_owned(),
+            );
+        }
+        if s.flow != "pkce" || s.pkce_auth.is_none() || s.pkce_config.is_none() {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "submit_not_supported",
+                format!("submit not supported for {provider_id}"),
+            );
+        }
+        s.pkce_config.as_ref().expect("checked above").token_urls()
+    };
+    let client = match oauth_http_client(15) {
+        Ok(c) => c,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
+    };
+    match submit_anthropic_pkce(&sess, raw_code, &token_urls, &client).await {
+        PkceSubmitVerdict::Approved | PkceSubmitVerdict::AlreadyApproved => Json(json!({
+            "ok": true,
+            "status": "approved",
+            "session_id": session_id,
+        }))
+        .into_response(),
+        PkceSubmitVerdict::Failed(message) => {
+            oauth_error(StatusCode::BAD_REQUEST, "submit_failed", message)
+        }
+    }
 }
 
 /// `?wait=` long-poll seconds, capped at 25 like Python.
@@ -3221,7 +3712,9 @@ mod tests {
             .as_str()
             .expect("claude disconnect command");
         assert!(command.contains(".claude/.credentials.json"), "{command}");
-        // Anthropic is external-but-owned: disconnectable when logged out.
+        // Anthropic carries its bundled Hermes-native PKCE config:
+        // flow pkce, and disconnectable when logged out.
+        assert_eq!(find(&providers, "anthropic")["flow"], "pkce");
         assert_eq!(find(&providers, "anthropic")["disconnectable"], true);
         assert_eq!(
             find(&providers, "anthropic")["disconnect_hint"],
@@ -3460,7 +3953,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_unknown_and_external_providers_are_honest_400s() {
+    async fn start_unknown_external_and_anthropic_pkce() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
         let resp = start_oauth_login(
@@ -3473,18 +3966,107 @@ mod tests {
         let body = body_json(resp).await;
         assert_eq!(body["detail"], "Unknown provider bogus-provider");
 
+        // Qwen stays Python's external card: honest named refusal.
         let resp = start_oauth_login(
-            State(state),
-            AxumPath("anthropic".to_owned()),
-            uri("/api/providers/oauth/anthropic/start?profile=default"),
+            State(state.clone()),
+            AxumPath("qwen-oauth".to_owned()),
+            uri("/api/providers/oauth/qwen-oauth/start?profile=default"),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body = body_json(resp).await;
         assert_eq!(
             body["detail"],
-            "anthropic uses an external CLI; run `hermes auth add anthropic` manually"
+            "qwen-oauth uses an external CLI; run `hermes model` manually"
         );
+
+        // Anthropic starts its Hermes-native PKCE flow: the
+        // authorize URL carries the S256 challenge, state, the
+        // fixed console redirect, and `code=true` (Python
+        // `run_hermes_oauth_login_pure` params) — no network on
+        // start, and no secret material in the response.
+        let resp = start_oauth_login(
+            State(state),
+            AxumPath("anthropic".to_owned()),
+            uri("/api/providers/oauth/anthropic/start?profile=default"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["flow"], "pkce");
+        assert!(!body["session_id"].as_str().unwrap_or("").is_empty());
+        assert_eq!(body["expires_in"], 600);
+        let auth_url = body["auth_url"].as_str().expect("auth_url");
+        assert!(
+            auth_url.starts_with("https://claude.ai/oauth/authorize?"),
+            "{auth_url}"
+        );
+        assert!(auth_url.contains("code_challenge="), "{auth_url}");
+        assert!(
+            auth_url.contains("code_challenge_method=S256"),
+            "{auth_url}"
+        );
+        assert!(auth_url.contains("state="), "{auth_url}");
+        assert!(auth_url.contains("code=true"), "{auth_url}");
+        assert!(
+            auth_url.contains("client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+            "{auth_url}"
+        );
+        assert!(
+            auth_url.contains(
+                "redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback"
+            ),
+            "{auth_url}"
+        );
+        assert!(auth_url.contains("user%3Ainference"), "{auth_url}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_submit_handler_wrong_state_saves_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let started = start_oauth_login(
+            State(state.clone()),
+            AxumPath("anthropic".to_owned()),
+            uri("/api/providers/oauth/anthropic/start?profile=default"),
+        )
+        .await;
+        let started = body_json(started).await;
+        let session_id = started["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_owned();
+
+        let resp = submit_oauth_code(
+            State(state.clone()),
+            AxumPath("anthropic".to_owned()),
+            uri("/api/providers/oauth/anthropic/submit?profile=default"),
+            Json(json!({ "session_id": session_id, "code": "some-code#wrong-state" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("state mismatch")),
+            "{body}"
+        );
+        assert!(
+            !dir.path().join(".anthropic_oauth.json").exists(),
+            "wrong state saves nothing"
+        );
+
+        let resp = poll_oauth_session(
+            State(state),
+            AxumPath(("anthropic".to_owned(), session_id.clone())),
+            uri(&format!(
+                "/api/providers/oauth/anthropic/poll/{session_id}?profile=default"
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["status"], "error");
     }
 
     #[tokio::test]
@@ -3778,5 +4360,256 @@ mod tests {
         let epoch_ms = ((now + 7200.0) * 1000.0) as i64;
         assert_eq!(minimax_expiry_unix(epoch_ms, now), now + 7200.0);
         assert_eq!(minimax_expiry_unix(0, now), now + 1.0);
+    }
+
+    /// One-connection-at-a-time fake Anthropic token endpoint on
+    /// `127.0.0.1:0`: records hits/bodies/User-Agents and replies
+    /// with token JSON (Python `_oauth_token_state` shape).
+    struct FakeTokenServer {
+        url: String,
+        hits: Arc<Mutex<usize>>,
+        bodies: Arc<Mutex<Vec<String>>>,
+        user_agents: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn start_fake_token_server() -> FakeTokenServer {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake token server");
+        let port = listener.local_addr().expect("fake addr").port();
+        let hits = Arc::new(Mutex::new(0usize));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let user_agents = Arc::new(Mutex::new(Vec::new()));
+        {
+            let hits = Arc::clone(&hits);
+            let bodies = Arc::clone(&bodies);
+            let user_agents = Arc::clone(&user_agents);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                            .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                let text = String::from_utf8_lossy(&buf).into_owned();
+                                if let Some(end) = text.find("\r\n\r\n") {
+                                    let content_length: usize = text[..end]
+                                        .lines()
+                                        .filter_map(|line| {
+                                            let (name, value) = line.split_once(':')?;
+                                            name.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| value.trim().parse().ok())?
+                                        })
+                                        .next()
+                                        .unwrap_or(0);
+                                    if buf.len() >= end + 4 + content_length {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let user_agent = text
+                        .lines()
+                        .filter_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("user-agent")
+                                .then(|| value.trim().to_owned())
+                        })
+                        .next()
+                        .unwrap_or_default();
+                    let body = text
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b.to_owned())
+                        .unwrap_or_default();
+                    *hits.lock().expect("hits") += 1;
+                    bodies.lock().expect("bodies").push(body);
+                    user_agents.lock().expect("uas").push(user_agent);
+                    let payload = r#"{"access_token":"ant-fixture-access-abc123","refresh_token":"ant-fixture-refresh","expires_in":3600,"token_type":"Bearer","scope":"user:inference"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
+        }
+        FakeTokenServer {
+            url: format!("http://127.0.0.1:{port}/v1/oauth/token"),
+            hits,
+            bodies,
+            user_agents,
+        }
+    }
+
+    fn anthropic_test_session(
+        home: &Path,
+        token_url: String,
+    ) -> (String, SessionRef, PkceAuthorization) {
+        let mut config = anthropic_pkce_engine_config().expect("bundled anthropic pkce");
+        config.token_url = token_url;
+        config.fallback_token_urls = vec![];
+        // Test-only fake on loopback: allowlist follows the fake host.
+        config.allowed_hosts = vec!["127.0.0.1".to_owned()];
+        let authorization = begin_pkce_manual(&config).expect("begin manual pkce");
+        let (session_id, sess) = register_pkce_session(
+            "anthropic",
+            None,
+            home.to_path_buf(),
+            None,
+            authorization.clone(),
+            config,
+        );
+        (session_id, sess, authorization)
+    }
+
+    #[tokio::test]
+    async fn anthropic_submit_paste_code_saves_credentials_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_fake_token_server().await;
+        let (_sid, sess, auth) = anthropic_test_session(dir.path(), server.url.clone());
+        let client = oauth_http_client(15).expect("http client");
+        let token_urls = vec![server.url.clone()];
+        let before_ms = now_unix_ms();
+        let verdict = submit_anthropic_pkce(
+            &sess,
+            &format!("paste-code#{}", auth.state),
+            &token_urls,
+            &client,
+        )
+        .await;
+        assert!(matches!(verdict, PkceSubmitVerdict::Approved), "approved");
+
+        // Saved singleton shape (Python `_write_hermes_oauth_credentials`).
+        let creds: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(".anthropic_oauth.json"))
+                .expect("credentials file"),
+        )
+        .expect("credentials json");
+        assert_eq!(creds["accessToken"], "ant-fixture-access-abc123");
+        assert_eq!(creds["refreshToken"], "ant-fixture-refresh");
+        let expires_at = creds["expiresAt"].as_i64().expect("expiresAt ms");
+        assert!(
+            (before_ms + 3_500_000..=before_ms + 3_700_000).contains(&expires_at),
+            "expiresAt {expires_at} roughly now+3600s"
+        );
+
+        // Exchange request shape (Python JSON leg): code/state pair
+        // from the paste, fixed redirect, verifier, axios UA.
+        assert_eq!(*server.hits.lock().expect("hits"), 1);
+        let sent: Value =
+            serde_json::from_str(&server.bodies.lock().expect("bodies")[0]).expect("sent json");
+        assert_eq!(sent["grant_type"], "authorization_code");
+        assert_eq!(sent["code"], "paste-code");
+        assert_eq!(sent["state"], auth.state.as_str());
+        assert_eq!(sent["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
+        assert_eq!(
+            sent["redirect_uri"],
+            "https://console.anthropic.com/oauth/code/callback"
+        );
+        assert_eq!(sent["code_verifier"], auth.verifier.expose_secret());
+        assert!(
+            server.user_agents.lock().expect("uas")[0].contains("axios/1.7.9"),
+            "token-endpoint UA"
+        );
+
+        // Poll/status reflect the save; secrets never serialize.
+        assert_eq!(sess.lock().expect("sess").status, "approved");
+        let providers = build_providers(&empty_inputs(dir.path()));
+        let status = &find(&providers, "anthropic")["status"];
+        assert_eq!(status["logged_in"], true);
+        assert_eq!(status["source"], "hermes_pkce");
+        assert_eq!(status["token_preview"], "…abc123");
+        let serialized = serde_json::to_string(&providers).expect("serialize");
+        assert!(
+            !serialized.contains("ant-fixture-access-abc123")
+                && !serialized.contains("ant-fixture-refresh"),
+            "no raw token in status output"
+        );
+
+        // Repeat submit: settled verdict, no second exchange.
+        let verdict = submit_anthropic_pkce(
+            &sess,
+            &format!("paste-code#{}", auth.state),
+            &token_urls,
+            &client,
+        )
+        .await;
+        assert!(matches!(verdict, PkceSubmitVerdict::AlreadyApproved));
+        assert_eq!(*server.hits.lock().expect("hits"), 1, "saved exactly once");
+
+        // Disconnect clears the saved file (existing clear leg).
+        assert_eq!(
+            disconnect_provider(dir.path(), "anthropic").expect("disconnect"),
+            ProviderDisconnect::Cleared
+        );
+        assert!(!dir.path().join(".anthropic_oauth.json").exists());
+    }
+
+    #[tokio::test]
+    async fn anthropic_submit_callback_url_saves_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_fake_token_server().await;
+        let (_sid, sess, auth) = anthropic_test_session(dir.path(), server.url.clone());
+        let client = oauth_http_client(15).expect("http client");
+        let verdict = submit_anthropic_pkce(
+            &sess,
+            &format!(
+                "https://console.anthropic.com/oauth/code/callback?code=cb-code&state={}",
+                auth.state
+            ),
+            std::slice::from_ref(&server.url),
+            &client,
+        )
+        .await;
+        assert!(matches!(verdict, PkceSubmitVerdict::Approved), "approved");
+        let sent: Value =
+            serde_json::from_str(&server.bodies.lock().expect("bodies")[0]).expect("sent json");
+        assert_eq!(sent["code"], "cb-code");
+        assert!(dir.path().join(".anthropic_oauth.json").exists());
+    }
+
+    #[tokio::test]
+    async fn anthropic_submit_wrong_state_refused_without_exchange_or_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_fake_token_server().await;
+        let (_sid, sess, _auth) = anthropic_test_session(dir.path(), server.url.clone());
+        let client = oauth_http_client(15).expect("http client");
+        let verdict = submit_anthropic_pkce(
+            &sess,
+            "some-code#wrong-state",
+            std::slice::from_ref(&server.url),
+            &client,
+        )
+        .await;
+        match verdict {
+            PkceSubmitVerdict::Failed(message) => {
+                assert!(message.contains("state mismatch"), "{message}");
+                assert!(!message.contains("some-code"), "code never in errors");
+            }
+            _ => panic!("wrong state must be refused"),
+        }
+        assert_eq!(
+            *server.hits.lock().expect("hits"),
+            0,
+            "no token exchange attempted"
+        );
+        assert!(
+            !dir.path().join(".anthropic_oauth.json").exists(),
+            "wrong state saves nothing"
+        );
+        assert_eq!(sess.lock().expect("sess").status, "error");
     }
 }

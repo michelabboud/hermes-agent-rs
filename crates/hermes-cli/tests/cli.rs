@@ -1141,31 +1141,22 @@ fn chat_flag_validation_errors_name_the_problem_and_change_nothing() {
 #[test]
 fn cron_pin_refusals_store_nothing_and_tz_grace_roundtrip() {
     let home = tempfile::tempdir().unwrap();
+    // W12-B: --model/--script/--monitor-* are wired into the store
+    // now (see below); the refusals that remain are
+    // --reasoning-effort (no backing column) and --no-agent without
+    // a script (store invariant). Both exit 1 and store nothing.
     for args in [
         &[
-            "cron", "create", "every", "1h", "say", "hi", "--model", "foo",
-        ][..],
-        &[
             "cron",
             "create",
             "every",
             "1h",
             "say",
             "hi",
-            "--script",
-            "/tmp/x.sh",
+            "--reasoning-effort",
+            "high",
         ][..],
         &["cron", "create", "every", "1h", "say", "hi", "--no-agent"][..],
-        &[
-            "cron",
-            "create",
-            "every",
-            "1h",
-            "say",
-            "hi",
-            "--monitor-url",
-            "http://x",
-        ][..],
     ] {
         let out = run(home.path(), args);
         assert_eq!(
@@ -1180,9 +1171,13 @@ fn cron_pin_refusals_store_nothing_and_tz_grace_roundtrip() {
             stderr(&out)
         );
     }
+    // The --no-agent refusal comes from the store invariant (the
+    // empty schema file may exist); no job row may be stored.
+    let out = run(home.path(), &["cron", "list", "--all"]);
     assert!(
-        !home.path().join("cron.db").exists(),
-        "refused creates must not store anything"
+        stdout(&out).contains("No scheduled jobs"),
+        "refused creates must not store anything: {}",
+        stdout(&out)
     );
     // Real pins round-trip through create + edit.
     let out = run(
@@ -1211,14 +1206,25 @@ fn cron_pin_refusals_store_nothing_and_tz_grace_roundtrip() {
         .and_then(|line| line.split_whitespace().next())
         .expect("job line")
         .to_owned();
-    let db_path = home.path().join("cron.db");
-    let before = std::fs::read(&db_path).unwrap();
+    // W12-B: --provider is wired now — the edit succeeds and persists.
     let out = run(
         home.path(),
         &["cron", "edit", &id12, "--provider", "anthropic"],
     );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    // --reasoning-effort still refuses by name before the store opens.
+    let db_path = home.path().join("cron.db");
+    let before = std::fs::read(&db_path).unwrap();
+    let out = run(
+        home.path(),
+        &["cron", "edit", &id12, "--reasoning-effort", "high"],
+    );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("--provider"), "got: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--reasoning-effort"),
+        "got: {}",
+        stderr(&out)
+    );
     assert_eq!(
         std::fs::read(&db_path).unwrap(),
         before,

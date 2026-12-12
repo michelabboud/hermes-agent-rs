@@ -19,6 +19,12 @@
 //! [`PkceError::AlreadyExchanged`]. The listener is owned by
 //! [`PkceSession`] and closed on every exit path.
 //!
+//! Manual-paste mode: a config with `manual_redirect_uri` set
+//! (Anthropic's Hermes-native flow) uses that fixed HTTPS redirect
+//! verbatim and binds no listener; the user pastes `code#state`
+//! (or the callback URL) back through
+//! [`parse_pasted_code`]/[`PkceSession::submit_code`] semantics.
+//!
 //! Troll constraint: the loopback listener binds `127.0.0.1:0` only.
 //! The operating system assigns the port; the redirect URI is built
 //! from the read-back address. No port is hardcoded, reserved, or
@@ -43,7 +49,7 @@ use oauth2::{
 /// Fully-configured basic client for one PKCE flow.
 type PkceClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
-use secrecy::{ExposeSecret, SecretString};
+pub use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -123,6 +129,16 @@ pub struct PkceConfig {
     /// `Some(non-zero)` is refused by
     /// [`validate_config`](PkceConfig::validate_config).
     pub redirect_port: Option<u16>,
+    /// Fixed HTTPS redirect URI for manual-paste flows (no
+    /// loopback listener is bound in this mode). `None` (the
+    /// default) is the loopback flow. Carries no secret.
+    pub manual_redirect_uri: Option<String>,
+    /// Extra authorize-endpoint query parameters (e.g.
+    /// Anthropic's `code=true`). Never carries secrets.
+    pub authorize_extra_params: Vec<(String, String)>,
+    /// Secondary token endpoints tried after `token_url` by
+    /// callers that walk fallbacks (Python `_OAUTH_TOKEN_URLS`).
+    pub fallback_token_urls: Vec<String>,
 }
 
 impl fmt::Debug for PkceConfig {
@@ -141,6 +157,9 @@ impl fmt::Debug for PkceConfig {
             .field("allowed_hosts", &self.allowed_hosts)
             .field("redirect_host", &self.redirect_host)
             .field("redirect_port", &self.redirect_port)
+            .field("manual_redirect_uri", &self.manual_redirect_uri)
+            .field("authorize_extra_params", &self.authorize_extra_params)
+            .field("fallback_token_urls", &self.fallback_token_urls)
             .finish()
     }
 }
@@ -158,6 +177,9 @@ impl Default for PkceConfig {
             allowed_hosts: Vec::new(),
             redirect_host: "127.0.0.1".to_owned(),
             redirect_port: None,
+            manual_redirect_uri: None,
+            authorize_extra_params: Vec::new(),
+            fallback_token_urls: Vec::new(),
         }
     }
 }
@@ -208,26 +230,41 @@ impl PkceConfig {
                 "token_url host '{token_host}' is not on the allowlist for the authorize host '{authorize_host}'"
             )));
         }
-        if matches!(self.redirect_port, Some(port) if port != 0) {
-            return Err(PkceError::Configuration(
-                "pinned redirect_port is not supported; only OS-assigned loopback ports \
-                 (127.0.0.1:0 read-back) are bound"
-                    .to_owned(),
-            ));
-        }
-        if self.redirect_host != "127.0.0.1" && self.redirect_host != "localhost" {
-            return Err(PkceError::Configuration(
-                "redirect_host must be a loopback host (127.0.0.1 or localhost)".to_owned(),
-            ));
-        }
-        if self.redirect_path.is_empty()
-            || !self.redirect_path.starts_with('/')
-            || self.redirect_path.contains(['?', '#'])
-            || self.redirect_path.chars().any(char::is_whitespace)
-        {
-            return Err(PkceError::Configuration(
-                "redirect_path must be an absolute path starting with '/'".to_owned(),
-            ));
+        if let Some(manual) = &self.manual_redirect_uri {
+            // Manual-paste mode: the redirect is the provider's
+            // registered HTTPS web callback (Anthropic console);
+            // loopback host/path/port rules do not apply and no
+            // listener is ever bound for it. Plain HTTP is refused
+            // even for loopback literals — the pasted code travels
+            // through the user's browser on the provider's page.
+            if !manual.trim().to_ascii_lowercase().starts_with("https://") {
+                return Err(PkceError::Configuration(
+                    "manual_redirect_uri must use HTTPS".to_owned(),
+                ));
+            }
+            endpoint_host(manual, "manual_redirect_uri")?;
+        } else {
+            if matches!(self.redirect_port, Some(port) if port != 0) {
+                return Err(PkceError::Configuration(
+                    "pinned redirect_port is not supported; only OS-assigned loopback ports \
+                     (127.0.0.1:0 read-back) are bound"
+                        .to_owned(),
+                ));
+            }
+            if self.redirect_host != "127.0.0.1" && self.redirect_host != "localhost" {
+                return Err(PkceError::Configuration(
+                    "redirect_host must be a loopback host (127.0.0.1 or localhost)".to_owned(),
+                ));
+            }
+            if self.redirect_path.is_empty()
+                || !self.redirect_path.starts_with('/')
+                || self.redirect_path.contains(['?', '#'])
+                || self.redirect_path.chars().any(char::is_whitespace)
+            {
+                return Err(PkceError::Configuration(
+                    "redirect_path must be an absolute path starting with '/'".to_owned(),
+                ));
+            }
         }
         if self.timeout.is_zero() {
             return Err(PkceError::Configuration(
@@ -235,6 +272,14 @@ impl PkceConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Token endpoints in try order: primary first, then the
+    /// configured fallbacks.
+    pub fn token_urls(&self) -> Vec<String> {
+        let mut urls = vec![self.token_url.clone()];
+        urls.extend(self.fallback_token_urls.iter().cloned());
+        urls
     }
 }
 
@@ -337,7 +382,12 @@ fn build_client(config: &PkceConfig, redirect_uri: &str) -> Result<PkceClient, P
         .map_err(|e| PkceError::Configuration(format!("bad token_url: {e}")))?;
     let redirect = RedirectUrl::new(redirect_uri.to_owned())
         .map_err(|e| PkceError::Configuration(format!("bad redirect_uri: {e}")))?;
-    assert_loopback_redirect(redirect_uri)?;
+    // Manual-paste mode uses the provider's registered HTTPS
+    // callback verbatim; the loopback assertion guards only the
+    // listener-backed flow.
+    if config.manual_redirect_uri.is_none() {
+        assert_loopback_redirect(redirect_uri)?;
+    }
     let mut client = BasicClient::new(ClientId::new(config.client_id.clone()))
         .set_auth_uri(auth_url)
         .set_token_uri(token_url)
@@ -381,6 +431,9 @@ pub fn begin_pkce(config: &PkceConfig, redirect_uri: &str) -> Result<PkceAuthori
             .collect();
         request = request.add_scopes(scopes);
     }
+    for (name, value) in &config.authorize_extra_params {
+        request = request.add_extra_param(name.as_str(), value.as_str());
+    }
     let (url, state) = request.url();
     Ok(PkceAuthorization {
         authorization_url: url.to_string(),
@@ -388,6 +441,23 @@ pub fn begin_pkce(config: &PkceConfig, redirect_uri: &str) -> Result<PkceAuthori
         state: state.secret().clone(),
         verifier: SecretString::new(pkce_verifier.secret().clone().into_boxed_str()),
     })
+}
+
+/// Start a manual-paste PKCE flow: like [`begin_pkce`] but the
+/// redirect URI is the config's fixed `manual_redirect_uri`
+/// (Anthropic's console callback), used verbatim. Refuses a
+/// config without one instead of silently falling back to a
+/// loopback redirect the provider never registered. No listener
+/// is bound in this mode — completion arrives via
+/// [`parse_pasted_code`] on the pasted `code#state` (or callback
+/// URL), validated in constant time.
+pub fn begin_pkce_manual(config: &PkceConfig) -> Result<PkceAuthorization, PkceError> {
+    let Some(redirect_uri) = config.manual_redirect_uri.clone() else {
+        return Err(PkceError::Configuration(
+            "manual_redirect_uri is not configured".to_owned(),
+        ));
+    };
+    begin_pkce(config, &redirect_uri)
 }
 
 /// Bind the loopback listener on `127.0.0.1:0` and return it with the
@@ -652,6 +722,17 @@ pub fn parse_pasted_code(raw: &str, expected_state: &str) -> Result<String, Pkce
         }
         return validate_callback_params(&params, expected_state);
     }
+    // Anthropic manual paste: the console callback page shows
+    // `<code>#<state>` (Python `run_hermes_oauth_login_pure`
+    // splits on '#'); the state half is validated in constant
+    // time exactly like a callback URL. A '#' with an empty or
+    // mismatching state half is a refusal, never a bare code.
+    if let Some((code, state)) = cleaned.split_once('#') {
+        if code.is_empty() || !states_match(state, expected_state) {
+            return Err(PkceError::StateMismatch);
+        }
+        return Ok(code.to_owned());
+    }
     Ok(cleaned.to_owned())
 }
 
@@ -791,6 +872,13 @@ impl From<&crate::profile::PkceProfileConfig> for PkceConfig {
             allowed_hosts: profile.allowed_hosts.clone(),
             redirect_host: profile.redirect_host.clone(),
             redirect_port: None,
+            manual_redirect_uri: profile.manual_redirect_uri.clone(),
+            authorize_extra_params: profile
+                .authorize_extra_params
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            fallback_token_urls: profile.fallback_token_urls.clone(),
         }
     }
 }
@@ -1692,5 +1780,126 @@ mod tests {
         let token_debug = format!("{:?}", tokens);
         assert!(!token_debug.contains("tok-secret-value"), "{token_debug}");
         assert!(!token_debug.contains("ref-secret-value"), "{token_debug}");
+    }
+
+    fn manual_config() -> PkceConfig {
+        let mut cfg = PkceConfig::new(
+            "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "https://claude.ai/oauth/authorize",
+            "https://platform.claude.com/v1/oauth/token",
+        );
+        cfg.scopes = vec![
+            "org:create_api_key".to_owned(),
+            "user:profile".to_owned(),
+            "user:inference".to_owned(),
+        ];
+        cfg.allowed_hosts = vec!["claude.com".to_owned()];
+        cfg.manual_redirect_uri =
+            Some("https://console.anthropic.com/oauth/code/callback".to_owned());
+        cfg.authorize_extra_params = vec![("code".to_owned(), "true".to_owned())];
+        cfg.fallback_token_urls = vec!["https://console.anthropic.com/v1/oauth/token".to_owned()];
+        cfg
+    }
+
+    #[test]
+    fn manual_begin_embeds_console_redirect_code_true_and_s256() {
+        let cfg = manual_config();
+        assert!(cfg.validate_config().is_ok());
+        let auth = begin_pkce_manual(&cfg).unwrap();
+        assert_eq!(
+            auth.redirect_uri,
+            "https://console.anthropic.com/oauth/code/callback"
+        );
+        let url = &auth.authorization_url;
+        assert!(
+            url.starts_with("https://claude.ai/oauth/authorize?"),
+            "{url}"
+        );
+        assert!(url.contains("code=true"), "{url}");
+        assert!(url.contains("code_challenge_method=S256"), "{url}");
+        assert!(url.contains("code_challenge="), "{url}");
+        assert!(url.contains(&format!("state={}", auth.state)), "{url}");
+        assert!(
+            url.contains(
+                "redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback"
+            ),
+            "{url}"
+        );
+        assert!(url.contains("user%3Ainference"), "{url}");
+        assert!(
+            !auth.verifier.expose_secret().is_empty(),
+            "verifier retained for the exchange"
+        );
+        assert_eq!(cfg.token_urls().len(), 2);
+    }
+
+    #[test]
+    fn manual_redirect_refusals_are_named() {
+        // No manual redirect configured: begin_pkce_manual refuses
+        // instead of inventing a loopback redirect.
+        let err = begin_pkce_manual(&https_config()).unwrap_err();
+        assert!(matches!(err, PkceError::Configuration(_)), "{err:?}");
+        assert!(err.to_string().contains("manual_redirect_uri"), "{err}");
+        // Plain-HTTP manual redirect refused even on loopback.
+        let mut cfg = manual_config();
+        cfg.manual_redirect_uri = Some("http://127.0.0.1:9/callback".to_owned());
+        let err = cfg.validate_config().unwrap_err();
+        assert!(matches!(err, PkceError::Configuration(_)), "{err:?}");
+        assert!(err.to_string().contains("HTTPS"), "{err}");
+    }
+
+    #[test]
+    fn parse_pasted_code_hash_state_form() {
+        // Anthropic paste shape: `<code>#<state>`.
+        assert_eq!(
+            parse_pasted_code("the-code#state-1", "state-1").unwrap(),
+            "the-code"
+        );
+        assert!(matches!(
+            parse_pasted_code("the-code#wrong-state", "state-1").unwrap_err(),
+            PkceError::StateMismatch
+        ));
+        assert!(matches!(
+            parse_pasted_code("the-code#", "state-1").unwrap_err(),
+            PkceError::StateMismatch
+        ));
+        assert!(matches!(
+            parse_pasted_code("#state-1", "state-1").unwrap_err(),
+            PkceError::StateMismatch
+        ));
+        // Bare codes (no '#') keep the existing accepted shape.
+        assert_eq!(
+            parse_pasted_code("bare-code", "state-1").unwrap(),
+            "bare-code"
+        );
+    }
+
+    #[test]
+    fn bundled_anthropic_profile_maps_to_manual_engine_config() {
+        let profile = crate::bundled_profiles()
+            .into_iter()
+            .find(|p| p.name == "anthropic")
+            .expect("bundled anthropic");
+        let profile_cfg = profile.pkce_config().expect("anthropic pkce config");
+        let cfg = PkceConfig::from(profile_cfg);
+        assert_eq!(cfg.client_id, "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
+        assert_eq!(cfg.auth_url, "https://claude.ai/oauth/authorize");
+        assert_eq!(
+            cfg.token_urls(),
+            [
+                "https://platform.claude.com/v1/oauth/token",
+                "https://console.anthropic.com/v1/oauth/token"
+            ]
+        );
+        let auth = begin_pkce_manual(&cfg).unwrap();
+        assert!(
+            auth.authorization_url.contains("code=true"),
+            "{}",
+            auth.authorization_url
+        );
+        assert_eq!(
+            parse_pasted_code(&format!("some-code#{}", auth.state), &auth.state).unwrap(),
+            "some-code"
+        );
     }
 }

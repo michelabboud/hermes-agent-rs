@@ -1326,30 +1326,975 @@ pub async fn toggle_toolset(
     .into_response()
 }
 
-pub async fn get_toolset_config(AxPath(name): AxPath<String>) -> Response {
+// ---- Toolset provider categories (upstream `TOOL_CATEGORIES`) ------------
+//
+// Port of the static rows in `hermes_cli/tools_config.py:160`
+// (`TOOL_CATEGORIES`, built by `_row`/`_key` at `:138`) for the
+// categories this daemon serves. Upstream `_visible_providers`
+// (`tools_config_providers.py:143`) additionally appends rows from
+// Python plugin registries; this daemon loads no Python plugins.
+// The one registry family it does dispatch natively — FAL image /
+// video generation (`hermes-media` `IMPLEMENTED_IMAGE_PROVIDERS`)
+// — carries its upstream plugin-setup row below; other plugin
+// rows are not synthesized. An unknown toolset still answers
+// `has_category: false` exactly as upstream does for a toolset
+// with no category (`tools.py:407`).
+
+/// One `env_vars` entry of a provider row (upstream `_key`).
+struct CategoryEnvVar {
+    key: &'static str,
+    prompt: &'static str,
+    url: Option<&'static str>,
+}
+
+/// One static `TOOL_CATEGORIES` provider row (upstream `_row` plus
+/// its marker keys). `browser_provider: Some(..)` is a membership
+/// marker (upstream `_has_marker`); the other markers are truthiness
+/// tests, represented by `Option` presence of a non-empty value.
+#[derive(Clone)]
+struct CategoryProvider {
+    name: &'static str,
+    badge: &'static str,
+    tag: &'static str,
+    env_vars: &'static [CategoryEnvVar],
+    post_setup: Option<&'static str>,
+    requires_nous_auth: bool,
+    managed_nous_feature: Option<&'static str>,
+    tts_provider: Option<&'static str>,
+    stt_provider: Option<&'static str>,
+    web_backend: Option<&'static str>,
+    browser_provider: Option<Option<&'static str>>,
+    browser_engine: Option<&'static str>,
+    computer_use_backend: Option<&'static str>,
+    imagegen_backend: Option<&'static str>,
+    image_gen_plugin_name: Option<&'static str>,
+    video_gen_plugin_name: Option<&'static str>,
+}
+
+const fn prov(name: &'static str) -> CategoryProvider {
+    CategoryProvider {
+        name,
+        badge: "",
+        tag: "",
+        env_vars: &[],
+        post_setup: None,
+        requires_nous_auth: false,
+        managed_nous_feature: None,
+        tts_provider: None,
+        stt_provider: None,
+        web_backend: None,
+        browser_provider: None,
+        browser_engine: None,
+        computer_use_backend: None,
+        imagegen_backend: None,
+        image_gen_plugin_name: None,
+        video_gen_plugin_name: None,
+    }
+}
+
+const EV_VOICE_OPENAI: CategoryEnvVar = CategoryEnvVar {
+    key: "VOICE_TOOLS_OPENAI_KEY",
+    prompt: "OpenAI API key",
+    url: Some("https://platform.openai.com/api-keys"),
+};
+const EV_ELEVENLABS: CategoryEnvVar = CategoryEnvVar {
+    key: "ELEVENLABS_API_KEY",
+    prompt: "ElevenLabs API key",
+    url: Some("https://elevenlabs.io/app/settings/api-keys"),
+};
+const EV_DEEPINFRA: CategoryEnvVar = CategoryEnvVar {
+    key: "DEEPINFRA_API_KEY",
+    prompt: "DeepInfra API key",
+    url: Some("https://deepinfra.com/dash/api_keys"),
+};
+const EV_MISTRAL: CategoryEnvVar = CategoryEnvVar {
+    key: "MISTRAL_API_KEY",
+    prompt: "Mistral API key",
+    url: Some("https://console.mistral.ai/"),
+};
+const EV_GEMINI: CategoryEnvVar = CategoryEnvVar {
+    key: "GEMINI_API_KEY",
+    prompt: "Gemini API key",
+    url: Some("https://aistudio.google.com/app/apikey"),
+};
+const EV_GROQ: CategoryEnvVar = CategoryEnvVar {
+    key: "GROQ_API_KEY",
+    prompt: "Groq API key",
+    url: Some("https://console.groq.com/keys"),
+};
+const EV_XAI: CategoryEnvVar = CategoryEnvVar {
+    key: "XAI_API_KEY",
+    prompt: "xAI API key",
+    url: Some("https://console.x.ai/"),
+};
+const EV_FIRECRAWL_URL: CategoryEnvVar = CategoryEnvVar {
+    key: "FIRECRAWL_API_URL",
+    prompt: "Your Firecrawl instance URL (e.g., http://localhost:3002)",
+    url: None,
+};
+
+/// Static `TOOL_CATEGORIES` rows (`tools_config.py:161`), keyed by
+/// toolset name. Rows carrying plugin markers (the managed
+/// image/video rows) keep those markers so active/catalog
+/// resolution matches upstream; plugin-registry rows are not
+/// synthesized (see the section note above).
+fn category_providers(toolset: &str) -> Option<&'static [CategoryProvider]> {
+    // Built once: the table is process-static configuration, like
+    // upstream's module-level dict.
+    static TTS: std::sync::OnceLock<Vec<CategoryProvider>> = std::sync::OnceLock::new();
+    static STT: std::sync::OnceLock<Vec<CategoryProvider>> = std::sync::OnceLock::new();
+    static WEB: std::sync::OnceLock<Vec<CategoryProvider>> = std::sync::OnceLock::new();
+    static IMAGE_GEN: std::sync::OnceLock<Vec<CategoryProvider>> = std::sync::OnceLock::new();
+    static VIDEO_GEN: std::sync::OnceLock<Vec<CategoryProvider>> = std::sync::OnceLock::new();
+    static X_SEARCH: std::sync::OnceLock<Vec<CategoryProvider>> = std::sync::OnceLock::new();
+    static BROWSER: std::sync::OnceLock<Vec<CategoryProvider>> = std::sync::OnceLock::new();
+    static COMPUTER_USE: std::sync::OnceLock<Vec<CategoryProvider>> = std::sync::OnceLock::new();
+    let rows = match toolset {
+        "tts" => TTS.get_or_init(|| {
+            vec![
+                CategoryProvider {
+                    badge: "★ recommended · free",
+                    tag: "Good quality, no API key needed",
+                    tts_provider: Some("edge"),
+                    ..prov("Microsoft Edge TTS")
+                },
+                CategoryProvider {
+                    badge: "subscription",
+                    tag: "Managed OpenAI TTS billed to your subscription",
+                    tts_provider: Some("openai"),
+                    requires_nous_auth: true,
+                    managed_nous_feature: Some("tts"),
+                    ..prov("Nous Subscription")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "High quality voices",
+                    env_vars: &[EV_VOICE_OPENAI],
+                    tts_provider: Some("openai"),
+                    ..prov("OpenAI TTS")
+                },
+                CategoryProvider {
+                    tag: "Grok voices — uses xAI Grok OAuth or XAI_API_KEY",
+                    tts_provider: Some("xai"),
+                    post_setup: Some("xai_grok"),
+                    ..prov("xAI TTS")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "Most natural voices",
+                    env_vars: &[EV_ELEVENLABS],
+                    tts_provider: Some("elevenlabs"),
+                    ..prov("ElevenLabs")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "Multilingual, native Opus",
+                    env_vars: &[EV_MISTRAL],
+                    tts_provider: Some("mistral"),
+                    ..prov("Mistral (Voxtral TTS)")
+                },
+                CategoryProvider {
+                    badge: "preview",
+                    tag: "30 prebuilt voices, controllable via prompts",
+                    env_vars: &[EV_GEMINI],
+                    tts_provider: Some("gemini"),
+                    ..prov("Google Gemini TTS")
+                },
+                CategoryProvider {
+                    badge: "local · free",
+                    tag: "Lightweight local ONNX TTS (~25MB), no API key",
+                    tts_provider: Some("kittentts"),
+                    post_setup: Some("kittentts"),
+                    ..prov("KittenTTS")
+                },
+                CategoryProvider {
+                    badge: "local · free",
+                    tag: "Local neural TTS, 44 languages (voices ~20-90MB)",
+                    tts_provider: Some("piper"),
+                    post_setup: Some("piper"),
+                    ..prov("Piper")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "Chatterbox, Qwen3-TTS, … — live catalog from api.deepinfra.com",
+                    env_vars: &[EV_DEEPINFRA],
+                    tts_provider: Some("deepinfra"),
+                    ..prov("DeepInfra TTS")
+                },
+            ]
+        }),
+        "stt" => STT.get_or_init(|| {
+            vec![
+                CategoryProvider {
+                    badge: "★ recommended · free",
+                    tag: "faster-whisper on-device, no API key",
+                    stt_provider: Some("local"),
+                    post_setup: Some("faster_whisper"),
+                    ..prov("Local Whisper")
+                },
+                CategoryProvider {
+                    badge: "subscription",
+                    tag: "Managed OpenAI transcription billed to your subscription",
+                    stt_provider: Some("openai"),
+                    requires_nous_auth: true,
+                    managed_nous_feature: Some("stt"),
+                    ..prov("Nous Subscription")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "whisper-1, gpt-4o-transcribe, gpt-transcribe",
+                    env_vars: &[EV_VOICE_OPENAI],
+                    stt_provider: Some("openai"),
+                    ..prov("OpenAI")
+                },
+                CategoryProvider {
+                    badge: "free tier",
+                    tag: "whisper-large-v3-turbo, whisper-large-v3 — very fast",
+                    env_vars: &[EV_GROQ],
+                    stt_provider: Some("groq"),
+                    ..prov("Groq")
+                },
+                CategoryProvider {
+                    tag: "Grok Voice Transcribe — uses xAI Grok OAuth or XAI_API_KEY",
+                    stt_provider: Some("xai"),
+                    post_setup: Some("xai_grok"),
+                    ..prov("xAI")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "scribe_v2 — diarization + audio-event tagging",
+                    env_vars: &[EV_ELEVENLABS],
+                    stt_provider: Some("elevenlabs"),
+                    ..prov("ElevenLabs Scribe")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "voxtral-mini-latest — multilingual",
+                    env_vars: &[EV_MISTRAL],
+                    stt_provider: Some("mistral"),
+                    ..prov("Mistral Voxtral")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "Live STT catalog from api.deepinfra.com",
+                    env_vars: &[EV_DEEPINFRA],
+                    stt_provider: Some("deepinfra"),
+                    ..prov("DeepInfra")
+                },
+            ]
+        }),
+        "web" => WEB.get_or_init(|| {
+            vec![
+                CategoryProvider {
+                    badge: "subscription",
+                    tag: "Managed web search and extract billed to your subscription",
+                    web_backend: Some("firecrawl"),
+                    requires_nous_auth: true,
+                    managed_nous_feature: Some("web"),
+                    ..prov("Nous Subscription")
+                },
+                CategoryProvider {
+                    badge: "free · self-hosted",
+                    tag: "Run your own Firecrawl instance (Docker)",
+                    env_vars: &[EV_FIRECRAWL_URL],
+                    web_backend: Some("firecrawl"),
+                    ..prov("Firecrawl Self-Hosted")
+                },
+            ]
+        }),
+        "image_gen" => IMAGE_GEN.get_or_init(|| {
+            vec![
+                CategoryProvider {
+                    badge: "subscription",
+                    tag: "Managed image generation (FAL, Krea 3 and Krea 2, Nous Portal models) billed to your subscription",
+                    requires_nous_auth: true,
+                    managed_nous_feature: Some("image_gen"),
+                    imagegen_backend: Some("nous"),
+                    ..prov("Nous Subscription")
+                },
+                // The FAL backend this daemon actually dispatches
+                // (`hermes-media` implements `fal` first in
+                // `IMPLEMENTED_IMAGE_PROVIDERS`); row text from the
+                // upstream plugin setup schema
+                // (`plugins/image_gen/fal/__init__.py` `setup`).
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "Pick from flux-2-klein, flux-2-pro, gpt-image, nano-banana-2, nano-banana-pro, etc. — text-to-image & image editing",
+                    env_vars: &[CategoryEnvVar {
+                        key: "FAL_KEY",
+                        prompt: "FAL API key",
+                        url: Some("https://fal.ai/dashboard/keys"),
+                    }],
+                    image_gen_plugin_name: Some("fal"),
+                    ..prov("FAL.ai")
+                },
+            ]
+        }),
+        "video_gen" => VIDEO_GEN.get_or_init(|| {
+            vec![
+                CategoryProvider {
+                    badge: "subscription",
+                    tag: "Managed FAL video generation billed to your subscription",
+                    requires_nous_auth: true,
+                    managed_nous_feature: Some("video_gen"),
+                    video_gen_plugin_name: Some("fal"),
+                    ..prov("Nous Subscription")
+                },
+                // FAL video backend (`hermes-media` video families);
+                // row text from the upstream plugin setup schema
+                // (`plugins/video_gen/fal` `get_setup_schema`).
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "LTX 2.3/2.5, Pixverse, Seedance 2.0/2.5/Mini, Veo 3.1, MiniMax H3, FLUX 3, Kling 3.0/4K/O3, Wan 2.7/3.0, Happy Horse, Grok Imagine, Gemini Omni — text-to-video & image-to-video",
+                    env_vars: &[CategoryEnvVar {
+                        key: "FAL_KEY",
+                        prompt: "FAL.ai API key",
+                        url: Some("https://fal.ai/dashboard/keys"),
+                    }],
+                    video_gen_plugin_name: Some("fal"),
+                    ..prov("FAL")
+                },
+            ]
+        }),
+        "x_search" => X_SEARCH.get_or_init(|| {
+            vec![
+                CategoryProvider {
+                    badge: "subscription",
+                    tag: "Browser login at accounts.x.ai — no API key required",
+                    post_setup: Some("xai_grok"),
+                    ..prov("xAI Grok OAuth (SuperGrok / Premium+)")
+                },
+                CategoryProvider {
+                    badge: "paid",
+                    tag: "Direct xAI API billing via XAI_API_KEY",
+                    env_vars: &[EV_XAI],
+                    ..prov("xAI API key")
+                },
+            ]
+        }),
+        "browser" => BROWSER.get_or_init(|| {
+            vec![
+                CategoryProvider {
+                    badge: "★ recommended · free",
+                    tag: "Headless Chromium, no API key needed",
+                    browser_provider: Some(Some("local")),
+                    browser_engine: Some("auto"),
+                    post_setup: Some("chromium"),
+                    ..prov("Local Browser")
+                },
+                CategoryProvider {
+                    badge: "free · local · no Chromium",
+                    tag: "Zig headless browser spawned by Hermes, text-only (no screenshots)",
+                    browser_provider: Some(Some("local")),
+                    browser_engine: Some("lightpanda"),
+                    post_setup: Some("lightpanda"),
+                    ..prov("Lightpanda")
+                },
+                CategoryProvider {
+                    badge: "subscription",
+                    tag: "Managed Browser Use billed to your subscription",
+                    browser_provider: Some(Some("browser-use")),
+                    requires_nous_auth: true,
+                    managed_nous_feature: Some("browser"),
+                    post_setup: Some("browserbase"),
+                    ..prov("Nous Subscription (Browser Use cloud)")
+                },
+            ]
+        }),
+        "computer_use" => COMPUTER_USE.get_or_init(|| {
+            vec![CategoryProvider {
+                badge: "★ recommended · free · local",
+                tag: "Background computer-use via cua-driver — does NOT steal your cursor or focus. Works with any model.",
+                computer_use_backend: Some("cua"),
+                post_setup: Some("cua_driver"),
+                ..prov("cua-driver (background)")
+            }]
+        }),
+        _ => return None,
+    };
+    Some(rows.as_slice())
+}
+
+/// Whether the profile carries Nous portal auth locally. Upstream
+/// reads this from live portal entitlement features
+/// (`get_nous_subscription_features`); the Rust daemon runs no
+/// portal client, so the presence of the profile's own non-empty
+/// `auth.json` store is the local evidence used in its place.
+fn nous_auth_present(home: &Path) -> bool {
+    let path = home.join("auth.json");
+    std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0)
+}
+
+/// Upstream `_provider_env_ready` (`tools_config.py:429`): every
+/// declared env var set (profile `.env` or process env).
+fn provider_env_ready(home: &Path, provider: &CategoryProvider) -> bool {
+    provider
+        .env_vars
+        .iter()
+        .all(|e| !env_value(home, e.key).trim().is_empty())
+}
+
+/// Upstream `_visible_providers` static-row filter
+/// (`tools_config_providers.py:158`): a `requires_nous_auth` row
+/// without a managed feature hides until signed in; managed rows
+/// always show. The upstream pool-only-entitlement hide for the
+/// managed video row needs portal state this daemon does not read.
+fn visible_providers<'a>(
+    home: &Path,
+    providers: &'a [CategoryProvider],
+) -> Vec<&'a CategoryProvider> {
+    let signed_in = nous_auth_present(home);
+    providers
+        .iter()
+        .filter(|provider| {
+            !(provider.requires_nous_auth && provider.managed_nous_feature.is_none() && !signed_in)
+        })
+        .collect()
+}
+
+/// Upstream `NOUS_MANAGED_PROVIDER` (`tool_backend_helpers.py:204`).
+const NOUS_MANAGED_PROVIDER: &str = "nous";
+
+/// Upstream `_web_serving_backends` (`tools_config_providers.py:362`):
+/// each capability's own `web.<cap>_backend` override, else the
+/// shared `web.backend` (legacy `web.use_gateway` reads as `nous`).
+/// Returns (`search`, `extract`) raw names (possibly empty).
+fn web_serving_backends(config: &Map<String, Value>) -> (String, String) {
+    let name = |key: &str| {
+        cfg_get(config, "web", key)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let shared = if truthy(cfg_get(config, "web", "use_gateway")) {
+        NOUS_MANAGED_PROVIDER.to_owned()
+    } else {
+        name("backend")
+    };
+    let search = {
+        let own = name("search_backend");
+        if own.is_empty() { shared.clone() } else { own }
+    };
+    let extract = {
+        let own = name("extract_backend");
+        if own.is_empty() { shared } else { own }
+    };
+    (search, extract)
+}
+
+/// Upstream `_browser_provider_active` (`tools_config_providers.py:443`).
+fn browser_provider_active(provider: &CategoryProvider, config: &Map<String, Value>) -> bool {
+    let configured = cfg_get(config, "browser", "cloud_provider");
+    let wanted = provider.browser_provider.flatten();
+    let matches = match (wanted, configured) {
+        (Some(want), Some(Value::String(have))) => want == have.as_str(),
+        (Some(_), None) => false,
+        (None, None) => true,
+        (None, Some(_)) => false,
+        _ => false,
+    };
+    if !matches {
+        return false;
+    }
+    if let Some(engine) = provider.browser_engine {
+        let configured_engine = cfg_get(config, "browser", "engine")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase();
+        return configured_engine == engine;
+    }
+    true
+}
+
+/// Percent/'+' decoding for a query value (same rules as
+/// `dashboard_api::url_decode`, not exported there).
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// True when a config value is absent or one of `allowed` strings.
+fn cfg_str_in(value: Option<&Value>, allowed: &[&str]) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => allowed.contains(&s.as_str()),
+        Some(_) => false,
+    }
+}
+
+/// Upstream `_imagegen_backend_active` (`tools_config_providers.py:454`).
+fn imagegen_backend_active(provider: &CategoryProvider, config: &Map<String, Value>) -> bool {
+    provider.imagegen_backend == Some("fal")
+        && cfg_str_in(cfg_get(config, "image_gen", "provider"), &["", "fal"])
+        && !truthy(cfg_get(config, "image_gen", "use_gateway"))
+}
+
+/// Upstream `_web_backend_active` (`tools_config_providers.py:380`),
+/// over the static web rows (there are no registry rows here).
+fn web_backend_active(
+    toolset_rows: &[CategoryProvider],
+    home: &Path,
+    provider: &CategoryProvider,
+    config: &Map<String, Value>,
+) -> bool {
+    let Some(backend) = provider.web_backend else {
+        return false;
+    };
+    let (search, extract) = web_serving_backends(config);
+    if search != backend && extract != backend {
+        return false;
+    }
+    if provider.env_vars.is_empty() || provider_env_ready(home, provider) {
+        return true;
+    }
+    // Upstream's registry-row fallback (`tools_config_providers.py:395`)
+    // requires a `web_search_plugin_name` marker; no static row has
+    // one, so a keyed setup row whose var is unset is inactive.
+    let _ = toolset_rows;
+    false
+}
+
+/// Upstream `_managed_provider_active` (`tools_config_providers.py:412`)
+/// without the portal feature read: `managed_by_nous` is replaced by
+/// the local signed-in evidence ([`nous_auth_present`]), so a
+/// managed row reports active only from stored selection plus auth.
+fn managed_provider_active(
+    provider: &CategoryProvider,
+    config: &Map<String, Value>,
+    managed_feature: &str,
+    signed_in: bool,
+) -> bool {
+    if !signed_in {
+        return false;
+    }
+    match managed_feature {
+        "image_gen" | "video_gen" => {
+            if let Some(section) = config.get(managed_feature).and_then(Value::as_object) {
+                let configured = section.get("provider");
+                if !cfg_str_in(configured, &["", "fal", NOUS_MANAGED_PROVIDER]) {
+                    return false;
+                }
+                let is_nous = configured == Some(&json!(NOUS_MANAGED_PROVIDER));
+                if !is_nous && let Some(use_gateway) = section.get("use_gateway") {
+                    return truthy(Some(use_gateway));
+                }
+            }
+            true
+        }
+        "web" if provider.web_backend.is_some() => {
+            let (search, extract) = web_serving_backends(config);
+            search == NOUS_MANAGED_PROVIDER || extract == NOUS_MANAGED_PROVIDER
+        }
+        _ => {
+            // `_MANAGED_SELECTION_KEYS` (`tools_config_providers.py:401`).
+            for (marker, section, key) in [
+                ("tts_provider", "tts", "provider"),
+                ("stt_provider", "stt", "provider"),
+                ("browser_provider", "browser", "cloud_provider"),
+            ] {
+                let present = match marker {
+                    "browser_provider" => provider.browser_provider.is_some(),
+                    "tts_provider" => provider.tts_provider.is_some(),
+                    _ => provider.stt_provider.is_some(),
+                };
+                if present {
+                    let wanted: Option<&str> = match marker {
+                        "tts_provider" => provider.tts_provider,
+                        "stt_provider" => provider.stt_provider,
+                        _ => provider.browser_provider.flatten(),
+                    };
+                    let current = cfg_get(config, section, key).and_then(Value::as_str);
+                    return current == wanted || current == Some(NOUS_MANAGED_PROVIDER);
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Upstream `_is_provider_active` (`tools_config_providers.py:474`)
+/// over the static rows.
+fn is_provider_active(
+    toolset_rows: &[CategoryProvider],
+    home: &Path,
+    provider: &CategoryProvider,
+    config: &Map<String, Value>,
+) -> bool {
+    let managed = provider.managed_nous_feature;
+    for section in ["image_gen", "video_gen"] {
+        let plugin_name = if section == "image_gen" {
+            provider.image_gen_plugin_name
+        } else {
+            provider.video_gen_plugin_name
+        };
+        if let Some(plugin_name) = plugin_name
+            && managed.is_none()
+        {
+            let section_map = config.get(section).and_then(Value::as_object);
+            let selected = section_map
+                .and_then(|section_map| section_map.get("provider"))
+                .and_then(Value::as_str);
+            if selected != Some(plugin_name) {
+                return false;
+            }
+            return section == "video_gen"
+                || !section_map.is_some_and(|section_map| truthy(section_map.get("use_gateway")));
+        }
+    }
+    if let Some(feature) = managed {
+        return managed_provider_active(provider, config, feature, nous_auth_present(home));
+    }
+    // `_ACTIVE_CHECKS` in upstream order; first marker present decides.
+    if let Some(want) = provider.tts_provider {
+        return cfg_get(config, "tts", "provider").and_then(Value::as_str) == Some(want);
+    }
+    if let Some(want) = provider.stt_provider {
+        let current = cfg_get(config, "stt", "provider")
+            .and_then(Value::as_str)
+            .unwrap_or("local");
+        return current == want;
+    }
+    if provider.browser_provider.is_some() {
+        return browser_provider_active(provider, config);
+    }
+    if provider.web_backend.is_some() {
+        return web_backend_active(toolset_rows, home, provider, config);
+    }
+    if let Some(want) = provider.computer_use_backend {
+        return cfg_get(config, "computer_use", "backend").and_then(Value::as_str) == Some(want);
+    }
+    if provider.imagegen_backend.is_some() {
+        return imagegen_backend_active(provider, config);
+    }
+    false
+}
+
+/// Upstream `provider_readiness_status` (`tools_config_providers.py:175`)
+/// subset: env-key rows by presence, Nous rows by local auth
+/// evidence, the `cua_driver` post-setup by binary probe, other
+/// post-setup rows by the upstream no-predicate fallback (ready
+/// when the row is the active selection), keyless web rows ready
+/// (no registry row exists here to be unavailable).
+fn provider_readiness_status(
+    home: &Path,
+    provider: &CategoryProvider,
+    is_active: bool,
+) -> &'static str {
+    if !provider.env_vars.is_empty() {
+        return if provider_env_ready(home, provider) {
+            "ready"
+        } else {
+            "needs_keys"
+        };
+    }
+    if (provider.requires_nous_auth || provider.managed_nous_feature.is_some())
+        && !nous_auth_present(home)
+    {
+        return "needs_auth";
+    }
+    if let Some(post_setup) = provider.post_setup {
+        if post_setup == "cua_driver" {
+            return if cua_driver_binary().is_some() {
+                "ready"
+            } else {
+                "needs_setup"
+            };
+        }
+        return if is_active { "ready" } else { "needs_setup" };
+    }
+    "ready"
+}
+
+/// Upstream `web_provider_capabilities` (`tools_config_providers.py:108`)
+/// fallback: the Rust static web rows name the `firecrawl` backend,
+/// which this daemon serves for both search and extract; an unknown
+/// backend gets upstream's both-capabilities answer as well.
+fn web_provider_capabilities(_backend: &str) -> [&'static str; 2] {
+    ["search", "extract"]
+}
+
+/// `GET /api/tools/toolsets/{name}/config` — upstream
+/// `get_toolset_config` (`web_routers/tools.py:348`): the provider
+/// matrix for the toolset's category with per-row env-key status,
+/// active selection from the profile config, and readiness. A
+/// toolset with no category answers `has_category: false` with an
+/// empty matrix (upstream's own shape).
+pub async fn get_toolset_config(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(name): AxPath<String>,
+) -> Response {
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
     if !known_toolset(&name) {
         return bad(format!("Unknown toolset: {name}"));
     }
-    // Python builds a provider matrix from TOOL_CATEGORIES; no Rust
-    // equivalent catalog exists yet, so report the honest empty matrix
-    // (Python's own shape when a toolset has no category).
-    Json(json!({
+    let config = match read_config(&home) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(rows) = category_providers(&name) else {
+        return Json(json!({
+            "name": name,
+            "has_category": false,
+            "providers": [],
+            "active_provider": Value::Null,
+        }))
+        .into_response();
+    };
+    let mut providers: Vec<Value> = Vec::new();
+    let mut active_provider: Option<&'static str> = None;
+    for provider in visible_providers(&home, rows) {
+        let is_active = is_provider_active(rows, &home, provider, &config);
+        if is_active && active_provider.is_none() {
+            active_provider = Some(provider.name);
+        }
+        let env_vars: Vec<Value> = provider
+            .env_vars
+            .iter()
+            .map(|e| {
+                json!({
+                    "key": e.key,
+                    "prompt": e.prompt,
+                    "url": e.url,
+                    "default": Value::Null,
+                    "is_set": !env_value(&home, e.key).trim().is_empty(),
+                })
+            })
+            .collect();
+        let mut row = json!({
+            "name": provider.name,
+            "badge": provider.badge,
+            "tag": provider.tag,
+            "env_vars": env_vars,
+            "post_setup": provider.post_setup,
+            "requires_nous_auth": provider.requires_nous_auth,
+            "managed_nous_feature": provider.managed_nous_feature,
+            "is_active": is_active,
+            "status": provider_readiness_status(&home, provider, is_active),
+        });
+        if name == "web"
+            && let Some(backend) = provider.web_backend
+        {
+            row["web_backend"] = json!(backend);
+            row["capabilities"] = json!(web_provider_capabilities(backend).as_slice());
+        }
+        if name == "tts"
+            && let Some(tts_provider) = provider.tts_provider
+        {
+            row["tts_provider"] = json!(tts_provider);
+        }
+        providers.push(row);
+    }
+    let mut payload = json!({
         "name": name,
-        "has_category": false,
-        "providers": [],
-        "active_provider": Value::Null,
-    }))
-    .into_response()
+        "has_category": true,
+        "providers": providers,
+        "active_provider": active_provider,
+    });
+    if name == "web" {
+        // Upstream resolves these through the web dispatchers
+        // (`tools.py:409`); the config serving names are the same
+        // inputs those dispatchers read. A `nous` serving name is
+        // the managed route; the managed-firecrawl nuance needs
+        // portal state this daemon does not read.
+        let (search_backend, extract_backend) = web_serving_backends(&config);
+        payload["active_search_backend"] = if search_backend.is_empty() {
+            Value::Null
+        } else {
+            json!(search_backend)
+        };
+        payload["active_extract_backend"] = if extract_backend.is_empty() {
+            Value::Null
+        } else {
+            json!(extract_backend)
+        };
+        payload["search_via_nous"] = json!(search_backend == NOUS_MANAGED_PROVIDER);
+        payload["extract_via_nous"] = json!(extract_backend == NOUS_MANAGED_PROVIDER);
+    }
+    Json(payload).into_response()
 }
 
 fn no_models(name: &str) -> Value {
     json!({ "name": name, "has_models": false, "models": [], "current": Value::Null, "default": Value::Null })
 }
 
-pub async fn get_toolset_models(AxPath(name): AxPath<String>) -> Response {
-    // Without plugin image/video backends there is no model catalog to
-    // list; Python answers this exact shape in that case.
-    Json(no_models(&name)).into_response()
+/// FAL image model ids from the Rust media catalog
+/// (`crates/hermes-media/src/image_gen.rs`, `fal_image_catalog`
+/// arms; edit endpoints excluded). The daemon has no direct
+/// `hermes-media` dependency, so the ids are ported here as
+/// configuration knowledge, like `TOOLSET_DEFS`.
+const FAL_IMAGE_CATALOG_IDS: &[&str] = &[
+    "fal-ai/flux-2/klein/9b",
+    "fal-ai/flux-2-pro",
+    "fal-ai/gpt-image-1.5",
+    "fal-ai/gpt-image-2",
+    "fal-ai/ideogram/v3",
+    "fal-ai/nano-banana-pro",
+    "fal-ai/z-image/turbo",
+];
+/// Upstream `FAL_DEFAULT_IMAGE_MODEL` (`hermes-media` mirror).
+const FAL_DEFAULT_IMAGE_MODEL: &str = "fal-ai/flux-2/klein/9b";
+
+/// FAL video family ids (`crates/hermes-media/src/video_gen.rs`,
+/// `FAL_VIDEO_FAMILY_IDS` in upstream catalog order).
+const FAL_VIDEO_CATALOG_IDS: &[&str] = &[
+    "ltx-2.3",
+    "ltx-2.5",
+    "pixverse-v6",
+    "seedance-2.0-mini",
+    "veo3.1",
+    "seedance-2.0",
+    "seedance-2.5",
+    "minimax-h3",
+    "minimax-h3-max",
+    "minimax-h3-max-turbo",
+    "flux-3",
+    "grok-imagine-1.5",
+    "gemini-omni-flash",
+    "kling-v3",
+    "kling-v3-pro",
+    "kling-v3-4k",
+    "kling-o3",
+    "wan-3.0",
+    "wan-3.0-prime",
+    "wan-2.7",
+    "happy-horse",
+];
+/// Upstream `FAL_DEFAULT_VIDEO_MODEL` (`hermes-media` mirror).
+const FAL_DEFAULT_VIDEO_MODEL: &str = "pixverse-v6";
+
+/// `GET /api/tools/toolsets/{name}/models` — upstream
+/// `get_toolset_models` (`web_routers/tools.py:434`): a model
+/// catalog exists only for `image_gen` / `video_gen`
+/// (`_MODEL_CATALOG_TOOLSETS`); any other toolset answers the exact
+/// upstream no-models shape. The catalog resolves through the
+/// active (or `?provider=`-named) provider row like upstream
+/// `_find_toolset_provider_row` + `_resolve_toolset_model_plugin`:
+/// the FAL backend serves the media catalog above; the managed
+/// `nous` image row has no Rust catalog port (its upstream union
+/// catalog needs portal entitlement reads), so it honestly answers
+/// the no-models shape rather than a partial catalog.
+pub async fn get_toolset_models(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(name): AxPath<String>,
+) -> Response {
+    let Some(section) = model_catalog_section(&name) else {
+        return Json(no_models(&name)).into_response();
+    };
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let config = match read_config(&home) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let provider_param = uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("provider="))
+        .map(percent_decode);
+    let Some(rows) = category_providers(&name) else {
+        return Json(no_models(&name)).into_response();
+    };
+    let visible = visible_providers(&home, rows);
+    let row = match &provider_param {
+        Some(wanted) => visible
+            .iter()
+            .find(|provider| provider.name == wanted.as_str())
+            .copied(),
+        None => visible
+            .iter()
+            .find(|provider| is_provider_active(rows, &home, provider, &config))
+            .copied(),
+    };
+    let Some(row) = row else {
+        return Json(no_models(&name)).into_response();
+    };
+    // `_resolve_toolset_model_plugin` (`tools.py:163`).
+    let plugin = if name == "image_gen" {
+        row.image_gen_plugin_name.or(row.imagegen_backend)
+    } else {
+        row.video_gen_plugin_name
+    };
+    let Some(plugin) = plugin else {
+        return Json(no_models(&name)).into_response();
+    };
+    let (catalog_ids, default_model): (&[&str], &str) = match (name.as_str(), plugin) {
+        ("image_gen", "fal") => (FAL_IMAGE_CATALOG_IDS, FAL_DEFAULT_IMAGE_MODEL),
+        ("video_gen", "fal") => (FAL_VIDEO_CATALOG_IDS, FAL_DEFAULT_VIDEO_MODEL),
+        _ => return Json(no_models(&name)).into_response(),
+    };
+    let mut current: Option<String> = None;
+    if let Some(section_cfg) = config.get(section).and_then(Value::as_object)
+        && let Some(raw) = section_cfg.get("model").and_then(Value::as_str)
+        && !raw.trim().is_empty()
+    {
+        current = Some(raw.trim().to_owned());
+    }
+    if current
+        .as_deref()
+        .is_none_or(|model| !catalog_ids.contains(&model))
+    {
+        current = catalog_ids
+            .contains(&default_model)
+            .then(|| default_model.to_owned());
+    }
+    let models: Vec<Value> = catalog_ids
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "display": id,
+                "speed": "",
+                "strengths": "",
+                "price": "",
+            })
+        })
+        .collect();
+    Json(json!({
+        "name": name,
+        "has_models": !models.is_empty(),
+        "provider": row.name,
+        "plugin": plugin,
+        "models": models,
+        "current": current,
+        "default": default_model,
+    }))
+    .into_response()
 }
 
 pub async fn select_toolset_model(
@@ -1581,16 +2526,207 @@ pub async fn select_terminal_backend(
     Json(json!({ "ok": true, "backend": backend })).into_response()
 }
 
-pub async fn get_computer_use_status() -> Response {
-    // Python `tools.computer_use.permissions.computer_use_status`: this
-    // daemon never probes for a cua-driver binary, so installed/ready
-    // stay unknown (null) rather than fabricated.
-    let os = std::env::consts::OS;
-    let platform = if os == "windows" { "win32" } else { os };
-    Json(json!({
+/// Upstream `resolve_cua_driver_cmd` (`cua_backend_driver.py:75`)
+/// without the PM registry read (this daemon has no `hermes-pm`
+/// dependency): an explicit `HERMES_CUA_DRIVER_CMD` override
+/// (expanded, `which`-resolved), else a `PATH` probe for the
+/// default `cua-driver` name (`_CUA_DRIVER_DEFAULT_CMD`, `:21`).
+fn cua_driver_binary() -> Option<PathBuf> {
+    fn on_path_executable(program: &str) -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        std::env::split_paths(&path_var).find_map(|dir| {
+            let candidate = dir.join(program);
+            let meta = std::fs::metadata(&candidate).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+            }
+            Some(candidate)
+        })
+    }
+    let configured = std::env::var("HERMES_CUA_DRIVER_CMD").unwrap_or_default();
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let expanded = if let Some(rest) = configured.strip_prefix("~/") {
+            match std::env::var_os("HOME") {
+                Some(home) => PathBuf::from(home).join(rest),
+                None => PathBuf::from(configured),
+            }
+        } else {
+            PathBuf::from(configured)
+        };
+        if expanded.components().count() > 1 {
+            // Path-bearing override: upstream returns it verbatim
+            // when it resolves (`shutil.which` hit).
+            if on_path_executable(&expanded.to_string_lossy()).is_some() || expanded.is_file() {
+                return Some(expanded);
+            }
+            return None;
+        }
+        return on_path_executable(configured);
+    }
+    on_path_executable("cua-driver")
+}
+
+/// Child env for driver probes: provider secrets stripped, as
+/// upstream `sanitized_cua_driver_env` (`cua_backend.py:183`)
+/// ensures a third-party binary never inherits API keys. The Rust
+/// strip is name-based (key names ending in or containing
+/// `_API_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PASSWD`, or
+/// `_CREDENTIAL`), a subset of upstream's blocklist machinery.
+fn sanitized_child_env() -> Vec<(String, String)> {
+    const SECRET_PARTS: &[&str] = &[
+        "_API_KEY",
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_CREDENTIAL",
+    ];
+    std::env::vars()
+        .filter(|(key, _)| {
+            let upper = key.to_ascii_uppercase();
+            !SECRET_PARTS.iter().any(|part| upper.contains(part))
+        })
+        .collect()
+}
+
+/// Run a short probe verb with a hard deadline (upstream `_run`
+/// with `timeout=`): stdout on success, `None` on spawn failure,
+/// timeout (child killed), or non-zero exit where the caller
+/// requires it via [`run_probe_output`].
+fn run_probe_output(binary: &Path, args: &[&str], timeout: std::time::Duration) -> Option<String> {
+    let mut child = std::process::Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env_clear()
+        .envs(sanitized_child_env())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout_pipe, &mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                return reader.join().ok().filter(|out| !out.trim().is_empty());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Upstream `_doctor` (`permissions.py:60`): `cua-driver doctor
+/// --json` → `{ok, checks:[{label,status,message}]}`.
+fn cua_doctor(binary: &Path) -> Option<(bool, Vec<Value>)> {
+    let out = run_probe_output(
+        binary,
+        &["doctor", "--json"],
+        std::time::Duration::from_secs(12),
+    )?;
+    let data: Value = serde_json::from_str(out.trim()).ok()?;
+    if !data.is_object() {
+        return None;
+    }
+    let checks = data
+        .get("probes")
+        .and_then(Value::as_array)
+        .map(|probes| {
+            probes
+                .iter()
+                .filter(|probe| probe.is_object())
+                .map(|probe| {
+                    let text = |key: &str| {
+                        probe
+                            .get(key)
+                            .map(|value| match value {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_default()
+                    };
+                    json!({
+                        "label": text("label"),
+                        "status": text("status"),
+                        "message": text("message"),
+                    })
+                })
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    Some((
+        data.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        checks,
+    ))
+}
+
+/// Upstream `configured_backend_name` (`plugins/computer_use/__init__.py:90`):
+/// `computer_use.backend` from the profile config, `cua` when unset.
+fn configured_computer_use_backend(config: &Map<String, Value>) -> String {
+    cfg_get(config, "computer_use", "backend")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("cua")
+        .to_owned()
+}
+
+/// `GET /api/tools/computer-use/status` — upstream
+/// `computer_use_status` (`tools/computer_use/permissions.py:85`)
+/// for the requested profile: binary resolution, `--version`,
+/// `doctor --json` health (readiness off macOS), and macOS TCC
+/// booleans from `permissions status --json`. A non-default
+/// `computer_use.backend` has no provider this daemon can load, so
+/// it answers the upstream lookup-failure error shape.
+pub async fn get_computer_use_status(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let config = match read_config(&home) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+    .to_owned();
+    let supported = matches!(platform.as_str(), "darwin" | "win32" | "linux");
+    let backend_name = configured_computer_use_backend(&config);
+    let binary = if backend_name == "cua" {
+        cua_driver_binary()
+    } else {
+        None
+    };
+    let mut out = json!({
         "platform": platform,
-        "platform_supported": matches!(platform, "darwin" | "win32" | "linux"),
-        "installed": false,
+        "platform_supported": supported,
+        "installed": binary.is_some(),
         "version": Value::Null,
         "ready": Value::Null,
         "can_grant": platform == "darwin",
@@ -1600,8 +2736,92 @@ pub async fn get_computer_use_status() -> Response {
         "accessibility": Value::Null,
         "screen_recording": Value::Null,
         "screen_recording_capturable": Value::Null,
-    }))
-    .into_response()
+    });
+    if backend_name != "cua" {
+        // Another driver selected: cua-driver probes do not apply
+        // (`permissions.py:96`). No plugin provider is loadable by
+        // this daemon, mirroring upstream's LookupError text
+        // (`get_active_provider`): available = plugin dirs under
+        // the profile's own `plugins/` holding a `plugin.yaml`.
+        out["platform_supported"] = json!(true);
+        out["can_grant"] = json!(false);
+        let mut available: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(home.join("plugins")) {
+            for entry in entries.flatten() {
+                if entry.path().join("plugin.yaml").is_file()
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    available.push(name.to_owned());
+                }
+            }
+        }
+        available.sort();
+        let state_text = if home.join("plugins").join(&backend_name).is_dir() {
+            "could not be loaded (see the log)"
+        } else {
+            "is not installed"
+        };
+        out["error"] = json!(format!(
+            "computer_use.backend is '{backend_name}', but that computer-use provider \
+             {state_text} (available: {}). Install it under ~/.hermes/plugins/{backend_name}/ \
+             or pick a backend with `hermes tools`.",
+            available.join(", ")
+        ));
+        return Json(out).into_response();
+    }
+    let Some(binary) = binary else {
+        return Json(out).into_response();
+    };
+    if let Some(version) =
+        run_probe_output(&binary, &["--version"], std::time::Duration::from_secs(5))
+    {
+        let trimmed = version.trim();
+        if !trimmed.is_empty() {
+            out["version"] = json!(trimmed);
+        }
+    }
+    let doctor = cua_doctor(&binary);
+    if let Some((_ok, checks)) = &doctor {
+        out["checks"] = json!(checks);
+    }
+    if platform == "darwin" {
+        // `_mac_permissions` (`permissions.py:71`).
+        match run_probe_output(
+            &binary,
+            &["permissions", "status", "--json"],
+            std::time::Duration::from_secs(10),
+        ) {
+            Some(raw) => match serde_json::from_str::<Value>(raw.trim()) {
+                Ok(data) if data.is_object() => {
+                    for key in [
+                        "accessibility",
+                        "screen_recording",
+                        "screen_recording_capturable",
+                    ] {
+                        if let Some(value) = data.get(key).and_then(Value::as_bool) {
+                            out[key] = json!(value);
+                        }
+                    }
+                    if data.get("source").is_some_and(Value::is_object) {
+                        out["source"] = data["source"].clone();
+                    }
+                    out["ready"] = json!(
+                        out["accessibility"].as_bool() == Some(true)
+                            && out["screen_recording"].as_bool() == Some(true)
+                    );
+                }
+                _ => {
+                    out["error"] = json!("cua-driver permissions status failed: malformed JSON");
+                }
+            },
+            None => {
+                out["error"] = json!("cua-driver permissions status failed: no output");
+            }
+        }
+    } else if let Some((ok, _checks)) = doctor {
+        out["ready"] = json!(ok);
+    }
+    Json(out).into_response()
 }
 
 pub async fn grant_computer_use_permissions() -> Response {
@@ -6115,7 +7335,11 @@ mod tests {
         assert_eq!(bad_backend.status(), StatusCode::BAD_REQUEST);
 
         // Computer-use status carries the Python payload keys.
-        let cu = body_json(get_computer_use_status().await).await;
+        let cu = body_json(
+            get_computer_use_status(State(state.clone()), uri("/api/tools/computer-use/status"))
+                .await,
+        )
+        .await;
         assert!(cu["platform"].is_string());
         assert!(cu.get("ready").is_some());
         assert!(cu.get("can_grant").is_some());
@@ -6183,6 +7407,185 @@ mod tests {
         .await;
         assert_eq!(disabled["ok"], true, "disable cleanup: {disabled}");
         assert_eq!(disabled["enabled"], false);
+    }
+
+    /// Toolset config computes the upstream provider matrix: TTS
+    /// rows with env-key status from the profile `.env`, the active
+    /// provider from `tts.provider`, and readiness per row.
+    #[tokio::test]
+    async fn toolset_config_tts_matrix_computed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "tts:\n  provider: elevenlabs\n",
+        )
+        .expect("config");
+        std::fs::write(dir.path().join(".env"), "ELEVENLABS_API_KEY=dummy\n").expect("env");
+        let body = body_json(
+            get_toolset_config(
+                State(state.clone()),
+                uri("/api/tools/toolsets/tts/config"),
+                AxPath("tts".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["has_category"], true, "{body}");
+        assert_eq!(body["active_provider"], "ElevenLabs", "{body}");
+        let providers = body["providers"].as_array().expect("providers");
+        let edge = providers
+            .iter()
+            .find(|p| p["name"] == "Microsoft Edge TTS")
+            .expect("edge row");
+        assert_eq!(edge["tts_provider"], "edge");
+        assert_eq!(edge["status"], "ready", "{edge}");
+        let eleven = providers
+            .iter()
+            .find(|p| p["name"] == "ElevenLabs")
+            .expect("elevenlabs row");
+        assert_eq!(eleven["is_active"], true, "{eleven}");
+        assert_eq!(eleven["status"], "ready", "{eleven}");
+        assert_eq!(eleven["env_vars"][0]["key"], "ELEVENLABS_API_KEY");
+        assert_eq!(eleven["env_vars"][0]["is_set"], true, "{eleven}");
+        // No-category toolset keeps upstream's honest empty matrix.
+        let file_body = body_json(
+            get_toolset_config(
+                State(state.clone()),
+                uri("/api/tools/toolsets/file/config"),
+                AxPath("file".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(file_body["has_category"], false, "{file_body}");
+        assert_eq!(file_body["providers"].as_array().expect("array").len(), 0);
+        // Unknown toolset is the upstream 400.
+        let unknown = get_toolset_config(
+            State(state.clone()),
+            uri("/api/tools/toolsets/nope/config"),
+            AxPath("nope".to_owned()),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Toolset models resolve through the FAL backend catalog;
+    /// non-catalog toolsets keep upstream's exact no-models shape.
+    #[tokio::test]
+    async fn toolset_models_image_gen_fal_catalog() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "image_gen:\n  provider: fal\n  model: fal-ai/flux-2-pro\n",
+        )
+        .expect("config");
+        let body = body_json(
+            get_toolset_models(
+                State(state.clone()),
+                uri("/api/tools/toolsets/image_gen/models"),
+                AxPath("image_gen".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["has_models"], true, "{body}");
+        assert_eq!(body["plugin"], "fal", "{body}");
+        assert_eq!(body["current"], "fal-ai/flux-2-pro", "{body}");
+        assert_eq!(body["default"], "fal-ai/flux-2/klein/9b", "{body}");
+        let models = body["models"].as_array().expect("models");
+        assert!(models.len() >= 7, "fal catalog rows: {body}");
+        assert!(models.iter().any(|m| m["id"] == "fal-ai/flux-2-pro"));
+        // Non-catalog toolset: upstream exact shape.
+        let none = body_json(
+            get_toolset_models(
+                State(state.clone()),
+                uri("/api/tools/toolsets/tts/models"),
+                AxPath("tts".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(none["has_models"], false, "{none}");
+        assert_eq!(none["models"].as_array().expect("models").len(), 0);
+        assert!(none["current"].is_null(), "{none}");
+    }
+
+    /// Computer-use status flips on a real binary probe: a fake
+    /// `cua-driver` on PATH answers `--version`/`doctor --json`.
+    /// PATH mutation is serialized and restored (process-global).
+    #[cfg(unix)]
+    #[tokio::test]
+    // The handler under test never awaits internally (all probes are
+    // synchronous), so holding the std Mutex across the call is the
+    // serialization mechanism itself, not a deadlock risk.
+    #[allow(clippy::await_holding_lock)]
+    async fn computer_use_status_probes_path_binary() {
+        use std::os::unix::fs::PermissionsExt as _;
+        static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PATH_LOCK.lock().expect("path lock");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let script = bin.join("cua-driver");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo \"cua-driver 0.20.0\"; exit 0; fi\n\
+             if [ \"$1\" = \"doctor\" ]; then echo '{\"ok\":true,\"probes\":[{\"label\":\"driver\",\"status\":\"ok\",\"message\":\"fine\"}]}'; exit 0; fi\n\
+             exit 1\n",
+        )
+        .expect("script");
+        let mut mode = std::fs::metadata(&script).expect("meta").permissions();
+        mode.set_mode(0o755);
+        std::fs::set_permissions(&script, mode).expect("chmod");
+        let state = test_state(dir.path());
+        let old_path = std::env::var_os("PATH");
+        let old_override = std::env::var_os("HERMES_CUA_DRIVER_CMD");
+        let mut entries: Vec<PathBuf> = vec![bin.clone()];
+        if let Some(value) = &old_path {
+            entries.extend(std::env::split_paths(value));
+        }
+        // SAFETY: PATH_LOCK serializes this test's env mutation and
+        // the originals are restored below before the guard drops.
+        unsafe {
+            std::env::set_var("PATH", std::env::join_paths(entries).expect("join paths"));
+            std::env::remove_var("HERMES_CUA_DRIVER_CMD");
+        }
+        let found = body_json(
+            get_computer_use_status(State(state.clone()), uri("/api/tools/computer-use/status"))
+                .await,
+        )
+        .await;
+        // A bogus override resolves to nothing: installed flips back.
+        // SAFETY: see the PATH_LOCK note at the first mutation.
+        unsafe {
+            std::env::set_var("HERMES_CUA_DRIVER_CMD", "/nonexistent/cua-driver");
+        }
+        let missing = body_json(
+            get_computer_use_status(State(state.clone()), uri("/api/tools/computer-use/status"))
+                .await,
+        )
+        .await;
+        // SAFETY: see the PATH_LOCK note at the first mutation.
+        unsafe {
+            match old_path {
+                Some(value) => std::env::set_var("PATH", value),
+                None => std::env::remove_var("PATH"),
+            }
+            match old_override {
+                Some(value) => std::env::set_var("HERMES_CUA_DRIVER_CMD", value),
+                None => std::env::remove_var("HERMES_CUA_DRIVER_CMD"),
+            }
+        }
+        assert_eq!(found["installed"], true, "{found}");
+        assert_eq!(found["version"], "cua-driver 0.20.0", "{found}");
+        assert_eq!(found["checks"][0]["label"], "driver", "{found}");
+        if std::env::consts::OS != "macos" {
+            assert_eq!(found["ready"], true, "{found}");
+        }
+        assert_eq!(missing["installed"], false, "{missing}");
     }
 
     fn write_plugin_fixture(home: &Path) -> PathBuf {

@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::profile::{ApiMode, AuthType, FixedTemperature, ProviderProfile};
+use crate::profile::{ApiMode, AuthType, FixedTemperature, PkceProfileConfig, ProviderProfile};
 use crate::prompt_cache::PromptCacheTtl;
 
 /// The 46 bundled provider profiles, in name order.
@@ -167,6 +167,36 @@ pub fn bundled_profiles() -> Vec<ProviderProfile> {
                 "ANTHROPIC_TOKEN".to_owned(),
                 "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
             ];
+            // Hermes-native PKCE login (Python
+            // `agent/anthropic_credentials.py:36-45,951`): public
+            // client, fixed console redirect with `code=true`
+            // (manual `code#state` paste — Anthropic registers no
+            // loopback redirect for this client), JSON token
+            // exchange to platform.claude.com with the console
+            // endpoint as fallback. `auth_type` stays `api_key`
+            // exactly as upstream; the PKCE config is additive.
+            p.pkce = Some(PkceProfileConfig {
+                client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e".to_owned(),
+                auth_url: "https://claude.ai/oauth/authorize".to_owned(),
+                token_url: "https://platform.claude.com/v1/oauth/token".to_owned(),
+                scopes: vec![
+                    "org:create_api_key".to_owned(),
+                    "user:profile".to_owned(),
+                    "user:inference".to_owned(),
+                ],
+                // Authorize host is claude.ai but the token host is
+                // platform.claude.com (not a subdomain of claude.ai),
+                // so the token allowlist names claude.com explicitly.
+                allowed_hosts: vec!["claude.com".to_owned()],
+                manual_redirect_uri: Some(
+                    "https://console.anthropic.com/oauth/code/callback".to_owned(),
+                ),
+                authorize_extra_params: BTreeMap::from([("code".to_owned(), "true".to_owned())]),
+                fallback_token_urls: vec![
+                    "https://console.anthropic.com/v1/oauth/token".to_owned(),
+                ],
+                ..PkceProfileConfig::default()
+            });
             p
         },
         {
@@ -775,11 +805,10 @@ pub fn bundled_profiles() -> Vec<ProviderProfile> {
 /// ([`ProviderProfile::pkce_config`] is `Some`), in input order.
 ///
 /// Registration surface only — this registers no provider by
-/// itself. Zero in-tree Python providers register
-/// `start_pkce_login`, so no bundled profile carries PKCE config
-/// today and this returns an empty vec for
-/// [`bundled_profiles`]; catalog emission for integrator-registered
-/// PKCE profiles is a later daemon cluster.
+/// itself. Zero in-tree Python *plugin* providers register
+/// `start_pkce_login`; the one bundled carrier is Anthropic,
+/// whose Hermes-native manual-paste PKCE config mirrors Python
+/// `agent/anthropic_credentials.py` (not a plugin hook).
 pub fn pkce_capable_profiles(profiles: &[ProviderProfile]) -> Vec<&ProviderProfile> {
     profiles
         .iter()
@@ -793,14 +822,41 @@ mod tests {
     use crate::profile::PkceProfileConfig;
 
     #[test]
-    fn no_bundled_profile_registers_pkce() {
+    fn anthropic_is_the_only_bundled_pkce_profile() {
         let profiles = bundled_profiles();
         assert_eq!(profiles.len(), 46);
-        assert!(
-            profiles.iter().all(|p| p.pkce_config().is_none()),
-            "zero in-tree Python providers register start_pkce_login"
+        // No in-tree Python *plugin* provider registers
+        // start_pkce_login; Anthropic's Hermes-native PKCE config
+        // (anthropic_credentials.py constants) is the only
+        // bundled carrier.
+        let capable = pkce_capable_profiles(&profiles);
+        assert_eq!(capable.len(), 1);
+        assert_eq!(capable[0].name, "anthropic");
+        let cfg = capable[0].pkce_config().expect("anthropic pkce");
+        assert_eq!(cfg.client_id, "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
+        assert_eq!(cfg.auth_url, "https://claude.ai/oauth/authorize");
+        assert_eq!(
+            cfg.all_token_urls(),
+            [
+                "https://platform.claude.com/v1/oauth/token",
+                "https://console.anthropic.com/v1/oauth/token"
+            ]
         );
-        assert!(pkce_capable_profiles(&profiles).is_empty());
+        assert_eq!(
+            cfg.scopes,
+            ["org:create_api_key", "user:profile", "user:inference"]
+        );
+        assert!(cfg.is_manual_paste());
+        assert_eq!(
+            cfg.manual_redirect_uri.as_deref(),
+            Some("https://console.anthropic.com/oauth/code/callback")
+        );
+        assert_eq!(
+            cfg.authorize_extra_params.get("code").map(String::as_str),
+            Some("true")
+        );
+        // Upstream auth_type is untouched by the additive config.
+        assert_eq!(capable[0].auth_type, AuthType::from_python("api_key"));
     }
 
     #[test]

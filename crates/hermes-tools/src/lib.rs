@@ -67,6 +67,7 @@ mod skills_view;
 mod spill;
 mod terminal;
 pub mod url_guard;
+mod video_analyze;
 mod video_generate;
 mod vision_analyze;
 mod web_extract;
@@ -148,6 +149,12 @@ pub use spill::{
 pub use terminal::{
     DEFAULT_TIMEOUT_SECS, FOREGROUND_MAX_TIMEOUT_SECS, TERMINAL_NAME, strip_ansi, terminal_handler,
     terminal_handler_with_processes, terminal_spec,
+};
+pub use video_analyze::{
+    AUXILIARY_VIDEO_MODEL_ENV, VIDEO_ANALYZE_NAME, VIDEO_DOWNLOAD_ATTEMPTS,
+    VIDEO_DOWNLOAD_TIMEOUT as VIDEO_ANALYZE_DOWNLOAD_TIMEOUT, VIDEO_MAX_BASE64_BYTES,
+    VIDEO_MAX_DOWNLOAD_BYTES, VIDEO_MAX_REDIRECTS, VIDEO_SIZE_WARN_BYTES, VideoToolConfig,
+    resolve_video_model, video_analyze_handler, video_analyze_spec, video_mime_for_extension,
 };
 pub use video_generate::{
     IMPLEMENTED_VIDEO_PROVIDERS, VIDEO_DOWNLOAD_TIMEOUT, VIDEO_GENERATE_NAME, VideoGenToolConfig,

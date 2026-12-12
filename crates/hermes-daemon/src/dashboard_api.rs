@@ -132,12 +132,30 @@ fn root_of(state: &DashboardState) -> PathBuf {
     state.home().clone()
 }
 
+/// Tombstone record for a deleted/renamed named profile: upstream
+/// `profile_tombstone_path` (`hermes_constants.py:403`) is
+/// `<profiles>/.deleted/<name>` (a file holding `deleted\n` or
+/// `incomplete\n`, `_DELETED_PROFILES_DIR` at `:334`).
+fn profile_tombstone_path(root: &Path, name: &str) -> PathBuf {
+    root.join("profiles").join(".deleted").join(name)
+}
+
+/// True when a tombstone record exists for `name` (lexists: a
+/// dangling symlink still counts, as upstream `Path.exists` on the
+/// record file does for the audit-hook guard at `:543`).
+fn named_profile_is_deleted(root: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(profile_tombstone_path(root, name)).is_ok()
+}
+
 /// Resolve a profile name to its home directory. A named profile
 /// whose directory (or the `profiles/` dir itself) resolves
 /// outside the daemon home root — e.g. a planted symlink — is
 /// refused here, once, so every handler that opens profile files
 /// (config, the profile's own `state.db`, uploads) under the
-/// returned path is confined to the trusted root.
+/// returned path is confined to the trusted root. A named profile
+/// carrying a `.deleted` tombstone record (upstream
+/// `named_profile_is_deleted`, `hermes_constants.py:412`) is
+/// refused the same way, before any handler opens files under it.
 pub fn profile_home(state: &DashboardState, name: Option<&str>) -> ApiResult<PathBuf> {
     let root = root_of(state);
     let name = name.map(str::trim).filter(|n| !n.is_empty());
@@ -146,6 +164,17 @@ pub fn profile_home(state: &DashboardState, name: Option<&str>) -> ApiResult<Pat
         Some(raw) => {
             let validated = hermes_home::validate_profile_name(raw)
                 .map_err(|e| bad(format!("invalid profile name: {e}")))?;
+            if named_profile_is_deleted(&root, validated.as_str()) {
+                return Err(err(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "Profile '{}' was deleted or renamed; create it again with \
+                         `hermes profile create {}`",
+                        validated.as_str(),
+                        validated.as_str()
+                    ),
+                ));
+            }
             let candidate = root.join("profiles").join(validated.as_str());
             confine_named_profile(&root, &candidate)?;
             Ok(candidate)
@@ -607,6 +636,10 @@ pub async fn create_profile(
     if let Err(e) = std::fs::create_dir_all(&home) {
         return server_err(format!("create {}: {e}", home.display()));
     }
+    // Upstream create clears the tombstone record when it brings a
+    // name back (`clear_named_profile_deleted`, `profiles.py:1397`),
+    // so the recreated home resolves through `profile_home` again.
+    let _ = std::fs::remove_file(profile_tombstone_path(&root, validated.as_str()));
     if body.get("clone_from_default").and_then(Value::as_bool) == Some(true) {
         for file in ["config.yaml", ".env"] {
             let source = root.join(file);
@@ -700,8 +733,13 @@ pub async fn put_config(
     Json(strip_internal(&merged)).into_response()
 }
 
+/// `GET /api/config/defaults` — upstream `get_defaults`
+/// (`web_routers/config_env.py:112`) returns `DEFAULT_CONFIG` verbatim
+/// (no env-default merge, no profile scope). The Rust
+/// `hermes-config` crate embeds the same upstream defaults as
+/// `default_config.json` behind [`hermes_config::default_config`].
 pub async fn get_config_defaults() -> Response {
-    Json(json!({})).into_response()
+    Json(hermes_config::default_config()).into_response()
 }
 
 /// Static schema asset: upstream Python `CONFIG_SCHEMA`
@@ -996,8 +1034,688 @@ pub async fn get_config_schema(
     }
 }
 
-pub async fn get_config_issues() -> Response {
-    Json(json!({ "issues": [] })).into_response()
+// ---- config structure validation (upstream `validate_config_structure`) --
+//
+// Port of `hermes_cli/config.py:1050` `validate_config_structure` and
+// its helpers (`_validate_voice`/`_validate_timezone`/
+// `_validate_quoted_containers` in `config_value_checks.py`, the
+// entry-list validators at `config.py:978-1047`). Issues carry the
+// upstream `{severity, message, hint}` shape (`config_env.py:109`);
+// there is no path field upstream. Validation runs over the merged
+// config (`load_config()` = defaults under the profile file), so a
+// missing file validates as the defaults alone.
+
+/// One upstream `ConfigIssue` (`config_issues.py:9`).
+struct ConfigIssue {
+    severity: &'static str,
+    message: String,
+    hint: String,
+}
+
+fn push_issue(issues: &mut Vec<ConfigIssue>, severity: &'static str, message: String, hint: &str) {
+    issues.push(ConfigIssue {
+        severity,
+        message,
+        hint: hint.to_owned(),
+    });
+}
+
+/// Python `type(value).__name__` for JSON-shaped YAML values.
+fn py_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                "int"
+            } else {
+                "float"
+            }
+        }
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// Python truthiness for JSON-shaped values (`bool(v)`).
+fn py_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// Python `repr()` for JSON-shaped values, as interpolated by the
+/// upstream issue messages (`{value!r}`).
+fn py_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => py_str_repr(s),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(py_repr).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}: {}", py_str_repr(k), py_repr(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+/// Python `repr()` of a string: single quotes unless the string
+/// contains one and no double quote, with backslash escapes.
+fn py_str_repr(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Python `shlex.quote` (POSIX shell quoting for the remediation hint).
+fn shlex_quote(value: &str) -> String {
+    fn safe(ch: char) -> bool {
+        ch.is_ascii_alphanumeric() || "@%_+=:,./-".contains(ch)
+    }
+    if !value.is_empty() && value.chars().all(safe) {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Upstream `_CUSTOM_PROVIDER_LIKE_FIELDS` (`config.py:975`).
+const CUSTOM_PROVIDER_LIKE_FIELDS: &[&str] =
+    &["base_url", "api_key", "rate_limit_delay", "api_mode"];
+
+/// Upstream `_EXTRA_KNOWN_ROOT_KEYS` (`config.py:946`): valid roots
+/// intentionally absent from `DEFAULT_CONFIG`.
+const EXTRA_KNOWN_ROOT_KEYS: &[&str] = &[
+    "custom_providers",
+    "fallback_model",
+    "mcp_servers",
+    "image_gen",
+    "video_gen",
+    "plugins",
+    "smart_model_routing",
+    "platform_toolsets",
+    "known_plugin_toolsets",
+    "known_builtin_toolsets",
+    "tool_gateway_declined_tools",
+    "group_sessions_per_user",
+    "thread_sessions_per_user",
+    "stt_echo_transcripts",
+    "reset_triggers",
+    "always_log_local",
+    "filter_silence_narration",
+    "multiplex_profiles",
+    "profile_routes",
+    "platforms",
+    "require_mention",
+    "unauthorized_dm_behavior",
+    "signal",
+    "allow_all_users",
+    "timeouts",
+];
+
+/// Upstream `_KNOWN_CONTAINER_TYPES` (`config.py:2945`).
+const KNOWN_CONTAINER_TYPES: &[(&str, &str)] = &[
+    ("custom_providers", "list"),
+    ("providers", "mapping"),
+    ("model.aliases", "mapping"),
+    ("model_aliases", "mapping"),
+    ("plugins.enabled", "list"),
+    ("plugins.disabled", "list"),
+    ("model_catalog.excluded_providers", "list"),
+];
+
+/// Upstream `_SCALAR_AS_ONE_ITEM_LIST_KEYS` (`config.py:2957`): slots
+/// whose readers accept the quoted form, so they are never flagged.
+const SCALAR_AS_ONE_ITEM_LIST_KEYS: &[&str] = &["agent.disabled_toolsets", "skills.disabled"];
+
+const CP_LIST_HINT: &str = "Change to:\n  custom_providers:\n    - name: my-provider\n      base_url: https://...\n      api_key: ...";
+
+/// Upstream `_require_fields` (`config.py:978`): one warning per
+/// falsy field of `entry`.
+fn require_fields(
+    issues: &mut Vec<ConfigIssue>,
+    entry: &Map<String, Value>,
+    label: &str,
+    fields: &[(&str, &str)],
+    suffix: &str,
+) {
+    for (field, hint) in fields {
+        let missing = entry.get(*field).is_none_or(|v| !py_truthy(v));
+        if missing {
+            push_issue(
+                issues,
+                "warning",
+                format!("{label} is missing '{field}' field{suffix}"),
+                hint,
+            );
+        }
+    }
+}
+
+const CP_REQUIRED_FIELDS: &[(&str, &str)] = &[
+    ("name", "Add a name, e.g.: name: my-provider"),
+    (
+        "base_url",
+        "Add the API endpoint URL, e.g.: base_url: https://api.example.com/v1",
+    ),
+];
+const FB_REQUIRED_FIELDS: &[(&str, &str)] = &[
+    (
+        "provider",
+        "Add: provider: openrouter (or another provider)",
+    ),
+    ("model", "Add: model: <model-name>"),
+];
+const FB_SINGLE_REQUIRED_FIELDS: &[(&str, &str)] = &[
+    (
+        "provider",
+        "Add: provider: openrouter (or another provider)",
+    ),
+    (
+        "model",
+        "Add: model: anthropic/claude-sonnet-4 (or another model)",
+    ),
+];
+
+/// Upstream `_validate_entry_list` (`config.py:998`).
+fn validate_entry_list(
+    issues: &mut Vec<ConfigIssue>,
+    entries: &[Value],
+    label: &str,
+    fields: &[(&str, &str)],
+    non_dict: (&'static str, &str, &str),
+) {
+    let (severity, message, hint) = non_dict;
+    for (i, entry) in entries.iter().enumerate() {
+        match entry {
+            Value::Object(map) => {
+                require_fields(issues, map, &format!("{label}[{i}]"), fields, "");
+            }
+            other => {
+                push_issue(
+                    issues,
+                    severity,
+                    message
+                        .replace("{i}", &i.to_string())
+                        .replace("{type}", py_type_name(other)),
+                    hint,
+                );
+            }
+        }
+    }
+}
+
+/// Upstream `_validate_custom_providers` (`config.py:1014`).
+fn validate_custom_providers(issues: &mut Vec<ConfigIssue>, cp: &Value) {
+    match cp {
+        Value::Object(map) => {
+            push_issue(
+                issues,
+                "error",
+                "custom_providers is a dict — it must be a YAML list (items prefixed with '-')"
+                    .to_owned(),
+                CP_LIST_HINT,
+            );
+            let mut suspicious: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| CUSTOM_PROVIDER_LIKE_FIELDS.contains(k))
+                .collect();
+            suspicious.sort();
+            if !suspicious.is_empty() {
+                let listed = suspicious
+                    .iter()
+                    .map(|k| py_str_repr(k))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_issue(
+                    issues,
+                    "warning",
+                    format!("Root-level keys [{listed}] look like custom_providers entry fields"),
+                    "These should be indented under a '- name: ...' list entry, not at root level",
+                );
+            }
+        }
+        Value::Array(entries) => {
+            validate_entry_list(
+                issues,
+                entries,
+                "custom_providers",
+                CP_REQUIRED_FIELDS,
+                (
+                    "warning",
+                    "custom_providers[{i}] is not a dict (got {type})",
+                    "Each entry should have at minimum: name, base_url",
+                ),
+            );
+        }
+        other => {
+            push_issue(
+                issues,
+                "error",
+                format!(
+                    "custom_providers is a {} — it must be a YAML list (items prefixed with '-'); \
+                     legacy custom_providers entries are ignored until it is",
+                    py_type_name(other)
+                ),
+                CP_LIST_HINT,
+            );
+        }
+    }
+}
+
+/// Upstream `_validate_fallback_model` (`config.py:1036`).
+fn validate_fallback_model(issues: &mut Vec<ConfigIssue>, fb: &Value) {
+    match fb {
+        Value::Array(entries) => {
+            validate_entry_list(
+                issues,
+                entries,
+                "fallback_model",
+                FB_REQUIRED_FIELDS,
+                (
+                    "error",
+                    "fallback_model[{i}] should be a dict, got {type}",
+                    "Each entry needs provider + model",
+                ),
+            );
+        }
+        Value::Object(map) => {
+            if !map.is_empty() {
+                require_fields(
+                    issues,
+                    map,
+                    "fallback_model",
+                    FB_SINGLE_REQUIRED_FIELDS,
+                    " — fallback will be disabled",
+                );
+            }
+        }
+        other => {
+            push_issue(
+                issues,
+                "error",
+                format!(
+                    "fallback_model should be a dict with 'provider' and 'model', got {}",
+                    py_type_name(other)
+                ),
+                "Change to:\n  fallback_model:\n    provider: openrouter\n    model: anthropic/claude-sonnet-4",
+            );
+        }
+    }
+}
+
+/// Upstream `_validate_voice` (`config_value_checks.py:9`).
+fn validate_voice(issues: &mut Vec<ConfigIssue>, config: &Value) {
+    let Some(voice) = config.get("voice").and_then(Value::as_object) else {
+        return;
+    };
+    if let Some(mode) = voice.get("auto_tts_mode") {
+        let normalized = mode.as_str().map(|s| s.trim().to_lowercase());
+        if normalized.as_deref() != Some("all") && normalized.as_deref() != Some("voice_only") {
+            push_issue(
+                issues,
+                "error",
+                format!(
+                    "voice.auto_tts_mode must be 'all' or 'voice_only', got {}",
+                    py_repr(mode)
+                ),
+                "Set voice.auto_tts_mode to all (audio with every reply) or \
+                 voice_only (audio only after voice input)",
+            );
+        }
+    }
+    if let Some(mode) = voice.get("submit_mode") {
+        let normalized = mode.as_str().map(|s| s.trim().to_lowercase());
+        if normalized.as_deref() != Some("direct") && normalized.as_deref() != Some("draft") {
+            push_issue(
+                issues,
+                "error",
+                format!(
+                    "voice.submit_mode must be 'direct' or 'draft', got {}",
+                    py_repr(mode)
+                ),
+                "Set voice.submit_mode to direct (submit immediately) or draft (edit before sending)",
+            );
+        }
+    }
+}
+
+/// Upstream `_validate_timezone` (`config_value_checks.py:28`), with
+/// the `zoneinfo` load replaced by a tzdata-directory probe: the
+/// name must resolve under a system zoneinfo root. Silent when no
+/// tz database exists at all (mirrors the upstream bail-out).
+fn validate_timezone(issues: &mut Vec<ConfigIssue>, config: &Value) {
+    let Some(tz) = config.get("timezone") else {
+        return;
+    };
+    let hint = "Use an IANA zone name such as America/New_York or Asia/Tokyo (see \
+                `timedatectl list-timezones`). With an invalid value the agent clock and cron \
+                schedules silently fall back to server-local time. HERMES_TIMEZONE overrides \
+                this key when set.";
+    if !tz.is_null() && !tz.is_string() {
+        push_issue(
+            issues,
+            "error",
+            format!(
+                "timezone must be an IANA zone name string, got {}",
+                py_repr(tz)
+            ),
+            hint,
+        );
+        return;
+    }
+    let Some(name) = tz.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if name == "UTC" || name == "Etc/UTC" {
+        return;
+    }
+    // Reject path escapes outright; a zone name is slash-joined segments.
+    if name.contains('\\')
+        || name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+    {
+        push_issue(
+            issues,
+            "error",
+            format!(
+                "timezone {} is not a valid IANA zone name",
+                py_str_repr(name)
+            ),
+            hint,
+        );
+        return;
+    }
+    let roots = [
+        "/usr/share/zoneinfo",
+        "/usr/share/lib/zoneinfo",
+        "/etc/zoneinfo",
+    ];
+    if !roots.iter().any(|root| Path::new(root).is_dir()) {
+        return; // no tz database to judge against (upstream stays silent)
+    }
+    let valid = roots
+        .iter()
+        .any(|root| Path::new(root).join(name).is_file());
+    if !valid {
+        push_issue(
+            issues,
+            "error",
+            format!(
+                "timezone {} is not a valid IANA zone name",
+                py_str_repr(name)
+            ),
+            hint,
+        );
+    }
+}
+
+/// Upstream `_container_slots` (`config_value_checks.py:61`):
+/// dotted path -> `"list"`/`"mapping"` for every container slot in
+/// `DEFAULT_CONFIG`, plus the known-container table.
+fn container_slots() -> Vec<(String, &'static str)> {
+    let mut slots: Vec<(String, &'static str)> = Vec::new();
+    fn walk(out: &mut Vec<(String, &'static str)>, node: &Map<String, Value>, prefix: &str) {
+        for (key, value) in node {
+            if key.starts_with('_') {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            match value {
+                Value::Object(map) => {
+                    out.push((path.clone(), "mapping"));
+                    walk(out, map, &path);
+                }
+                Value::Array(_) => out.push((path, "list")),
+                _ => {}
+            }
+        }
+    }
+    if let Value::Object(defaults) = hermes_config::default_config() {
+        walk(&mut slots, &defaults, "");
+    }
+    for (path, kind) in KNOWN_CONTAINER_TYPES {
+        if let Some(slot) = slots.iter_mut().find(|(p, _)| p == path) {
+            slot.1 = kind;
+        } else {
+            slots.push(((*path).to_owned(), kind));
+        }
+    }
+    slots
+}
+
+/// Upstream `_looks_structured_value` (`config.py:2882`).
+fn looks_structured_value(value: &str) -> bool {
+    let stripped = value.trim_start();
+    if stripped.starts_with('[') || stripped.starts_with('{') {
+        return true;
+    }
+    if !value.contains('\n') {
+        return false;
+    }
+    for line in value.lines() {
+        let item = line.trim();
+        if item == "-" || item.starts_with("- ") {
+            return true;
+        }
+        if let Some((head, _)) = item.split_once(": ")
+            && !head.is_empty()
+            && !head.contains(' ')
+            && !head.starts_with('#')
+        {
+            return true;
+        }
+        if let Some(head) = item.strip_suffix(':')
+            && !head.is_empty()
+            && !head.contains(' ')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cfg_dotted_get<'a>(config: &'a Value, dotted: &str) -> Option<&'a Value> {
+    let mut current = config;
+    for part in dotted.split('.') {
+        current = current.get(part)?;
+    }
+    Some(current)
+}
+
+/// Upstream `_validate_quoted_containers` (`config_value_checks.py:81`).
+fn validate_quoted_containers(issues: &mut Vec<ConfigIssue>, config: &Value) {
+    for (key, kind) in container_slots() {
+        if SCALAR_AS_ONE_ITEM_LIST_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(Value::String(value)) = cfg_dotted_get(config, &key) else {
+            continue;
+        };
+        if !looks_structured_value(value) {
+            continue;
+        }
+        let Ok(parsed) = hermes_yaml::parse_yaml_to_value(value) else {
+            continue;
+        };
+        if matches!(parsed, Value::Array(_) | Value::Object(_)) {
+            push_issue(
+                issues,
+                "warning",
+                format!(
+                    "{key} is the quoted string {} — Hermes expects a YAML {kind} here \
+                     and every reader ignores the string",
+                    py_str_repr(value)
+                ),
+                &format!(
+                    "Run: hermes config set {key} {}  (stores a real {kind}), \
+                     or remove the quotes in config.yaml",
+                    shlex_quote(value)
+                ),
+            );
+        }
+    }
+}
+
+/// The full upstream `validate_config_structure` (`config.py:1050`)
+/// over an already-merged config value.
+fn validate_config_structure(config: &Value) -> Vec<ConfigIssue> {
+    let mut issues: Vec<ConfigIssue> = Vec::new();
+    validate_voice(&mut issues, config);
+    validate_timezone(&mut issues, config);
+    let cp = config.get("custom_providers");
+    let fb = config.get("fallback_model");
+    if let Some(cp) = cp.filter(|v| !v.is_null()) {
+        validate_custom_providers(&mut issues, cp);
+    }
+    if let Some(fb) = fb.filter(|v| !v.is_null()) {
+        validate_fallback_model(&mut issues, fb);
+    }
+    if let Some(Value::Object(cp_map)) = cp
+        && config.get("fallback_model").is_none()
+        && cp_map.contains_key("fallback_model")
+    {
+        push_issue(
+            &mut issues,
+            "error",
+            "fallback_model appears inside custom_providers instead of at root level".to_owned(),
+            "Move fallback_model to the top level of config.yaml (no indentation)",
+        );
+    }
+    if cp.is_some_and(py_truthy) && config.get("model").is_none_or(|m| !py_truthy(m)) {
+        push_issue(
+            &mut issues,
+            "warning",
+            "custom_providers defined but no 'model' section — Hermes won't know which provider to use".to_owned(),
+            "Add a model section:\n  model:\n    provider: custom\n    default: your-model-name\n    base_url: https://...",
+        );
+    }
+    // Only provider-like fields are flagged as misplaced roots;
+    // arbitrary unknown top-level keys are deliberately not warned
+    // about (upstream comment at `config.py:1081`).
+    let defaults = hermes_config::default_config();
+    if let (Some(map), Some(default_map)) = (config.as_object(), defaults.as_object()) {
+        for key in map.keys() {
+            if !key.starts_with('_')
+                && !default_map.contains_key(key)
+                && !EXTRA_KNOWN_ROOT_KEYS.contains(&key.as_str())
+                && CUSTOM_PROVIDER_LIKE_FIELDS.contains(&key.as_str())
+            {
+                push_issue(
+                    &mut issues,
+                    "warning",
+                    format!(
+                        "Root-level key '{key}' looks misplaced — should it be under 'model:' \
+                         or inside a 'custom_providers' entry?"
+                    ),
+                    &format!("Move '{key}' under the appropriate section"),
+                );
+            }
+        }
+    }
+    validate_quoted_containers(&mut issues, config);
+    issues
+}
+
+/// `GET /api/config/issues` — the startup config warnings
+/// (`validate_config_structure`, `config_env.py:96`) for the
+/// requested profile, over its merged config. A config that cannot
+/// load reports the single upstream load issue
+/// (`config_load_issue`, `config_home.py:85`) instead of failing.
+pub async fn get_config_issues(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let path = config_path_of(&home);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => match hermes_yaml::parse_yaml_to_value(&text) {
+            Ok(value @ Value::Object(_)) => value,
+            Ok(_) => {
+                let issue = json!({
+                    "severity": "error",
+                    "message": "Could not load config.yaml",
+                    "hint": "Run 'hermes setup' to create a valid config",
+                });
+                return Json(json!({ "issues": [issue] })).into_response();
+            }
+            Err(_) => {
+                let issue = json!({
+                    "severity": "error",
+                    "message": "Could not load config.yaml",
+                    "hint": "Run 'hermes setup' to create a valid config",
+                });
+                return Json(json!({ "issues": [issue] })).into_response();
+            }
+        },
+        Ok(_) => Value::Object(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => {
+            let issue = json!({
+                "severity": "error",
+                "message": format!("Hermes storage is unavailable: {e}"),
+                "hint": "Check the reported path, link target, mount and permissions; keep config.yaml unchanged.",
+            });
+            return Json(json!({ "issues": [issue] })).into_response();
+        }
+    };
+    let merged = hermes_config::merge_with_defaults_under(&raw);
+    let issues: Vec<Value> = validate_config_structure(&merged)
+        .iter()
+        .map(|issue| {
+            json!({
+                "severity": issue.severity,
+                "message": issue.message,
+                "hint": issue.hint,
+            })
+        })
+        .collect();
+    Json(json!({ "issues": issues })).into_response()
 }
 
 // ---- model -----------------------------------------------------------------
@@ -3925,28 +4643,146 @@ const SKILL_HUB_SOURCE_LABELS: &[(&str, &str)] = &[
     ("browse-sh", "browse.sh"),
 ];
 
-/// `GET /api/skills/hub/sources` — local subset: the configured
-/// source catalog labels with no remote availability claims (no
-/// hub client in this build, so every source reports
-/// `searchable: false` here; local search is the `local` pseudo
-/// source on the search route). Remote hub operations (install,
+/// Source ids subsumed by an available hermes-index (upstream
+/// `_API_SOURCE_IDS`, `web_routers/skills.py:68`).
+const SKILL_HUB_API_SOURCE_IDS: &[&str] =
+    &["github", "skills-sh", "clawhub", "lobehub", "well-known"];
+
+/// Full-match check for upstream `ClawHubSource._SLUG_RE`
+/// (`[A-Za-z0-9][A-Za-z0-9._-]*$`, `skills_hub_clawhub.py:72`).
+fn clawhub_slug_valid(slug: &str) -> bool {
+    let mut chars = slug.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+/// Upstream `ClawHubSource.catalog_identifier` (`skills_hub_clawhub.py:235`)
+/// with `_parse_identifier` (`:207`): `clawhub/<slug>` for a bare slug,
+/// `clawhub/<slug>`, `@owner/slug`, or `owner/skills/slug`; else `None`.
+fn clawhub_catalog_identifier(identifier: &str) -> Option<String> {
+    let raw = identifier.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut had_at = raw.starts_with('@');
+    let mut stripped = raw.strip_prefix('@').unwrap_or(raw);
+    stripped = stripped.strip_prefix("clawhub/").unwrap_or(stripped);
+    if let Some(rest) = stripped.strip_prefix('@') {
+        had_at = true;
+        stripped = rest;
+    }
+    let parts: Vec<&str> = stripped
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (owner, slug) = match parts.len() {
+        1 => (None, parts[0]),
+        2 if had_at => (Some(parts[0]), parts[1]),
+        3 if parts[1].eq_ignore_ascii_case("skills") => (Some(parts[0]), parts[2]),
+        _ => return None,
+    };
+    if !clawhub_slug_valid(slug) || owner.is_some_and(|owner| !clawhub_slug_valid(owner)) {
+        return None;
+    }
+    Some(format!("clawhub/{slug}"))
+}
+
+/// Installed hub identifiers for a profile home: upstream
+/// `_installed_hub_identifiers` (`web_server_profiles.py:395`) over
+/// `HubLockFile.by_identifier` (`skills_hub.py:439`) — the profile's
+/// own `skills/.hub/lock.json` `installed` map keyed by identifier
+/// (plus the `clawhub/<slug>` alias for ClawHub rows), each entry
+/// reduced to `{name, trust_level, scan_verdict}`. An unreadable or
+/// missing lock reads as `{}` (upstream swallows lock errors).
+fn installed_hub_identifiers(home: &Path) -> Map<String, Value> {
+    let mut out = Map::new();
+    let lock_path = home.join("skills").join(".hub").join("lock.json");
+    let Ok(text) = std::fs::read_to_string(&lock_path) else {
+        return out;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    let Some(installed) = root.get("installed").and_then(Value::as_object) else {
+        return out;
+    };
+    let reduce = |name: &str, entry: &Value| {
+        json!({
+            "name": entry.get("name").cloned().unwrap_or_else(|| json!(name)),
+            "trust_level": entry.get("trust_level").cloned().unwrap_or(Value::Null),
+            "scan_verdict": entry.get("scan_verdict").cloned().unwrap_or(Value::Null),
+        })
+    };
+    // `list_installed` rows carry the map key as `name` (`skills_hub.py:437`).
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    for (name, entry) in installed {
+        if entry.get("identifier").is_none_or(Value::is_null) {
+            continue;
+        }
+        rows.push((name.clone(), entry.clone()));
+    }
+    for (name, entry) in &rows {
+        let identifier = entry["identifier"].as_str().unwrap_or_default().to_owned();
+        out.insert(identifier, reduce(name, entry));
+    }
+    for (name, entry) in &rows {
+        if entry.get("source").and_then(Value::as_str) == Some("clawhub")
+            && let Some(identifier) = entry.get("identifier").and_then(Value::as_str)
+            && let Some(alias) = clawhub_catalog_identifier(identifier)
+        {
+            out.entry(alias).or_insert_with(|| reduce(name, entry));
+        }
+    }
+    out
+}
+
+/// `GET /api/skills/hub/sources` — upstream `list_skills_hub_sources`
+/// (`web_routers/skills.py:171`) over the sources this build knows:
+/// the configured source catalog in `create_source_router` order
+/// with `searchable` computed by the upstream rule (`:200`: a source
+/// is unsearchable only while the hermes-index stands in for it).
+/// This daemon runs no hub client, so the index reports unavailable
+/// (hence no featured skills and every source searchable, local
+/// search being the `local` pseudo source on the search route) and
+/// GitHub never reports rate-limited; `installed` is computed from
+/// the profile's own hub lock. Remote hub operations (install,
 /// preview, scan, update checks) stay named 501s in
 /// `dashboard_api_stubs`.
 pub async fn list_skills_hub_sources(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
 ) -> Response {
-    // Validate the profile scope like every other skills read.
     let query = parse_query(uri.query().unwrap_or(""));
-    if let Err(e) = profile_home(&state, query.profile.as_deref()) {
-        return e;
-    }
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let index_available = false;
     let sources: Vec<Value> = SKILL_HUB_SOURCE_LABELS
         .iter()
-        .map(|(id, label)| json!({ "id": id, "label": label, "searchable": false }))
+        .map(|(id, label)| {
+            let mut entry = json!({
+                "id": id,
+                "label": label,
+                "searchable": !(index_available && SKILL_HUB_API_SOURCE_IDS.contains(id)),
+            });
+            if *id == "github" {
+                entry["rate_limited"] = json!(false);
+            }
+            if *id == "hermes-index" {
+                entry["available"] = json!(index_available);
+            }
+            entry
+        })
         .collect();
     Json(json!({
-        "sources": sources, "index_available": false, "featured": [], "installed": [],
+        "sources": sources,
+        "index_available": index_available,
+        "featured": [],
+        "installed": installed_hub_identifiers(&home),
     }))
     .into_response()
 }
@@ -5803,6 +6639,156 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
         let _ = body_json(resp).await;
+    }
+
+    /// `GET /api/config/defaults` serves the real upstream defaults
+    /// (model section present, non-empty), not an empty object.
+    #[tokio::test]
+    async fn config_defaults_serves_real_defaults() {
+        let body = body_json(get_config_defaults().await).await;
+        let object = body.as_object().expect("defaults object");
+        assert!(object.len() > 50, "defaults keys: {}", object.len());
+        assert!(object.contains_key("model"), "model section: {body}");
+        assert!(object.contains_key("voice"), "voice section: {body}");
+        assert_eq!(body, hermes_config::default_config());
+    }
+
+    /// `GET /api/config/issues` ports `validate_config_structure`:
+    /// a dict-shaped `custom_providers` errors, a clean config
+    /// passes, and a bad voice mode is named with its repr.
+    #[tokio::test]
+    async fn config_issues_flags_malformed_and_passes_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        // Clean (missing file = defaults only).
+        let clean =
+            body_json(get_config_issues(State(state.clone()), uri("/api/config/issues")).await)
+                .await;
+        assert_eq!(
+            clean["issues"].as_array().expect("issues").len(),
+            0,
+            "{clean}"
+        );
+        // Malformed: custom_providers as a dict + bad voice mode.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "custom_providers:\n  base_url: https://example.invalid/v1\nvoice:\n  auto_tts_mode: sometimes\n",
+        )
+        .expect("config");
+        let bad_body =
+            body_json(get_config_issues(State(state.clone()), uri("/api/config/issues")).await)
+                .await;
+        let issues = bad_body["issues"].as_array().expect("issues");
+        let messages: Vec<&str> = issues
+            .iter()
+            .filter_map(|issue| issue["message"].as_str())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("custom_providers is a dict")),
+            "issues: {bad_body}"
+        );
+        assert!(
+            messages.iter().any(|m| m
+                .contains("voice.auto_tts_mode must be 'all' or 'voice_only', got 'sometimes'")),
+            "issues: {bad_body}"
+        );
+        for issue in issues {
+            assert!(issue["severity"].is_string(), "{issue}");
+            assert!(issue["hint"].is_string(), "{issue}");
+        }
+    }
+
+    /// Hub sources computes `installed` from the profile's own
+    /// `skills/.hub/lock.json`, including the ClawHub alias.
+    #[tokio::test]
+    async fn hub_sources_lists_installed_lock_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let hub_dir = dir.path().join("skills").join(".hub");
+        std::fs::create_dir_all(&hub_dir).expect("hub dir");
+        std::fs::write(
+            hub_dir.join("lock.json"),
+            serde_json::to_string(&json!({
+                "version": 1,
+                "installed": {
+                    "demo-skill": {
+                        "source": "github",
+                        "identifier": "github/demo-skill",
+                        "trust_level": "trusted",
+                        "scan_verdict": "clean",
+                    },
+                    "claw-skill": {
+                        "source": "clawhub",
+                        "identifier": "@owner/claw-skill",
+                        "trust_level": "community",
+                        "scan_verdict": "clean",
+                    },
+                },
+            }))
+            .expect("lock json"),
+        )
+        .expect("lock");
+        let body = body_json(
+            list_skills_hub_sources(State(state.clone()), uri("/api/skills/hub/sources")).await,
+        )
+        .await;
+        assert_eq!(
+            body["installed"]["github/demo-skill"]["name"], "demo-skill",
+            "{body}"
+        );
+        assert_eq!(
+            body["installed"]["@owner/claw-skill"]["trust_level"], "community",
+            "{body}"
+        );
+        assert_eq!(
+            body["installed"]["clawhub/claw-skill"]["name"], "claw-skill",
+            "clawhub alias: {body}"
+        );
+        let sources = body["sources"].as_array().expect("sources");
+        assert!(
+            sources.iter().all(|source| source["searchable"] == true),
+            "index unavailable ⇒ every source searchable: {body}"
+        );
+    }
+
+    /// A named profile carrying a `.deleted` tombstone is refused
+    /// by `profile_home` consumers before any file access; creating
+    /// the profile again clears the tombstone (upstream semantics).
+    #[tokio::test]
+    async fn retired_profile_home_refused_then_recreated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let team_home = dir.path().join("profiles").join("team");
+        std::fs::create_dir_all(&team_home).expect("team home");
+        std::fs::write(team_home.join("config.yaml"), "{}\n").expect("config");
+        let deleted_dir = dir.path().join("profiles").join(".deleted");
+        std::fs::create_dir_all(&deleted_dir).expect("deleted dir");
+        std::fs::write(deleted_dir.join("team"), "deleted\n").expect("tombstone");
+        let refused = get_config(State(state.clone()), uri("/api/config?profile=team")).await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        let refused_body = body_json(refused).await;
+        assert!(
+            refused_body["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("was deleted or renamed"),
+            "{refused_body}"
+        );
+        // Recreate (directly, as the delete flow left the shell):
+        // create_profile refuses an existing home, so remove the
+        // shell first — then creation clears the tombstone.
+        std::fs::remove_dir_all(&team_home).expect("remove shell");
+        let created = create_profile(State(state.clone()), Json(json!({ "name": "team" }))).await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let _ = body_json(created).await;
+        assert!(
+            !deleted_dir.join("team").exists(),
+            "tombstone cleared on create"
+        );
+        let ok = get_config(State(state.clone()), uri("/api/config?profile=team")).await;
+        assert_eq!(ok.status(), StatusCode::OK);
     }
 
     #[tokio::test]

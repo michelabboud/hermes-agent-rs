@@ -69,16 +69,457 @@ use hermes_contracts::{DeliveryPort, OutboundMessage};
 use jiff::ZonedDateTime as Zoned;
 use tokio_util::sync::CancellationToken;
 
-use crate::delivery::CronDeliveryRegistry;
+use crate::delivery::{CronDeliveryRegistry, UrlValidator};
 use crate::script_exec::{ScriptOutcome, parse_wake_gate, run_job_script, script_failure_summary};
 use crate::store::{
-    Attempt, ClaimedJob, CronStore, CronTurnOverrides, Job, schedule_payload_fingerprint,
-    validate_job_id,
+    Attempt, ClaimedJob, CronStore, CronTurnOverrides, Job, monitor_output_hash,
+    schedule_payload_fingerprint, validate_job_id,
 };
 use crate::{CronError, CronResult};
 
 /// Default fire-claim lease (Python `FIRE_CLAIM_TTL_SECONDS`).
 pub const DEFAULT_CLAIM_TTL_SECONDS: i64 = 300;
+
+/// Monitor prompt-injection caps (Python `cron/monitor.py`):
+/// unified diff and new-output block.
+pub const MONITOR_MAX_DIFF_CHARS: usize = 4000;
+/// Monitor new-output cap in the injected context block.
+pub const MONITOR_MAX_OUTPUT_CHARS: usize = 8000;
+/// Bounded monitor-URL fetch: timeout (upstream 30 s).
+pub const MONITOR_URL_TIMEOUT_SECS: u64 = 30;
+/// Bounded monitor-URL fetch: body cap 256 KiB (upstream).
+pub const MONITOR_URL_MAX_BYTES: usize = 262_144;
+/// Bounded monitor-URL fetch: redirect hops (upstream 5).
+pub const MONITOR_URL_MAX_REDIRECTS: usize = 5;
+/// Snapshot filename in the job output dir (upstream `_SNAPSHOT_FILENAME`).
+pub const MONITOR_SNAPSHOT_FILENAME: &str = "monitor_last_output.txt";
+
+/// Result of one monitor-source evaluation (Python
+/// `MonitorOutcome`, `cron/monitor.py`): unchanged suppresses the
+/// agent run; changed/first injects `context_block`; a source
+/// failure is an error, never a change, and persists nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MonitorOutcome {
+    /// Output hash equals the stored stamp: no agent run this tick.
+    Unchanged,
+    /// First observation or changed output: run the agent with the
+    /// detection block injected. `hash`/`output` are the values the
+    /// caller persists BEFORE the turn (detection is the boundary).
+    Changed {
+        hash: String,
+        output: String,
+        context_block: String,
+        first_run: bool,
+    },
+    /// The monitor source itself failed (script error / URL fetch).
+    Failed { error: String },
+}
+
+/// Unified diff of old vs new monitor output (Python
+/// `build_monitor_diff`: `difflib.unified_diff` with
+/// `previous`/`current` labels, 3 context lines), capped at
+/// [`MONITOR_MAX_DIFF_CHARS`]. Oversized inputs beyond the LCS
+/// budget degrade to a whole-file `-`/`+` listing under the same
+/// headers instead of an unbounded DP table.
+pub fn build_monitor_diff(old: &str, new: &str) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut out = String::from("--- previous\n+++ current");
+    let budget = old_lines.len().checked_mul(new_lines.len());
+    if budget.is_some_and(|n| n > 4_000_000) {
+        for line in &old_lines {
+            out.push_str(&format!("\n-{line}"));
+        }
+        for line in &new_lines {
+            out.push_str(&format!("\n+{line}"));
+        }
+    } else {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Op {
+            Eq(usize, usize),
+            Del(usize),
+            Ins(usize),
+        }
+        let (n, m) = (old_lines.len(), new_lines.len());
+        let mut dp = vec![vec![0usize; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i][j] = if old_lines[i] == new_lines[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let mut ops: Vec<Op> = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if old_lines[i] == new_lines[j] {
+                ops.push(Op::Eq(i, j));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                ops.push(Op::Del(i));
+                i += 1;
+            } else {
+                ops.push(Op::Ins(j));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(Op::Del(i));
+            i += 1;
+        }
+        while j < m {
+            ops.push(Op::Ins(j));
+            j += 1;
+        }
+        // Group changes into hunks with 3 lines of context.
+        let change_at: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| !matches!(op, Op::Eq(..)))
+            .map(|(idx, _)| idx)
+            .collect();
+        if !change_at.is_empty() {
+            // Hunk ranges cover each change with 3 context ops on
+            // both sides, merged when they overlap or touch.
+            let mut hunks: Vec<(usize, usize)> = Vec::new();
+            for &idx in &change_at {
+                let start = idx.saturating_sub(3);
+                let end = (idx + 3).min(ops.len().saturating_sub(1));
+                if let Some(last) = hunks.last_mut()
+                    && start <= last.1 + 1
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    hunks.push((start, end));
+                }
+            }
+            let hunks: Vec<(usize, usize)> = hunks.into_iter().map(|(s, e)| (s, e + 1)).collect();
+            for (hs, he) in hunks {
+                let (mut old_lo, mut new_lo) = (usize::MAX, usize::MAX);
+                let (mut old_n, mut new_n) = (0usize, 0usize);
+                for op in &ops[hs..he] {
+                    match *op {
+                        Op::Eq(o, nw) => {
+                            old_lo = old_lo.min(o);
+                            new_lo = new_lo.min(nw);
+                            old_n += 1;
+                            new_n += 1;
+                        }
+                        Op::Del(o) => {
+                            old_lo = old_lo.min(o);
+                            old_n += 1;
+                        }
+                        Op::Ins(nw) => {
+                            new_lo = new_lo.min(nw);
+                            new_n += 1;
+                        }
+                    }
+                }
+                // Pure-insertion/deletion hunks anchor at the
+                // neighbouring line (unified-diff convention).
+                let before_old = ops[..hs]
+                    .iter()
+                    .filter(|op| matches!(op, Op::Eq(..) | Op::Del(..)))
+                    .count();
+                let before_new = ops[..hs]
+                    .iter()
+                    .filter(|op| matches!(op, Op::Eq(..) | Op::Ins(..)))
+                    .count();
+                if old_lo == usize::MAX {
+                    old_lo = before_old;
+                }
+                if new_lo == usize::MAX {
+                    new_lo = before_new;
+                }
+                out.push_str(&format!(
+                    "\n@@ -{},{} +{},{} @@",
+                    old_lo + 1,
+                    old_n,
+                    new_lo + 1,
+                    new_n
+                ));
+                for op in &ops[hs..he] {
+                    match *op {
+                        Op::Eq(o, _) => out.push_str(&format!("\n {}", old_lines[o])),
+                        Op::Del(o) => out.push_str(&format!("\n-{}", old_lines[o])),
+                        Op::Ins(nw) => out.push_str(&format!("\n+{}", new_lines[nw])),
+                    }
+                }
+            }
+        }
+    }
+    if out.chars().count() > MONITOR_MAX_DIFF_CHARS {
+        let head: String = out.chars().take(MONITOR_MAX_DIFF_CHARS).collect();
+        format!("{head}\n... [diff truncated]")
+    } else {
+        out
+    }
+}
+
+/// Free-function view of the verified output dir (the
+/// containment-checked constructor lives on [`AgentCronRunner`]).
+fn verified_job_output_dir(home: &Path, job_id: &str) -> Result<PathBuf, String> {
+    AgentCronRunner::verified_output_dir(home, job_id)
+}
+
+/// Read the last triggering monitor output snapshot for one job
+/// (best effort: missing/unreadable reads as empty, upstream
+/// `_read_last_output`).
+fn read_monitor_snapshot(home: &Path, job_id: &str) -> String {
+    let path = home
+        .join("cron")
+        .join("output")
+        .join(job_id)
+        .join(MONITOR_SNAPSHOT_FILENAME);
+    std::fs::read_to_string(&path).unwrap_or_default()
+}
+
+/// Persist one detection (snapshot + hash stamp) BEFORE the agent
+/// turn runs — Python `_persist_monitor_state`: detection time is
+/// the state boundary, so a failed agent run never re-alerts on
+/// the same content. Snapshot write failures warn on stderr and
+/// do not block the stamp (upstream logs both independently); a
+/// store failure is returned.
+pub fn persist_monitor_state(
+    home: &Path,
+    job_id: &str,
+    hash: &str,
+    output: &str,
+    changed_ts: i64,
+) -> Result<(), String> {
+    match verified_job_output_dir(home, job_id) {
+        Ok(dir) => {
+            let path = dir.join(MONITOR_SNAPSHOT_FILENAME);
+            if let Err(e) = std::fs::write(&path, output) {
+                eprintln!("hermes-agent cron: monitor snapshot write failed for {job_id}: {e}");
+            }
+        }
+        Err(e) => {
+            eprintln!("hermes-agent cron: monitor snapshot dir refused for {job_id}: {e}");
+        }
+    }
+    let now = jiff::Timestamp::new(changed_ts, 0)
+        .map_err(|e| e.to_string())?
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+    let store = CronStore::open(&home.join("cron.db")).map_err(|e| e.to_string())?;
+    store
+        .set_monitor_state(job_id, hash, changed_ts, &now)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Default monitor-URL safety check (upstream `is_safe_url`):
+/// http(s) only, no userinfo, and every resolved address public.
+/// Tests inject an allow-all [`UrlValidator`] for loopback
+/// fixtures; production scans/DNS use this default.
+fn validate_monitor_url_default(url: &str) -> Result<(), String> {
+    use std::net::ToSocketAddrs as _;
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return Err(format!("monitor_url must be http(s): {url:?}"));
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("monitor_url has no host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("monitor_url must not contain userinfo".to_string());
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let blocked = "monitor_url blocked: private/internal or unsafe destination \
+                   (intranet monitors need a validator that allows private URLs)"
+        .to_owned();
+    let check_ip = |ip: std::net::IpAddr| -> Result<(), String> {
+        let public = match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast())
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg = v6.segments();
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg[0] & 0xfe00) == 0xfc00
+                    || (seg[0] & 0xffc0) == 0xfe80)
+            }
+        };
+        if public { Ok(()) } else { Err(blocked.clone()) }
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return check_ip(ip);
+    }
+    let port: u16 = if lower.starts_with("https://") {
+        443
+    } else {
+        80
+    };
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("monitor_url host {host:?} does not resolve: {e}"))?;
+    for addr in addrs {
+        check_ip(addr.ip())?;
+    }
+    Ok(())
+}
+
+/// Bounded GET of a monitor URL (Python `_fetch_monitor_url`):
+/// every hop re-validated, at most
+/// [`MONITOR_URL_MAX_REDIRECTS`] redirects, body capped at
+/// [`MONITOR_URL_MAX_BYTES`] raw bytes decoded lossily.
+async fn fetch_monitor_url(url: &str, validator: Option<&UrlValidator>) -> Result<String, String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(format!("monitor_url must be http(s): {url:?}"));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(MONITOR_URL_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("hermes-cron-monitor")
+        .build()
+        .map_err(|e| format!("monitor_url fetch failed: {e}"))?;
+    let validate = |candidate: &str| -> Result<(), String> {
+        match validator {
+            Some(v) => v(candidate).map_err(|e| {
+                format!("monitor_url blocked: private/internal or unsafe destination ({e})")
+            }),
+            None => validate_monitor_url_default(candidate),
+        }
+    };
+    let mut current = url.to_owned();
+    for _ in 0..=MONITOR_URL_MAX_REDIRECTS {
+        validate(&current)?;
+        let mut resp = client
+            .get(&current)
+            .send()
+            .await
+            .map_err(|e| format!("monitor_url fetch failed: {e}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .ok_or_else(|| "monitor_url redirect without a Location header".to_owned())?;
+            let base = reqwest::Url::parse(&current)
+                .map_err(|e| format!("monitor_url fetch failed: {e}"))?;
+            current = base
+                .join(&location)
+                .map_err(|e| format!("monitor_url fetch failed: {e}"))?
+                .to_string();
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("monitor_url fetch failed: HTTP {status}"));
+        }
+        let mut body: Vec<u8> = Vec::new();
+        while body.len() <= MONITOR_URL_MAX_BYTES {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(e) => return Err(format!("monitor_url fetch failed: {e}")),
+            }
+        }
+        body.truncate(MONITOR_URL_MAX_BYTES);
+        return Ok(String::from_utf8_lossy(&body).into_owned());
+    }
+    Err(format!(
+        "monitor_url exceeded {MONITOR_URL_MAX_REDIRECTS} redirects"
+    ))
+}
+
+/// Evaluate one job's monitor source (Python `check_monitor`):
+/// run the source FIRST, hash its exact output bytes, and compare
+/// against the stored stamp. Persistence is the CALLER's job via
+/// [`persist_monitor_state`] (detection boundary before the turn);
+/// a source failure persists nothing.
+pub async fn evaluate_monitor(
+    home: &Path,
+    job: &Job,
+    script_timeout: Duration,
+    url_validator: Option<&UrlValidator>,
+) -> MonitorOutcome {
+    let (ok, output) =
+        if let Some(script) = job.monitor_script.clone().filter(|s| !s.trim().is_empty()) {
+            let script_home = home.to_path_buf();
+            let workdir = job.workdir.clone();
+            let interpreter = job.interpreter.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                run_job_script(
+                    &script_home,
+                    &script,
+                    workdir.as_deref(),
+                    interpreter.as_deref(),
+                    script_timeout,
+                    &CancellationToken::new(),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| ScriptOutcome {
+                success: false,
+                output: format!("Script execution failed: {e}"),
+            });
+            (outcome.success, outcome.output)
+        } else if let Some(monitor_url) = job.monitor_url.clone().filter(|s| !s.trim().is_empty()) {
+            match fetch_monitor_url(&monitor_url, url_validator).await {
+                Ok(body) => (true, body),
+                Err(error) => (false, error),
+            }
+        } else {
+            return MonitorOutcome::Failed {
+                error: "monitor job has neither monitor_script nor monitor_url".to_owned(),
+            };
+        };
+    if !ok {
+        return MonitorOutcome::Failed { error: output };
+    }
+    let new_hash = monitor_output_hash(&output);
+    if job.monitor_hash.as_deref() == Some(new_hash.as_str()) {
+        return MonitorOutcome::Unchanged;
+    }
+    let first_run = job.monitor_hash.is_none();
+    let shown = if output.chars().count() > MONITOR_MAX_OUTPUT_CHARS {
+        let head: String = output.chars().take(MONITOR_MAX_OUTPUT_CHARS).collect();
+        format!("{head}\n... [output truncated]")
+    } else {
+        output.clone()
+    };
+    let current = format!("### Current output\n\n```\n{shown}\n```");
+    let context_block = if first_run {
+        format!(
+            "## Monitor Baseline (first run)\n\nThis is the first observation of the monitored source — there is no previous output to diff against.\n\n{current}"
+        )
+    } else {
+        let old_output = read_monitor_snapshot(home, &job.id);
+        let diff = build_monitor_diff(&old_output, &output);
+        format!(
+            "## MONITOR CHANGE DETECTED\n\nThe monitored source's output changed since the last run.\n\n### Diff (previous → current)\n\n```diff\n{diff}\n```\n\n{current}"
+        )
+    };
+    MonitorOutcome::Changed {
+        hash: new_hash,
+        output,
+        context_block,
+        first_run,
+    }
+}
 
 /// What a tick did with one claimed job.
 #[derive(Debug, Clone, PartialEq)]
@@ -214,6 +655,29 @@ impl Scheduler {
             // turn to consume the script context — refuse honestly
             // here instead of sending the prompt text as if it were
             // the script's output.
+            // Monitor jobs: the hash-suppression gate lives in the
+            // agent runner's prompt assembly (upstream
+            // `_apply_monitor_gate` precedes any agent work); the
+            // delivery-only ticker must never send the raw payload
+            // as if the monitor had fired.
+            if claim.job.has_monitor() {
+                let error = "monitor job requires the agent cron runner \
+                             (AgentCronRunner); the delivery-only scheduler does not evaluate \
+                             monitor sources"
+                    .to_owned();
+                self.store.finish_claim(
+                    &claim.job.id,
+                    &claim.token,
+                    &claim.attempt_id,
+                    false,
+                    None,
+                    Some(&error),
+                    &fresh_now(now, started),
+                )?;
+                due.outcome = TickOutcome::DeliveryFailed;
+                fired.push(due);
+                continue;
+            }
             if claim.job.script.is_some() && !claim.job.no_agent {
                 let error = "script job requires the agent cron runner \
                              (AgentCronRunner); the delivery-only scheduler does not run model turns"
@@ -690,6 +1154,19 @@ const HEARTBEAT_MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// run or a dashboard request can open the same `cron.db` while a
 /// turn runs). The heartbeat task reopens per beat for the same
 /// reason.
+/// One assembled fire: the scanned prompt plus the monitor/script
+/// gate verdicts [`Self::execute_claimed`] settles on. `monitor_block`
+/// is the already-persisted detection block, carried across the
+/// job-changed re-assemble round so one fire evaluates its monitor
+/// source exactly once.
+#[derive(Debug, Default)]
+struct AssembledJob {
+    prompt: String,
+    silent_empty: bool,
+    monitor_error: Option<String>,
+    monitor_block: Option<String>,
+}
+
 pub struct AgentCronRunner {
     port: Arc<dyn CronTurnPort>,
     owner: String,
@@ -698,6 +1175,7 @@ pub struct AgentCronRunner {
     heartbeat_interval: Duration,
     delivery_registry: Option<Arc<CronDeliveryRegistry>>,
     script_timeout: Option<Duration>,
+    monitor_url_validator: Option<UrlValidator>,
 }
 
 /// Owns one heartbeat task and its cancellation token. [`Self::stop`]
@@ -774,6 +1252,7 @@ impl AgentCronRunner {
             heartbeat_interval: Duration::from_secs(CRON_HEARTBEAT_INTERVAL_SECS),
             delivery_registry: None,
             script_timeout: None,
+            monitor_url_validator: None,
         }
     }
 
@@ -814,6 +1293,15 @@ impl AgentCronRunner {
     /// `HERMES_CRON_SCRIPT_TIMEOUT` env / 3600 s upstream default).
     pub fn with_script_timeout(mut self, timeout: Duration) -> Self {
         self.script_timeout = Some(timeout);
+        self
+    }
+
+    /// Builder: inject the monitor-URL safety validator. `None`
+    /// keeps the production default (http(s) to public addresses
+    /// only, upstream `is_safe_url`); tests inject a
+    /// loopback-allowing validator for 127.0.0.1 fixtures.
+    pub fn with_monitor_url_validator(mut self, validator: UrlValidator) -> Self {
+        self.monitor_url_validator = Some(validator);
         self
     }
 
@@ -1545,10 +2033,27 @@ impl AgentCronRunner {
         manual: bool,
         assembled: &str,
         script_silent_empty: bool,
+        monitor_error: Option<&str>,
         tick_now: &Zoned,
         started: Instant,
     ) -> CronResult<SettledTurn> {
         let settle_now = fresh_now(tick_now, started);
+        // Monitor source failure (upstream `_apply_monitor_gate`):
+        // an ERROR, never a change — the attempt settles `failed`
+        // naming the source error, no turn runs, and the stored
+        // hash stays untouched so the next tick retries the source.
+        if let Some(error) = monitor_error {
+            let name = claim.job.name.as_deref().unwrap_or(&claim.job.id);
+            let when = match crate::schedule::resolve_zone(&claim.job.tz) {
+                Ok(tz) => settle_now
+                    .with_time_zone(tz)
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
+                Err(_) => settle_now.strftime("%Y-%m-%d %H:%M:%S").to_string(),
+            };
+            let alert = format!("⚠ Cron monitor '{name}' source failed\n\n{error}\n\nTime: {when}");
+            return self.settle_turn(home, claim, manual, Err(alert), &settle_now, started);
+        }
         if script_silent_empty {
             self.finish_scoped(home, claim, manual, true, None, None, &settle_now)?;
             return Ok(SettledTurn {
@@ -1641,15 +2146,79 @@ impl AgentCronRunner {
         home: &Path,
         job: &Job,
         extra_prompt: Option<&str>,
-    ) -> Result<(String, bool), String> {
+        monitor_block_reuse: Option<&str>,
+        now: &Zoned,
+    ) -> Result<AssembledJob, String> {
         if job.no_agent {
-            return Ok((String::new(), false));
+            return Ok(AssembledJob::default());
         }
         let mut extra_parts: Vec<String> = Vec::new();
+        let mut monitor_error: Option<String> = None;
+        let mut monitor_block: Option<String> = None;
+        // Monitor gate FIRST (upstream `_apply_monitor_gate` in
+        // `run_job`, before any agent/script machinery): unchanged
+        // suppresses the run entirely (silent settle, no claim-time
+        // turn); a source failure rides to execute_claimed and
+        // settles the attempt `failed`; changed/first persists the
+        // detection stamp NOW (before any claim/turn) and injects
+        // the block. `monitor_block_reuse` carries an already-
+        // persisted block across the job-changed re-assemble round
+        // so detection is never evaluated twice for one fire.
+        if let Some(block) = monitor_block_reuse {
+            extra_parts.push(block.to_owned());
+            monitor_block = Some(block.to_owned());
+        } else if job.has_monitor() {
+            let outcome = evaluate_monitor(
+                home,
+                job,
+                self.resolve_script_timeout(),
+                self.monitor_url_validator.as_ref(),
+            )
+            .await;
+            match outcome {
+                MonitorOutcome::Unchanged => {
+                    return Ok(AssembledJob {
+                        prompt: String::new(),
+                        silent_empty: true,
+                        monitor_error: None,
+                        monitor_block: None,
+                    });
+                }
+                MonitorOutcome::Failed { error } => {
+                    eprintln!(
+                        "hermes-agent cron: job {} monitor source failed: {error}",
+                        job.id
+                    );
+                    monitor_error = Some(error);
+                }
+                MonitorOutcome::Changed {
+                    hash,
+                    output,
+                    context_block,
+                    ..
+                } => {
+                    let changed_ts = now.timestamp().as_second();
+                    if let Err(e) = persist_monitor_state(home, &job.id, &hash, &output, changed_ts)
+                    {
+                        eprintln!(
+                            "hermes-agent cron: monitor state persist failed for job {}: {e}",
+                            job.id
+                        );
+                    }
+                    extra_parts.push(context_block.clone());
+                    monitor_block = Some(context_block);
+                }
+            }
+        }
         if job.script.is_some() {
             let outcome = self.run_script_pre_claim(home, job).await;
             if outcome.success && outcome.output.trim().is_empty() {
-                return Ok((String::new(), true));
+                return Ok(AssembledJob {
+                    prompt: String::new(),
+                    silent_empty: true,
+                    monitor_error,
+                    monitor_block,
+                });
             }
             if outcome.success {
                 extra_parts.push(format!(
@@ -1677,7 +2246,12 @@ impl AgentCronRunner {
             .port
             .assemble(home, job, (!extra.is_empty()).then_some(extra.as_str()))
             .await?;
-        Ok((assembled, false))
+        Ok(AssembledJob {
+            prompt: assembled,
+            silent_empty: false,
+            monitor_error,
+            monitor_block,
+        })
     }
 
     /// One agent-running tick over one profile home at `now`.
@@ -1740,22 +2314,21 @@ impl AgentCronRunner {
         let mut fired = Vec::new();
         'jobs: for scanned in due {
             let mut job = scanned;
-            let (mut assembled, mut script_silent_empty) =
-                match self.assemble_for_job(home, &job, None).await {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        fired.push(TurnDueJob {
-                            scheduled_ts: job.next_due_ts.unwrap_or_default(),
-                            job,
-                            attempt_id: None,
-                            missed_count: 0,
-                            outcome: TurnTickOutcome::AssembleFailed,
-                            delivery_file: None,
-                            error: Some(error),
-                        });
-                        continue 'jobs;
-                    }
-                };
+            let mut assembled_job = match self.assemble_for_job(home, &job, None, None, now).await {
+                Ok(assembled) => assembled,
+                Err(error) => {
+                    fired.push(TurnDueJob {
+                        scheduled_ts: job.next_due_ts.unwrap_or_default(),
+                        job,
+                        attempt_id: None,
+                        missed_count: 0,
+                        outcome: TurnTickOutcome::AssembleFailed,
+                        delivery_file: None,
+                        error: Some(error),
+                    });
+                    continue 'jobs;
+                }
+            };
             for round in 0..2u8 {
                 // Claim-time emergency-stop recheck: the pre-tick
                 // fence ran before assemble (an await), so a pause
@@ -1850,24 +2423,31 @@ impl AgentCronRunner {
                                 continue 'jobs;
                             }
                         }
-                        let (new_assembled, new_silent) =
-                            match self.assemble_for_job(home, &job, None).await {
-                                Ok(pair) => pair,
-                                Err(error) => {
-                                    fired.push(TurnDueJob {
-                                        scheduled_ts: job.next_due_ts.unwrap_or(claim.scheduled_ts),
-                                        job,
-                                        attempt_id: Some(released_attempt),
-                                        missed_count: claim.missed_count,
-                                        outcome: TurnTickOutcome::AssembleFailed,
-                                        delivery_file: None,
-                                        error: Some(error),
-                                    });
-                                    continue 'jobs;
-                                }
-                            };
-                        assembled = new_assembled;
-                        script_silent_empty = new_silent;
+                        let new_assembled = match self
+                            .assemble_for_job(
+                                home,
+                                &job,
+                                None,
+                                assembled_job.monitor_block.as_deref(),
+                                now,
+                            )
+                            .await
+                        {
+                            Ok(assembled) => assembled,
+                            Err(error) => {
+                                fired.push(TurnDueJob {
+                                    scheduled_ts: job.next_due_ts.unwrap_or(claim.scheduled_ts),
+                                    job,
+                                    attempt_id: Some(released_attempt),
+                                    missed_count: claim.missed_count,
+                                    outcome: TurnTickOutcome::AssembleFailed,
+                                    delivery_file: None,
+                                    error: Some(error),
+                                });
+                                continue 'jobs;
+                            }
+                        };
+                        assembled_job = new_assembled;
                         continue;
                     }
                     let error = "job changed during run setup".to_owned();
@@ -1895,7 +2475,8 @@ impl AgentCronRunner {
                     continue 'jobs;
                 }
                 if claim.job.platform != "local"
-                    && !script_silent_empty
+                    && !assembled_job.silent_empty
+                    && assembled_job.monitor_error.is_none()
                     && self.delivery_adapter(&claim.job.platform).is_none()
                 {
                     let error = format!(
@@ -1928,8 +2509,9 @@ impl AgentCronRunner {
                         home,
                         &claim,
                         false,
-                        &assembled,
-                        script_silent_empty,
+                        &assembled_job.prompt,
+                        assembled_job.silent_empty,
+                        assembled_job.monitor_error.as_deref(),
                         now,
                         started,
                     )
@@ -1993,8 +2575,8 @@ impl AgentCronRunner {
         }
         let started = Instant::now();
         let mut current = job.clone();
-        let (mut assembled, mut script_silent_empty) = self
-            .assemble_for_job(home, &current, extra_prompt)
+        let mut assembled_job = self
+            .assemble_for_job(home, &current, extra_prompt, None, now)
             .await
             .map_err(ManualRunRefusal::Blocked)?;
         for round in 0..2u8 {
@@ -2054,12 +2636,17 @@ impl AgentCronRunner {
                     }
                     current = jobs_fresh(home, &claim.job.id)
                         .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
-                    let (new_assembled, new_silent) = self
-                        .assemble_for_job(home, &current, extra_prompt)
+                    let new_assembled = self
+                        .assemble_for_job(
+                            home,
+                            &current,
+                            extra_prompt,
+                            assembled_job.monitor_block.as_deref(),
+                            now,
+                        )
                         .await
                         .map_err(ManualRunRefusal::Blocked)?;
-                    assembled = new_assembled;
-                    script_silent_empty = new_silent;
+                    assembled_job = new_assembled;
                     continue;
                 }
                 let error = "job changed during run setup".to_owned();
@@ -2092,8 +2679,9 @@ impl AgentCronRunner {
                     home,
                     &claim,
                     true,
-                    &assembled,
-                    script_silent_empty,
+                    &assembled_job.prompt,
+                    assembled_job.silent_empty,
+                    assembled_job.monitor_error.as_deref(),
                     now,
                     started,
                 )
@@ -2521,5 +3109,256 @@ mod tests {
             store.list_attempts(&job_id).expect("attempts").is_empty(),
             "no attempt booked"
         );
+    }
+
+    /// Recording stub port: assembled prompts (with the extra
+    /// monitor/script block) are captured for assertions.
+    struct RecordingPort {
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CronTurnPort for RecordingPort {
+        async fn assemble(
+            &self,
+            _home: &Path,
+            job: &Job,
+            extra_prompt: Option<&str>,
+        ) -> Result<String, String> {
+            let mut prompt = job.payload.clone();
+            if let Some(extra) = extra_prompt {
+                prompt.push_str("\n\n");
+                prompt.push_str(extra);
+            }
+            Ok(prompt)
+        }
+
+        async fn run_turn(
+            &self,
+            _home: &Path,
+            _session_id: &str,
+            prompt: &str,
+        ) -> Result<String, String> {
+            self.prompts
+                .lock()
+                .expect("prompts lock")
+                .push(prompt.to_owned());
+            Ok("report".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn monitor_script_fires_only_on_change_and_failure_keeps_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let scripts = home.join("scripts");
+        std::fs::create_dir_all(&scripts).expect("scripts dir");
+        let state = scripts.join("state.txt");
+        std::fs::write(&state, "alpha\n").expect("state");
+        std::fs::write(
+            scripts.join("watch.sh"),
+            "#!/bin/sh\ncat \"$(dirname \"$0\")/state.txt\"\n",
+        )
+        .expect("watch script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                scripts.join("watch.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod");
+        }
+        let job_id = {
+            let store = CronStore::open(&home.join("cron.db")).expect("store");
+            let mut input = NewJob::prompt(
+                crate::schedule::Schedule::interval(1).expect("interval"),
+                "summarize the watched value",
+            );
+            input.monitor_script = Some("watch.sh".to_owned());
+            store.create_job(&input, &at(T0)).expect("job").id
+        };
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = AgentCronRunner::new(
+            Arc::new(RecordingPort {
+                prompts: Arc::clone(&prompts),
+            }),
+            "unit-test-owner",
+        );
+
+        // First tick: baseline run fires with the first-run block.
+        let fired = runner
+            .tick_profile(home, &at(T0 + 61))
+            .await
+            .expect("tick 1");
+        assert_eq!(fired[0].outcome, TurnTickOutcome::Delivered);
+        {
+            let seen = prompts.lock().expect("lock");
+            assert_eq!(seen.len(), 1, "first observation runs the agent");
+            assert!(seen[0].contains("Monitor Baseline"), "{}", seen[0]);
+            assert!(seen[0].contains("alpha"), "{}", seen[0]);
+        }
+        // Unchanged tick: silent, no second turn.
+        let fired = runner
+            .tick_profile(home, &at(T0 + 122))
+            .await
+            .expect("tick 2");
+        assert_eq!(fired[0].outcome, TurnTickOutcome::Silent);
+        assert_eq!(prompts.lock().expect("lock").len(), 1);
+        // Changed tick: fires again carrying the diff block.
+        std::fs::write(&state, "beta\n").expect("state change");
+        let fired = runner
+            .tick_profile(home, &at(T0 + 183))
+            .await
+            .expect("tick 3");
+        assert_eq!(fired[0].outcome, TurnTickOutcome::Delivered);
+        {
+            let seen = prompts.lock().expect("lock");
+            assert_eq!(seen.len(), 2);
+            assert!(seen[1].contains("MONITOR CHANGE DETECTED"), "{}", seen[1]);
+            assert!(seen[1].contains("-alpha"), "{}", seen[1]);
+            assert!(seen[1].contains("+beta"), "{}", seen[1]);
+        }
+        let beta_hash = {
+            let store = CronStore::open(&home.join("cron.db")).expect("store");
+            store
+                .get_job(&job_id)
+                .expect("get")
+                .expect("row")
+                .monitor_hash
+                .expect("hash stamped")
+        };
+        // The script runner strips the trailing newline from stdout.
+        assert_eq!(beta_hash, monitor_output_hash("beta"));
+        // Source failure: attempt fails naming the monitor, the
+        // stored hash is untouched, no turn runs.
+        std::fs::write(scripts.join("watch.sh"), "#!/bin/sh\nexit 3\n").expect("break script");
+        let fired = runner
+            .tick_profile(home, &at(T0 + 244))
+            .await
+            .expect("tick 4");
+        assert_eq!(fired[0].outcome, TurnTickOutcome::TurnFailed);
+        let error = fired[0].error.as_deref().expect("error booked");
+        assert!(error.contains("Cron monitor"), "{error}");
+        assert!(error.contains("source failed"), "{error}");
+        assert_eq!(prompts.lock().expect("lock").len(), 2);
+        let store = CronStore::open(&home.join("cron.db")).expect("store");
+        assert_eq!(
+            store
+                .get_job(&job_id)
+                .expect("get")
+                .expect("row")
+                .monitor_hash
+                .as_deref(),
+            Some(beta_hash.as_str()),
+            "failure persists nothing"
+        );
+    }
+
+    #[test]
+    fn monitor_diff_renders_unified_hunks() {
+        let diff = build_monitor_diff("a\nb\nc\n", "a\nx\nc\n");
+        assert!(diff.starts_with("--- previous\n+++ current"), "{diff}");
+        assert!(diff.contains("@@ -1,3 +1,3 @@"), "{diff}");
+        assert!(diff.contains("\n-b"), "{diff}");
+        assert!(diff.contains("\n+x"), "{diff}");
+        assert!(diff.contains("\n a"), "{diff}");
+    }
+
+    #[tokio::test]
+    async fn monitor_url_evaluates_against_loopback_fixture() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let body = Arc::new(std::sync::Mutex::new("one\n".to_string()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server_body = Arc::clone(&body);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let text = server_body.lock().expect("body lock").clone();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    text.len(),
+                    text
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let mut job = NewJob::prompt(
+            crate::schedule::Schedule::interval(1).expect("interval"),
+            "check the page",
+        );
+        job.monitor_url = Some(format!("http://{addr}/feed"));
+        let created = {
+            let store = CronStore::open(&home.join("cron.db")).expect("store");
+            store.create_job(&job, &at(T0)).expect("job")
+        };
+        let allow_loopback: UrlValidator = Arc::new(|_| Ok(()));
+        let first = evaluate_monitor(
+            home,
+            &created,
+            Duration::from_secs(10),
+            Some(&allow_loopback),
+        )
+        .await;
+        match &first {
+            MonitorOutcome::Changed {
+                first_run, output, ..
+            } => {
+                assert!(*first_run);
+                assert_eq!(output, "one\n");
+            }
+            other => panic!("first evaluation must be a baseline change: {other:?}"),
+        }
+        let MonitorOutcome::Changed { hash, output, .. } = first else {
+            unreachable!()
+        };
+        persist_monitor_state(home, &created.id, &hash, &output, T0 + 60).expect("persist");
+        let stamped = {
+            let store = CronStore::open(&home.join("cron.db")).expect("store");
+            store.get_job(&created.id).expect("get").expect("row")
+        };
+        let again = evaluate_monitor(
+            home,
+            &stamped,
+            Duration::from_secs(10),
+            Some(&allow_loopback),
+        )
+        .await;
+        assert_eq!(again, MonitorOutcome::Unchanged);
+        *body.lock().expect("body lock") = "two\n".to_string();
+        let changed = evaluate_monitor(
+            home,
+            &stamped,
+            Duration::from_secs(10),
+            Some(&allow_loopback),
+        )
+        .await;
+        match &changed {
+            MonitorOutcome::Changed {
+                context_block,
+                first_run,
+                ..
+            } => {
+                assert!(!*first_run);
+                assert!(context_block.contains("MONITOR CHANGE DETECTED"));
+                assert!(context_block.contains("-one"));
+                assert!(context_block.contains("+two"));
+            }
+            other => panic!("changed body must re-fire: {other:?}"),
+        }
+        // Default validator refuses the loopback literal before DNS.
+        let refused = evaluate_monitor(home, &stamped, Duration::from_secs(10), None).await;
+        match refused {
+            MonitorOutcome::Failed { error } => {
+                assert!(error.contains("blocked"), "{error}");
+            }
+            other => panic!("default validator must refuse loopback: {other:?}"),
+        }
+        drop(server);
     }
 }

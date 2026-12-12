@@ -236,6 +236,15 @@ struct RawChatFlags {
     cli_flag: bool,
     max_turns: Option<u64>,
     query: Option<String>,
+    verbose: bool,
+    quiet: bool,
+    worktree: bool,
+    query_file: Option<String>,
+    image: Option<String>,
+    output_format: Option<String>,
+    create_if_missing: bool,
+    run_budget: Option<f64>,
+    source: Option<String>,
 }
 
 impl RawChatFlags {
@@ -256,6 +265,15 @@ impl RawChatFlags {
             cli_flag: cli.cli_flag,
             max_turns: cli.max_turns,
             query: cli.query.clone(),
+            verbose: cli.verbose,
+            quiet: cli.quiet,
+            worktree: cli.worktree,
+            query_file: cli.query_file.clone(),
+            image: cli.image.clone(),
+            output_format: cli.output_format.clone(),
+            create_if_missing: cli.create_if_missing,
+            run_budget: cli.run_budget,
+            source: cli.source.clone(),
         }
     }
 
@@ -290,6 +308,25 @@ impl RawChatFlags {
         }
         if chat.query.is_some() {
             self.query = chat.query.clone();
+        }
+        self.verbose |= chat.verbose;
+        self.quiet |= chat.quiet;
+        self.worktree |= chat.worktree;
+        if chat.query_file.is_some() {
+            self.query_file = chat.query_file.clone();
+        }
+        if chat.image.is_some() {
+            self.image = chat.image.clone();
+        }
+        if chat.output_format.is_some() {
+            self.output_format = chat.output_format.clone();
+        }
+        self.create_if_missing |= chat.create_if_missing;
+        if chat.run_budget.is_some() {
+            self.run_budget = chat.run_budget;
+        }
+        if chat.source.is_some() {
+            self.source = chat.source.clone();
         }
     }
 
@@ -333,6 +370,30 @@ impl RawChatFlags {
         if cli.cli_flag {
             return Some("--cli");
         }
+        if cli.worktree {
+            return Some("--worktree");
+        }
+        if cli.quiet {
+            return Some("--quiet");
+        }
+        if cli.query_file.is_some() {
+            return Some("--query-file");
+        }
+        if cli.image.is_some() {
+            return Some("--image");
+        }
+        if cli.output_format.is_some() {
+            return Some("--format");
+        }
+        if cli.create_if_missing {
+            return Some("--create-if-missing");
+        }
+        if cli.run_budget.is_some() {
+            return Some("--run-budget");
+        }
+        if cli.source.is_some() {
+            return Some("--source");
+        }
         None
     }
 }
@@ -353,7 +414,9 @@ struct PromptIntent {
 fn resolve_prompt_intent(cli: &Cli, chat: Option<&ChatArgs>) -> PromptIntent {
     PromptIntent {
         oneshot: cli.oneshot.is_some() || chat.is_some_and(|c| c.oneshot.is_some()),
-        query: cli.query.is_some() || chat.is_some_and(|c| c.query.is_some()),
+        query: cli.query.is_some()
+            || cli.query_file.is_some()
+            || chat.is_some_and(|c| c.query.is_some() || c.query_file.is_some()),
         positional: !cli.prompt.is_empty() || chat.is_some_and(|c| !c.prompt.is_empty()),
     }
 }
@@ -657,13 +720,28 @@ struct ResolvedChatFlags {
     provider: Option<String>,
     model_override: Option<String>,
     in_dir: Option<PathBuf>,
+    /// Validated `--image` attachment (exists, supported extension).
+    images: Vec<PathBuf>,
+    /// `--format stream-json` selected (implies quiet).
+    stream_json: bool,
+    /// `--create-if-missing` with `-c <name>` (see
+    /// [`resolve_pending_resume`]).
+    create_if_missing: bool,
+    /// Validated `--run-budget` seconds (positive, finite).
+    run_budget: Option<f64>,
+    /// `--source` session tag (blank = unset = `cli` default).
+    source: Option<String>,
+    /// `-v/--verbose` selected.
+    verbose: bool,
+    /// `-Q/--quiet` selected (stream-json implies it separately).
+    quiet: bool,
 }
 
 /// Chat-session overrides threaded into the turn runner (the
 /// registry filter and skill preload live here, not on
 /// `ChatContext`, whose clones in the TUI/cron paths must stay
 /// field-for-field compatible).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct ChatOverrides {
     provider: Option<String>,
     toolsets: Option<Vec<String>>,
@@ -672,6 +750,40 @@ struct ChatOverrides {
     /// `--toolsets` allowlist in the turn registry assembly.
     toolset_filters: legacy_tools::ToolsetFilters,
     skill_bodies: Vec<(String, String)>,
+    /// `--image` attachments for the query turn (validated paths).
+    images: Vec<PathBuf>,
+    /// `-v/--verbose`: tool-call previews via `observer`.
+    verbose: bool,
+    /// `-Q/--quiet`: suppress banner/tool previews.
+    quiet: bool,
+    /// `--format stream-json`: JSONL emitter observer + result
+    /// envelope (implies quiet).
+    stream_json: bool,
+    /// `--run-budget` wall-clock seconds per turn.
+    run_budget_secs: Option<f64>,
+    /// `--source` tag stamped on sessions this run creates.
+    source: Option<String>,
+    /// Live turn observer (verbose previews / stream-json events);
+    /// threaded into the agent loop by the standard turn path.
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+}
+
+impl std::fmt::Debug for ChatOverrides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatOverrides")
+            .field("provider", &self.provider)
+            .field("toolsets", &self.toolsets)
+            .field("toolset_filters", &self.toolset_filters)
+            .field("skill_bodies", &self.skill_bodies)
+            .field("images", &self.images)
+            .field("verbose", &self.verbose)
+            .field("quiet", &self.quiet)
+            .field("stream_json", &self.stream_json)
+            .field("run_budget_secs", &self.run_budget_secs)
+            .field("source", &self.source)
+            .field("observer", &self.observer.is_some())
+            .finish()
+    }
 }
 
 impl ResolvedChatFlags {
@@ -681,6 +793,13 @@ impl ResolvedChatFlags {
             toolsets: self.toolsets.clone(),
             toolset_filters: self.toolset_filters.clone(),
             skill_bodies: self.skill_bodies.clone(),
+            images: self.images.clone(),
+            verbose: self.verbose,
+            quiet: self.quiet || self.stream_json,
+            stream_json: self.stream_json,
+            run_budget_secs: self.run_budget,
+            source: self.source.clone(),
+            observer: None,
         }
     }
 }
@@ -712,6 +831,74 @@ fn validate_chat_flags(
                 .to_owned(),
         ));
     }
+    // `--run-budget` (upstream chat flag): wall-clock seconds per
+    // run; non-positive/non-finite is a named refusal before any
+    // store work (mirrors the `--max-turns 0` refusal above).
+    if let Some(seconds) = raw.run_budget
+        && (!seconds.is_finite() || seconds <= 0.0)
+    {
+        return Err((
+            1,
+            format!(
+                "--run-budget {seconds} is not valid: must be a positive number of seconds. Nothing was changed."
+            ),
+        ));
+    }
+    // `--format stream-json` (upstream `stream_json_requested`,
+    // `hermes_cli/stream_json.py`): requires -q/--query (the
+    // query-file content has already landed in `raw.query` by the
+    // time validation runs in `main`), forbids --tui, exit 2.
+    let stream_json = raw.output_format.as_deref() == Some("stream-json");
+    if stream_json {
+        if raw.tui {
+            return Err((
+                2,
+                "Error: --format stream-json cannot be used with --tui. Nothing was changed."
+                    .to_owned(),
+            ));
+        }
+        if raw.query.is_none() && raw.query_file.is_none() {
+            return Err((
+                2,
+                "Error: --format stream-json requires -q/--query. Nothing was changed.".to_owned(),
+            ));
+        }
+    }
+    // `--image` (upstream `_collect_query_images`): the file must
+    // exist and carry a supported image extension; refusal names
+    // the path before any store work.
+    let images: Vec<PathBuf> = match raw.image.as_deref() {
+        None => Vec::new(),
+        Some(path) => {
+            const IMAGE_EXTENSIONS: &[&str] = &[
+                "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif", "svg", "ico",
+            ];
+            let candidate = PathBuf::from(path);
+            if !candidate.is_file() {
+                return Err((
+                    1,
+                    format!("Image file not found: {path}. Nothing was changed."),
+                ));
+            }
+            let ext = candidate
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+                return Err((
+                    1,
+                    format!("Not a supported image file: {path}. Nothing was changed."),
+                ));
+            }
+            vec![candidate]
+        }
+    };
+    let source = raw
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let toolsets = match raw.toolsets.as_deref() {
         Some(value) => {
             let mut names: Vec<String> = Vec::new();
@@ -784,6 +971,13 @@ fn validate_chat_flags(
             (Some(model), None) => Some(model.clone()),
             (None, _) => None,
         },
+        images,
+        stream_json,
+        create_if_missing: raw.create_if_missing,
+        run_budget: raw.run_budget,
+        source,
+        verbose: raw.verbose,
+        quiet: raw.quiet,
         ..ResolvedChatFlags::default()
     };
     if needs_paths {
@@ -815,15 +1009,152 @@ fn validate_chat_flags(
 /// on the missing key before any store is opened; with
 /// credentials present, unknown requests keep their named exit-1
 /// error from [`resolve_resume_session`]. No request is a no-op.
-fn resolve_pending_resume(db_path: &Path, resolved: &mut ResolvedChatFlags) -> Result<(), String> {
+/// `--query-file` transport (upstream `_read_query_file`,
+/// `hermes_cli/main_query_file.py`): read the single query from a
+/// file (`-` = stdin), UTF-8 with BOM tolerance and lossy decode;
+/// a missing/unreadable or empty file refuses with exit 2 naming
+/// the path, before any store work. The content lands in
+/// `raw.query` so every downstream consumer (prompt intent,
+/// stream-json gate, single-turn dispatch) sees one query field.
+/// Clap already refuses `-q` + `--query-file` together; the
+/// programmatic guard mirrors upstream's belt-and-braces check.
+fn apply_query_file(raw: &mut RawChatFlags) -> Result<(), (u8, String)> {
+    let Some(path) = raw.query_file.clone() else {
+        return Ok(());
+    };
+    if raw.query.is_some() {
+        return Err((
+            2,
+            "Error: -q/--query and --query-file are mutually exclusive. Nothing was changed."
+                .to_owned(),
+        ));
+    }
+    let bytes = if path == "-" {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buf)
+            .map_err(|e| (2, format!("Error: cannot read --query-file -: {e}")))?;
+        buf
+    } else {
+        std::fs::read(&path)
+            .map_err(|e| (2, format!("Error: cannot read --query-file {path}: {e}")))?
+    };
+    let text = String::from_utf8_lossy(&bytes)
+        .trim_start_matches('\u{feff}')
+        .to_owned();
+    if text.trim().is_empty() {
+        return Err((
+            2,
+            format!("Error: --query-file {path} is empty. Nothing was changed."),
+        ));
+    }
+    raw.query = Some(text);
+    Ok(())
+}
+
+fn resolve_pending_resume(
+    store: &StoreHolder,
+    db_path: &Path,
+    resolved: &mut ResolvedChatFlags,
+) -> Result<(), String> {
     if let Some(request) = resolved.resume_request.take() {
-        resolved.session_id = Some(resolve_resume_session(
-            db_path,
-            &request,
-            resolved.in_dir.as_deref(),
-        )?);
+        match resolve_resume_session(db_path, &request, resolved.in_dir.as_deref()) {
+            Ok(id) => resolved.session_id = Some(id),
+            Err(error) => match &request {
+                // `--create-if-missing` (upstream `_resolve_continue_arg`,
+                // `main.py` #86794): `-c <name>` with no matching
+                // session creates a fresh titled session and proceeds
+                // — deterministic for programmatic callers instead of
+                // a silent no-op.
+                ResumeRequest::ByName(name) if resolved.create_if_missing => {
+                    let name = name.clone();
+                    let session_id =
+                        create_titled_session(store, &name, resolved.source.as_deref())?;
+                    if !resolved.quiet {
+                        eprintln!("created session '{name}' ({session_id})");
+                    }
+                    resolved.session_id = Some(session_id);
+                }
+                ResumeRequest::Latest if resolved.create_if_missing => {
+                    eprintln!(
+                        "--create-if-missing requires a session name: `-c <name> --create-if-missing`"
+                    );
+                    return Err(error);
+                }
+                ResumeRequest::ByName(_) => {
+                    return Err(format!(
+                        "{error} Use 'hermes sessions list' to see available sessions, or pass --create-if-missing to start a new session with that title."
+                    ));
+                }
+                ResumeRequest::Latest => return Err(error),
+            },
+        }
     }
     Ok(())
+}
+
+/// Mint a fresh session id for `--create-if-missing` (no uuid dep in
+/// this crate): time-nanos x pid x process counter, collision-checked
+/// against the store.
+fn mint_session_id(store: &StoreHolder) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = u128::from(std::process::id());
+        let candidate = format!("{:x}{:x}{:x}", nanos ^ (pid << 64), pid, counter);
+        if hermes_store::SessionRepo::load_session(store, &SessionId::new(candidate.clone()))
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return candidate;
+        }
+    }
+    format!(
+        "hermes-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+/// Create a fresh session titled `title` in the profile's own store
+/// (upstream `create_titled_session`): the row carries the run's
+/// `--source` tag (default `cli`) and the title with user
+/// provenance so auto-titling never overwrites it. Returns the new
+/// session id; creation failure is a named error (programmatic
+/// callers rely on `--create-if-missing` being deterministic).
+fn create_titled_session(
+    store: &StoreHolder,
+    title: &str,
+    source: Option<&str>,
+) -> Result<String, String> {
+    let session_id = mint_session_id(store);
+    let sid = SessionId::new(session_id.clone());
+    hermes_store::SessionRepo::ensure_session(
+        store,
+        &EnsureSessionRequest {
+            session_id: sid.clone(),
+            source: source.unwrap_or("cli").to_owned(),
+            parent_session_id: None,
+            model: None,
+            user_id: None,
+            session_key: None,
+        },
+    )
+        .map_err(|e| {
+            format!("No session found matching '{title}' and a new titled session could not be created ({e}). Nothing was changed.")
+        })?;
+    store.set_session_title(&sid, title).map_err(|e| {
+        format!("No session found matching '{title}' and a new titled session could not be created ({e}). Nothing was changed.")
+    })?;
+    Ok(session_id)
 }
 
 /// Apply resolved chat overrides onto a built context (model,
@@ -845,6 +1176,287 @@ fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &Re
     if let Some(session_id) = &resolved.session_id {
         ctx.session_id = session_id.clone();
     }
+}
+
+/// Run one git command in `cwd`, returning trimmed stdout or a
+/// named error carrying git's stderr (never shell-interpreted).
+fn git_capture(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
+/// Create an isolated worktree under `<repo>/.worktrees/` from the
+/// repo containing `start` (upstream `_setup_worktree`,
+/// `hermes_cli/worktree_ops.py`, reachable core): branch
+/// `hermes/hermes-<id>` from local `HEAD` (upstream's default syncs
+/// the fetched remote tip first; no fetch happens here), the
+/// `.worktrees/` dir gitignored, returned path is the new tree.
+/// Outside a git repository this is the named upstream refusal.
+fn create_chat_worktree_in(start: &Path) -> Result<PathBuf, String> {
+    let repo_root = git_capture(start, &["rev-parse", "--show-toplevel"]).map_err(|_| {
+        "--worktree requires being inside a git repository. \
+         cd into your project repo first, then run hermes -w"
+            .to_owned()
+    })?;
+    let repo_root = PathBuf::from(repo_root);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique = format!(
+        "{:08x}",
+        (nanos ^ u128::from(std::process::id()) << 32) & 0xffff_ffff
+    );
+    let wt_name = format!("hermes-{unique}");
+    let branch = format!("hermes/{wt_name}");
+    let worktrees_dir = repo_root.join(".worktrees");
+    std::fs::create_dir_all(&worktrees_dir)
+        .map_err(|e| format!("cannot create {}: {e}", worktrees_dir.display()))?;
+    // `_ensure_worktrees_gitignored`: keep the trees out of status.
+    let gitignore = repo_root.join(".gitignore");
+    let ignored = std::fs::read_to_string(&gitignore)
+        .map(|text| text.lines().any(|line| line.trim() == ".worktrees/"))
+        .unwrap_or(false);
+    if !ignored {
+        use std::io::Write as _;
+        let mut needs_newline = false;
+        if let Ok(text) = std::fs::read_to_string(&gitignore)
+            && !text.is_empty()
+            && !text.ends_with('\n')
+        {
+            needs_newline = true;
+        }
+        if let Ok(mut fh) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&gitignore)
+        {
+            if needs_newline {
+                let _ = fh.write_all(b"\n");
+            }
+            let _ = fh.write_all(b".worktrees/\n");
+        }
+    }
+    let wt_path = worktrees_dir.join(&wt_name);
+    git_capture(
+        &repo_root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            wt_path.to_str().unwrap_or_default(),
+            "HEAD",
+        ],
+    )
+    .map_err(|e| format!("git worktree add failed: {e}"))?;
+    Ok(wt_path)
+}
+
+/// `-w/--worktree` for this invocation: create the worktree from
+/// the current directory and chdir into it (upstream
+/// `_setup_worktree` + TERMINAL_CWD publish). The tree is kept
+/// after the run (upstream reaps clean trees on exit behind
+/// dirty/unpushed checks; this build keeps the tree and prints
+/// its path so the operator can remove it explicitly).
+fn setup_chat_worktree(quiet: bool) -> Result<(), (u8, String)> {
+    let cwd = std::env::current_dir().map_err(|e| (1, format!("--worktree: {e}")))?;
+    let wt_path = create_chat_worktree_in(&cwd)
+        .map_err(|e| (1, format!("error: {e}. Nothing was changed.")))?;
+    std::env::set_current_dir(&wt_path).map_err(|e| {
+        (
+            1,
+            format!(
+                "error: --worktree: cannot change into {}: {e}. Nothing was changed.",
+                wt_path.display()
+            ),
+        )
+    })?;
+    if !quiet {
+        println!("✓ Worktree created: {}", wt_path.display());
+    }
+    Ok(())
+}
+
+/// One stream-json sink line (upstream `StreamJsonEmitter._emit`,
+/// `hermes_cli/stream_json.py`): the event object plus a
+/// millisecond `timestamp`, one JSON object per line.
+fn stream_json_line(mut event: serde_json::Value) -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let serde_json::Value::Object(map) = &mut event {
+        map.insert("timestamp".to_owned(), serde_json::json!(ms));
+    }
+    event.to_string()
+}
+
+/// Stream-json observer (upstream `StreamJsonEmitter`): text
+/// deltas become `text` events, tool starts `tool_use`, finished
+/// tools `tool_result` with output capped at 5000 chars (upstream
+/// `_TOOL_OUTPUT_CAP`). The sink is injectable for tests; the
+/// production sink writes flushed lines to stdout.
+struct StreamJsonObserver {
+    sink: Arc<dyn Fn(&str) + Send + Sync>,
+    tool_started: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+}
+
+impl StreamJsonObserver {
+    fn stdout_sink() -> Arc<dyn Fn(&str) + Send + Sync> {
+        Arc::new(|line| {
+            println!("{line}");
+        })
+    }
+
+    fn emit(&self, event: serde_json::Value) {
+        let line = stream_json_line(event);
+        (self.sink)(&line);
+    }
+}
+
+impl hermes_agent::TurnObserver for StreamJsonObserver {
+    fn on_text_delta(&self, fragment: &str) {
+        if !fragment.is_empty() {
+            self.emit(serde_json::json!({"type": "text", "text": fragment}));
+        }
+    }
+
+    fn on_tool_call_start(&self, name: &str) {
+        self.tool_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned(), Instant::now());
+        self.emit(serde_json::json!({"type": "tool_use", "name": name}));
+    }
+
+    fn on_tool_call_args(&self, _name: &str, _fragment: &str) {}
+
+    fn on_tool_result(&self, name: &str, is_error: bool, preview: &str) {
+        self.on_tool_result_full(name, is_error, preview, preview, &serde_json::Value::Null);
+    }
+
+    fn on_tool_result_full(
+        &self,
+        name: &str,
+        is_error: bool,
+        _preview: &str,
+        full_result: &str,
+        _arguments: &serde_json::Value,
+    ) {
+        let started = self
+            .tool_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        let duration_ms = started.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+        let output = if full_result.chars().count() > 5000 {
+            let head: String = full_result.chars().take(5000).collect();
+            format!("{head}...")
+        } else {
+            full_result.to_owned()
+        };
+        self.emit(serde_json::json!({
+            "type": "tool_result",
+            "name": name,
+            "output": output,
+            "duration_ms": duration_ms,
+            "is_error": is_error,
+        }));
+    }
+}
+
+/// Verbose observer (upstream `-v/--verbose` display tier):
+/// one stderr preview line per tool call/result. The sink is
+/// injectable for tests; production writes to stderr.
+struct VerboseObserver {
+    sink: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl hermes_agent::TurnObserver for VerboseObserver {
+    fn on_text_delta(&self, _fragment: &str) {}
+
+    fn on_tool_call_start(&self, name: &str) {
+        (self.sink)(&format!("[tool] {name}"));
+    }
+
+    fn on_tool_call_args(&self, _name: &str, _fragment: &str) {}
+
+    fn on_tool_result(&self, name: &str, is_error: bool, preview: &str) {
+        let mark = if is_error { "error" } else { "ok" };
+        (self.sink)(&format!("[tool] {name} ({mark}): {preview}"));
+    }
+}
+
+/// Session token totals `(input, output, cache_read, cache_write)`
+/// from the profile store row, best-effort zeros (stream-json
+/// result envelope deltas; a missing row reads as zero).
+fn session_token_totals(ctx: &ChatContext) -> (i64, i64, i64, i64) {
+    let counts = ctx.store.with_connection(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
+             COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0) \
+             FROM sessions WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query([ctx.session_id.as_str()])?;
+        match rows.next()? {
+            Some(row) => Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            )),
+            None => Ok((0, 0, 0, 0)),
+        }
+    });
+    counts.unwrap_or((0, 0, 0, 0))
+}
+
+/// Run `fut` under the `--run-budget` wall-clock cap when set:
+/// elapsing aborts the turn future with a named budget error
+/// (upstream caps provider stale timeouts to the remaining budget
+/// and injects an 80% wrap-up notice; this build's reachable
+/// mirror is the hard deadline — see the module notes).
+async fn with_run_budget<F>(budget: Option<f64>, fut: F) -> Result<F::Output, String>
+where
+    F: std::future::Future,
+{
+    match budget {
+        None => Ok(fut.await),
+        Some(seconds) => match tokio::time::timeout(Duration::from_secs_f64(seconds), fut).await {
+            Ok(output) => Ok(output),
+            Err(_) => Err(format!(
+                "run budget of {seconds}s exceeded; the turn was aborted (--run-budget)"
+            )),
+        },
+    }
+}
+
+/// Ensure the session row for `session_id` carries the run's
+/// `--source` tag when it is first created by this run (the store's
+/// ensure-conflict rule keeps an existing row's source, mirroring
+/// upstream's explicit-source session stamping). No-op without a tag.
+fn ensure_chat_session_source(ctx: &ChatContext, session_id: &str, source: Option<&str>) {
+    let Some(source) = source else { return };
+    let _ = hermes_store::SessionRepo::ensure_session(
+        ctx.store.as_ref(),
+        &EnsureSessionRequest {
+            session_id: SessionId::new(session_id.to_owned()),
+            source: source.to_owned(),
+            parent_session_id: None,
+            model: None,
+            user_id: None,
+            session_key: None,
+        },
+    );
 }
 
 /// Dispatch-level toolset filter: tools outside the selected
@@ -1095,8 +1707,13 @@ struct Cli {
         help = "save one trajectory sample to a UUID-named file"
     )]
     save_sample: bool,
-    /// Verbose logging (legacy runner, `legacy_cli.py:54`).
-    #[arg(long = "verbose", help = "verbose logging")]
+    /// Verbose logging (legacy runner, `legacy_cli.py:54`;
+    /// upstream chat `-v/--verbose`).
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        help = "verbose output (tool-call previews on stderr)"
+    )]
     verbose: bool,
     /// Characters shown in tool-call log previews (legacy runner, `legacy_cli.py:55-56`).
     #[arg(
@@ -1173,6 +1790,74 @@ struct Cli {
         help = "change into DIR before starting or resuming (scopes 'latest' resume to DIR's workspace)"
     )]
     in_dir: Option<String>,
+    /// Run in an isolated git worktree (upstream `-w/--worktree`,
+    /// `_parser.py`): creates `<repo>/.worktrees/hermes-<id>` on
+    /// branch `hermes/<id>` from local HEAD and chdirs into it.
+    #[arg(
+        short = 'w',
+        long = "worktree",
+        help = "run in an isolated git worktree (for parallel agents on the same repo)"
+    )]
+    worktree: bool,
+    /// Quiet mode (upstream chat `-Q/--quiet`): suppress banner and
+    /// tool previews; only the final response and session info print.
+    #[arg(
+        short = 'Q',
+        long = "quiet",
+        help = "quiet mode: suppress banner, spinner, and tool previews"
+    )]
+    quiet: bool,
+    /// Read the single query from a file instead of the command line
+    /// (upstream chat `--query-file`; `-` reads stdin). Mutually
+    /// exclusive with `-q/--query`.
+    #[arg(
+        long = "query-file",
+        value_name = "PATH",
+        conflicts_with = "query",
+        help = "read the single query from PATH instead of the command line ('-' reads stdin)"
+    )]
+    query_file: Option<String>,
+    /// Optional local image path to attach to a single query
+    /// (upstream chat `--image`).
+    #[arg(
+        long = "image",
+        value_name = "PATH",
+        help = "local image path to attach to the query turn"
+    )]
+    image: Option<String>,
+    /// Output format for a single query (upstream chat `--format`):
+    /// `text` (default) or `stream-json` (JSONL events; implies
+    /// quiet; requires `-q/--query-file`; cannot combine with `--tui`).
+    #[arg(
+        long = "format",
+        value_name = "FORMAT",
+        value_parser = ["text", "stream-json"],
+        help = "output format for a single query (text, or stream-json JSONL events)"
+    )]
+    output_format: Option<String>,
+    /// With `-c <name>`: create a titled session when none matches
+    /// instead of failing (upstream chat `--create-if-missing`).
+    #[arg(
+        long = "create-if-missing",
+        help = "with -c <name>: create a new titled session if no session matches the name"
+    )]
+    create_if_missing: bool,
+    /// Wall-clock budget in seconds for each single run (upstream
+    /// chat `--run-budget`); the turn aborts when it elapses.
+    #[arg(
+        long = "run-budget",
+        value_name = "SECONDS",
+        help = "wall-clock budget in seconds for each run (turn aborts when it elapses)"
+    )]
+    run_budget: Option<f64>,
+    /// Session source tag recorded on sessions created by this run
+    /// (upstream chat `--source`, default `cli`).
+    #[arg(
+        long = "source",
+        value_name = "NAME",
+        help = "session source tag for sessions created by this run (default: cli)"
+    )]
+    source: Option<String>,
     /// Launch the TUI instead of the classic REPL (upstream `--tui`).
     #[arg(
         long = "tui",
@@ -1520,7 +2205,14 @@ fn unknown_tokens_are_unavailable(tokens: &[String], query_intent_present: bool)
 /// presence admits an unknown head as a legacy prompt. Every
 /// other legacy flag (`--model`, `--verbose`, `--yolo`, …) is
 /// a modifier and never admits on its own (Hexe #5 M1).
-const QUERY_CARRYING_FLAGS: &[&str] = &["-q", "--query", "-z", "--oneshot", "--message"];
+const QUERY_CARRYING_FLAGS: &[&str] = &[
+    "-q",
+    "--query",
+    "--query-file",
+    "-z",
+    "--oneshot",
+    "--message",
+];
 
 /// The one honest line for an unknown top-level command.
 fn unknown_command_notice(head: &str) -> String {
@@ -1624,6 +2316,11 @@ const LEGACY_PROMPT_VALUE_FLAGS: &[&str] = &[
     "--log_prefix_chars",
     "--cpu-profile",
     "--usage-file",
+    "--query-file",
+    "--image",
+    "--format",
+    "--run-budget",
+    "--source",
 ];
 
 /// Top-level boolean legacy flags (prompt intent).
@@ -1648,6 +2345,12 @@ const LEGACY_PROMPT_BOOL_FLAGS: &[&str] = &[
     "--checkpoints",
     "--accept-hooks",
     "--no-restore-cwd",
+    "--worktree",
+    "-w",
+    "--quiet",
+    "-Q",
+    "--create-if-missing",
+    "-v",
 ];
 
 /// Token-role scan of raw argv shared by
@@ -3343,6 +4046,73 @@ struct ChatArgs {
         help = "change into DIR before starting or resuming (scopes 'latest' resume to DIR's workspace)"
     )]
     in_dir: Option<String>,
+    /// Verbose output (upstream chat `-v/--verbose`): tool-call
+    /// previews on stderr during the turn.
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        help = "verbose output (tool-call previews on stderr)"
+    )]
+    verbose: bool,
+    /// Quiet mode (upstream chat `-Q/--quiet`).
+    #[arg(
+        short = 'Q',
+        long = "quiet",
+        help = "quiet mode: suppress banner, spinner, and tool previews"
+    )]
+    quiet: bool,
+    /// Read the single query from a file (upstream `--query-file`;
+    /// `-` reads stdin). Mutually exclusive with `-q/--query`.
+    #[arg(
+        long = "query-file",
+        value_name = "PATH",
+        conflicts_with = "query",
+        help = "read the single query from PATH instead of the command line ('-' reads stdin)"
+    )]
+    query_file: Option<String>,
+    /// Local image path to attach to the query turn (upstream `--image`).
+    #[arg(
+        long = "image",
+        value_name = "PATH",
+        help = "local image path to attach to the query turn"
+    )]
+    image: Option<String>,
+    /// Output format (upstream `--format`): `text` or `stream-json`.
+    #[arg(
+        long = "format",
+        value_name = "FORMAT",
+        value_parser = ["text", "stream-json"],
+        help = "output format for a single query (text, or stream-json JSONL events)"
+    )]
+    output_format: Option<String>,
+    /// With `-c <name>`: create a titled session when none matches
+    /// (upstream `--create-if-missing`).
+    #[arg(
+        long = "create-if-missing",
+        help = "with -c <name>: create a new titled session if no session matches the name"
+    )]
+    create_if_missing: bool,
+    /// Run in an isolated git worktree (upstream `-w/--worktree`).
+    #[arg(
+        short = 'w',
+        long = "worktree",
+        help = "run in an isolated git worktree (for parallel agents on the same repo)"
+    )]
+    worktree: bool,
+    /// Wall-clock budget in seconds per run (upstream `--run-budget`).
+    #[arg(
+        long = "run-budget",
+        value_name = "SECONDS",
+        help = "wall-clock budget in seconds for each run (turn aborts when it elapses)"
+    )]
+    run_budget: Option<f64>,
+    /// Session source tag (upstream `--source`, default `cli`).
+    #[arg(
+        long = "source",
+        value_name = "NAME",
+        help = "session source tag for sessions created by this run (default: cli)"
+    )]
+    source: Option<String>,
     /// Launch the TUI instead of the classic REPL (upstream `--tui`).
     #[arg(
         long = "tui",
@@ -3539,57 +4309,85 @@ struct CronCreateArgs {
         help = "catch-up window override in minutes (0-1440; 0 = never catch up)"
     )]
     grace_minutes: Option<u64>,
-    /// Refused at create: the cron store has no model column in this
-    /// build, and the runner cannot execute script/monitor jobs.
-    /// Defined so the refusal names the flag (exit 1) instead of
-    /// clap's unknown-flag exit 2; never stored silently.
+    /// Pin this job to a specific inference model (upstream
+    /// `--model`): stored on the job and honored at fire time;
+    /// omit to follow the profile model.
     #[arg(
         long = "model",
         value_name = "MODEL",
-        help = "pin a model (not available in this build: refused)"
+        help = "pin this job to a specific inference model"
     )]
     model: Option<String>,
+    /// Lock the CURRENT profile model (and its provider) onto this
+    /// job (upstream `--pin`); ignored when `--model` is given.
+    #[arg(
+        long = "pin",
+        help = "lock the current profile model (and provider) onto this job"
+    )]
+    pin: bool,
     #[arg(
         long = "provider",
         value_name = "SLUG",
-        help = "pin a provider (not available in this build: refused)"
+        help = "inference provider paired with --model"
     )]
     provider: Option<String>,
+    /// Refused at create (exit 1 by name): the cron store has no
+    /// reasoning-effort column in this build. Defined so the
+    /// refusal names the flag instead of clap's unknown-flag
+    /// exit 2; never stored silently.
     #[arg(
         long = "reasoning-effort",
         value_name = "LEVEL",
         help = "pin reasoning effort (not available in this build: refused)"
     )]
     reasoning_effort: Option<String>,
+    /// Pre-run script under `<home>/scripts/` (upstream `--script`):
+    /// its stdout is injected into the agent prompt each run; with
+    /// `--no-agent` the script IS the job.
     #[arg(
         long = "script",
         value_name = "PATH",
-        help = "script job (not available in this build: refused)"
+        help = "pre-run script under the profile scripts directory (stdout injected into the prompt)"
     )]
     script: Option<String>,
     #[arg(
         long = "no-agent",
-        help = "script-only job (not available in this build: refused)"
+        help = "script-only job: deliver script stdout verbatim, run no model"
     )]
     no_agent: bool,
+    /// Monitor source script (upstream `--monitor-script`):
+    /// unchanged output suppresses the agent run; changed output
+    /// injects a MONITOR CHANGE DETECTED block. Mutually exclusive
+    /// with `--monitor-url`; incompatible with `--no-agent`.
     #[arg(
         long = "monitor-script",
         value_name = "PATH",
-        help = "monitor job (not available in this build: refused)"
+        conflicts_with = "monitor_url",
+        help = "monitor source script (agent runs only when its output changes)"
     )]
     monitor_script: Option<String>,
     #[arg(
         long = "monitor-url",
         value_name = "URL",
-        help = "monitor job (not available in this build: refused)"
+        help = "monitor source URL (agent runs only when its body changes)"
     )]
     monitor_url: Option<String>,
+    /// Absolute cwd for the job's scripts/tools (upstream
+    /// `--workdir`); validated to exist at create/edit.
     #[arg(
         long = "workdir",
         value_name = "DIR",
-        help = "job working directory (not available in this build: refused)"
+        help = "absolute working directory for this job's scripts"
     )]
     workdir: Option<String>,
+    /// Python interpreter for `.py` script/monitor jobs (upstream
+    /// `--interpreter`).
+    #[arg(
+        long = "interpreter",
+        value_name = "PATH",
+        help = "Python interpreter for .py script jobs"
+    )]
+    interpreter: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -3698,61 +4496,84 @@ struct CronEditArgs {
         help = "catch-up window override in minutes (0-1440), or empty to restore the computed window"
     )]
     grace_minutes: Option<String>,
-    /// Refused at edit (see [`CronCreateArgs::model`]): no backing
-    /// columns or runner support in this build.
+    /// Pin a model (upstream `--model`); empty string clears the pin.
     #[arg(
         long = "model",
         value_name = "MODEL",
-        help = "pin a model (not available in this build: refused)"
+        help = "pin this job to a specific inference model (empty clears)"
     )]
     model: Option<String>,
+    /// Lock the CURRENT profile model onto this job (upstream
+    /// `--pin`); mutually exclusive with `--unpin`.
+    #[arg(
+        long = "pin",
+        help = "lock the current profile model (and provider) onto this job",
+        conflicts_with = "unpin"
+    )]
+    pin: bool,
+    /// Release the model pin (upstream `--unpin`).
+    #[arg(
+        long = "unpin",
+        help = "release the model pin so the job follows the profile model again"
+    )]
+    unpin: bool,
     #[arg(
         long = "provider",
         value_name = "SLUG",
-        help = "pin a provider (not available in this build: refused)"
+        help = "inference provider paired with --model (empty clears)"
     )]
     provider: Option<String>,
+    /// Refused at edit (see [`CronCreateArgs::reasoning_effort`]):
+    /// no backing column in this build.
     #[arg(
         long = "reasoning-effort",
         value_name = "LEVEL",
         help = "pin reasoning effort (not available in this build: refused)"
     )]
     reasoning_effort: Option<String>,
+    /// Replace the pre-run script; empty string clears it.
     #[arg(
         long = "script",
         value_name = "PATH",
-        help = "script job (not available in this build: refused)"
+        help = "pre-run script under the profile scripts directory (empty clears)"
     )]
     script: Option<String>,
     #[arg(
         long = "no-agent",
-        help = "script-only job (not available in this build: refused)"
+        help = "script-only job: deliver script stdout verbatim, run no model",
+        conflicts_with = "agent"
     )]
     no_agent: bool,
-    #[arg(
-        long = "agent",
-        help = "LLM-driven job (not available in this build: refused)",
-        conflicts_with = "no_agent"
-    )]
+    #[arg(long = "agent", help = "LLM-driven job (disable --no-agent)")]
     agent: bool,
+    /// Set/replace the monitor source script; empty clears.
     #[arg(
         long = "monitor-script",
         value_name = "PATH",
-        help = "monitor job (not available in this build: refused)"
+        conflicts_with = "monitor_url",
+        help = "monitor source script (agent runs only when its output changes; empty clears)"
     )]
     monitor_script: Option<String>,
     #[arg(
         long = "monitor-url",
         value_name = "URL",
-        help = "monitor job (not available in this build: refused)"
+        help = "monitor source URL (agent runs only when its body changes; empty clears)"
     )]
     monitor_url: Option<String>,
+    /// Set the job working directory; empty clears.
     #[arg(
         long = "workdir",
         value_name = "DIR",
-        help = "job working directory (not available in this build: refused)"
+        help = "absolute working directory for this job's scripts (empty clears)"
     )]
     workdir: Option<String>,
+    /// Set the `.py` interpreter; empty clears.
+    #[arg(
+        long = "interpreter",
+        value_name = "PATH",
+        help = "Python interpreter for .py script jobs (empty clears)"
+    )]
+    interpreter: Option<String>,
 }
 
 /// `hermes model [<name>]` (Rust extension beyond upstream's
@@ -9676,6 +10497,48 @@ async fn execute_manual_cron_run(
             job.platform
         ));
     }
+    // Monitor gate (upstream `_apply_monitor_gate`, shared with the
+    // tick path): evaluate the cheap source before assembling.
+    // Unchanged suppresses the run (silent settle under the claim);
+    // a source failure settles the attempt `failed` naming the
+    // monitor (hash untouched); changed/first persists the
+    // detection stamp after the claim and injects its block into
+    // the turn prompt as runtime data (upstream keeps monitor
+    // context on its own unscanned-strict seam, distinct from the
+    // user-authored prompt scanned below).
+    let monitor_outcome = if job.has_monitor() {
+        Some(
+            hermes_cron::scheduler::evaluate_monitor(
+                home,
+                job,
+                hermes_cron::script_exec::script_timeout_from_env(),
+                None,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let monitor_failed: Option<String> = match &monitor_outcome {
+        Some(hermes_cron::scheduler::MonitorOutcome::Failed { error }) => Some(format!(
+            "⚠ Cron monitor '{}' source failed\n\n{error}",
+            job.name.as_deref().unwrap_or(&job.id)
+        )),
+        _ => None,
+    };
+    let monitor_unchanged = matches!(
+        monitor_outcome,
+        Some(hermes_cron::scheduler::MonitorOutcome::Unchanged)
+    );
+    let monitor_changed: Option<(String, String, String)> = match monitor_outcome {
+        Some(hermes_cron::scheduler::MonitorOutcome::Changed {
+            hash,
+            output,
+            context_block,
+            ..
+        }) => Some((hash, output, context_block)),
+        _ => None,
+    };
     let assembled = build_job_prompt(job, skills_roots, extra_prompt)
         .map_err(|e| format!("{e}. Job not run; nothing was changed."))?;
     // Tiered prompt scan BEFORE claiming (Python
@@ -9683,7 +10546,7 @@ async fn execute_manual_cron_run(
     // the loose assembled scan on the sanitized text; skill-less
     // jobs get the strict scan. A block claims nothing and runs
     // nothing.
-    let prompt = hermes_cron::scan_assembled_cron_prompt(&assembled, !job.skills.is_empty())
+    let mut prompt = hermes_cron::scan_assembled_cron_prompt(&assembled, !job.skills.is_empty())
         .map_err(|e| format!("{e} Job not run; nothing was changed."))?;
     let Some(claim) = claim_cron_job_for_run(home, &job.id, owner)? else {
         let fresh = cron_job_fresh(home, &job.id)?;
@@ -9727,6 +10590,58 @@ async fn execute_manual_cron_run(
              (attempt booked failed). Re-run to use the updated job."
                 .to_owned(),
         );
+    }
+    // Monitor verdicts settle under the claim (snapshot already
+    // rechecked above): failure books `failed` with the alert,
+    // unchanged books silent delivered with no turn, changed
+    // persists detection BEFORE the turn and rides the prompt.
+    if let Some(alert) = &monitor_failed {
+        finish_cron_run(
+            home,
+            &job.id,
+            &claim.token,
+            &claim.attempt_id,
+            false,
+            Some(alert),
+        )
+        .map_err(|e| {
+            format!("job run failed ({alert}) and its result could not be recorded: {e}")
+        })?;
+        return Ok(CronRunReport {
+            job: cron_job_fresh(home, &job.id)?,
+            executed: true,
+            execution_success: false,
+            output: None,
+            error: Some(alert.clone()),
+            skip_reason: None,
+        });
+    }
+    if monitor_unchanged {
+        finish_cron_run(home, &job.id, &claim.token, &claim.attempt_id, true, None).map_err(
+            |e| format!("job run was suppressed but its result could not be recorded: {e}"),
+        )?;
+        return Ok(CronRunReport {
+            job: cron_job_fresh(home, &job.id)?,
+            executed: true,
+            execution_success: true,
+            output: None,
+            error: None,
+            skip_reason: Some(
+                "monitor output unchanged; agent run suppressed (no_change)".to_owned(),
+            ),
+        });
+    }
+    if let Some((hash, output, block)) = &monitor_changed {
+        let changed_ts = jiff::ZonedDateTime::now().timestamp().as_second();
+        if let Err(e) =
+            hermes_cron::scheduler::persist_monitor_state(home, &job.id, hash, output, changed_ts)
+        {
+            eprintln!(
+                "hermes-agent cron: monitor state persist failed for job {}: {e}",
+                job.id
+            );
+        }
+        prompt = format!("{prompt}\n\n{block}");
     }
     let heartbeat_home = home.to_path_buf();
     let heartbeat_job = job.id.clone();
@@ -10395,6 +11310,134 @@ async fn run_one_turn(
     run_one_turn_inner(ctx, user_text, 0, overrides).await
 }
 
+/// One standard-path turn returning the raw result (stream-json
+/// terminal envelope; text callers use [`run_one_turn`]).
+async fn run_one_turn_result(
+    ctx: &ChatContext,
+    user_text: &str,
+    overrides: &ChatOverrides,
+) -> Result<hermes_agent::TurnResult, String> {
+    run_one_turn_inner_ex_result(ctx, user_text, 0, overrides, &[], false, None).await
+}
+
+/// One budgeted single turn as final text (budget abort surfaces
+/// as the named `--run-budget` error).
+async fn run_one_turn_budgeted(
+    ctx: &ChatContext,
+    user_text: &str,
+    overrides: &ChatOverrides,
+) -> Result<String, String> {
+    let budget = overrides.run_budget_secs;
+    let turn = run_one_turn(ctx, user_text, overrides);
+    match with_run_budget(budget, turn).await {
+        Ok(result) => result,
+        Err(error) => Err(error),
+    }
+}
+
+/// Execute one prompt to completion for the chat single-turn
+/// surfaces (`--oneshot`, `-q/--query`, positional words) honoring
+/// `--format`, `--run-budget`, and the observer wired into
+/// `overrides`:
+///
+/// - stream-json: `system/init` first (before the turn, so a failed
+///   start still yields init + result), text/tool events via the
+///   observer, one terminal `result` envelope whose token counts
+///   are the session-row deltas across the turn, and the
+///   stderr `session_id:` line (upstream `-Q` contract). Nothing
+///   else reaches stdout.
+/// - text: the final reply printed exactly as before.
+async fn run_single_turn_output(
+    ctx: &ChatContext,
+    prompt: &str,
+    overrides: &ChatOverrides,
+) -> Result<(), String> {
+    if overrides.stream_json {
+        let started = Instant::now();
+        println!(
+            "{}",
+            stream_json_line(serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "model": ctx.model,
+                "session_id": ctx.session_id,
+            }))
+        );
+        let before = session_token_totals(ctx);
+        let turn = run_one_turn_result(ctx, prompt, overrides);
+        let outcome = match with_run_budget(overrides.run_budget_secs, turn).await {
+            Ok(result) => result,
+            Err(error) => Err(error),
+        };
+        let after = session_token_totals(ctx);
+        let delta = |b: i64, a: i64| (a - b).max(0);
+        let tokens = serde_json::json!({
+            "input": delta(before.0, after.0),
+            "output": delta(before.1, after.1),
+            "total": delta(before.0, after.0) + delta(before.1, after.1),
+            "cache_read": delta(before.2, after.2),
+            "cache_write": delta(before.3, after.3),
+        });
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match outcome {
+            Ok(result) => {
+                let exit_code = if result.failed { 1 } else { 0 };
+                let failure = if result.failed {
+                    Some(
+                        result
+                            .final_response
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| result.turn_exit_reason.clone()),
+                    )
+                } else {
+                    None
+                };
+                let mut event = serde_json::json!({
+                    "type": "result",
+                    "session_id": ctx.session_id,
+                    "exit_code": exit_code,
+                    "text": result.final_response.clone().unwrap_or_default(),
+                    "tokens": tokens,
+                    "duration_ms": duration_ms,
+                });
+                if result.failed
+                    && let serde_json::Value::Object(map) = &mut event
+                {
+                    map.insert(
+                        "error".to_owned(),
+                        serde_json::json!(result.turn_exit_reason),
+                    );
+                }
+                println!("{}", stream_json_line(event));
+                eprintln!("\nsession_id: {}", ctx.session_id);
+                match failure {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
+            }
+            Err(error) => {
+                let event = serde_json::json!({
+                    "type": "result",
+                    "session_id": ctx.session_id,
+                    "exit_code": 1,
+                    "text": "",
+                    "tokens": tokens,
+                    "duration_ms": duration_ms,
+                    "error": error,
+                });
+                println!("{}", stream_json_line(event));
+                eprintln!("\nsession_id: {}", ctx.session_id);
+                Err(error)
+            }
+        }
+    } else {
+        let text = run_one_turn_budgeted(ctx, prompt, overrides).await?;
+        println!("{text}");
+        Ok(())
+    }
+}
+
 /// Preloaded-skill prefix for a fresh session's first turn
 /// (upstream `-s/--skills`: bodies ride the first user turn when
 /// the stored transcript is still empty; later turns carry them
@@ -10505,6 +11548,32 @@ async fn run_one_turn_inner_ex_steer(
     unattended: bool,
     steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
 ) -> Result<String, String> {
+    let result = run_one_turn_inner_ex_result(
+        ctx,
+        user_text,
+        depth,
+        overrides,
+        deny_tools,
+        unattended,
+        steer_inbox,
+    )
+    .await?;
+    final_reply(&result)
+}
+
+/// [`run_one_turn_inner_ex_steer`] returning the raw turn result
+/// (stream-json `--format` consumes the typed outcome for its
+/// terminal envelope).
+#[allow(clippy::too_many_arguments)]
+async fn run_one_turn_inner_ex_result(
+    ctx: &ChatContext,
+    user_text: &str,
+    depth: u8,
+    overrides: &ChatOverrides,
+    deny_tools: &[&str],
+    unattended: bool,
+    steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
+) -> Result<hermes_agent::TurnResult, String> {
     // REPL/oneshot have no prompt surface: the gate runs with a
     // DenyPrompt (fail closed). Safe commands run; Ask/Dangerous
     // commands are BLOCKED. This deliberately diverges from the
@@ -10553,14 +11622,17 @@ async fn run_one_turn_inner_ex_steer(
             denied: deny_tools.iter().map(|name| (*name).to_owned()).collect(),
         })
     };
-    run_turn_with_steer(
+    // `--source`: stamp the tag on a session this run creates
+    // before the turn seeds it (existing rows keep their source).
+    ensure_chat_session_source(ctx, &ctx.session_id, overrides.source.as_deref());
+    run_turn_with_result_steer(
         ctx,
         &effective_text,
-        &[],
+        &overrides.images,
         chat_transport_for(ctx, overrides.provider.as_deref())?,
         registry,
         chat_agent_config(ctx),
-        None,
+        overrides.observer.clone(),
         None,
         steer_inbox,
     )
@@ -11105,13 +12177,23 @@ fn produce_lines(tx: mpsc::Sender<String>) {
     }
 }
 
+/// Whether the REPL banner prints: TTY only, and never under
+/// `-Q/--quiet` (upstream quiet suppresses the banner).
+fn repl_banner_enabled(quiet: bool, stdin_is_terminal: bool) -> bool {
+    stdin_is_terminal && !quiet
+}
+
 async fn run_repl(ctx: &ChatContext, overrides: &ChatOverrides) -> Result<(), String> {
-    if std::io::stdin().is_terminal() {
+    if repl_banner_enabled(overrides.quiet, std::io::stdin().is_terminal()) {
         println!(
             "hermes-agent — profile {} ready; type a message, /exit or Ctrl-D to quit",
             ctx.profile_name
         );
     }
+    // `--image` attaches to the first turn only (upstream single
+    // query semantics); later turns run imageless.
+    let mut owned_overrides = overrides.clone();
+    let mut first_turn = true;
     let (tx, mut rx) = mpsc::channel::<String>(32);
     let producer = tokio::task::spawn_blocking(move || produce_lines(tx));
     while let Some(line) = rx.recv().await {
@@ -11129,7 +12211,11 @@ async fn run_repl(ctx: &ChatContext, overrides: &ChatOverrides) -> Result<(), St
             eprintln!("error: unknown command: {text} (try /help)");
             continue;
         }
-        match run_one_turn(ctx, &text, overrides).await {
+        if !first_turn {
+            owned_overrides.images.clear();
+        }
+        first_turn = false;
+        match run_one_turn_budgeted(ctx, &text, &owned_overrides).await {
             Ok(reply) => {
                 println!("{reply}");
                 if ctx.runtime_footer_enabled {
@@ -12996,6 +14082,23 @@ pub(crate) fn cron_add_job(
 /// store columns the CLI surface pins (`tz`, `grace_minutes`).
 /// Same strict prompt scan and open-failure split as the core.
 #[allow(clippy::too_many_arguments)]
+/// Execution-mode pins carried into a created job (upstream
+/// `create_job` fields): model/provider pins, pre-run script,
+/// script-only mode, monitor source, workdir, interpreter. All
+/// default to unset for ordinary prompt jobs.
+#[derive(Debug, Default)]
+struct CronCreatePins {
+    model: Option<String>,
+    provider: Option<String>,
+    script: Option<String>,
+    no_agent: bool,
+    monitor_script: Option<String>,
+    monitor_url: Option<String>,
+    workdir: Option<String>,
+    interpreter: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)] // shared add core: schedule/deliver/skill/tz/pin bundle mirrors the store schema
 fn cron_add_job_full(
     home: &Path,
     schedule: hermes_cron::Schedule,
@@ -13008,6 +14111,7 @@ fn cron_add_job_full(
     skills: Vec<String>,
     tz: String,
     grace_minutes: Option<i64>,
+    pins: &CronCreatePins,
 ) -> Result<hermes_cron::Job, (bool, String)> {
     if let Err(blocked) = hermes_cron::scan_cron_prompt(prompt) {
         return Err((false, blocked));
@@ -13023,95 +14127,43 @@ fn cron_add_job_full(
     job.skills = skills;
     job.tz = tz;
     job.grace_minutes = grace_minutes;
+    job.model = pins.model.clone();
+    job.provider = pins.provider.clone();
+    job.script = pins.script.clone();
+    job.no_agent = pins.no_agent;
+    job.monitor_script = pins.monitor_script.clone();
+    job.monitor_url = pins.monitor_url.clone();
+    job.workdir = pins.workdir.clone();
+    job.interpreter = pins.interpreter.clone();
     store
         .create_job(&job, &jiff::ZonedDateTime::now())
         .map_err(|e| (false, e.to_string()))
 }
 
-/// Cron create/edit pin flags this build cannot honor (bundled
-/// so the refusal check stays one small struct, not ten args).
-#[derive(Clone, Copy)]
-struct CronPinFlags<'a> {
-    model: &'a Option<String>,
-    provider: &'a Option<String>,
-    reasoning_effort: &'a Option<String>,
-    script: &'a Option<String>,
-    no_agent: bool,
-    agent: bool,
-    monitor_script: &'a Option<String>,
-    monitor_url: &'a Option<String>,
-    workdir: &'a Option<String>,
+/// Resolve the `--pin` target: the profile's current configured
+/// model (and its provider pin when set). `None` when no model is
+/// configured — the caller refuses by name instead of storing an
+/// empty pin.
+fn resolve_cron_pin(home: &Path) -> Option<(String, Option<String>)> {
+    let model = config_model_at(home).filter(|m| !m.trim().is_empty())?;
+    Some((model, config_model_provider_at(home)))
 }
 
-/// First refused cron create/edit pin, in a fixed order. The
-/// store has no model/provider/reasoning columns in this build
-/// and the runner executes prompt jobs only, so these pins must
-/// refuse at the surface — never store a job that would silently
-/// ignore them or no-op at fire time.
-fn cron_pin_refusal(surface: &str, pins: &CronPinFlags<'_>) -> Option<String> {
-    let CronPinFlags {
-        model,
-        provider,
-        reasoning_effort,
-        script,
-        no_agent,
-        agent,
-        monitor_script,
-        monitor_url,
-        workdir,
-    } = pins;
-    let pins: [(&str, bool, &str); 9] = [
-        (
-            "--script",
-            script.is_some(),
-            "script jobs are not wired in this build (the runner executes prompt jobs only)",
-        ),
-        (
-            "--no-agent",
-            *no_agent,
-            "no-agent script execution is not wired in this build (the runner executes prompt jobs only)",
-        ),
-        (
-            "--agent",
-            *agent,
-            "jobs are always LLM-driven in this build; --agent only matters with --no-agent/--script, which are not wired",
-        ),
-        (
-            "--monitor-script",
-            monitor_script.is_some(),
-            "monitor jobs are not wired in this build (the runner executes prompt jobs only)",
-        ),
-        (
-            "--monitor-url",
-            monitor_url.is_some(),
-            "monitor jobs are not wired in this build (the runner executes prompt jobs only)",
-        ),
-        (
-            "--workdir",
-            workdir.is_some(),
-            "per-job working directories are not wired in this build (jobs run in the profile context)",
-        ),
-        (
-            "--model",
-            model.is_some(),
-            "the cron store has no model column in this build, so a model pin cannot be honored",
-        ),
-        (
-            "--provider",
-            provider.is_some(),
-            "the cron store has no provider column in this build, so a provider pin cannot be honored",
-        ),
-        (
-            "--reasoning-effort",
-            reasoning_effort.is_some(),
-            "the cron store has no reasoning-effort column in this build, so a reasoning pin cannot be honored",
-        ),
-    ];
-    pins.into_iter()
-        .find(|(_, present, _)| *present)
-        .map(|(flag, _, reason)| {
-            format!("hermes cron {surface} {flag}: not available in this build: {reason}. Nothing was changed.")
-        })
+/// The one cron create/edit pin this build still cannot honor:
+/// `--reasoning-effort` (the store has no reasoning-effort column).
+/// Every other upstream pin flag (`--model`/`--provider`/`--pin`/
+/// `--script`/`--no-agent`/`--monitor-*`/`--workdir`/
+/// `--interpreter`) is wired into the store fields and the runner.
+/// Refusing by name (exit 1) beats clap's unknown-flag exit 2 and
+/// beats silently storing a pin nothing honors.
+fn cron_reasoning_refusal(surface: &str, reasoning_effort: &Option<String>) -> Option<String> {
+    reasoning_effort.as_ref().map(|_| {
+        format!(
+            "hermes cron {surface} --reasoning-effort: not available in this build: \
+             the cron store has no reasoning-effort column, so a reasoning pin cannot be honored. \
+             Nothing was changed."
+        )
+    })
 }
 
 /// Parse an edit `--grace-minutes` raw value: empty clears to the
@@ -13203,6 +14255,18 @@ pub(crate) struct CronEditSpec {
     /// Grace override: `Some(Some(n))` sets minutes,
     /// `Some(None)` clears back to the computed window.
     pub grace_minutes: Option<Option<i64>>,
+    /// Script/monitor/workdir/interpreter/model/provider pins:
+    /// outer `None` = untouched, `Some(None)` = cleared (empty
+    /// string at the CLI surface).
+    pub script: Option<Option<String>>,
+    pub workdir: Option<Option<String>>,
+    pub interpreter: Option<Option<String>>,
+    pub model: Option<Option<String>>,
+    pub provider: Option<Option<String>>,
+    pub monitor_script: Option<Option<String>>,
+    pub monitor_url: Option<Option<String>>,
+    /// `Some(true)` = `--no-agent`, `Some(false)` = `--agent`.
+    pub no_agent: Option<bool>,
 }
 
 impl CronEditSpec {
@@ -13220,6 +14284,14 @@ impl CronEditSpec {
             || !self.skills_remove.is_empty()
             || self.tz.is_some()
             || self.grace_minutes.is_some()
+            || self.script.is_some()
+            || self.workdir.is_some()
+            || self.interpreter.is_some()
+            || self.model.is_some()
+            || self.provider.is_some()
+            || self.monitor_script.is_some()
+            || self.monitor_url.is_some()
+            || self.no_agent.is_some()
     }
 }
 
@@ -13262,6 +14334,14 @@ pub(crate) fn cron_update_job(
         enabled: spec.paused.map(|paused| !paused),
         tz: spec.tz.clone(),
         grace_minutes: spec.grace_minutes,
+        script: spec.script.clone(),
+        workdir: spec.workdir.clone(),
+        interpreter: spec.interpreter.clone(),
+        model: spec.model.clone(),
+        provider: spec.provider.clone(),
+        monitor_script: spec.monitor_script.clone(),
+        monitor_url: spec.monitor_url.clone(),
+        no_agent: spec.no_agent,
         ..hermes_cron::JobPatch::default()
     };
     if let Some((platform, target)) = &spec.deliver {
@@ -15576,23 +16656,37 @@ fn split_cron_deliver(deliver: Option<&str>) -> Result<(String, String), String>
 /// the prompt is required (clap collects the words, the
 /// parser refuses a schedule with no prompt text).
 fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
-    if let Some(line) = cron_pin_refusal(
-        "create",
-        &CronPinFlags {
-            model: &args.model,
-            provider: &args.provider,
-            reasoning_effort: &args.reasoning_effort,
-            script: &args.script,
-            no_agent: args.no_agent,
-            agent: false,
-            monitor_script: &args.monitor_script,
-            monitor_url: &args.monitor_url,
-            workdir: &args.workdir,
-        },
-    ) {
+    if let Some(line) = cron_reasoning_refusal("create", &args.reasoning_effort) {
         eprintln!("{line}");
         return ExitCode::FAILURE;
     }
+    // `--pin` locks the current profile model/provider onto the
+    // job (upstream); an explicit `--model` wins and `--pin` is
+    // then ignored. With no configured model the pin refuses by
+    // name instead of storing an empty pin.
+    let (pin_model, pin_provider) = if args.pin && args.model.is_none() {
+        match resolve_cron_pin(home) {
+            Some((model, provider)) => (Some(model), provider),
+            None => {
+                eprintln!(
+                    "hermes cron create --pin: no current model is configured for this profile, so there is no model to pin. Nothing was changed."
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let pins = CronCreatePins {
+        model: args.model.clone().or(pin_model),
+        provider: args.provider.clone().or(pin_provider),
+        script: args.script.clone(),
+        no_agent: args.no_agent,
+        monitor_script: args.monitor_script.clone(),
+        monitor_url: args.monitor_url.clone(),
+        workdir: args.workdir.clone(),
+        interpreter: args.interpreter.clone(),
+    };
     // Validate the zone pin before schedule parsing or any store
     // access, so a bad zone changes nothing.
     let tz_name = match &args.timezone {
@@ -15609,8 +16703,30 @@ fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
     let (schedule, prompt) = match tui::parse_cron_schedule_arg(&rest) {
         Ok(parsed) => parsed,
         Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
+            // Upstream create makes the prompt optional when a
+            // script/monitor source carries the job (`--script` /
+            // `--monitor-*`): a schedule-only argv then creates a
+            // prompt-less job the store validates by mode.
+            if pins.script.is_some() || pins.monitor_script.is_some() || pins.monitor_url.is_some()
+            {
+                let tz = match hermes_cron::schedule::resolve_zone(&tz_name) {
+                    Ok(tz) => tz,
+                    Err(e2) => {
+                        eprintln!("{e2}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match hermes_cron::parse_schedule_str(&rest, &tz, &jiff::ZonedDateTime::now()) {
+                    Ok(schedule) => (schedule, String::new()),
+                    Err(_) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
     // CLI create shares the tool/edit `--deliver` normalization
@@ -15639,6 +16755,7 @@ fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
         flatten_skill_args(&args.skill),
         tz_name,
         args.grace_minutes.map(|n| n as i64),
+        &pins,
     ) {
         Ok(created) => {
             println!(
@@ -15656,6 +16773,27 @@ fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
             }
             if !created.skills.is_empty() {
                 println!("Skills: {}", created.skills.join(", "));
+            }
+            if let Some(model) = &created.model {
+                println!("Model: {model}");
+            }
+            if let Some(provider) = &created.provider {
+                println!("Provider: {provider}");
+            }
+            if let Some(script) = &created.script {
+                println!("Script: {script}");
+            }
+            if created.no_agent {
+                println!("No-agent: script output delivered verbatim");
+            }
+            if let Some(monitor) = &created.monitor_script {
+                println!("Monitor script: {monitor}");
+            }
+            if let Some(monitor) = &created.monitor_url {
+                println!("Monitor URL: {monitor}");
+            }
+            if let Some(workdir) = &created.workdir {
+                println!("Workdir: {workdir}");
             }
             if origin_mapped {
                 println!(
@@ -15807,23 +16945,26 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
 /// `hermes cron edit <id> [flags]`: patch through the shared
 /// `cron_update_job` core (TUI `/cron edit` uses the same core).
 fn run_cron_edit(home: &Path, args: CronEditArgs) -> ExitCode {
-    if let Some(line) = cron_pin_refusal(
-        "edit",
-        &CronPinFlags {
-            model: &args.model,
-            provider: &args.provider,
-            reasoning_effort: &args.reasoning_effort,
-            script: &args.script,
-            no_agent: args.no_agent,
-            agent: args.agent,
-            monitor_script: &args.monitor_script,
-            monitor_url: &args.monitor_url,
-            workdir: &args.workdir,
-        },
-    ) {
+    if let Some(line) = cron_reasoning_refusal("edit", &args.reasoning_effort) {
         eprintln!("{line}");
         return ExitCode::FAILURE;
     }
+    // `--pin`/`--unpin` (upstream, mutually exclusive by clap):
+    // pin locks the current profile model/provider; unpin clears
+    // both so the job follows the profile model again.
+    let (pin_model, pin_provider) = if args.pin {
+        match resolve_cron_pin(home) {
+            Some((model, provider)) => (Some(model), provider),
+            None => {
+                eprintln!(
+                    "hermes cron edit --pin: no current model is configured for this profile, so there is no model to pin. Nothing was changed."
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        (None, None)
+    };
     let tz_pin = match &args.timezone {
         Some(value) if value.trim().is_empty() => {
             eprintln!(
@@ -15895,6 +17036,32 @@ fn run_cron_edit(home: &Path, args: CronEditArgs) -> ExitCode {
         clear_skills: args.clear_skills,
         tz: tz_pin,
         grace_minutes: grace_pin,
+        script: args.script.clone().map(Some),
+        workdir: args.workdir.clone().map(Some),
+        interpreter: args.interpreter.clone().map(Some),
+        model: if args.unpin {
+            Some(None)
+        } else if pin_model.is_some() {
+            Some(Some(pin_model.clone().expect("pin model resolved")))
+        } else {
+            args.model.clone().map(Some)
+        },
+        provider: if args.unpin {
+            Some(None)
+        } else if pin_provider.is_some() {
+            Some(Some(pin_provider.clone().expect("pin provider resolved")))
+        } else {
+            args.provider.clone().map(Some)
+        },
+        monitor_script: args.monitor_script.clone().map(Some),
+        monitor_url: args.monitor_url.clone().map(Some),
+        no_agent: if args.no_agent {
+            Some(true)
+        } else if args.agent {
+            Some(false)
+        } else {
+            None
+        },
     };
     if !spec.any_field() {
         eprintln!(
@@ -19169,6 +20336,16 @@ async fn run_tui_subcommand(
         Some("--skills")
     } else if raw.query.is_some() {
         Some("--query")
+    } else if raw.image.is_some() {
+        Some("--image")
+    } else if raw.source.is_some() {
+        Some("--source")
+    } else if raw.run_budget.is_some() {
+        Some("--run-budget")
+    } else if raw.verbose {
+        Some("--verbose")
+    } else if raw.quiet {
+        Some("--quiet")
     } else {
         None
     };
@@ -19196,7 +20373,7 @@ async fn run_tui_subcommand(
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = resolve_pending_resume(&resume_db, resolved) {
+    if let Err(e) = resolve_pending_resume(&ctx.store, &resume_db, resolved) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -19471,6 +20648,14 @@ async fn main() -> ExitCode {
         if let Some(Command::Chat(chat)) = &cli.command {
             raw.merge_chat(chat);
         }
+        // `--query-file` content lands in `raw.query` before
+        // validation (stream-json gate, prompt dispatch) — upstream
+        // `_read_query_file` runs before agent init for the same
+        // reason. Exit 2 naming the path, nothing opened yet.
+        if let Err((code, line)) = apply_query_file(&mut raw) {
+            eprintln!("{line}");
+            return ExitCode::from(code);
+        }
         let resolved = match validate_chat_flags(&raw, &profile) {
             Ok(resolved) => resolved,
             Err((code, line)) => {
@@ -19487,6 +20672,16 @@ async fn main() -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
+        // `-w/--worktree` (upstream `_setup_worktree`): create the
+        // isolated tree from the (possibly `--in`-redirected) cwd
+        // and chdir into it before any context/store opens, so the
+        // session workspace is the tree. Refusal names the reason.
+        if raw.worktree
+            && let Err((code, line)) = setup_chat_worktree(raw.quiet)
+        {
+            eprintln!("{line}");
+            return ExitCode::from(code);
+        }
         (raw, resolved)
     } else {
         (RawChatFlags::default(), ResolvedChatFlags::default())
@@ -19495,11 +20690,21 @@ async fn main() -> ExitCode {
     // Legacy single-query runner: no subcommand, no --oneshot, and at
     // least one legacy flag or positional prompt word (`agent/legacy_cli.py`).
     // Bare invocation keeps the chat default below (full-CLI parity).
+    // The legacy runner honors none of the W12-B chat-only
+    // surfaces (stream-json envelope, image attachment, run
+    // budget deadline, source tag): invocations carrying them
+    // route to the standard chat path below instead of silently
+    // dropping the flag.
     let legacy_requested = cli.command.is_none()
         && cli.oneshot.is_none()
         && !raw_tui
+        && !resolved_flags.stream_json
+        && resolved_flags.images.is_empty()
+        && resolved_flags.run_budget.is_none()
+        && resolved_flags.source.is_none()
         && (!cli.prompt.is_empty()
             || cli.query.is_some()
+            || raw_flags.query_file.is_some()
             || cli.list_tools
             || cli.model.is_some()
             || cli.api_key.is_some()
@@ -19514,7 +20719,9 @@ async fn main() -> ExitCode {
         let request = LegacyRequest {
             fields: LegacyClapFields {
                 prompt: cli.prompt.clone(),
-                query: cli.query.clone(),
+                // `--query-file` content already landed in
+                // `raw_flags.query` (apply_query_file above).
+                query: raw_flags.query.clone().or_else(|| cli.query.clone()),
                 model: cli.model.clone(),
                 api_key: cli.api_key.clone(),
                 base_url: cli.base_url.clone(),
@@ -19618,32 +20825,46 @@ async fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                if let Err(e) = resolve_pending_resume(&resume_db, &mut resolved_flags) {
+                if let Err(e) = resolve_pending_resume(&ctx.store, &resume_db, &mut resolved_flags)
+                {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
                 }
                 apply_chat_overrides(&mut ctx, &raw_flags, &resolved_flags);
-                let overrides = resolved_flags.overrides();
+                let mut overrides = resolved_flags.overrides();
+                // Observer wiring: stream-json events win over the
+                // verbose previews; quiet (or stream-json's implied
+                // quiet) suppresses verbose previews entirely.
+                if overrides.stream_json {
+                    overrides.observer = Some(Arc::new(StreamJsonObserver {
+                        sink: StreamJsonObserver::stdout_sink(),
+                        tool_started: std::sync::Mutex::new(std::collections::HashMap::new()),
+                    }));
+                } else if overrides.verbose && !overrides.quiet {
+                    overrides.observer = Some(Arc::new(VerboseObserver {
+                        sink: Arc::new(|line| eprintln!("{line}")),
+                    }));
+                }
                 if let Some(prompt) = oneshot_prompt {
-                    match run_one_turn(&ctx, &prompt, &overrides).await {
-                        Ok(text) => {
-                            println!("{text}");
-                            ExitCode::SUCCESS
-                        }
+                    match run_single_turn_output(&ctx, &prompt, &overrides).await {
+                        Ok(()) => ExitCode::SUCCESS,
                         Err(e) => {
                             eprintln!("error: {e}");
                             ExitCode::FAILURE
                         }
                     }
                 } else if let Some(query) = &raw_flags.query {
-                    match run_one_turn(&ctx, query, &overrides).await {
-                        Ok(text) => {
-                            println!("{text}");
-                            if std::io::stdin().is_terminal() {
+                    match run_single_turn_output(&ctx, query, &overrides).await {
+                        Ok(()) => {
+                            if !overrides.stream_json && std::io::stdin().is_terminal() {
                                 // Seeded interactive session: the
                                 // query was submitted as turn one and
-                                // the classic REPL continues.
-                                match run_repl(&ctx, &overrides).await {
+                                // the classic REPL continues. The
+                                // `--image` attachment rode turn one;
+                                // clear it so the REPL does not replay it.
+                                let mut repl_overrides = overrides.clone();
+                                repl_overrides.images.clear();
+                                match run_repl(&ctx, &repl_overrides).await {
                                     Ok(()) => ExitCode::SUCCESS,
                                     Err(e) => {
                                         eprintln!("error: {e}");
@@ -19661,11 +20882,8 @@ async fn main() -> ExitCode {
                     }
                 } else if !chat.prompt.is_empty() {
                     let prompt = chat.prompt.join(" ");
-                    match run_one_turn(&ctx, &prompt, &overrides).await {
-                        Ok(text) => {
-                            println!("{text}");
-                            ExitCode::SUCCESS
-                        }
+                    match run_single_turn_output(&ctx, &prompt, &overrides).await {
+                        Ok(()) => ExitCode::SUCCESS,
                         Err(e) => {
                             eprintln!("error: {e}");
                             ExitCode::FAILURE
@@ -20517,6 +21735,7 @@ impl hermes_acp::AgentFactory for AcpChatAgentFactory {
             toolsets: None,
             toolset_filters: legacy_tools::ToolsetFilters::default(),
             skill_bodies: Vec::new(),
+            ..ChatOverrides::default()
         };
         let concrete = cli_tool_registry_with_runner(
             &ctx.skills_roots,
@@ -26560,7 +27779,8 @@ mod tests {
         .expect("keyed preflight passes");
         drop(ctx);
         let paths = effective_profile_paths(&resolver, "default").expect("paths");
-        let err = resolve_pending_resume(&paths.state_db, &mut resolved)
+        let store = StoreHolder::open_own_db(&paths.state_db).expect("store");
+        let err = resolve_pending_resume(&store, &paths.state_db, &mut resolved)
             .expect_err("unknown resume id still named");
         assert!(err.contains("no such session"), "{err}");
         assert!(err.contains("no-such-session"), "{err}");
@@ -26755,51 +27975,702 @@ mod tests {
     }
 
     #[test]
-    fn cron_pin_refusal_names_first_pin_and_passes_clean() {
-        let none: Option<String> = None;
-        let clean = CronPinFlags {
-            model: &none,
-            provider: &none,
-            reasoning_effort: &none,
-            script: &none,
-            no_agent: false,
-            agent: false,
-            monitor_script: &none,
-            monitor_url: &none,
-            workdir: &none,
-        };
-        assert!(cron_pin_refusal("create", &clean).is_none());
-        let model = Some("gpt-4o".to_owned());
-        let line = cron_pin_refusal(
-            "create",
-            &CronPinFlags {
-                model: &model,
-                ..clean
-            },
-        )
-        .expect("model pin");
-        assert!(line.contains("hermes cron create --model"), "{line}");
+    fn cron_reasoning_refusal_names_only_reasoning_effort() {
+        assert!(cron_reasoning_refusal("create", &None).is_none());
+        assert!(cron_reasoning_refusal("edit", &None).is_none());
+        let line = cron_reasoning_refusal("create", &Some("high".to_owned()))
+            .expect("reasoning pin refused");
+        assert!(
+            line.contains("hermes cron create --reasoning-effort"),
+            "{line}"
+        );
         assert!(line.contains("Nothing was changed"), "{line}");
-        let script = Some("/tmp/x.sh".to_owned());
-        let line = cron_pin_refusal(
-            "edit",
-            &CronPinFlags {
-                model: &model,
-                script: &script,
-                ..clean
-            },
-        )
-        .expect("script pin wins order");
-        assert!(line.contains("--script"), "{line}");
-        let line = cron_pin_refusal(
+        let line = cron_reasoning_refusal("edit", &Some("low".to_owned()))
+            .expect("reasoning pin refused at edit");
+        assert!(
+            line.contains("hermes cron edit --reasoning-effort"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn chat_new_flags_parse_on_both_surfaces() {
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "chat",
+            "-q",
+            "hello",
+            "--format",
+            "stream-json",
+            "--source",
+            "tool",
+            "--run-budget",
+            "5",
+            "-w",
+            "-Q",
+            "-v",
+            "--create-if-missing",
+            "-c",
+            "thread-x",
+            "--image",
+            "cat.png",
+        ])
+        .expect("chat flags parse");
+        let Some(Command::Chat(chat)) = &cli.command else {
+            panic!("expected chat subcommand: {:?}", cli.command);
+        };
+        assert!(chat.worktree && chat.quiet && chat.verbose && chat.create_if_missing);
+        assert_eq!(chat.output_format.as_deref(), Some("stream-json"));
+        assert_eq!(chat.source.as_deref(), Some("tool"));
+        assert_eq!(chat.run_budget, Some(5.0));
+        assert_eq!(chat.image.as_deref(), Some("cat.png"));
+        assert_eq!(chat.continue_last, Some(Some("thread-x".to_owned())));
+        // Raw merge carries every flag through to the resolved set.
+        let mut raw = RawChatFlags::from_cli(&cli);
+        raw.merge_chat(chat);
+        assert!(raw.worktree && raw.quiet && raw.verbose && raw.create_if_missing);
+        assert_eq!(raw.source.as_deref(), Some("tool"));
+        // Bare global surface parses the same flags.
+        let bare = Cli::try_parse_from([
+            "hermes-agent",
+            "-w",
+            "-Q",
+            "-v",
+            "-q",
+            "hi",
+            "--source",
+            "tool",
+        ])
+        .expect("bare flags parse");
+        assert!(bare.worktree && bare.quiet && bare.verbose);
+        assert_eq!(bare.source.as_deref(), Some("tool"));
+    }
+
+    #[test]
+    fn query_file_conflicts_with_query_at_parse() {
+        let err = Cli::try_parse_from([
+            "hermes-agent",
+            "chat",
+            "-q",
+            "hello",
+            "--query-file",
+            "prompt.txt",
+        ])
+        .expect_err("mutually exclusive");
+        let rendered = err.render().to_string();
+        assert!(rendered.contains("query"), "{rendered}");
+    }
+
+    #[test]
+    fn apply_query_file_reads_refuses_missing_and_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("prompt.txt");
+        std::fs::write(&file, "\u{feff}what is 2+2?\n").expect("write prompt");
+        let mut raw = RawChatFlags {
+            query_file: Some(file.to_string_lossy().into_owned()),
+            ..RawChatFlags::default()
+        };
+        apply_query_file(&mut raw).expect("read query file");
+        assert_eq!(raw.query.as_deref(), Some("what is 2+2?\n"));
+
+        let mut missing = RawChatFlags {
+            query_file: Some(dir.path().join("nope.txt").to_string_lossy().into_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = apply_query_file(&mut missing).expect_err("missing refuses");
+        assert_eq!(code, 2);
+        assert!(line.contains("cannot read --query-file"), "{line}");
+        assert!(line.contains("nope.txt"), "{line}");
+
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, "  \n").expect("write empty");
+        let mut blank = RawChatFlags {
+            query_file: Some(empty.to_string_lossy().into_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = apply_query_file(&mut blank).expect_err("empty refuses");
+        assert_eq!(code, 2);
+        assert!(line.contains("is empty"), "{line}");
+
+        let mut both = RawChatFlags {
+            query: Some("hello".to_owned()),
+            query_file: Some("prompt.txt".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, _) = apply_query_file(&mut both).expect_err("both refuse");
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn stream_json_and_run_budget_validation_matrix() {
+        // stream-json with a query validates and flips the flag.
+        let raw = RawChatFlags {
+            query: Some("hello".to_owned()),
+            output_format: Some("stream-json".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let resolved = validate_chat_flags(&raw, "default").expect("stream-json ok");
+        assert!(resolved.stream_json);
+        assert!(resolved.overrides().quiet, "stream-json implies quiet");
+        // Without -q/--query(-file): exit 2 (upstream protocol).
+        let raw = RawChatFlags {
+            output_format: Some("stream-json".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = validate_chat_flags(&raw, "default").expect_err("needs query");
+        assert_eq!(code, 2);
+        assert!(line.contains("requires -q/--query"), "{line}");
+        // With --tui: exit 2.
+        let raw = RawChatFlags {
+            query: Some("hello".to_owned()),
+            output_format: Some("stream-json".to_owned()),
+            tui: true,
+            ..RawChatFlags::default()
+        };
+        let (code, line) = validate_chat_flags(&raw, "default").expect_err("tui refused");
+        assert_eq!(code, 2);
+        assert!(line.contains("--tui"), "{line}");
+        // text format stays the default off-state.
+        let raw = RawChatFlags {
+            query: Some("hello".to_owned()),
+            ..RawChatFlags::default()
+        };
+        assert!(
+            !validate_chat_flags(&raw, "default")
+                .expect("ok")
+                .stream_json
+        );
+        // --run-budget must be positive and finite.
+        for bad in [0.0, -1.5, f64::INFINITY, f64::NAN] {
+            let raw = RawChatFlags {
+                run_budget: Some(bad),
+                ..RawChatFlags::default()
+            };
+            let (code, line) = validate_chat_flags(&raw, "default").expect_err("bad budget");
+            assert_eq!(code, 1);
+            assert!(line.contains("--run-budget"), "{line}");
+        }
+        let raw = RawChatFlags {
+            run_budget: Some(2.5),
+            ..RawChatFlags::default()
+        };
+        assert_eq!(
+            validate_chat_flags(&raw, "default").expect("ok").run_budget,
+            Some(2.5)
+        );
+    }
+
+    #[test]
+    fn image_validation_names_missing_and_unsupported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png = dir.path().join("cat.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").expect("png fixture");
+        let raw = RawChatFlags {
+            image: Some(png.to_string_lossy().into_owned()),
+            ..RawChatFlags::default()
+        };
+        let resolved = validate_chat_flags(&raw, "default").expect("png ok");
+        assert_eq!(resolved.images, vec![png]);
+        let raw = RawChatFlags {
+            image: Some(dir.path().join("gone.png").to_string_lossy().into_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = validate_chat_flags(&raw, "default").expect_err("missing image");
+        assert_eq!(code, 1);
+        assert!(line.contains("Image file not found"), "{line}");
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, "hi").expect("txt fixture");
+        let raw = RawChatFlags {
+            image: Some(txt.to_string_lossy().into_owned()),
+            ..RawChatFlags::default()
+        };
+        let (_, line) = validate_chat_flags(&raw, "default").expect_err("txt refused");
+        assert!(line.contains("Not a supported image file"), "{line}");
+    }
+
+    #[test]
+    fn stream_json_observer_emits_parseable_jsonl() {
+        let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&lines);
+        let observer = StreamJsonObserver {
+            sink: Arc::new(move |line| captured.lock().expect("lock").push(line.to_owned())),
+            tool_started: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        use hermes_agent::TurnObserver as _;
+        observer.on_text_delta("");
+        observer.on_text_delta("hello ");
+        observer.on_text_delta("world");
+        observer.on_tool_call_start("read_file");
+        observer.on_tool_result_full(
+            "read_file",
+            false,
+            "short",
+            "full result text",
+            &serde_json::json!({"path": "x"}),
+        );
+        let seen = lines.lock().expect("lock");
+        let kinds: Vec<String> = seen
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("parseable JSONL")["type"]
+                    .as_str()
+                    .expect("type")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(kinds, ["text", "text", "tool_use", "tool_result"]);
+        let result_event: serde_json::Value =
+            serde_json::from_str(&seen[3]).expect("tool_result parses");
+        assert_eq!(result_event["name"], "read_file");
+        assert_eq!(result_event["output"], "full result text");
+        assert_eq!(result_event["is_error"], false);
+        assert!(result_event["timestamp"].is_number());
+        // The init/result envelope builders round-trip too.
+        let init = stream_json_line(serde_json::json!({
+            "type": "system", "subtype": "init", "model": "m", "session_id": "s",
+        }));
+        let init: serde_json::Value = serde_json::from_str(&init).expect("init parses");
+        assert_eq!(init["subtype"], "init");
+        assert_eq!(init["model"], "m");
+    }
+
+    #[test]
+    fn verbose_observer_previews_and_quiet_banner_matrix() {
+        let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&lines);
+        let observer = VerboseObserver {
+            sink: Arc::new(move |line| captured.lock().expect("lock").push(line.to_owned())),
+        };
+        use hermes_agent::TurnObserver as _;
+        observer.on_tool_call_start("run_command");
+        observer.on_tool_result("run_command", true, "boom");
+        let seen = lines.lock().expect("lock");
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("[tool] run_command"), "{}", seen[0]);
+        assert!(seen[1].contains("error"), "{}", seen[1]);
+        assert!(repl_banner_enabled(false, true));
+        assert!(
+            !repl_banner_enabled(true, true),
+            "quiet suppresses the banner"
+        );
+        assert!(!repl_banner_enabled(false, false));
+    }
+
+    #[tokio::test]
+    async fn run_budget_aborts_a_stalled_turn() {
+        let outcome =
+            with_run_budget(Some(0.01), async { std::future::pending::<()>().await }).await;
+        let error = outcome.expect_err("budget aborts");
+        assert!(error.contains("run budget"), "{error}");
+        // No budget: the future runs to completion.
+        let done: Result<(), String> = with_run_budget(None, async {}).await;
+        assert!(done.is_ok());
+    }
+
+    #[test]
+    fn worktree_creates_isolated_tree_in_temp_git_repo() {
+        fn git(dir: &Path, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Hermes Test")
+                .env("GIT_AUTHOR_EMAIL", "test@localhost")
+                .env("GIT_COMMITTER_NAME", "Hermes Test")
+                .env("GIT_COMMITTER_EMAIL", "test@localhost")
+                .output()
+                .expect("git runs");
+            assert!(
+                status.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("file.txt"), "hello\n").expect("seed file");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "seed"]);
+        let wt_path = create_chat_worktree_in(&repo).expect("worktree created");
+        assert!(
+            wt_path.starts_with(repo.join(".worktrees")),
+            "{}",
+            wt_path.display()
+        );
+        assert!(
+            wt_path.join("file.txt").is_file(),
+            "tree carries the checkout"
+        );
+        assert!(
+            wt_path.join(".git").is_file(),
+            "worktree gitdir link present"
+        );
+        let branches = git_capture(&repo, &["branch", "--list", "hermes/*"]).expect("branches");
+        assert!(branches.contains("hermes/hermes-"), "{branches}");
+        let gitignore = std::fs::read_to_string(repo.join(".gitignore")).expect("gitignore");
+        assert!(gitignore.contains(".worktrees/"), "{gitignore}");
+        // Outside a repository: the named upstream refusal.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).expect("plain dir");
+        let err = create_chat_worktree_in(&plain).expect_err("outside repo refuses");
+        assert!(
+            err.contains("requires being inside a git repository"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn create_if_missing_creates_titled_session_with_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let store = StoreHolder::open_own_db(&db).expect("store");
+        // Without the flag: named miss, nothing created.
+        let mut resolved = ResolvedChatFlags {
+            resume_request: Some(ResumeRequest::ByName("thread-x".to_owned())),
+            ..ResolvedChatFlags::default()
+        };
+        let err = resolve_pending_resume(&store, &db, &mut resolved).expect_err("miss refuses");
+        assert!(err.contains("no such session"), "{err}");
+        assert!(err.contains("thread-x"), "{err}");
+        assert!(err.contains("--create-if-missing"), "{err}");
+        assert_eq!(resolved.session_id, None);
+        // With the flag: a titled session is created and resolved.
+        let mut resolved = ResolvedChatFlags {
+            resume_request: Some(ResumeRequest::ByName("thread-x".to_owned())),
+            create_if_missing: true,
+            source: Some("tool".to_owned()),
+            ..ResolvedChatFlags::default()
+        };
+        resolve_pending_resume(&store, &db, &mut resolved).expect("creates titled session");
+        let id = resolved.session_id.clone().expect("session id");
+        let reread =
+            resolve_resume_session(&db, &ResumeRequest::ByName("thread-x".to_owned()), None)
+                .expect("title resolves after create");
+        assert_eq!(reread, id);
+        {
+            use hermes_store::SessionRepo as _;
+            let row = store
+                .load_session(&SessionId::new(id))
+                .expect("load")
+                .expect("row");
+            assert_eq!(row.source, "tool");
+        }
+        // Bare `-c latest` with the flag warns but still refuses by name.
+        let mut resolved = ResolvedChatFlags {
+            resume_request: Some(ResumeRequest::Latest),
+            create_if_missing: true,
+            ..ResolvedChatFlags::default()
+        };
+        // A titled row exists now, so `latest` resolves; use a fresh
+        // empty store for the refusal arm instead.
+        drop(store);
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let empty_db = empty_dir.path().join("state.db");
+        let empty_store = StoreHolder::open_own_db(&empty_db).expect("empty store");
+        let err = resolve_pending_resume(&empty_store, &empty_db, &mut resolved)
+            .expect_err("latest still named without sessions");
+        assert!(err.contains("latest"), "{err}");
+    }
+
+    #[test]
+    fn source_tag_stamps_created_session_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = seed_test_context(dir.path());
+        ensure_chat_session_source(&ctx, "sess-source-test", Some("tool"));
+        use hermes_store::SessionRepo as _;
+        let row = ctx
+            .store
+            .load_session(&SessionId::new("sess-source-test".to_owned()))
+            .expect("load")
+            .expect("row stamped");
+        assert_eq!(row.source, "tool");
+        // No tag: no row created by the helper.
+        ensure_chat_session_source(&ctx, "sess-no-tag", None);
+        assert!(
+            ctx.store
+                .load_session(&SessionId::new("sess-no-tag".to_owned()))
+                .expect("load")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cron_create_wires_pins_into_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let workdir = home.join("work");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "cron",
             "create",
-            &CronPinFlags {
-                no_agent: true,
-                ..clean
-            },
+            "every",
+            "1h",
+            "ping",
+            "--name",
+            "watcher",
+            "--model",
+            "m1",
+            "--provider",
+            "anthropic",
+            "--script",
+            "watch.sh",
+            "--workdir",
+            &workdir.to_string_lossy(),
+            "--monitor-script",
+            "mon.sh",
+        ])
+        .expect("parse create");
+        let Some(Command::Cron(CronArgs {
+            command: Some(CronCommand::Create(args)),
+        })) = cli.command
+        else {
+            panic!("expected cron create: {:?}", cli.command);
+        };
+        assert_eq!(run_cron_create(home, args), ExitCode::SUCCESS);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+        let jobs = store.list_jobs().expect("list");
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(job.model.as_deref(), Some("m1"));
+        assert_eq!(job.provider.as_deref(), Some("anthropic"));
+        assert_eq!(job.script.as_deref(), Some("watch.sh"));
+        assert_eq!(job.monitor_script.as_deref(), Some("mon.sh"));
+        assert!(!job.no_agent);
+        let expected_workdir = workdir.canonicalize().expect("canonical workdir");
+        assert_eq!(
+            job.workdir.as_deref(),
+            Some(expected_workdir.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn cron_create_pin_locks_configured_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4\n",
         )
-        .expect("no-agent pin");
-        assert!(line.contains("--no-agent"), "{line}");
+        .expect("write config");
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "cron",
+            "create",
+            "every",
+            "1h",
+            "ping",
+            "--pin",
+        ])
+        .expect("parse pin create");
+        let Some(Command::Cron(CronArgs {
+            command: Some(CronCommand::Create(args)),
+        })) = cli.command
+        else {
+            panic!("expected cron create: {:?}", cli.command);
+        };
+        assert_eq!(run_cron_create(home, args), ExitCode::SUCCESS);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+        let job = store.list_jobs().expect("list")[0].clone();
+        assert_eq!(job.model.as_deref(), Some("anthropic/claude-sonnet-4"));
+        assert_eq!(job.provider.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    fn cron_create_reasoning_effort_refuses_and_stores_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "cron",
+            "create",
+            "every",
+            "1h",
+            "ping",
+            "--reasoning-effort",
+            "high",
+        ])
+        .expect("parse");
+        let Some(Command::Cron(CronArgs {
+            command: Some(CronCommand::Create(args)),
+        })) = cli.command
+        else {
+            panic!("expected cron create: {:?}", cli.command);
+        };
+        assert_eq!(run_cron_create(home, args), ExitCode::FAILURE);
+        assert!(!home.join("cron.db").exists(), "refusal creates nothing");
+    }
+
+    #[test]
+    fn cron_edit_sets_and_clears_pins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let workdir = home.join("work");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+        let job_id = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            let mut input = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(60).expect("interval"),
+                "ping",
+            );
+            input.model = Some("m0".to_owned());
+            store
+                .create_job(&input, &jiff::ZonedDateTime::now())
+                .expect("job")
+                .id
+        };
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "cron",
+            "edit",
+            &job_id,
+            "--model",
+            "m2",
+            "--provider",
+            "openai",
+            "--script",
+            "watch.sh",
+            "--workdir",
+            &workdir.to_string_lossy(),
+            "--monitor-url",
+            "https://example.invalid/feed",
+        ])
+        .expect("parse edit");
+        let Some(Command::Cron(CronArgs {
+            command: Some(CronCommand::Edit(args)),
+        })) = cli.command
+        else {
+            panic!("expected cron edit: {:?}", cli.command);
+        };
+        assert_eq!(run_cron_edit(home, args), ExitCode::SUCCESS);
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            let job = store.get_job(&job_id).expect("get").expect("row");
+            assert_eq!(job.model.as_deref(), Some("m2"));
+            assert_eq!(job.provider.as_deref(), Some("openai"));
+            assert_eq!(job.script.as_deref(), Some("watch.sh"));
+            assert_eq!(
+                job.monitor_url.as_deref(),
+                Some("https://example.invalid/feed")
+            );
+            assert!(job.workdir.is_some());
+        }
+        // Empty strings clear the pins (upstream edit grammar).
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "cron",
+            "edit",
+            &job_id,
+            "--model",
+            "",
+            "--provider",
+            "",
+            "--script",
+            "",
+            "--monitor-url",
+            "",
+            "--workdir",
+            "",
+        ])
+        .expect("parse clearing edit");
+        let Some(Command::Cron(CronArgs {
+            command: Some(CronCommand::Edit(args)),
+        })) = cli.command
+        else {
+            panic!("expected cron edit: {:?}", cli.command);
+        };
+        assert_eq!(run_cron_edit(home, args), ExitCode::SUCCESS);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+        let job = store.get_job(&job_id).expect("get").expect("row");
+        assert!(job.model.is_none() && job.provider.is_none());
+        assert!(job.script.is_none() && job.monitor_url.is_none() && job.workdir.is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_cron_monitor_fires_once_then_suppresses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let scripts = home.join("scripts");
+        std::fs::create_dir_all(&scripts).expect("scripts dir");
+        std::fs::write(scripts.join("state.txt"), "alpha").expect("state");
+        std::fs::write(
+            scripts.join("watch.sh"),
+            "#!/bin/sh\ncat \"$(dirname \"$0\")/state.txt\"\n",
+        )
+        .expect("watch script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                scripts.join("watch.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod");
+        }
+        let job = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            let mut input = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(60).expect("interval"),
+                "summarize the watched value",
+            );
+            input.monitor_script = Some("watch.sh".to_owned());
+            store
+                .create_job(&input, &jiff::ZonedDateTime::now())
+                .expect("job")
+        };
+        // First manual run: baseline fires a real turn carrying the block.
+        let runner = FakeCronRunner {
+            reply: Ok("cron reply".to_owned()),
+            seen_prompt: std::sync::Mutex::new(None),
+        };
+        let report = execute_manual_cron_run(home, &[], &job, None, "test", &runner)
+            .await
+            .expect("first manual run");
+        assert!(
+            report.executed && report.execution_success,
+            "executed={} success={}",
+            report.executed,
+            report.execution_success
+        );
+        let first_prompt = runner
+            .seen_prompt
+            .lock()
+            .expect("prompt lock")
+            .clone()
+            .expect("turn ran");
+        assert!(first_prompt.contains("Monitor Baseline"), "{first_prompt}");
+        // Second manual run, unchanged output: suppressed, no turn.
+        let stamped = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            store.get_job(&job.id).expect("get").expect("row")
+        };
+        assert!(stamped.monitor_hash.is_some(), "detection stamped");
+        let runner2 = FakeCronRunner {
+            reply: Ok("cron reply".to_owned()),
+            seen_prompt: std::sync::Mutex::new(None),
+        };
+        let report = execute_manual_cron_run(home, &[], &stamped, None, "test", &runner2)
+            .await
+            .expect("second manual run");
+        assert!(
+            report.executed && report.execution_success,
+            "executed={} success={}",
+            report.executed,
+            report.execution_success
+        );
+        assert!(
+            runner2.seen_prompt.lock().expect("prompt lock").is_none(),
+            "unchanged monitor must not run a turn"
+        );
+        assert!(
+            report
+                .skip_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no_change")),
+            "{:?}",
+            report.skip_reason
+        );
     }
 
     #[test]

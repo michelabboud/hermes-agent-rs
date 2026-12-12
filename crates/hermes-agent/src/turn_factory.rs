@@ -3949,7 +3949,17 @@ pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
             ) {
                 Ok(config) => {
                     registry
-                        .register_vision_analyze(config)
+                        .register_vision_analyze(config.clone())
+                        .map_err(|e| e.to_string())?;
+                    // `video_analyze` shares the vision transport
+                    // resolution (upstream's aux gate is the same
+                    // client probe; its handler falls back to the
+                    // vision/main model), so it registers exactly
+                    // when `vision_analyze` does.
+                    registry
+                        .register_video_analyze(hermes_tools::VideoToolConfig::from_vision_config(
+                            &config,
+                        ))
                         .map_err(|e| e.to_string())?;
                 }
                 Err(reason) => notice_vision_omitted(profile_home, &reason),
@@ -8931,6 +8941,10 @@ mod tests {
             model: None,
             provider: None,
             base_url: None,
+            monitor_script: None,
+            monitor_url: None,
+            monitor_hash: None,
+            monitor_changed_ts: None,
         };
 
         // Escaping symlink: hard refusal, body never enters prompt.

@@ -76,6 +76,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     model            TEXT,
     provider         TEXT,
     base_url         TEXT,
+    monitor_script   TEXT,
+    monitor_url      TEXT,
+    monitor_hash     TEXT,
+    monitor_changed_ts INTEGER,
     created_ts       INTEGER NOT NULL,
     updated_ts       INTEGER NOT NULL
 );
@@ -199,9 +203,33 @@ pub struct Job {
     pub provider: Option<String>,
     /// Pinned base URL (Python `base_url`); `None` follows profile config.
     pub base_url: Option<String>,
+    /// Cheap monitor source script under `<home>/scripts/` (Python
+    /// `monitor_script`); mutually exclusive with `monitor_url`.
+    pub monitor_script: Option<String>,
+    /// Cheap monitor source URL (Python `monitor_url`); mutually
+    /// exclusive with `monitor_script`.
+    pub monitor_url: Option<String>,
+    /// SHA-256 hex of the last agent-triggering monitor output
+    /// (Python `monitor_state.last_output_hash`); `None` on first run.
+    pub monitor_hash: Option<String>,
+    /// Unix seconds of the last monitor change (Python
+    /// `monitor_state.last_changed_at`).
+    pub monitor_changed_ts: Option<i64>,
 }
 
 impl Job {
+    /// True when this job carries a monitor source (Python
+    /// `job_has_monitor`, `cron/monitor.py`).
+    pub fn has_monitor(&self) -> bool {
+        self.monitor_script
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .monitor_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
     /// The per-job model/provider/base-url pins as the pass-through
     /// struct the turn port consumes (Python `model`/`provider`/
     /// `base_url` job fields, `cron/jobs.py` create_job schema).
@@ -269,6 +297,10 @@ pub struct NewJob {
     pub provider: Option<String>,
     /// Pinned base URL (Python `base_url`); trimmed, blank -> `None`.
     pub base_url: Option<String>,
+    /// Monitor source script (Python `monitor_script`).
+    pub monitor_script: Option<String>,
+    /// Monitor source URL (Python `monitor_url`).
+    pub monitor_url: Option<String>,
 }
 
 impl NewJob {
@@ -295,6 +327,8 @@ impl NewJob {
             model: None,
             provider: None,
             base_url: None,
+            monitor_script: None,
+            monitor_url: None,
         }
     }
 
@@ -380,6 +414,43 @@ fn normalize_workdir(value: &Option<String>) -> CronResult<Option<String>> {
 /// a real file under the profile scripts dir; the store has no home
 /// context to resolve against, so spaced filenames are refused here
 /// and reported instead of stored unresolvable.
+/// Monitor-mode invariants (Python `_validate_job_mode_invariants`,
+/// `cron/jobs_invariants.py`): exactly one monitor source, never
+/// combined with `no_agent` (the point of a monitor is to suppress
+/// or wake the AGENT on change).
+fn validate_monitor_invariants(
+    monitor_script: &Option<String>,
+    monitor_url: &Option<String>,
+    no_agent: bool,
+) -> CronResult<()> {
+    let has_script = monitor_script
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_url = monitor_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if has_script && has_url {
+        return Err(CronError::InvalidSchedule(
+            "monitor_script and monitor_url are mutually exclusive — a job \
+             can only have one monitor source."
+                .into(),
+        ));
+    }
+    if (has_script || has_url) && no_agent {
+        return Err(CronError::InvalidSchedule(
+            "monitor_script/monitor_url cannot be combined with no_agent=True — \
+             the whole point of a monitor job is to suppress or wake the AGENT \
+             based on source changes. Use a plain no_agent script job instead."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// SHA-256 hex of one monitor output (Python `hash_monitor_output`,
+/// `cron/monitor.py`): exact UTF-8 bytes, no normalization.
+pub fn monitor_output_hash(output: &str) -> String {
+    crate::delegate::sha256_hex(output.as_bytes())
+}
+
 fn validate_script_field(script: &Option<String>) -> CronResult<()> {
     if let Some(script) = script
         && script.chars().any(char::is_whitespace)
@@ -439,6 +510,10 @@ pub struct JobPatch {
     pub provider: Option<Option<String>>,
     /// `Some(Some(text))` pins the base URL; `Some(None)` unpins it.
     pub base_url: Option<Option<String>>,
+    /// `Some(Some(path))` sets the monitor script; `Some(None)` clears.
+    pub monitor_script: Option<Option<String>>,
+    /// `Some(Some(url))` sets the monitor URL; `Some(None)` clears.
+    pub monitor_url: Option<Option<String>>,
     /// `Some(true)` resumes (paused -> scheduled, stored slot kept);
     /// `Some(false)` pauses.
     pub enabled: Option<bool>,
@@ -533,6 +608,10 @@ pub fn schedule_payload_fingerprint(job: &Job) -> u64 {
     hash = mix_opt_str(hash, &job.model);
     hash = mix_opt_str(hash, &job.provider);
     hash = mix_opt_str(hash, &job.base_url);
+    // Monitor sources are operator edits (a changed source must
+    // re-assemble); the runtime hash stamp is deliberately excluded.
+    hash = mix_opt_str(hash, &job.monitor_script);
+    hash = mix_opt_str(hash, &job.monitor_url);
     hash
 }
 
@@ -759,7 +838,8 @@ const JOB_COLUMNS: &str = "id, name, kind, expr, interval_minutes, run_at_ts, tz
     payload_kind, payload, platform, target, next_due_ts, enabled, state, \
     claim_token, claim_owner, claim_expires_ts, last_run_ts, last_status, \
     repeat_times, repeat_completed, grace_minutes, catch_up, skills, \
-    script, workdir, interpreter, no_agent, model, provider, base_url";
+    script, workdir, interpreter, no_agent, model, provider, base_url, \
+    monitor_script, monitor_url, monitor_hash, monitor_changed_ts";
 
 /// Column index of `skills` in [`JOB_COLUMNS`] (parse-error reporting).
 const SKILLS_COLUMN_INDEX: usize = 23;
@@ -835,6 +915,10 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         model: row.get("model")?,
         provider: row.get("provider")?,
         base_url: row.get("base_url")?,
+        monitor_script: row.get("monitor_script")?,
+        monitor_url: row.get("monitor_url")?,
+        monitor_hash: row.get("monitor_hash")?,
+        monitor_changed_ts: row.get("monitor_changed_ts")?,
     })
 }
 
@@ -915,6 +999,10 @@ impl CronStore {
             ("model", "TEXT"),
             ("provider", "TEXT"),
             ("base_url", "TEXT"),
+            ("monitor_script", "TEXT"),
+            ("monitor_url", "TEXT"),
+            ("monitor_hash", "TEXT"),
+            ("monitor_changed_ts", "INTEGER"),
         ] {
             let present: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = ?1",
@@ -997,10 +1085,14 @@ impl CronStore {
         let model = normalize_optional_text(&input.model);
         let provider = normalize_optional_text(&input.provider);
         let base_url = normalize_optional_text(&input.base_url);
+        let monitor_script = normalize_optional_text(&input.monitor_script);
+        let monitor_url = normalize_optional_text(&input.monitor_url);
         // Execution-mode invariants (upstream `_validate_job_mode_invariants`,
         // `cron/jobs_invariants.py`): no_agent requires a script, and a
         // whitespace-bearing script value is a command line, not a path.
         validate_script_field(&script)?;
+        validate_script_field(&monitor_script)?;
+        validate_monitor_invariants(&monitor_script, &monitor_url, input.no_agent)?;
         if input.no_agent && script.is_none() {
             return Err(CronError::InvalidSchedule(
                 "no_agent=True requires a script — with no agent and no script \
@@ -1058,8 +1150,9 @@ impl CronStore {
             "INSERT INTO jobs (id, name, kind, expr, interval_minutes, run_at_ts, tz, \
              payload_kind, payload, platform, target, next_due_ts, enabled, state, \
              repeat_times, grace_minutes, catch_up, skills, script, workdir, \
-             interpreter, no_agent, model, provider, base_url, created_ts, updated_ts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?26)",
+             interpreter, no_agent, model, provider, base_url, monitor_script, \
+             monitor_url, created_ts, updated_ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?28)",
             params![
                 id,
                 input.name,
@@ -1086,12 +1179,40 @@ impl CronStore {
                 model,
                 provider,
                 base_url,
+                monitor_script,
+                monitor_url,
                 now_s,
             ],
         )?;
         drop(conn);
         self.get_job(&id)?
             .ok_or_else(|| CronError::NotFound(format!("job {id} vanished after insert")))
+    }
+
+    /// Persist the monitor detection stamp (hash + change time)
+    /// after a changed/first monitor evaluation — Python
+    /// `_persist_monitor_state` (`cron/monitor.py`): detection time
+    /// is the state boundary, so a failed agent run never re-alerts
+    /// on the same content. Nothing else on the row moves.
+    pub fn set_monitor_state(
+        &self,
+        id: &str,
+        hash: &str,
+        changed_ts: i64,
+        now: &Zoned,
+    ) -> CronResult<Job> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE jobs SET monitor_hash = ?2, monitor_changed_ts = ?3, \
+             updated_ts = ?4 WHERE id = ?1",
+            params![id, hash, changed_ts, now_ts(now)],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Err(CronError::NotFound(format!("job {id}")));
+        }
+        self.get_job(id)?
+            .ok_or_else(|| CronError::NotFound(format!("job {id} vanished")))
     }
 
     /// Fetch one job by id.
@@ -1355,6 +1476,24 @@ impl CronStore {
             Some(v) => normalize_optional_text(v),
             None => job.base_url.clone(),
         };
+        let monitor_script = match &patch.monitor_script {
+            Some(v) => normalize_optional_text(v),
+            None => job.monitor_script.clone(),
+        };
+        let monitor_url = match &patch.monitor_url {
+            Some(v) => normalize_optional_text(v),
+            None => job.monitor_url.clone(),
+        };
+        validate_script_field(&monitor_script).map_err(|e| match e {
+            CronError::InvalidSchedule(m) => invalid(m),
+            other => other,
+        })?;
+        validate_monitor_invariants(&monitor_script, &monitor_url, no_agent).map_err(
+            |e| match e {
+                CronError::InvalidSchedule(m) => invalid(m),
+                other => other,
+            },
+        )?;
         if payload.trim().is_empty()
             && job.payload_kind != "script"
             && script.is_none()
@@ -1450,7 +1589,8 @@ impl CronStore {
              next_due_ts = ?11, enabled = ?12, state = ?13, repeat_times = ?14, \
              grace_minutes = ?15, catch_up = ?16, skills = ?17, script = ?18, \
              workdir = ?19, interpreter = ?20, no_agent = ?21, model = ?22, \
-             provider = ?23, base_url = ?24, updated_ts = ?25 \
+             provider = ?23, base_url = ?24, monitor_script = ?25, \
+             monitor_url = ?26, updated_ts = ?27 \
              WHERE id = ?1",
             params![
                 id,
@@ -1477,6 +1617,8 @@ impl CronStore {
                 model,
                 provider,
                 base_url,
+                monitor_script,
+                monitor_url,
                 now_s,
             ],
         )?;
@@ -3627,5 +3769,86 @@ mod tests {
                 .set_delegation_root_session("nope", "root-x")
                 .expect("unknown")
         );
+    }
+
+    #[test]
+    fn monitor_fields_round_trip_and_invariants_refuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        let mut input = one_minute_job();
+        input.monitor_script = Some("watch.sh".to_owned());
+        let created = store.create_job(&input, &at(T0)).expect("create");
+        assert_eq!(created.monitor_script.as_deref(), Some("watch.sh"));
+        assert!(created.monitor_url.is_none());
+        assert!(created.has_monitor());
+        assert!(created.monitor_hash.is_none());
+
+        // Both sources at once refuse (Python jobs_invariants).
+        let mut both = one_minute_job();
+        both.monitor_script = Some("watch.sh".to_owned());
+        both.monitor_url = Some("https://example.invalid/feed".to_owned());
+        let err = store
+            .create_job(&both, &at(T0))
+            .expect_err("mutual exclusion");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+
+        // Monitor + no_agent refuses.
+        let mut no_agent = one_minute_job();
+        no_agent.monitor_url = Some("https://example.invalid/feed".to_owned());
+        no_agent.script = Some("watch.sh".to_owned());
+        no_agent.no_agent = true;
+        let err = store
+            .create_job(&no_agent, &at(T0))
+            .expect_err("monitor+no_agent");
+        assert!(err.to_string().contains("cannot be combined"), "{err}");
+
+        // Monitor script as a shell command line refuses like `script`.
+        let mut cmdline = one_minute_job();
+        cmdline.monitor_script = Some("cat /etc/hostname".to_owned());
+        let err = store
+            .create_job(&cmdline, &at(T0))
+            .expect_err("command-line monitor script");
+        assert!(err.to_string().contains("command line"), "{err}");
+
+        // Detection stamp persists; hash is the FIPS sha256 of the bytes.
+        let hash = monitor_output_hash("hello\n");
+        assert_eq!(
+            hash,
+            "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+        );
+        let stamped = store
+            .set_monitor_state(&created.id, &hash, T0 + 60, &at(T0 + 60))
+            .expect("stamp");
+        assert_eq!(stamped.monitor_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(stamped.monitor_changed_ts, Some(T0 + 60));
+
+        // Edit door: clear the script, set the URL; invariants revalidated.
+        let updated = store
+            .update_job(
+                &created.id,
+                &JobPatch {
+                    monitor_script: Some(None),
+                    monitor_url: Some(Some("https://example.invalid/feed".to_owned())),
+                    ..JobPatch::default()
+                },
+                &at(T0 + 120),
+            )
+            .expect("update");
+        assert!(updated.monitor_script.is_none());
+        assert_eq!(
+            updated.monitor_url.as_deref(),
+            Some("https://example.invalid/feed")
+        );
+        let err = store
+            .update_job(
+                &created.id,
+                &JobPatch {
+                    monitor_script: Some(Some("watch.sh".to_owned())),
+                    ..JobPatch::default()
+                },
+                &at(T0 + 180),
+            )
+            .expect_err("update-door mutual exclusion");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
     }
 }
