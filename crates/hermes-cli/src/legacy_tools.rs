@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(toolset_arg_echo("L", &["a'b".to_owned()]), "L: ['a\\'b']");
     }
 
-    // ---- filter semantics against the full registry (5 tools) ----
+    // ---- filter semantics against the full registry (6 tools) ----
 
     #[test]
     fn neither_filter_selects_all() {
@@ -737,6 +737,7 @@ mod tests {
             spec_names(&specs),
             [
                 "patch",
+                "process_manage",
                 "read_file",
                 "search_files",
                 "terminal",
@@ -754,7 +755,7 @@ mod tests {
             ["patch", "read_file", "search_files", "write_file"]
         );
         let terminal = apply_toolset_filters(&registry, Some(&names("terminal")), None).unwrap();
-        assert_eq!(spec_names(&terminal), ["terminal"]);
+        assert_eq!(spec_names(&terminal), ["process_manage", "terminal"]);
     }
 
     #[test]
@@ -766,19 +767,19 @@ mod tests {
             ["patch", "read_file", "search_files", "write_file"]
         );
         let only_terminal = apply_toolset_filters(&registry, None, Some(&names("file"))).unwrap();
-        assert_eq!(spec_names(&only_terminal), ["terminal"]);
+        assert_eq!(spec_names(&only_terminal), ["process_manage", "terminal"]);
     }
 
     #[test]
     fn disabled_subtracted_last_even_over_composite() {
         let registry = full_registry();
         // `debugging` includes `file` + `terminal`; disabling `file`
-        // after enabling the composite leaves only `terminal`
-        // (tools/toolsets.py:663-668).
+        // after enabling the composite leaves only the terminal
+        // toolset's tools (tools/toolsets.py:663-668).
         let specs =
             apply_toolset_filters(&registry, Some(&names("debugging")), Some(&names("file")))
                 .unwrap();
-        assert_eq!(spec_names(&specs), ["terminal"]);
+        assert_eq!(spec_names(&specs), ["process_manage", "terminal"]);
     }
 
     #[test]
@@ -786,7 +787,7 @@ mod tests {
         let registry = full_registry();
         for raw in ["all", "*"] {
             let specs = apply_toolset_filters(&registry, Some(&names(raw)), None).unwrap();
-            assert_eq!(specs.len(), 5, "{raw}");
+            assert_eq!(specs.len(), 6, "{raw}");
         }
         let legacy = apply_toolset_filters(&registry, Some(&names("file_tools")), None).unwrap();
         assert_eq!(
@@ -813,7 +814,7 @@ mod tests {
         let specs = apply_toolset_filters(&registry, Some(&[]), None).unwrap();
         assert!(specs.is_empty());
         let specs = apply_toolset_filters(&registry, None, Some(&[])).unwrap();
-        assert_eq!(specs.len(), 5);
+        assert_eq!(specs.len(), 6);
         let selected = selected_tool_names(&registry, Some(&[]), None).unwrap();
         assert!(selected.is_empty());
     }
@@ -924,11 +925,12 @@ mod tests {
         let registry = full_registry();
         let text = list_tools_text(&registry, None, None).await.unwrap();
         assert!(
-            text.contains("🔧 Individual Tools (5 available):"),
+            text.contains("🔧 Individual Tools (6 available):"),
             "{text}"
         );
         for tool in [
             "patch",
+            "process_manage",
             "read_file",
             "search_files",
             "terminal",
@@ -940,11 +942,18 @@ mod tests {
             );
         }
         assert!(text.contains("  📌 terminal (from terminal)\n"), "{text}");
+        assert!(
+            text.contains("  📌 process_manage (from terminal)\n"),
+            "{text}"
+        );
         assert!(text.contains("  📌 patch (from file)\n"), "{text}");
-        assert!(text.contains("    Tools: terminal\n"), "{text}");
+        assert!(
+            text.contains("    Tools: process_manage, terminal\n"),
+            "{text}"
+        );
         assert!(text.contains("    Total tools: 4\n"), "{text}");
-        // `debugging` resolves file (4) + terminal (1) in the full registry.
-        assert!(text.contains("    Total tools: 5\n"), "{text}");
+        // `debugging` resolves file (4) + terminal (2) in the full registry.
+        assert!(text.contains("    Total tools: 6\n"), "{text}");
         assert!(
             text.ends_with(
                 "python run_agent.py --save_trajectories --query='your question here'\n"

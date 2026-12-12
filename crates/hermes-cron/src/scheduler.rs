@@ -734,7 +734,17 @@ impl AgentCronRunner {
         let mut failures: u32 = 0;
         let mut delay = interval;
         loop {
-            tokio::time::sleep(delay).await;
+            // Cooperative wait: poll the cancel marker while
+            // sleeping so a stop (turn finished, guard dropped, or
+            // ownership already lost) exits the loop promptly
+            // instead of sleeping out the full beat/backoff delay.
+            // External revocation is still detected at the next
+            // beat (`Ok(false)` below) — at most one interval
+            // later — which is what cancels the guarded turn.
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
             if cancel.is_cancelled() {
                 return;
             }

@@ -1,8 +1,11 @@
 //! Deterministic curator transitions (upstream
 //! `agent/curator.py::apply_automatic_transitions`, prune-only): move
 //! agent-created skills between `active`/`stale`/`archived` by latest
-//! activity. No LLM pass lives here — consolidation stays unwired
-//! and honest at the call site.
+//! activity. The LLM consolidation fork (Design A, below) also lives
+//! here: a restricted agent turn stages umbrella drafts under
+//! `<skills_root>/.curator_staging/<run-id>/`, and this module
+//! adapts the staged bytes into proposals for the unchanged
+//! [`apply_consolidations`] applier.
 //!
 //! Deviations from upstream, all documented:
 //! - Candidates are ledger records with `created_by == "agent"` only.
@@ -377,16 +380,25 @@ fn audit_transition(
 // (`tools/skill_manager_guards.py` consolidation delete guard).
 // Prompt text below is adapted from upstream
 // `agent/curator.py::CURATOR_REVIEW_PROMPT` / `CURATOR_DRY_RUN_BANNER`.
-// TODO(proto): fork-loop parity. Wave-8 assessment (R3 Design A,
-// staging fork): the fork needs the agent-turn machinery
-// (`spawn_turn`/`run_one_turn` in the TUI binary crate) behind a
-// restricted registry that allows read_file plus write_file/patch
-// ONLY under a staging dir — that machinery is not safely reachable
-// from the synchronous consolidation stage today, so the single-shot
-// judge above remains the honest implementation. When a
-// skill_manage tool (or a staging-restricted turn port) lands, the
-// parent-side `apply_consolidations` below is reused unchanged.
-// Support-file demotion into umbrella `references/` is also deferred.
+//
+// Fork-loop (Design A, wave-9 spec): the consolidation stage runs a
+// real agent turn behind a restricted registry (read_file confined
+// to the skills roots + staging; write_file/patch confined to the
+// staging dir; no terminal) via the injected
+// [`ConsolidationForkRunner`] port — the turn machinery itself
+// lives in the CLI binary crate and is injected by the caller, so
+// this crate stays free of agent-loop dependencies. The fork
+// stages umbrella `SKILL.md` drafts plus a `consolidation.json`
+// manifest under `.curator_staging/<run-id>/`; the adapter below
+// turns those bytes into [`ConsolidationProposal`]s for the
+// unchanged [`apply_consolidations`] (locks/pinned/protected/
+// scanner/atomicity/audit all still apply parent-side). Staging is
+// scratch: the orchestrator always deletes it, dry-run included.
+// Support files are NOT staged or merged (SKILL.md bodies only) —
+// the `/curator run` output states that limit honestly. The
+// single-shot judge prompt/parse helpers above remain the
+// prompt-text source and the YAML reply contract for callers that
+// still drive a bare completion.
 // ---------------------------------------------------------------------
 
 /// Character budget for the consolidation judge context (candidate
@@ -846,11 +858,415 @@ pub fn apply_consolidations(
     outcome
 }
 
+/// Staging root name under the skills root (Design A scratch dir).
+pub const CURATOR_STAGING_DIR_NAME: &str = ".curator_staging";
+
+/// Manifest the fork writes into its staging dir: a JSON array of
+/// `{from, into, reason}` merging instructions.
+pub const CONSOLIDATION_MANIFEST_NAME: &str = "consolidation.json";
+
+/// System prompt for the consolidation fork turn (adapted from
+/// [`CURATOR_CONSOLIDATION_SYSTEM_PROMPT`] for the tool-loop shape:
+/// the fork reads sources and stages drafts instead of replying
+/// with a YAML block).
+pub const CURATOR_FORK_SYSTEM_PROMPT: &str = "\
+You are the Hermes skill curator, running as a restricted fork. Review the agent-created skills listed by the user and consolidate them into umbrella skills by staging drafts on disk.\n\
+Hard rules:\n\
+- Only merge skills that genuinely belong to one umbrella topic; when in doubt, leave them alone.\n\
+- Never merge a pinned skill (the parent applier refuses pinned sources regardless).\n\
+- Read each candidate's SKILL.md with read_file before proposing anything about it.\n\
+- Write ONLY under the staging directory named in the user message. Writes anywhere else are refused by the tool wrapper; there is no terminal in this fork.\n\
+- For every merge, write the FULL replacement SKILL.md for the umbrella to <staging>/<into-slug>/SKILL.md (slug = lowercase, non-alphanumerics as '-'), inlining the distilled content of every source skill. A merge without the full staged body is useless.\n\
+- Finish by writing <staging>/consolidation.json: a JSON array of {\"from\": <source-skill>, \"into\": <umbrella-skill>, \"reason\": <why>} objects, one per source absorbed. If nothing should merge, write [] and stop.\n\
+- Support files (references/, scripts/, templates/) are out of scope for this fork: stage SKILL.md bodies only.\n\
+Do not print umbrella bodies in your reply text; the staged files are the deliverable.";
+
+/// `<skills_root>/.curator_staging` — parent of every fork run dir.
+pub fn curator_staging_root(skills_root: &Path) -> PathBuf {
+    skills_root.join(CURATOR_STAGING_DIR_NAME)
+}
+
+/// One fork staging run: `<skills_root>/.curator_staging/<run-id>/`.
+/// Scratch space owned by the consolidation stage; the orchestrator
+/// deletes it on every path and `Drop` deletes any remainder, so a
+/// failed or dry fork never leaves drafts behind.
+#[derive(Debug, Clone)]
+pub struct CuratorStaging {
+    dir: PathBuf,
+}
+
+impl CuratorStaging {
+    /// Create `.curator_staging/run-<stamp>-<pid>[-N]` under
+    /// `skills_root` (suffix loop on collision, like report dirs).
+    pub fn create(skills_root: &Path, now_epoch: i64) -> Result<Self, String> {
+        let root = curator_staging_root(skills_root);
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("cannot create staging root {}: {e}", root.display()))?;
+        let stamp: String = format_iso(now_epoch)
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        let base = format!("run-{stamp}-{}", std::process::id());
+        let mut dir = root.join(&base);
+        let mut suffix = 0u32;
+        while dir.exists() {
+            suffix += 1;
+            dir = root.join(format!("{base}-{suffix}"));
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create staging dir {}: {e}", dir.display()))?;
+        Ok(Self { dir })
+    }
+
+    /// The run's staging directory (absolute when `skills_root` is).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The run-id (staging dir file name), used to name the fork
+    /// session so its transcript never lands in the user's session.
+    pub fn run_id(&self) -> String {
+        self.dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Delete the staging dir (idempotent best-effort removal is
+    /// [`std::fs::remove_dir_all`]'s caller's error to surface; here
+    /// a failure is returned so the stage can name it).
+    pub fn cleanup(&self) -> Result<(), String> {
+        if self.dir.exists() {
+            std::fs::remove_dir_all(&self.dir)
+                .map_err(|e| format!("cannot delete staging dir {}: {e}", self.dir.display()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CuratorStaging {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+/// Resolve `candidate` (relative paths join `relative_base`) and
+/// require the result to sit inside one of `allowed_roots` after
+/// lexical `..`/`.` normalization and symlink resolution of the
+/// existing prefix — a symlinked subdir cannot smuggle a write out
+/// of confinement. Returns the resolved absolute path to hand to
+/// the inner tool handler (which re-resolves harmlessly).
+pub fn ensure_path_within_roots(
+    allowed_roots: &[PathBuf],
+    relative_base: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, String> {
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        relative_base.join(candidate)
+    };
+    let normalized = normalize_lexically(&joined);
+    // Canonicalize the longest existing ancestor so symlinks in the
+    // existing prefix resolve, then reattach the remaining tail.
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    let canonical_existing =
+        std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    let mut resolved = canonical_existing;
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+    for root in allowed_roots {
+        let canonical_root =
+            std::fs::canonicalize(root).unwrap_or_else(|_| normalize_lexically(root));
+        if resolved.starts_with(&canonical_root) {
+            return Ok(resolved);
+        }
+    }
+    Err(format!(
+        "path {} resolves outside the allowed roots ({})",
+        candidate.display(),
+        allowed_roots
+            .iter()
+            .map(|r| r.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// [`ensure_path_within_roots`] specialized to one staging dir —
+/// the write/patch confinement check for the fork registry.
+pub fn ensure_path_within_staging(staging_dir: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    ensure_path_within_roots(&[staging_dir.to_path_buf()], staging_dir, candidate)
+}
+
+/// Lexical normalization: drop `.`, pop on `..` (a `..` at the root
+/// of an absolute path stays at the root, POSIX-style; for relative
+/// paths an unmatched leading `..` is preserved so confinement
+/// checks fail closed instead of silently clamping into the root).
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let pops = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if pops {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// One consolidation candidate handed to the fork (path-based: the
+/// fork reads bodies itself with the confined `read_file`).
+#[derive(Debug, Clone)]
+pub struct ForkCandidate {
+    pub name: String,
+    pub state: String,
+    pub pinned: bool,
+    pub path: PathBuf,
+}
+
+/// Build `(system, user)` for the fork turn. The user text names
+/// the staging dir, lists each candidate's absolute SKILL.md path
+/// for `read_file`, and (dry-run) carries the dry-run banner. The
+/// caller runs the turn with the system text leading the user
+/// text (the fork session's seeded identity stays in the system
+/// slot; the fork instructions ride at the head of the user turn,
+/// matching the delegate/cron child-turn precedent).
+pub fn build_fork_prompt(
+    candidates: &[ForkCandidate],
+    staging_dir: &Path,
+    dry_run: bool,
+) -> (String, String) {
+    let mut user = String::new();
+    if dry_run {
+        user.push_str(CURATOR_DRY_RUN_BANNER);
+        user.push_str("\n\n");
+    }
+    user.push_str(&format!(
+        "Staging directory (the ONLY place you may write): {}\n\n\
+         Candidate skills — read each SKILL.md with read_file before deciding:\n",
+        staging_dir.display()
+    ));
+    for c in candidates {
+        user.push_str(&format!(
+            "- {} (state={}, pinned={}): {}\n",
+            c.name,
+            c.state,
+            c.pinned,
+            c.path.display()
+        ));
+    }
+    user.push_str(
+        "\nStage umbrella SKILL.md drafts under the staging directory and finish with the consolidation.json manifest, per your instructions. If no merge is warranted, stage only an empty manifest [].",
+    );
+    (CURATOR_FORK_SYSTEM_PROMPT.to_owned(), user)
+}
+
+/// The fork-turn port: run one restricted agent turn for `request`
+/// (the staging dir already exists; the runner must write drafts
+/// there through its confined registry). `Err` degrades the whole
+/// consolidation stage to prune-only at the caller — a fork
+/// failure is never a silent empty merge list.
+pub type ConsolidationForkRunner =
+    dyn Fn(&ConsolidationForkRequest) -> Result<(), String> + Send + Sync;
+
+/// Everything one fork turn needs, built by the orchestrator.
+#[derive(Debug, Clone)]
+pub struct ConsolidationForkRequest {
+    pub system: String,
+    pub user: String,
+    pub staging_dir: PathBuf,
+    pub skills_root: PathBuf,
+}
+
+/// Adapt staged fork output into proposals: read the manifest,
+/// then each entry's staged umbrella body from
+/// `<staging>/<slugify(into)>/SKILL.md`. A missing/unreadable body
+/// becomes an empty `into_body` (the applier refuses it with its
+/// absorbed-content guard; sibling proposals still apply). A
+/// missing/malformed manifest is a hard `Err` — the caller
+/// degrades to prune-only rather than guessing at merges.
+pub fn proposals_from_staging(staging_dir: &Path) -> Result<Vec<ConsolidationProposal>, String> {
+    let manifest_path = staging_dir.join(CONSOLIDATION_MANIFEST_NAME);
+    let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
+        format!(
+            "consolidation fork wrote no readable manifest at {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("consolidation manifest is malformed JSON: {e}"))?;
+    let entries = value
+        .as_array()
+        .ok_or_else(|| "consolidation manifest top level is not a JSON array".to_string())?;
+    let mut proposals = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let field = |key: &str| {
+            entry
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (from, into, reason) = (field("from"), field("into"), field("reason"));
+        if from.is_empty() || into.is_empty() {
+            return Err(format!(
+                "consolidation manifest entry {index} is missing `from` or `into`"
+            ));
+        }
+        let body_path = staging_dir
+            .join(crate::discovery::slugify(&into))
+            .join("SKILL.md");
+        let into_body = std::fs::read_to_string(&body_path).unwrap_or_default();
+        proposals.push(ConsolidationProposal {
+            from,
+            into,
+            reason,
+            into_body,
+        });
+    }
+    Ok(proposals)
+}
+
+/// Outcome of [`run_consolidation_fork`]: the applier outcome,
+/// unchanged (applied/refused/errors carry the live-or-would-apply
+/// result; in dry-run `applied` lists would-merges).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForkConsolidationOutcome {
+    pub outcome: ConsolidationOutcome,
+}
+
+/// Run the Design A fork end to end, parent-side:
+///
+/// 1. Build fork candidates from `discovered` + ledger (profile
+///    tier, agent-created, non-archived — the same filter the
+///    single-shot stage used).
+/// 2. Invoke `runner` once (prompt from [`build_fork_prompt`]).
+/// 3. Adapt staged bytes via [`proposals_from_staging`].
+/// 4. Apply through the unchanged [`apply_consolidations`].
+///
+/// The staging dir is deleted on every path — success, runner
+/// failure, and malformed-manifest failure alike — before this
+/// returns. `Err` (runner failure / manifest problems / staging
+/// cleanup failure) means the caller degrades to prune-only; no
+/// proposal from a failed fork is ever applied. With `dry_run`
+/// the applier validates and reports would-merges with zero live
+/// writes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_consolidation_fork(
+    ledger: &mut UsageLedger,
+    discovered: &[SkillEntry],
+    protected: &HashSet<String>,
+    skills_root: &Path,
+    staging: &CuratorStaging,
+    runner: &ConsolidationForkRunner,
+    now_epoch: i64,
+    dry_run: bool,
+    scanner: Option<&dyn crate::SecretScanner>,
+) -> Result<ForkConsolidationOutcome, String> {
+    let result = run_consolidation_fork_inner(
+        ledger,
+        discovered,
+        protected,
+        skills_root,
+        staging,
+        runner,
+        now_epoch,
+        dry_run,
+        scanner,
+    );
+    // Staging is scratch: delete it whichever way the fork ended.
+    // A cleanup failure on an otherwise-successful pass is an Err
+    // (drafts must not linger as if they were live skills); on an
+    // already-failed pass the original error wins.
+    match (result, staging.cleanup()) {
+        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Ok(_), Err(e)) => Err(e),
+        (Err(e), _) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_consolidation_fork_inner(
+    ledger: &mut UsageLedger,
+    discovered: &[SkillEntry],
+    protected: &HashSet<String>,
+    skills_root: &Path,
+    staging: &CuratorStaging,
+    runner: &ConsolidationForkRunner,
+    now_epoch: i64,
+    dry_run: bool,
+    scanner: Option<&dyn crate::SecretScanner>,
+) -> Result<ForkConsolidationOutcome, String> {
+    let mut candidates = Vec::new();
+    for entry in discovered {
+        if entry.tier != RootTier::Profile {
+            continue;
+        }
+        let Some(rec) = ledger.get(&entry.name) else {
+            continue;
+        };
+        if rec.created_by.as_deref() != Some("agent") || rec.state == "archived" {
+            continue;
+        }
+        candidates.push(ForkCandidate {
+            name: entry.name.clone(),
+            state: rec.state.clone(),
+            pinned: rec.pinned,
+            path: entry.path.clone(),
+        });
+    }
+    let (system, user) = build_fork_prompt(&candidates, staging.dir(), dry_run);
+    let request = ConsolidationForkRequest {
+        system,
+        user,
+        staging_dir: staging.dir().to_path_buf(),
+        skills_root: skills_root.to_path_buf(),
+    };
+    runner(&request)?;
+    let proposals = proposals_from_staging(staging.dir())?;
+    let outcome = apply_consolidations(
+        ledger,
+        discovered,
+        protected,
+        skills_root,
+        &proposals,
+        &[],
+        now_epoch,
+        dry_run,
+        scanner,
+    );
+    Ok(ForkConsolidationOutcome { outcome })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::discovery::SkillEntry;
     use crate::ledger::UsageRecord;
+    use std::sync::Arc;
 
     const NOW: i64 = 1_800_000_000; // 2027-01-15T08:00:00Z approx (format_iso-checked below)
 
@@ -1381,6 +1797,244 @@ mod tests {
             body: "x".repeat(MAX_CONSOLIDATION_CONTEXT_CHARS + 10),
         }];
         assert!(build_consolidation_prompt(&big, false).is_err());
+    }
+
+    /// Recursive relative-path → bytes snapshot for byte-identical
+    /// dry-run assertions.
+    fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && !path.is_symlink() {
+                    walk(base, &path, out);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    out.insert(
+                        path.strip_prefix(base).expect("under root").to_path_buf(),
+                        bytes,
+                    );
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        if root.exists() {
+            walk(root, root, &mut out);
+        }
+        out
+    }
+
+    /// Fake fork runner: stages one umbrella merging `src-one` into
+    /// `umb` (body + manifest), exactly like the real restricted
+    /// turn would through write_file.
+    fn staging_fake_runner() -> Arc<ConsolidationForkRunner> {
+        Arc::new(|req: &ConsolidationForkRequest| {
+            let dir = req.staging_dir.join("umb");
+            std::fs::create_dir_all(&dir).expect("staging umbrella dir");
+            std::fs::write(dir.join("SKILL.md"), "# Umbrella\nmerged body").expect("stage body");
+            std::fs::write(
+                req.staging_dir.join(CONSOLIDATION_MANIFEST_NAME),
+                "[{\"from\":\"src-one\",\"into\":\"umb\",\"reason\":\"same topic\"}]",
+            )
+            .expect("stage manifest");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fork_fake_runner_applies_merge_live() {
+        let (dir, mut ledger, discovered, skills_root) = two_skill_fixture();
+        let root = dir.path();
+        let staging = CuratorStaging::create(&skills_root, NOW).expect("staging");
+        let staging_dir = staging.dir().to_path_buf();
+        let out = run_consolidation_fork(
+            &mut ledger,
+            &discovered,
+            &HashSet::new(),
+            &skills_root,
+            &staging,
+            &*staging_fake_runner(),
+            NOW,
+            false,
+            None,
+        )
+        .expect("fork applies");
+        assert_eq!(out.outcome.applied.len(), 1, "{out:?}");
+        assert_eq!(out.outcome.applied[0].from, "src-one");
+        assert_eq!(out.outcome.applied[0].into, "umb");
+        assert!(out.outcome.applied[0].created);
+        assert_eq!(
+            std::fs::read_to_string(skills_root.join("umb/SKILL.md")).expect("umbrella"),
+            "# Umbrella\nmerged body"
+        );
+        assert!(!skills_root.join("src-one").exists());
+        assert!(skills_root.join(".archive/src-one/SKILL.md").exists());
+        assert!(!staging_dir.exists(), "staging deleted after the fork");
+        assert!(
+            crate::audit::list_audit(root)
+                .iter()
+                .any(|e| e.action == "consolidate" && e.skill == "src-one"),
+            "parent applier audit unchanged"
+        );
+    }
+
+    #[test]
+    fn fork_dry_run_leaves_live_tree_byte_identical() {
+        let (dir, mut ledger, discovered, skills_root) = two_skill_fixture();
+        let _ = dir;
+        let before = tree_snapshot(&skills_root);
+        let staging = CuratorStaging::create(&skills_root, NOW).expect("staging");
+        let out = run_consolidation_fork(
+            &mut ledger,
+            &discovered,
+            &HashSet::new(),
+            &skills_root,
+            &staging,
+            &*staging_fake_runner(),
+            NOW,
+            true,
+            None,
+        )
+        .expect("dry fork");
+        assert_eq!(
+            out.outcome.applied.len(),
+            1,
+            "would-merge reported: {out:?}"
+        );
+        assert_eq!(out.outcome.applied[0].into, "umb");
+        let after = tree_snapshot(&skills_root);
+        assert_eq!(before, after, "dry fork mutated the live tree");
+        assert!(
+            !curator_staging_root(&skills_root)
+                .read_dir()
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false),
+            "dry fork deleted its staging run dir"
+        );
+    }
+
+    #[test]
+    fn fork_failures_degrade_and_clean_staging() {
+        // Runner error: Err propagates, nothing applied, staging gone.
+        let (_dir, mut ledger, discovered, skills_root) = two_skill_fixture();
+        let staging = CuratorStaging::create(&skills_root, NOW).expect("staging");
+        let staging_dir = staging.dir().to_path_buf();
+        let failing: Arc<ConsolidationForkRunner> =
+            Arc::new(|_req: &ConsolidationForkRequest| Err("provider down".to_owned()));
+        let err = run_consolidation_fork(
+            &mut ledger,
+            &discovered,
+            &HashSet::new(),
+            &skills_root,
+            &staging,
+            &*failing,
+            NOW,
+            false,
+            None,
+        )
+        .expect_err("runner failure must surface");
+        assert!(err.contains("provider down"), "{err}");
+        assert!(skills_root.join("src-one").exists(), "source untouched");
+        assert!(!staging_dir.exists(), "staging deleted on failure");
+
+        // No manifest staged: Err, staging gone.
+        let (_dir2, mut ledger2, discovered2, skills_root2) = two_skill_fixture();
+        let staging2 = CuratorStaging::create(&skills_root2, NOW).expect("staging2");
+        let staging_dir2 = staging2.dir().to_path_buf();
+        let silent: Arc<ConsolidationForkRunner> =
+            Arc::new(|_req: &ConsolidationForkRequest| Ok(()));
+        let err2 = run_consolidation_fork(
+            &mut ledger2,
+            &discovered2,
+            &HashSet::new(),
+            &skills_root2,
+            &staging2,
+            &*silent,
+            NOW,
+            false,
+            None,
+        )
+        .expect_err("missing manifest must surface");
+        assert!(err2.contains("manifest"), "{err2}");
+        assert!(
+            !staging_dir2.exists(),
+            "staging deleted on manifest failure"
+        );
+
+        // Manifest without a staged body: applier refuses that
+        // proposal (absorbed-content guard), pass still returns.
+        let (_dir3, mut ledger3, discovered3, skills_root3) = two_skill_fixture();
+        let staging3 = CuratorStaging::create(&skills_root3, NOW).expect("staging3");
+        let bodyless: Arc<ConsolidationForkRunner> = Arc::new(|req: &ConsolidationForkRequest| {
+            std::fs::write(
+                req.staging_dir.join(CONSOLIDATION_MANIFEST_NAME),
+                "[{\"from\":\"src-one\",\"into\":\"umb\",\"reason\":\"r\"}]",
+            )
+            .expect("manifest");
+            Ok(())
+        });
+        let out3 = run_consolidation_fork(
+            &mut ledger3,
+            &discovered3,
+            &HashSet::new(),
+            &skills_root3,
+            &staging3,
+            &*bodyless,
+            NOW,
+            false,
+            None,
+        )
+        .expect("bodyless proposal refuses, not fails");
+        assert_eq!(out3.outcome.applied.len(), 0, "{out3:?}");
+        assert_eq!(out3.outcome.refused.len(), 1, "{out3:?}");
+        assert!(
+            out3.outcome.refused[0].reason.contains("into_body"),
+            "{out3:?}"
+        );
+        assert!(skills_root3.join("src-one").exists());
+    }
+
+    #[test]
+    fn staging_confinement_blocks_escapes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let staging = CuratorStaging::create(&root.join("skills"), NOW).expect("staging");
+        let inside = staging.dir().join("umb/SKILL.md");
+        let resolved = ensure_path_within_staging(staging.dir(), &inside).expect("inside ok");
+        assert!(resolved.ends_with("umb/SKILL.md"), "{resolved:?}");
+        // Relative inside path resolves under staging.
+        let rel = ensure_path_within_staging(staging.dir(), Path::new("umb/SKILL.md"))
+            .expect("relative inside ok");
+        assert!(rel.ends_with("umb/SKILL.md"), "{rel:?}");
+        // `..` escape attempts (absolute and relative spellings).
+        let escape_abs = root.join("skills/src-one/SKILL.md");
+        assert!(
+            ensure_path_within_staging(staging.dir(), &escape_abs).is_err(),
+            "absolute escape blocked"
+        );
+        assert!(
+            ensure_path_within_staging(staging.dir(), Path::new("../../src-one/SKILL.md")).is_err(),
+            "relative escape blocked"
+        );
+        assert!(
+            ensure_path_within_staging(staging.dir(), &staging.dir().join("../run-other/SKILL.md"))
+                .is_err(),
+            "dotdot escape blocked"
+        );
+        // A symlinked dir inside staging pointing outside cannot
+        // smuggle a write out.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).expect("outside dir");
+            std::os::unix::fs::symlink(&outside, staging.dir().join("link")).expect("symlink");
+            assert!(
+                ensure_path_within_staging(staging.dir(), &staging.dir().join("link/evil.md"))
+                    .is_err(),
+                "symlink escape blocked"
+            );
+        }
     }
 
     #[test]

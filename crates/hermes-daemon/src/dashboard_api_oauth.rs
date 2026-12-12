@@ -2755,6 +2755,63 @@ pub async fn disconnect_oauth_provider(
     }
 }
 
+/// Outcome of [`disconnect_provider`] (mirrors the HTTP handler's
+/// 200/400/409 mapping without the wire).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderDisconnect {
+    /// Stored credentials were removed from the profile's auth.json.
+    Cleared,
+    /// Known provider, but nothing was stored to remove.
+    NotConnected,
+    /// Provider is managed externally; carries the same message the
+    /// HTTP handler returns (`<name> cannot be disconnected
+    /// automatically. <hint>`).
+    NotDisconnectable(String),
+    /// Unknown id; carries the sorted catalog ids.
+    UnknownProvider(Vec<String>),
+}
+
+/// Clear one provider's stored credentials from `home`'s own
+/// `auth.json` (in-process twin of `DELETE
+/// /api/providers/oauth/{id}`): same catalog lookup, same
+/// disconnect-hint gate, same clear helpers. Token values are never
+/// read out, only removed.
+pub fn disconnect_provider(home: &Path, provider_id: &str) -> Result<ProviderDisconnect, String> {
+    let catalog = full_catalog();
+    let Some(card) = catalog.iter().find(|c| c.id == provider_id) else {
+        let mut ids: Vec<String> = catalog.iter().map(|c| c.id.clone()).collect();
+        ids.sort_unstable();
+        return Ok(ProviderDisconnect::UnknownProvider(ids));
+    };
+    let auth_json = read_json_file(&home.join("auth.json"));
+    let env = merged_env(home);
+    let home_dir = user_home();
+    let inputs = StatusInputs {
+        home,
+        auth_json: auth_json.as_ref(),
+        env: &env,
+        user_home: home_dir.as_deref(),
+        now_ms: now_unix_ms(),
+    };
+    let status = provider_status(&inputs, card);
+    if let Some(hint) = disconnect_hint(card, &status) {
+        return Ok(ProviderDisconnect::NotDisconnectable(format!(
+            "{} cannot be disconnected automatically. {}",
+            card.name, hint
+        )));
+    }
+    let cleared = if provider_id == "anthropic" {
+        clear_anthropic_auth(home)
+    } else {
+        clear_provider_auth(home, provider_id)
+    };
+    match cleared {
+        Ok(true) => Ok(ProviderDisconnect::Cleared),
+        Ok(false) => Ok(ProviderDisconnect::NotConnected),
+        Err(e) => Err(e),
+    }
+}
+
 // ---- in-process API for the CLI/TUI (`/providers`, `/connect`) -----------
 
 /// One provider row for CLI/TUI listings. Carries no credential
@@ -3050,6 +3107,48 @@ mod tests {
         assert_eq!(nous.flow, "device_code");
         assert!(!nous.detail.is_empty(), "preview tail present");
         assert!(!nous.detail.contains("tok-abcdef123456"), "no raw token");
+    }
+
+    #[test]
+    fn disconnect_provider_clears_own_auth_json_and_gates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Unknown id: sorted catalog ids, nothing written.
+        match disconnect_provider(home, "bogus").expect("unknown is Ok") {
+            ProviderDisconnect::UnknownProvider(ids) => {
+                assert!(ids.contains(&"nous".to_owned()), "{ids:?}");
+                assert!(ids.windows(2).all(|w| w[0] < w[1]), "sorted: {ids:?}");
+            }
+            other => panic!("expected UnknownProvider, got {other:?}"),
+        }
+        assert!(!home.join("auth.json").exists(), "no auth.json written");
+        // External qwen card is not disconnectable (hint gate).
+        match disconnect_provider(home, "qwen-oauth").expect("hint gate is Ok") {
+            ProviderDisconnect::NotDisconnectable(msg) => {
+                assert!(msg.contains("cannot be disconnected"), "{msg}");
+            }
+            other => panic!("expected NotDisconnectable, got {other:?}"),
+        }
+        // Nous with stored credentials clears providers + active_provider.
+        std::fs::write(
+            home.join("auth.json"),
+            r#"{"providers":{"nous":{"access_token":"tok-abcdef123456"}},"active_provider":"nous"}"#,
+        )
+        .expect("auth.json");
+        assert_eq!(
+            disconnect_provider(home, "nous").expect("clear"),
+            ProviderDisconnect::Cleared
+        );
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).expect("read"))
+                .expect("json");
+        assert!(after["providers"].get("nous").is_none(), "{after}");
+        assert_eq!(after["active_provider"], Value::Null);
+        // Second clear: nothing stored anymore.
+        assert_eq!(
+            disconnect_provider(home, "nous").expect("clear again"),
+            ProviderDisconnect::NotConnected
+        );
     }
 
     #[test]

@@ -399,6 +399,68 @@ impl ApprovalPrompt for ChannelApprovalPrompt {
     }
 }
 
+/// One clarify ask handed from a turn task to the TUI runner: the
+/// normalized questions plus the oneshot carrying the answer
+/// (mirrors [`PendingApprovalRequest`]).
+pub struct PendingClarifyRequest {
+    pub questions: Vec<hermes_tools::ClarifyQuestion>,
+    pub reply: oneshot::Sender<hermes_tools::ClarifyReply>,
+}
+
+/// [`hermes_tools::ClarifyPrompt`] bridging a turn task to the
+/// TUI runner over channels, mirroring [`ChannelApprovalPrompt`].
+/// A closed request channel answers `undelivered`; a dropped
+/// reply (card withdrawn because the turn ended) answers
+/// `cancelled`; no answer within `timeout` answers `timed_out`.
+/// Every path resolves — the waiting turn never hangs.
+pub struct ChannelClarifyPrompt {
+    tx: mpsc::Sender<PendingClarifyRequest>,
+    timeout: Duration,
+}
+
+impl ChannelClarifyPrompt {
+    /// Prompt with an explicit answer timeout (the turn runtime
+    /// layers the profile's `agent.clarify_timeout` over
+    /// `hermes_tools::CLARIFY_TIMEOUT_SECS` here; tests inject
+    /// short timeouts).
+    pub fn with_timeout(tx: mpsc::Sender<PendingClarifyRequest>, timeout: Duration) -> Self {
+        Self { tx, timeout }
+    }
+}
+
+#[async_trait]
+impl hermes_tools::ClarifyPrompt for ChannelClarifyPrompt {
+    async fn ask(&self, questions: &[hermes_tools::ClarifyQuestion]) -> hermes_tools::ClarifyReply {
+        use hermes_tools::ClarifyReply;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let pending = PendingClarifyRequest {
+            questions: questions.to_vec(),
+            reply: reply_tx,
+        };
+        if self.tx.send(pending).await.is_err() {
+            return ClarifyReply::undelivered(
+                "Clarify tool is not available in this execution context.",
+            );
+        }
+        match tokio::time::timeout(self.timeout, reply_rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => ClarifyReply::ended(
+                "cancelled",
+                serde_json::Map::new(),
+                "The clarify question was withdrawn because the turn ended; no answer was recorded.",
+            ),
+            Err(_) => ClarifyReply::ended(
+                "timed_out",
+                serde_json::Map::new(),
+                &format!(
+                    "No answer within {}s; the question timed out and no answer was recorded.",
+                    self.timeout.as_secs()
+                ),
+            ),
+        }
+    }
+}
+
 /// Error envelope mirroring `hermes-tools`' crate-private shape:
 /// `{"error": msg, "content": msg, "is_error": true}`.
 fn blocked_envelope(message: String) -> serde_json::Value {
@@ -1883,6 +1945,80 @@ mod tests {
         assert!(text.contains("withdrawn"), "{text}");
         assert_ne!(text, BLOCKED_USER_DENY);
         assert_eq!(spy.count(), 0);
+    }
+
+    fn clarify_questions() -> Vec<hermes_tools::ClarifyQuestion> {
+        hermes_tools::normalize_questions(&serde_json::json!([
+            {"question": "Ship it?", "choices": ["Yes", "No"]}
+        ]))
+        .expect("valid questions")
+    }
+
+    #[tokio::test]
+    async fn channel_clarify_prompt_delivers_scripted_answer() {
+        use hermes_tools::ClarifyPrompt as _;
+        let (tx, mut rx) = mpsc::channel::<PendingClarifyRequest>(1);
+        let prompt = ChannelClarifyPrompt::with_timeout(tx, Duration::from_secs(5));
+        let questions = clarify_questions();
+        let ask = tokio::spawn({
+            let questions = questions.clone();
+            async move { prompt.ask(&questions).await }
+        });
+        let pending = rx.recv().await.expect("clarify ask handed over");
+        assert_eq!(pending.questions, questions);
+        let mut answers = serde_json::Map::new();
+        answers.insert("q0".to_string(), serde_json::json!("Yes"));
+        pending
+            .reply
+            .send(hermes_tools::ClarifyReply::submitted(answers))
+            .expect("reply accepted");
+        let reply = ask.await.expect("ask task");
+        assert_eq!(reply.outcome, "submitted");
+        assert_eq!(reply.answers["q0"], serde_json::json!("Yes"));
+    }
+
+    #[tokio::test]
+    async fn channel_clarify_prompt_times_out_undelivered() {
+        use hermes_tools::ClarifyPrompt as _;
+        let (tx, _rx) = mpsc::channel::<PendingClarifyRequest>(1);
+        let prompt = ChannelClarifyPrompt::with_timeout(tx, Duration::from_millis(60));
+        let started = Instant::now();
+        let reply = prompt.ask(&clarify_questions()).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "ask must not hang"
+        );
+        assert_eq!(reply.outcome, "timed_out");
+        assert!(reply.answers.is_empty());
+        assert!(reply.notice.as_deref().unwrap_or("").contains("No answer"));
+    }
+
+    #[tokio::test]
+    async fn channel_clarify_prompt_closed_channel_is_undelivered() {
+        use hermes_tools::ClarifyPrompt as _;
+        let (tx, rx) = mpsc::channel::<PendingClarifyRequest>(1);
+        drop(rx);
+        let prompt = ChannelClarifyPrompt::with_timeout(tx, Duration::from_secs(5));
+        let reply = prompt.ask(&clarify_questions()).await;
+        assert_eq!(reply.outcome, "undelivered");
+        assert!(reply.answers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_clarify_prompt_dropped_reply_is_cancelled() {
+        use hermes_tools::ClarifyPrompt as _;
+        let (tx, mut rx) = mpsc::channel::<PendingClarifyRequest>(1);
+        let prompt = ChannelClarifyPrompt::with_timeout(tx, Duration::from_secs(5));
+        let ask = tokio::spawn({
+            let prompt = prompt;
+            let questions = clarify_questions();
+            async move { prompt.ask(&questions).await }
+        });
+        let pending = rx.recv().await.expect("clarify ask handed over");
+        drop(pending); // card withdrawn: reply sender drops
+        let reply = ask.await.expect("ask task");
+        assert_eq!(reply.outcome, "cancelled");
+        assert!(reply.answers.is_empty());
     }
 
     #[tokio::test]

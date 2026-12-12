@@ -17,9 +17,11 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use crate::framing::{Frame, FrameReader, write_frame};
 use crate::responder::{AcpResponder, CancelToken, RespondRequest, ResponderError};
 use crate::types::{
-    AgentCapabilities, AgentInfo, AgentMessageChunk, CancelParams, ErrorCode, InitializeResult,
-    JsonRpcError, NewSessionParams, NewSessionResult, PROTOCOL_VERSION, PromptCapabilities,
-    PromptParams, PromptResult, SessionCapabilities, SessionUpdateParams, StopReason, TextContent,
+    AgentCapabilities, AgentInfo, AgentMessageChunk, AuthenticateParams, CancelParams, ErrorCode,
+    InitializeResult, JsonRpcError, LoadSessionParams, NewSessionParams, NewSessionResult,
+    PROTOCOL_VERSION, PromptCapabilities, PromptParams, PromptResult, ResumeSessionCapabilities,
+    ResumeSessionResult, SessionCapabilities, SessionUpdateParams, StopReason,
+    TERMINAL_SETUP_AUTH_METHOD_ID, TextContent, UserMessageChunk, auth_methods_for,
 };
 
 /// How sessions and turns are backed.
@@ -71,6 +73,9 @@ struct SessionState {
 pub struct AcpServer {
     mode: ServerMode,
     sessions: Arc<Mutex<HashMap<String, SessionState>>>,
+    /// Configured provider id advertised in `initialize` (set only
+    /// when usable credentials resolve — see [`auth_methods_for`]).
+    auth_provider: Option<String>,
 }
 
 impl AcpServer {
@@ -79,7 +84,17 @@ impl AcpServer {
         Self {
             mode,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            auth_provider: None,
         }
+    }
+
+    /// Builder: advertise `provider` runtime credentials as an
+    /// auth method (the caller resolves it only when credentials
+    /// actually exist; `None`/unset advertises terminal setup
+    /// only, and `authenticate` for it then fails honestly).
+    pub fn with_auth_provider(mut self, provider: impl Into<String>) -> Self {
+        self.auth_provider = Some(provider.into());
+        self
     }
 
     /// In-process server around a responder (explicit opt-in; the Python
@@ -216,6 +231,7 @@ impl AcpServer {
                     return reply_error(writer, &id, &JsonRpcError::new(ErrorCode::InvalidParams))
                         .await;
                 }
+                let load_supported = self.mode.responder().supports_load();
                 let result = InitializeResult {
                     protocol_version: PROTOCOL_VERSION,
                     agent_info: AgentInfo {
@@ -223,15 +239,17 @@ impl AcpServer {
                         version: env!("CARGO_PKG_VERSION").to_string(),
                     },
                     agent_capabilities: AgentCapabilities {
-                        load_session: false,
+                        load_session: load_supported,
                         prompt_capabilities: PromptCapabilities {
                             image: false,
                             audio: false,
                             embedded_context: false,
                         },
-                        session_capabilities: SessionCapabilities::default(),
+                        session_capabilities: SessionCapabilities {
+                            resume: load_supported.then_some(ResumeSessionCapabilities {}),
+                        },
                     },
-                    auth_methods: Vec::new(),
+                    auth_methods: auth_methods_for(self.auth_provider.as_deref()),
                 };
                 reply_result(
                     writer,
@@ -241,8 +259,11 @@ impl AcpServer {
                 .await
             }
             "session/new" => self.handle_new_session(writer, params, id).await,
+            "session/load" => self.handle_load_session(writer, params, id, false).await,
+            "session/resume" => self.handle_load_session(writer, params, id, true).await,
             "session/prompt" => self.handle_prompt(writer, params, id).await,
             "session/cancel" => self.handle_cancel(writer, params, id, is_request).await,
+            "authenticate" => self.handle_authenticate(writer, params, id).await,
             // Direction is agent -> client; an incoming *notification* is
             // ignored, an incoming *request* is a method-not-found (we do
             // not serve client->agent session/update calls).
@@ -343,6 +364,129 @@ impl AcpServer {
             reply_result(writer, &id, Value::Null).await
         } else {
             Ok(())
+        }
+    }
+
+    /// `authenticate`: only the method ids advertised in
+    /// `initialize` succeed (upstream `authenticate` semantics).
+    /// The provider method succeeds when the caller resolved a
+    /// configured provider (credentials exist); the terminal
+    /// setup method succeeds only then too. Anything else is an
+    /// honest `AuthRequired` error naming the unknown id.
+    async fn handle_authenticate(
+        &self,
+        writer: &Arc<Mutex<impl AsyncWrite + Unpin + Send + 'static>>,
+        params: Value,
+        id: Value,
+    ) -> Result<(), std::io::Error> {
+        let params: AuthenticateParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(err) => return reply_error(writer, &id, &err).await,
+        };
+        let method = params.method_id.trim().to_lowercase();
+        let provider = self
+            .auth_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let known = match provider {
+            Some(provider) => {
+                method == provider.to_lowercase() || method == TERMINAL_SETUP_AUTH_METHOD_ID
+            }
+            None => false,
+        };
+        if known {
+            return reply_result(writer, &id, json!({})).await;
+        }
+        let err = if method == TERMINAL_SETUP_AUTH_METHOD_ID {
+            JsonRpcError::with_message(
+                ErrorCode::AuthRequired,
+                "authentication required: no provider credentials are configured yet; \
+                 run `hermes-agent model` (or `hermes-agent acp --setup`) in a terminal, \
+                 then authenticate again",
+            )
+        } else {
+            JsonRpcError::with_message(
+                ErrorCode::AuthRequired,
+                format!("authentication required: unknown auth method '{method}'"),
+            )
+        };
+        reply_error(writer, &id, &err).await
+    }
+
+    /// `session/load` (`resume=false`) and `session/resume`
+    /// (`resume=true`): replay stored text history as
+    /// `session/update` notifications BEFORE responding (ACP
+    /// clients measure notifications synchronously against the
+    /// load response — upstream `_session_response_fields`), then
+    /// register the session so later prompts continue it. Load of
+    /// an unknown session is an invalid-params error; resume of
+    /// an unknown session mints a fresh one (upstream
+    /// `resume_session`). When the responder cannot load history
+    /// at all, both fail honestly (never advertised then).
+    async fn handle_load_session(
+        &self,
+        writer: &Arc<Mutex<impl AsyncWrite + Unpin + Send + 'static>>,
+        params: Value,
+        id: Value,
+        resume: bool,
+    ) -> Result<(), std::io::Error> {
+        let params: LoadSessionParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(err) => return reply_error(writer, &id, &err).await,
+        };
+        let verb = if resume {
+            "session/resume"
+        } else {
+            "session/load"
+        };
+        if !self.mode.responder().supports_load() {
+            let err = JsonRpcError::with_message(
+                ErrorCode::InvalidParams,
+                format!("{verb} is not supported by this agent (loadSession was not advertised)"),
+            );
+            return reply_error(writer, &id, &err).await;
+        }
+        let history = self.mode.responder().load_history(&params.session_id).await;
+        let found = history.as_ref().is_some_and(|records| !records.is_empty());
+        if !found && !resume {
+            let err = JsonRpcError::with_message(
+                ErrorCode::InvalidParams,
+                format!("session not found: {}", params.session_id),
+            );
+            return reply_error(writer, &id, &err).await;
+        }
+        let effective_id = if found {
+            params.session_id.clone()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        self.sessions.lock().await.insert(
+            effective_id.clone(),
+            SessionState {
+                cwd: params.cwd.unwrap_or_else(|| ".".to_string()),
+                active_cancel: None,
+            },
+        );
+        if let Some(records) = &history {
+            for record in records {
+                if let Some(envelope) = replay_envelope(&effective_id, record) {
+                    write_message(writer, &envelope).await?;
+                }
+            }
+        }
+        if resume {
+            let result = ResumeSessionResult {
+                session_id: effective_id,
+            };
+            reply_result(
+                writer,
+                &id,
+                serde_json::to_value(result).unwrap_or(Value::Null),
+            )
+            .await
+        } else {
+            reply_result(writer, &id, json!({})).await
         }
     }
 
@@ -548,6 +692,38 @@ where
     }
 
     (stop_reason, combined)
+}
+
+/// One stored message as a `session/update` replay envelope for
+/// load/resume, or `None` for records this subset does not replay
+/// (system seeds, tool rows, empty content).
+fn replay_envelope(session_id: &str, record: &MessageRecord) -> Option<Value> {
+    let text = record.content.as_deref().filter(|t| !t.is_empty())?;
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let content = TextContent {
+        kind: "text",
+        text: text.to_owned(),
+    };
+    let update = match record.role.as_str() {
+        "user" => serde_json::to_value(UserMessageChunk {
+            session_update: "user_message_chunk",
+            content,
+            message_id,
+        })
+        .ok()?,
+        "assistant" => serde_json::to_value(AgentMessageChunk {
+            session_update: "agent_message_chunk",
+            content,
+            message_id,
+        })
+        .ok()?,
+        _ => return None,
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "sessionId": session_id, "update": update },
+    }))
 }
 
 fn message_record(role: &str, content: &str) -> MessageRecord {

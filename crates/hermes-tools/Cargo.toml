@@ -7,11 +7,13 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 hermes-contracts = { path = "../hermes-contracts" }
+hermes-media = { path = "../hermes-media" }
+hermes-llm = { path = "../hermes-llm" }
 hermes-security = { path = "../hermes-security" }
 hermes-skills = { path = "../hermes-skills" }
 serde_json = "1.0.157"
 async-trait = "0.1.92"
-tokio = { version = "=1.54.1", features = ["fs", "time", "process", "rt"] }
+tokio = { version = "=1.54.1", features = ["fs", "time", "process", "rt", "net"] }
 futures = "=0.3.34"
 ignore = "=0.4.35"
 globset = "=0.4.22"
@@ -20,7 +22,10 @@ tempfile = "3.27.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+hermes-media = { path = "../hermes-media", features = ["live-http"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+async-trait = "0.1.92"
 
 # Standalone-workspace marker so `cargo test` works in this worktree before
 # the integrator adds the crate to the root workspace; integrator strips it.

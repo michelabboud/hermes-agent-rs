@@ -48,10 +48,14 @@ pub use backup::{
 };
 pub use bundles::{Bundle, BundleLoad, load_bundle_file, load_bundles, resolve_bundle};
 pub use curator::{
-    AppliedConsolidation, ConsolidationCandidate, ConsolidationOutcome, ConsolidationProposal,
-    PruningProposal, RefusedProposal, TransitionCounts, TransitionOutcome,
-    apply_automatic_transitions, apply_consolidations, archive_skill_dir,
-    build_consolidation_prompt, parse_consolidation_proposals,
+    AppliedConsolidation, CONSOLIDATION_MANIFEST_NAME, CURATOR_STAGING_DIR_NAME,
+    ConsolidationCandidate, ConsolidationForkRequest, ConsolidationForkRunner,
+    ConsolidationOutcome, ConsolidationProposal, CuratorStaging, ForkCandidate,
+    ForkConsolidationOutcome, PruningProposal, RefusedProposal, TransitionCounts,
+    TransitionOutcome, apply_automatic_transitions, apply_consolidations, archive_skill_dir,
+    build_consolidation_prompt, build_fork_prompt, curator_staging_root, ensure_path_within_roots,
+    ensure_path_within_staging, parse_consolidation_proposals, proposals_from_staging,
+    run_consolidation_fork,
 };
 pub use discovery::{
     DiscoveryReport, RootTier, SkillEntry, SkillRoot, discover_skills, parse_frontmatter,

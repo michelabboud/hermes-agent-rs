@@ -3,10 +3,12 @@
 //! the explicit `--echo-responder` stdio flag.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hermes_agent::{Agent, CancellationToken, TurnObserver, TurnResult};
+use hermes_contracts::{MessageRecord, SessionId};
 use tokio::sync::{Notify, mpsc};
 
 use crate::types::{PromptBlock, StopReason};
@@ -112,6 +114,22 @@ pub trait AcpResponder: Send + Sync {
         request: RespondRequest,
         deltas: DeltaSender,
     ) -> Result<StopReason, ResponderError>;
+
+    /// Whether this responder can load a stored session's history
+    /// (`session/load` + `session/resume`); advertised in
+    /// `initialize` only when true. Default: no.
+    fn supports_load(&self) -> bool {
+        false
+    }
+
+    /// Stored history for `session_id`, in transcript order, or
+    /// `None` when the session is unknown (or loading fails — the
+    /// server reports both honestly as "session not found" for
+    /// `session/load` and mints a fresh session for
+    /// `session/resume`, matching upstream).
+    async fn load_history(&self, _session_id: &str) -> Option<Vec<MessageRecord>> {
+        None
+    }
 }
 
 /// Echo responder: streams `echo: <prompt>` back word by word.
@@ -174,6 +192,191 @@ impl AcpResponder for EchoResponder {
             return Ok(StopReason::Cancelled);
         }
         Ok(StopReason::EndTurn)
+    }
+}
+
+/// Builds one real [`Agent`] per ACP turn (the CLI wires this to
+/// its chat transport / tool registry / own-profile store; tests
+/// wire scripted transports). The responder owns no transport,
+/// store, or registry itself — every turn goes through
+/// `hermes_agent::Agent::run_conversation`, which persists the user
+/// message before the first model call and runs the full
+/// budget/classifier/tool loop.
+#[async_trait]
+pub trait AgentFactory: Send + Sync {
+    /// Agent for one turn in `session_id`, already carrying
+    /// `cancel` (fired by the ACP cancel watcher) and `observer`
+    /// (streaming text deltas back). Errors are surfaced to the
+    /// client as a `refusal` turn carrying the error text — never
+    /// a fake reply.
+    async fn build_agent(
+        &self,
+        session_id: &str,
+        cancel: CancellationToken,
+        observer: Arc<dyn TurnObserver>,
+    ) -> Result<Agent, String>;
+
+    /// Stored transcript for `session_id` (for
+    /// `session/load` / `session/resume` replay).
+    async fn load_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, String>;
+}
+
+/// [`TurnObserver`] forwarding text fragments into an unbounded
+/// channel the responder drains onto the bounded ACP delta
+/// channel. Tool-call observations are deliberately not forwarded:
+/// this ACP subset streams assistant text only (documented in the
+/// crate docs); tool work still runs and persists through the
+/// agent loop exactly as in chat.
+struct ChannelObserver {
+    tx: mpsc::UnboundedSender<String>,
+    forwarded_bytes: Arc<AtomicUsize>,
+}
+
+impl TurnObserver for ChannelObserver {
+    fn on_text_delta(&self, fragment: &str) {
+        if fragment.is_empty() {
+            return;
+        }
+        self.forwarded_bytes
+            .fetch_add(fragment.len(), Ordering::SeqCst);
+        let _ = self.tx.send(fragment.to_owned());
+    }
+
+    fn on_tool_call_start(&self, _name: &str) {}
+
+    fn on_tool_call_args(&self, _name: &str, _fragment: &str) {}
+
+    fn on_tool_result(&self, _name: &str, _is_error: bool, _preview: &str) {}
+}
+
+/// Map a finished agent turn onto an ACP stop reason.
+fn stop_reason_for(result: &TurnResult) -> StopReason {
+    if result.interrupted {
+        return StopReason::Cancelled;
+    }
+    if result.completed {
+        return StopReason::EndTurn;
+    }
+    match result.turn_exit_reason.as_str() {
+        hermes_agent::REASON_CONTENT_POLICY => StopReason::Refusal,
+        hermes_agent::REASON_BUDGET_EXHAUSTED => StopReason::MaxTurnRequests,
+        hermes_agent::REASON_TRUNCATED => StopReason::MaxTokens,
+        // ACP has no error stop reason; every other failure (auth,
+        // billing, retries exhausted, persistence, …) ends the
+        // turn as a refusal. The failure text itself is streamed
+        // as a delta by the responder when nothing else streamed.
+        _ => StopReason::Refusal,
+    }
+}
+
+/// Real model-backed responder: one `hermes_agent::Agent` turn per
+/// ACP prompt, built by the injected [`AgentFactory`]. Text
+/// fragments stream to the client through a [`TurnObserver`]; the
+/// ACP cancel token is bridged onto the agent's
+/// [`CancellationToken`] so `session/cancel` interrupts the turn
+/// at its next boundary (the server also races the future).
+pub struct AgentResponder {
+    factory: Arc<dyn AgentFactory>,
+}
+
+impl AgentResponder {
+    /// Responder over a per-turn agent factory.
+    pub fn new(factory: Arc<dyn AgentFactory>) -> Self {
+        Self { factory }
+    }
+}
+
+#[async_trait]
+impl AcpResponder for AgentResponder {
+    fn supports_load(&self) -> bool {
+        true
+    }
+
+    async fn load_history(&self, session_id: &str) -> Option<Vec<MessageRecord>> {
+        match self.factory.load_messages(session_id).await {
+            Ok(records) if !records.is_empty() => Some(records),
+            _ => None,
+        }
+    }
+
+    async fn respond(
+        &self,
+        request: RespondRequest,
+        deltas: DeltaSender,
+    ) -> Result<StopReason, ResponderError> {
+        let prompt_text = request.prompt_text();
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<String>();
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let observer: Arc<dyn TurnObserver> = Arc::new(ChannelObserver {
+            tx: obs_tx,
+            forwarded_bytes: Arc::clone(&forwarded),
+        });
+        let cancel = CancellationToken::new();
+        let agent = match self
+            .factory
+            .build_agent(&request.session_id, cancel.clone(), observer)
+            .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                // Surface the honest failure (missing key, paused,
+                // …) as the turn's text; never a fabricated reply.
+                let _ = deltas.send(error).await;
+                return Ok(StopReason::Refusal);
+            }
+        };
+
+        // ACP cancel -> agent-interrupt bridge.
+        let acp_cancel = request.cancel.clone();
+        let watcher = tokio::spawn(async move {
+            acp_cancel.cancelled().await;
+            cancel.cancel();
+        });
+
+        // Observer fragments -> bounded ACP delta channel.
+        let forward_deltas = deltas.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(fragment) = obs_rx.recv().await {
+                if forward_deltas.send(fragment).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let session_id = SessionId::new(request.session_id.clone());
+        let outcome = agent.run_conversation(&session_id, &prompt_text).await;
+        watcher.abort();
+        // Drop the agent (and its observer) so the fragment channel
+        // closes; give the forwarder a bounded moment to drain,
+        // then abort rather than hang the turn on a wedged drain.
+        drop(agent);
+        let _ = tokio::time::timeout(Duration::from_secs(2), forwarder).await;
+
+        match outcome {
+            Ok(result) => {
+                let stop = stop_reason_for(&result);
+                // Burst paths that never reached the observer (none
+                // in the agent loop today, but keep the contract):
+                // stream the final text once instead of losing it.
+                if forwarded.load(Ordering::SeqCst) == 0
+                    && stop != StopReason::Cancelled
+                    && let Some(text) = result.final_response.as_deref().filter(|t| !t.is_empty())
+                    && deltas.send(text.to_owned()).await.is_err()
+                {
+                    return Ok(StopReason::Cancelled);
+                }
+                Ok(stop)
+            }
+            Err(error) => {
+                if forwarded.load(Ordering::SeqCst) > 0 {
+                    Ok(StopReason::Refusal)
+                } else if deltas.send(error.to_string()).await.is_err() {
+                    Ok(StopReason::Cancelled)
+                } else {
+                    Ok(StopReason::Refusal)
+                }
+            }
+        }
     }
 }
 

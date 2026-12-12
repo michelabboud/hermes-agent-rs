@@ -93,11 +93,18 @@ fn env_path_of(home: &Path) -> PathBuf {
 
 /// Raw profile `config.yaml` as a JSON object (missing/empty = `{}`).
 fn read_config(home: &Path) -> ApiResult<Map<String, Value>> {
+    read_config_map(home).map_err(server_err)
+}
+
+/// String-error twin of [`read_config`] for the in-process CLI API
+/// below (same file, same tolerance: missing/empty/non-mapping
+/// config reads as an empty map).
+fn read_config_map(home: &Path) -> Result<Map<String, Value>, String> {
     let path = config_path_of(home);
     match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
             let value = hermes_yaml::parse_yaml_to_value(&text)
-                .map_err(|e| server_err(format!("config.yaml parse: {e}")))?;
+                .map_err(|e| format!("config.yaml parse: {e}"))?;
             Ok(match value {
                 Value::Object(map) => map,
                 _ => Map::new(),
@@ -105,7 +112,7 @@ fn read_config(home: &Path) -> ApiResult<Map<String, Value>> {
         }
         Ok(_) => Ok(Map::new()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(e) => Err(server_err(format!("config.yaml read: {e}"))),
+        Err(e) => Err(format!("config.yaml read: {e}")),
     }
 }
 
@@ -441,6 +448,15 @@ fn mcp_summaries(servers: &Map<String, Value>) -> Vec<Value> {
         .into_iter()
         .map(|n| mcp_summary(n, &servers[n], None))
         .collect()
+}
+
+/// Configured MCP servers for `home` (in-process twin of
+/// `GET /api/mcp/servers`): the same summary rows, sorted by name,
+/// env values already redacted by [`mcp_summary`]. Reads only the
+/// profile's own `config.yaml`; spawns nothing.
+pub fn list_mcp_servers_at(home: &Path) -> Result<Vec<Value>, String> {
+    let config = read_config_map(home)?;
+    Ok(mcp_summaries(&mcp_servers_of(&config)))
 }
 
 fn strip_bearer_prefix(token: &str) -> String {
@@ -1189,6 +1205,40 @@ pub async fn list_toolsets(State(state): State<DashboardState>, uri: axum::http:
         })
         .collect();
     Json(Value::Array(rows)).into_response()
+}
+
+/// One toolset row for CLI listings (in-process twin of
+/// `GET /api/tools/toolsets`): catalog name/description, the
+/// platform it belongs to, its effectively-enabled state from
+/// `platform_toolsets.<platform>` (or the new-install defaults),
+/// and the tool names the live `hermes-tools` registry can
+/// dispatch for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolsetRow {
+    pub name: String,
+    pub description: String,
+    pub platform: String,
+    pub enabled: bool,
+    pub tools: Vec<String>,
+}
+
+/// List toolset rows for `home`, optionally filtered to one
+/// platform. Reads only the profile's own `config.yaml`; spawns
+/// nothing.
+pub fn list_toolsets_at(home: &Path, platform: Option<&str>) -> Result<Vec<ToolsetRow>, String> {
+    let config = read_config_map(home)?;
+    let registry_names = registry_tool_names();
+    Ok(TOOLSET_DEFS
+        .iter()
+        .filter(|(name, _, _)| platform.is_none_or(|p| toolset_platform(name) == p))
+        .map(|(name, _label, description)| ToolsetRow {
+            name: (*name).to_owned(),
+            description: (*description).to_owned(),
+            platform: toolset_platform(name).to_owned(),
+            enabled: toolset_enabled(&config, name),
+            tools: toolset_tools(name, &registry_names),
+        })
+        .collect())
 }
 
 pub async fn toggle_toolset(
@@ -5735,6 +5785,60 @@ mod tests {
 
     fn uri(path: &str) -> axum::http::Uri {
         path.parse().expect("uri")
+    }
+
+    #[test]
+    fn mcp_and_toolsets_at_home_read_temp_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "mcp_servers:\n  srv:\n    command: npx\n    args: [\"-y\", \"pkg\"]\n    env:\n      API_KEY: supersecretvalue\nplatform_toolsets:\n  cli: [\"file\"]\n",
+        )
+        .expect("config.yaml");
+        let servers = list_mcp_servers_at(home).expect("mcp list");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "srv");
+        assert_eq!(servers[0]["transport"], "stdio");
+        assert_eq!(servers[0]["state"], "configured");
+        let shown = servers[0]["env"]["API_KEY"]
+            .as_str()
+            .expect("redacted env value");
+        assert!(!shown.contains("supersecretvalue"), "env redacted: {shown}");
+        let cli_rows = list_toolsets_at(home, Some("cli")).expect("toolsets cli");
+        let file = cli_rows
+            .iter()
+            .find(|r| r.name == "file")
+            .expect("file row");
+        assert!(file.enabled, "file enabled by platform_toolsets.cli");
+        assert!(
+            file.tools.contains(&"read_file".to_owned()),
+            "live registry tools: {:?}",
+            file.tools
+        );
+        let terminal = cli_rows
+            .iter()
+            .find(|r| r.name == "terminal")
+            .expect("terminal row");
+        assert!(!terminal.enabled, "terminal not in configured cli set");
+        assert!(
+            list_toolsets_at(home, Some("bogus-platform"))
+                .expect("toolsets bogus")
+                .is_empty(),
+            "unknown platform filters to no rows"
+        );
+        // Missing config reads as empty, never an error.
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert!(
+            list_mcp_servers_at(empty.path())
+                .expect("empty mcp")
+                .is_empty()
+        );
+        assert!(
+            !list_toolsets_at(empty.path(), None)
+                .expect("empty toolsets")
+                .is_empty()
+        );
     }
 
     #[tokio::test]

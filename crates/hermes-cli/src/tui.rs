@@ -262,6 +262,20 @@ const JOURNEY_MEMORY_CLIP: usize = 80;
 /// (row y, first drawn x, one past last drawn x, filtered index).
 type OverlayHit = (u16, u16, u16, usize);
 
+/// Stable identity of one rendered detail row (tool or reasoning)
+/// for per-turn click-collapse: a committed transcript line by its
+/// index in the stored transcript, or a live streaming row by its
+/// index in `live_rows`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DetailRowId {
+    Stored(usize),
+    Live(usize),
+}
+
+/// Drawn geometry of one detail row for mouse hit-testing:
+/// (row y, first drawn x, one past last drawn x, row id).
+type DetailHit = (u16, u16, u16, DetailRowId);
+
 /// What [`App::handle_key`] decided a key press means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -890,6 +904,9 @@ struct SetupWizard {
     home: PathBuf,
     /// Current text-step buffer (masked when the step is `ApiKey`).
     text: String,
+    /// Model-step picker values captured when the wizard opened
+    /// (shared listing ids + custom/keep sentinels).
+    model_values: Vec<String>,
     model_selected: usize,
     terminal_selected: usize,
     /// Last validation error, rendered in the wizard footer.
@@ -1401,8 +1418,18 @@ pub struct App {
     /// Picker row geometry recorded by the last draw, for mouse
     /// hit-testing (`render` takes `&App`, hence `RefCell`).
     overlay_hits: RefCell<Vec<OverlayHit>>,
+    /// Per-row detail overrides from mouse clicks (`true` = forced
+    /// expanded, `false` = forced collapsed); rows without an
+    /// entry follow the global `/details` defaults. Live entries
+    /// clear at turn end; all entries clear on transcript reset.
+    detail_overrides: std::collections::HashMap<DetailRowId, bool>,
+    /// Detail-row geometry recorded by the last draw, for mouse
+    /// hit-testing (same `RefCell` contract as `overlay_hits`).
+    detail_hits: RefCell<Vec<DetailHit>>,
     /// Open terminal-approval card while a turn waits on the user.
     pending_approval: Option<PendingApproval>,
+    /// Open clarify card while a turn waits on the user's answer.
+    pending_clarify: Option<PendingClarify>,
     /// YOLO mirror for the status bar (effective state, including
     /// the frozen `HERMES_YOLO_MODE` startup bit).
     yolo: bool,
@@ -1495,6 +1522,113 @@ impl PendingApproval {
             typing_command: false,
         }
     }
+}
+
+/// One open clarify card: the normalized questions plus the
+/// oneshot carrying the settled reply to the waiting turn.
+/// Answers accumulate per question (`qid` -> raw answer; `Null`
+/// records an explicit skip) until the last question settles
+/// the reply as `submitted`.
+pub(crate) struct PendingClarify {
+    questions: Vec<hermes_tools::ClarifyQuestion>,
+    reply: Option<oneshot::Sender<hermes_tools::ClarifyReply>>,
+    /// Index of the question on display.
+    index: usize,
+    /// Highlighted row on the current question: choice rows
+    /// `0..choices`, then the "Other" free-text row; with no
+    /// choices, row 0 is the free-text row.
+    selected: usize,
+    /// Multi-select rows ticked with Space on the current
+    /// question.
+    checked: std::collections::BTreeSet<usize>,
+    /// Free-text ("Other" / open-ended) edit mode.
+    editing_other: bool,
+    other_text: String,
+    answers: serde_json::Map<String, serde_json::Value>,
+}
+
+impl PendingClarify {
+    fn new(
+        questions: Vec<hermes_tools::ClarifyQuestion>,
+        reply: oneshot::Sender<hermes_tools::ClarifyReply>,
+    ) -> Self {
+        Self {
+            questions,
+            reply: Some(reply),
+            index: 0,
+            selected: 0,
+            checked: std::collections::BTreeSet::new(),
+            editing_other: false,
+            other_text: String::new(),
+            answers: serde_json::Map::new(),
+        }
+    }
+
+    /// The question on display, if any.
+    fn current(&self) -> Option<&hermes_tools::ClarifyQuestion> {
+        self.questions.get(self.index)
+    }
+
+    /// Number of selectable rows on the current question.
+    fn row_count(&self) -> usize {
+        match self.current() {
+            Some(q) => q.choices_offered.as_ref().map_or(1, |c| c.len() + 1),
+            None => 0,
+        }
+    }
+
+    /// Index of the "Other" free-text row (last row).
+    fn other_row(&self) -> usize {
+        self.row_count().saturating_sub(1)
+    }
+}
+
+/// Clarify-card body lines (shared by the card renderer and
+/// tests): progress, the question, numbered choices with the
+/// selection marker, and the key hints.
+fn clarify_card_lines_for(pending: &PendingClarify) -> Vec<String> {
+    let Some(question) = pending.current() else {
+        return vec!["Clarify:".to_owned()];
+    };
+    let mut lines = vec![format!(
+        "Clarify: question {} of {}",
+        pending.index + 1,
+        pending.questions.len()
+    )];
+    lines.push(question.question.clone());
+    match &question.choices {
+        Some(choices) => {
+            for (i, choice) in choices.iter().enumerate() {
+                let marker = if pending.selected == i { ">" } else { " " };
+                let tick = if question.multi_select && pending.checked.contains(&i) {
+                    "[x] "
+                } else if question.multi_select {
+                    "[ ] "
+                } else {
+                    ""
+                };
+                lines.push(format!("{marker} {}. {tick}{choice}", i + 1));
+            }
+            let marker = if pending.selected == pending.other_row() {
+                ">"
+            } else {
+                " "
+            };
+            lines.push(format!(
+                "{marker} {}. Other (type your answer)",
+                choices.len() + 1
+            ));
+        }
+        None => lines.push("> Type your answer (Enter submits, empty skips)".to_owned()),
+    }
+    if pending.editing_other {
+        lines.push(format!("Answer: {}_", pending.other_text));
+    } else if question.multi_select {
+        lines.push("[Space] toggle  [Enter] submit  [Esc] cancel".to_owned());
+    } else {
+        lines.push("[Up/Down] choose  [Enter] answer  [Esc] cancel".to_owned());
+    }
+    lines
 }
 
 /// Approval-card body lines (shared by the card renderer and tests):
@@ -1622,12 +1756,20 @@ fn mouse_default_enabled() -> bool {
     mouse_enabled_from(&|name| std::env::var(name).ok())
 }
 
-/// Model-step picker values: the known models, then the custom
-/// and keep-current sentinel rows.
-fn setup_model_values() -> Vec<&'static str> {
-    let mut values: Vec<&'static str> = super::KNOWN_MODELS.iter().map(|(name, _)| *name).collect();
-    values.push(SETUP_MODEL_CUSTOM);
-    values.push(SETUP_MODEL_KEEP);
+/// Model-step picker values: the shared listing's model ids for
+/// the effective provider (live when a key is configured,
+/// fail-soft curated otherwise — the same listing behind `/model`
+/// and `hermes model`), then the custom and keep-current sentinel
+/// rows.
+fn setup_model_values_at(
+    home: &std::path::Path,
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
+    effective_model: &str,
+) -> Vec<String> {
+    let listing = hermes_agent::turn_factory::model_listing_at(home, secrets, effective_model);
+    let mut values: Vec<String> = listing.models.into_iter().map(|m| m.id).collect();
+    values.push(SETUP_MODEL_CUSTOM.to_owned());
+    values.push(SETUP_MODEL_KEEP.to_owned());
     values
 }
 
@@ -1703,7 +1845,10 @@ impl App {
             skin_name: "default".to_owned(),
             skin: SkinPalette::DEFAULT,
             overlay_hits: RefCell::new(Vec::new()),
+            detail_overrides: std::collections::HashMap::new(),
+            detail_hits: RefCell::new(Vec::new()),
             pending_approval: None,
+            pending_clarify: None,
             yolo: false,
             pending_cron_run: None,
             wake_tx: None,
@@ -1832,11 +1977,18 @@ impl App {
         // sender drops with the field, so a still-waiting prompt
         // answers Deny rather than hanging).
         self.pending_approval = None;
+        // Same for an open clarify card: the dropped reply is
+        // answered `cancelled` by the channel prompt, never left
+        // hanging.
+        self.pending_clarify = None;
         self.last_turn_elapsed = self.busy_since.map(|started| started.elapsed());
         self.last_finished_at = Some(Instant::now());
         self.busy = false;
         self.busy_since = None;
         self.live_rows.clear();
+        // Live detail rows die with the turn; their click
+        // overrides must not alias the next turn's rows.
+        self.clear_live_detail_overrides();
     }
 
     /// Fold one live streaming update into the in-flight rows:
@@ -1951,6 +2103,7 @@ impl App {
         });
         if let Some(pos) = pos {
             self.transcript.truncate(pos);
+            self.detail_overrides.clear();
         }
         self.live_rows.clear();
         self.clamp_scroll();
@@ -2096,6 +2249,51 @@ impl App {
             ));
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// Default (no per-row override) expansion for one detail
+    /// row: committed tool lines render in full; live tool rows
+    /// render their tail unless focus/collapsed-tools hides them
+    /// or a pending row's args are gated off; live reasoning rows
+    /// follow `reasoning_visible`.
+    fn detail_default_expanded(&self, id: DetailRowId) -> bool {
+        match id {
+            DetailRowId::Stored(_) => true,
+            DetailRowId::Live(index) => match self.live_rows.get(index) {
+                Some(LiveRow::Tool { result, args, .. }) => {
+                    !self.focus_view
+                        && !self.collapsed_tools_active()
+                        && (result.is_some() || self.show_tool_args || args.is_empty())
+                }
+                Some(LiveRow::Reasoning(_)) => self.reasoning_visible(),
+                Some(LiveRow::Text(_)) => true,
+                None => true,
+            },
+        }
+    }
+
+    /// Effective expansion of one detail row: a per-row click
+    /// override wins over the global `/details` default.
+    fn detail_expanded(&self, id: DetailRowId) -> bool {
+        self.detail_overrides
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| self.detail_default_expanded(id))
+    }
+
+    /// Toggle one row's detail expansion (mouse click on the
+    /// row). Only this row's override flips — the global
+    /// `/details` mode and every sibling row are untouched.
+    fn toggle_detail_row(&mut self, id: DetailRowId) {
+        let next = !self.detail_expanded(id);
+        self.detail_overrides.insert(id, next);
+    }
+
+    /// Drop every Live override (live rows die at turn end; their
+    /// indices would otherwise alias the next turn's rows).
+    fn clear_live_detail_overrides(&mut self) {
+        self.detail_overrides
+            .retain(|id, _| matches!(id, DetailRowId::Stored(_)));
     }
 
     /// Whether a queued draft is loaded into the composer for
@@ -2251,6 +2449,7 @@ impl App {
         let trimmed = n.min(you_rows.len());
         let pos = you_rows[you_rows.len() - trimmed];
         self.transcript.truncate(pos);
+        self.detail_overrides.clear();
         self.live_rows.clear();
         self.clamp_scroll();
         trimmed
@@ -2487,7 +2686,7 @@ impl App {
         };
         match wizard.step {
             SetupStep::Model => {
-                let count = setup_model_values().len();
+                let count = wizard.model_values.len();
                 let next = (wizard.model_selected as i64 + delta).clamp(0, count as i64 - 1);
                 wizard.model_selected = next as usize;
             }
@@ -2551,10 +2750,10 @@ impl App {
             SetupStep::Model => {
                 let (value, custom, keep_model) = {
                     let wizard = self.setup.as_ref().expect("wizard present");
-                    let values = setup_model_values();
+                    let values = wizard.model_values.clone();
                     let picked = values
                         .get(wizard.model_selected.min(values.len() - 1))
-                        .map(|s| (*s).to_owned())
+                        .cloned()
                         .unwrap_or_default();
                     (
                         picked.clone(),
@@ -2766,7 +2965,15 @@ impl App {
                     }
                     return Action::None;
                 }
-                if !self.overlay.is_some() {
+                // Per-turn detail rows (no picker/wizard open): a
+                // click toggles that row's detail expansion.
+                if self.overlay.is_none() {
+                    let hits = self.detail_hits.borrow().clone();
+                    if let Some(&(_, _, _, row_id)) = hits.iter().find(|(y, x0, x1, _)| {
+                        event.row == *y && event.column >= *x0 && event.column < *x1
+                    }) {
+                        self.toggle_detail_row(row_id);
+                    }
                     return Action::None;
                 }
                 let hits = self.overlay_hits.borrow().clone();
@@ -2812,6 +3019,227 @@ impl App {
             let _ = reply.send(choice);
         }
         Action::None
+    }
+
+    /// Show a clarify card handed over from the running turn.
+    pub fn show_clarify(&mut self, pending: PendingClarify) {
+        self.pending_clarify = Some(pending);
+    }
+
+    /// Settle the open clarify card with `reply` and clear it.
+    fn answer_clarify(&mut self, reply: hermes_tools::ClarifyReply) -> Action {
+        if let Some(pending) = self.pending_clarify.take()
+            && let Some(reply_tx) = pending.reply
+        {
+            let _ = reply_tx.send(reply);
+        }
+        Action::None
+    }
+
+    /// Record the current question's answer and advance; the
+    /// last question settles the reply as `submitted`. Called
+    /// only while a card is open.
+    fn advance_clarify(&mut self, value: serde_json::Value) -> Action {
+        let Some(pending) = self.pending_clarify.as_mut() else {
+            return Action::None;
+        };
+        let Some(question) = pending.current().cloned() else {
+            return Action::None;
+        };
+        pending.answers.insert(question.qid.clone(), value);
+        pending.index += 1;
+        pending.selected = 0;
+        pending.checked.clear();
+        pending.editing_other = false;
+        pending.other_text.clear();
+        if pending.index >= pending.questions.len() {
+            let answers = std::mem::take(&mut pending.answers);
+            return self.answer_clarify(hermes_tools::ClarifyReply::submitted(answers));
+        }
+        Action::None
+    }
+
+    /// Clarify-card keys: Up/Down (and j/k) move the selection,
+    /// digits jump to a row, Enter picks it (single-select) or
+    /// submits the ticked set (multi-select), Space ticks a
+    /// multi-select row, the "Other" row (or an open-ended
+    /// question) opens free-text editing where Enter submits
+    /// the typed text (empty = skip this question) and Esc
+    /// returns to the card. Esc/Ctrl-C outside editing cancel
+    /// the whole call: already-answered questions keep their
+    /// answers, the rest stay unanswered, and the outcome is
+    /// `cancelled` — never a fabricated answer. Every other
+    /// key is swallowed while the card is open.
+    fn handle_clarify_key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Free-text editing owns printable keys like the
+        // deny-reason editor on the approval card.
+        if self
+            .pending_clarify
+            .as_ref()
+            .is_some_and(|p| p.editing_other)
+        {
+            match key.code {
+                KeyCode::Enter => {
+                    let text = self
+                        .pending_clarify
+                        .as_mut()
+                        .map(|p| p.other_text.trim().to_owned())
+                        .unwrap_or_default();
+                    let value = if text.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::String(text)
+                    };
+                    return self.advance_clarify(value);
+                }
+                KeyCode::Esc => {
+                    if let Some(pending) = &mut self.pending_clarify {
+                        pending.editing_other = false;
+                        pending.other_text.clear();
+                    }
+                    return Action::None;
+                }
+                KeyCode::Char('c' | 'C') if ctrl => {
+                    let answers = self
+                        .pending_clarify
+                        .as_ref()
+                        .map(|p| p.answers.clone())
+                        .unwrap_or_default();
+                    return self.answer_clarify(hermes_tools::ClarifyReply::ended(
+                        "cancelled",
+                        answers,
+                        "The user cancelled the clarify question; no further answer was recorded.",
+                    ));
+                }
+                KeyCode::Backspace => {
+                    if let Some(pending) = &mut self.pending_clarify {
+                        pending.other_text.pop();
+                    }
+                    return Action::None;
+                }
+                KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                    if let Some(pending) = &mut self.pending_clarify {
+                        pending.other_text.push(ch);
+                    }
+                    return Action::None;
+                }
+                _ => return Action::None,
+            }
+        }
+        let (row_count, other_row, multi) = match self.pending_clarify.as_ref() {
+            Some(p) => (
+                p.row_count(),
+                p.other_row(),
+                p.current().is_some_and(|q| q.multi_select),
+            ),
+            None => return Action::None,
+        };
+        match key.code {
+            KeyCode::Esc => {
+                let answers = self
+                    .pending_clarify
+                    .as_ref()
+                    .map(|p| p.answers.clone())
+                    .unwrap_or_default();
+                self.answer_clarify(hermes_tools::ClarifyReply::ended(
+                    "cancelled",
+                    answers,
+                    "The user cancelled the clarify question; no further answer was recorded.",
+                ))
+            }
+            KeyCode::Char('c' | 'C') if ctrl => {
+                let answers = self
+                    .pending_clarify
+                    .as_ref()
+                    .map(|p| p.answers.clone())
+                    .unwrap_or_default();
+                self.answer_clarify(hermes_tools::ClarifyReply::ended(
+                    "cancelled",
+                    answers,
+                    "The user cancelled the clarify question; no further answer was recorded.",
+                ))
+            }
+            KeyCode::Up | KeyCode::Char('k' | 'K') if !ctrl && !alt => {
+                if let Some(pending) = &mut self.pending_clarify
+                    && row_count > 0
+                {
+                    pending.selected = pending.selected.saturating_sub(1);
+                }
+                Action::None
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J') if !ctrl && !alt => {
+                if let Some(pending) = &mut self.pending_clarify
+                    && row_count > 0
+                {
+                    pending.selected = (pending.selected + 1).min(row_count - 1);
+                }
+                Action::None
+            }
+            KeyCode::Char(ch) if !ctrl && !alt && ch.is_ascii_digit() => {
+                let digit = ch.to_digit(10).unwrap_or(0) as usize;
+                if digit >= 1
+                    && digit <= row_count
+                    && let Some(pending) = &mut self.pending_clarify
+                {
+                    pending.selected = digit - 1;
+                }
+                Action::None
+            }
+            KeyCode::Char(' ') if multi && !ctrl && !alt => {
+                if let Some(pending) = &mut self.pending_clarify {
+                    let selected = pending.selected;
+                    if selected != pending.other_row() && !pending.checked.insert(selected) {
+                        pending.checked.remove(&selected);
+                    }
+                }
+                Action::None
+            }
+            KeyCode::Enter => {
+                let Some(question) = self
+                    .pending_clarify
+                    .as_ref()
+                    .and_then(|p| p.current().cloned())
+                else {
+                    return Action::None;
+                };
+                let selected = self.pending_clarify.as_ref().map_or(0, |p| p.selected);
+                if question.choices.is_none() {
+                    // Open-ended: Enter opens free-text editing.
+                    if let Some(pending) = &mut self.pending_clarify {
+                        pending.editing_other = true;
+                    }
+                    return Action::None;
+                }
+                if multi {
+                    let checked: Vec<usize> = self
+                        .pending_clarify
+                        .as_ref()
+                        .map(|p| p.checked.iter().copied().collect())
+                        .unwrap_or_default();
+                    let offered = question.choices_offered.clone().unwrap_or_default();
+                    let values: Vec<serde_json::Value> = checked
+                        .iter()
+                        .filter_map(|&i| offered.get(i))
+                        .map(|c| serde_json::Value::String(c.clone()))
+                        .collect();
+                    return self.advance_clarify(serde_json::Value::Array(values));
+                }
+                if selected == other_row {
+                    if let Some(pending) = &mut self.pending_clarify {
+                        pending.editing_other = true;
+                    }
+                    return Action::None;
+                }
+                let offered = question.choices_offered.clone().unwrap_or_default();
+                match offered.get(selected) {
+                    Some(choice) => self.advance_clarify(serde_json::Value::String(choice.clone())),
+                    None => Action::None,
+                }
+            }
+            _ => Action::None,
+        }
     }
 
     /// Card keys: o/s/a/n choose a scope, where `n` first opens
@@ -2950,6 +3378,10 @@ impl App {
         if self.pending_approval.is_some() {
             return self.handle_approval_key(key);
         }
+        // The clarify card likewise owns its keys while open.
+        if self.pending_clarify.is_some() {
+            return self.handle_clarify_key(key);
+        }
         if self.setup.is_some() {
             return self.handle_setup_key(key);
         }
@@ -3058,6 +3490,7 @@ impl App {
             }
             KeyCode::Char('l' | 'L') if ctrl => {
                 self.transcript.clear();
+                self.detail_overrides.clear();
                 self.scroll_offset = 0;
                 Action::None
             }
@@ -3329,6 +3762,7 @@ fn spawn_turn(
     turn_tx: &mpsc::Sender<Result<(String, Option<usize>), String>>,
     live_tx: &mpsc::Sender<LiveEvent>,
     approval_tx: &mpsc::Sender<super::approval::PendingApprovalRequest>,
+    clarify_tx: &mpsc::Sender<super::approval::PendingClarifyRequest>,
     ctx: &ChatContext,
     session_override: &Option<String>,
     model_override: &Option<String>,
@@ -3370,6 +3804,11 @@ fn spawn_turn(
     let approval_prompt: Arc<dyn hermes_security::ApprovalPrompt> = Arc::new(
         super::approval::ChannelApprovalPrompt::new(approval_tx.clone()),
     );
+    let clarify_prompt: Arc<dyn hermes_tools::ClarifyPrompt> =
+        Arc::new(super::approval::ChannelClarifyPrompt::with_timeout(
+            clarify_tx.clone(),
+            super::clarify_timeout_at(&ctx.profile_home),
+        ));
     let text = text.to_owned();
     let notice_tx = live_tx.clone();
     let notice: super::NoticeSink = Arc::new(move |_kind: &str, text: &str| {
@@ -3383,6 +3822,7 @@ fn spawn_turn(
             Some(observer),
             Some(turn_cancel),
             Some(approval_prompt),
+            Some(clarify_prompt),
             Some(notice),
         )
         .await;
@@ -3410,6 +3850,7 @@ pub(crate) fn clone_context(ctx: &ChatContext) -> ChatContext {
         smart_judge_label: ctx.smart_judge_label.clone(),
         goal_judge: ctx.goal_judge.clone(),
         curator_judge: ctx.curator_judge.clone(),
+        curator_fork_runner: ctx.curator_fork_runner.clone(),
         compression_enabled: ctx.compression_enabled,
         compression_threshold: ctx.compression_threshold,
         gate_registry: ctx.gate_registry.clone(),
@@ -4462,13 +4903,37 @@ fn emit_assistant_line(
 /// Build every rendered transcript row (banner expansion, role
 /// gutters, markdown-lite assistant text, turn separators, and
 /// the busy spinner row) before bottom-pinned windowing.
-fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+/// Mark every line pushed since `before` as part of detail row
+/// `id` (parallel to `lines`; `hits` grows with `None` padding
+/// for non-detail lines pushed in between).
+fn mark_detail_rows(
+    lines_len: usize,
+    hits: &mut Vec<Option<DetailRowId>>,
+    id: DetailRowId,
+    before: usize,
+) {
+    hits.resize(lines_len, None);
+    for slot in &mut hits[before..lines_len] {
+        *slot = Some(id);
+    }
+}
+
+/// Render the full transcript (stored lines + live rows), also
+/// returning, per rendered line,
+/// the stable [`DetailRowId`] when the line belongs to a tool or
+/// reasoning detail row (`None` for plain text/system lines) —
+/// the hit model behind per-turn click-collapse.
+fn transcript_lines_detailed(
+    app: &App,
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<Option<DetailRowId>>) {
     let palette = &app.skin;
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut hits: Vec<Option<DetailRowId>> = Vec::new();
     let mut mode = Mode::System;
     let mut fence: Option<String> = None;
     let mut user_seen = 0usize;
-    for stored in app.transcript() {
+    for (stored_index, stored) in app.transcript().iter().enumerate() {
         if stored == BANNER_LINE {
             lines.extend(logo_lines_cached(app, width));
             lines.extend(panel_lines(app, width));
@@ -4555,6 +5020,15 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             mode = Mode::Assistant;
             fence = None;
             let gutter = format!("{} ", palette.tool_prefix);
+            // Per-turn click-collapse: a forced-collapsed stored
+            // tool row hides its preview tail (`✓ name` only).
+            let rest =
+                if app.detail_overrides.get(&DetailRowId::Stored(stored_index)) == Some(&false) {
+                    rest.split(" — ").next().unwrap_or(rest)
+                } else {
+                    rest
+                };
+            let before = lines.len();
             push_wrapped(
                 &mut lines,
                 &gutter,
@@ -4563,6 +5037,12 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 stored_tool_styled(rest, palette),
                 width,
                 false,
+            );
+            mark_detail_rows(
+                lines.len(),
+                &mut hits,
+                DetailRowId::Stored(stored_index),
+                before,
             );
             continue;
         }
@@ -4592,11 +5072,20 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     if app.is_busy() {
         let reasoning_visible = app.reasoning_visible();
-        let has_visible = app.live_rows.iter().any(|row| match row {
-            LiveRow::Reasoning(_) => reasoning_visible,
-            LiveRow::Tool { .. } => !app.focus_view && !app.collapsed_tools_active(),
-            LiveRow::Text(_) => true,
-        });
+        let has_visible = app
+            .live_rows
+            .iter()
+            .enumerate()
+            .any(|(index, row)| match row {
+                // A forced-expanded reasoning row renders even when
+                // the global mode hides live reasoning.
+                LiveRow::Reasoning(_) => {
+                    reasoning_visible
+                        || app.detail_overrides.get(&DetailRowId::Live(index)) == Some(&true)
+                }
+                LiveRow::Tool { .. } => !app.focus_view && !app.collapsed_tools_active(),
+                LiveRow::Text(_) => true,
+            });
         if !has_visible {
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4611,13 +5100,21 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         } else {
             // Live rows: streamed text (assistant gutter) and tool
             // calls in arrival order, replacing the spinner row.
-            for row in &app.live_rows {
+            for (live_index, row) in app.live_rows.iter().enumerate() {
                 match row {
                     LiveRow::Reasoning(text) => {
-                        if !reasoning_visible {
+                        let row_id = DetailRowId::Live(live_index);
+                        let forced = app.detail_overrides.get(&row_id).copied();
+                        if !reasoning_visible && forced != Some(true) {
                             continue;
                         }
+                        // Forced-collapsed: first line only, with
+                        // an ellipsis affordance (click expands).
+                        let collapsed = forced == Some(false);
                         for (index, line) in text.lines().enumerate() {
+                            if collapsed && index > 0 {
+                                break;
+                            }
                             let mut body: StyledChars =
                                 styled_text("✦ ", Style::default().fg(palette.banner_dim));
                             body.extend(styled_text(
@@ -4626,12 +5123,20 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                                     .fg(palette.banner_dim)
                                     .add_modifier(Modifier::ITALIC),
                             ));
+                            if collapsed {
+                                body.extend(styled_text(
+                                    " …",
+                                    Style::default().fg(palette.banner_dim),
+                                ));
+                            }
                             let (prefix, style) = if index == 0 {
                                 ("┊ ", Style::default().fg(palette.response_border))
                             } else {
                                 ("   ", Style::default())
                             };
+                            let before = lines.len();
                             push_wrapped(&mut lines, prefix, style, "   ", body, width, false);
+                            mark_detail_rows(lines.len(), &mut hits, row_id, before);
                         }
                     }
                     LiveRow::Text(text) => {
@@ -4660,27 +5165,42 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                         if app.focus_view || app.collapsed_tools_active() {
                             continue;
                         }
+                        let row_id = DetailRowId::Live(live_index);
+                        let forced = app.detail_overrides.get(&row_id).copied();
+                        // Forced-collapsed hides the tail (name
+                        // only); forced-expanded also forces the
+                        // pending args tail past the global gate.
+                        let pending_tail = if forced == Some(false) {
+                            String::new()
+                        } else if app.show_tool_args || forced == Some(true) {
+                            format!(" {args}")
+                        } else {
+                            String::new()
+                        };
+                        let done_tail = |preview: &str| -> String {
+                            if forced == Some(false) {
+                                String::new()
+                            } else {
+                                format!(" — {preview}")
+                            }
+                        };
                         let (glyph, glyph_style, tail, tail_style) = match result {
                             None => (
                                 "⚡ ",
                                 Style::default().fg(palette.ui_accent),
-                                if app.show_tool_args {
-                                    format!(" {args}")
-                                } else {
-                                    String::new()
-                                },
+                                pending_tail,
                                 Style::default().fg(palette.banner_dim),
                             ),
                             Some((false, preview)) => (
                                 "✓ ",
                                 Style::default().fg(palette.ui_ok),
-                                format!(" — {preview}"),
+                                done_tail(preview),
                                 Style::default().fg(palette.banner_text),
                             ),
                             Some((true, preview)) => (
                                 "✗ ",
                                 Style::default().fg(palette.ui_error),
-                                format!(" — {preview}"),
+                                done_tail(preview),
                                 Style::default().fg(palette.ui_error),
                             ),
                         };
@@ -4688,6 +5208,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                         body.extend(styled_text(name, Style::default().fg(palette.ui_accent)));
                         body.extend(styled_text(&tail, tail_style));
                         let gutter = format!("{} ", palette.tool_prefix);
+                        let before = lines.len();
                         push_wrapped(
                             &mut lines,
                             &gutter,
@@ -4697,12 +5218,32 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                             width,
                             false,
                         );
+                        mark_detail_rows(lines.len(), &mut hits, row_id, before);
+                        // Forced-expanded completed rows also show
+                        // their accumulated args as a detail line.
+                        if forced == Some(true) && result.is_some() && !args.is_empty() {
+                            let before = lines.len();
+                            push_wrapped(
+                                &mut lines,
+                                "   ",
+                                Style::default(),
+                                "   ",
+                                styled_text(
+                                    &format!("↳ args: {args}"),
+                                    Style::default().fg(palette.banner_dim),
+                                ),
+                                width,
+                                false,
+                            );
+                            mark_detail_rows(lines.len(), &mut hits, row_id, before);
+                        }
                     }
                 }
             }
         }
     }
-    lines
+    hits.resize(lines.len(), None);
+    (lines, hits)
 }
 
 fn has_turns(app: &App) -> bool {
@@ -5003,7 +5544,7 @@ fn draw_setup(
     let mut hits_now: Vec<OverlayHit> = Vec::new();
     match wizard.step {
         SetupStep::Model => {
-            let values = setup_model_values();
+            let values = wizard.model_values.clone();
             let base = model_basename(&wizard.draft.model);
             for (index, value) in values.iter().enumerate() {
                 if index < inner_height {
@@ -5015,7 +5556,7 @@ fn draw_setup(
                     ));
                 }
                 let selected = index == wizard.model_selected;
-                let label = match *value {
+                let label = match value.as_str() {
                     SETUP_MODEL_CUSTOM => "Custom OpenAI-compatible model…".to_owned(),
                     SETUP_MODEL_KEEP => format!("Keep current ({})", wizard.draft.model),
                     name => {
@@ -5238,16 +5779,39 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
 
     // Transcript: flush-left flex area, bottom-pinned by rows.
     let inner = rect_of(Zone::Transcript);
-    let all_lines = transcript_lines(app, inner.width as usize);
-    let visible: Vec<Line<'static>> = if all_lines.is_empty() || inner.height == 0 {
-        Vec::new()
-    } else {
-        let max_scroll = all_lines.len() - 1;
-        let end = all_lines.len() - app.scroll_offset().min(max_scroll);
-        let start = end.saturating_sub(inner.height as usize);
-        all_lines[start..end].to_vec()
-    };
+    let (all_lines, all_hits) = transcript_lines_detailed(app, inner.width as usize);
+    let (visible, visible_hits): (Vec<Line<'static>>, Vec<Option<DetailRowId>>) =
+        if all_lines.is_empty() || inner.height == 0 {
+            (Vec::new(), Vec::new())
+        } else {
+            let max_scroll = all_lines.len() - 1;
+            let end = all_lines.len() - app.scroll_offset().min(max_scroll);
+            let start = end.saturating_sub(inner.height as usize);
+            (
+                all_lines[start..end].to_vec(),
+                all_hits[start..end].to_vec(),
+            )
+        };
     frame.render_widget(Paragraph::new(visible), inner);
+    // Record drawn detail-row geometry for mouse hit-testing
+    // (same RefCell contract as `overlay_hits`): each visible
+    // detail line maps to its frame row across the transcript area.
+    {
+        let mut hits = app.detail_hits.borrow_mut();
+        hits.clear();
+        if inner.height > 0 && inner.width > 0 {
+            for (offset, row_id) in visible_hits.iter().enumerate() {
+                if let Some(row_id) = row_id {
+                    hits.push((
+                        inner.y + offset as u16,
+                        inner.x,
+                        inner.x + inner.width,
+                        *row_id,
+                    ));
+                }
+            }
+        }
+    }
 
     if app.statusbar_mode == StatusBarMode::Top {
         let rule_rect = rect_of(Zone::StatusRule);
@@ -5363,6 +5927,47 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     if let Some(pending) = &app.pending_approval {
         draw_approval_card(frame, pending, &app.skin);
     }
+    if let Some(pending) = &app.pending_clarify {
+        draw_clarify_card(frame, pending, &app.skin);
+    }
+}
+
+/// Centered clarify card: progress, question, numbered choices
+/// (with the Other free-text row), and key hints. Drawn last so
+/// it sits on top.
+fn draw_clarify_card(frame: &mut ratatui::Frame, pending: &PendingClarify, palette: &SkinPalette) {
+    let lines = clarify_card_lines_for(pending);
+    let area = frame.area();
+    let height = ((lines.len() + 2) as u16)
+        .min(area.height.saturating_sub(2))
+        .max(4);
+    let width = 64u16
+        .min(area.width.saturating_sub(4))
+        .max(20)
+        .min(area.width);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.ui_warn))
+        .title(Span::styled(
+            " Clarify ",
+            Style::default()
+                .fg(palette.ui_warn)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let body: Vec<Line<'static>> = lines
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, Style::default().fg(palette.banner_text))))
+        .collect();
+    frame.render_widget(Paragraph::new(body).block(block), rect);
 }
 
 /// Centered approval card (red border): redacted command, reason
@@ -6261,6 +6866,7 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
     *session_override = Some(arg.to_owned());
     app.session_id = arg.to_owned();
     app.transcript.clear();
+    app.detail_overrides.clear();
     app.scroll_offset = 0;
     app.last_user_text.clear();
     app.pending_rewind = None;
@@ -6374,6 +6980,34 @@ fn config_write_lock(home: &std::path::Path) -> Result<hermes_config::ConfigWrit
     hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string())
 }
 
+/// Read the profile `config.yaml` document (see
+/// [`read_profile_config_value`] for the missing/malformed rules).
+/// Shared with the CLI `config` verbs.
+pub(crate) fn read_profile_config(home: &std::path::Path) -> Result<serde_json::Value, String> {
+    read_profile_config_value(home)
+}
+
+/// Read-modify-write the profile config under the shared write
+/// lock: `patch` mutates the freshly re-read document, which is
+/// then emitted and atomically written back. Unknown keys the
+/// patch never touches survive verbatim (value-level). Shared
+/// with the CLI `config` verbs.
+pub(crate) fn update_profile_config(
+    home: &std::path::Path,
+    patch: impl FnOnce(&mut serde_json::Value),
+) -> Result<(), String> {
+    // Serialize the read-modify-write and re-read under the
+    // lock, so a concurrent writer's edits survive ours.
+    let _lock = config_write_lock(home)?;
+    let mut root = read_profile_config_value(home)?;
+    patch(&mut root);
+    let emitted = hermes_yaml::emit_yaml(&root)
+        .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
+    let config_path = home.join("config.yaml");
+    let mode = config_mode_for_write(&config_path);
+    atomic_write_file(&config_path, &emitted, mode)
+}
+
 /// Apply `section.key = value` to the profile config (read,
 /// patch, atomic write). Errors name the config path.
 fn write_config_patch(
@@ -6382,16 +7016,9 @@ fn write_config_patch(
     key: &str,
     value: serde_json::Value,
 ) -> Result<(), String> {
-    // Serialize the read-modify-write and re-read under the
-    // lock, so a concurrent writer's edits survive ours.
-    let _lock = config_write_lock(home)?;
-    let mut root = read_profile_config_value(home)?;
-    config_set_nested(&mut root, section, key, value);
-    let emitted = hermes_yaml::emit_yaml(&root)
-        .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
-    let config_path = home.join("config.yaml");
-    let mode = config_mode_for_write(&config_path);
-    atomic_write_file(&config_path, &emitted, mode)
+    update_profile_config(home, |root| {
+        config_set_nested(root, section, key, value);
+    })
 }
 
 /// Strip `--global`/`--session` words (case-insensitive) from a
@@ -7188,12 +7815,13 @@ pub(crate) fn current_setup_draft(
 /// the wizard then, writing nothing).
 fn build_setup_wizard(
     home: &std::path::Path,
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
     effective_model: &str,
     section: Option<&str>,
 ) -> Result<SetupWizard, String> {
     let draft = current_setup_draft(home, effective_model)?;
     let base = model_basename(&draft.model).to_owned();
-    let model_values = setup_model_values();
+    let model_values = setup_model_values_at(home, secrets, effective_model);
     let model_selected = if draft.custom_model {
         model_values
             .iter()
@@ -7221,6 +7849,7 @@ fn build_setup_wizard(
         draft,
         home: home.to_path_buf(),
         text,
+        model_values,
         model_selected,
         terminal_selected,
         error: None,
@@ -11187,15 +11816,15 @@ fn loop_command(app: &mut App, ctx: &ChatContext, arg: &str, effective_session: 
 }
 
 /// Default curator config values (upstream `agent/curator.py`).
-const CURATOR_DEFAULT_INTERVAL_HOURS: u64 = 168;
+pub(crate) const CURATOR_DEFAULT_INTERVAL_HOURS: u64 = 168;
 /// Default stale threshold in days.
-const CURATOR_DEFAULT_STALE_DAYS: u64 = 14;
+pub(crate) const CURATOR_DEFAULT_STALE_DAYS: u64 = 14;
 /// Default archive threshold in days.
-const CURATOR_DEFAULT_ARCHIVE_DAYS: u64 = 30;
+pub(crate) const CURATOR_DEFAULT_ARCHIVE_DAYS: u64 = 30;
 
 /// Parse `YYYY-MM-DDTHH:MM:SS` (optional trailing `Z`) to epoch
 /// seconds (days-from-civil; no clock crate needed).
-fn iso_to_epoch(text: &str) -> Option<i64> {
+pub(crate) fn iso_to_epoch(text: &str) -> Option<i64> {
     let text = text.trim().trim_end_matches('Z');
     let (date, time) = text.split_once('T')?;
     let mut dparts = date.split('-');
@@ -11223,7 +11852,7 @@ fn iso_to_epoch(text: &str) -> Option<i64> {
 /// Load `<profile>/skills/.curator_state`; returns
 /// `(state_object, unreadable)`. Missing/corrupt state reads
 /// as defaults (corrupt also flags `unreadable`).
-fn curator_load_state(home: &std::path::Path) -> (serde_json::Value, bool) {
+pub(crate) fn curator_load_state(home: &std::path::Path) -> (serde_json::Value, bool) {
     let path = home.join("skills").join(".curator_state");
     // Upstream key names (agent/curator.py load_state defaults).
     // Legacy Rust keys (`runs`/`summary`) are still read tolerantly
@@ -11245,7 +11874,7 @@ fn curator_load_state(home: &std::path::Path) -> (serde_json::Value, bool) {
 
 /// Curator config `(enabled, interval_hours, stale_days,
 /// archive_days, consolidate)` with upstream defaults.
-fn curator_config(home: &std::path::Path) -> (bool, u64, u64, u64, bool) {
+pub(crate) fn curator_config(home: &std::path::Path) -> (bool, u64, u64, u64, bool) {
     let config = read_profile_config_value(home).unwrap_or_else(|_| serde_json::json!({}));
     let section = config
         .get("curator")
@@ -11413,7 +12042,10 @@ fn curator_status_lines(ctx: &ChatContext, usage_only: bool) -> Vec<String> {
 
 /// Save `<profile>/skills/.curator_state` atomically (mode `0644`,
 /// matching the pause/resume arm).
-fn curator_save_state(home: &std::path::Path, state: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn curator_save_state(
+    home: &std::path::Path,
+    state: &serde_json::Value,
+) -> Result<(), String> {
     let path = home.join("skills").join(".curator_state");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -11434,7 +12066,7 @@ fn curator_save_state(home: &std::path::Path, state: &serde_json::Value) -> Resu
 /// rows — treated as pinned by curator transitions (upstream
 /// `_cron_referenced_skills`). Best-effort: a missing or unreadable
 /// cron store yields an empty set.
-fn cron_referenced_skill_names(
+pub(crate) fn cron_referenced_skill_names(
     home: &std::path::Path,
     known: &[String],
 ) -> std::collections::HashSet<String> {
@@ -11465,7 +12097,7 @@ fn cron_referenced_skill_names(
 
 /// `(enabled, keep)` from `curator.backup.*` (defaults true / 2,
 /// keep floored at 1 — upstream `agent/curator_backup.py`).
-fn curator_backup_config(home: &std::path::Path) -> (bool, usize) {
+pub(crate) fn curator_backup_config(home: &std::path::Path) -> (bool, usize) {
     let config = read_profile_config_value(home).unwrap_or_else(|_| serde_json::json!({}));
     let section = config
         .get("curator")
@@ -11484,14 +12116,190 @@ fn curator_backup_config(home: &std::path::Path) -> (bool, usize) {
     (enabled, keep)
 }
 
+/// Iteration cap for one consolidation-fork turn (staging a
+/// handful of umbrellas needs a few read/write rounds; the cap
+/// bounds a fork that loops on tool errors).
+const CURATOR_FORK_MAX_ITERATIONS: usize = 25;
+
+/// Build the fork's restricted registry: `read_file` confined to
+/// the skills roots + staging dir, `write_file`/`patch` confined
+/// to the staging dir only, and no terminal (or any other tool)
+/// registered at all. Confinement is by construction: the wrapped
+/// handlers resolve every `path` argument through
+/// [`hermes_skills::ensure_path_within_roots`] and rewrite it to
+/// the resolved absolute path before delegating, so an escape
+/// attempt is an error result, never a write.
+fn curator_staging_registry(
+    staging_dir: &std::path::Path,
+    read_roots: &[std::path::PathBuf],
+) -> Result<hermes_tools::HermesToolRegistry, String> {
+    let registry = hermes_tools::HermesToolRegistry::with_base_dir(staging_dir.to_path_buf());
+    let mut roots: Vec<std::path::PathBuf> = read_roots.to_vec();
+    roots.push(staging_dir.to_path_buf());
+    registry
+        .register_with_handler(
+            hermes_tools::read_file_spec(),
+            confined_tool_handler(
+                "read_file",
+                hermes_tools::file_read_handler(staging_dir.to_path_buf()),
+                roots,
+                staging_dir.to_path_buf(),
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+    let staging_only = vec![staging_dir.to_path_buf()];
+    registry
+        .register_with_handler(
+            hermes_tools::file_write_spec(),
+            confined_tool_handler(
+                "write_file",
+                hermes_tools::file_write_handler(staging_dir.to_path_buf()),
+                staging_only.clone(),
+                staging_dir.to_path_buf(),
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+    registry
+        .register_with_handler(
+            hermes_tools::file_patch_spec(),
+            confined_tool_handler(
+                "patch",
+                hermes_tools::file_patch_handler(staging_dir.to_path_buf()),
+                staging_only,
+                staging_dir.to_path_buf(),
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(registry)
+}
+
+/// Wrap a file-tool handler so its `path` argument must resolve
+/// inside `allowed_roots` (relative paths join `relative_base`).
+/// Refusals are Python-style error payloads (`{"error": ...}`),
+/// which the dispatcher envelopes as tool errors the model can
+/// react to — the write/read never reaches the inner handler.
+fn confined_tool_handler(
+    label: &'static str,
+    inner: hermes_tools::ToolHandler,
+    allowed_roots: Vec<std::path::PathBuf>,
+    relative_base: std::path::PathBuf,
+) -> hermes_tools::ToolHandler {
+    hermes_tools::handler_fn(move |mut args: serde_json::Value| {
+        let inner = inner.clone();
+        let allowed_roots = allowed_roots.clone();
+        let relative_base = relative_base.clone();
+        async move {
+            let Some(path_text) = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+            else {
+                return Ok(serde_json::json!({
+                    "error": format!("{label}: missing required field 'path'")
+                }));
+            };
+            match hermes_skills::ensure_path_within_roots(
+                &allowed_roots,
+                &relative_base,
+                std::path::Path::new(&path_text),
+            ) {
+                Ok(resolved) => {
+                    args["path"] = serde_json::Value::String(resolved.display().to_string());
+                    inner(args).await
+                }
+                Err(e) => Ok(serde_json::json!({"error": format!("{label}: {e}")})),
+            }
+        }
+    })
+}
+
+/// Run one consolidation-fork turn synchronously (the stage runs
+/// on the TUI thread, like the judge call it replaces): a scoped
+/// thread with its own current-thread runtime executes the agent
+/// loop over the judge's wire transport with the restricted
+/// staging registry, in a dedicated `curator-fork-<run-id>`
+/// session so fork traffic never lands in the user's transcript.
+/// The whole turn is bounded by the judge timeout; the reply text
+/// is discarded — the staged files are the deliverable, and a
+/// turn that staged nothing fails at the manifest read.
+fn curator_fork_turn_sync(
+    base_ctx: &ChatContext,
+    judge: &crate::CuratorTransport,
+    req: &hermes_skills::ConsolidationForkRequest,
+) -> Result<(), String> {
+    let mut fork_ctx = clone_context(base_ctx);
+    let run_id = req
+        .staging_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    fork_ctx.session_id = format!("curator-fork-{run_id}");
+    fork_ctx.model = judge.model.clone();
+    let registry: Arc<dyn hermes_contracts::ToolRegistry> = Arc::new(curator_staging_registry(
+        &req.staging_dir,
+        &fork_ctx.skills_roots,
+    )?);
+    let mut agent_cfg = super::chat_agent_config(&fork_ctx);
+    // The judge's configured effort wins for the fork (the
+    // auxiliary.curator block resolves model + effort + timeout
+    // together); otherwise the chat effort stands.
+    if judge.reasoning_effort.is_some() {
+        agent_cfg.reasoning_effort = judge.reasoning_effort.clone();
+    }
+    agent_cfg.max_iterations = CURATOR_FORK_MAX_ITERATIONS;
+    // Complete-only: the fork transport is the judge wire, and a
+    // streamed turn would need burst-replay handling for no gain.
+    agent_cfg.stream = false;
+    let text = format!("{}\n\n{}", req.system, req.user);
+    let timeout = judge.timeout_duration();
+    let transport = judge.transport_arc();
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("cannot start curator fork runtime: {e}"))?;
+            runtime.block_on(async move {
+                match tokio::time::timeout(
+                    timeout,
+                    super::run_turn_with(
+                        &fork_ctx,
+                        &text,
+                        &[],
+                        transport,
+                        registry,
+                        agent_cfg,
+                        None,
+                        None,
+                    ),
+                )
+                .await
+                {
+                    Ok(result) => result.map(|_| ()),
+                    Err(_) => Err(format!(
+                        "curator fork timed out after {:.1}s",
+                        timeout.as_secs_f64()
+                    )),
+                }
+            })
+        });
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err("curator fork thread panicked".to_owned()),
+        }
+    })
+}
+
 /// Consolidation stage of a curator run: when requested (flag or
-/// config), one judge call proposes merges and
-/// [`hermes_skills::apply_consolidations`] applies them under its
-/// validation rules; every failure mode (no judge, budget, judge
-/// error, malformed reply) degrades to prune-only with an explicit
-/// notice line — never a fake merge. In dry-run the judge still
-/// runs (read-only) and proposals are previewed, zero writes.
-/// Returns `(lines, run.json fragment, error-for-summary)`.
+/// config), a restricted fork turn stages umbrella drafts under
+/// `.curator_staging/<run-id>/` and
+/// [`hermes_skills::run_consolidation_fork`] adapts them into the
+/// unchanged [`hermes_skills::apply_consolidations`]; every
+/// failure mode (no judge, fork error/timeout, malformed
+/// manifest) degrades to prune-only with an explicit notice line
+/// — never a fake merge. In dry-run the fork still runs (staging
+/// writes only), would-merges are previewed, and staging is
+/// deleted. Returns `(lines, run.json fragment, error-for-summary)`.
 #[allow(clippy::too_many_arguments)]
 fn curator_consolidation_stage(
     ctx: &ChatContext,
@@ -11532,28 +12340,8 @@ fn curator_consolidation_stage(
             );
         }
     };
-    let mut candidates = Vec::new();
-    for entry in &discovered {
-        if entry.tier != hermes_skills::RootTier::Profile {
-            continue;
-        }
-        let Some(rec) = ledger.get(&entry.name) else {
-            continue;
-        };
-        if rec.created_by.as_deref() != Some("agent") || rec.state == "archived" {
-            continue;
-        }
-        if let Ok(parsed) = hermes_skills::parse_skill_file(&entry.path) {
-            candidates.push(hermes_skills::ConsolidationCandidate {
-                name: entry.name.clone(),
-                state: rec.state.clone(),
-                pinned: rec.pinned,
-                body: parsed.body,
-            });
-        }
-    }
-    let (system, user) = match hermes_skills::build_consolidation_prompt(&candidates, dry_run) {
-        Ok(pair) => pair,
+    let staging = match hermes_skills::CuratorStaging::create(profile_skills, now_epoch) {
+        Ok(staging) => staging,
         Err(e) => {
             return (
                 vec![prune_only(&e)],
@@ -11562,38 +12350,41 @@ fn curator_consolidation_stage(
             );
         }
     };
-    let reply = match crate::curator_complete_text_sync(judge, &system, &user) {
-        Ok(reply) => reply,
-        Err(e) => {
-            return (
-                vec![prune_only(&e)],
-                serde_json::json!({"requested": true, "error": e}),
-                Some(e),
-            );
-        }
-    };
-    let (proposals, prunings) = match hermes_skills::parse_consolidation_proposals(&reply) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            return (
-                vec![prune_only(&e)],
-                serde_json::json!({"requested": true, "error": e}),
-                Some(e),
-            );
+    // Injected fake in tests; otherwise the real restricted-fork
+    // turn over the judge's wire (see `curator_fork_turn_sync`).
+    let runner: Arc<hermes_skills::ConsolidationForkRunner> = match ctx.curator_fork_runner.clone()
+    {
+        Some(runner) => runner,
+        None => {
+            let base_ctx = clone_context(ctx);
+            let judge = judge.clone();
+            Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+                curator_fork_turn_sync(&base_ctx, &judge, req)
+            })
         }
     };
     let scanner = hermes_security::RegexSecretScanner::new();
-    let outcome = hermes_skills::apply_consolidations(
+    let fork = match hermes_skills::run_consolidation_fork(
         ledger,
         &discovered,
         protected,
         profile_skills,
-        &proposals,
-        &prunings,
+        &staging,
+        &*runner,
         now_epoch,
         dry_run,
         Some(&scanner),
-    );
+    ) {
+        Ok(fork) => fork,
+        Err(e) => {
+            return (
+                vec![prune_only(&e)],
+                serde_json::json!({"requested": true, "error": e}),
+                Some(e),
+            );
+        }
+    };
+    let outcome = fork.outcome;
     let mut lines = Vec::new();
     let mut applied_json = Vec::new();
     for a in &outcome.applied {
@@ -11615,14 +12406,22 @@ fn curator_consolidation_stage(
         lines.push(format!("  ! {e}"));
     }
     if outcome.applied.is_empty() && outcome.refused.is_empty() {
-        lines.push("consolidation: judge proposed no merges; prune-only results stand.".to_owned());
+        lines.push("consolidation fork proposed no merges; prune-only results stand.".to_owned());
     }
+    // Honest scope limit: the fork stages SKILL.md bodies only —
+    // support files are not merged in this build.
+    lines.push(
+        "consolidation fork stages SKILL.md bodies only; support files are not merged in this build."
+            .to_owned(),
+    );
     let summary_error = outcome.errors.first().cloned();
     (
         lines,
         serde_json::json!({
             "requested": true,
             "model": judge.model,
+            "fork": true,
+            "support_files": "SKILL.md only (support files are not merged in this build)",
             "applied": applied_json,
             "refused": refused_json,
             "errors": outcome.errors,
@@ -12758,7 +13557,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/verbose [all|tools|off|focus] — reasoning/tool row visibility",
         "/reasoning [level|show|hide] [--global] — reasoning effort; /fast [fast|normal|ultrafast] [--global] — service tier",
         "/footer [on|off|status] — runtime metadata footer on replies",
-        "/details [hidden|collapsed|expanded|cycle] — live row visibility (thinking/tools sections; modes are global — per-turn click collapse is not available)",
+        "/details [hidden|collapsed|expanded|cycle] — live row visibility (thinking/tools sections are global; click a tool or reasoning row to collapse/expand just that row)",
         "/statusbar [on|off|top|bottom|battery|indicator] — status bar placement and segments",
         "/timestamps [on|off|status] — [HH:MM] row prefixes",
         "/skin [name] — TUI skin (banner, gutters, status bar, pickers)",
@@ -12996,11 +13795,6 @@ fn handle_tui_command(
         }
         "model" => match parse_model_args(arg) {
             Err(e) => app.push_system(&[e]),
-            Ok(parsed) if parsed.refresh => {
-                app.push_system(&[
-                    "Model list is built in; nothing to refresh. Nothing was changed.".to_owned(),
-                ]);
-            }
             Ok(parsed) if parsed.runtime.is_some() => {
                 app.push_system(&[format!(
                         "/model --runtime {} is not available in this build: the Codex app-server runtime is not wired into this terminal UI. Nothing was changed.",
@@ -13028,6 +13822,12 @@ fn handle_tui_command(
                             "/model --reasoning {level} is not available in this build: reasoning effort is set with /reasoning. The model switch below still applies."
                         ));
                 }
+                if parsed.refresh {
+                    lines.push(
+                        "(--refresh applies to the bare /model listing; switching model now.)"
+                            .to_owned(),
+                    );
+                }
                 let pending = PendingModelSwitch {
                     effective_switch: effective_switch.clone(),
                     target: target.clone(),
@@ -13045,7 +13845,6 @@ fn handle_tui_command(
             }
             Ok(parsed)
                 if parsed.target.is_none()
-                    && parsed.provider.is_none()
                     && parsed.reasoning.is_none()
                     && !parsed.global
                     && !parsed.session_flag =>
@@ -13053,14 +13852,34 @@ fn handle_tui_command(
                 // Effective-provider listing (shared with the CLI
                 // `model` command and the dashboard): live models
                 // when a key is configured, fail-soft curated with
-                // an honest notice otherwise. Blocking (sync HTTP
-                // with a timeout); this handler runs on the
-                // blocking TUI thread.
-                let listing = hermes_agent::turn_factory::model_listing_at(
-                    &ctx.profile_home,
-                    &ctx.secrets,
-                    &effective_model,
-                );
+                // an honest notice otherwise. `--provider <slug>`
+                // lists that provider instead (`auto` defers to
+                // the effective provider); `--refresh` needs no
+                // cache bust because every listing is fetched
+                // fresh here. Blocking (sync HTTP with a timeout);
+                // this handler runs on the blocking TUI thread.
+                let listing = match parsed.provider.as_deref().map(str::trim) {
+                    Some(slug) if !slug.is_empty() && slug != "auto" => {
+                        hermes_agent::turn_factory::model_listing_for_provider_at(
+                            &ctx.profile_home,
+                            &ctx.secrets,
+                            slug,
+                            &effective_model,
+                        )
+                    }
+                    _ => hermes_agent::turn_factory::model_listing_at(
+                        &ctx.profile_home,
+                        &ctx.secrets,
+                        &effective_model,
+                    ),
+                };
+                if parsed.refresh {
+                    app.push_system(&[format!(
+                        "Model list refreshed for {} ({}).",
+                        listing.provider,
+                        listing.source.label()
+                    )]);
+                }
                 if let Some(notice) = &listing.notice {
                     app.push_system(&[format!(
                         "Model list for {} ({}): {notice}",
@@ -13069,6 +13888,10 @@ fn handle_tui_command(
                     )]);
                 }
                 let current_base = model_basename(&effective_model);
+                let effective_slug = hermes_agent::turn_factory::effective_model_provider_at(
+                    &ctx.profile_home,
+                    &effective_model,
+                );
                 let items: Vec<(String, String)> = listing
                     .models
                     .iter()
@@ -13089,12 +13912,20 @@ fn handle_tui_command(
                             ),
                             None => format!("{}{marker}", model.id),
                         };
-                        (model.id.clone(), label)
+                        // A cross-provider pick carries its slug
+                        // prefix so the switch routes to the wire
+                        // the model was listed for.
+                        let value = if listing.provider == effective_slug {
+                            model.id.clone()
+                        } else {
+                            format!("{}/{}", listing.provider, model.id)
+                        };
+                        (value, label)
                     })
                     .collect();
                 let selected = items
                     .iter()
-                    .position(|(value, _)| value == current_base)
+                    .position(|(value, _)| value.rsplit('/').next() == Some(current_base))
                     .unwrap_or(0);
                 app.overlay = Some(Overlay {
                     kind: OverlayKind::Model,
@@ -13136,6 +13967,12 @@ fn handle_tui_command(
                     lines.push(format!(
                             "/model --reasoning {level} is not available in this build: reasoning effort is set with /reasoning. The model switch below still applies."
                         ));
+                }
+                if parsed.refresh {
+                    lines.push(
+                        "(--refresh applies to the bare /model listing; switching model now.)"
+                            .to_owned(),
+                    );
                 }
                 let pending = PendingModelSwitch {
                     effective_switch: effective_switch.clone(),
@@ -13783,7 +14620,12 @@ fn handle_tui_command(
                     } else {
                         Some(section_word)
                     };
-                    match build_setup_wizard(&ctx.profile_home, &effective_model, section) {
+                    match build_setup_wizard(
+                        &ctx.profile_home,
+                        &ctx.secrets,
+                        &effective_model,
+                        section,
+                    ) {
                         Ok(wizard) => app.setup = Some(wizard),
                         Err(e) => app
                             .push_system(&[format!("Cannot open setup: {e} Nothing was changed.")]),
@@ -16169,6 +17011,7 @@ fn dispatch_slash<W: Write>(
     turn_tx: &mpsc::Sender<Result<(String, Option<usize>), String>>,
     live_tx: &mpsc::Sender<LiveEvent>,
     approval_tx: &mpsc::Sender<super::approval::PendingApprovalRequest>,
+    clarify_tx: &mpsc::Sender<super::approval::PendingClarifyRequest>,
     notice_tx: &mpsc::Sender<String>,
     current_cancel: &mut Option<hermes_agent::CancellationToken>,
     pending_steer: &mut Option<PendingSteer>,
@@ -16199,6 +17042,7 @@ fn dispatch_slash<W: Write>(
                 turn_tx,
                 live_tx,
                 approval_tx,
+                clarify_tx,
                 ctx,
                 session_override,
                 &spawn_model,
@@ -16266,6 +17110,7 @@ fn dispatch_slash<W: Write>(
                     turn_tx,
                     live_tx,
                     approval_tx,
+                    clarify_tx,
                     ctx,
                     session_override,
                     &spawn_model,
@@ -16323,6 +17168,7 @@ fn dispatch_slash<W: Write>(
                             turn_tx,
                             live_tx,
                             approval_tx,
+                            clarify_tx,
                             ctx,
                             session_override,
                             &spawn_model,
@@ -18988,6 +19834,10 @@ async fn run_loop<W: Write>(
     let (approval_tx, mut approval_rx) =
         mpsc::channel::<super::approval::PendingApprovalRequest>(4);
     let _approval_keep = approval_tx.clone();
+    // Clarify asks from turn tasks (one channel prompt per turn
+    // is built inside `spawn_turn` from this sender clone).
+    let (clarify_tx, mut clarify_rx) = mpsc::channel::<super::approval::PendingClarifyRequest>(4);
+    let _clarify_keep = clarify_tx.clone();
     // `/wake` listener events: transcripts inject as user turns
     // through `pending_submit` (idle only; busy ignores with a
     // notice), notices land as system lines. The kept sender in
@@ -19081,6 +19931,7 @@ async fn run_loop<W: Write>(
                     &turn_tx,
                     &live_tx,
                     &approval_tx,
+                    &clarify_tx,
                     &notice_tx,
                     &mut current_cancel,
                     &mut pending_steer,
@@ -19110,6 +19961,7 @@ async fn run_loop<W: Write>(
                             &turn_tx,
                             &live_tx,
                             &approval_tx,
+                            &clarify_tx,
                             ctx,
                             &session_override,
                             &spawn_model,
@@ -19208,6 +20060,7 @@ async fn run_loop<W: Write>(
                                         &turn_tx,
                                         &live_tx,
                                         &approval_tx,
+                                        &clarify_tx,
                                         &notice_tx,
                                         &mut current_cancel,
                                         &mut pending_steer,
@@ -19234,6 +20087,7 @@ async fn run_loop<W: Write>(
                                         &turn_tx,
                                         &live_tx,
                                         &approval_tx,
+                                        &clarify_tx,
                                         ctx,
                                         &session_override,
                                         &spawn_model,
@@ -19258,6 +20112,7 @@ async fn run_loop<W: Write>(
                                         &turn_tx,
                                         &live_tx,
                                         &approval_tx,
+                                        &clarify_tx,
                                         &notice_tx,
                                         &mut current_cancel,
                                         &mut pending_steer,
@@ -19292,6 +20147,7 @@ async fn run_loop<W: Write>(
                                                 &turn_tx,
                                                 &live_tx,
                                                 &approval_tx,
+                                                &clarify_tx,
                                                 ctx,
                                                 &session_override,
                                                 &spawn_model,
@@ -19314,6 +20170,7 @@ async fn run_loop<W: Write>(
                                                 &turn_tx,
                                                 &live_tx,
                                                 &approval_tx,
+                                                &clarify_tx,
                                                 ctx,
                                                 &session_override,
                                                 &spawn_model,
@@ -19334,6 +20191,7 @@ async fn run_loop<W: Write>(
             maybe_turn = turn_rx.recv() => {
                 // Turn completion clears any open approval card.
                 app.pending_approval = None;
+                app.pending_clarify = None;
                 current_cancel = None;
                 // Driver inputs captured before the arm consumes
                 // the result (suppressed = steered/force-sent,
@@ -19552,6 +20410,11 @@ async fn run_loop<W: Write>(
                     app.show_approval(PendingApproval::new(pending.request, pending.reply));
                 }
             }
+            maybe_clarify = clarify_rx.recv() => {
+                if let Some(pending) = maybe_clarify {
+                    app.show_clarify(PendingClarify::new(pending.questions, pending.reply));
+                }
+            }
             _ = tick_interval.tick() => {
                 if app.is_busy() {
                     app.tick();
@@ -19563,6 +20426,7 @@ async fn run_loop<W: Write>(
                     let idle_clear = app.overlay.is_none()
                         && app.setup.is_none()
                         && app.pending_approval.is_none()
+                        && app.pending_clarify.is_none()
                         && pending_submit.is_none()
                         && app.queue.is_empty()
                         && active_tick_claim.is_none();
@@ -19609,6 +20473,7 @@ async fn run_loop<W: Write>(
                                         &turn_tx,
                                         &live_tx,
                                         &approval_tx,
+                                        &clarify_tx,
                                         &notice_tx,
                                         &mut current_cancel,
                                         &mut pending_steer,
@@ -19733,7 +20598,7 @@ mod tests {
         // Single full rebuild at 10k stored lines.
         let big = app_with_lines(10_000);
         let start = Instant::now();
-        let lines = transcript_lines(&big, 80);
+        let lines = transcript_lines_detailed(&big, 80).0;
         let rebuild_10k_ms = start.elapsed().as_millis();
         assert!(!lines.is_empty());
         // Per-keystroke shape: insert + one rebuild, ×200, at 2k lines.
@@ -19741,7 +20606,7 @@ mod tests {
         let start = Instant::now();
         for _ in 0..200 {
             app.handle_key(key(KeyCode::Char('x')));
-            let _ = transcript_lines(&app, 80);
+            let _ = transcript_lines_detailed(&app, 80);
         }
         let per_key_2k_ms = start.elapsed().as_millis();
         eprintln!(
@@ -20902,6 +21767,7 @@ mod tests {
             smart_judge_label: None,
             goal_judge: None,
             curator_judge: None,
+            curator_fork_runner: None,
             compression_enabled: true,
             compression_threshold: None,
             gate_registry: None,
@@ -20951,7 +21817,14 @@ mod tests {
         );
         assert!(overlay.title.contains("anthropic"), "{}", overlay.title);
         assert!(overlay.title.contains("curated"), "{}", overlay.title);
-        assert_eq!(overlay.selected, 1, "current model pre-selected");
+        let expected_selected = hermes_llm::ANTHROPIC_CURATED_MODELS
+            .iter()
+            .position(|m| *m == "claude-sonnet-4-6")
+            .expect("current model in curated list");
+        assert_eq!(
+            overlay.selected, expected_selected,
+            "current model pre-selected"
+        );
         // Honest offline notice lands in the transcript.
         assert!(
             joined(&app).contains("(live list unavailable: no API key configured for anthropic)"),
@@ -20994,6 +21867,39 @@ mod tests {
             "{}",
             joined(&app)
         );
+    }
+
+    #[test]
+    fn bare_model_picker_provider_flag_lists_that_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = offline_ctx(dir.path(), "gpt-4o-mini");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/model --provider anthropic");
+        let overlay = app.overlay.as_ref().expect("picker opens");
+        assert_eq!(overlay.kind, OverlayKind::Model);
+        assert!(overlay.title.contains("anthropic"), "{}", overlay.title);
+        let values: Vec<&str> = overlay.items.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(values.len(), hermes_llm::ANTHROPIC_CURATED_MODELS.len());
+        assert!(
+            values.iter().all(|v| v.starts_with("anthropic/")),
+            "{values:?}"
+        );
+        assert_eq!(values[0], "anthropic/claude-fable-5-2");
+        // Selecting a cross-provider row carries the slug prefix
+        // so the switch routes to the anthropic wire.
+        let mut session_override = None;
+        let mut model_override = None;
+        let (tx, _rx) = mpsc::channel(1);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &tx,
+            OverlayKind::Model,
+            "anthropic/claude-opus-4-8".to_owned(),
+        );
+        assert_eq!(model_override.as_deref(), Some("anthropic/claude-opus-4-8"));
     }
 
     #[test]
@@ -21431,7 +22337,8 @@ mod tests {
         std::fs::write(home.join(".env"), "# comment\nFOO=bar\n").expect("seed env");
         let ctx = test_ctx(home);
         let mut app = App::new("default");
-        let mut wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("wizard");
+        let mut wizard =
+            build_setup_wizard(home, &ctx.secrets, "gpt-4o-mini", None).expect("wizard");
         wizard.draft.model = "gpt-4o".to_owned();
         wizard.draft.api_key = Some("sk-test-secret-123".to_owned());
         wizard.draft.terminal = "docker".to_owned();
@@ -21479,7 +22386,12 @@ mod tests {
         std::fs::write(home.join(".env"), "FOO=bar\n").expect("seed env");
         let env_before = std::fs::read(home.join(".env")).expect("read env");
         let mut app = App::new("default");
-        let mut wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("wizard");
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
+            &str,
+            &str,
+        )>());
+        let secrets = hermes_agent::turn_factory::ProfileSecrets::load(&env, home, None);
+        let mut wizard = build_setup_wizard(home, &secrets, "gpt-4o-mini", None).expect("wizard");
         wizard.draft.api_key = Some("sk-should-not-land".to_owned());
         app.setup = Some(wizard);
         // Corrupt the config after the wizard opened: the confirm
@@ -21514,6 +22426,7 @@ mod tests {
             },
             home: dir.path().to_path_buf(),
             text: "sk-secret999".to_owned(),
+            model_values: vec!["gpt-4o".to_owned()],
             model_selected: 0,
             terminal_selected: 0,
             error: None,
@@ -21593,6 +22506,118 @@ mod tests {
             Action::OverlaySelect(OverlayKind::Model, "gpt-4o".to_owned())
         );
         assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn detail_click_collapses_committed_tool_row() {
+        let mut app = App::new("default");
+        app.transcript.push("You: hi".to_owned());
+        app.transcript
+            .push("Tool: ✓ read_file — preview text here".to_owned());
+        app.transcript.push("Assistant: done".to_owned());
+        let _ = render_terminal(&app, 80, 24);
+        let hits = app.detail_hits.borrow().clone();
+        assert_eq!(hits.len(), 1, "one detail row drawn: {hits:?}");
+        assert_eq!(hits[0].3, DetailRowId::Stored(1));
+        let (row_y, x0, _, _) = hits[0];
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("preview text here"), "{text}");
+        // With a picker open, the same click must NOT toggle
+        // (picker rows own the click).
+        app.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "Select model".to_owned(),
+            items: vec![("a".into(), "a".into())],
+            selected: 0,
+            filter: String::new(),
+        });
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            x0 + 1,
+            row_y,
+        ));
+        assert!(
+            app.detail_overrides.is_empty(),
+            "overlay-open click left detail state untouched"
+        );
+        app.overlay = None;
+        // First click collapses: preview tail hidden, name stays.
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            x0 + 1,
+            row_y,
+        ));
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("read_file"), "{text}");
+        assert!(!text.contains("preview text here"), "{text}");
+        // Global mode untouched by the per-row toggle.
+        assert_eq!(app.details_mode, DetailsMode::Expanded);
+        // Second click restores the full row.
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            x0 + 1,
+            row_y,
+        ));
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("preview text here"), "{text}");
+    }
+
+    #[test]
+    fn detail_click_collapses_live_tool_and_reasoning_rows() {
+        let mut app = App::new("default");
+        app.verbose = true;
+        app.begin_turn("hi");
+        app.on_live(LiveEvent::Reasoning("first line\nsecond line".to_owned()));
+        app.on_live(LiveEvent::ToolStart("read_file".to_owned()));
+        app.on_live(LiveEvent::ToolArgs(
+            "read_file".to_owned(),
+            "{\"path\":\"x\"}".to_owned(),
+        ));
+        app.on_live(LiveEvent::ToolResult {
+            name: "read_file".to_owned(),
+            is_error: false,
+            preview: "preview-text".to_owned(),
+        });
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("second line"), "{text}");
+        assert!(text.contains("preview-text"), "{text}");
+        // Hits are re-read after every render: collapsing a row
+        // shifts the rows below it up.
+        let find_hit = |app: &App, id: DetailRowId| {
+            app.detail_hits
+                .borrow()
+                .iter()
+                .find(|h| h.3 == id)
+                .map(|h| (h.0, h.1))
+                .expect("detail hit recorded")
+        };
+        // Reasoning row (Live(0)): click collapses to first line.
+        let (y, x0) = find_hit(&app, DetailRowId::Live(0));
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x0 + 1, y));
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("first line"), "{text}");
+        assert!(!text.contains("second line"), "{text}");
+        // Tool row (Live(1)): click hides the preview tail.
+        let (y, x0) = find_hit(&app, DetailRowId::Live(1));
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x0 + 1, y));
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("read_file"), "{text}");
+        assert!(!text.contains("preview-text"), "{text}");
+        // Second tool click force-expands: preview back, plus the
+        // args detail line.
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x0 + 1, y));
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(text.contains("preview-text"), "{text}");
+        assert!(text.contains("↳ args:"), "{text}");
+        // Turn end clears live overrides (no aliasing next turn).
+        app.finish_turn();
+        assert!(
+            app.detail_overrides
+                .keys()
+                .all(|id| matches!(id, DetailRowId::Stored(_))),
+            "live overrides cleared: {:?}",
+            app.detail_overrides
+        );
     }
 
     #[test]
@@ -21896,6 +22921,127 @@ mod tests {
         assert!(app.pending_approval.is_none());
     }
 
+    // -- Clarify card (wave 11 W5) --
+
+    fn clarify(questions: serde_json::Value) -> Vec<hermes_tools::ClarifyQuestion> {
+        hermes_tools::normalize_questions(&questions).expect("valid questions")
+    }
+
+    fn app_with_clarify(
+        questions: Vec<hermes_tools::ClarifyQuestion>,
+    ) -> (App, oneshot::Receiver<hermes_tools::ClarifyReply>) {
+        let (tx, rx) = oneshot::channel();
+        let mut app = App::new("default");
+        app.input = "draft text".to_owned();
+        app.cursor = app.input.len();
+        app.show_clarify(PendingClarify::new(questions, tx));
+        (app, rx)
+    }
+
+    #[test]
+    fn clarify_card_renders_question_choices_and_other_row() {
+        let (app, _rx) = app_with_clarify(clarify(serde_json::json!([
+            {"question": "Ship it?", "choices": ["Yes", "No"]}
+        ])));
+        let pending = app.pending_clarify.as_ref().expect("card open");
+        let lines = clarify_card_lines_for(pending);
+        let joined = lines.join("\n");
+        assert!(joined.contains("question 1 of 1"), "{joined}");
+        assert!(joined.contains("Ship it?"), "{joined}");
+        assert!(joined.contains("> 1. Yes (Recommended)"), "{joined}");
+        assert!(joined.contains("2. No"), "{joined}");
+        assert!(joined.contains("3. Other (type your answer)"), "{joined}");
+        let terminal = render_terminal(&app, 100, 24);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Ship it?"), "{text}");
+        assert!(text.contains("Other (type your answer)"), "{text}");
+    }
+
+    #[test]
+    fn clarify_card_pick_and_free_text_answer() {
+        // Single-select: Down + Enter picks row 2.
+        let (mut app, rx) = app_with_clarify(clarify(serde_json::json!([
+            {"question": "Ship it?", "choices": ["Yes", "No"]}
+        ])));
+        assert_eq!(app.handle_key(key(KeyCode::Down)), Action::None);
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(app.pending_clarify.is_none());
+        let reply = rx.blocking_recv().expect("reply sent");
+        assert_eq!(reply.outcome, "submitted");
+        assert_eq!(reply.answers["q0"], serde_json::json!("No"));
+        assert_eq!(app.input(), "draft text", "keys leaked to composer");
+
+        // Other row: digit 3 selects it, Enter opens editing,
+        // typed text + Enter submits the free-text answer.
+        let (mut app, rx) = app_with_clarify(clarify(serde_json::json!([
+            {"question": "Ship it?", "choices": ["Yes", "No"]}
+        ])));
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            app.pending_clarify
+                .as_ref()
+                .is_some_and(|p| p.editing_other),
+            "Other row must open free-text editing"
+        );
+        for ch in "maybe friday".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        let reply = rx.blocking_recv().expect("reply sent");
+        assert_eq!(reply.outcome, "submitted");
+        assert_eq!(reply.answers["q0"], serde_json::json!("maybe friday"));
+    }
+
+    #[test]
+    fn clarify_card_multi_select_and_skip() {
+        let (mut app, rx) = app_with_clarify(clarify(serde_json::json!([
+            {"question": "Letters?", "choices": ["A", "B", "C"], "multi_select": true},
+            {"question": "Open ended?"}
+        ])));
+        // Tick A and C, submit with Enter.
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.pending_clarify.is_some(), "second question remains");
+        // Open-ended: Enter opens editing; empty submit skips.
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        let reply = rx.blocking_recv().expect("reply sent");
+        assert_eq!(reply.outcome, "submitted");
+        assert_eq!(reply.answers["q0"], serde_json::json!(["A", "C"]));
+        assert_eq!(reply.answers["q1"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn clarify_card_esc_cancels_without_fabricating_answer() {
+        let (mut app, rx) = app_with_clarify(clarify(serde_json::json!([
+            {"question": "Ship it?", "choices": ["Yes", "No"]},
+            {"question": "Why?"}
+        ])));
+        // Answer q0 first, then Esc on q1: q0 kept, q1 unanswered.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.pending_clarify.is_some());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.pending_clarify.is_none());
+        let reply = rx.blocking_recv().expect("reply sent");
+        assert_eq!(reply.outcome, "cancelled");
+        assert_eq!(reply.answers["q0"], serde_json::json!("Yes"));
+        assert!(!reply.answers.contains_key("q1"), "{:?}", reply.answers);
+        assert_eq!(app.input(), "draft text", "keys leaked to composer");
+    }
+
+    #[test]
+    fn clarify_card_clears_on_turn_finish() {
+        let (mut app, _rx) = app_with_clarify(clarify(serde_json::json!([
+            {"question": "Ship it?", "choices": ["Yes", "No"]}
+        ])));
+        app.begin_turn("do the thing");
+        app.finish_turn();
+        assert!(app.pending_clarify.is_none());
+    }
+
     #[test]
     fn shift_tab_toggles_yolo_action_and_persists() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -21954,6 +23100,7 @@ mod tests {
             },
             home: dir.path().to_path_buf(),
             text: String::new(),
+            model_values: vec!["gpt-4o".to_owned()],
             model_selected: 0,
             terminal_selected: 0,
             error: None,
@@ -23489,8 +24636,13 @@ mod tests {
     #[test]
     fn setup_review_labels_unwired_values_honestly() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wizard =
-            build_setup_wizard(dir.path(), "gpt-4o-mini", None).expect("wizard from empty home");
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
+            &str,
+            &str,
+        )>());
+        let secrets = hermes_agent::turn_factory::ProfileSecrets::load(&env, dir.path(), None);
+        let wizard = build_setup_wizard(dir.path(), &secrets, "gpt-4o-mini", None)
+            .expect("wizard from empty home");
         let lines = setup_review_lines(&wizard).join("\n");
         assert!(
             lines.contains(
@@ -24047,9 +25199,34 @@ mod tests {
             "{}",
             joined(&app)
         );
-        run_cmd(&mut app, &ctx, "/model --refresh");
+        // A second context on the same home needs the first
+        // context's DB writer lock released first.
+        drop(ctx);
+        drop(app);
+        let offline = offline_ctx(dir.path(), "gpt-4o-mini");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &offline, "/model --refresh");
         assert!(
-            joined(&app).contains("Model list is built in; nothing to refresh."),
+            joined(&app).contains("Model list refreshed for openai ("),
+            "{}",
+            joined(&app)
+        );
+        assert!(
+            !joined(&app).contains("built in; nothing to refresh"),
+            "{}",
+            joined(&app)
+        );
+        let overlay = app.overlay.as_ref().expect("refresh opens the picker");
+        assert_eq!(overlay.kind, OverlayKind::Model);
+        // `--refresh` alongside a name still switches (the flag
+        // must not swallow the target).
+        let mut app = App::new("default");
+        run_cmd(&mut app, &offline, "/model refresh-custom-model --refresh");
+        assert_eq!(app.model_name, "refresh-custom-model");
+        assert!(app.overlay.is_none(), "typed switch opens no picker");
+        assert!(
+            joined(&app)
+                .contains("(--refresh applies to the bare /model listing; switching model now.)"),
             "{}",
             joined(&app)
         );
@@ -24425,9 +25602,9 @@ mod tests {
     fn wizard_picker_rows_accept_mouse_clicks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx(dir.path());
-        let _ = ctx;
         let mut app = App::new("default");
-        let wizard = build_setup_wizard(dir.path(), "gpt-4o-mini", None).expect("wizard");
+        let wizard =
+            build_setup_wizard(dir.path(), &ctx.secrets, "gpt-4o-mini", None).expect("wizard");
         app.setup = Some(wizard);
         let _ = render_terminal(&app, 80, 24);
         let hits = app.setup_hits.borrow().clone();
@@ -24852,33 +26029,76 @@ mod tests {
         assert!(!skills2.join(".curator_state").exists(), "no state written");
     }
 
-    #[test]
-    fn curator_consolidation_fake_judge_applies_and_failure_prune_only() {
-        // Happy path: judge proposes one merge into a new umbrella.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = dir.path();
-        curator_two_skill_home(home);
-        let skills = home.join("skills");
-        let reply = "```yaml\nconsolidations:\n  - from: src-a\n    into: umbrella\n    reason: same topic\n    into_body: |\n      # Umbrella\n      merged body\nprunings: []\n```\n";
+    /// Fake fork runner staging one umbrella (`src-a` -> `umbrella`)
+    /// exactly as the real restricted turn would via write_file.
+    fn fake_fork_runner() -> Arc<hermes_skills::ConsolidationForkRunner> {
+        Arc::new(|req: &hermes_skills::ConsolidationForkRequest| {
+            let dir = req.staging_dir.join("umbrella");
+            std::fs::create_dir_all(&dir).expect("staging umbrella dir");
+            std::fs::write(dir.join("SKILL.md"), "# Umbrella\nmerged body\n").expect("stage body");
+            std::fs::write(
+                req.staging_dir
+                    .join(hermes_skills::CONSOLIDATION_MANIFEST_NAME),
+                "[{\"from\":\"src-a\",\"into\":\"umbrella\",\"reason\":\"same topic\"}]",
+            )
+            .expect("stage manifest");
+            Ok(())
+        })
+    }
+
+    fn curator_ctx_with_fork(
+        home: &std::path::Path,
+        skills: &std::path::Path,
+        runner: Arc<hermes_skills::ConsolidationForkRunner>,
+    ) -> ChatContext {
         let mut ctx = test_ctx(home);
-        ctx.skills_roots = vec![skills.clone()];
+        ctx.skills_roots = vec![skills.to_path_buf()];
+        // Judge present (the stage gate + model label); its wire is
+        // unused when a fork runner is injected.
         ctx.curator_judge = Some(Arc::new(crate::CuratorTransport::new(
             Arc::new(FakeCuratorJudge {
-                reply: Ok(reply.to_owned()),
+                reply: Ok(String::new()),
             }),
             "fake-judge".to_owned(),
             30.0,
         )));
+        ctx.curator_fork_runner = Some(runner);
+        ctx
+    }
+
+    #[test]
+    fn curator_consolidation_fake_fork_applies_and_failure_prune_only() {
+        // Happy path: fork stages one merge into a new umbrella;
+        // the parent applier applies it live.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        curator_two_skill_home(home);
+        let skills = home.join("skills");
+        let ctx = curator_ctx_with_fork(home, &skills, fake_fork_runner());
         let mut app = App::new("default");
         run_cmd(&mut app, &ctx, "/curator run --consolidate");
         let text = joined(&app);
         assert!(text.contains("consolidated src-a into umbrella"), "{text}");
+        assert!(
+            text.contains(
+                "consolidation fork stages SKILL.md bodies only; support files are not merged in this build."
+            ),
+            "{text}"
+        );
         assert_eq!(
             std::fs::read_to_string(skills.join("umbrella/SKILL.md")).expect("umbrella"),
             "# Umbrella\nmerged body\n"
         );
         assert!(!skills.join("src-a").exists());
         assert!(skills.join(".archive/src-a/SKILL.md").exists());
+        let staging_entries: Vec<_> = std::fs::read_dir(skills.join(".curator_staging"))
+            .expect("staging root")
+            .flatten()
+            .collect();
+        assert!(
+            staging_entries.is_empty(),
+            "staging run dirs deleted: {staging_entries:?}"
+        );
         let audit = hermes_skills::list_audit(home);
         assert!(
             audit
@@ -24887,20 +26107,17 @@ mod tests {
             "{audit:?}"
         );
 
-        // Failure path: judge errors -> prune-only notice, sources intact.
+        // Failure path: fork runner errors -> prune-only notice,
+        // sources intact, no umbrella.
         let dir2 = tempfile::tempdir().expect("tempdir2");
         let home2 = dir2.path();
         curator_two_skill_home(home2);
         let skills2 = home2.join("skills");
-        let mut ctx2 = test_ctx(home2);
-        ctx2.skills_roots = vec![skills2.clone()];
-        ctx2.curator_judge = Some(Arc::new(crate::CuratorTransport::new(
-            Arc::new(FakeCuratorJudge {
-                reply: Err("provider down".to_owned()),
-            }),
-            "fake-judge".to_owned(),
-            30.0,
-        )));
+        let failing: Arc<hermes_skills::ConsolidationForkRunner> =
+            Arc::new(|_req: &hermes_skills::ConsolidationForkRequest| {
+                Err("provider error: provider down".to_owned())
+            });
+        let ctx2 = curator_ctx_with_fork(home2, &skills2, failing);
         let mut app2 = App::new("default");
         run_cmd(&mut app2, &ctx2, "/curator run --consolidate");
         let text2 = joined(&app2);
@@ -24910,9 +26127,265 @@ mod tests {
         );
         assert!(
             skills2.join("src-a").exists(),
-            "source untouched on judge failure"
+            "source untouched on fork failure"
         );
         assert!(!skills2.join("umbrella").exists());
+    }
+
+    #[test]
+    fn curator_fork_dry_run_leaves_live_tree_byte_identical() {
+        fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            fn walk(
+                base: &std::path::Path,
+                dir: &std::path::Path,
+                out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+            ) {
+                for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && !path.is_symlink() {
+                        walk(base, &path, out);
+                    } else if let Ok(bytes) = std::fs::read(&path) {
+                        out.insert(
+                            path.strip_prefix(base).expect("under root").to_path_buf(),
+                            bytes,
+                        );
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeMap::new();
+            walk(root, root, &mut out);
+            out
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        curator_two_skill_home(home);
+        let skills = home.join("skills");
+        let ctx = curator_ctx_with_fork(home, &skills, fake_fork_runner());
+        let before = snapshot(&skills);
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/curator run --dry-run --consolidate");
+        let text = joined(&app);
+        assert!(
+            text.contains("would consolidate src-a into umbrella"),
+            "{text}"
+        );
+        assert_eq!(before, snapshot(&skills), "dry fork mutated the live tree");
+        assert!(
+            !skills.join(".curator_staging").join("run-").exists(),
+            "no staging run dir left behind"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(skills.join(".curator_staging"))
+            .expect("staging root")
+            .flatten()
+            .collect();
+        assert!(leftovers.is_empty(), "staging deleted: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn curator_staging_registry_confines_writes_and_reads() {
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        curator_two_skill_home(home);
+        let skills = home.join("skills");
+        let staging =
+            hermes_skills::CuratorStaging::create(&skills, 1_800_000_000).expect("staging");
+        let registry = curator_staging_registry(staging.dir(), std::slice::from_ref(&skills))
+            .expect("registry");
+        let call = |name: &str, arguments: serde_json::Value| hermes_contracts::ToolCall {
+            name: name.to_owned(),
+            arguments,
+        };
+        let is_error = |envelope: &serde_json::Value| {
+            envelope
+                .get("is_error")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
+        };
+        // Write inside staging: allowed.
+        let inside = staging.dir().join("umb/SKILL.md");
+        let ok = registry
+            .dispatch(call(
+                "write_file",
+                serde_json::json!({"path": inside.to_string_lossy(), "content": "draft"}),
+            ))
+            .await
+            .expect("dispatch");
+        assert!(!is_error(&ok), "inside write ok: {ok}");
+        assert_eq!(std::fs::read_to_string(&inside).expect("staged"), "draft");
+        // Absolute escape onto a live skill: refused, bytes intact.
+        let live = skills.join("src-a/SKILL.md");
+        let live_before = std::fs::read_to_string(&live).expect("live body");
+        let escape = registry
+            .dispatch(call(
+                "write_file",
+                serde_json::json!({"path": live.to_string_lossy(), "content": "pwned"}),
+            ))
+            .await
+            .expect("dispatch");
+        assert!(is_error(&escape), "escape refused: {escape}");
+        assert_eq!(
+            std::fs::read_to_string(&live).expect("live body after"),
+            live_before,
+            "live skill untouched"
+        );
+        // Relative `..` escape: refused.
+        let rel_escape = registry
+            .dispatch(call(
+                "write_file",
+                serde_json::json!({"path": "../escape.md", "content": "x"}),
+            ))
+            .await
+            .expect("dispatch");
+        assert!(
+            is_error(&rel_escape),
+            "relative escape refused: {rel_escape}"
+        );
+        assert!(!skills.join("escape.md").exists());
+        // Patch inside staging: allowed.
+        let patched = registry
+            .dispatch(call(
+                "patch",
+                serde_json::json!({
+                    "path": inside.to_string_lossy(),
+                    "old_string": "draft",
+                    "new_string": "patched",
+                }),
+            ))
+            .await
+            .expect("dispatch");
+        assert!(!is_error(&patched), "inside patch ok: {patched}");
+        assert_eq!(
+            std::fs::read_to_string(&inside).expect("patched"),
+            "patched"
+        );
+        // Read a source inside the skills root: allowed.
+        let read_ok = registry
+            .dispatch(call(
+                "read_file",
+                serde_json::json!({"path": live.to_string_lossy()}),
+            ))
+            .await
+            .expect("dispatch");
+        assert!(!is_error(&read_ok), "source read ok: {read_ok}");
+        // Read outside every allowed root: refused.
+        let secret = home.join("secret.txt");
+        std::fs::write(&secret, "nope").expect("secret file");
+        let read_escape = registry
+            .dispatch(call(
+                "read_file",
+                serde_json::json!({"path": secret.to_string_lossy()}),
+            ))
+            .await
+            .expect("dispatch");
+        assert!(
+            is_error(&read_escape),
+            "outside read refused: {read_escape}"
+        );
+        // No terminal tool exists in the fork registry at all.
+        let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, vec!["patch", "read_file", "write_file"], "{names:?}");
+    }
+
+    /// Scripted fork transport: first completion requests the
+    /// staged umbrella + manifest writes (plus one escape attempt
+    /// the confined wrapper must refuse); later completions end
+    /// the turn. Exercises the REAL fork runner (restricted
+    /// registry + agent loop) end to end.
+    #[test]
+    fn curator_fork_real_turn_stages_and_escape_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        curator_two_skill_home(home);
+        let skills = home.join("skills");
+        let escape_path = skills.join("escape-target.md");
+        // The staging dir name is time/pid-derived; the transport
+        // recovers it from the fork prompt in the request.
+        struct LazyForkTransport {
+            escape_path: std::path::PathBuf,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl hermes_llm::Transport for LazyForkTransport {
+            async fn complete(
+                &self,
+                req: &hermes_llm::NormalizedRequest,
+            ) -> Result<hermes_llm::NormalizedResponse, hermes_llm::TransportError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n > 0 {
+                    return Ok(hermes_llm::NormalizedResponse::text("done"));
+                }
+                // Staging dir is named in the user prompt; recover
+                // it from the request rather than guessing names.
+                let prompt = serde_json::to_string(&req.messages).unwrap_or_default();
+                let marker = "Staging directory (the ONLY place you may write): ";
+                let start = prompt.find(marker).expect("staging dir in prompt") + marker.len();
+                let rest = &prompt[start..];
+                let staging_text: String = rest
+                    .chars()
+                    .take_while(|c| *c != '\\' && *c != '"')
+                    .collect();
+                let staging_dir = std::path::PathBuf::from(staging_text.trim());
+                let write =
+                    |id: &str, path: &std::path::Path, content: &str| hermes_llm::ToolCallReq {
+                        id: id.to_owned(),
+                        name: "write_file".to_owned(),
+                        arguments: serde_json::json!({
+                            "path": path.to_string_lossy(),
+                            "content": content,
+                        }),
+                    };
+                Ok(hermes_llm::NormalizedResponse {
+                    text: String::new(),
+                    tool_calls: vec![
+                        write(
+                            "c1",
+                            &staging_dir.join("umbrella/SKILL.md"),
+                            "# Umbrella\nmerged body\n",
+                        ),
+                        write(
+                            "c2",
+                            &staging_dir.join(hermes_skills::CONSOLIDATION_MANIFEST_NAME),
+                            "[{\"from\":\"src-a\",\"into\":\"umbrella\",\"reason\":\"same topic\"}]",
+                        ),
+                        write("c3", &self.escape_path, "pwned"),
+                    ],
+                    finish_reason: Some("tool_calls".to_owned()),
+                    usage: None,
+                })
+            }
+
+            async fn stream(
+                &self,
+                _req: &hermes_llm::NormalizedRequest,
+            ) -> Result<Vec<hermes_llm::NormalizedEvent>, hermes_llm::TransportError> {
+                Ok(Vec::new())
+            }
+        }
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![skills.clone()];
+        ctx.curator_judge = Some(Arc::new(crate::CuratorTransport::new(
+            Arc::new(LazyForkTransport {
+                escape_path: escape_path.clone(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            "fake-judge".to_owned(),
+            30.0,
+        )));
+        // No injected runner: the real restricted fork turn runs.
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/curator run --consolidate");
+        let text = joined(&app);
+        assert!(text.contains("consolidated src-a into umbrella"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(skills.join("umbrella/SKILL.md")).expect("umbrella"),
+            "# Umbrella\nmerged body\n"
+        );
+        assert!(!skills.join("src-a").exists(), "source archived by applier");
+        assert!(
+            !escape_path.exists(),
+            "escape write outside staging was refused by the wrapper"
+        );
     }
 
     #[test]

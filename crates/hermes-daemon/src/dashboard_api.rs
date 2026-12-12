@@ -998,6 +998,12 @@ pub async fn get_model_options(
         .query()
         .unwrap_or("")
         .contains("include_unconfigured=true");
+    // Upstream `explicit_only`: only explicitly configured
+    // providers are listed (plus the current provider, always
+    // kept so the saved selection stays visible). The listing
+    // below is fetched fresh on every call (no cache), so the
+    // upstream `refresh` param needs no handling here.
+    let explicit_only = uri.query().unwrap_or("").contains("explicit_only=true");
     let registry = hermes_providers::ProviderRegistry::new();
     let mut providers = Vec::new();
     for profile in registry.listed() {
@@ -1005,7 +1011,7 @@ pub async fn get_model_options(
             std::env::var(name).is_ok_and(|v| !v.is_empty())
                 || env_file.get(name).is_some_and(|v| !v.is_empty())
         });
-        if !configured && !include_unconfigured {
+        if !configured && (!include_unconfigured || explicit_only) {
             continue;
         }
         let serialized = serde_json::to_value(&profile).unwrap_or(Value::Null);
@@ -1145,7 +1151,11 @@ pub async fn get_model_options(
             })),
         }
         for (listing, authenticated) in &others {
-            if !authenticated && !include_unconfigured {
+            if explicit_only {
+                if !authenticated {
+                    continue;
+                }
+            } else if !authenticated && !include_unconfigured {
                 continue;
             }
             if providers
@@ -3504,6 +3514,37 @@ mod tests {
             ids
         );
         assert!(current["model_source"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn model_options_explicit_only_hides_unconfigured_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+        )
+        .expect("seed config");
+        let state = test_state(dir.path());
+        let body = body_json(
+            get_model_options(
+                State(state),
+                uri("/api/model/options?explicit_only=true&include_unconfigured=true"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(body["effective_provider"], "anthropic");
+        let providers = body["providers"].as_array().expect("providers");
+        // The current provider is always kept (saved selection).
+        assert!(
+            providers.iter().any(|p| p["slug"] == "anthropic"),
+            "{providers:?}"
+        );
+        // Every other listed provider must be explicitly
+        // configured, even though unconfigured rows were asked for.
+        for p in providers.iter().filter(|p| p["slug"] != "anthropic") {
+            assert_eq!(p["authenticated"], true, "{p}");
+        }
     }
 
     #[tokio::test]

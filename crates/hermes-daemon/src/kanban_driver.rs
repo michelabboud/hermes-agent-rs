@@ -34,7 +34,13 @@
 //! `kanban.dry_run: true` is refused honestly: no dry-run tick
 //! exists in this build, so the profile is skipped (warned
 //! once) and nothing is claimed. `kanban.max_in_progress`
-//! (host-wide) and `kanban.max_spawn` (per-tick spawns) are not
+//! (host-wide) is enforced across profiles when set in any
+//! profile's `config.yaml`: this driver's ticks are sequential,
+//! so the cap bounds the total claims across all profile boards
+//! in one cycle (earlier profiles' claims consume later ones'
+//! slots, logged when a profile is skipped for it); when unset,
+//! only the per-profile caps bound dispatch (the serve startup
+//! line says so). `kanban.max_spawn` (per-tick spawns) is not
 //! honored on this path — flagged here, not silent.
 
 use std::collections::HashSet;
@@ -86,6 +92,9 @@ pub fn dispatch_lock_path(db_path: &Path) -> PathBuf {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KanbanDaemonConfig {
     pub max_in_progress_per_profile: Option<usize>,
+    /// Host-wide cap (`kanban.max_in_progress`), enforced across
+    /// profiles by the driver when set (see module docs).
+    pub max_in_progress: Option<usize>,
     pub failure_limit: Option<i64>,
     pub dry_run: bool,
 }
@@ -104,6 +113,7 @@ impl KanbanDaemonConfig {
         };
         Self {
             max_in_progress_per_profile: positive_usize("max_in_progress_per_profile"),
+            max_in_progress: positive_usize("max_in_progress"),
             failure_limit: positive_usize("failure_limit").map(|n| n as i64),
             dry_run: section
                 .and_then(|s| s.get("dry_run"))
@@ -608,7 +618,16 @@ impl KanbanDriver {
     /// [`Self::run`] loop dispatches cycles via `spawn_blocking`.
     pub fn tick_cycle_at(&mut self, now: i64) -> Vec<(String, KanbanTickOutcome)> {
         let mut outcomes = Vec::new();
-        for info in enumerate_profiles(&self.root, self.python_root.as_deref()) {
+        let infos = enumerate_profiles(&self.root, self.python_root.as_deref());
+        // Host-wide cap: the first profile (enumeration order) that
+        // sets `kanban.max_in_progress` wins for the whole cycle;
+        // earlier profiles' claims consume later profiles' slots
+        // (sequential ticks — see module docs).
+        let host_cap: Option<usize> = infos
+            .iter()
+            .find_map(|info| KanbanDaemonConfig::at(&info.home).max_in_progress);
+        let mut host_claimed: i64 = 0;
+        for info in infos {
             let db_path = info.home.join("kanban.db");
             if !db_path.exists() {
                 continue;
@@ -679,10 +698,25 @@ impl KanbanDriver {
                     info.name, DEFAULT_KANBAN_PER_PROFILE_CAP
                 );
             }
+            let per_profile_cap = cfg
+                .max_in_progress_per_profile
+                .unwrap_or(DEFAULT_KANBAN_PER_PROFILE_CAP);
+            let effective_cap = match host_cap {
+                Some(cap) => {
+                    let remaining = (cap as i64).saturating_sub(host_claimed);
+                    if remaining <= 0 {
+                        eprintln!(
+                            "hermes-agent gateway: kanban: profile {} skipped: host-wide kanban.max_in_progress={} already consumed by earlier profiles this cycle ({} claimed); retrying next cycle",
+                            info.name, cap, host_claimed
+                        );
+                        continue;
+                    }
+                    per_profile_cap.min(remaining as usize)
+                }
+                None => per_profile_cap,
+            };
             let dispatcher = Dispatcher {
-                max_concurrency: cfg
-                    .max_in_progress_per_profile
-                    .unwrap_or(DEFAULT_KANBAN_PER_PROFILE_CAP),
+                max_concurrency: effective_cap,
                 failure_limit: cfg.failure_limit.unwrap_or(DEFAULT_FAILURE_LIMIT),
                 claim_ttl_seconds: DEFAULT_CLAIM_TTL_SECONDS,
             };
@@ -694,6 +728,7 @@ impl KanbanDriver {
             let worker = (self.factory)(&info, &db_path);
             match dispatcher.tick(&db, worker.as_ref(), now) {
                 Ok(result) => {
+                    host_claimed += result.claimed;
                     if result.claimed > 0 || result.promoted > 0 || result.lease_expired > 0 {
                         eprintln!(
                             "hermes-agent gateway: kanban: profile {} claimed={} done={} failed={} blocked={} crashed={} rate_limited={} lease_expired={} promoted={} running={}",
@@ -1015,6 +1050,60 @@ mod tests {
     }
 
     #[test]
+    fn host_wide_cap_bounds_total_claims_across_profiles_per_cycle() {
+        // Two boards, generous per-profile caps, host-wide cap 1:
+        // exactly one task may be claimed across BOTH profiles in
+        // one cycle; the other board's task stays ready.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        seed_task(&root, "default work");
+        let other_home = root.join("profiles").join("other");
+        seed_task(&other_home, "other work");
+        std::fs::write(
+            root.join("config.yaml"),
+            "kanban:\n  max_in_progress: 1\n  max_in_progress_per_profile: 4\n",
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen.clone());
+        drv.tick_cycle_at(T0 + 60);
+        let done_total = [root.clone(), other_home.clone()]
+            .iter()
+            .map(|home| {
+                KanbanDb::open(&home.join("kanban.db"))
+                    .unwrap()
+                    .count_status(TaskStatus::Done)
+                    .unwrap()
+            })
+            .sum::<i64>();
+        assert_eq!(done_total, 1, "host-wide cap 1 across profiles");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let ready_total = [root.clone(), other_home.clone()]
+            .iter()
+            .map(|home| {
+                KanbanDb::open(&home.join("kanban.db"))
+                    .unwrap()
+                    .count_status(TaskStatus::Ready)
+                    .unwrap()
+            })
+            .sum::<i64>();
+        assert_eq!(ready_total, 1, "the capped-out task stays ready");
+
+        // Next cycle the remaining task may claim (cap is per cycle).
+        drv.tick_cycle_at(T0 + 120);
+        let done_total = [root, other_home]
+            .iter()
+            .map(|home| {
+                KanbanDb::open(&home.join("kanban.db"))
+                    .unwrap()
+                    .count_status(TaskStatus::Done)
+                    .unwrap()
+            })
+            .sum::<i64>();
+        assert_eq!(done_total, 2);
+    }
+
+    #[test]
     fn corrupt_board_skips_only_that_profile() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -1054,11 +1143,12 @@ mod tests {
         let cfg_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cfg_home.path().join("config.yaml"),
-            "kanban:\n  max_in_progress_per_profile: 4\n  failure_limit: 3\n",
+            "kanban:\n  max_in_progress_per_profile: 4\n  max_in_progress: 7\n  failure_limit: 3\n",
         )
         .unwrap();
         let cfg = KanbanDaemonConfig::at(cfg_home.path());
         assert_eq!(cfg.max_in_progress_per_profile, Some(4));
+        assert_eq!(cfg.max_in_progress, Some(7));
         assert_eq!(cfg.failure_limit, Some(3));
         assert!(!cfg.dry_run);
     }

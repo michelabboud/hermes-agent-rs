@@ -584,6 +584,27 @@ pub fn model_listing_at(
     model: &str,
 ) -> hermes_llm::ModelListing {
     let slug = effective_model_provider_at(home, model);
+    model_listing_for_provider_at(home, secrets, &slug, model)
+}
+
+/// Model listing for one explicitly named provider slug (the
+/// `--provider` form of `hermes model` and `/model --provider`):
+/// same key/base resolution through the judge wires as
+/// [`model_listing_at`]. An empty or `auto` slug falls back to
+/// the effective provider for `model`. Blocking; key values
+/// never appear in the returned listing.
+pub fn model_listing_for_provider_at(
+    home: &Path,
+    secrets: &ProfileSecrets,
+    provider_slug: &str,
+    model: &str,
+) -> hermes_llm::ModelListing {
+    let requested = provider_slug.trim().to_lowercase();
+    let slug = if requested.is_empty() || requested == "auto" {
+        effective_model_provider_at(home, model)
+    } else {
+        requested
+    };
     let wire = match slug.as_str() {
         "anthropic" | "claude" => Some(JudgeWire::Anthropic),
         "openai-codex" | "codex" => Some(JudgeWire::Codex),
@@ -1308,6 +1329,65 @@ pub fn assemble_cron_prompt(
 /// the terminal tool out of a registry (fail closed, never silent).
 static TERMINAL_BACKEND_NOTICE: std::sync::Once = std::sync::Once::new();
 
+static VISION_OMITTED_NOTICE: std::sync::Once = std::sync::Once::new();
+
+/// Parsed profile `config.yaml` as a JSON value (missing or
+/// unparseable file reads as no config, matching
+/// [`config_terminal_backend_at`]).
+fn profile_config_value_at(home: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    hermes_yaml::parse_yaml_to_value(&text).ok()
+}
+
+/// `web.search_backend`, else `web.backend`, from the profile
+/// config (upstream `_get_search_backend` pin order); `None` lets
+/// the web-search client autodetect its implemented subset.
+fn config_web_search_backend_at(home: &Path) -> Option<String> {
+    let value = profile_config_value_at(home)?;
+    let web = value.get("web")?;
+    let pinned = web
+        .get("search_backend")
+        .or_else(|| web.get("backend"))?
+        .as_str()?
+        .trim();
+    if pinned.is_empty() {
+        None
+    } else {
+        Some(pinned.to_owned())
+    }
+}
+
+/// Vision tool config for the core registry: transport for the
+/// auxiliary vision model (`auxiliary.vision.model` /
+/// `AUXILIARY_VISION_MODEL`) when configured, else for the main
+/// chat model (upstream's router fallback). `None` when no
+/// transport resolves (missing key) — the caller then omits the
+/// tool with a notice instead of registering a handler that can
+/// only fail.
+fn vision_config_at(
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    roots: Vec<PathBuf>,
+    http_transport: Arc<dyn hermes_media::HttpTransport>,
+) -> Option<hermes_tools::VisionToolConfig> {
+    let config_value = profile_config_value_at(profile_home);
+    let aux = hermes_tools::resolve_vision_model(
+        config_value.as_ref(),
+        secrets.get(hermes_tools::AUXILIARY_VISION_MODEL_ENV),
+    );
+    let model = match aux {
+        Some(model) => model,
+        None => resolve_chat_model(profile_home, None, secrets),
+    };
+    let transport = make_transport(&model, profile_home, secrets).ok()?;
+    Some(hermes_tools::VisionToolConfig::new(
+        transport,
+        model,
+        roots,
+        http_transport,
+    ))
+}
+
 /// The core turn registry shared by the CLI and the daemon cron
 /// ticker: real file tools, search, and skill view, plus the
 /// terminal tool when the profile backend allows it (local only;
@@ -1351,6 +1431,61 @@ pub fn build_core_tool_registry(
             TERMINAL_BACKEND_NOTICE.call_once(|| {
                 eprintln!(
                     "notice: terminal.backend is '{backend}', not 'local'; the terminal tool is not registered in this build (fail closed)."
+                );
+            });
+        }
+    }
+    // Web search + vision (handlers in hermes-tools; this builder
+    // owns profile config/secrets, so it constructs the clients).
+    // Web search always registers: the keyless DuckDuckGo rung
+    // needs no key, and Brave enables when BRAVE_SEARCH_API_KEY is
+    // configured. Vision registers when a transport resolves (aux
+    // vision model or main model); without secrets or with a
+    // missing key it is omitted with a notice, mirroring the
+    // terminal-backend omission above.
+    let http_transport: Arc<dyn hermes_media::HttpTransport> =
+        Arc::new(hermes_media::ReqwestTransport::new());
+    let brave_key = secrets
+        .and_then(|s| s.get("BRAVE_SEARCH_API_KEY"))
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
+    let web_client = hermes_media::WebSearchClient::new(http_transport.clone(), brave_key)
+        .map_err(|e| format!("web search client build failed: {e}"))?;
+    registry
+        .register_web_search(
+            Arc::new(web_client),
+            config_web_search_backend_at(profile_home),
+        )
+        .map_err(|e| e.to_string())?;
+    match secrets {
+        Some(secs) => {
+            let roots: Vec<PathBuf> = [
+                registry.base_dir().to_path_buf(),
+                profile_home.to_path_buf(),
+            ]
+            .into_iter()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+            match vision_config_at(profile_home, secs, roots, http_transport) {
+                Some(config) => {
+                    registry
+                        .register_vision_analyze(config)
+                        .map_err(|e| e.to_string())?;
+                }
+                None => {
+                    VISION_OMITTED_NOTICE.call_once(|| {
+                        eprintln!(
+                            "notice: no vision transport resolves for this profile (missing API key for the vision/main model); the vision_analyze tool is not registered."
+                        );
+                    });
+                }
+            }
+        }
+        None => {
+            VISION_OMITTED_NOTICE.call_once(|| {
+                eprintln!(
+                    "notice: no profile secrets supplied; the vision_analyze tool is not registered."
                 );
             });
         }
@@ -2715,6 +2850,27 @@ mod tests {
     }
 
     #[test]
+    fn core_registry_registers_web_search_and_vision_with_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = ProcessEnvSnapshot::from_vars([("OPENAI_API_KEY", "test-key-value")]);
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let registry =
+            build_core_tool_registry(&[], dir.path(), Some(&secrets)).expect("registry builds");
+        let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
+        assert!(names.contains(&"web_search".to_owned()), "{names:?}");
+        assert!(names.contains(&"vision_analyze".to_owned()), "{names:?}");
+    }
+
+    #[test]
+    fn core_registry_web_search_without_secrets_omits_vision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = build_core_tool_registry(&[], dir.path(), None).expect("registry builds");
+        let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
+        assert!(names.contains(&"web_search".to_owned()), "{names:?}");
+        assert!(!names.contains(&"vision_analyze".to_owned()), "{names:?}");
+    }
+
+    #[test]
     fn profile_dotenv_parsing_is_literal_last_wins_and_quote_aware() {
         // Pins the manual `.env` parser: no `$VAR` interpolation
         // from the live process env (HOME is set in the test
@@ -3649,6 +3805,26 @@ mod tests {
         let listing = model_listing_at(dir.path(), &secrets, "openai-codex/gpt-5.6-sol");
         assert_eq!(listing.source, hermes_llm::ModelSource::BuiltIn);
         assert!(listing.models.iter().any(|m| m.id == "gpt-5.6-sol"));
+    }
+
+    #[test]
+    fn model_listing_for_provider_at_honors_explicit_slug() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secrets = empty_secrets(dir.path());
+        // Explicit anthropic slug beats the openai inference from
+        // the bare gpt model name (the `--provider` bare form).
+        let listing = model_listing_for_provider_at(dir.path(), &secrets, "anthropic", "gpt-4o");
+        assert_eq!(listing.provider, "anthropic");
+        let ids: Vec<&str> = listing.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, hermes_llm::ANTHROPIC_CURATED_MODELS);
+        // Unknown slug answers honestly with the current-model subset.
+        let listing = model_listing_for_provider_at(dir.path(), &secrets, "nous", "nous/hermes-4");
+        assert_eq!(listing.provider, "nous");
+        assert_eq!(listing.models.len(), 1);
+        assert_eq!(listing.models[0].id, "hermes-4");
+        // `auto` defers to effective-provider inference.
+        let listing = model_listing_for_provider_at(dir.path(), &secrets, "auto", "gpt-4o");
+        assert_eq!(listing.provider, "openai");
     }
 
     #[test]

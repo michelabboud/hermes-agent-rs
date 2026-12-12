@@ -41,6 +41,7 @@ pub mod transport;
 pub mod tts;
 pub mod video;
 pub mod vision;
+pub mod web_search;
 
 pub use error::{MediaError, Result};
 pub use image_gen::{ImageGenProvider, ImageGenRequest, ImageGenResult, ImageOutput};
@@ -49,6 +50,7 @@ pub use transport::{HttpBody, HttpRequest, HttpResponse, HttpTransport, Multipar
 pub use tts::{TtsProvider, TtsRequest, TtsResult};
 pub use video::{VideoGenProvider, VideoGenRequest, VideoGenResult};
 pub use vision::{VisionImage, VisionProvider, VisionRequest, VisionResult};
+pub use web_search::{WebHit, WebSearchClient};
 
 #[cfg(feature = "live-http")]
 pub use transport::ReqwestTransport;

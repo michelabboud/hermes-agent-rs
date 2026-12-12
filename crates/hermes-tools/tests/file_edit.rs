@@ -523,15 +523,28 @@ async fn terminal_refusals_background_pty_timeout_bounds() {
     let dir = TempDir::new().unwrap();
     let registry = registry(&dir);
 
+    // background=true really starts a tracked process (wave 11
+    // W5): the start payload carries its session_id, and
+    // process_manage can wait it to completion.
     let out = call(
         &registry,
         "terminal",
         json!({"command": "echo hi", "background": true}),
     )
     .await;
+    assert_eq!(out["is_error"], json!(false), "{out}");
+    let session_id = out["content"]["session_id"].as_str().unwrap().to_string();
+    assert_eq!(out["content"]["status"], json!("running"), "{out}");
+    let waited = call(
+        &registry,
+        "process_manage",
+        json!({"action": "wait", "session_id": session_id, "timeout": 10}),
+    )
+    .await;
+    assert_eq!(waited["content"]["status"], json!("exited"), "{waited}");
     assert!(
-        out["error"].as_str().unwrap().contains("foreground only"),
-        "{out}"
+        waited["content"]["output"].as_str().unwrap().contains("hi"),
+        "{waited}"
     );
 
     let out = call(

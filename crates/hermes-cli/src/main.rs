@@ -13,8 +13,10 @@
 //! (matrix: reedline is blocking, so it never runs on a runtime worker).
 //! Non-TTY stdin falls back to a plain line reader on the same channel
 //! so piped use stays testable without a terminal. `doctor` is
-//! implemented read-only; the `gateway` and `dashboard` commands are
-//! real; `cron`/`model`/`setup` are not implemented and exit nonzero.
+//! implemented read-only; the `gateway`, `dashboard`, `cron`,
+//! `model`, `setup`, `config`, `profile`, and `sessions` commands
+//! implement their core verbs over the shared stores; verbs with
+//! no backing operation refuse by name (exit 1, nothing changed).
 //!
 //! Persistence goes through `hermes-store`'s `SessionPort` on the
 //! profile's own `state.db` (created/opened by `StoreHolder`; the store
@@ -1168,6 +1170,26 @@ enum Command {
     Model(ModelArgs),
     /// First-run setup summary, or `setup model <name>` to save one
     Setup(SetupArgs),
+    /// Configuration values (`config get/set/show/...`)
+    Config(ConfigArgs),
+    /// Profile management (`profile list/create/use/delete/rename/show`)
+    Profile(ProfileArgs),
+    /// Session history (`sessions list/show/export/delete/prune`)
+    Sessions(SessionsArgs),
+    /// Provider credentials (`auth list/status/remove/...`)
+    Auth(AuthArgs),
+    /// Skills-tree snapshots (`backup create/list/restore`)
+    Backup(BackupArgs),
+    /// Installed-skills management (`skills list/search/inspect/...`)
+    Skills(SkillsArgs),
+    /// Background skill maintenance (`curator status/run/pause/...`)
+    Curator(CuratorArgs),
+    /// Toolsets/tools (`tools list`, `--summary`)
+    Tools(ToolsArgs),
+    /// Built-in + external memory status (`memory status`)
+    Memory(MemoryArgs),
+    /// MCP servers (`mcp list`)
+    Mcp(McpArgs),
     /// Self-update from remote checkpoint tags (`--check` reports
     /// without applying; default applies in the foreground)
     Update(UpdateArgs),
@@ -1192,15 +1214,12 @@ enum Command {
 /// of sending the words to the model as a query.
 const UNIMPLEMENTED_TOP_LEVEL_COMMANDS: &[&str] = &[
     "approvals",
-    "auth",
-    "backup",
     "bundles",
     "checkpoints",
     "claw",
     "cloud",
     "codex-runtime",
     "completion",
-    "config",
     "debug",
     "desktop",
     "dump",
@@ -1209,17 +1228,11 @@ const UNIMPLEMENTED_TOP_LEVEL_COMMANDS: &[&str] = &[
     "login",
     "logout",
     "logs",
-    "mcp",
-    "memory",
     "pairing",
     "peer",
     "plugins",
-    "profile",
     "security",
-    "sessions",
-    "skills",
     "status",
-    "tools",
     "uninstall",
     "usage",
     "webapp",
@@ -1345,6 +1358,16 @@ const KNOWN_TOP_LEVEL_COMMANDS: &[&str] = &[
     "doctor",
     "model",
     "setup",
+    "config",
+    "profile",
+    "sessions",
+    "auth",
+    "backup",
+    "skills",
+    "curator",
+    "tools",
+    "memory",
+    "mcp",
     "update",
     "restart-services",
 ];
@@ -1475,6 +1498,275 @@ fn prescan_unknown_command(raw: &[String]) -> Option<String> {
         return None;
     }
     unknown_head_is_unavailable(&head, positional_count, legacy_flags).then_some(head)
+}
+
+/// Sub-verbs each implemented subcommand family accepts (clap
+/// spellings, aliases included). A second positional word under
+/// one of these heads that is not listed here is an unknown
+/// sub-verb: [`prescan_unknown_subverb`] refuses it by name
+/// (exit 1) instead of clap's exit 2. Commands without
+/// sub-verbs (`chat`, `model`, …) are absent on purpose: their
+/// following words are prompts or values, not verbs.
+const KNOWN_SUBVERBS: &[(&str, &[&str])] = &[
+    (
+        "gateway",
+        &[
+            "run",
+            "status",
+            "start",
+            "stop",
+            "restart",
+            "list",
+            "install",
+            "uninstall",
+            "attach",
+            "tickets",
+            "enroll",
+            "migrate",
+            "migrate-legacy",
+            "ensure",
+            "service-status",
+            "setup",
+            "proxy",
+        ],
+    ),
+    (
+        "cron",
+        &[
+            "list",
+            "add",
+            "create",
+            "pause",
+            "resume",
+            "remove",
+            "rm",
+            "delete",
+            "run",
+            "edit",
+            "cancel",
+            "status",
+            "runs",
+            "incidents",
+            "notepad",
+            "doctor",
+            "tick",
+        ],
+    ),
+    (
+        "config",
+        &[
+            "show", "list", "get", "set", "unset", "path", "env-path", "edit", "check", "migrate",
+        ],
+    ),
+    (
+        "profile",
+        &[
+            "list",
+            "use",
+            "create",
+            "delete",
+            "describe",
+            "show",
+            "alias",
+            "rename",
+            "purge-identity",
+            "migrate-identity",
+            "export",
+            "import",
+            "install",
+            "update",
+            "info",
+        ],
+    ),
+    (
+        "sessions",
+        &[
+            "list",
+            "show",
+            "export",
+            "delete",
+            "prune",
+            "rename",
+            "discard",
+            "adopt",
+            "refresh-prompts",
+            "browse",
+            "archive",
+            "optimize",
+            "clean-markers",
+            "optimize-storage",
+            "repair",
+            "set-journal-mode",
+            "repair-routing",
+            "repair-profiles",
+            "repair-prompts",
+            "recover",
+            "stats",
+            "pin",
+            "unpin",
+            "pinned",
+            "retitle-skills",
+            "import",
+        ],
+    ),
+    (
+        "auth",
+        &[
+            "add",
+            "list",
+            "remove",
+            "reset",
+            "priority",
+            "refresh",
+            "status",
+            "logout",
+            "disconnect",
+            "upgrade",
+        ],
+    ),
+    ("backup", &["create", "list", "restore"]),
+    (
+        "skills",
+        &[
+            "trust",
+            "untrust",
+            "browse",
+            "search",
+            "install",
+            "inspect",
+            "list",
+            "check",
+            "update",
+            "audit",
+            "uninstall",
+            "remove",
+            "reset",
+            "list-modified",
+            "diff",
+            "opt-out",
+            "opt-in",
+            "repair-official",
+            "publish",
+            "snapshot",
+            "tap",
+            "config",
+        ],
+    ),
+    (
+        "curator",
+        &[
+            "status",
+            "usage",
+            "run",
+            "pause",
+            "resume",
+            "pin",
+            "unpin",
+            "lock",
+            "unlock",
+            "list-unmanaged",
+            "adopt",
+            "restore",
+            "list-archived",
+            "archive",
+            "prune",
+            "backup",
+            "rollback",
+            "ledger",
+        ],
+    ),
+    ("tools", &["list", "disable", "enable", "post-setup"]),
+    ("memory", &["setup", "status", "off", "reset"]),
+    (
+        "mcp",
+        &[
+            "add",
+            "remove",
+            "rm",
+            "list",
+            "ls",
+            "get",
+            "test",
+            "configure",
+            "config",
+            "login",
+            "reauth",
+            "logout",
+            "enable",
+            "disable",
+        ],
+    ),
+];
+
+/// The one honest line for an unknown sub-verb of a known
+/// command (`{head} {subverb}`).
+fn unknown_subverb_notice(phrase: &str) -> String {
+    format!(
+        "{phrase} is not available in this build: this subcommand is not implemented in the Rust build yet (run `hermes-agent --help` for available commands). Nothing was changed."
+    )
+}
+
+/// Pre-scan raw argv for an unknown sub-verb under a known
+/// subcommand head and return the `{head} {subverb}` phrase
+/// when it should be refused honestly. Mirrors
+/// [`prescan_unknown_command`]: `--help` anywhere, `--`,
+/// unknown flags, and heads without sub-verbs defer to clap
+/// untouched; `-p`/`--profile` and legacy value flags consume
+/// their values so the first two positional words are the
+/// command and verb slots.
+fn prescan_unknown_subverb(raw: &[String]) -> Option<String> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let token = &raw[i];
+        if token == "--" || token == "-h" || token == "--help" {
+            return None;
+        }
+        let flag = token.split('=').next().unwrap_or(token.as_str());
+        if flag == "-p" || flag == "--profile" {
+            i += if token.contains('=') { 1 } else { 2 };
+            continue;
+        }
+        if flag == "-c" || flag == "--continue" {
+            let next_is_value = !token.contains('=')
+                && raw
+                    .get(i + 1)
+                    .is_some_and(|next| !(next.starts_with('-') && next.len() > 1));
+            i += if next_is_value { 2 } else { 1 };
+            continue;
+        }
+        if LEGACY_PROMPT_BOOL_FLAGS.contains(&flag) {
+            i += 1;
+            continue;
+        }
+        if LEGACY_PROMPT_VALUE_FLAGS.contains(&flag) {
+            i += if token.contains('=') { 1 } else { 2 };
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            if !token.starts_with("--") && token.strip_prefix("-p").is_some_and(|v| !v.is_empty()) {
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        positionals.push(token.clone());
+        if positionals.len() >= 2 {
+            break;
+        }
+        i += 1;
+    }
+    let head = positionals.first()?;
+    let subverb = positionals.get(1)?;
+    let verbs = KNOWN_SUBVERBS
+        .iter()
+        .find(|(name, _)| *name == head.to_lowercase().as_str())?
+        .1;
+    if verbs.contains(&subverb.to_lowercase().as_str()) {
+        None
+    } else {
+        Some(format!("{head} {subverb}"))
+    }
 }
 
 #[derive(Args, Debug)]
@@ -2282,10 +2574,10 @@ struct ModelArgs {
     /// Provider slug stored beside the model default
     #[arg(long = "provider", value_name = "SLUG", help = "provider slug")]
     provider: Option<String>,
-    /// Refresh the model list (built in; nothing to fetch)
+    /// Refresh the model list for the effective provider
     #[arg(
         long = "refresh",
-        help = "refresh the model list (built in; nothing to fetch)"
+        help = "re-fetch the model list for the effective provider"
     )]
     refresh: bool,
 }
@@ -2349,15 +2641,1105 @@ struct SetupArgs {
     portal: bool,
 }
 
+/// `hermes config` subcommands. Bare `hermes config` shows the
+/// profile configuration. Reads and writes go through the TUI's
+/// locked atomic config writer (`tui::update_profile_config`),
+/// so unknown keys survive a write untouched (value-level).
+/// `check`/`migrate` have no backing operation in this build
+/// and refuse by name; bare `edit` never launches an editor
+/// here (non-interactive `--set key=value` writes are the
+/// supported edit surface).
+#[derive(Args, Debug)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    command: Option<ConfigCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCommand {
+    /// Show current configuration
+    Show(ConfigShowArgs),
+    /// List configuration values (same output as `show`)
+    List(ConfigShowArgs),
+    /// Print one configuration value (`--json` for JSON form)
+    Get(ConfigGetArgs),
+    /// Set one configuration value (dotted key, coerced scalar)
+    Set(ConfigSetArgs),
+    /// Remove one configuration value
+    Unset(ConfigKeyArgs),
+    /// Print the config file path
+    Path,
+    /// Print the `.env` file path
+    #[command(name = "env-path")]
+    EnvPath,
+    /// Write values non-interactively (`--set key=value`)
+    Edit(ConfigEditArgs),
+    /// Check for missing/outdated config (not available in this build)
+    Check,
+    /// Update config with new options (not available in this build)
+    Migrate,
+}
+
+#[derive(Args, Debug, Default)]
+struct ConfigShowArgs {
+    /// Print credential-shaped values unmasked (default masks them)
+    #[arg(long = "raw", help = "print credential values unmasked")]
+    raw: bool,
+}
+
+#[derive(Args, Debug)]
+struct ConfigGetArgs {
+    /// Configuration key (e.g. `model`, `terminal.backend`)
+    #[arg(value_name = "KEY", help = "configuration key")]
+    key: Option<String>,
+    /// Print the value as JSON
+    #[arg(long = "json", help = "print value as JSON")]
+    json: bool,
+    /// Print credential-shaped values unmasked (default masks them)
+    #[arg(long = "raw", help = "print credential values unmasked")]
+    raw: bool,
+}
+
+#[derive(Args, Debug)]
+struct ConfigSetArgs {
+    /// Configuration key (dotted path, e.g. `terminal.backend`)
+    #[arg(value_name = "KEY", help = "configuration key")]
+    key: Option<String>,
+    /// Value to set (bool/int/float coerced, else string)
+    #[arg(value_name = "VALUE", help = "value to set")]
+    value: Option<String>,
+    /// Allow replacing a whole mapping section with a scalar
+    #[arg(
+        long = "force",
+        help = "allow a scalar to replace a whole mapping section"
+    )]
+    force: bool,
+}
+
+#[derive(Args, Debug)]
+struct ConfigKeyArgs {
+    /// Configuration key to remove
+    #[arg(value_name = "KEY", help = "configuration key")]
+    key: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct ConfigEditArgs {
+    /// Write `KEY=VALUE` non-interactively (repeatable)
+    #[arg(
+        long = "set",
+        value_name = "KEY=VALUE",
+        help = "write KEY=VALUE non-interactively (repeatable)"
+    )]
+    set: Vec<String>,
+}
+
+/// Trailing-argument carrier for profile/sessions verbs with no
+/// backing operation in this build: any arguments parse, then
+/// the handler refuses by name (exit 1) — never silently
+/// accepted, never clap's usage spam.
+#[derive(Args, Debug, Default)]
+struct RefusedVerbArgs {
+    #[arg(
+        value_name = "ARGS",
+        num_args = 0..,
+        trailing_var_arg = true,
+        help = "arguments (refused in this build)"
+    )]
+    args: Vec<String>,
+}
+
+/// The one honest line for a long-tail verb with no backing
+/// operation in this build (task refusal format, identical for
+/// every command in this family): `hermes <cmd> <verb> is not
+/// available in this build: <reason>. Nothing was changed.`
+/// Callers print it to stderr and exit 1.
+fn longtail_unavailable(cmd: &str, verb: &str, reason: &str) -> String {
+    format!("hermes {cmd} {verb} is not available in this build: {reason}. Nothing was changed.")
+}
+
+/// Epoch seconds now (snapshot ids, curator runs).
+fn longtail_now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `hermes auth` subcommands over the daemon OAuth catalog
+/// (`dashboard_api_oauth::list_providers` / `disconnect_provider`):
+/// presence-only status, names only, never token values. Bare
+/// `hermes auth` lists providers.
+#[derive(Args, Debug)]
+struct AuthArgs {
+    #[command(subcommand)]
+    command: Option<AuthCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum AuthCommand {
+    /// List catalog providers and login presence
+    List(AuthListArgs),
+    /// Show auth status for one provider
+    Status(AuthStatusArgs),
+    /// Remove a provider's stored credentials from auth.json
+    Remove(AuthRemoveArgs),
+    /// Add a credential (not available in this build)
+    Add(Box<AuthAddArgs>),
+    /// Clear credential exhaustion (not available in this build)
+    Reset(RefusedVerbArgs),
+    /// Reorder pooled credentials (not available in this build)
+    Priority(RefusedVerbArgs),
+    /// Refresh a credential (not available in this build)
+    Refresh(RefusedVerbArgs),
+    /// Log out a provider (not available in this build)
+    Logout(RefusedVerbArgs),
+    /// Revoke + clear a provider (not available in this build)
+    Disconnect(RefusedVerbArgs),
+    /// Nous account upgrade (not available in this build)
+    Upgrade(RefusedVerbArgs),
+}
+
+#[derive(Args, Debug, Default)]
+struct AuthListArgs {
+    /// Only this provider id
+    #[arg(value_name = "PROVIDER", help = "optional provider filter")]
+    provider: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct AuthStatusArgs {
+    /// Provider id (e.g. `nous`, `openai-codex`)
+    #[arg(value_name = "PROVIDER", help = "provider id")]
+    provider: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct AuthRemoveArgs {
+    /// Provider id whose stored credentials are removed
+    #[arg(value_name = "PROVIDER", help = "provider id")]
+    provider: String,
+    /// One pooled entry (not available in this build: refused)
+    #[arg(
+        value_name = "TARGET",
+        help = "one pooled entry index/id/label (refused in this build)"
+    )]
+    target: Option<String>,
+}
+
+/// `auth add` options (upstream spellings). Every form refuses by
+/// name in this build — interactive sign-in and pooled API-key
+/// entry are not wired into this CLI — so each flag is defined
+/// only to parse truthfully and never be silently accepted. The
+/// `--api-key` value is never read back or printed.
+#[derive(Args, Debug)]
+struct AuthAddArgs {
+    /// Provider id (e.g. `anthropic`, `openai-codex`, `openrouter`)
+    #[arg(value_name = "PROVIDER", help = "provider id")]
+    provider: String,
+    /// Credential type (`oauth` | `api-key` | `api_key`)
+    #[arg(
+        long = "type",
+        value_name = "TYPE",
+        help = "credential type (refused in this build)"
+    )]
+    auth_type: Option<String>,
+    /// Optional display label
+    #[arg(
+        long = "label",
+        value_name = "LABEL",
+        help = "display label (refused in this build)"
+    )]
+    label: Option<String>,
+    /// Placement priority in the credential pool
+    #[arg(
+        long = "priority",
+        value_name = "N",
+        help = "pool priority (refused in this build)"
+    )]
+    priority: Option<i64>,
+    /// API key value (never echoed)
+    #[arg(
+        long = "api-key",
+        value_name = "KEY",
+        help = "API key value (refused in this build)"
+    )]
+    api_key: Option<String>,
+    /// Nous portal base URL
+    #[arg(
+        long = "portal-url",
+        value_name = "URL",
+        help = "portal URL (refused in this build)"
+    )]
+    portal_url: Option<String>,
+    /// Nous inference base URL
+    #[arg(
+        long = "inference-url",
+        value_name = "URL",
+        help = "inference URL (refused in this build)"
+    )]
+    inference_url: Option<String>,
+    /// OAuth client id
+    #[arg(
+        long = "client-id",
+        value_name = "ID",
+        help = "OAuth client id (refused in this build)"
+    )]
+    client_id: Option<String>,
+    /// OAuth scope override
+    #[arg(
+        long = "scope",
+        value_name = "SCOPE",
+        help = "OAuth scope (refused in this build)"
+    )]
+    scope: Option<String>,
+    /// Do not auto-open a browser for OAuth login
+    #[arg(
+        long = "no-browser",
+        help = "no browser auto-open (refused in this build)"
+    )]
+    no_browser: bool,
+    /// Browser authorization-code flow (openai-codex only)
+    #[arg(long = "browser", help = "browser PKCE flow (refused in this build)")]
+    browser: bool,
+    /// Force a fresh refresh token at consent
+    #[arg(
+        long = "force-consent",
+        help = "force fresh refresh (refused in this build)"
+    )]
+    force_consent: bool,
+    /// OAuth/network timeout in seconds
+    #[arg(
+        long = "timeout",
+        value_name = "SECS",
+        help = "timeout (refused in this build)"
+    )]
+    timeout: Option<f64>,
+    /// Disable TLS verification for OAuth login
+    #[arg(long = "insecure", help = "disable TLS verify (refused in this build)")]
+    insecure: bool,
+    /// Custom CA bundle for OAuth login
+    #[arg(
+        long = "ca-bundle",
+        value_name = "PATH",
+        help = "CA bundle (refused in this build)"
+    )]
+    ca_bundle: Option<String>,
+}
+
+/// `hermes backup` over hermes-skills curator snapshots
+/// (`snapshot_skills` / `list_snapshots` / `rollback_snapshot` —
+/// the same functions the TUI `/curator backup` path uses).
+/// Bare `hermes backup` lists snapshots. The upstream top-level
+/// zip flags (`-o`/`--quick`/`--routines-paused`) have no backing
+/// operation here and refuse by name.
+#[derive(Args, Debug)]
+struct BackupArgs {
+    #[command(subcommand)]
+    command: Option<BackupCommand>,
+    /// Output zip path (not available in this build: refused)
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "PATH",
+        help = "output zip path (refused in this build)"
+    )]
+    output: Option<String>,
+    /// Quick state-only snapshot (not available in this build: refused)
+    #[arg(
+        short = 'q',
+        long = "quick",
+        help = "quick snapshot (refused in this build)"
+    )]
+    quick: bool,
+    /// Pause restored routines (not available in this build: refused)
+    #[arg(
+        long = "routines-paused",
+        help = "pause restored routines (refused in this build)"
+    )]
+    routines_paused: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum BackupCommand {
+    /// Snapshot the skills tree
+    Create(BackupCreateArgs),
+    /// List skills snapshots
+    List,
+    /// Restore the live skills tree from a snapshot
+    Restore(BackupRestoreArgs),
+}
+
+#[derive(Args, Debug, Default)]
+struct BackupCreateArgs {
+    /// Free-text label stored in the snapshot manifest
+    #[arg(
+        short = 'l',
+        long = "label",
+        value_name = "TEXT",
+        help = "snapshot label"
+    )]
+    label: Option<String>,
+    /// Snapshots to keep after creating (0 keeps everything)
+    #[arg(
+        short = 'k',
+        long = "keep",
+        value_name = "N",
+        help = "snapshots to keep"
+    )]
+    keep: Option<usize>,
+}
+
+#[derive(Args, Debug)]
+struct BackupRestoreArgs {
+    /// Snapshot id (default: newest)
+    #[arg(value_name = "ID", help = "snapshot id (default: newest)")]
+    id: Option<String>,
+    /// Confirm replacing the live skills tree (required here)
+    #[arg(short = 'y', long = "yes", help = "confirm the restore")]
+    yes: bool,
+}
+
+/// `hermes skills` subcommands over local discovery
+/// (`discover_skills`) and the manage ops (`apply_manage_op`).
+/// Registry/hub verbs refuse by name: this build has no skill
+/// registry client. Bare `hermes skills` lists installed skills.
+#[derive(Args, Debug)]
+struct SkillsArgs {
+    #[command(subcommand)]
+    command: Option<SkillsCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillsCommand {
+    /// List installed skills
+    List(SkillsListArgs),
+    /// Search installed skills by name/description
+    Search(SkillsSearchArgs),
+    /// Inspect one installed skill
+    Inspect(SkillsInspectArgs),
+    /// Install a skill (not available in this build)
+    Install(SkillsInstallArgs),
+    /// Remove an installed skill
+    #[command(alias = "remove")]
+    Uninstall(SkillsUninstallArgs),
+    /// Trust a project for local skills (not available in this build)
+    Trust(RefusedVerbArgs),
+    /// Revoke project trust (not available in this build)
+    Untrust(RefusedVerbArgs),
+    /// Browse registries (not available in this build)
+    Browse(RefusedVerbArgs),
+    /// Check hub skills for updates (not available in this build)
+    Check(RefusedVerbArgs),
+    /// Update hub skills (not available in this build)
+    Update(RefusedVerbArgs),
+    /// Re-scan hub skills (not available in this build)
+    Audit(RefusedVerbArgs),
+    /// Reset bundled-skill tracking (not available in this build)
+    Reset(RefusedVerbArgs),
+    /// List edited bundled skills (not available in this build)
+    #[command(name = "list-modified")]
+    ListModified(RefusedVerbArgs),
+    /// Diff a bundled skill (not available in this build)
+    Diff(RefusedVerbArgs),
+    /// Stop bundled seeding (not available in this build)
+    #[command(name = "opt-out")]
+    OptOut(RefusedVerbArgs),
+    /// Re-enable bundled seeding (not available in this build)
+    #[command(name = "opt-in")]
+    OptIn(RefusedVerbArgs),
+    /// Repair official skills (not available in this build)
+    #[command(name = "repair-official")]
+    RepairOfficial(RefusedVerbArgs),
+    /// Publish a skill (not available in this build)
+    Publish(RefusedVerbArgs),
+    /// Export/import skill snapshots (not available in this build)
+    Snapshot(RefusedVerbArgs),
+    /// Manage skill sources (not available in this build)
+    Tap(RefusedVerbArgs),
+    /// Interactive enable/disable picker (not available in this build)
+    Config(RefusedVerbArgs),
+}
+
+#[derive(Args, Debug)]
+struct SkillsListArgs {
+    /// Filter by source (`all` | `hub` | `builtin` | `local`)
+    #[arg(
+        long = "source",
+        value_name = "SOURCE",
+        default_value = "all",
+        value_parser = ["all", "hub", "builtin", "local"],
+        help = "filter by source"
+    )]
+    source: String,
+    /// Hide disabled skills (refused in this build: no disabled state)
+    #[arg(
+        long = "enabled-only",
+        help = "hide disabled skills (refused in this build)"
+    )]
+    enabled_only: bool,
+}
+
+#[derive(Args, Debug)]
+struct SkillsSearchArgs {
+    /// Search query (matched against name, description, category)
+    #[arg(value_name = "QUERY", help = "search query")]
+    query: String,
+    /// Filter by source (`all` | `hub` | `builtin` | `local`)
+    #[arg(
+        long = "source",
+        value_name = "SOURCE",
+        default_value = "all",
+        value_parser = ["all", "hub", "builtin", "local"],
+        help = "filter by source"
+    )]
+    source: String,
+    /// Max results
+    #[arg(
+        long = "limit",
+        value_name = "N",
+        default_value_t = 25,
+        help = "max results"
+    )]
+    limit: usize,
+    /// Output JSON instead of text
+    #[arg(long = "json", help = "output JSON")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SkillsInspectArgs {
+    /// Installed skill name (or unique key)
+    #[arg(value_name = "NAME", help = "installed skill name")]
+    identifier: String,
+}
+
+/// `skills install` options (upstream spellings); every form
+/// refuses by name in this build (no registry client).
+#[derive(Args, Debug)]
+struct SkillsInstallArgs {
+    /// Skill identifier or direct SKILL.md URL
+    #[arg(value_name = "IDENTIFIER", help = "skill identifier")]
+    identifier: String,
+    /// Category folder to install into
+    #[arg(
+        long = "category",
+        value_name = "CATEGORY",
+        help = "category (refused in this build)"
+    )]
+    category: Option<String>,
+    /// Override the skill name
+    #[arg(
+        long = "name",
+        value_name = "NAME",
+        help = "name override (refused in this build)"
+    )]
+    name: Option<String>,
+    /// Install despite a blocked scan verdict
+    #[arg(long = "force", help = "force install (refused in this build)")]
+    force: bool,
+    /// Skip the confirmation prompt
+    #[arg(
+        short = 'y',
+        long = "yes",
+        help = "skip prompt (refused in this build)"
+    )]
+    yes: bool,
+}
+
+#[derive(Args, Debug)]
+struct SkillsUninstallArgs {
+    /// Installed skill name to remove
+    #[arg(value_name = "NAME", help = "skill name to remove")]
+    name: String,
+    /// Skip the confirmation requirement (required here)
+    #[arg(short = 'y', long = "yes", help = "remove without asking")]
+    yes: bool,
+}
+
+/// `hermes curator` subcommands over the hermes-skills curator
+/// functions the TUI `/curator` verbs use (`apply_automatic_
+/// transitions`, `snapshot_skills`, the usage ledger, and the
+/// `.curator_state` file via the TUI helpers). Bare
+/// `hermes curator` shows status.
+#[derive(Args, Debug)]
+struct CuratorArgs {
+    #[command(subcommand)]
+    command: Option<CuratorCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum CuratorCommand {
+    /// Show curator status and skill stats
+    Status,
+    /// Trigger a curator review now (synchronous prune pass)
+    Run(CuratorRunArgs),
+    /// Pause the curator until resumed
+    Pause,
+    /// Resume a paused curator
+    Resume,
+    /// Usage report (not available in this build)
+    Usage(RefusedVerbArgs),
+    /// Pin a skill (not available in this build)
+    Pin(RefusedVerbArgs),
+    /// Unpin a skill (not available in this build)
+    Unpin(RefusedVerbArgs),
+    /// Lock a skill (not available in this build)
+    Lock(RefusedVerbArgs),
+    /// Unlock a skill (not available in this build)
+    Unlock(RefusedVerbArgs),
+    /// List unmanaged skills (not available in this build)
+    #[command(name = "list-unmanaged")]
+    ListUnmanaged(RefusedVerbArgs),
+    /// Adopt unmanaged skills (not available in this build)
+    Adopt(RefusedVerbArgs),
+    /// Restore an archived skill (not available in this build)
+    Restore(RefusedVerbArgs),
+    /// List archived skills (not available in this build)
+    #[command(name = "list-archived")]
+    ListArchived(RefusedVerbArgs),
+    /// Archive a skill (not available in this build)
+    Archive(RefusedVerbArgs),
+    /// Bulk-archive idle skills (not available in this build)
+    Prune(RefusedVerbArgs),
+    /// Snapshot skills manually (not available in this build)
+    Backup(RefusedVerbArgs),
+    /// Roll back skills (not available in this build)
+    Rollback(RefusedVerbArgs),
+    /// Audit ledger (not available in this build)
+    Ledger(RefusedVerbArgs),
+}
+
+/// `curator run` options (upstream spellings). `--dry-run` and
+/// `--sync` are honored; `--consolidate`/`--background` refuse by
+/// name (no LLM pass / no background worker wired into this CLI).
+#[derive(Args, Debug, Default)]
+struct CuratorRunArgs {
+    /// Report only — no state changes, no archives
+    #[arg(long = "dry-run", help = "report only, change nothing")]
+    dry_run: bool,
+    /// Wait for the pass to finish (the only mode here)
+    #[arg(
+        long = "sync",
+        visible_alias = "synchronous",
+        help = "run synchronously (default here)"
+    )]
+    sync: bool,
+    /// Force the LLM consolidation pass (refused in this build)
+    #[arg(
+        long = "consolidate",
+        help = "LLM consolidation (refused in this build)"
+    )]
+    consolidate: bool,
+    /// Run in a background thread (refused in this build)
+    #[arg(long = "background", help = "background run (refused in this build)")]
+    background: bool,
+}
+
+/// `hermes tools` over the daemon toolset catalog
+/// (`dashboard_api_ext::list_toolsets_at`: live registry tool
+/// names + `platform_toolsets` enabled state). Bare `hermes
+/// tools` lists the `cli` platform; `--summary` prints per-
+/// platform enabled counts. Enable/disable refuse by name.
+#[derive(Args, Debug)]
+struct ToolsArgs {
+    /// Print a summary of enabled toolsets per platform and exit
+    #[arg(long = "summary", help = "enabled counts per platform")]
+    summary: bool,
+    #[command(subcommand)]
+    command: Option<ToolsCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum ToolsCommand {
+    /// Show all tools and their enabled/disabled status
+    List(ToolsListArgs),
+    /// Disable toolsets (not available in this build)
+    Disable(ToolsToggleArgs),
+    /// Enable toolsets (not available in this build)
+    Enable(ToolsToggleArgs),
+    /// Provider post-setup hook (not available in this build)
+    #[command(name = "post-setup")]
+    PostSetup(RefusedVerbArgs),
+}
+
+#[derive(Args, Debug)]
+struct ToolsListArgs {
+    /// Platform to show
+    #[arg(
+        long = "platform",
+        value_name = "PLATFORM",
+        default_value = "cli",
+        help = "platform to show"
+    )]
+    platform: String,
+}
+
+#[derive(Args, Debug)]
+struct ToolsToggleArgs {
+    /// Toolset names (or MCP `server:tool` names)
+    #[arg(value_name = "NAME", required = true, help = "toolset names")]
+    names: Vec<String>,
+    /// Platform to apply to
+    #[arg(
+        long = "platform",
+        value_name = "PLATFORM",
+        default_value = "cli",
+        help = "platform"
+    )]
+    platform: String,
+}
+
+/// `hermes memory` over the built-in memory files
+/// (`<profile>/memories/MEMORY.md` + `USER.md`, the same files
+/// the TUI `/memory` verb reads). Bare `hermes memory` shows
+/// status.
+#[derive(Args, Debug)]
+struct MemoryArgs {
+    #[command(subcommand)]
+    command: Option<MemoryCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum MemoryCommand {
+    /// Show current memory provider config + built-in stores
+    Status,
+    /// Interactive provider setup (not available in this build)
+    Setup(MemorySetupArgs),
+    /// Disable external provider (not available in this build)
+    Off,
+    /// Erase built-in memory (not available in this build)
+    Reset(MemoryResetArgs),
+}
+
+#[derive(Args, Debug)]
+struct MemorySetupArgs {
+    /// Provider to configure directly
+    #[arg(value_name = "PROVIDER", help = "provider (refused in this build)")]
+    provider: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct MemoryResetArgs {
+    /// Skip the confirmation requirement (refused regardless here)
+    #[arg(
+        short = 'y',
+        long = "yes",
+        help = "confirm erase (refused in this build)"
+    )]
+    yes: bool,
+    /// Which store to reset (`all` | `memory` | `user`)
+    #[arg(long = "target", value_name = "TARGET", default_value = "all", value_parser = ["all", "memory", "user"], help = "which store (refused in this build)")]
+    target: String,
+}
+
+/// `hermes mcp` over the profile's own `config.yaml`
+/// `mcp_servers` map (`dashboard_api_ext::list_mcp_servers_at`,
+/// env values redacted). Bare `hermes mcp` lists servers. This
+/// build never spawns MCP servers, so probe/configure verbs
+/// refuse by name.
+#[derive(Args, Debug)]
+struct McpArgs {
+    #[command(subcommand)]
+    command: Option<McpCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum McpCommand {
+    /// List configured MCP servers
+    #[command(alias = "ls")]
+    List(McpListArgs),
+    /// Add a server (not available in this build)
+    Add(RefusedVerbArgs),
+    /// Remove a server (not available in this build)
+    #[command(alias = "rm")]
+    Remove(RefusedVerbArgs),
+    /// Show one server (not available in this build)
+    Get(RefusedVerbArgs),
+    /// Probe a server (not available in this build)
+    Test(RefusedVerbArgs),
+    /// Toggle tool selection (not available in this build)
+    #[command(alias = "config")]
+    Configure(RefusedVerbArgs),
+    /// Authenticate an OAuth server (not available in this build)
+    #[command(alias = "reauth")]
+    Login(RefusedVerbArgs),
+    /// Clear stored OAuth tokens (not available in this build)
+    Logout(RefusedVerbArgs),
+    /// Enable a server (not available in this build)
+    Enable(RefusedVerbArgs),
+    /// Disable a server (not available in this build)
+    Disable(RefusedVerbArgs),
+}
+
+#[derive(Args, Debug, Default)]
+struct McpListArgs {
+    /// Output machine-readable JSON
+    #[arg(long = "json", help = "output JSON")]
+    json: bool,
+}
+
+/// `hermes profile` subcommands over the effective root's
+/// profile directories (`<root>` is `default`, named profiles
+/// live at `<root>/profiles/<name>`). The effective root is
+/// the Rust-owned fallback when the Python live home is
+/// diverted, so profile writes never touch the Python home.
+/// Bare `hermes profile` shows the selected profile.
+#[derive(Args, Debug)]
+struct ProfileArgs {
+    #[command(subcommand)]
+    command: Option<ProfileCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum ProfileCommand {
+    /// List all profiles
+    List,
+    /// Set the sticky active profile (`default` clears it)
+    Use(ProfileNameArgs),
+    /// Create a new profile directory
+    Create(ProfileCreateArgs),
+    /// Delete a named profile (`--yes` required here)
+    Delete(ProfileDeleteArgs),
+    /// Show profile details
+    Show(ProfileNameArgs),
+    /// Rename a named profile (retargets the sticky active name)
+    Rename(ProfileRenameArgs),
+    /// Profile description (not available in this build)
+    Describe(RefusedVerbArgs),
+    /// Wrapper scripts (not available in this build)
+    Alias(RefusedVerbArgs),
+    /// Retry identity purge (not available in this build)
+    #[command(name = "purge-identity")]
+    PurgeIdentity(RefusedVerbArgs),
+    /// Retry identity migration (not available in this build)
+    #[command(name = "migrate-identity")]
+    MigrateIdentity(RefusedVerbArgs),
+    /// Export a profile archive (not available in this build)
+    Export(RefusedVerbArgs),
+    /// Import a profile archive (not available in this build)
+    Import(RefusedVerbArgs),
+    /// Install a distribution (not available in this build)
+    Install(RefusedVerbArgs),
+    /// Update a distribution (not available in this build)
+    Update(RefusedVerbArgs),
+    /// Distribution manifest (not available in this build)
+    Info(RefusedVerbArgs),
+}
+
+#[derive(Args, Debug)]
+struct ProfileNameArgs {
+    /// Profile name (`default` or a named profile)
+    #[arg(value_name = "NAME", help = "profile name")]
+    name: String,
+}
+
+#[derive(Args, Debug)]
+struct ProfileRenameArgs {
+    /// Current profile name
+    #[arg(value_name = "OLD_NAME", help = "current profile name")]
+    old_name: String,
+    /// New profile name
+    #[arg(value_name = "NEW_NAME", help = "new profile name")]
+    new_name: String,
+}
+
+#[derive(Args, Debug)]
+struct ProfileDeleteArgs {
+    /// Profile to delete
+    #[arg(value_name = "NAME", help = "profile to delete")]
+    name: String,
+    /// Skip the confirmation requirement (required in this build)
+    #[arg(short = 'y', long = "yes", help = "delete without asking")]
+    yes: bool,
+}
+
+/// `profile create` options this build cannot honor. Each is
+/// defined so the refusal names the flag (exit 1) instead of
+/// clap's unknown-flag exit 2; none is ever silently accepted.
+#[derive(Args, Debug)]
+struct ProfileCreateArgs {
+    /// Profile name (lowercase, alphanumeric)
+    #[arg(value_name = "NAME", help = "profile name")]
+    name: String,
+    /// Clone config from the active profile (refused in this build)
+    #[arg(
+        long = "clone",
+        help = "clone from active profile (refused in this build)"
+    )]
+    clone: bool,
+    /// Full copy of the active profile (refused in this build)
+    #[arg(long = "clone-all", help = "full clone (refused in this build)")]
+    clone_all: bool,
+    /// Clone source profile (refused in this build)
+    #[arg(
+        long = "clone-from",
+        value_name = "SOURCE",
+        help = "clone source profile (refused in this build)"
+    )]
+    clone_from: Option<String>,
+    /// Also copy messaging channels (refused in this build)
+    #[arg(
+        long = "clone-channels",
+        help = "copy messaging channels (refused in this build)"
+    )]
+    clone_channels: bool,
+    /// Carry the import-agent sync manifest (refused in this build)
+    #[arg(
+        long = "sync-imports",
+        help = "carry sync manifest (refused in this build)"
+    )]
+    sync_imports: bool,
+    /// Skip wrapper creation (refused in this build)
+    #[arg(
+        long = "no-alias",
+        help = "skip wrapper script (refused in this build)"
+    )]
+    no_alias: bool,
+    /// Copy logins once instead of sharing (refused in this build)
+    #[arg(
+        long = "isolated-auth",
+        help = "isolated auth copy (refused in this build)"
+    )]
+    isolated_auth: bool,
+    /// Copy no credentials (refused in this build)
+    #[arg(
+        long = "no-credentials",
+        help = "copy no credentials (refused in this build)"
+    )]
+    no_credentials: bool,
+    /// No bundled skills (refused in this build)
+    #[arg(long = "no-skills", help = "no bundled skills (refused in this build)")]
+    no_skills: bool,
+    /// Profile description text (refused in this build)
+    #[arg(
+        long = "description",
+        value_name = "TEXT",
+        help = "profile description (refused in this build)"
+    )]
+    description: Option<String>,
+}
+
+/// `hermes sessions` subcommands over the selected profile's
+/// own `state.db`. Reads use the never-create read-only door;
+/// `delete`/`prune` write through the owned writer holder and
+/// refuse the Python live DB path unconditionally. Verbs
+/// without a backing operation here are defined (so `--help`
+/// is truthful) and refuse by name with exit 1.
+#[derive(Args, Debug)]
+struct SessionsArgs {
+    #[command(subcommand)]
+    command: Option<SessionsCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionsCommand {
+    /// List recent sessions
+    List(SessionsListArgs),
+    /// Show one session's transcript
+    Show(SessionsIdArgs),
+    /// Export sessions to JSONL (one message per line)
+    Export(SessionsExportArgs),
+    /// Delete one session (`--yes` required here)
+    Delete(SessionsDeleteArgs),
+    /// Delete ended sessions older than an age (default 90d)
+    Prune(SessionsPruneArgs),
+    /// Rename a session (not available in this build)
+    Rename(RefusedVerbArgs),
+    /// Discard a session (not available in this build)
+    Discard(RefusedVerbArgs),
+    /// Adopt a session (not available in this build)
+    Adopt(RefusedVerbArgs),
+    /// Refresh stored prompts (not available in this build)
+    #[command(name = "refresh-prompts")]
+    RefreshPrompts(RefusedVerbArgs),
+    /// Interactive session picker (not available in this build)
+    Browse(RefusedVerbArgs),
+    /// Bulk-archive sessions (not available in this build)
+    Archive(RefusedVerbArgs),
+    /// Reclaim disk space (not available in this build)
+    Optimize(RefusedVerbArgs),
+    /// Clear stale markers (not available in this build)
+    #[command(name = "clean-markers")]
+    CleanMarkers(RefusedVerbArgs),
+    /// Migrate search index layout (not available in this build)
+    #[command(name = "optimize-storage")]
+    OptimizeStorage(RefusedVerbArgs),
+    /// Repair the store schema (not available in this build)
+    Repair(RefusedVerbArgs),
+    /// Switch journal mode (not available in this build)
+    #[command(name = "set-journal-mode")]
+    SetJournalMode(RefusedVerbArgs),
+    /// Repair routing identity (not available in this build)
+    #[command(name = "repair-routing")]
+    RepairRouting(RefusedVerbArgs),
+    /// Repair cross-profile state (not available in this build)
+    #[command(name = "repair-profiles")]
+    RepairProfiles(RefusedVerbArgs),
+    /// Repair stored prompts (not available in this build)
+    #[command(name = "repair-prompts")]
+    RepairPrompts(RefusedVerbArgs),
+    /// Recover a damaged store (not available in this build)
+    Recover(RefusedVerbArgs),
+    /// Store statistics (not available in this build)
+    Stats(RefusedVerbArgs),
+    /// Pin sessions (not available in this build)
+    Pin(RefusedVerbArgs),
+    /// Unpin sessions (not available in this build)
+    Unpin(RefusedVerbArgs),
+    /// List pinned sessions (not available in this build)
+    Pinned(RefusedVerbArgs),
+    /// Retitle skill-titled sessions (not available in this build)
+    #[command(name = "retitle-skills")]
+    RetitleSkills(RefusedVerbArgs),
+    /// Import a foreign session (not available in this build)
+    Import(RefusedVerbArgs),
+}
+
+#[derive(Args, Debug)]
+struct SessionsListArgs {
+    /// Only sessions from this source
+    #[arg(long = "source", value_name = "SOURCE", help = "filter by source")]
+    source: Option<String>,
+    /// Maximum sessions to show
+    #[arg(
+        long = "limit",
+        value_name = "N",
+        default_value_t = 20,
+        help = "maximum sessions to show"
+    )]
+    limit: u64,
+}
+
+#[derive(Args, Debug)]
+struct SessionsIdArgs {
+    /// Session id or unique id prefix
+    #[arg(value_name = "SESSION_ID", help = "session id or unique prefix")]
+    session_id: String,
+}
+
+#[derive(Args, Debug)]
+struct SessionsDeleteArgs {
+    /// Session id or unique id prefix to delete
+    #[arg(value_name = "SESSION_ID", help = "session id or unique prefix")]
+    session_id: String,
+    /// Skip the confirmation requirement (required in this build)
+    #[arg(short = 'y', long = "yes", help = "delete without asking")]
+    yes: bool,
+}
+
+/// `sessions export` flags. `--format jsonl` and `--session-id`
+/// are honored; the remaining upstream flags are defined so
+/// they refuse by name (exit 1) instead of clap's exit 2, and
+/// are never silently accepted.
+#[derive(Args, Debug)]
+struct SessionsExportArgs {
+    /// Output file, or `-` for stdout
+    #[arg(value_name = "OUTPUT", help = "output file (or - for stdout)")]
+    output: String,
+    /// Export format (only `jsonl` is available in this build)
+    #[arg(
+        long = "format",
+        value_name = "FORMAT",
+        default_value = "jsonl",
+        help = "export format (jsonl only in this build)"
+    )]
+    format: String,
+    /// Export only this session (id or unique prefix)
+    #[arg(
+        long = "session-id",
+        value_name = "SESSION_ID",
+        help = "export one session by id or unique prefix"
+    )]
+    session_id: Option<String>,
+    /// Upload to Hugging Face (refused in this build)
+    #[arg(long = "upload", help = "upload export (refused in this build)")]
+    upload: bool,
+    /// Public upload (refused in this build)
+    #[arg(long = "public", help = "public upload (refused in this build)")]
+    public: bool,
+    /// Skip redaction (refused in this build)
+    #[arg(long = "no-redact", help = "skip redaction (refused in this build)")]
+    no_redact: bool,
+    /// Filtered export view (refused in this build)
+    #[arg(
+        long = "only",
+        value_name = "VIEW",
+        help = "filtered view (refused in this build)"
+    )]
+    only: Option<String>,
+    /// Lineage mode (refused in this build)
+    #[arg(
+        long = "lineage",
+        value_name = "MODE",
+        help = "lineage mode (refused in this build)"
+    )]
+    lineage: Option<String>,
+    /// Delete after verified export (refused in this build)
+    #[arg(
+        long = "delete-after-verified",
+        help = "delete after export (refused in this build)"
+    )]
+    delete_after_verified: bool,
+    /// Overwrite marker for md exports (refused in this build)
+    #[arg(long = "force", help = "overwrite export (refused in this build)")]
+    force: bool,
+    /// Redact secrets from export (refused in this build)
+    #[arg(long = "redact", help = "redact secrets (refused in this build)")]
+    redact: bool,
+}
+
+#[derive(Args, Debug)]
+struct SessionsPruneArgs {
+    /// Only delete sessions ended longer ago than this age
+    /// (bare number = days, or `5h`/`2d`/`1w`; default 90d)
+    #[arg(
+        long = "older-than",
+        value_name = "AGE",
+        help = "delete sessions ended longer ago than AGE (default 90d)"
+    )]
+    older_than: Option<String>,
+    /// List matches without changing anything
+    #[arg(long = "dry-run", help = "list matching sessions without deleting")]
+    dry_run: bool,
+    /// Skip the confirmation requirement (required here without --dry-run)
+    #[arg(short = 'y', long = "yes", help = "delete without asking")]
+    yes: bool,
+    /// Also delete archived sessions
+    #[arg(long = "include-archived", help = "also delete archived sessions")]
+    include_archived: bool,
+    /// Also delete pinned sessions
+    #[arg(long = "include-pinned", help = "also delete pinned sessions")]
+    include_pinned: bool,
+    /// Never-active gateway rows (refused in this build)
+    #[arg(
+        long = "never-active",
+        help = "never-active rows (refused in this build)"
+    )]
+    never_active: bool,
+    /// Holder-scan bypass (refused in this build)
+    #[arg(long = "force", help = "holder-scan bypass (refused in this build)")]
+    force: bool,
+}
+
 #[derive(Args, Debug, Default)]
 struct AcpArgs {
     /// Run the labelled echo-responder smoke server instead of the
-    /// daemon-wired gateway-projection mode.
+    /// model-backed agent server.
     #[arg(
         long = "echo-responder",
         help = "Run the labelled echo responder (not a model-backed agent)"
     )]
     echo_responder: bool,
+    /// Run Hermes setup instead of serving (upstream ACP terminal
+    /// auth method `hermes-setup` runs `<agent> --setup` in a
+    /// terminal): prints the current setup status and how to
+    /// change it interactively (`hermes tui`, then `/setup`).
+    #[arg(
+        long = "setup",
+        help = "Run Hermes setup (ACP terminal auth) instead of serving"
+    )]
+    setup: bool,
 }
 
 /// `(year, month, day)` for `days` since 1970-01-01 (proleptic
@@ -2545,6 +3927,11 @@ struct ChatContext {
     /// in which case `/curator run --consolidate` is prune-only
     /// with an explicit notice (never a fake merge).
     curator_judge: Option<Arc<CuratorTransport>>,
+    /// Injected consolidation-fork turn runner (tests install a
+    /// fake that stages drafts directly). `None` in production:
+    /// the stage builds the real restricted-registry fork runner
+    /// from `curator_judge` per run.
+    curator_fork_runner: Option<Arc<hermes_skills::ConsolidationForkRunner>>,
     /// `compression.enabled` resolved once at boot (upstream
     /// default `true` when the key is absent).
     compression_enabled: bool,
@@ -2621,6 +4008,7 @@ fn build_chat_context(
         smart_judge_label,
         goal_judge,
         curator_judge,
+        curator_fork_runner: None,
         compression_enabled: config_compression_enabled_at(&paths.profile_home),
         compression_threshold: config_compression_threshold_at(&paths.profile_home),
         gate_registry,
@@ -2988,23 +4376,18 @@ fn config_aux_curator_at(home: &Path) -> AuxCuratorConfig {
 /// replies carry full umbrella bodies, so the budget is generous;
 /// overridable per profile via `config_aux_timeout_at`).
 const DEFAULT_CURATOR_TIMEOUT_SECS: f64 = 300.0;
-/// Output cap for consolidation replies (full SKILL.md bodies).
-const DEFAULT_CURATOR_MAX_TOKENS: u32 = 8192;
-/// Consolidation sampling temperature: proposals must be
-/// deterministic for a given candidate set.
-const CURATOR_TEMPERATURE: f32 = 0.0;
 
-/// Curator consolidation transport: the `auxiliary.curator` wire
-/// with a per-call timeout (mirrors [`GoalJudgeTransport`]).
-/// `complete_text` never panics and never invents a reply:
-/// transport errors/timeouts are `Err` strings the caller records
-/// as a prune-only consolidation failure.
+/// Curator consolidation wire: the `auxiliary.curator` transport
+/// plus its resolved model/effort/timeout. The consolidation fork
+/// turn runs the agent loop over this wire (see
+/// `tui::curator_fork_turn_sync`); transport errors/timeouts
+/// surface as `Err` strings the stage records as a prune-only
+/// consolidation failure.
 struct CuratorTransport {
     transport: Arc<dyn Transport>,
     model: String,
     timeout_secs: f64,
     reasoning_effort: Option<String>,
-    max_tokens: u32,
 }
 
 impl CuratorTransport {
@@ -3017,57 +4400,20 @@ impl CuratorTransport {
             model,
             timeout_secs,
             reasoning_effort: None,
-            max_tokens: DEFAULT_CURATOR_MAX_TOKENS,
         }
     }
 
-    async fn complete_text(&self, system: &str, user: &str) -> Result<String, String> {
-        let mut request = hermes_llm::NormalizedRequest::new(
-            self.model.clone(),
-            vec![
-                serde_json::json!({"role": "system", "content": system}),
-                serde_json::json!({"role": "user", "content": user}),
-            ],
-        );
-        request.reasoning_effort = self.reasoning_effort.clone();
-        request.temperature = Some(CURATOR_TEMPERATURE);
-        request.max_tokens = Some(self.max_tokens);
-        let timeout = Duration::from_secs_f64(self.timeout_secs.max(0.0));
-        match tokio::time::timeout(timeout, self.transport.complete(&request)).await {
-            Ok(Ok(response)) => Ok(response.text),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err(format!(
-                "curator judge timed out after {:.1}s",
-                self.timeout_secs
-            )),
-        }
+    /// Inner wire transport (consolidation-fork turns run the
+    /// agent loop over it directly).
+    pub(crate) fn transport_arc(&self) -> Arc<dyn Transport> {
+        self.transport.clone()
     }
-}
 
-/// Run one consolidation judge call from synchronous code (the
-/// TUI `/curator run` path and plain tests alike) on a scoped
-/// thread with its own runtime — valid inside or outside an
-/// existing runtime, unlike `block_in_place`/`block_on` nesting.
-pub(crate) fn curator_complete_text_sync(
-    judge: &CuratorTransport,
-    system: &str,
-    user: &str,
-) -> Result<String, String> {
-    let system = system.to_owned();
-    let user = user.to_owned();
-    std::thread::scope(|scope| {
-        let handle = scope.spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("cannot start curator judge runtime: {e}"))?;
-            runtime.block_on(judge.complete_text(&system, &user))
-        });
-        match handle.join() {
-            Ok(result) => result,
-            Err(_) => Err("curator judge thread panicked".to_owned()),
-        }
-    })
+    /// Overall budget for one consolidation-fork turn (the
+    /// configured `auxiliary.curator` timeout).
+    pub(crate) fn timeout_duration(&self) -> Duration {
+        Duration::from_secs_f64(self.timeout_secs.max(0.0))
+    }
 }
 
 /// Build the consolidation judge from `auxiliary.curator`
@@ -3109,7 +4455,6 @@ fn make_curator_consolidator(
         timeout_secs: config_aux_timeout_at(profile_home, "curator")
             .unwrap_or(DEFAULT_CURATOR_TIMEOUT_SECS),
         reasoning_effort,
-        max_tokens: DEFAULT_CURATOR_MAX_TOKENS,
     }))
 }
 
@@ -4337,6 +5682,33 @@ fn cli_tool_registry_with_runner(
     delegate_turn: Option<Arc<dyn hermes_cron::TurnFn>>,
     secrets: Option<&ProfileSecrets>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
+    cli_tool_registry_with_runner_and_clarify(
+        skills_roots,
+        profile_home,
+        store,
+        session_id,
+        turn_runner,
+        delegate_turn,
+        secrets,
+        None,
+    )
+}
+
+/// [`cli_tool_registry_with_runner`] with an explicit clarify
+/// prompt surface: the TUI passes its channel prompt (cards are
+/// really presented); every headless/child path passes `None`
+/// and clarify answers an honest `undelivered` error payload.
+#[allow(clippy::too_many_arguments)]
+fn cli_tool_registry_with_runner_and_clarify(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    store: Arc<StoreHolder>,
+    session_id: &str,
+    turn_runner: Option<Arc<dyn CronTurnRunner>>,
+    delegate_turn: Option<Arc<dyn hermes_cron::TurnFn>>,
+    secrets: Option<&ProfileSecrets>,
+    clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
+) -> Result<Arc<HermesToolRegistry>, String> {
     // Wave 10 extraction: the core registry (file tools, search,
     // skill view, terminal) is built by the shared agent-crate
     // builder; the CLI layers its memory + cronjob tools on top.
@@ -4356,7 +5728,41 @@ fn cli_tool_registry_with_runner(
         .map_err(|e| e.to_string())?;
     let base_dir = registry.base_dir().to_path_buf();
     register_execute_code_tool(&registry, &base_dir).map_err(|e| e.to_string())?;
+    register_clarify_tool(&registry, profile_home, clarify_prompt).map_err(|e| e.to_string())?;
     Ok(registry)
+}
+
+/// Register `clarify` with the turn's prompt surface (or the
+/// honest headless undelivered behavior when none). The wait
+/// timeout layers the profile's `agent.clarify_timeout` (seconds)
+/// over [`hermes_tools::CLARIFY_TIMEOUT_SECS`]; non-positive or
+/// unparseable values fall back to the const.
+fn register_clarify_tool(
+    registry: &HermesToolRegistry,
+    profile_home: &Path,
+    prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
+) -> hermes_contracts::ContractsResult<()> {
+    let timeout = clarify_timeout_at(profile_home);
+    registry.register_clarify(prompt, timeout)
+}
+
+/// `agent.clarify_timeout` from the profile config, clamped to a
+/// positive duration; the named const when unset/invalid.
+fn clarify_timeout_at(profile_home: &Path) -> Duration {
+    let fallback = Duration::from_secs(hermes_tools::CLARIFY_TIMEOUT_SECS);
+    let secs = tui::read_profile_config(profile_home)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("agent")
+                .and_then(|agent| agent.get("clarify_timeout"))
+                .and_then(serde_json::Value::as_f64)
+        })
+        .filter(|v| *v > 0.0);
+    match secs {
+        Some(v) => Duration::from_secs(v as u64).max(Duration::from_secs(1)),
+        None => fallback,
+    }
 }
 
 /// Register the real `memory` tool (add/remove/patch over
@@ -7047,6 +8453,7 @@ async fn run_one_turn_with_usage(
         observer,
         cancel,
         approval_prompt,
+        None,
         0,
         None,
         false,
@@ -7074,9 +8481,10 @@ pub(crate) async fn run_one_turn_unattended_gate_outcome(
     images: &[PathBuf],
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<hermes_agent::turn_factory::UnattendedTurnOutcome, String> {
-    let (result, _used, evidence, attempted, blocked) =
-        run_one_turn_with_usage_depth(ctx, user_text, images, None, cancel, None, 0, None, true)
-            .await?;
+    let (result, _used, evidence, attempted, blocked) = run_one_turn_with_usage_depth(
+        ctx, user_text, images, None, cancel, None, None, 0, None, true,
+    )
+    .await?;
     if result.failed {
         return Err(result
             .final_response
@@ -7101,6 +8509,7 @@ pub(crate) async fn run_one_turn_with_usage_notice(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
+    clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
     notice: Option<NoticeSink>,
 ) -> Result<(String, Option<usize>), String> {
     let (result, used, ..) = run_one_turn_with_usage_depth(
@@ -7110,6 +8519,7 @@ pub(crate) async fn run_one_turn_with_usage_notice(
         observer,
         cancel,
         approval_prompt,
+        clarify_prompt,
         0,
         notice,
         false,
@@ -7131,6 +8541,7 @@ async fn run_one_turn_with_usage_depth(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
+    clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
     depth: u8,
     notice: Option<NoticeSink>,
     unattended_gate: bool,
@@ -7151,7 +8562,10 @@ async fn run_one_turn_with_usage_depth(
     // (TUI kanban worker) parent's delegate/cronjob children run
     // under the same deny-prompt gate, never the interactive
     // gate with cloned yolo/smart state.
-    let concrete = cli_tool_registry_with_runner(
+    // Clarify prompt surface: interactive TUI turns present real
+    // cards; unattended turns never inherit one (headless
+    // undelivered, exactly like the deny-prompt gate posture).
+    let concrete = cli_tool_registry_with_runner_and_clarify(
         &ctx.skills_roots,
         &ctx.profile_home,
         ctx.store.clone(),
@@ -7159,6 +8573,11 @@ async fn run_one_turn_with_usage_depth(
         cron_turn_runner_for(ctx, depth, &ChatOverrides::default(), unattended_gate),
         delegate_turn_fn_for(ctx, depth, &ChatOverrides::default(), unattended_gate),
         Some(&ctx.secrets),
+        if unattended_gate {
+            None
+        } else {
+            clarify_prompt
+        },
     )?;
     let (registry, gate): (
         Arc<dyn hermes_contracts::ToolRegistry>,
@@ -9927,9 +11346,24 @@ fn run_model(profile: &str, args: ModelArgs) -> ExitCode {
         // Same shared listing the TUI picker and dashboard use:
         // effective provider (config, else prefix-inferred, else
         // openai), live when a key is configured, fail-soft
-        // curated with an honest notice otherwise.
-        let listing =
-            hermes_agent::turn_factory::model_listing_at(&paths.profile_home, &secrets, &current);
+        // curated with an honest notice otherwise. An explicit
+        // `--provider` slug lists that provider instead (still
+        // read-only; `auto`/empty defers to the effective one).
+        let listing = match args.provider.as_deref().map(str::trim) {
+            Some(slug) if !slug.is_empty() && slug != "auto" => {
+                hermes_agent::turn_factory::model_listing_for_provider_at(
+                    &paths.profile_home,
+                    &secrets,
+                    slug,
+                    &current,
+                )
+            }
+            _ => hermes_agent::turn_factory::model_listing_at(
+                &paths.profile_home,
+                &secrets,
+                &current,
+            ),
+        };
         let base = current.rsplit('/').next().unwrap_or(&current);
         println!("Current model: {current}");
         println!("Provider: {}", listing.provider);
@@ -10129,6 +11563,2780 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
     }
 }
 
+/// Marker printed in place of a credential-shaped config value
+/// unless `--raw` is passed (never print API key values).
+const CONFIG_SECRET_MASK: &str = "***";
+
+/// Last-segment substrings that mark a config key as
+/// credential-shaped for display masking.
+const CONFIG_SECRET_MARKERS: &[&str] = &["api_key", "apikey", "token", "secret", "password"];
+
+/// Whether a dotted config key names a credential-shaped value
+/// (last segment match), for `get`/`show` masking.
+fn config_key_is_secret(key: &str) -> bool {
+    let last = key.rsplit('.').next().unwrap_or(key).to_lowercase();
+    last == "key"
+        || CONFIG_SECRET_MARKERS.iter().any(|m| last.contains(m))
+        || last.ends_with("_key")
+}
+
+/// Display form of one config leaf: strings raw, scalars via
+/// `to_string`, containers as compact JSON.
+fn config_leaf_display(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "null".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// The masked-or-raw display value for `key`: a credential-shaped
+/// string leaf masks to [`CONFIG_SECRET_MASK`] unless `raw`.
+fn config_display_value(key: &str, value: &serde_json::Value, raw: bool) -> serde_json::Value {
+    if !raw
+        && config_key_is_secret(key)
+        && let serde_json::Value::String(_) = value
+    {
+        return serde_json::Value::String(CONFIG_SECRET_MASK.to_owned());
+    }
+    value.clone()
+}
+
+/// Coerce a CLI scalar the way upstream `config set` does:
+/// `true`/`false` to bool, integers and finite floats to
+/// numbers, everything else stays a string.
+fn config_coerce_cli_value(raw: &str) -> serde_json::Value {
+    match raw.to_lowercase().as_str() {
+        "true" => return serde_json::Value::Bool(true),
+        "false" => return serde_json::Value::Bool(false),
+        _ => {}
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        return serde_json::Value::Number(n.into());
+    }
+    if raw.contains(['.', 'e', 'E'])
+        && let Ok(f) = raw.parse::<f64>()
+        && f.is_finite()
+        && let Some(n) = serde_json::Number::from_f64(f)
+    {
+        return serde_json::Value::Number(n);
+    }
+    serde_json::Value::String(raw.to_owned())
+}
+
+/// Validate a dotted config key and split it: non-empty, no
+/// empty or whitespace-padded segments. Bare `model` redirects
+/// to `model.default` (upstream scalar-model shorthand).
+fn config_key_segments(key: &str) -> Result<Vec<String>, String> {
+    if key.is_empty() || key.trim() != key {
+        return Err(format!(
+            "Invalid config key '{key}': empty or surrounding whitespace."
+        ));
+    }
+    let segments: Vec<String> = key.split('.').map(ToOwned::to_owned).collect();
+    if segments.iter().any(|s| s.is_empty() || s.trim() != s) {
+        return Err(format!(
+            "Invalid config key '{key}': empty or whitespace path segment."
+        ));
+    }
+    if segments.len() == 1 && segments[0] == "model" {
+        return Ok(vec!["model".to_owned(), "default".to_owned()]);
+    }
+    Ok(segments)
+}
+
+/// One dotted lookup through mapping nodes only; a scalar or
+/// array on the path (or a missing segment) reads as absent.
+fn config_lookup<'a>(
+    doc: &'a serde_json::Value,
+    segments: &[String],
+) -> Option<&'a serde_json::Value> {
+    let mut current = doc;
+    for segment in segments {
+        current = current.as_object()?.get(segment)?;
+    }
+    Some(current)
+}
+
+/// Apply one validated `segments = value` write to a document
+/// in place. Intermediate missing segments become mappings; a
+/// non-mapping intermediate refuses. A scalar over an existing
+/// mapping/array leaf refuses unless `force`. A scalar string
+/// at `model` promotes to `{default: scalar}` first (upstream).
+fn config_set_dotted(
+    doc: &mut serde_json::Value,
+    segments: &[String],
+    value: serde_json::Value,
+    force: bool,
+) -> Result<(), String> {
+    if !doc.is_object() {
+        *doc = serde_json::json!({});
+    }
+    if segments.len() > 1
+        && segments[0] == "model"
+        && let Some(current) = doc.get("model")
+        && let serde_json::Value::String(s) = current
+        && !s.is_empty()
+    {
+        let promoted = serde_json::json!({ "default": s.clone() });
+        doc.as_object_mut()
+            .expect("object ensured above")
+            .insert("model".to_owned(), promoted);
+    }
+    let mut current = doc;
+    for segment in &segments[..segments.len() - 1] {
+        let map = current.as_object_mut().expect("object ensured above");
+        let entry = map
+            .entry(segment.clone())
+            .or_insert_with(|| serde_json::json!({}));
+        if !entry.is_object() {
+            return Err(format!(
+                "cannot set {}: '{segment}' is not a mapping in the current config.",
+                segments.join(".")
+            ));
+        }
+        current = entry;
+    }
+    let last = segments.last().expect("key segments non-empty");
+    let map = current.as_object_mut().expect("object ensured above");
+    if let Some(existing) = map.get(last)
+        && (existing.is_object() || existing.is_array())
+        && !value.is_object()
+        && !value.is_array()
+        && !force
+    {
+        return Err(format!(
+            "cannot set {}: it is a mapping section; pass --force to replace it with a scalar.",
+            segments.join(".")
+        ));
+    }
+    map.insert(last.clone(), value);
+    Ok(())
+}
+
+/// Remove one dotted key in place; `false` when absent (or
+/// blocked by a non-mapping intermediate).
+fn config_unset_dotted(doc: &mut serde_json::Value, segments: &[String]) -> bool {
+    let mut current = doc;
+    for segment in &segments[..segments.len() - 1] {
+        match current.as_object_mut().and_then(|map| map.get_mut(segment)) {
+            Some(entry) if entry.is_object() => current = entry,
+            _ => return false,
+        }
+    }
+    let last = segments.last().expect("key segments non-empty");
+    current
+        .as_object_mut()
+        .is_some_and(|map| map.remove(last).is_some())
+}
+
+/// Validate-then-write one or more `(segments, value)` sets
+/// through the locked atomic writer. Validation runs against a
+/// snapshot first (all sets, in order, so a later set sees
+/// earlier ones); the locked re-read then reapplies under the
+/// lock. Any refusal leaves the file untouched.
+fn config_write_sets(
+    home: &Path,
+    sets: &[(Vec<String>, serde_json::Value)],
+    force: bool,
+) -> Result<(), String> {
+    std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
+    let mut snapshot = tui::read_profile_config(home)?;
+    for (segments, value) in sets {
+        config_set_dotted(&mut snapshot, segments, value.clone(), force)?;
+    }
+    let mut late_err: Option<String> = None;
+    let result = tui::update_profile_config(home, |root| {
+        for (segments, value) in sets {
+            if let Err(e) = config_set_dotted(root, segments, value.clone(), force) {
+                late_err = Some(e);
+                break;
+            }
+        }
+    });
+    match late_err {
+        Some(e) => Err(e),
+        None => result,
+    }
+}
+
+/// Remove one dotted key through the locked atomic writer;
+/// an absent key refuses before any write.
+fn config_remove_key(home: &Path, segments: &[String]) -> Result<(), String> {
+    let snapshot = tui::read_profile_config(home)?;
+    let mut probe = snapshot.clone();
+    if !config_unset_dotted(&mut probe, segments) {
+        return Err(format!("Config key not set: {}", segments.join(".")));
+    }
+    let mut late_err: Option<String> = None;
+    let result = tui::update_profile_config(home, |root| {
+        if !config_unset_dotted(root, segments) {
+            late_err = Some(format!("Config key not set: {}", segments.join(".")));
+        }
+    });
+    match late_err {
+        Some(e) => Err(e),
+        None => result,
+    }
+}
+
+/// One `.env` value by exact name from the profile home
+/// (surrounding quotes stripped); `None` when absent.
+fn config_env_value(home: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(home.join(".env")).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = line.strip_prefix("export ").unwrap_or(line).split_once('=')
+            && name.trim() == key
+        {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(value);
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Resolve one config key for `config get`: the profile
+/// `config.yaml` document first, then (single-segment
+/// UPPER_SNAKE keys only) the profile `.env`. The returned
+/// value already has credential masking applied unless
+/// `raw`; absent keys error by name.
+fn config_get_value(home: &Path, key: &str, raw: bool) -> Result<serde_json::Value, String> {
+    let segments = config_key_segments(key)?;
+    let doc = tui::read_profile_config(home)?;
+    if let Some(value) = config_lookup(&doc, &segments) {
+        return Ok(config_display_value(key, value, raw));
+    }
+    if segments.len() == 1
+        && segments[0]
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && let Some(env_value) = config_env_value(home, &segments[0])
+    {
+        let value = serde_json::Value::String(env_value);
+        return Ok(config_display_value(key, &value, raw));
+    }
+    Err(format!("Config key not set: {key}"))
+}
+
+/// Flatten a config document to sorted `dotted.key` leaf rows
+/// for `show`/`list` (empty mappings print as `{}` leaves).
+fn config_flatten(
+    doc: &serde_json::Value,
+    prefix: &str,
+    out: &mut Vec<(String, serde_json::Value)>,
+) {
+    match doc {
+        serde_json::Value::Object(map) if !map.is_empty() => {
+            for (name, value) in map {
+                let key = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                config_flatten(value, &key, out);
+            }
+        }
+        _ => out.push((prefix.to_owned(), doc.clone())),
+    }
+}
+
+/// `hermes config <verb>` dispatch. Exit codes mirror cron:
+/// 0 ok, 1 operational failure or honest refusal, 2 usage
+/// handled by clap (missing-key usage lines exit 1 here, like
+/// `cron edit` with no fields).
+fn run_config(profile: &str, args: ConfigArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_config_at_home(&paths.profile_home, args)
+}
+
+fn config_unavailable(verb: &str, reason: &str) -> ExitCode {
+    eprintln!("hermes config {verb}: not available in this build: {reason}. Nothing was changed.");
+    ExitCode::FAILURE
+}
+
+/// `hermes config` over one profile home (path resolution is
+/// the thin [`run_config`] wrapper's job; tests drive this
+/// directly against a TempDir home).
+fn run_config_at_home(home: &Path, args: ConfigArgs) -> ExitCode {
+    let config_path = home.join("config.yaml");
+    let show = |raw: bool| -> ExitCode {
+        match tui::read_profile_config(home) {
+            Ok(doc) => {
+                let mut rows = Vec::new();
+                config_flatten(&doc, "", &mut rows);
+                if rows.is_empty() || rows.iter().all(|(k, _)| k.is_empty()) {
+                    println!("No configuration values set in {}.", config_path.display());
+                } else {
+                    for (key, value) in &rows {
+                        let shown = config_display_value(key, value, raw);
+                        println!("{key}: {}", config_leaf_display(&shown));
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Cannot read configuration: {e}. Nothing was changed.");
+                ExitCode::FAILURE
+            }
+        }
+    };
+    match args.command {
+        None => show(false),
+        Some(ConfigCommand::Show(a)) | Some(ConfigCommand::List(a)) => show(a.raw),
+        Some(ConfigCommand::Path) => {
+            println!("{}", config_path.display());
+            ExitCode::SUCCESS
+        }
+        Some(ConfigCommand::EnvPath) => {
+            println!("{}", home.join(".env").display());
+            ExitCode::SUCCESS
+        }
+        Some(ConfigCommand::Get(get)) => {
+            let Some(key) = get.key.as_deref().filter(|k| !k.is_empty()) else {
+                eprintln!("Usage: hermes config get <key> [--json] [--raw]");
+                return ExitCode::FAILURE;
+            };
+            match config_get_value(home, key, get.raw) {
+                Ok(value) => {
+                    if get.json {
+                        println!("{value}");
+                    } else {
+                        println!("{}", config_leaf_display(&value));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(ConfigCommand::Set(set)) => {
+            let (Some(key), Some(value)) = (set.key.as_deref(), set.value.as_deref()) else {
+                eprintln!("Usage: hermes config set [--force] <key> <value>");
+                return ExitCode::FAILURE;
+            };
+            match config_key_segments(key).and_then(|segments| {
+                let coerced = config_coerce_cli_value(value);
+                config_write_sets(home, &[(segments.clone(), coerced.clone())], set.force)
+                    .map(|_| (segments, coerced))
+            }) {
+                Ok((segments, coerced)) => {
+                    let shown = config_display_value(key, &coerced, false);
+                    println!(
+                        "Set {} = {} in {}",
+                        segments.join("."),
+                        config_leaf_display(&shown),
+                        config_path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}. Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(ConfigCommand::Unset(unset)) => {
+            let Some(key) = unset.key.as_deref().filter(|k| !k.is_empty()) else {
+                eprintln!("Usage: hermes config unset <key>");
+                return ExitCode::FAILURE;
+            };
+            match config_key_segments(key)
+                .and_then(|segments| config_remove_key(home, &segments).map(|()| segments))
+            {
+                Ok(segments) => {
+                    println!(
+                        "Unset {} from {}",
+                        segments.join("."),
+                        config_path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(ConfigCommand::Edit(edit)) => run_config_edit(home, &config_path, edit),
+        Some(ConfigCommand::Check) => config_unavailable(
+            "check",
+            "missing/outdated configuration reporting is not wired in this build (use `hermes doctor`)",
+        ),
+        Some(ConfigCommand::Migrate) => config_unavailable(
+            "migrate",
+            "configuration migration has no backing operation in this build (set values with `hermes config set`)",
+        ),
+    }
+}
+
+/// `hermes config edit`: bare refuses (no interactive editor is
+/// launched from this surface); `--set key=value` writes run
+/// through the same validated atomic path as `config set`.
+/// Every entry is validated before the single locked write, so
+/// one bad entry changes nothing.
+fn run_config_edit(home: &Path, config_path: &Path, edit: ConfigEditArgs) -> ExitCode {
+    if edit.set.is_empty() {
+        return config_unavailable(
+            "edit",
+            "opening an interactive editor is not available in this build (use `hermes config set <key> <value>` or `hermes config edit --set <key>=<value>` for non-interactive writes)",
+        );
+    }
+    let mut sets: Vec<(Vec<String>, serde_json::Value)> = Vec::new();
+    for entry in &edit.set {
+        let Some((key, raw_value)) = entry.split_once('=') else {
+            eprintln!("Invalid --set value '{entry}': expected KEY=VALUE. Nothing was changed.");
+            return ExitCode::FAILURE;
+        };
+        match config_key_segments(key) {
+            Ok(segments) => sets.push((segments, config_coerce_cli_value(raw_value))),
+            Err(e) => {
+                eprintln!("{e}. Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match config_write_sets(home, &sets, false) {
+        Ok(()) => {
+            for (segments, value) in &sets {
+                let key = segments.join(".");
+                let shown = config_display_value(&key, value, false);
+                println!(
+                    "Set {key} = {} in {}",
+                    config_leaf_display(&shown),
+                    config_path.display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}. Nothing was changed.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Sticky active-profile file name under the root (upstream
+/// `set_active_profile`: `<root>/active_profile`, name + `\n`;
+/// `default` removes the file).
+const ACTIVE_PROFILE_FILE: &str = "active_profile";
+
+/// Home directory of one profile under `root`: `default` is
+/// the root itself, named profiles live in `profiles/<name>`.
+fn profile_home_for(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let valid = validate_profile_name(name).map_err(|e| e.to_string())?;
+    if valid.is_default() {
+        Ok(root.to_path_buf())
+    } else {
+        Ok(root.join("profiles").join(valid.as_str()))
+    }
+}
+
+/// Whether the named profile directory exists under `root`
+/// (`default` exists iff the root itself does).
+fn profile_exists(root: &Path, name: &str) -> bool {
+    profile_home_for(root, name).is_ok_and(|path| path.is_dir())
+}
+
+/// All profile names under `root`: `default` first (when the
+/// root exists), then validated named profile directories in
+/// sorted order.
+fn profile_list_names(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if root.is_dir() {
+        names.push(hermes_home::DEFAULT_PROFILE.to_owned());
+    }
+    let profiles_dir = root.join("profiles");
+    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+        let mut named: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
+            .filter(|name| validate_profile_name(name).is_ok())
+            .collect();
+        named.sort();
+        names.extend(named);
+    }
+    names
+}
+
+/// The sticky active profile name from `<root>/active_profile`
+/// (absent, unreadable, or invalid contents read as `default`).
+fn profile_active_name(root: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(root.join(ACTIVE_PROFILE_FILE)) else {
+        return hermes_home::DEFAULT_PROFILE.to_owned();
+    };
+    let name = text.trim();
+    if validate_profile_name(name).is_ok() {
+        name.to_owned()
+    } else {
+        hermes_home::DEFAULT_PROFILE.to_owned()
+    }
+}
+
+/// Write `data` to `path` via a same-directory temp file and
+/// rename (the models-dev cache pattern above), so readers
+/// never see a partial file.
+fn write_text_atomic(path: &Path, data: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot publish {}: {e}", path.display()))
+}
+
+/// Set the sticky active profile (upstream `set_active_profile`):
+/// a named profile must exist; `default` removes the file.
+fn profile_use(root: &Path, name: &str) -> Result<(), String> {
+    let valid = validate_profile_name(name).map_err(|e| e.to_string())?;
+    if !valid.is_default() && !profile_exists(root, valid.as_str()) {
+        return Err(format!(
+            "No such profile {name} ({} does not exist).",
+            profile_home_for(root, name)?.display()
+        ));
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    let path = root.join(ACTIVE_PROFILE_FILE);
+    if valid.is_default() {
+        if path.exists()
+            && let Err(e) = std::fs::remove_file(&path)
+        {
+            return Err(format!("cannot remove {}: {e}", path.display()));
+        }
+        Ok(())
+    } else {
+        write_text_atomic(&path, &format!("{}\n", valid.as_str()))
+    }
+}
+
+/// Create a named profile directory under `root`. An existing
+/// profile refuses (nothing changed).
+fn profile_create_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let valid = validate_profile_name(name).map_err(|e| e.to_string())?;
+    if valid.is_default() {
+        return Err(
+            "the default profile always exists (the root itself); nothing was created.".to_owned(),
+        );
+    }
+    let home = profile_home_for(root, valid.as_str())?;
+    if home.exists() {
+        return Err(format!(
+            "profile {name} already exists at {}.",
+            home.display()
+        ));
+    }
+    std::fs::create_dir_all(&home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
+    Ok(home)
+}
+
+/// Delete a named profile directory under `root` and reset a
+/// sticky active pointer at it back to `default`. The default
+/// profile and missing profiles refuse. The caller owns the
+/// confirmation gate.
+fn profile_delete_dir(root: &Path, name: &str) -> Result<(), String> {
+    let valid = validate_profile_name(name).map_err(|e| e.to_string())?;
+    if valid.is_default() {
+        return Err("the default profile cannot be deleted (it is the root itself).".to_owned());
+    }
+    let home = profile_home_for(root, valid.as_str())?;
+    if !home.is_dir() {
+        return Err(format!(
+            "No such profile {name} ({} does not exist).",
+            home.display()
+        ));
+    }
+    std::fs::remove_dir_all(&home).map_err(|e| format!("cannot delete {}: {e}", home.display()))?;
+    if profile_active_name(root) == valid.as_str() {
+        let _ = profile_use(root, hermes_home::DEFAULT_PROFILE);
+    }
+    Ok(())
+}
+
+/// Rename a named profile directory and retarget a sticky
+/// active pointer at the old name. Renaming `default` (a
+/// display-name operation upstream) refuses here.
+fn profile_rename_dir(root: &Path, old: &str, new: &str) -> Result<(), String> {
+    let old_valid = validate_profile_name(old).map_err(|e| e.to_string())?;
+    let new_valid = validate_profile_name(new).map_err(|e| e.to_string())?;
+    if old_valid.is_default() {
+        return Err(
+            "renaming the default profile (setting its display name) is not available in this build."
+                .to_owned(),
+        );
+    }
+    if new_valid.is_default() {
+        return Err("cannot rename a profile to 'default' (the root itself).".to_owned());
+    }
+    let old_home = profile_home_for(root, old_valid.as_str())?;
+    let new_home = profile_home_for(root, new_valid.as_str())?;
+    if !old_home.is_dir() {
+        return Err(format!(
+            "No such profile {old} ({} does not exist).",
+            old_home.display()
+        ));
+    }
+    if new_home.exists() {
+        return Err(format!(
+            "profile {new} already exists at {}.",
+            new_home.display()
+        ));
+    }
+    std::fs::rename(&old_home, &new_home).map_err(|e| {
+        format!(
+            "cannot rename {} to {}: {e}",
+            old_home.display(),
+            new_home.display()
+        )
+    })?;
+    if profile_active_name(root) == old_valid.as_str() {
+        let _ = profile_use(root, new_valid.as_str());
+    }
+    Ok(())
+}
+
+/// Detail lines for `profile show` / bare `profile`.
+fn profile_show_lines(root: &Path, name: &str, selected: &str) -> Result<Vec<String>, String> {
+    let valid = validate_profile_name(name).map_err(|e| e.to_string())?;
+    let home = profile_home_for(root, valid.as_str())?;
+    if !valid.is_default() && !home.is_dir() {
+        return Err(format!(
+            "No such profile {name} ({home} does not exist).",
+            home = home.display()
+        ));
+    }
+    Ok(vec![
+        format!("Profile: {}", valid.as_str()),
+        format!("Path: {}", home.display()),
+        format!("Config: {}", home.join("config.yaml").display()),
+        format!("State database: {}", home.join("state.db").display()),
+        format!(
+            "Active: {}",
+            if profile_active_name(root) == valid.as_str() {
+                "yes"
+            } else {
+                "no"
+            }
+        ),
+        format!(
+            "Selected: {}",
+            if selected == valid.as_str() {
+                "yes"
+            } else {
+                "no"
+            }
+        ),
+    ])
+}
+
+fn profile_unavailable(verb: &str) -> ExitCode {
+    eprintln!(
+        "hermes profile {verb}: not available in this build: this profile surface is not wired in this build (use list/create/use/delete/rename/show). Nothing was changed."
+    );
+    ExitCode::FAILURE
+}
+
+/// `hermes profile` dispatch. The effective root comes from
+/// the selected profile's paths (the Rust-owned fallback root
+/// when the Python live home is diverted), so no verb here
+/// ever writes inside the Python live home.
+fn run_profile(profile: &str, args: ProfileArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_profile_at_root(&paths.root, profile, args)
+}
+
+/// First refused `profile create` option, in fixed flag order.
+fn profile_create_refused_flag(args: &ProfileCreateArgs) -> Option<&'static str> {
+    let flags: [(&'static str, bool); 10] = [
+        ("--clone", args.clone),
+        ("--clone-all", args.clone_all),
+        ("--clone-from", args.clone_from.is_some()),
+        ("--clone-channels", args.clone_channels),
+        ("--sync-imports", args.sync_imports),
+        ("--no-alias", args.no_alias),
+        ("--isolated-auth", args.isolated_auth),
+        ("--no-credentials", args.no_credentials),
+        ("--no-skills", args.no_skills),
+        ("--description", args.description.is_some()),
+    ];
+    flags
+        .into_iter()
+        .find(|(_, present)| *present)
+        .map(|(flag, _)| flag)
+}
+
+/// `hermes profile` over one effective root (tests drive this
+/// directly against a TempDir root).
+fn run_profile_at_root(root: &Path, selected: &str, args: ProfileArgs) -> ExitCode {
+    match args.command {
+        None => match profile_show_lines(root, selected, selected) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(ProfileCommand::List) => {
+            let names = profile_list_names(root);
+            if names.is_empty() {
+                println!("No profiles found.");
+            } else {
+                let active = profile_active_name(root);
+                for name in &names {
+                    let marker = if *name == active { " ◆" } else { "" };
+                    let home = profile_home_for(root, name).expect("listed names validate");
+                    println!("{name}{marker} ({})", home.display());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Some(ProfileCommand::Use(use_args)) => match profile_use(root, &use_args.name) {
+            Ok(()) => {
+                let hint = if use_args.name == hermes_home::DEFAULT_PROFILE {
+                    "the sticky active profile file was removed (bare runs use `default` unless `-p` selects another)".to_owned()
+                } else {
+                    format!(
+                        "select it with `-p {}` (bare runs use the `-p` selection; the sticky file is shared with the Python CLI)",
+                        use_args.name
+                    )
+                };
+                println!("Active profile set to {}.", use_args.name);
+                println!("Note: {hint}.");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e} Nothing was changed.");
+                ExitCode::FAILURE
+            }
+        },
+        Some(ProfileCommand::Create(create)) => {
+            if let Some(flag) = profile_create_refused_flag(&create) {
+                eprintln!(
+                    "hermes profile create {flag}: not available in this build: cloning and create options are not wired (use bare `hermes profile create <name>`). Nothing was changed."
+                );
+                return ExitCode::FAILURE;
+            }
+            match profile_create_dir(root, &create.name) {
+                Ok(home) => {
+                    println!("Created profile {} at {}.", create.name, home.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e} Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(ProfileCommand::Delete(delete)) => {
+            if !delete.yes {
+                eprintln!(
+                    "hermes profile delete {}: confirmation is required in this build: pass --yes to delete. Nothing was changed.",
+                    delete.name
+                );
+                return ExitCode::FAILURE;
+            }
+            match profile_delete_dir(root, &delete.name) {
+                Ok(()) => {
+                    println!("Deleted profile {}.", delete.name);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e} Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(ProfileCommand::Show(show_args)) => {
+            match profile_show_lines(root, &show_args.name, selected) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(ProfileCommand::Rename(rename)) => {
+            match profile_rename_dir(root, &rename.old_name, &rename.new_name) {
+                Ok(()) => {
+                    println!(
+                        "Renamed profile {} to {}.",
+                        rename.old_name, rename.new_name
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e} Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(ProfileCommand::Describe(_)) => profile_unavailable("describe"),
+        Some(ProfileCommand::Alias(_)) => profile_unavailable("alias"),
+        Some(ProfileCommand::PurgeIdentity(_)) => profile_unavailable("purge-identity"),
+        Some(ProfileCommand::MigrateIdentity(_)) => profile_unavailable("migrate-identity"),
+        Some(ProfileCommand::Export(_)) => profile_unavailable("export"),
+        Some(ProfileCommand::Import(_)) => profile_unavailable("import"),
+        Some(ProfileCommand::Install(_)) => profile_unavailable("install"),
+        Some(ProfileCommand::Update(_)) => profile_unavailable("update"),
+        Some(ProfileCommand::Info(_)) => profile_unavailable("info"),
+    }
+}
+
+/// `state_meta` key prefix fencing a deleted session id from
+/// recreation (mirrors `hermes-store`'s retired-id prefix,
+/// which is crate-private there).
+const RETIRED_SESSION_PREFIX: &str = "gateway.retired_session.v1.";
+
+/// Default bare-`prune` age in days (upstream: 90 days when no
+/// filter is given).
+const DEFAULT_PRUNE_AGE_DAYS: f64 = 90.0;
+
+const SECONDS_PER_HOUR: f64 = 3_600.0;
+const SECONDS_PER_DAY: f64 = 86_400.0;
+const SECONDS_PER_WEEK: f64 = 604_800.0;
+
+/// Quote a string as a SQLite literal (single quotes doubled).
+/// Only ever applied to ids resolved from the store itself or
+/// to the retired-marker key derived from one.
+fn sql_quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Resolve a session id-or-unique-prefix against known ids:
+/// exact match wins, then a unique prefix; zero or ambiguous
+/// matches refuse by name.
+fn session_resolve_id(ids: &[String], needle: &str) -> Result<String, String> {
+    if ids.iter().any(|id| id == needle) {
+        return Ok(needle.to_owned());
+    }
+    let matches: Vec<&String> = ids.iter().filter(|id| id.starts_with(needle)).collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => Err(format!("No such session '{needle}'.")),
+        _ => Err(format!(
+            "Session id prefix '{needle}' is ambiguous ({} matches).",
+            matches.len()
+        )),
+    }
+}
+
+/// Open the never-create read-only door on `db`.
+fn sessions_open_read_only(db: &Path) -> Result<hermes_store::ReadOnlyStore, String> {
+    hermes_store::ReadOnlyStore::open_read_only(db).map_err(|e| e.to_string())
+}
+
+/// `sessions list` lines (`{id}  {source}  {n} messages`),
+/// source-filtered and capped at `limit`.
+fn sessions_list_lines(db: &Path, source: Option<&str>, limit: u64) -> Result<Vec<String>, String> {
+    let store = sessions_open_read_only(db)?;
+    let sessions = store.list_sessions().map_err(|e| e.to_string())?;
+    Ok(sessions
+        .iter()
+        .filter(|s| source.is_none_or(|want| s.source == want))
+        .take(limit as usize)
+        .map(|s| format!("{}  {}  {} messages", s.id, s.source, s.messages))
+        .collect())
+}
+
+/// `sessions show` lines: header rows plus one
+/// `{role}: {content}` line per live message in transcript order.
+fn sessions_show_lines(db: &Path, needle: &str) -> Result<Vec<String>, String> {
+    let store = sessions_open_read_only(db)?;
+    let ids: Vec<String> = store
+        .list_sessions()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    let id = session_resolve_id(&ids, needle)?;
+    let sid = SessionId::new(id.clone());
+    let record = store
+        .load_session(&sid)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No such session '{needle}'."))?;
+    let messages = store.load_messages(&sid).map_err(|e| e.to_string())?;
+    let mut lines = vec![
+        format!("Session: {id}"),
+        format!("Source: {}", record.source),
+    ];
+    if let Some(parent) = &record.parent_session_id {
+        lines.push(format!("Parent: {parent}"));
+    }
+    if let Ok(Some(title)) = store.session_title(&id) {
+        lines.push(format!("Title: {title}"));
+    }
+    lines.push(format!("Messages: {}", messages.len()));
+    for message in &messages {
+        let content = message.content.as_deref().unwrap_or("(no content)");
+        lines.push(format!("{}: {content}", message.role));
+    }
+    Ok(lines)
+}
+
+/// JSONL export lines: one JSON object per message of every
+/// exported session (`needle` selects one session by id or
+/// unique prefix; `None` exports all, in id order).
+fn sessions_export_jsonl_lines(db: &Path, needle: Option<&str>) -> Result<Vec<String>, String> {
+    let store = sessions_open_read_only(db)?;
+    let ids: Vec<String> = store
+        .list_sessions()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    let selected: Vec<String> = match needle {
+        Some(want) => vec![session_resolve_id(&ids, want)?],
+        None => ids,
+    };
+    let mut lines = Vec::new();
+    for id in &selected {
+        let messages = store
+            .load_messages(&SessionId::new(id.clone()))
+            .map_err(|e| e.to_string())?;
+        for message in &messages {
+            lines.push(
+                serde_json::json!({
+                    "session_id": id,
+                    "role": message.role,
+                    "content": message.content,
+                    "tool_name": message.tool_name,
+                    "tool_calls": message.tool_calls,
+                    "tool_call_id": message.tool_call_id,
+                    "timestamp": message.timestamp,
+                    "message_uid": message.message_uid,
+                })
+                .to_string(),
+            );
+        }
+    }
+    Ok(lines)
+}
+
+/// First refused `sessions export` surface in fixed order:
+/// a non-`jsonl` `--format`, then the defined-but-unbacked
+/// flags. `None` means the export may proceed.
+fn sessions_export_refusal(args: &SessionsExportArgs) -> Option<String> {
+    if args.format != "jsonl" {
+        return Some(format!(
+            "hermes sessions export --format {}: not available in this build: only the jsonl format is wired (md/qmd/html/trace are not). Nothing was changed.",
+            args.format
+        ));
+    }
+    let flags: [(&str, bool); 8] = [
+        ("--upload", args.upload),
+        ("--public", args.public),
+        ("--no-redact", args.no_redact),
+        ("--only", args.only.is_some()),
+        ("--lineage", args.lineage.is_some()),
+        ("--delete-after-verified", args.delete_after_verified),
+        ("--force", args.force),
+        ("--redact", args.redact),
+    ];
+    flags
+        .into_iter()
+        .find(|(_, present)| *present)
+        .map(|(flag, _)| {
+            format!(
+                "hermes sessions export {flag}: not available in this build: this export option is not wired (jsonl file/stdout export only). Nothing was changed."
+            )
+        })
+}
+
+/// SQL batch deleting `ids` (messages first — the FK has no
+/// cascade — then the session rows) and fencing each id's
+/// recreation with its retired marker, inside one transaction.
+fn sessions_delete_sql(ids: &[String]) -> String {
+    let mut sql = String::from("BEGIN IMMEDIATE;");
+    for id in ids {
+        let quoted = sql_quote_literal(id);
+        sql.push_str(&format!(
+            "DELETE FROM messages WHERE session_id = {quoted};"
+        ));
+        sql.push_str(&format!("DELETE FROM sessions WHERE id = {quoted};"));
+        let marker = sql_quote_literal(&format!("{RETIRED_SESSION_PREFIX}{id}"));
+        sql.push_str(&format!(
+            "INSERT OR REPLACE INTO state_meta (key, value) VALUES ({marker}, '1');"
+        ));
+    }
+    sql.push_str("COMMIT;");
+    sql
+}
+
+/// Run one delete batch through the owned writer holder.
+/// The Python live DB path refuses unconditionally (lexical
+/// shape check plus the store's own guard) before any open.
+fn sessions_apply_delete(db: &Path, ids: &[String]) -> Result<(), String> {
+    if is_python_live_shape(db) {
+        return Err(format!(
+            "refusing to modify the Python live database at {} (set HERMES_HOME to a Rust-owned directory).",
+            db.display()
+        ));
+    }
+    hermes_store::guard_owned_db_path(db)
+        .map_err(|e| format!("refusing to modify session store at {}: {e}", db.display()))?;
+    let holder = StoreHolder::open_own_db(db).map_err(|e| e.to_string())?;
+    let sql = sessions_delete_sql(ids);
+    let outcome = holder.with_connection(|conn| {
+        conn.execute_batch(&sql)
+            .map_err(hermes_store::StoreError::from)
+    });
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = holder.with_connection(|conn| {
+                conn.execute_batch("ROLLBACK;")
+                    .map_err(hermes_store::StoreError::from)
+            });
+            Err(e.to_string())
+        }
+    }
+}
+
+/// Delete one session (id or unique prefix) after resolving
+/// it against the store; returns the resolved id. Requires
+/// `confirmed` (the handler's `--yes` gate).
+fn sessions_delete_one(db: &Path, needle: &str, confirmed: bool) -> Result<String, String> {
+    if is_python_live_shape(db) {
+        return Err(format!(
+            "refusing to delete from the Python live database at {} (set HERMES_HOME to a Rust-owned directory).",
+            db.display()
+        ));
+    }
+    hermes_store::guard_owned_db_path(db)
+        .map_err(|e| format!("refusing to modify session store at {}: {e}", db.display()))?;
+    if !confirmed {
+        return Err(format!(
+            "deleting session '{needle}' requires confirmation in this build: pass --yes."
+        ));
+    }
+    if !db.is_file() {
+        return Err(format!(
+            "No session store at {}; nothing was deleted.",
+            db.display()
+        ));
+    }
+    let ids: Vec<String> = sessions_open_read_only(db)?
+        .list_sessions()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    let id = session_resolve_id(&ids, needle)?;
+    sessions_apply_delete(db, std::slice::from_ref(&id))?;
+    Ok(id)
+}
+
+/// Current epoch seconds (store timestamps are REAL epoch).
+fn sessions_now_epoch() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Parse a prune age: a bare number means days; `5h`/`2d`/`1w`
+/// durations scale explicitly. Anything else (ISO timestamps
+/// included) refuses by name — nothing is deleted on a guess.
+fn parse_prune_age_secs(raw: &str) -> Result<f64, String> {
+    let invalid = || {
+        format!(
+            "Invalid --older-than value '{raw}': expected a bare day count or a duration like 5h, 2d, 1w (ISO timestamps are not supported in this build)."
+        )
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid());
+    }
+    let (number, factor) = match trimmed.chars().last() {
+        Some('h' | 'H') => (&trimmed[..trimmed.len() - 1], SECONDS_PER_HOUR),
+        Some('d' | 'D') => (&trimmed[..trimmed.len() - 1], SECONDS_PER_DAY),
+        Some('w' | 'W') => (&trimmed[..trimmed.len() - 1], SECONDS_PER_WEEK),
+        _ => (trimmed, SECONDS_PER_DAY),
+    };
+    match number.parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => Ok(value * factor),
+        _ => Err(invalid()),
+    }
+}
+
+/// Ids of ended sessions whose `ended_at` is before `cutoff`
+/// (archived/pinned excluded unless their include flag is set).
+fn sessions_prune_matches(
+    db: &Path,
+    cutoff_epoch: f64,
+    include_archived: bool,
+    include_pinned: bool,
+) -> Result<Vec<String>, String> {
+    if !cutoff_epoch.is_finite() {
+        return Err("Invalid prune cutoff: not a finite timestamp.".to_owned());
+    }
+    let store = sessions_open_read_only(db)?;
+    // Every interpolated value is a finite number or a
+    // bool-derived 0/1 literal — no user text reaches the SQL.
+    let sql = format!(
+        "SELECT id FROM sessions WHERE ended_at IS NOT NULL AND ended_at < {cutoff_epoch} \
+         AND ({} = 1 OR COALESCE(archived, 0) = 0) \
+         AND ({} = 1 OR COALESCE(pinned, 0) = 0) ORDER BY id ASC",
+        i64::from(include_archived),
+        i64::from(include_pinned)
+    );
+    store
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn sessions_unavailable(verb: &str) -> ExitCode {
+    eprintln!(
+        "hermes sessions {verb}: not available in this build: this sessions surface is not wired in this build (use list/show/export/delete/prune). Nothing was changed."
+    );
+    ExitCode::FAILURE
+}
+
+/// `hermes sessions` dispatch over the selected profile's own
+/// store. Reads never create the database; writes refuse the
+/// Python live path unconditionally (see the delete cores).
+fn run_sessions(profile: &str, args: SessionsArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_sessions_at_db(&paths.state_db, args)
+}
+
+/// `hermes sessions` over one owned `state.db` path (tests
+/// drive this directly against a TempDir store).
+fn run_sessions_at_db(db: &Path, args: SessionsArgs) -> ExitCode {
+    let list = |source: Option<String>, limit: u64| -> ExitCode {
+        if !db.is_file() {
+            println!("No sessions.");
+            return ExitCode::SUCCESS;
+        }
+        match sessions_list_lines(db, source.as_deref(), limit) {
+            Ok(lines) if lines.is_empty() => {
+                println!("No sessions.");
+                ExitCode::SUCCESS
+            }
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Cannot list sessions: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    };
+    match args.command {
+        None => list(None, 20),
+        Some(SessionsCommand::List(list_args)) => list(list_args.source, list_args.limit),
+        Some(SessionsCommand::Show(show)) => {
+            if !db.is_file() {
+                eprintln!("No session store at {}. Nothing was changed.", db.display());
+                return ExitCode::FAILURE;
+            }
+            match sessions_show_lines(db, &show.session_id) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(SessionsCommand::Export(export)) => {
+            if let Some(line) = sessions_export_refusal(&export) {
+                eprintln!("{line}");
+                return ExitCode::FAILURE;
+            }
+            if !db.is_file() {
+                eprintln!("No session store at {}. Nothing was changed.", db.display());
+                return ExitCode::FAILURE;
+            }
+            match sessions_export_jsonl_lines(db, export.session_id.as_deref()) {
+                Ok(lines) => {
+                    if export.output == "-" {
+                        for line in &lines {
+                            println!("{line}");
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    let mut body = lines.join("\n");
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    match std::fs::write(&export.output, body) {
+                        Ok(()) => {
+                            println!("Exported {} message(s) to {}.", lines.len(), export.output);
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "Cannot write export {}: {e}. Nothing was changed.",
+                                export.output
+                            );
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}. Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(SessionsCommand::Delete(delete)) => {
+            if !delete.yes {
+                eprintln!(
+                    "hermes sessions delete {}: confirmation is required in this build: pass --yes to delete. Nothing was changed.",
+                    delete.session_id
+                );
+                return ExitCode::FAILURE;
+            }
+            match sessions_delete_one(db, &delete.session_id, true) {
+                Ok(id) => {
+                    println!("Deleted session {id}.");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e} Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(SessionsCommand::Prune(prune)) => run_sessions_prune(db, prune),
+        Some(SessionsCommand::Rename(_)) => sessions_unavailable("rename"),
+        Some(SessionsCommand::Discard(_)) => sessions_unavailable("discard"),
+        Some(SessionsCommand::Adopt(_)) => sessions_unavailable("adopt"),
+        Some(SessionsCommand::RefreshPrompts(_)) => sessions_unavailable("refresh-prompts"),
+        Some(SessionsCommand::Browse(_)) => sessions_unavailable("browse"),
+        Some(SessionsCommand::Archive(_)) => sessions_unavailable("archive"),
+        Some(SessionsCommand::Optimize(_)) => sessions_unavailable("optimize"),
+        Some(SessionsCommand::CleanMarkers(_)) => sessions_unavailable("clean-markers"),
+        Some(SessionsCommand::OptimizeStorage(_)) => sessions_unavailable("optimize-storage"),
+        Some(SessionsCommand::Repair(_)) => sessions_unavailable("repair"),
+        Some(SessionsCommand::SetJournalMode(_)) => sessions_unavailable("set-journal-mode"),
+        Some(SessionsCommand::RepairRouting(_)) => sessions_unavailable("repair-routing"),
+        Some(SessionsCommand::RepairProfiles(_)) => sessions_unavailable("repair-profiles"),
+        Some(SessionsCommand::RepairPrompts(_)) => sessions_unavailable("repair-prompts"),
+        Some(SessionsCommand::Recover(_)) => sessions_unavailable("recover"),
+        Some(SessionsCommand::Stats(_)) => sessions_unavailable("stats"),
+        Some(SessionsCommand::Pin(_)) => sessions_unavailable("pin"),
+        Some(SessionsCommand::Unpin(_)) => sessions_unavailable("unpin"),
+        Some(SessionsCommand::Pinned(_)) => sessions_unavailable("pinned"),
+        Some(SessionsCommand::RetitleSkills(_)) => sessions_unavailable("retitle-skills"),
+        Some(SessionsCommand::Import(_)) => sessions_unavailable("import"),
+    }
+}
+
+/// `hermes sessions prune`: `--dry-run` lists matches;
+/// otherwise `--yes` is required before anything is deleted.
+fn run_sessions_prune(db: &Path, prune: SessionsPruneArgs) -> ExitCode {
+    if prune.never_active {
+        eprintln!(
+            "hermes sessions prune --never-active: not available in this build: never-active gateway-row sweeping is not wired. Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
+    if prune.force {
+        eprintln!(
+            "hermes sessions prune --force: not available in this build: the holder-scan bypass is not wired. Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
+    let age_secs = match prune.older_than.as_deref() {
+        Some(raw) => match parse_prune_age_secs(raw) {
+            Ok(secs) => secs,
+            Err(e) => {
+                eprintln!("{e} Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => DEFAULT_PRUNE_AGE_DAYS * SECONDS_PER_DAY,
+    };
+    if !prune.dry_run && !prune.yes {
+        eprintln!(
+            "hermes sessions prune: confirmation is required in this build: pass --yes to delete (or --dry-run to list matches). Nothing was changed."
+        );
+        return ExitCode::FAILURE;
+    }
+    if !db.is_file() {
+        eprintln!("No session store at {}. Nothing was changed.", db.display());
+        return ExitCode::FAILURE;
+    }
+    let cutoff = sessions_now_epoch() - age_secs;
+    let ids = match sessions_prune_matches(db, cutoff, prune.include_archived, prune.include_pinned)
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            eprintln!("Cannot find sessions to prune: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    if prune.dry_run {
+        if ids.is_empty() {
+            println!("No sessions match.");
+        } else {
+            for id in &ids {
+                println!("{id}");
+            }
+            println!(
+                "Dry run: {} session(s) would be deleted. Nothing was changed.",
+                ids.len()
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+    match sessions_apply_delete(db, &ids) {
+        Ok(()) => {
+            for id in &ids {
+                println!("Deleted session {id}.");
+            }
+            println!("Pruned {} session(s).", ids.len());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e} Nothing was changed.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `hermes auth` at the selected profile (path resolution is
+/// this thin wrapper's job; tests drive `run_auth_at_home`).
+fn run_auth(profile: &str, args: AuthArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_auth_at_home(&paths.profile_home, args)
+}
+
+/// Provider rows as display lines: id, name, flow, and login
+/// presence only. `ProviderInfo.detail` is deliberately not
+/// printed: it can carry a token-preview tail.
+fn auth_list_lines(home: &Path, filter: Option<&str>) -> Result<Vec<String>, String> {
+    let providers = hermes_daemon::dashboard_api_oauth::list_providers(home);
+    let mut lines = Vec::new();
+    for provider in &providers {
+        if filter.is_some_and(|want| want != provider.id) {
+            continue;
+        }
+        lines.push(format!(
+            "{} ({}) [{}] — {}",
+            provider.id,
+            provider.name,
+            provider.flow,
+            if provider.logged_in {
+                "logged in"
+            } else {
+                "not logged in"
+            }
+        ));
+    }
+    if lines.is_empty()
+        && let Some(want) = filter
+    {
+        let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+        return Err(format!(
+            "Unknown provider {want}. Available: {}",
+            ids.join(", ")
+        ));
+    }
+    Ok(lines)
+}
+
+fn auth_status_lines(home: &Path, provider_id: &str) -> Result<Vec<String>, String> {
+    let providers = hermes_daemon::dashboard_api_oauth::list_providers(home);
+    let Some(provider) = providers.iter().find(|p| p.id == provider_id) else {
+        let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+        return Err(format!(
+            "Unknown provider {provider_id}. Available: {}",
+            ids.join(", ")
+        ));
+    };
+    let mut lines = vec![
+        format!("Provider: {} ({})", provider.id, provider.name),
+        format!("Flow: {}", provider.flow),
+        format!(
+            "Status: {}",
+            if provider.logged_in {
+                "logged in"
+            } else {
+                "not logged in"
+            }
+        ),
+    ];
+    if !provider.logged_in {
+        lines.push(format!("Sign in with: {}", provider.cli_command));
+    }
+    Ok(lines)
+}
+
+fn run_auth_at_home(home: &Path, args: AuthArgs) -> ExitCode {
+    let refused = |verb: &str, reason: &str| -> ExitCode {
+        eprintln!("{}", longtail_unavailable("auth", verb, reason));
+        ExitCode::FAILURE
+    };
+    let list_filter = match &args.command {
+        Some(AuthCommand::List(list)) => list.provider.clone(),
+        _ => None,
+    };
+    match args.command {
+        None | Some(AuthCommand::List(_)) => match auth_list_lines(home, list_filter.as_deref()) {
+            Ok(lines) => {
+                for line in &lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(AuthCommand::Status(status)) => {
+            let Some(provider_id) = status.provider.filter(|p| !p.is_empty()) else {
+                eprintln!("Usage: hermes auth status <provider>");
+                return ExitCode::FAILURE;
+            };
+            match auth_status_lines(home, &provider_id) {
+                Ok(lines) => {
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(AuthCommand::Remove(remove)) => {
+            if remove.target.is_some() {
+                return refused(
+                    "remove",
+                    "removing one pooled credential by entry is not wired in this build (omit the target to remove the provider's stored credentials as a whole)",
+                );
+            }
+            use hermes_daemon::dashboard_api_oauth::ProviderDisconnect;
+            match hermes_daemon::dashboard_api_oauth::disconnect_provider(home, &remove.provider) {
+                Ok(ProviderDisconnect::Cleared) => {
+                    println!("Removed stored credentials for {}.", remove.provider);
+                    ExitCode::SUCCESS
+                }
+                Ok(ProviderDisconnect::NotConnected) => {
+                    eprintln!(
+                        "No stored credentials were removed for {}.",
+                        remove.provider
+                    );
+                    ExitCode::FAILURE
+                }
+                Ok(ProviderDisconnect::NotDisconnectable(msg)) => {
+                    eprintln!("{msg}");
+                    ExitCode::FAILURE
+                }
+                Ok(ProviderDisconnect::UnknownProvider(ids)) => {
+                    eprintln!(
+                        "Unknown provider: {}. Available: {}",
+                        remove.provider,
+                        ids.join(", ")
+                    );
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Failed to remove stored credentials for {}: {e}",
+                        remove.provider
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(AuthCommand::Add(_)) => refused(
+            "add",
+            "interactive provider sign-in (OAuth device-code and pooled API-key entry) is not wired into this CLI in this build (use `hermes dashboard` Keys page or `hermes model` to sign in)",
+        ),
+        Some(AuthCommand::Reset(_)) => refused(
+            "reset",
+            "credential-pool exhaustion state has no backing operation in this build",
+        ),
+        Some(AuthCommand::Priority(_)) => refused(
+            "priority",
+            "credential-pool ordering has no backing operation in this build",
+        ),
+        Some(AuthCommand::Refresh(_)) => refused(
+            "refresh",
+            "token refresh/validation is not wired into this CLI in this build (status is presence-only)",
+        ),
+        Some(AuthCommand::Logout(_)) => refused(
+            "logout",
+            "logout is not wired into this CLI in this build (use `hermes auth remove <provider>` to clear stored credentials)",
+        ),
+        Some(AuthCommand::Disconnect(_)) => refused(
+            "disconnect",
+            "remote provider revocation is not wired into this CLI in this build (use `hermes auth remove <provider>` to clear local credentials)",
+        ),
+        Some(AuthCommand::Upgrade(_)) => refused(
+            "upgrade",
+            "Nous account upgrade sign-in is not wired into this CLI in this build",
+        ),
+    }
+}
+
+/// `hermes backup` at the selected profile.
+fn run_backup(profile: &str, args: BackupArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_backup_at_home(&paths.profile_home, args)
+}
+
+fn backup_list_lines(skills_root: &Path) -> Vec<String> {
+    let snapshots = hermes_skills::list_snapshots(skills_root);
+    if snapshots.is_empty() {
+        return vec!["No skills snapshots.".to_owned()];
+    }
+    snapshots
+        .iter()
+        .map(|s| {
+            format!(
+                "{}  {}  {}  {} bytes  {} skill file(s)",
+                s.id, s.created_at, s.reason, s.archive_bytes, s.skill_files
+            )
+        })
+        .collect()
+}
+
+fn run_backup_at_home(home: &Path, args: BackupArgs) -> ExitCode {
+    if args.output.is_some() || args.quick || args.routines_paused {
+        eprintln!(
+            "{}",
+            longtail_unavailable(
+                "backup",
+                "create",
+                "whole-home zip export is not wired into this CLI in this build (use `hermes backup create` for a skills-tree snapshot)",
+            )
+        );
+        return ExitCode::FAILURE;
+    }
+    let skills_root = home.join("skills");
+    match args.command {
+        None | Some(BackupCommand::List) => {
+            for line in backup_list_lines(&skills_root) {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Some(BackupCommand::Create(create)) => {
+            let reason = create.label.unwrap_or_else(|| "manual".to_owned());
+            let keep = create.keep.unwrap_or(hermes_skills::DEFAULT_BACKUP_KEEP);
+            match hermes_skills::snapshot_skills(&skills_root, &reason, keep, longtail_now_epoch())
+            {
+                Ok(Some(info)) => {
+                    println!(
+                        "Created skills snapshot {} ({}) at {} — {} skill file(s), {} bytes.",
+                        info.id,
+                        info.reason,
+                        info.archive.display(),
+                        info.skill_files,
+                        info.archive_bytes
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => {
+                    println!(
+                        "No skills directory at {} — nothing to back up. Nothing was changed.",
+                        skills_root.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Cannot create skills snapshot: {e}. Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(BackupCommand::Restore(restore)) => {
+            if !restore.yes {
+                eprintln!(
+                    "Usage: hermes backup restore [--yes] [snapshot-id] (restore replaces the live skills tree after taking a safety snapshot). Nothing was changed."
+                );
+                return ExitCode::FAILURE;
+            }
+            // `rollback_snapshot` validates the archive (parse,
+            // checksum, member names) before any write, takes a
+            // pre-rollback safety snapshot, then stages and
+            // extracts — a bad archive changes nothing.
+            match hermes_skills::rollback_snapshot(
+                &skills_root,
+                restore.id.as_deref(),
+                longtail_now_epoch(),
+            ) {
+                Ok(outcome) => {
+                    println!(
+                        "Restored skills from snapshot {}. Safety snapshot: {}.",
+                        outcome.restored_from, outcome.safety_snapshot
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Cannot restore skills: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
+/// `hermes skills` at the selected profile.
+fn run_skills(profile: &str, args: SkillsArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let roots = skills_roots_for_paths(&paths);
+    run_skills_at_home(&paths.profile_home, &roots, args)
+}
+
+/// Discovery roots from plain paths: first root is the profile
+/// tier, the rest bundled (the `ManageContext::skill_roots` /
+/// TUI curator mapping).
+fn skills_skill_roots(root_paths: &[PathBuf]) -> Vec<hermes_skills::SkillRoot> {
+    root_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            hermes_skills::SkillRoot::new(
+                p.clone(),
+                if i == 0 {
+                    hermes_skills::RootTier::Profile
+                } else {
+                    hermes_skills::RootTier::Bundled
+                },
+            )
+        })
+        .collect()
+}
+
+fn skills_tier_label(tier: &hermes_skills::RootTier) -> &'static str {
+    match tier {
+        hermes_skills::RootTier::Profile => "local",
+        hermes_skills::RootTier::Bundled => "builtin",
+        hermes_skills::RootTier::External => "local",
+    }
+}
+
+fn skills_source_matches(tier: &hermes_skills::RootTier, source: &str) -> bool {
+    match source {
+        "builtin" => *tier == hermes_skills::RootTier::Bundled,
+        "local" => *tier != hermes_skills::RootTier::Bundled,
+        // No hub tier exists in this build (hub installs are not
+        // wired); callers print the honest empty note for `hub`.
+        "hub" => false,
+        _ => true,
+    }
+}
+
+fn skills_entry_line(entry: &hermes_skills::SkillEntry) -> String {
+    let description = entry
+        .description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{} [{}] {}",
+        entry.name,
+        skills_tier_label(&entry.tier),
+        description
+    )
+    .trim_end()
+    .to_owned()
+}
+
+fn skills_discover(root_paths: &[PathBuf]) -> Result<Vec<hermes_skills::SkillEntry>, String> {
+    let roots = skills_skill_roots(root_paths);
+    hermes_skills::discover_skills(&roots)
+        .map(|report| report.entries)
+        .map_err(|e| e.to_string())
+}
+
+fn skills_list_lines(root_paths: &[PathBuf], source: &str) -> Result<Vec<String>, String> {
+    if source == "hub" {
+        return Ok(vec![
+            "No hub-installed skills (hub installs are not wired in this build).".to_owned(),
+        ]);
+    }
+    let entries = skills_discover(root_paths)?;
+    let mut lines: Vec<String> = entries
+        .iter()
+        .filter(|e| skills_source_matches(&e.tier, source))
+        .map(skills_entry_line)
+        .collect();
+    lines.sort();
+    if lines.is_empty() {
+        lines.push("No installed skills.".to_owned());
+    }
+    Ok(lines)
+}
+
+fn skills_search_entries(
+    root_paths: &[PathBuf],
+    query: &str,
+    source: &str,
+    limit: usize,
+) -> Result<Vec<hermes_skills::SkillEntry>, String> {
+    let needle = query.to_lowercase();
+    let mut entries: Vec<hermes_skills::SkillEntry> = skills_discover(root_paths)?
+        .into_iter()
+        .filter(|e| skills_source_matches(&e.tier, source))
+        .filter(|e| {
+            format!("{} {} {}", e.name, e.description, e.category)
+                .to_lowercase()
+                .contains(&needle)
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.truncate(limit);
+    Ok(entries)
+}
+
+fn skills_inspect_lines(root_paths: &[PathBuf], identifier: &str) -> Result<Vec<String>, String> {
+    let entries = skills_discover(root_paths)?;
+    let Some(entry) = entries
+        .iter()
+        .find(|e| hermes_skills::discovery::entry_matches_key(e, identifier))
+    else {
+        return Err(format!(
+            "No installed skill named {identifier} (registry lookup is not wired in this build: `hermes skills install` is unavailable)"
+        ));
+    };
+    let mut lines = vec![
+        format!("Name: {}", entry.name),
+        format!("Description: {}", entry.description),
+        format!(
+            "Category: {}",
+            if entry.category.is_empty() {
+                "(root)"
+            } else {
+                &entry.category
+            }
+        ),
+        format!("Source: {}", skills_tier_label(&entry.tier)),
+        format!("SKILL.md: {}", entry.path.display()),
+    ];
+    match hermes_skills::parse_skill_file(&entry.path) {
+        Ok(parsed) => {
+            if let Some(keys) = parsed.frontmatter.as_object().map(|m| {
+                let mut names: Vec<&String> = m.keys().collect();
+                names.sort();
+                names
+            }) {
+                lines.push(format!(
+                    "Frontmatter keys: {}",
+                    keys.iter()
+                        .map(|k| k.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        Err(e) => lines.push(format!("(SKILL.md could not be parsed: {e})")),
+    }
+    Ok(lines)
+}
+
+fn run_skills_at_home(home: &Path, root_paths: &[PathBuf], args: SkillsArgs) -> ExitCode {
+    let refused = |verb: &str, reason: &str| -> ExitCode {
+        eprintln!("{}", longtail_unavailable("skills", verb, reason));
+        ExitCode::FAILURE
+    };
+    match args.command {
+        None => match skills_list_lines(root_paths, "all") {
+            Ok(lines) => {
+                for line in &lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Cannot list installed skills: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(SkillsCommand::List(list)) => {
+            if list.enabled_only {
+                return refused(
+                    "list",
+                    "disabled-skill filtering has no backing state in this build (discovery loads every installed skill)",
+                );
+            }
+            match skills_list_lines(root_paths, &list.source) {
+                Ok(lines) => {
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Cannot list installed skills: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(SkillsCommand::Search(search)) => {
+            match skills_search_entries(root_paths, &search.query, &search.source, search.limit) {
+                Ok(entries) => {
+                    if search.json {
+                        let rows: Vec<serde_json::Value> = entries
+                            .iter()
+                            .map(|e| {
+                                serde_json::json!({
+                                    "name": e.name,
+                                    "description": e.description,
+                                    "category": e.category,
+                                    "source": skills_tier_label(&e.tier),
+                                    "path": e.path.display().to_string(),
+                                })
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::Value::Array(rows))
+                                .unwrap_or_else(|_| "[]".to_owned())
+                        );
+                    } else if entries.is_empty() {
+                        println!("No installed skills match \"{}\".", search.query);
+                    } else {
+                        println!("Installed skills matching \"{}\":", search.query);
+                        for entry in &entries {
+                            println!("{}", skills_entry_line(entry));
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Cannot search installed skills: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(SkillsCommand::Inspect(inspect)) => {
+            match skills_inspect_lines(root_paths, &inspect.identifier) {
+                Ok(lines) => {
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(SkillsCommand::Uninstall(uninstall)) => {
+            if !uninstall.yes {
+                eprintln!(
+                    "hermes skills uninstall {}: confirmation is required in this build: pass --yes to remove it. Nothing was changed.",
+                    uninstall.name
+                );
+                return ExitCode::FAILURE;
+            }
+            let ctx = hermes_skills::ManageContext::new(root_paths.to_vec(), home);
+            let op = hermes_skills::ManageOp {
+                action: "delete".to_owned(),
+                name: uninstall.name.clone(),
+                ..Default::default()
+            };
+            let payload = hermes_skills::apply_manage_op(&ctx, None, &op);
+            if payload.get("success").and_then(serde_json::Value::as_bool) == Some(true) {
+                match payload.get("message").and_then(serde_json::Value::as_str) {
+                    Some(message) => println!("{message}"),
+                    None => println!("Removed skill {}.", uninstall.name),
+                }
+                ExitCode::SUCCESS
+            } else {
+                let error = payload
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("skill removal failed");
+                eprintln!(
+                    "Cannot remove skill {}: {error}. Nothing was changed.",
+                    uninstall.name
+                );
+                ExitCode::FAILURE
+            }
+        }
+        Some(SkillsCommand::Install(_)) => refused(
+            "install",
+            "no skill registry client is wired in this build, so hub/URL installs are unavailable (installed skills can be listed, searched, and inspected)",
+        ),
+        Some(SkillsCommand::Trust(_)) => refused(
+            "trust",
+            "project-skill trust roots are not wired into skill discovery in this build",
+        ),
+        Some(SkillsCommand::Untrust(_)) => refused(
+            "untrust",
+            "project-skill trust roots are not wired into skill discovery in this build",
+        ),
+        Some(SkillsCommand::Browse(_)) => refused(
+            "browse",
+            "registry browsing needs a skill registry client, which is not wired in this build (use `hermes skills search` for installed skills)",
+        ),
+        Some(SkillsCommand::Check(_)) => refused(
+            "check",
+            "hub-skill update checks need a skill registry client, which is not wired in this build",
+        ),
+        Some(SkillsCommand::Update(_)) => refused(
+            "update",
+            "hub-skill updates need a skill registry client, which is not wired in this build",
+        ),
+        Some(SkillsCommand::Audit(_)) => refused(
+            "audit",
+            "hub-skill re-scans need a skill registry client, which is not wired in this build",
+        ),
+        Some(SkillsCommand::Reset(_)) => refused(
+            "reset",
+            "bundled-skill sync tracking is not wired in this build",
+        ),
+        Some(SkillsCommand::ListModified(_)) => refused(
+            "list-modified",
+            "bundled-skill sync tracking is not wired in this build",
+        ),
+        Some(SkillsCommand::Diff(_)) => refused(
+            "diff",
+            "bundled-skill sync tracking is not wired in this build",
+        ),
+        Some(SkillsCommand::OptOut(_)) => refused(
+            "opt-out",
+            "bundled-skill seeding markers are not wired into this build's discovery",
+        ),
+        Some(SkillsCommand::OptIn(_)) => refused(
+            "opt-in",
+            "bundled-skill seeding markers are not wired into this build's discovery",
+        ),
+        Some(SkillsCommand::RepairOfficial(_)) => refused(
+            "repair-official",
+            "official optional-skill repair needs the bundled sync machinery, which is not wired in this build",
+        ),
+        Some(SkillsCommand::Publish(_)) => refused(
+            "publish",
+            "publishing needs a skill registry client, which is not wired in this build",
+        ),
+        Some(SkillsCommand::Snapshot(_)) => refused(
+            "snapshot",
+            "skills snapshot export/import files are not wired in this build (use `hermes backup create/list/restore` for skills-tree snapshots)",
+        ),
+        Some(SkillsCommand::Tap(_)) => refused(
+            "tap",
+            "skill source taps need a skill registry client, which is not wired in this build",
+        ),
+        Some(SkillsCommand::Config(_)) => refused(
+            "config",
+            "the interactive enable/disable picker is not wired into this CLI in this build",
+        ),
+    }
+}
+
+/// `hermes curator` at the selected profile.
+fn run_curator(profile: &str, args: CuratorArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let roots = skills_roots_for_paths(&paths);
+    run_curator_at_home(&paths.profile_home, &roots, args)
+}
+
+/// Status lines over the curator state file + usage ledger +
+/// config (the same reads the TUI `/curator` status verb makes,
+/// via the shared `tui::curator_*` helpers).
+fn curator_status_lines(home: &Path, root_paths: &[PathBuf]) -> Vec<String> {
+    let (state, unreadable) = tui::curator_load_state(home);
+    let (enabled, interval_h, stale_d, archive_d, consolidate) = tui::curator_config(home);
+    let paused = state
+        .get("paused")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let ledger_path = home.join("skills").join(".usage.json");
+    let ledger = if ledger_path.is_file() {
+        match hermes_skills::UsageLedger::load(&ledger_path) {
+            Ok(ledger) => Some(Ok(ledger)),
+            Err(e) => Some(Err(e.to_string())),
+        }
+    } else {
+        None
+    };
+    let mut managed_active = 0u64;
+    let mut managed_stale = 0u64;
+    let mut managed_archived = 0u64;
+    let mut pinned_names: Vec<String> = Vec::new();
+    let mut agent_names: Vec<String> = Vec::new();
+    let mut ledger_error: Option<String> = None;
+    if let Some(result) = &ledger {
+        match result {
+            Ok(ledger) => {
+                let now = longtail_now_epoch();
+                for (name, rec) in ledger.all() {
+                    if rec.pinned {
+                        pinned_names.push(name.clone());
+                    }
+                    if rec.created_by.as_deref() == Some("agent") {
+                        agent_names.push(name.clone());
+                        let archived = rec.archived_at.is_some() || rec.state == "archived";
+                        if archived {
+                            managed_archived += 1;
+                            continue;
+                        }
+                        let last = [
+                            rec.last_used_at.as_deref(),
+                            rec.last_viewed_at.as_deref(),
+                            rec.last_patched_at.as_deref(),
+                            rec.created_at.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(tui::iso_to_epoch)
+                        .max();
+                        let is_stale = last.is_some_and(|at| now - at > stale_d as i64 * 86_400);
+                        if is_stale {
+                            managed_stale += 1;
+                        } else {
+                            managed_active += 1;
+                        }
+                    }
+                }
+            }
+            Err(e) => ledger_error = Some(e.clone()),
+        }
+    }
+    pinned_names.sort();
+    let header = if paused {
+        "Curator: PAUSED"
+    } else if !enabled {
+        "Curator: DISABLED (config)"
+    } else {
+        "Curator: ENABLED"
+    };
+    let runs = state
+        .get("run_count")
+        .or_else(|| state.get("runs"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let last_run = state
+        .get("last_run_at")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("never");
+    let mut lines = vec![
+        header.to_owned(),
+        format!("Runs: {runs} · last run: {last_run} · interval: {interval_h}h"),
+        format!(
+            "Stale after {stale_d}d · archive after {archive_d}d · consolidate: {}",
+            if consolidate { "on" } else { "off" }
+        ),
+    ];
+    if unreadable {
+        lines
+            .push("(state unreadable — showing defaults; the file was left untouched.)".to_owned());
+    }
+    if let Some(e) = &ledger_error {
+        lines.push(format!(
+            "Usage ledger unreadable ({e}); the file was left untouched."
+        ));
+    }
+    lines.push(format!(
+        "Skills (agent-curated): {managed_active} active, {managed_stale} stale, {managed_archived} archived, {} pinned",
+        pinned_names.len()
+    ));
+    if !pinned_names.is_empty() {
+        lines.push(format!("Pinned: {}", pinned_names.join(", ")));
+    }
+    let discovered: Vec<String> = skills_discover(root_paths)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    let unmanaged = discovered
+        .iter()
+        .filter(|name| !agent_names.contains(name))
+        .count();
+    lines.push(format!("Unmanaged (no provenance marker): {unmanaged}"));
+    lines
+}
+
+fn run_curator_at_home(home: &Path, root_paths: &[PathBuf], args: CuratorArgs) -> ExitCode {
+    let refused = |verb: &str, reason: &str| -> ExitCode {
+        eprintln!("{}", longtail_unavailable("curator", verb, reason));
+        ExitCode::FAILURE
+    };
+    match args.command {
+        None | Some(CuratorCommand::Status) => {
+            for line in curator_status_lines(home, root_paths) {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Some(CuratorCommand::Pause) | Some(CuratorCommand::Resume) => {
+            let paused = matches!(args.command, Some(CuratorCommand::Pause));
+            let (mut state, unreadable) = tui::curator_load_state(home);
+            if unreadable {
+                eprintln!("Curator state file is unreadable; nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+            state["paused"] = serde_json::json!(paused);
+            match tui::curator_save_state(home, &state) {
+                Ok(()) => {
+                    println!("Curator {}.", if paused { "paused" } else { "resumed" });
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Cannot update curator state: {e}. Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(CuratorCommand::Run(run)) => run_curator_run(home, root_paths, run),
+        Some(CuratorCommand::Usage(_)) => refused(
+            "usage",
+            "the usage report is not wired into this CLI in this build (see `hermes curator status`)",
+        ),
+        Some(CuratorCommand::Pin(_)) => refused(
+            "pin",
+            "skill pinning is not wired into this CLI in this build (use `/curator pin` in the TUI)",
+        ),
+        Some(CuratorCommand::Unpin(_)) => refused(
+            "unpin",
+            "skill unpinning is not wired into this CLI in this build (use `/curator unpin` in the TUI)",
+        ),
+        Some(CuratorCommand::Lock(_)) => refused(
+            "lock",
+            "skill locking is not wired into this CLI in this build (use `/curator lock` in the TUI)",
+        ),
+        Some(CuratorCommand::Unlock(_)) => refused(
+            "unlock",
+            "skill unlocking is not wired into this CLI in this build (use `/curator unlock` in the TUI)",
+        ),
+        Some(CuratorCommand::ListUnmanaged(_)) => refused(
+            "list-unmanaged",
+            "the unmanaged-skills listing is not wired into this CLI in this build (the count is in `hermes curator status`)",
+        ),
+        Some(CuratorCommand::Adopt(_)) => refused(
+            "adopt",
+            "bulk adoption needs a confirmation surface this CLI does not have in this build",
+        ),
+        Some(CuratorCommand::Restore(_)) => refused(
+            "restore",
+            "single-skill restore is not wired into this CLI in this build (use `hermes backup restore` for whole-tree snapshots)",
+        ),
+        Some(CuratorCommand::ListArchived(_)) => refused(
+            "list-archived",
+            "the archived-skills listing is not wired into this CLI in this build (use `/curator` in the TUI)",
+        ),
+        Some(CuratorCommand::Archive(_)) => refused(
+            "archive",
+            "manual archiving is not wired into this CLI in this build (use `/curator archive` in the TUI)",
+        ),
+        Some(CuratorCommand::Prune(_)) => refused(
+            "prune",
+            "bulk pruning is not wired into this CLI in this build (a `run` archives skills past `archive_after_days` on its own thresholds)",
+        ),
+        Some(CuratorCommand::Backup(_)) => refused(
+            "backup",
+            "manual curator snapshots are not wired into this CLI under this name in this build (use `hermes backup create`)",
+        ),
+        Some(CuratorCommand::Rollback(_)) => refused(
+            "rollback",
+            "curator rollback is not wired into this CLI under this name in this build (use `hermes backup restore`)",
+        ),
+        Some(CuratorCommand::Ledger(_)) => refused(
+            "ledger",
+            "the audit-ledger listing is not wired into this CLI in this build (use `/curator` in the TUI)",
+        ),
+    }
+}
+
+/// Synchronous curator prune pass: the TUI `curator_run` core
+/// (pre-run snapshot when enabled, `apply_automatic_transitions`,
+/// ledger persistence inside the transitions call, state bump)
+/// without the LLM consolidation stage or report files, which
+/// this CLI does not wire. `--consolidate` (flag or config) and
+/// `--background` refuse by name before anything is touched.
+fn run_curator_run(home: &Path, root_paths: &[PathBuf], run: CuratorRunArgs) -> ExitCode {
+    if run.background {
+        eprintln!(
+            "{}",
+            longtail_unavailable(
+                "curator",
+                "run",
+                "background runs are not wired into this CLI in this build (runs here are synchronous; drop --background)",
+            )
+        );
+        return ExitCode::FAILURE;
+    }
+    let (enabled, _interval_h, stale_d, archive_d, consolidate_cfg) = tui::curator_config(home);
+    if run.consolidate || consolidate_cfg {
+        eprintln!(
+            "{}",
+            longtail_unavailable(
+                "curator",
+                "run",
+                "the LLM consolidation pass is not wired into this CLI in this build (set `curator.consolidate: false` and drop --consolidate for the prune pass)",
+            )
+        );
+        return ExitCode::FAILURE;
+    }
+    if !enabled {
+        eprintln!("curator: disabled via config; enable with `curator.enabled: true`");
+        return ExitCode::FAILURE;
+    }
+    let (mut state, unreadable) = tui::curator_load_state(home);
+    if unreadable {
+        eprintln!("Curator state file is unreadable; nothing was changed.");
+        return ExitCode::FAILURE;
+    }
+    if state.get("paused").and_then(serde_json::Value::as_bool) == Some(true) {
+        eprintln!("Curator: PAUSED — resume with `hermes curator resume`. Nothing was changed.");
+        return ExitCode::FAILURE;
+    }
+    let ledger_path = home.join("skills").join(".usage.json");
+    let mut ledger = match hermes_skills::UsageLedger::load(&ledger_path) {
+        Ok(ledger) => ledger,
+        Err(e) => {
+            eprintln!("Usage ledger unreadable ({e}); the file was left untouched.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let profile_skills = home.join("skills");
+    let roots = skills_skill_roots(root_paths);
+    let discovered = match hermes_skills::discover_skills(&roots) {
+        Ok(report) => report.entries,
+        Err(e) => {
+            eprintln!("Cannot scan skills: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let known_names: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
+    let protected = tui::cron_referenced_skill_names(home, &known_names);
+    let now_epoch = longtail_now_epoch();
+    let started = Instant::now();
+    // Pre-change snapshot on real runs (never dry-run). Failure
+    // aborts the run BEFORE any transition.
+    let mut snapshot_info: Option<hermes_skills::SnapshotInfo> = None;
+    if !run.dry_run {
+        let (backup_enabled, backup_keep) = tui::curator_backup_config(home);
+        if backup_enabled {
+            match hermes_skills::snapshot_skills(&profile_skills, "pre-run", backup_keep, now_epoch)
+            {
+                Ok(info) => snapshot_info = info,
+                Err(e) => {
+                    eprintln!("curator: snapshot failed ({e}); run aborted, nothing was changed.");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    let outcome = match hermes_skills::apply_automatic_transitions(
+        &mut ledger,
+        &discovered,
+        &protected,
+        &profile_skills,
+        now_epoch,
+        stale_d,
+        archive_d,
+        run.dry_run,
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            eprintln!(
+                "Curator run hit an error: {e}. Transitions applied before the error were saved; check `hermes curator status`."
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let counts = &outcome.counts;
+    if run.dry_run {
+        let preview = |label: &str, names: &[String]| -> Option<String> {
+            if names.is_empty() {
+                None
+            } else {
+                Some(format!("would {label}: {}", names.join(", ")))
+            }
+        };
+        let mut parts = vec![format!("checked={}", counts.checked)];
+        parts.extend(
+            [
+                preview("mark stale", &outcome.stale_names),
+                preview("archive", &outcome.archived_names),
+                preview("reactivate", &outcome.reactivated_names),
+                preview("reanchor", &outcome.reanchored_names),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        println!("curator: running DRY-RUN (report only, no mutations)...");
+        println!(
+            "auto (preview): {} — no transitions applied in dry-run.",
+            parts.join(" · ")
+        );
+        for err in &outcome.errors {
+            println!("  ! {err}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    let duration = started.elapsed().as_secs_f64();
+    if let Some(obj) = state.as_object_mut() {
+        obj.remove("runs");
+        obj.remove("summary");
+    }
+    let prev_runs = state
+        .get("run_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let summary = format!(
+        "auto: {} marked stale, {} archived, {} reactivated",
+        counts.marked_stale, counts.archived, counts.reactivated
+    );
+    state["run_count"] = serde_json::json!(prev_runs + 1);
+    state["last_run_at"] = serde_json::json!(
+        jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    );
+    state["last_run_summary"] = serde_json::json!(summary);
+    state["last_run_duration_seconds"] = serde_json::json!(duration);
+    let state_save = tui::curator_save_state(home, &state);
+    println!("curator: prune pass complete.");
+    println!(
+        "auto: checked={} marked stale={} archived={} reactivated={} seeded={}",
+        counts.checked, counts.marked_stale, counts.archived, counts.reactivated, counts.seeded
+    );
+    for err in &outcome.errors {
+        println!("  ! {err}");
+    }
+    if let Err(e) = state_save {
+        eprintln!(
+            "Cannot update curator state: {e}. Transitions were applied and saved to the ledger, but run state was not updated."
+        );
+        return ExitCode::FAILURE;
+    }
+    if let Some(snap) = &snapshot_info {
+        println!("snapshot: {} ({})", snap.id, snap.archive.display());
+    }
+    ExitCode::SUCCESS
+}
+
+/// `hermes tools` at the selected profile.
+fn run_tools(profile: &str, args: ToolsArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_tools_at_home(&paths.profile_home, args)
+}
+
+fn tools_list_lines(home: &Path, platform: &str) -> Result<Vec<String>, String> {
+    let rows = hermes_daemon::dashboard_api_ext::list_toolsets_at(home, Some(platform))?;
+    if rows.is_empty() {
+        let all = hermes_daemon::dashboard_api_ext::list_toolsets_at(home, None)?;
+        let mut platforms: Vec<&str> = all.iter().map(|r| r.platform.as_str()).collect();
+        platforms.sort();
+        platforms.dedup();
+        return Err(format!(
+            "Unknown platform {platform}. Available: {}",
+            platforms.join(", ")
+        ));
+    }
+    Ok(rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{} [{}] — {} — tools: {} — {}",
+                row.name,
+                row.platform,
+                if row.enabled { "enabled" } else { "disabled" },
+                if row.tools.is_empty() {
+                    "none".to_owned()
+                } else {
+                    row.tools.join(", ")
+                },
+                row.description
+            )
+        })
+        .collect())
+}
+
+fn tools_summary_lines(home: &Path) -> Result<Vec<String>, String> {
+    let rows = hermes_daemon::dashboard_api_ext::list_toolsets_at(home, None)?;
+    let mut by_platform: std::collections::BTreeMap<&str, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for row in &rows {
+        let entry = by_platform.entry(row.platform.as_str()).or_default();
+        entry.1 += 1;
+        if row.enabled {
+            entry.0 += 1;
+        }
+    }
+    Ok(by_platform
+        .iter()
+        .map(|(platform, (enabled, total))| {
+            format!("{platform}: {enabled}/{total} toolsets enabled")
+        })
+        .collect())
+}
+
+fn run_tools_at_home(home: &Path, args: ToolsArgs) -> ExitCode {
+    let refused = |verb: &str, reason: &str| -> ExitCode {
+        eprintln!("{}", longtail_unavailable("tools", verb, reason));
+        ExitCode::FAILURE
+    };
+    if args.summary && args.command.is_some() {
+        eprintln!("error: --summary cannot be combined with a subcommand. Nothing was changed.");
+        return ExitCode::FAILURE;
+    }
+    if args.summary {
+        return match tools_summary_lines(home) {
+            Ok(lines) => {
+                for line in &lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Cannot summarize toolsets: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match args.command {
+        None => match tools_list_lines(home, "cli") {
+            Ok(lines) => {
+                for line in &lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(ToolsCommand::List(list)) => match tools_list_lines(home, &list.platform) {
+            Ok(lines) => {
+                for line in &lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(ToolsCommand::Enable(_)) => refused(
+            "enable",
+            "changing enabled toolsets is not wired into this CLI in this build (use the dashboard Tools page)",
+        ),
+        Some(ToolsCommand::Disable(_)) => refused(
+            "disable",
+            "changing enabled toolsets is not wired into this CLI in this build (use the dashboard Tools page)",
+        ),
+        Some(ToolsCommand::PostSetup(_)) => refused(
+            "post-setup",
+            "provider post-setup hooks are not wired into this CLI in this build (use the dashboard setup flow)",
+        ),
+    }
+}
+
+/// `hermes memory` at the selected profile.
+fn run_memory(profile: &str, args: MemoryArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_memory_at_home(&paths.profile_home, args)
+}
+
+/// Status over the built-in memory files (the same
+/// `<profile>/memories/MEMORY.md` + `USER.md` the TUI `/memory`
+/// verb reads) plus the `memory.*` config flags.
+fn memory_status_lines(home: &Path) -> Vec<String> {
+    let config = tui::read_profile_config(home).unwrap_or(serde_json::Value::Null);
+    let memory_flag = |key: &str| {
+        config
+            .get("memory")
+            .and_then(|m| m.get(key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
+    };
+    let external_provider = config
+        .get("memory")
+        .and_then(|m| m.get("provider"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let mut lines = vec![
+        format!(
+            "Built-in memory: {}",
+            if memory_flag("memory_enabled") || memory_flag("user_profile_enabled") {
+                "enabled"
+            } else {
+                "disabled in config"
+            }
+        ),
+        format!(
+            "memory_enabled: {}",
+            if memory_flag("memory_enabled") {
+                "true"
+            } else {
+                "false"
+            }
+        ),
+        format!(
+            "user_profile_enabled: {}",
+            if memory_flag("user_profile_enabled") {
+                "true"
+            } else {
+                "false"
+            }
+        ),
+    ];
+    match external_provider {
+        Some(provider) => lines.push(format!(
+            "External provider: {provider} (configured in config; provider plugins are not loaded by this build)"
+        )),
+        None => lines.push(
+            "External provider: none configured (built-in memory only)".to_owned(),
+        ),
+    }
+    for (label, file) in [
+        ("MEMORY.md", hermes_context::MEMORY_FILE_NAME),
+        ("USER.md", hermes_context::USER_FILE_NAME),
+    ] {
+        let path = home.join("memories").join(file);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let entries = hermes_context::parse_entries(&text).len();
+                lines.push(format!(
+                    "{label}: {} — {entries} entries, {} bytes",
+                    path.display(),
+                    text.len()
+                ));
+            }
+            Err(_) => lines.push(format!("{label}: {} (no file yet)", path.display())),
+        }
+    }
+    lines
+}
+
+fn run_memory_at_home(home: &Path, args: MemoryArgs) -> ExitCode {
+    let refused = |verb: &str, reason: &str| -> ExitCode {
+        eprintln!("{}", longtail_unavailable("memory", verb, reason));
+        ExitCode::FAILURE
+    };
+    match args.command {
+        None | Some(MemoryCommand::Status) => {
+            for line in memory_status_lines(home) {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Some(MemoryCommand::Setup(_)) => refused(
+            "setup",
+            "interactive memory-provider setup is not wired into this CLI in this build",
+        ),
+        Some(MemoryCommand::Off) => refused(
+            "off",
+            "disabling the external memory provider is not wired into this CLI in this build (no external provider is loaded by this build)",
+        ),
+        Some(MemoryCommand::Reset(_)) => refused(
+            "reset",
+            "erasing built-in memory is not wired into this CLI in this build (delete the files under `memories/` yourself to erase them)",
+        ),
+    }
+}
+
+/// `hermes mcp` at the selected profile.
+fn run_mcp(profile: &str, args: McpArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_mcp_at_home(&paths.profile_home, args)
+}
+
+fn mcp_list_lines(servers: &[serde_json::Value]) -> Vec<String> {
+    if servers.is_empty() {
+        return vec!["No MCP servers configured.".to_owned()];
+    }
+    servers
+        .iter()
+        .map(|server| {
+            let name = server["name"].as_str().unwrap_or("?");
+            let transport = server["transport"].as_str().unwrap_or("unknown");
+            let state = server["state"].as_str().unwrap_or("configured");
+            let detail = if let Some(url) = server["url"].as_str().filter(|u| !u.is_empty()) {
+                url.to_owned()
+            } else if let Some(command) = server["command"].as_str().filter(|c| !c.is_empty()) {
+                let args: Vec<&str> = server["args"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                if args.is_empty() {
+                    command.to_owned()
+                } else {
+                    format!("{command} {}", args.join(" "))
+                }
+            } else {
+                String::new()
+            };
+            if detail.is_empty() {
+                format!("{name} [{transport}] — {state}")
+            } else {
+                format!("{name} [{transport}] — {state} — {detail}")
+            }
+        })
+        .collect()
+}
+
+fn run_mcp_at_home(home: &Path, args: McpArgs) -> ExitCode {
+    let refused = |verb: &str, reason: &str| -> ExitCode {
+        eprintln!("{}", longtail_unavailable("mcp", verb, reason));
+        ExitCode::FAILURE
+    };
+    match args.command {
+        None | Some(McpCommand::List(_)) => {
+            let json = matches!(
+                args.command,
+                Some(McpCommand::List(McpListArgs { json: true }))
+            );
+            match hermes_daemon::dashboard_api_ext::list_mcp_servers_at(home) {
+                Ok(servers) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::Value::Array(servers))
+                                .unwrap_or_else(|_| "[]".to_owned())
+                        );
+                    } else {
+                        for line in mcp_list_lines(&servers) {
+                            println!("{line}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Cannot list MCP servers: {e}. Nothing was changed.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(McpCommand::Add(_)) => refused(
+            "add",
+            "adding MCP servers is not wired into this CLI in this build (edit `mcp_servers` in config.yaml, or use the dashboard)",
+        ),
+        Some(McpCommand::Remove(_)) => refused(
+            "remove",
+            "removing MCP servers is not wired into this CLI in this build (edit `mcp_servers` in config.yaml, or use the dashboard)",
+        ),
+        Some(McpCommand::Get(_)) => refused(
+            "get",
+            "per-server detail is not wired into this CLI beyond `hermes mcp list` in this build",
+        ),
+        Some(McpCommand::Test(_)) => refused(
+            "test",
+            "MCP servers are not spawned by this build, so a live probe is not available",
+        ),
+        Some(McpCommand::Configure(_)) => refused(
+            "configure",
+            "interactive MCP tool selection is not wired into this CLI in this build",
+        ),
+        Some(McpCommand::Login(_)) => refused(
+            "login",
+            "OAuth authentication for MCP servers is not wired into this CLI in this build",
+        ),
+        Some(McpCommand::Logout(_)) => refused(
+            "logout",
+            "clearing stored MCP OAuth tokens is not wired into this CLI in this build",
+        ),
+        Some(McpCommand::Enable(_)) => refused(
+            "enable",
+            "the daemon does not spawn MCP servers in this build, so enable/disable only flips config (use the dashboard MCP page)",
+        ),
+        Some(McpCommand::Disable(_)) => refused(
+            "disable",
+            "the daemon does not spawn MCP servers in this build, so enable/disable only flips config (use the dashboard MCP page)",
+        ),
+    }
+}
+
 /// Shared TUI launch for the `tui` subcommand and `--tui` chat
 /// selection. Session flags the TUI turn path cannot honor here
 /// (`--toolsets`/`--skills`/`--query`) refuse by name; model,
@@ -10213,6 +14421,13 @@ async fn main() -> ExitCode {
     // one honest line + exit 1, before clap or any home work.
     if let Some(head) = prescan_unknown_command(raw) {
         eprintln!("{}", unknown_command_notice(&head));
+        return ExitCode::FAILURE;
+    }
+
+    // 2c. Unknown sub-verb prescan (see `prescan_unknown_subverb`):
+    // one honest line + exit 1, before clap or any home work.
+    if let Some(phrase) = prescan_unknown_subverb(raw) {
+        eprintln!("{}", unknown_subverb_notice(&phrase));
         return ExitCode::FAILURE;
     }
 
@@ -10335,6 +14550,16 @@ async fn main() -> ExitCode {
                 Some(Command::Doctor(_)) => "doctor",
                 Some(Command::Model(_)) => "model",
                 Some(Command::Setup(_)) => "setup",
+                Some(Command::Config(_)) => "config",
+                Some(Command::Profile(_)) => "profile",
+                Some(Command::Sessions(_)) => "sessions",
+                Some(Command::Auth(_)) => "auth",
+                Some(Command::Backup(_)) => "backup",
+                Some(Command::Skills(_)) => "skills",
+                Some(Command::Curator(_)) => "curator",
+                Some(Command::Tools(_)) => "tools",
+                Some(Command::Memory(_)) => "memory",
+                Some(Command::Mcp(_)) => "mcp",
                 Some(Command::Update(_)) => "update",
                 Some(Command::RestartServices(_)) => "restart-services",
                 Some(Command::Unknown(_)) | None => "chat",
@@ -10572,13 +14797,23 @@ async fn main() -> ExitCode {
             }
         }
         Command::Tui => run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await,
-        Command::Acp(args) => run_acp(&args).await,
+        Command::Acp(args) => run_acp(&args, &profile).await,
         Command::Update(args) => run_update(&args, &profile),
         Command::RestartServices(args) => run_restart_services(&args),
         Command::Cron(args) => run_cron(&profile, args).await,
         Command::Import(args) => run_import(&profile, args),
         Command::Model(args) => run_model(&profile, args),
         Command::Setup(args) => run_setup(&profile, args),
+        Command::Config(args) => run_config(&profile, args),
+        Command::Profile(args) => run_profile(&profile, args),
+        Command::Sessions(args) => run_sessions(&profile, args),
+        Command::Auth(args) => run_auth(&profile, args),
+        Command::Backup(args) => run_backup(&profile, args),
+        Command::Skills(args) => run_skills(&profile, args),
+        Command::Curator(args) => run_curator(&profile, args),
+        Command::Tools(args) => run_tools(&profile, args),
+        Command::Memory(args) => run_memory(&profile, args),
+        Command::Mcp(args) => run_mcp(&profile, args),
         // Unreachable: the catch-all is resolved before this match
         // (refused or folded back into the legacy prompt). Stay
         // honest if that invariant ever breaks.
@@ -11160,21 +15395,150 @@ fn run_restart_services(args: &RestartServicesArgs) -> ExitCode {
     }
 }
 
-/// `hermes-agent acp` entry: gateway-projection mode needs the
-/// daemon-wired SessionPort/responder; until that wiring lands the
-/// honest default is refusal, with `--echo-responder` as the
-/// labelled smoke mode (never a fake model-backed agent).
-async fn run_acp(args: &AcpArgs) -> ExitCode {
-    if !args.echo_responder {
+/// Per-turn agent factory for the model-backed ACP server: wires
+/// the shared chat context (own-profile store, secrets snapshot,
+/// skills roots) into one real gated `Agent` per prompt, exactly
+/// like the chat path (`run_turn_with_result` + deny-prompt gate,
+/// no human at a prompt), with the session source stamped `acp`.
+/// Skill-body preloading (`preloaded_prefix`) is a chat-repl
+/// concern and is not applied to ACP prompts; the skill tools
+/// still ride the registry.
+struct AcpChatAgentFactory {
+    ctx: Arc<ChatContext>,
+}
+
+#[async_trait::async_trait]
+impl hermes_acp::AgentFactory for AcpChatAgentFactory {
+    async fn build_agent(
+        &self,
+        session_id: &str,
+        cancel: hermes_agent::CancellationToken,
+        observer: Arc<dyn hermes_agent::TurnObserver>,
+    ) -> Result<Agent, String> {
+        let ctx = &self.ctx;
+        if estop_is_engaged(&ctx.profile_home) {
+            return Err(estop_paused_notice(&ctx.profile_home));
+        }
+        let overrides = ChatOverrides {
+            provider: None,
+            toolsets: None,
+            skill_bodies: Vec::new(),
+        };
+        let concrete = cli_tool_registry_with_runner(
+            &ctx.skills_roots,
+            &ctx.profile_home,
+            ctx.store.clone(),
+            session_id,
+            cron_turn_runner_for(ctx, 0, &overrides, false),
+            delegate_turn_fn_for(ctx, 0, &overrides, false),
+            Some(&ctx.secrets),
+        )?;
+        let gated = child_turn_registry(ctx, concrete, false, Some(cancel.clone()));
+        let transport = chat_transport_for(ctx, None)?;
+        let tool_names: Vec<String> = gated.list().iter().map(|s| s.name.clone()).collect();
+        seed_system_once(ctx, &SessionId::new(session_id), &tool_names).await?;
+        let mut config = chat_agent_config(ctx);
+        config.source = "acp".to_owned();
+        Ok(Agent::new(transport, ctx.store.clone(), gated, config)
+            .with_cancel_token(cancel)
+            .with_observer(observer))
+    }
+
+    async fn load_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<hermes_contracts::MessageRecord>, String> {
+        self.ctx
+            .store
+            .load_messages(&SessionId::new(session_id))
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// `hermes-agent acp` entry: serves the ACP stdio JSON-RPC server
+/// over the real agent loop (upstream `acp_adapter/entry.py`
+/// parity: stdout is reserved for ACP frames, all diagnostics go
+/// to stderr). `--setup` runs setup instead (terminal auth);
+/// `--echo-responder` keeps the labelled smoke mode. When stdin
+/// is a terminal there is no ACP client attached — refuse with
+/// instructions instead of blocking forever on keyboard input.
+async fn run_acp(args: &AcpArgs, profile: &str) -> ExitCode {
+    if args.setup {
+        return run_setup(
+            profile,
+            SetupArgs {
+                section: None,
+                model: None,
+                provider: None,
+                terminal: None,
+                non_interactive: false,
+                reset: false,
+                reconfigure: false,
+                quick: false,
+                portal: false,
+            },
+        );
+    }
+    if std::io::stdin().is_terminal() {
         eprintln!(
-            "hermes-agent acp: gateway-projection mode requires the daemon-wired \
-             SessionPort/responder (integrator follow-up); refusing to fake \
-             an agent. Pass --echo-responder for a labelled smoke test."
+            "hermes-agent acp: stdin is a terminal, not an ACP client pipe; \
+             nothing to serve. ACP runs over stdio JSON-RPC: launch via your \
+             editor's ACP settings (it spawns `hermes-agent acp` with piped \
+             stdio), or pipe ACP frames on stdin. Nothing was changed."
         );
         return ExitCode::from(2);
     }
-    eprintln!("hermes-agent acp: ECHO RESPONDER smoke mode (not a model-backed agent)");
-    let server = hermes_acp::AcpServer::in_process(Arc::new(hermes_acp::EchoResponder::new()));
+    if args.echo_responder {
+        eprintln!("hermes-agent acp: ECHO RESPONDER smoke mode (not a model-backed agent)");
+        let server = hermes_acp::AcpServer::in_process(Arc::new(hermes_acp::EchoResponder::new()));
+        return serve_acp_stdio(server).await;
+    }
+    let resolver = HomeResolver::<ProcessEnv>::process();
+    let ctx = match build_chat_context(&resolver, profile) {
+        Ok(ctx) => Arc::new(ctx),
+        Err(e) => {
+            eprintln!("hermes-agent acp: cannot open profile {profile}: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Auth advertisement mirrors upstream: a provider method only
+    // when a transport actually builds with the configured
+    // credentials (the probe names no secret values in its errors).
+    let auth_provider = match chat_transport_for(&ctx, None) {
+        Ok(_) => Some(hermes_agent::turn_factory::effective_model_provider_at(
+            &ctx.profile_home,
+            &ctx.model,
+        )),
+        Err(error) => {
+            eprintln!(
+                "hermes-agent acp: no usable provider credentials ({error}); \
+                 advertising terminal setup auth only until configured"
+            );
+            None
+        }
+    };
+    eprintln!(
+        "hermes-agent acp: serving stdio ACP agent (profile {profile}, model {}); \
+         auth provider: {}",
+        ctx.model,
+        auth_provider
+            .as_deref()
+            .unwrap_or("none (terminal setup only)")
+    );
+    let factory = AcpChatAgentFactory { ctx };
+    let mut server = hermes_acp::AcpServer::in_process(Arc::new(hermes_acp::AgentResponder::new(
+        Arc::new(factory),
+    )));
+    if let Some(provider) = auth_provider {
+        server = server.with_auth_provider(provider);
+    }
+    serve_acp_stdio(server).await
+}
+
+/// Serve one ACP server on stdio, mapping transport failure to an
+/// honest stderr line + failure exit.
+async fn serve_acp_stdio(server: hermes_acp::AcpServer) -> ExitCode {
     match server.run_stdio().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -11501,8 +15865,13 @@ mod tests {
             Some("bogus")
         );
         assert_eq!(
-            prescan_unknown_command(&words(&["skills", "search", "x"])).as_deref(),
-            Some("skills")
+            prescan_unknown_command(&words(&["approvals", "list"])).as_deref(),
+            Some("approvals")
+        );
+        // Implemented long-tail heads defer to clap now.
+        assert_eq!(
+            prescan_unknown_command(&words(&["skills", "search", "x"])),
+            None
         );
         assert_eq!(
             prescan_unknown_command(&words(&["-p", "coder", "bogus"])).as_deref(),
@@ -11566,6 +15935,7 @@ mod tests {
             names(&["all"]),
             vec![
                 "patch",
+                "process_manage",
                 "read_file",
                 "search_files",
                 "terminal",
@@ -11581,6 +15951,7 @@ mod tests {
             "patch",
             "search_files",
             "terminal",
+            "process_manage",
         ] {
             assert!(
                 debugging.iter().any(|n| n == tool),
@@ -11594,11 +15965,11 @@ mod tests {
         );
         assert_eq!(
             names(&["terminal"]),
-            vec!["terminal"],
+            vec!["process_manage", "terminal"],
             "terminal toolset excludes file tools"
         );
         assert!(
-            names(&["file", "terminal"]).len() == 5,
+            names(&["file", "terminal"]).len() == 6,
             "union of plain toolsets"
         );
     }
@@ -12591,6 +16962,7 @@ mod tests {
             smart_judge_label: None,
             goal_judge: None,
             curator_judge: None,
+            curator_fork_runner: None,
             compression_enabled: true,
             compression_threshold: None,
             gate_registry: None,
@@ -15074,5 +19446,1406 @@ mod tests {
         drop(_ticker);
         // After the ticker releases, the same publish lands.
         publish_staged_import(home.path(), staging.path(), false).expect("publish after release");
+    }
+
+    #[test]
+    fn prescan_unknown_subverb_refuses_by_name() {
+        assert_eq!(
+            prescan_unknown_subverb(&argv(&["config", "frobnicate"])).as_deref(),
+            Some("config frobnicate")
+        );
+        assert_eq!(
+            prescan_unknown_subverb(&argv(&["sessions", "bogus"])).as_deref(),
+            Some("sessions bogus")
+        );
+        assert_eq!(
+            prescan_unknown_subverb(&argv(&["cron", "bogus"])).as_deref(),
+            Some("cron bogus")
+        );
+        assert_eq!(
+            prescan_unknown_subverb(&argv(&["gateway", "bogus"])).as_deref(),
+            Some("gateway bogus")
+        );
+        // Known verbs (incl. cron aliases) defer to clap.
+        for args in [
+            argv(&["config", "get", "model"]),
+            argv(&["config", "set", "terminal.backend", "docker"]),
+            argv(&["profile", "list"]),
+            argv(&["profile", "purge-identity", "old"]),
+            argv(&["sessions", "prune", "--dry-run"]),
+            argv(&["sessions", "refresh-prompts"]),
+            argv(&["cron", "add", "30m", "hi"]),
+            argv(&["cron", "rm", "abc"]),
+            argv(&["gateway", "service-status"]),
+            argv(&["-p", "coder", "config", "show"]),
+            argv(&["-pcoder", "sessions", "list"]),
+            argv(&["--profile=coder", "profile", "use", "coder"]),
+        ] {
+            assert_eq!(prescan_unknown_subverb(&args), None, "{args:?}");
+        }
+        // Bare heads, heads without sub-verbs, help, and legacy
+        // shapes defer untouched.
+        assert_eq!(prescan_unknown_subverb(&argv(&["config"])), None);
+        assert_eq!(prescan_unknown_subverb(&argv(&["chat", "hello"])), None);
+        assert_eq!(prescan_unknown_subverb(&argv(&["model", "gpt-x"])), None);
+        assert_eq!(prescan_unknown_subverb(&argv(&["config", "--help"])), None);
+        assert_eq!(prescan_unknown_subverb(&argv(&["--oneshot", "hi"])), None);
+        assert_eq!(prescan_unknown_subverb(&argv(&["hello", "world"])), None);
+    }
+
+    fn seed_config_home() -> (tempfile::TempDir, PathBuf) {
+        let home = tempfile::tempdir().expect("tempdir");
+        let config_path = home.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            "model:\n  default: gpt-test\ncustom_top: keep-me\nterminal:\n  backend: local\n",
+        )
+        .expect("seed config");
+        (home, config_path)
+    }
+
+    #[test]
+    fn config_set_get_unset_preserve_unknown_keys() {
+        let (home, config_path) = seed_config_home();
+        let root = home.path().to_path_buf();
+        config_write_sets(
+            &root,
+            &[(
+                vec!["terminal".to_owned(), "backend".to_owned()],
+                serde_json::json!("docker"),
+            )],
+            false,
+        )
+        .expect("set terminal.backend");
+        let text = std::fs::read_to_string(&config_path).expect("config after set");
+        assert!(
+            text.contains("custom_top: keep-me"),
+            "unknown key survives: {text}"
+        );
+        assert!(text.contains("docker"), "new value landed: {text}");
+        assert!(text.contains("gpt-test"), "sibling survives: {text}");
+        assert_eq!(
+            config_get_value(&root, "terminal.backend", false).expect("get backend"),
+            serde_json::json!("docker")
+        );
+        // Bare `model` redirects to model.default.
+        assert_eq!(
+            config_get_value(&root, "model", false).expect("get model"),
+            serde_json::json!("gpt-test")
+        );
+        let missing = config_get_value(&root, "terminal.nope", false).expect_err("missing key");
+        assert!(missing.contains("not set"), "{missing}");
+        config_remove_key(&root, &["custom_top".to_owned()]).expect("unset custom_top");
+        let text = std::fs::read_to_string(&config_path).expect("config after unset");
+        assert!(!text.contains("custom_top"), "key removed: {text}");
+        assert!(text.contains("docker"), "other keys survive unset: {text}");
+        let gone = config_remove_key(&root, &["custom_top".to_owned()]).expect_err("double unset");
+        assert!(gone.contains("not set"), "{gone}");
+    }
+
+    #[test]
+    fn config_scalar_coercion_and_key_validation() {
+        assert_eq!(config_coerce_cli_value("true"), serde_json::json!(true));
+        assert_eq!(config_coerce_cli_value("False"), serde_json::json!(false));
+        assert_eq!(config_coerce_cli_value("42"), serde_json::json!(42));
+        assert_eq!(config_coerce_cli_value("-7"), serde_json::json!(-7));
+        assert_eq!(config_coerce_cli_value("4.5"), serde_json::json!(4.5));
+        assert_eq!(
+            config_coerce_cli_value("docker"),
+            serde_json::json!("docker")
+        );
+        assert_eq!(
+            config_coerce_cli_value("007bond"),
+            serde_json::json!("007bond")
+        );
+        assert!(config_key_segments("").is_err());
+        assert!(config_key_segments(" model").is_err());
+        assert!(config_key_segments("agent..max").is_err());
+        assert!(config_key_segments("agent.").is_err());
+        assert_eq!(
+            config_key_segments("model").expect("bare model"),
+            vec!["model".to_owned(), "default".to_owned()]
+        );
+    }
+
+    #[test]
+    fn config_mapping_overwrite_refused_without_force() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let config_path = home.path().join("config.yaml");
+        std::fs::write(&config_path, "agent:\n  max_turns: 5\n").expect("seed");
+        let before = std::fs::read(&config_path).expect("before bytes");
+        let err = config_write_sets(
+            home.path(),
+            &[(vec!["agent".to_owned()], serde_json::json!("scalar"))],
+            false,
+        )
+        .expect_err("scalar over mapping must refuse");
+        assert!(err.contains("--force"), "{err}");
+        assert_eq!(
+            std::fs::read(&config_path).expect("after bytes"),
+            before,
+            "refusal changes nothing"
+        );
+        config_write_sets(
+            home.path(),
+            &[(vec!["agent".to_owned()], serde_json::json!("scalar"))],
+            true,
+        )
+        .expect("--force replaces the mapping");
+        let text = std::fs::read_to_string(&config_path).expect("after force");
+        assert!(text.contains("agent: scalar"), "{text}");
+        // A scalar intermediate blocks descent either way.
+        let blocked = config_write_sets(
+            home.path(),
+            &[(
+                vec!["agent".to_owned(), "max_turns".to_owned()],
+                serde_json::json!(9),
+            )],
+            true,
+        )
+        .expect_err("descent through scalar must refuse");
+        assert!(blocked.contains("not a mapping"), "{blocked}");
+    }
+
+    #[test]
+    fn config_secret_values_masked_unless_raw() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "model:\n  api_key: sk-secret-123\n",
+        )
+        .expect("seed config");
+        std::fs::write(
+            home.path().join(".env"),
+            "MY_TOKEN=tok-456\nPLAIN=visible\n",
+        )
+        .expect("seed env");
+        assert!(config_key_is_secret("model.api_key"));
+        assert!(config_key_is_secret("gateway.openai_api_key"));
+        assert!(!config_key_is_secret("terminal.backend"));
+        assert_eq!(
+            config_get_value(home.path(), "model.api_key", false).expect("masked get"),
+            serde_json::json!("***")
+        );
+        assert_eq!(
+            config_get_value(home.path(), "model.api_key", true).expect("raw get"),
+            serde_json::json!("sk-secret-123")
+        );
+        // Single-segment UPPER_SNAKE keys fall back to .env.
+        assert_eq!(
+            config_get_value(home.path(), "MY_TOKEN", false).expect("env masked"),
+            serde_json::json!("***"),
+            "env credentials mask too"
+        );
+        assert_eq!(
+            config_get_value(home.path(), "MY_TOKEN", true).expect("env raw"),
+            serde_json::json!("tok-456")
+        );
+        assert_eq!(
+            config_get_value(home.path(), "PLAIN", true).expect("env plain"),
+            serde_json::json!("visible")
+        );
+    }
+
+    #[test]
+    fn config_edit_bare_refuses_and_sets_apply_atomically() {
+        let (home, config_path) = seed_config_home();
+        let root = home.path().to_path_buf();
+        let before = std::fs::read(&config_path).expect("before");
+        let bare = run_config_edit(&root, &config_path, ConfigEditArgs { set: Vec::new() });
+        assert_eq!(bare, ExitCode::FAILURE, "bare edit refuses (no editor)");
+        assert_eq!(std::fs::read(&config_path).expect("after bare"), before);
+        let bad = run_config_edit(
+            &root,
+            &config_path,
+            ConfigEditArgs {
+                set: vec![
+                    "terminal.backend=docker".to_owned(),
+                    "no-equals-here".to_owned(),
+                ],
+            },
+        );
+        assert_eq!(bad, ExitCode::FAILURE, "malformed --set refuses");
+        assert_eq!(
+            std::fs::read(&config_path).expect("after bad"),
+            before,
+            "one bad entry changes nothing"
+        );
+        let good = run_config_edit(
+            &root,
+            &config_path,
+            ConfigEditArgs {
+                set: vec![
+                    "terminal.backend=docker".to_owned(),
+                    "agent.max_turns=9".to_owned(),
+                ],
+            },
+        );
+        assert_eq!(good, ExitCode::SUCCESS);
+        assert_eq!(
+            config_get_value(&root, "agent.max_turns", false).expect("edit landed"),
+            serde_json::json!(9)
+        );
+        let text = std::fs::read_to_string(&config_path).expect("after good");
+        assert!(
+            text.contains("custom_top: keep-me"),
+            "unknown key survives edit: {text}"
+        );
+    }
+
+    #[test]
+    fn profile_lifecycle_create_use_rename_delete() {
+        let root_dir = tempfile::tempdir().expect("tempdir");
+        let root = root_dir.path().to_path_buf();
+        assert_eq!(
+            profile_list_names(&root),
+            vec!["default".to_owned()],
+            "the TempDir root itself is the default profile"
+        );
+        let coder_home = profile_create_dir(&root, "coder").expect("create coder");
+        assert!(coder_home.is_dir());
+        assert_eq!(coder_home, root.join("profiles").join("coder"));
+        let dup = profile_create_dir(&root, "coder").expect_err("duplicate create");
+        assert!(dup.contains("already exists"), "{dup}");
+        let def = profile_create_dir(&root, "default").expect_err("create default");
+        assert!(def.contains("default"), "{def}");
+        assert!(profile_create_dir(&root, "Bad Name").is_err());
+        std::fs::create_dir_all(&root).expect("root exists like a live home");
+        assert_eq!(
+            profile_list_names(&root),
+            vec!["default".to_owned(), "coder".to_owned()]
+        );
+        let ghost_use = profile_use(&root, "ghost").expect_err("use missing");
+        assert!(ghost_use.contains("No such profile"), "{ghost_use}");
+        profile_use(&root, "coder").expect("use coder");
+        assert_eq!(profile_active_name(&root), "coder");
+        assert_eq!(
+            std::fs::read_to_string(root.join(ACTIVE_PROFILE_FILE)).expect("active file"),
+            "coder\n"
+        );
+        profile_rename_dir(&root, "coder", "builder").expect("rename");
+        assert!(root.join("profiles").join("builder").is_dir());
+        assert!(!root.join("profiles").join("coder").exists());
+        assert_eq!(
+            profile_active_name(&root),
+            "builder",
+            "rename retargets active"
+        );
+        let rename_default = profile_rename_dir(&root, "default", "x").expect_err("rename default");
+        assert!(rename_default.contains("display name"), "{rename_default}");
+        let lines = profile_show_lines(&root, "builder", "default").expect("show builder");
+        assert!(lines.iter().any(|l| l == "Profile: builder"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "Active: yes"), "{lines:?}");
+        assert!(profile_show_lines(&root, "ghost", "default").is_err());
+        profile_delete_dir(&root, "builder").expect("delete builder");
+        assert!(!root.join("profiles").join("builder").exists());
+        assert_eq!(
+            profile_active_name(&root),
+            "default",
+            "delete resets active"
+        );
+        assert!(!root.join(ACTIVE_PROFILE_FILE).exists());
+        let del_default = profile_delete_dir(&root, "default").expect_err("delete default");
+        assert!(del_default.contains("cannot be deleted"), "{del_default}");
+        assert!(root.is_dir(), "root untouched by refused default delete");
+        assert!(
+            profile_delete_dir(&root, "builder").is_err(),
+            "double delete refuses"
+        );
+    }
+
+    #[test]
+    fn profile_create_flag_and_delete_gate_refuse_by_name() {
+        let root_dir = tempfile::tempdir().expect("tempdir");
+        let root = root_dir.path().to_path_buf();
+        profile_create_dir(&root, "coder").expect("seed coder");
+        let create_args = ProfileCreateArgs {
+            name: "nope".to_owned(),
+            clone: true,
+            clone_all: false,
+            clone_from: None,
+            clone_channels: false,
+            sync_imports: false,
+            no_alias: false,
+            isolated_auth: false,
+            no_credentials: false,
+            no_skills: false,
+            description: None,
+        };
+        assert_eq!(profile_create_refused_flag(&create_args), Some("--clone"));
+        let code = run_profile_at_root(
+            &root,
+            "default",
+            ProfileArgs {
+                command: Some(ProfileCommand::Create(create_args)),
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            !root.join("profiles").join("nope").exists(),
+            "refused create changes nothing"
+        );
+        let code = run_profile_at_root(
+            &root,
+            "default",
+            ProfileArgs {
+                command: Some(ProfileCommand::Delete(ProfileDeleteArgs {
+                    name: "coder".to_owned(),
+                    yes: false,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE, "delete without --yes refuses");
+        assert!(
+            root.join("profiles").join("coder").is_dir(),
+            "coder still present"
+        );
+        let code = run_profile_at_root(
+            &root,
+            "default",
+            ProfileArgs {
+                command: Some(ProfileCommand::Delete(ProfileDeleteArgs {
+                    name: "coder".to_owned(),
+                    yes: true,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!root.join("profiles").join("coder").exists());
+    }
+
+    fn seed_session_store(db: &Path) {
+        use hermes_store::{MessageRepo, SessionRepo};
+        let holder = StoreHolder::open_own_db(db).expect("open seed db");
+        for (id, source) in [("alpha-session", "cli"), ("beta-session", "gateway")] {
+            SessionRepo::ensure_session(
+                &holder,
+                &EnsureSessionRequest {
+                    session_id: SessionId::new(id),
+                    source: source.to_owned(),
+                    parent_session_id: None,
+                    model: None,
+                    user_id: None,
+                    session_key: None,
+                },
+            )
+            .expect("ensure seed session");
+        }
+        MessageRepo::append_messages(
+            &holder,
+            &AppendMessagesRequest {
+                session_id: SessionId::new("alpha-session"),
+                messages: vec![
+                    MessageRecord {
+                        role: "user".to_owned(),
+                        content: Some("hello there".to_owned()),
+                        tool_name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        timestamp: 1.0,
+                        message_uid: None,
+                    },
+                    MessageRecord {
+                        role: "assistant".to_owned(),
+                        content: Some("hi back".to_owned()),
+                        tool_name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        timestamp: 2.0,
+                        message_uid: None,
+                    },
+                ],
+            },
+        )
+        .expect("append seed messages");
+    }
+
+    #[test]
+    fn sessions_resolve_list_show_export() {
+        assert_eq!(
+            session_resolve_id(&["alpha".to_owned(), "alpha-2".to_owned()], "alpha")
+                .expect("exact wins"),
+            "alpha"
+        );
+        let ambiguous = session_resolve_id(&["alpha-1".to_owned(), "alpha-2".to_owned()], "alpha")
+            .expect_err("ambiguous prefix");
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert!(session_resolve_id(&["x".to_owned()], "y").is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        let lines = sessions_list_lines(&db, None, 20).expect("list");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("alpha-session") && l.contains("2 messages")),
+            "{lines:?}"
+        );
+        let gateway_only = sessions_list_lines(&db, Some("gateway"), 20).expect("list gateway");
+        assert_eq!(gateway_only.len(), 1);
+        assert!(gateway_only[0].contains("beta-session"), "{gateway_only:?}");
+        assert_eq!(
+            sessions_list_lines(&db, None, 1).expect("list limit").len(),
+            1
+        );
+        let shown = sessions_show_lines(&db, "alp").expect("show by prefix");
+        assert!(
+            shown.iter().any(|l| l == "Session: alpha-session"),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|l| l == "user: hello there"), "{shown:?}");
+        assert!(shown.iter().any(|l| l == "assistant: hi back"), "{shown:?}");
+        assert!(sessions_show_lines(&db, "ghost").is_err());
+        let exported = sessions_export_jsonl_lines(&db, Some("alpha-session")).expect("export one");
+        assert_eq!(exported.len(), 2);
+        for line in &exported {
+            let value: serde_json::Value = serde_json::from_str(line).expect("export line is JSON");
+            assert_eq!(value["session_id"], serde_json::json!("alpha-session"));
+            assert!(value["content"].is_string(), "{value}");
+        }
+        assert_eq!(
+            sessions_export_jsonl_lines(&db, None)
+                .expect("export all")
+                .len(),
+            2,
+            "beta has no messages"
+        );
+        // A missing store never gets created by a list.
+        let missing = dir.path().join("missing.db");
+        let code = run_sessions_at_db(
+            &missing,
+            SessionsArgs {
+                command: Some(SessionsCommand::List(SessionsListArgs {
+                    source: None,
+                    limit: 20,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!missing.exists(), "list must not mint a database");
+    }
+
+    #[test]
+    fn sessions_export_refusals_name_the_surface() {
+        fn export_args() -> SessionsExportArgs {
+            SessionsExportArgs {
+                output: "out.jsonl".to_owned(),
+                format: "jsonl".to_owned(),
+                session_id: None,
+                upload: false,
+                public: false,
+                no_redact: false,
+                only: None,
+                lineage: None,
+                delete_after_verified: false,
+                force: false,
+                redact: false,
+            }
+        }
+        assert_eq!(sessions_export_refusal(&export_args()), None);
+        let mut md = export_args();
+        md.format = "md".to_owned();
+        let line = sessions_export_refusal(&md).expect("md refuses");
+        assert!(line.contains("--format md"), "{line}");
+        let mut upload = export_args();
+        upload.upload = true;
+        let line = sessions_export_refusal(&upload).expect("upload refuses");
+        assert!(line.contains("--upload"), "{line}");
+    }
+
+    fn longtail_write(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdirs");
+        std::fs::write(path, body).expect("write");
+    }
+
+    fn longtail_write_skill(root: &Path, name: &str, description: &str) {
+        longtail_write(
+            &root.join(name).join("SKILL.md"),
+            &format!("---\nname: {name}\ndescription: {description}\n---\n{name} body\n"),
+        );
+    }
+
+    /// Whole-tree byte snapshot (relative path -> bytes) for
+    /// nothing-changed assertions on refusals.
+    fn longtail_snapshot_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, base: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, base, out);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    out.insert(
+                        path.strip_prefix(base).expect("relative").to_path_buf(),
+                        bytes,
+                    );
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        if root.is_dir() {
+            walk(root, root, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn auth_list_status_remove_and_refusals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        longtail_write(
+            &home.join("auth.json"),
+            r#"{"providers":{"nous":{"access_token":"tok-secret-abcdef123456"},"openai-codex":{"tokens":{"access_token":"codex-secret-zzz999"}}},"active_provider":"nous"}"#,
+        );
+        let lines = auth_list_lines(home, None).expect("list");
+        assert_eq!(lines.len(), 7, "{lines:?}");
+        let nous = lines
+            .iter()
+            .find(|l| l.contains("nous"))
+            .expect("nous line");
+        assert!(nous.contains("logged in"), "{nous}");
+        assert!(!nous.contains("not logged in"), "{nous}");
+        for line in &lines {
+            assert!(!line.contains("tok-secret"), "token value leaked: {line}");
+            assert!(!line.contains("codex-secret"), "token value leaked: {line}");
+            assert!(!line.contains("abcdef123456"), "token tail leaked: {line}");
+        }
+        let status = auth_status_lines(home, "nous").expect("status");
+        assert!(
+            status.iter().any(|l| l.contains("Status: logged in")),
+            "{status:?}"
+        );
+        assert!(auth_status_lines(home, "bogus").is_err());
+        let filtered = auth_list_lines(home, Some("nous")).expect("filtered");
+        assert_eq!(filtered.len(), 1);
+        assert!(auth_list_lines(home, Some("bogus")).is_err());
+
+        // Refusals: exact task format, exit 1, tree untouched. The
+        // add refusal must not echo the --api-key value.
+        let before = longtail_snapshot_tree(home);
+        let code = run_auth_at_home(
+            home,
+            AuthArgs {
+                command: Some(AuthCommand::Add(Box::new(AuthAddArgs {
+                    provider: "nous".to_owned(),
+                    auth_type: None,
+                    label: None,
+                    priority: None,
+                    api_key: Some("tok-secret-abcdef123456".to_owned()),
+                    portal_url: None,
+                    inference_url: None,
+                    client_id: None,
+                    scope: None,
+                    no_browser: false,
+                    browser: false,
+                    force_consent: false,
+                    timeout: None,
+                    insecure: false,
+                    ca_bundle: None,
+                }))),
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            longtail_snapshot_tree(home),
+            before,
+            "add refusal changed the tree"
+        );
+        let code = run_auth_at_home(
+            home,
+            AuthArgs {
+                command: Some(AuthCommand::Remove(AuthRemoveArgs {
+                    provider: "nous".to_owned(),
+                    target: Some("0".to_owned()),
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE, "per-entry remove refuses");
+        assert_eq!(longtail_snapshot_tree(home), before);
+
+        // Real remove clears only the named provider.
+        let code = run_auth_at_home(
+            home,
+            AuthArgs {
+                command: Some(AuthCommand::Remove(AuthRemoveArgs {
+                    provider: "nous".to_owned(),
+                    target: None,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).expect("read"))
+                .expect("json");
+        assert!(after["providers"].get("nous").is_none(), "{after}");
+        assert!(after["providers"].get("openai-codex").is_some(), "{after}");
+        // Removing again: nothing stored -> failure, no leak.
+        let code = run_auth_at_home(
+            home,
+            AuthArgs {
+                command: Some(AuthCommand::Remove(AuthRemoveArgs {
+                    provider: "nous".to_owned(),
+                    target: None,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn backup_create_list_restore_roundtrip_and_gates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skills = home.join("skills");
+        longtail_write_skill(&skills, "alpha", "Alpha skill");
+
+        assert_eq!(
+            run_backup_at_home(
+                home,
+                BackupArgs {
+                    command: Some(BackupCommand::Create(BackupCreateArgs {
+                        label: Some("first".to_owned()),
+                        keep: None,
+                    })),
+                    output: None,
+                    quick: false,
+                    routines_paused: false,
+                }
+            ),
+            ExitCode::SUCCESS
+        );
+        let snapshots = hermes_skills::list_snapshots(&skills);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].reason, "first");
+        let lines = backup_list_lines(&skills);
+        assert!(lines.iter().any(|l| l.contains("first")), "{lines:?}");
+
+        // Mutate the live tree, then restore without --yes: gated.
+        longtail_write_skill(&skills, "alpha", "Changed after snapshot");
+        longtail_write_skill(&skills, "beta", "Beta skill");
+        let before = longtail_snapshot_tree(&skills);
+        let code = run_backup_at_home(
+            home,
+            BackupArgs {
+                command: Some(BackupCommand::Restore(BackupRestoreArgs {
+                    id: None,
+                    yes: false,
+                })),
+                output: None,
+                quick: false,
+                routines_paused: false,
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE, "restore without --yes refuses");
+        assert_eq!(longtail_snapshot_tree(&skills), before);
+
+        // Restore with --yes: alpha back to snapshot content, beta
+        // gone, safety snapshot taken.
+        let code = run_backup_at_home(
+            home,
+            BackupArgs {
+                command: Some(BackupCommand::Restore(BackupRestoreArgs {
+                    id: None,
+                    yes: true,
+                })),
+                output: None,
+                quick: false,
+                routines_paused: false,
+            },
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let alpha = std::fs::read_to_string(skills.join("alpha").join("SKILL.md")).expect("alpha");
+        assert!(alpha.contains("Alpha skill"), "{alpha}");
+        assert!(!skills.join("beta").exists(), "beta removed by restore");
+        assert!(
+            hermes_skills::list_snapshots(&skills).len() >= 2,
+            "safety snapshot exists"
+        );
+
+        // Unknown snapshot id: validate-before-touch, tree unchanged.
+        let before = longtail_snapshot_tree(&skills);
+        let code = run_backup_at_home(
+            home,
+            BackupArgs {
+                command: Some(BackupCommand::Restore(BackupRestoreArgs {
+                    id: Some("1970-01-01T00-00-00Z".to_owned()),
+                    yes: true,
+                })),
+                output: None,
+                quick: false,
+                routines_paused: false,
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            longtail_snapshot_tree(&skills),
+            before,
+            "bad id changed nothing"
+        );
+
+        // Upstream zip flags refuse by name, nothing created.
+        let code = run_backup_at_home(
+            home,
+            BackupArgs {
+                command: None,
+                output: Some("out.zip".to_owned()),
+                quick: false,
+                routines_paused: false,
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(longtail_snapshot_tree(&skills), before);
+    }
+
+    #[test]
+    fn skills_list_search_inspect_uninstall_and_refusals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skills = home.join("skills");
+        longtail_write_skill(&skills, "alpha", "Alpha spreadsheet helper");
+        longtail_write_skill(&skills, "beta", "Beta browser helper");
+        let roots = vec![skills.clone()];
+
+        let lines = skills_list_lines(&roots, "all").expect("list all");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("alpha") && l.contains("local")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("beta")), "{lines:?}");
+        let hub = skills_list_lines(&roots, "hub").expect("list hub");
+        assert!(hub.iter().any(|l| l.contains("not wired")), "{hub:?}");
+        let builtin = skills_list_lines(&roots, "builtin").expect("list builtin");
+        assert_eq!(builtin, vec!["No installed skills.".to_owned()]);
+
+        let hits = skills_search_entries(&roots, "spreadsheet", "all", 25).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "alpha");
+        let none =
+            skills_search_entries(&roots, "spreadsheet", "builtin", 25).expect("search builtin");
+        assert!(none.is_empty());
+
+        let inspected = skills_inspect_lines(&roots, "alpha").expect("inspect");
+        assert!(
+            inspected.iter().any(|l| l == "Name: alpha"),
+            "{inspected:?}"
+        );
+        assert!(
+            inspected.iter().any(|l| l.contains("Frontmatter keys:")),
+            "{inspected:?}"
+        );
+        assert!(skills_inspect_lines(&roots, "ghost").is_err());
+
+        // Install refusal: exact line + untouched tree.
+        let before = longtail_snapshot_tree(&skills);
+        let code = run_skills_at_home(
+            home,
+            &roots,
+            SkillsArgs {
+                command: Some(SkillsCommand::Install(SkillsInstallArgs {
+                    identifier: "owner/repo/skill".to_owned(),
+                    category: None,
+                    name: None,
+                    force: false,
+                    yes: true,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(longtail_snapshot_tree(&skills), before);
+        assert_eq!(
+            longtail_unavailable(
+                "skills",
+                "install",
+                "no skill registry client is wired in this build"
+            ),
+            "hermes skills install is not available in this build: no skill registry client is wired in this build. Nothing was changed."
+        );
+
+        // Uninstall gates on --yes, then really deletes via manage.
+        let code = run_skills_at_home(
+            home,
+            &roots,
+            SkillsArgs {
+                command: Some(SkillsCommand::Uninstall(SkillsUninstallArgs {
+                    name: "alpha".to_owned(),
+                    yes: false,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(skills.join("alpha").is_dir(), "gated uninstall kept alpha");
+        let code = run_skills_at_home(
+            home,
+            &roots,
+            SkillsArgs {
+                command: Some(SkillsCommand::Uninstall(SkillsUninstallArgs {
+                    name: "alpha".to_owned(),
+                    yes: true,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!skills.join("alpha").exists(), "alpha deleted");
+        assert!(skills.join("beta").is_dir(), "beta untouched");
+        // Unknown skill: manage refusal surfaces as failure.
+        let code = run_skills_at_home(
+            home,
+            &roots,
+            SkillsArgs {
+                command: Some(SkillsCommand::Uninstall(SkillsUninstallArgs {
+                    name: "ghost".to_owned(),
+                    yes: true,
+                })),
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn curator_status_pause_run_and_refusals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skills = home.join("skills");
+        longtail_write_skill(&skills, "stale-one", "Stale agent skill");
+        longtail_write(
+            &home.join("config.yaml"),
+            "curator:\n  stale_after_days: 1\n  archive_after_days: 2\n",
+        );
+        // One agent-curated record idle since 2020: stale + past
+        // the archive threshold, so a real run archives it.
+        longtail_write(
+            &skills.join(".usage.json"),
+            r#"{"stale-one":{"created_by":"agent","use_count":3,"created_at":"2020-01-01T00:00:00Z","last_used_at":"2020-01-02T00:00:00Z","state":"active"}}"#,
+        );
+        let roots = vec![skills.clone()];
+
+        let lines = curator_status_lines(home, &roots);
+        assert!(lines.iter().any(|l| l == "Curator: ENABLED"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("1 archived") || l.contains("stale")),
+            "{lines:?}"
+        );
+
+        // Pause persists; run while paused changes nothing.
+        assert_eq!(
+            run_curator_at_home(
+                home,
+                &roots,
+                CuratorArgs {
+                    command: Some(CuratorCommand::Pause)
+                }
+            ),
+            ExitCode::SUCCESS
+        );
+        let state: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(skills.join(".curator_state")).expect("state"),
+        )
+        .expect("state json");
+        assert_eq!(state["paused"], serde_json::json!(true));
+        assert_eq!(
+            run_curator_at_home(
+                home,
+                &roots,
+                CuratorArgs {
+                    command: Some(CuratorCommand::Run(CuratorRunArgs::default())),
+                }
+            ),
+            ExitCode::FAILURE,
+            "run while paused refuses"
+        );
+        assert!(
+            skills.join("stale-one").is_dir(),
+            "paused run archived nothing"
+        );
+
+        // --consolidate / --background refuse by name, untouched.
+        let before = longtail_snapshot_tree(&skills);
+        for run in [
+            CuratorRunArgs {
+                consolidate: true,
+                ..Default::default()
+            },
+            CuratorRunArgs {
+                background: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                run_curator_at_home(
+                    home,
+                    &roots,
+                    CuratorArgs {
+                        command: Some(CuratorCommand::Run(run))
+                    }
+                ),
+                ExitCode::FAILURE
+            );
+        }
+        assert_eq!(longtail_snapshot_tree(&skills), before);
+
+        // Resume, then dry-run: preview only, ledger bytes unchanged.
+        assert_eq!(
+            run_curator_at_home(
+                home,
+                &roots,
+                CuratorArgs {
+                    command: Some(CuratorCommand::Resume)
+                }
+            ),
+            ExitCode::SUCCESS
+        );
+        let ledger_before = std::fs::read(skills.join(".usage.json")).expect("ledger");
+        assert_eq!(
+            run_curator_at_home(
+                home,
+                &roots,
+                CuratorArgs {
+                    command: Some(CuratorCommand::Run(CuratorRunArgs {
+                        dry_run: true,
+                        ..Default::default()
+                    })),
+                }
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            std::fs::read(skills.join(".usage.json")).expect("ledger after"),
+            ledger_before,
+            "dry run changed the ledger"
+        );
+        assert!(
+            skills.join("stale-one").is_dir(),
+            "dry run archived nothing"
+        );
+
+        // Real run: snapshot first, archives the stale skill, bumps state.
+        assert_eq!(
+            run_curator_at_home(
+                home,
+                &roots,
+                CuratorArgs {
+                    command: Some(CuratorCommand::Run(CuratorRunArgs::default())),
+                }
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(!skills.join("stale-one").exists(), "stale skill archived");
+        assert!(
+            skills
+                .join(".archive")
+                .join("stale-one")
+                .join("SKILL.md")
+                .is_file(),
+            "archived copy present"
+        );
+        assert!(
+            !hermes_skills::list_snapshots(&skills).is_empty(),
+            "pre-run snapshot taken"
+        );
+        let state: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(skills.join(".curator_state")).expect("state"),
+        )
+        .expect("state json");
+        assert_eq!(state["run_count"], serde_json::json!(1));
+        assert_eq!(state["paused"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn tools_list_summary_and_toggle_refusals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        longtail_write(
+            &home.join("config.yaml"),
+            "platform_toolsets:\n  cli: [\"file\"]\n",
+        );
+        let lines = tools_list_lines(home, "cli").expect("list cli");
+        let file = lines
+            .iter()
+            .find(|l| l.starts_with("file "))
+            .expect("file row");
+        assert!(file.contains("enabled"), "{file}");
+        assert!(file.contains("read_file"), "{file}");
+        let terminal = lines
+            .iter()
+            .find(|l| l.starts_with("terminal "))
+            .expect("terminal row");
+        assert!(terminal.contains("disabled"), "{terminal}");
+        assert!(tools_list_lines(home, "bogus-platform").is_err());
+        let summary = tools_summary_lines(home).expect("summary");
+        // Configured set is just `file`; `stt` reads its own
+        // `stt.enabled` section (default on), so cli shows 2 enabled.
+        assert!(
+            summary.iter().any(|l| l.starts_with("cli: 2/")),
+            "{summary:?}"
+        );
+
+        // Enable/disable refuse by name; config bytes untouched.
+        let before = longtail_snapshot_tree(home);
+        for command in [
+            ToolsCommand::Enable(ToolsToggleArgs {
+                names: vec!["terminal".to_owned()],
+                platform: "cli".to_owned(),
+            }),
+            ToolsCommand::Disable(ToolsToggleArgs {
+                names: vec!["file".to_owned()],
+                platform: "cli".to_owned(),
+            }),
+        ] {
+            let code = run_tools_at_home(
+                home,
+                ToolsArgs {
+                    summary: false,
+                    command: Some(command),
+                },
+            );
+            assert_eq!(code, ExitCode::FAILURE);
+        }
+        assert_eq!(longtail_snapshot_tree(home), before);
+    }
+
+    #[test]
+    fn memory_status_and_refusals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        longtail_write(
+            &home.join("memories").join("MEMORY.md"),
+            "first fact\n§\nsecond fact\n",
+        );
+        longtail_write(
+            &home.join("config.yaml"),
+            "memory:\n  memory_enabled: true\n",
+        );
+        let lines = memory_status_lines(home);
+        assert!(
+            lines.iter().any(|l| l == "Built-in memory: enabled"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("MEMORY.md") && l.contains("2 entries")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("USER.md") && l.contains("no file yet")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("External provider: none configured")),
+            "{lines:?}"
+        );
+
+        let before = longtail_snapshot_tree(home);
+        for command in [
+            MemoryCommand::Setup(MemorySetupArgs {
+                provider: Some("honcho".to_owned()),
+            }),
+            MemoryCommand::Off,
+            MemoryCommand::Reset(MemoryResetArgs {
+                yes: true,
+                target: "all".to_owned(),
+            }),
+        ] {
+            let code = run_memory_at_home(
+                home,
+                MemoryArgs {
+                    command: Some(command),
+                },
+            );
+            assert_eq!(code, ExitCode::FAILURE);
+        }
+        assert_eq!(
+            longtail_snapshot_tree(home),
+            before,
+            "refusals changed memory files"
+        );
+    }
+
+    #[test]
+    fn mcp_list_redacts_env_and_refusals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        longtail_write(
+            &home.join("config.yaml"),
+            "mcp_servers:\n  srv:\n    command: npx\n    args: [\"-y\", \"pkg\"]\n    env:\n      API_KEY: supersecretvalue\n",
+        );
+        let servers = hermes_daemon::dashboard_api_ext::list_mcp_servers_at(home).expect("list");
+        let lines = mcp_list_lines(&servers);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("srv") && l.contains("stdio") && l.contains("configured")),
+            "{lines:?}"
+        );
+        let rendered = serde_json::to_string(&servers).expect("render");
+        assert!(
+            !rendered.contains("supersecretvalue"),
+            "env leaked: {rendered}"
+        );
+        assert!(
+            mcp_list_lines(&[])
+                .iter()
+                .any(|l| l.contains("No MCP servers")),
+            "empty note"
+        );
+
+        let before = longtail_snapshot_tree(home);
+        for command in [
+            McpCommand::Test(RefusedVerbArgs::default()),
+            McpCommand::Enable(RefusedVerbArgs::default()),
+            McpCommand::Add(RefusedVerbArgs::default()),
+        ] {
+            let code = run_mcp_at_home(
+                home,
+                McpArgs {
+                    command: Some(command),
+                },
+            );
+            assert_eq!(code, ExitCode::FAILURE);
+        }
+        assert_eq!(
+            longtail_snapshot_tree(home),
+            before,
+            "refusals changed config"
+        );
+        assert_eq!(
+            longtail_unavailable(
+                "mcp",
+                "test",
+                "MCP servers are not spawned by this build, so a live probe is not available"
+            ),
+            "hermes mcp test is not available in this build: MCP servers are not spawned by this build, so a live probe is not available. Nothing was changed."
+        );
+    }
+
+    #[test]
+    fn longtail_prescan_and_registry_names() {
+        // New heads are known commands now, so the unknown-command
+        // prescan no longer refuses them; unknown sub-verbs still
+        // refuse by name via the subverb prescan.
+        for head in [
+            "auth", "backup", "skills", "curator", "tools", "memory", "mcp",
+        ] {
+            assert!(
+                KNOWN_TOP_LEVEL_COMMANDS.contains(&head),
+                "{head} registered as known"
+            );
+            assert!(
+                !UNIMPLEMENTED_TOP_LEVEL_COMMANDS.contains(&head),
+                "{head} no longer unimplemented"
+            );
+            assert_eq!(
+                prescan_unknown_command(&argv(&[head])),
+                None,
+                "{head} bare passes the prescan"
+            );
+        }
+        for phrase in [
+            "auth bogus",
+            "backup bogus",
+            "skills bogus",
+            "curator bogus",
+            "tools bogus",
+            "memory bogus",
+            "mcp bogus",
+        ] {
+            let words: Vec<&str> = phrase.split(' ').collect();
+            assert_eq!(
+                prescan_unknown_subverb(&argv(&words)).as_deref(),
+                Some(phrase),
+                "{phrase} refuses by name"
+            );
+        }
+        // Every defined verb passes the subverb prescan.
+        for (head, verb) in [
+            ("auth", "list"),
+            ("auth", "add"),
+            ("backup", "create"),
+            ("backup", "restore"),
+            ("skills", "uninstall"),
+            ("skills", "remove"),
+            ("curator", "run"),
+            ("tools", "list"),
+            ("memory", "status"),
+            ("mcp", "list"),
+            ("mcp", "ls"),
+        ] {
+            assert_eq!(
+                prescan_unknown_subverb(&argv(&[head, verb])),
+                None,
+                "{head} {verb} is a known sub-verb"
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_delete_gates_and_retires_id() {
+        use hermes_store::SessionRepo;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        let unconfirmed =
+            sessions_delete_one(&db, "alpha-session", false).expect_err("unconfirmed delete");
+        assert!(unconfirmed.contains("--yes"), "{unconfirmed}");
+        assert!(
+            sessions_list_lines(&db, None, 20)
+                .expect("list after refusal")
+                .iter()
+                .any(|l| l.contains("alpha-session")),
+            "refusal changes nothing"
+        );
+        let deleted = sessions_delete_one(&db, "alp", true).expect("confirmed delete");
+        assert_eq!(deleted, "alpha-session");
+        let remaining = sessions_list_lines(&db, None, 20).expect("list after delete");
+        assert!(
+            !remaining.iter().any(|l| l.contains("alpha-session")),
+            "{remaining:?}"
+        );
+        assert!(
+            remaining.iter().any(|l| l.contains("beta-session")),
+            "{remaining:?}"
+        );
+        let holder = StoreHolder::open_own_db(&db).expect("reopen after delete");
+        let recreate = SessionRepo::ensure_session(
+            &holder,
+            &EnsureSessionRequest {
+                session_id: SessionId::new("alpha-session"),
+                source: "cli".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            },
+        );
+        assert!(
+            recreate.is_err(),
+            "retired id cannot be recreated: {recreate:?}"
+        );
+    }
+
+    #[test]
+    fn sessions_delete_refuses_python_live_shape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Seed a normal owned store, checkpoint it, then copy
+        // the file under a Python-live-shaped path (the store
+        // doors refuse to open that shape directly).
+        let seed_db = dir.path().join("state.db");
+        seed_session_store(&seed_db);
+        {
+            let holder = StoreHolder::open_own_db(&seed_db).expect("checkpoint seed");
+            holder
+                .with_connection(|conn| {
+                    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                    Ok(())
+                })
+                .expect("checkpoint");
+        }
+        let db = dir.path().join(".hermes").join("state.db");
+        std::fs::create_dir_all(db.parent().expect("parent")).expect("live-shaped dir");
+        std::fs::copy(&seed_db, &db).expect("copy seed to live shape");
+        let before = std::fs::read(&db).expect("live-shaped bytes before");
+        let err = sessions_delete_one(&db, "alpha-session", true)
+            .expect_err("live-shaped DB delete must refuse");
+        assert!(err.contains("Python live"), "{err}");
+        let prune_err = sessions_apply_delete(&db, &["alpha-session".to_owned()])
+            .expect_err("live-shaped prune apply must refuse");
+        assert!(prune_err.contains("Python live"), "{prune_err}");
+        assert_eq!(
+            std::fs::read(&db).expect("live-shaped bytes after"),
+            before,
+            "live-shaped store untouched byte for byte"
+        );
+    }
+
+    #[test]
+    fn sessions_prune_age_parse_and_matches() {
+        assert_eq!(
+            parse_prune_age_secs("90").expect("bare days"),
+            90.0 * SECONDS_PER_DAY
+        );
+        assert_eq!(
+            parse_prune_age_secs("2d").expect("days"),
+            2.0 * SECONDS_PER_DAY
+        );
+        assert_eq!(
+            parse_prune_age_secs("5h").expect("hours"),
+            5.0 * SECONDS_PER_HOUR
+        );
+        assert_eq!(parse_prune_age_secs("1w").expect("weeks"), SECONDS_PER_WEEK);
+        assert!(parse_prune_age_secs("2026-01-01").is_err(), "ISO refuses");
+        assert!(parse_prune_age_secs("").is_err());
+        assert!(parse_prune_age_secs("-3").is_err());
+        assert!(parse_prune_age_secs("abc").is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        {
+            use hermes_store::SessionRepo;
+            let holder = StoreHolder::open_own_db(&db).expect("open prune seed");
+            for id in ["old-se", "new-se", "pinned-old", "arch-old"] {
+                SessionRepo::ensure_session(
+                    &holder,
+                    &EnsureSessionRequest {
+                        session_id: SessionId::new(id),
+                        source: "cli".to_owned(),
+                        parent_session_id: None,
+                        model: None,
+                        user_id: None,
+                        session_key: None,
+                    },
+                )
+                .expect("ensure prune seed");
+            }
+            holder
+                .with_connection(|conn| {
+                    conn.execute_batch(
+                        "UPDATE sessions SET ended_at = 100000.0 WHERE id = 'old-se'; \
+                         UPDATE sessions SET ended_at = 999999999.0 WHERE id = 'new-se'; \
+                         UPDATE sessions SET ended_at = 100000.0, pinned = 1 WHERE id = 'pinned-old'; \
+                         UPDATE sessions SET ended_at = 100000.0, archived = 1 WHERE id = 'arch-old';",
+                    )?;
+                    Ok(())
+                })
+                .expect("stamp prune rows");
+        }
+        assert_eq!(
+            sessions_prune_matches(&db, 500_000.0, false, false).expect("matches"),
+            vec!["old-se".to_owned()],
+            "only ended, unpinned, unarchived, older than cutoff"
+        );
+        assert_eq!(
+            sessions_prune_matches(&db, 500_000.0, true, true).expect("matches all"),
+            vec![
+                "arch-old".to_owned(),
+                "old-se".to_owned(),
+                "pinned-old".to_owned()
+            ]
+        );
+        sessions_apply_delete(&db, &["old-se".to_owned()]).expect("apply prune");
+        assert_eq!(
+            sessions_prune_matches(&db, 500_000.0, false, false).expect("matches after"),
+            Vec::<String>::new()
+        );
+        let remaining = sessions_list_lines(&db, None, 50).expect("list after prune");
+        assert!(
+            remaining.iter().any(|l| l.contains("pinned-old")),
+            "{remaining:?}"
+        );
+        assert!(
+            !remaining.iter().any(|l| l.contains("old-se")),
+            "{remaining:?}"
+        );
     }
 }

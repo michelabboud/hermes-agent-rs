@@ -331,7 +331,7 @@ pub async fn serve_daemon_with(
             .run(shutdown_tx.subscribe()),
         );
         eprintln!(
-            "hermes-agent gateway: kanban dispatcher active: ticks every {}s per profile board (per-profile cap from kanban.max_in_progress_per_profile, default {})",
+            "hermes-agent gateway: kanban dispatcher active: ticks every {}s per profile board (per-profile cap from kanban.max_in_progress_per_profile, default {}; host-wide kanban.max_in_progress enforced across profiles when set, otherwise only the per-profile caps bound dispatch)",
             crate::kanban_driver::KANBAN_DISPATCH_INTERVAL_SECS,
             crate::kanban_driver::DEFAULT_KANBAN_PER_PROFILE_CAP
         );

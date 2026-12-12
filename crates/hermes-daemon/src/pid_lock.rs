@@ -764,7 +764,23 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         let pid = child.id();
-        let identity = ProcIdentity::capture(pid).expect("live sleeper identity");
+        // A just-spawned child sits between fork and exec briefly:
+        // its cmdline/exe can read empty or still-parent momentarily
+        // (widens under load). Poll until the exec'd sleeper's
+        // identity is observable instead of capturing blind.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let identity = loop {
+            if let Some(identity) = ProcIdentity::capture(pid)
+                && identity.argv1 == "30"
+            {
+                break identity;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sleeper identity never appeared"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert_eq!(identity.pid, pid);
         assert_eq!(identity.argv1, "30");
         assert!(identity.start_time.is_some());

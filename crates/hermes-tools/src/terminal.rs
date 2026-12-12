@@ -1,18 +1,21 @@
-//! `terminal` tool (foreground only): run a shell command under
-//! `$SHELL -c` via `tokio::process`, ported from Python
-//! `tools/terminal_tool.py` `_handle_terminal` validations and
-//! `finalize_foreground_result`'s payload shape
-//! (`{output, exit_code}` plus `error` on failure-to-run).
+//! `terminal` tool: run a shell command under `$SHELL -c` via
+//! `tokio::process`, ported from Python `tools/terminal_tool.py`
+//! `_handle_terminal` validations and `finalize_foreground_result`'s
+//! payload shape (`{output, exit_code}` plus `error` on
+//! failure-to-run).
 //!
-//! Wave 2 scope, stated plainly: **foreground shell execution only**.
-//! There is no PTY, no background/process tracking, no notify or
-//! heartbeat delivery, and no over-cap promotion to a background job
-//! (Python promotes `timeout > 600` foreground calls to tracked
-//! background processes; here they refuse with a teaching error).
-//! Those belong to the process/cron wave. Also absent: the approval
-//! gate (Wave 2 security crate) and secret redaction of output
-//! (same), ANSI handling beyond stripping (below), and sandbox /
-//! remote backends — commands run on this host.
+//! Foreground calls run to completion under a timeout (max 600s;
+//! over-cap calls refuse with a teaching error rather than being
+//! promoted). `background=true` instead starts a tracked process
+//! in the shared [`crate::process_registry::ProcessRegistry`] and
+//! returns its `session_id` immediately; the sibling
+//! `process_manage` tool (registered together with `terminal`)
+//! polls, logs, waits on, writes to, and kills those processes.
+//! Still honestly absent: PTY sessions, `notify`/`watch_patterns`
+//! completion notifications (refused before anything starts),
+//! crash-recovery checkpoints, and sandbox/remote backends —
+//! commands run on this host. The approval gate lives in the CLI
+//! layer (`hermes-cli`); this crate runs what it is handed.
 //!
 //! Workdir confinement is a starting-cwd rule, not a sandbox: an
 //! explicit `workdir` must canonicalize inside the registry base
@@ -29,10 +32,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hermes_contracts::ToolSpec;
 use serde_json::{Value, json};
+
+use crate::process_registry::ProcessRegistry;
 
 use crate::file_read::{arg_int, expand_tilde, resolve_path};
 use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
@@ -46,17 +52,19 @@ pub const DEFAULT_TIMEOUT_SECS: i64 = 180;
 /// there, compiled here).
 pub const FOREGROUND_MAX_TIMEOUT_SECS: i64 = 600;
 
-/// Hand-written JSON schema for the foreground `terminal` subset.
+/// Hand-written JSON schema for the `terminal` subset
+/// (foreground plus `background=true` tracked processes).
 pub fn terminal_spec() -> ToolSpec {
     ToolSpec {
         name: TERMINAL_NAME.to_string(),
-        description: "Run a shell command in the foreground and return its combined output and exit code. Runs under $SHELL -c with a timeout (default 180s, max 600s); finishing early returns at once. The working directory is confined to the workspace base directory. Background execution and PTY sessions are not supported by this build.".to_string(),
+        description: "Run a shell command and return its combined output and exit code. Foreground (default): runs under $SHELL -c with a timeout (default 180s, max 600s); finishing early returns at once. background=true: starts the command as a tracked background process and returns immediately with a session_id and pid; manage it with the process_manage tool (poll/log/wait/kill/write). The working directory is confined to the workspace base directory. PTY sessions and completion notifications (notify*) are not supported by this build and refuse before anything starts.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout": {"type": "integer", "description": "Max seconds (default 180, foreground max 600). Finishing early returns at once, so set it generously.", "minimum": 1},
-                "workdir": {"type": "string", "description": "Working directory for this command only. Must be inside the workspace base directory."}
+                "timeout": {"type": "integer", "description": "Max seconds for foreground runs (default 180, foreground max 600). Finishing early returns at once, so set it generously. Ignored for background=true (use process_manage wait timeout).", "minimum": 1},
+                "workdir": {"type": "string", "description": "Working directory for this command only. Must be inside the workspace base directory."},
+                "background": {"type": "boolean", "description": "Run as a tracked background process; returns {session_id, pid, status: running} at once. Manage via process_manage."}
             },
             "required": ["command"]
         }),
@@ -64,20 +72,39 @@ pub fn terminal_spec() -> ToolSpec {
 }
 
 impl HermesToolRegistry {
-    /// Register the `terminal` tool bound to this registry's base dir.
+    /// Register `terminal` together with `process_manage`, sharing
+    /// one [`ProcessRegistry`] so background session ids issued by
+    /// `terminal` resolve in `process_manage`. Bound to this
+    /// registry's base dir.
     pub fn register_terminal(&self) -> hermes_contracts::ContractsResult<()> {
+        let processes = Arc::new(ProcessRegistry::new());
         self.register_with_handler(
             terminal_spec(),
-            terminal_handler(self.base_dir().to_path_buf()),
+            terminal_handler_with_processes(self.base_dir().to_path_buf(), processes.clone()),
+        )?;
+        self.register_with_handler(
+            crate::process_registry::process_manage_spec(),
+            crate::process_registry::process_manage_handler(processes),
         )
     }
 }
 
-/// Build the `terminal` handler confining workdirs under `base_dir`.
+/// Build the `terminal` handler confining workdirs under
+/// `base_dir`, with its own fresh process registry.
 pub fn terminal_handler(base_dir: PathBuf) -> ToolHandler {
+    terminal_handler_with_processes(base_dir, Arc::new(ProcessRegistry::new()))
+}
+
+/// Build the `terminal` handler over a caller-shared process
+/// registry (the same instance `process_manage` is bound to).
+pub fn terminal_handler_with_processes(
+    base_dir: PathBuf,
+    processes: Arc<ProcessRegistry>,
+) -> ToolHandler {
     handler_fn(move |args: Value| {
         let base_dir = base_dir.clone();
-        async move { Ok(terminal_payload(&base_dir, &args).await) }
+        let processes = processes.clone();
+        async move { Ok(terminal_payload(&base_dir, &processes, &args).await) }
     })
 }
 
@@ -181,7 +208,7 @@ fn resolve_workdir(base_dir: &Path, args: &Value) -> Result<PathBuf, Value> {
     Ok(canonical)
 }
 
-fn exit_code_of(status: &std::process::ExitStatus) -> i64 {
+pub(crate) fn exit_code_of(status: &std::process::ExitStatus) -> i64 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -195,10 +222,12 @@ fn exit_code_of(status: &std::process::ExitStatus) -> i64 {
     status.code().map(i64::from).unwrap_or(-1)
 }
 
-/// Run `args` (`command`, optional `timeout`/`workdir`) in the
-/// foreground under `base_dir` confinement; returns the Python
-/// foreground result payload.
-async fn terminal_payload(base_dir: &Path, args: &Value) -> Value {
+/// Run `args` (`command`, optional `timeout`/`workdir`/
+/// `background`) under `base_dir` confinement; returns the Python
+/// foreground result payload, or the background-start payload
+/// (`{session_id, pid, status, background}`) for
+/// `background=true`.
+async fn terminal_payload(base_dir: &Path, processes: &ProcessRegistry, args: &Value) -> Value {
     if args.get("command").is_none() && args.get("code").is_some() {
         return fg_error(
             "terminal received a 'code' parameter, but it requires a shell command in 'command'. Use execute_code(code=...) for Python; for shell, retry as terminal(command=...).".to_string(),
@@ -215,16 +244,9 @@ async fn terminal_payload(base_dir: &Path, args: &Value) -> Value {
             126,
         );
     };
-    if truthy(args.get("background")) {
-        return fg_error(
-            "background execution is not supported by this build (foreground only). Run the command in the foreground with a timeout, or split long-running work into bounded steps."
-                .to_string(),
-            126,
-        );
-    }
     if truthy(args.get("pty")) {
         return fg_error(
-            "pty requires a tracked background process, which this build does not support (foreground shell only). Retry as terminal(command=..., timeout=...) without pty."
+            "pty requires a pseudo-terminal session, which this build does not support (piped shell only, foreground or background). Retry without pty: terminal(command=..., background=true) for a tracked process manage-able via process_manage."
                 .to_string(),
             126,
         );
@@ -234,10 +256,28 @@ async fn terminal_payload(base_dir: &Path, args: &Value) -> Value {
         || truthy(args.get("notify_on_complete"))
     {
         return fg_error(
-            "notify only applies to background commands, and this build is foreground-only: drop notify (foreground results return directly)."
+            "completion notifications are not supported by this build, so nothing was started. Retry without notify and poll with process_manage, or run in the foreground."
                 .to_string(),
             126,
         );
+    }
+    if truthy(args.get("background")) {
+        let cwd = match resolve_workdir(base_dir, args) {
+            Ok(cwd) => cwd,
+            Err(payload) => return payload,
+        };
+        let (program, flag) = shell_program();
+        return match processes.start(command, &cwd, &program, flag).await {
+            Ok(session) => json!({
+                "session_id": session.id,
+                "pid": session.pid,
+                "status": "running",
+                "background": true,
+                "command": session.command,
+                "cwd": session.cwd.display().to_string(),
+            }),
+            Err(error) => fg_error(error, 126),
+        };
     }
     let default_timeout = env_default_timeout();
     let effective_timeout = match args.get("timeout") {
@@ -253,7 +293,7 @@ async fn terminal_payload(base_dir: &Path, args: &Value) -> Value {
     if effective_timeout > FOREGROUND_MAX_TIMEOUT_SECS {
         return fg_error(
             format!(
-                "Requested foreground timeout {effective_timeout}s exceeds the {FOREGROUND_MAX_TIMEOUT_SECS}s cap. This build runs foreground only (no background promotion); split the command or run it in smaller steps."
+                "Requested foreground timeout {effective_timeout}s exceeds the {FOREGROUND_MAX_TIMEOUT_SECS}s cap; foreground calls are not promoted automatically. Split the command into smaller steps, or start it with background=true and wait with process_manage."
             ),
             126,
         );

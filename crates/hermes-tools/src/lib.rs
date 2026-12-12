@@ -20,7 +20,11 @@
 //!   find-and-replace returning a unified diff), and `search_files`
 //!   (ignore-aware walk + regex, Python pagination/output modes).
 //! - `terminal` (`terminal` module): foreground shell execution
-//!   only — no PTY, no background tracking (later wave).
+//!   plus `background=true` tracked processes (`process_registry`
+//!   module, shared with the `process_manage` tool). No PTY.
+//! - `clarify` (`clarify` module): structured user questions via
+//!   an injected prompt surface; headless registration answers
+//!   an honest `undelivered` error and never blocks.
 //! - Tool-search catalog (`catalog`): BM25 search/describe/listing
 //!   helpers over registered definitions; the bridge wire tools are
 //!   not registered yet.
@@ -45,22 +49,33 @@
 pub const EXECUTE_CODE_NAME: &str = "execute_code";
 
 mod catalog;
+mod clarify;
 mod coerce;
 mod executor;
 mod file_read;
 mod file_write;
+mod process_registry;
 mod registry;
 mod search;
 mod skills_manage;
 mod skills_view;
 mod spill;
 mod terminal;
+pub mod url_guard;
+mod vision_analyze;
+mod web_search;
 
 pub use catalog::{
     BRIDGE_TOOL_NAMES, CATALOG_SUMMARY_MAX_CHARS, CHARS_PER_TOKEN as CATALOG_CHARS_PER_TOKEN,
     CatalogEntry, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, build_catalog,
     build_catalog_listing, describe_entry, required_term_coverage, search_catalog,
     search_catalog_scored, short_desc, tokenize,
+};
+pub use clarify::{
+    CLARIFY_NAME, CLARIFY_TIMEOUT_SECS, ClarifyPrompt, ClarifyQuestion, ClarifyReply,
+    MAX_CHOICE_CHARS, MAX_CHOICES, MAX_QUESTIONS, RECOMMENDED_LABEL, UndeliveredClarifyPrompt,
+    clarify_handler, clarify_payload, clarify_result, clarify_spec, mark_recommended,
+    normalize_questions, questions_to_json, strip_recommended,
 };
 pub use coerce::coerce_tool_args;
 pub use executor::{
@@ -75,6 +90,11 @@ pub use file_read::{
 pub use file_write::{
     PATCH_NAME, WRITE_FILE_NAME, file_patch_handler, file_patch_spec, file_write_handler,
     file_write_spec, unified_diff,
+};
+pub use process_registry::{
+    COMPLETION_OUTPUT_CHARS, DEFAULT_LOG_LINES, DEFAULT_WAIT_TIMEOUT_SECS, MAX_OUTPUT_CHARS,
+    POLL_PREVIEW_CHARS, PROCESS_MANAGE_NAME, ProcessRegistry, ProcessSession,
+    process_manage_handler, process_manage_payload, process_manage_spec,
 };
 pub use registry::{
     HandlerFuture, HermesToolRegistry, RegistrationOptions, ToolHandler, execute_sequential,
@@ -102,5 +122,14 @@ pub use spill::{
 };
 pub use terminal::{
     DEFAULT_TIMEOUT_SECS, FOREGROUND_MAX_TIMEOUT_SECS, TERMINAL_NAME, strip_ansi, terminal_handler,
-    terminal_spec,
+    terminal_handler_with_processes, terminal_spec,
+};
+pub use vision_analyze::{
+    AUXILIARY_VISION_MODEL_ENV, VISION_ANALYZE_NAME, VISION_DOWNLOAD_TIMEOUT,
+    VISION_MAX_DOWNLOAD_BYTES, VisionToolConfig, resolve_vision_model, vision_analyze_handler,
+    vision_analyze_spec,
+};
+pub use web_search::{
+    DEFAULT_WEB_SEARCH_LIMIT, MAX_WEB_SEARCH_LIMIT, MIN_WEB_SEARCH_LIMIT, WEB_SEARCH_NAME,
+    web_search_handler, web_search_spec,
 };

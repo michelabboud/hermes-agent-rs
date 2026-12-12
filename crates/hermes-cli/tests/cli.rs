@@ -23,6 +23,7 @@ fn run_with_env(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Outpu
         .env("HOME", home)
         .env("HERMES_HOME", home)
         .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
         .env_remove("HERMES_LLM_API_KEY")
         .env_remove("HERMES_LLM_BASE_URL")
         .env_remove("HERMES_LLM_MODEL")
@@ -42,6 +43,7 @@ fn run_with_stdin(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
         .env("HOME", home)
         .env("HERMES_HOME", home)
         .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
         .env_remove("HERMES_LLM_API_KEY")
         .env_remove("HERMES_LLM_BASE_URL")
         .env_remove("HERMES_LLM_MODEL")
@@ -316,6 +318,21 @@ fn model_show_set_refresh_and_empty_name() {
         "got: {}",
         stdout(&out)
     );
+    // Bare `--provider` lists that provider (read-only): the
+    // anthropic curated names, not the openai list the saved
+    // config provider would give.
+    let out = run(home.path(), &["model", "--provider", "anthropic"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Provider: anthropic"), "got: {text}");
+    assert!(text.contains("Model source: curated"), "got: {text}");
+    assert!(text.contains("claude-fable-5-2"), "got: {text}");
+    assert!(!text.contains("gpt-4o-mini"), "got: {text}");
+    // `--provider auto` defers to the effective (config) provider.
+    let out = run(home.path(), &["model", "--provider", "auto"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Provider: openai"), "got: {text}");
     // Whitespace-only name is a usage error (exit 2).
     let out = run(home.path(), &["model", " "]);
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
@@ -662,7 +679,7 @@ fn unknown_top_level_command_prints_one_honest_line_and_exits_1() {
     // A bogus single word and an upstream command this build does
     // not implement both refuse with one honest line (exit 1, no
     // usage spam, no panic, no home work).
-    for args in [&["boguscmd_xyz"][..], &["skills", "search", "foo"][..]] {
+    for args in [&["boguscmd_xyz"][..], &["approvals", "list"][..]] {
         let out = run(home.path(), args);
         assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
         let err = stderr(&out);
@@ -1494,5 +1511,121 @@ fn concurrent_gateway_starts_one_winner_loser_honest_winner_untouched() {
         stdout(&after).contains("not running"),
         "got: {}",
         stdout(&after)
+    );
+}
+
+#[test]
+fn longtail_commands_run_end_to_end() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    // Seed: one skill, one auth.json provider, one MCP server,
+    // one memory file — all inside the temp HERMES_HOME.
+    let skill = root.join("skills").join("alpha");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: alpha\ndescription: Alpha skill\n---\nbody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("auth.json"),
+        r#"{"providers":{"nous":{"access_token":"tok-secret-abcdef123456"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("config.yaml"),
+        "mcp_servers:\n  srv:\n    command: npx\n    args: [\"-y\", \"pkg\"]\n    env:\n      API_KEY: supersecretvalue\n",
+    )
+    .unwrap();
+    let memories = root.join("memories");
+    std::fs::create_dir_all(&memories).unwrap();
+    std::fs::write(memories.join("MEMORY.md"), "one fact\n§\ntwo facts\n").unwrap();
+
+    // auth list: presence only, never the token value or tail.
+    let out = run(root, &["auth", "list"]);
+    assert!(out.status.success(), "auth list stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("nous"), "{text}");
+    assert!(text.contains("logged in"), "{text}");
+    assert!(!text.contains("tok-secret"), "token leaked: {text}");
+    assert!(!text.contains("abcdef123456"), "token tail leaked: {text}");
+
+    // skills install: exact refusal line on stderr, exit 1.
+    let out = run(root, &["skills", "install", "owner/repo/skill"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "hermes skills install is not available in this build: no skill registry client is wired in this build, so hub/URL installs are unavailable (installed skills can be listed, searched, and inspected). Nothing was changed."
+        ),
+        "got: {}",
+        stderr(&out)
+    );
+
+    // skills list over the seeded skill.
+    let out = run(root, &["skills", "list"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("alpha"), "got: {}", stdout(&out));
+
+    // backup create + list over the seeded skills tree.
+    let out = run(root, &["backup", "create", "--label", "e2e"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = run(root, &["backup", "list"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("e2e"), "got: {}", stdout(&out));
+
+    // curator status + pause, round-trip through the state file.
+    let out = run(root, &["curator", "status"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("Curator:"), "got: {}", stdout(&out));
+    let out = run(root, &["curator", "pause"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("skills").join(".curator_state")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["paused"], serde_json::json!(true));
+
+    // tools list: live registry rows with enabled state.
+    let out = run(root, &["tools", "list"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("file [cli]"), "{text}");
+    assert!(text.contains("read_file"), "{text}");
+
+    // memory status over the seeded MEMORY.md (2 entries).
+    let out = run(root, &["memory", "status"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("2 entries"), "got: {}", stdout(&out));
+
+    // mcp list: server present, env secret never printed.
+    let out = run(root, &["mcp", "list"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("srv"), "{text}");
+    assert!(!text.contains("supersecretvalue"), "env leaked: {text}");
+
+    // mcp test: exact refusal, exit 1.
+    let out = run(root, &["mcp", "test", "srv"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "hermes mcp test is not available in this build: MCP servers are not spawned by this build, so a live probe is not available. Nothing was changed."
+        ),
+        "got: {}",
+        stderr(&out)
+    );
+
+    // Unknown sub-verb under a long-tail head: prescan refusal, exit 1.
+    let out = run(root, &["skills", "bogusverb"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("skills bogusverb is not available in this build:"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("Nothing was changed."),
+        "got: {}",
+        stderr(&out)
     );
 }

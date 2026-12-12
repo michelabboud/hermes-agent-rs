@@ -36,11 +36,34 @@ pub const OPENAI_CURATED_MODELS: &[(&str, usize)] = &[
     ("o4-mini", 200_000),
 ];
 
-/// Current-generation Anthropic names (upstream catalog), shown
-/// when no live list is reachable. Context windows are not
-/// asserted here; a live listing carries none either.
-pub const ANTHROPIC_CURATED_MODELS: &[&str] =
-    &["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5"];
+/// Maximum Anthropic `/v1/models` pages fetched per listing
+/// (upstream `_ANTHROPIC_MODELS_MAX_PAGES`).
+pub const ANTHROPIC_MODELS_MAX_PAGES: usize = 20;
+
+/// Anthropic curated names (upstream
+/// `hermes_cli/models_catalog_static.py` `anthropic` row, current
+/// generation first), shown when no live list is reachable.
+/// Context windows are not asserted here; a live listing carries
+/// none either.
+pub const ANTHROPIC_CURATED_MODELS: &[&str] = &[
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-fable-5",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-haiku-5-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-opus-4-5-20251101",
+    "claude-sonnet-4-5-20250929",
+    "claude-opus-4-20250514",
+    "claude-sonnet-4-20250514",
+    "claude-haiku-4-5-20251001",
+];
 
 /// Built-in Codex model names, mirroring upstream Python's
 /// `DEFAULT_CODEX_MODELS` offline fallback (slugs the ChatGPT
@@ -126,10 +149,10 @@ fn models_url(base_url: &str) -> String {
     }
 }
 
-/// Parse an OpenAI- or Anthropic-shaped model list body
-/// (`{"data": [{"id": ...}, ...]}`) into deduped ids in returned
-/// order. Anything else is an error naming no body content.
-fn parse_model_ids(body: &str) -> Result<Vec<String>, String> {
+/// One page of a model list: its deduped ids plus the Anthropic
+/// pagination cursor (`last_id`) when the page reports more
+/// results (`has_more`). OpenAI pages never carry a cursor.
+fn parse_model_page(body: &str) -> Result<(Vec<String>, Option<String>), String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|_| "response was not JSON".to_owned())?;
     let entries = value
@@ -145,7 +168,48 @@ fn parse_model_ids(body: &str) -> Result<Vec<String>, String> {
             }
         }
     }
-    Ok(ids)
+    let cursor = if value.get("has_more").and_then(serde_json::Value::as_bool) == Some(true) {
+        value
+            .get("last_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    Ok((ids, cursor))
+}
+
+/// Anthropic models-endpoint URL for one page: the maximum page
+/// size (upstream asks `limit=1000`; the endpoint default page
+/// would truncate real catalogs) plus the `after_id` cursor on
+/// continuation pages.
+fn anthropic_page_url(base_url: &str, after_id: Option<&str>) -> String {
+    let url = models_url(base_url);
+    let separator = if url.contains('?') { '&' } else { '?' };
+    match after_id {
+        Some(cursor) => format!(
+            "{url}{separator}limit=1000&after_id={}",
+            percent_encode_query(cursor)
+        ),
+        None => format!("{url}{separator}limit=1000"),
+    }
+}
+
+/// Percent-encode a query value: unreserved bytes pass through,
+/// everything else becomes `%XX` (uppercase hex).
+fn percent_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 /// The curated fallback (or built-in/subset listing) for a slug,
@@ -232,6 +296,43 @@ fn fallback_listing(provider_slug: &str, current_model: &str, reason: String) ->
     }
 }
 
+/// Page URL for one live fetch: OpenAI is a single unpaginated
+/// list; Anthropic pages by `after_id` cursor.
+fn page_url(wire: LiveWire, base_url: &str, after_id: Option<&str>) -> String {
+    match wire {
+        LiveWire::OpenAi => models_url(base_url),
+        LiveWire::Anthropic => anthropic_page_url(base_url, after_id),
+    }
+}
+
+/// Fold one fetched page into the accumulated ids (deduped, in
+/// returned order) and decide the next cursor: Anthropic only,
+/// at most [`ANTHROPIC_MODELS_MAX_PAGES`] pages, stopping on a
+/// repeated cursor (upstream `_anthropic_next_cursor`).
+fn absorb_page(
+    wire: LiveWire,
+    page: (Vec<String>, Option<String>),
+    ids: &mut Vec<String>,
+    seen_cursors: &mut Vec<String>,
+    fetched_pages: usize,
+) -> Option<String> {
+    let (page_ids, cursor) = page;
+    for id in page_ids {
+        if !ids.iter().any(|seen| seen == &id) {
+            ids.push(id);
+        }
+    }
+    if wire != LiveWire::Anthropic || fetched_pages >= ANTHROPIC_MODELS_MAX_PAGES {
+        return None;
+    }
+    let cursor = cursor?;
+    if seen_cursors.iter().any(|seen| seen == &cursor) {
+        return None;
+    }
+    seen_cursors.push(cursor.clone());
+    Some(cursor)
+}
+
 async fn fetch_live_ids_async(
     wire: LiveWire,
     base_url: &str,
@@ -243,34 +344,72 @@ async fn fetch_live_ids_async(
         ))
         .build()
         .map_err(|e| format!("client build failed: {e}"))?;
-    let mut request = client.get(models_url(base_url));
-    request = match wire {
-        LiveWire::OpenAi => {
-            request.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen_cursors: Vec<String> = Vec::new();
+    let mut after_id: Option<String> = None;
+    let mut fetched_pages = 0usize;
+    loop {
+        let mut request = client.get(page_url(wire, base_url, after_id.as_deref()));
+        request = match wire {
+            LiveWire::OpenAi => {
+                request.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+            }
+            LiveWire::Anthropic => request
+                .header("x-api-key", api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION),
+        };
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("request failed: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status().as_u16()));
         }
-        LiveWire::Anthropic => request
-            .header("x-api-key", api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION),
-    };
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status().as_u16()));
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("body read failed: {e}"))?;
+        fetched_pages += 1;
+        after_id = absorb_page(
+            wire,
+            parse_model_page(&body)?,
+            &mut ids,
+            &mut seen_cursors,
+            fetched_pages,
+        );
+        if after_id.is_none() {
+            break;
+        }
     }
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("body read failed: {e}"))?;
-    let ids = parse_model_ids(&body)?;
     if ids.is_empty() {
         return Err("provider returned no models".to_owned());
     }
     Ok(ids)
 }
 
+/// Runs the blocking fetch on a dedicated thread. A
+/// `reqwest::blocking` client owns an internal tokio runtime that
+/// must be created and dropped outside any ambient tokio runtime
+/// context — dropping it inside a runtime task panics
+/// (`Cannot drop a runtime in a context where blocking is not
+/// allowed`). The dedicated thread makes this safe to call from
+/// sync and async contexts alike; it blocks the caller for the
+/// fetch duration (bounded by the fetch timeout).
 fn fetch_live_ids_blocking(
+    wire: LiveWire,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<String>, String> {
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| fetch_live_ids_blocking_on_thread(wire, base_url, api_key));
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err("live model list fetch thread panicked".to_owned()),
+        }
+    })
+}
+
+fn fetch_live_ids_blocking_on_thread(
     wire: LiveWire,
     base_url: &str,
     api_key: &str,
@@ -281,23 +420,39 @@ fn fetch_live_ids_blocking(
         ))
         .build()
         .map_err(|e| format!("client build failed: {e}"))?;
-    let mut request = client.get(models_url(base_url));
-    request = match wire {
-        LiveWire::OpenAi => {
-            request.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen_cursors: Vec<String> = Vec::new();
+    let mut after_id: Option<String> = None;
+    let mut fetched_pages = 0usize;
+    loop {
+        let mut request = client.get(page_url(wire, base_url, after_id.as_deref()));
+        request = match wire {
+            LiveWire::OpenAi => {
+                request.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+            }
+            LiveWire::Anthropic => request
+                .header("x-api-key", api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION),
+        };
+        let response = request.send().map_err(|e| format!("request failed: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status().as_u16()));
         }
-        LiveWire::Anthropic => request
-            .header("x-api-key", api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION),
-    };
-    let response = request.send().map_err(|e| format!("request failed: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status().as_u16()));
+        let body = response
+            .text()
+            .map_err(|e| format!("body read failed: {e}"))?;
+        fetched_pages += 1;
+        after_id = absorb_page(
+            wire,
+            parse_model_page(&body)?,
+            &mut ids,
+            &mut seen_cursors,
+            fetched_pages,
+        );
+        if after_id.is_none() {
+            break;
+        }
     }
-    let body = response
-        .text()
-        .map_err(|e| format!("body read failed: {e}"))?;
-    let ids = parse_model_ids(&body)?;
     if ids.is_empty() {
         return Err("provider returned no models".to_owned());
     }
@@ -355,8 +510,11 @@ pub async fn list_provider_models(
 }
 
 /// Blocking twin of [`list_provider_models`] for synchronous
-/// callers (the TUI slash handler, the CLI `model` command). Call
-/// it from a blocking thread, never inside a tokio runtime task.
+/// callers (the TUI slash handler, the CLI `model` command). The
+/// live fetch runs on a dedicated thread, so this is safe to call
+/// from inside a tokio runtime task as well; it blocks the calling
+/// thread for the fetch duration. Async callers should prefer
+/// [`list_provider_models`].
 pub fn list_provider_models_blocking(
     provider_slug: &str,
     base_url: &str,
@@ -484,7 +642,25 @@ mod tests {
         assert_eq!(listing.source, ModelSource::Curated);
         assert_eq!(
             ids(&listing),
-            ["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5"]
+            [
+                "claude-fable-5-2",
+                "claude-fable-5-1",
+                "claude-fable-5",
+                "claude-opus-5-5",
+                "claude-opus-5",
+                "claude-sonnet-5-5",
+                "claude-sonnet-5",
+                "claude-haiku-5-5",
+                "claude-opus-4-8",
+                "claude-opus-4-7",
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+                "claude-opus-4-5-20251101",
+                "claude-sonnet-4-5-20250929",
+                "claude-opus-4-20250514",
+                "claude-sonnet-4-20250514",
+                "claude-haiku-4-5-20251001",
+            ]
         );
         assert!(
             listing
@@ -589,6 +765,71 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_live_listing_paginates_until_cursor_repeats() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().expect("local addr").port();
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let mut request = String::new();
+                if let Ok(n) = stream.read(&mut buf) {
+                    request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                }
+                let body = if request.contains("after_id=") {
+                    // Repeated cursor: the client must stop instead
+                    // of looping on this page forever.
+                    "{\"data\":[{\"id\":\"claude-c\"}],\"has_more\":true,\"last_id\":\"claude-b\"}"
+                } else {
+                    "{\"data\":[{\"id\":\"claude-a\"},{\"id\":\"claude-b\"}],\"has_more\":true,\"last_id\":\"claude-b\"}"
+                };
+                let _ = tx.send(request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let listing =
+            list_provider_models_blocking("anthropic", &base, Some("test-key-value"), "claude-a");
+        assert_eq!(listing.source, ModelSource::Live);
+        assert_eq!(ids(&listing), ["claude-a", "claude-b", "claude-c"]);
+        let first = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first request");
+        assert!(first.starts_with("GET /v1/models?limit=1000"), "{first}");
+        let second = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second request");
+        assert!(second.contains("after_id=claude-b"), "{second}");
+        assert!(second.contains("limit=1000"), "{second}");
+    }
+
+    /// Regression: `list_provider_models_blocking` called from
+    /// inside a tokio runtime task must not panic. The reqwest
+    /// blocking client's internal runtime cannot be dropped in a
+    /// "blocking not allowed" context, so the fetch runs on a
+    /// dedicated thread.
+    #[tokio::test]
+    async fn blocking_listing_inside_runtime_task_does_not_panic() {
+        let (base, _rx) = fake_models_server(
+            "200 OK",
+            "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-live-a\"}]}",
+        );
+        let listing =
+            list_provider_models_blocking("openai", &base, Some("test-key-value"), "gpt-4o");
+        assert_eq!(listing.source, ModelSource::Live);
+        assert_eq!(ids(&listing), ["gpt-live-a"]);
+    }
+
+    #[test]
     fn live_http_failure_falls_back_to_curated_with_status_only() {
         let (base, _rx) = fake_models_server("500 Internal Server Error", "{\"error\":\"boom\"}");
         let listing =
@@ -644,14 +885,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_model_ids_dedupes_and_skips_garbage() {
-        let parsed = parse_model_ids(
+    fn parse_model_page_dedupes_and_skips_garbage() {
+        let (parsed, cursor) = parse_model_page(
             "{\"data\":[{\"id\":\"a\"},{\"id\":\"a\"},{\"id\":\"\"},{},{\"id\":\"b\"}]}",
         )
         .expect("parse");
         assert_eq!(parsed, ["a", "b"]);
-        assert!(parse_model_ids("not json").is_err());
-        assert!(parse_model_ids("{\"nope\":[]}").is_err());
+        assert_eq!(cursor, None);
+        let (_, cursor) =
+            parse_model_page("{\"data\":[],\"has_more\":true,\"last_id\":\"b\"}").expect("parse");
+        assert_eq!(cursor.as_deref(), Some("b"));
+        assert!(parse_model_page("not json").is_err());
+        assert!(parse_model_page("{\"nope\":[]}").is_err());
     }
 
     #[tokio::test]

@@ -10,6 +10,41 @@ use serde_json::{Value, json};
 /// ACP protocol version answered by `initialize`.
 pub const PROTOCOL_VERSION: u64 = 1;
 
+/// Terminal-setup auth method id (upstream `acp_adapter/auth.py`
+/// `TERMINAL_SETUP_AUTH_METHOD_ID`): the client opens a terminal
+/// running Hermes setup out-of-band; `authenticate` with this id
+/// succeeds only once provider credentials resolve.
+pub const TERMINAL_SETUP_AUTH_METHOD_ID: &str = "hermes-setup";
+
+/// Auth methods advertised in `initialize`, mirroring upstream
+/// `build_auth_methods`: the configured provider's runtime
+/// credentials (when `provider` is `Some` — the caller resolves it
+/// only when usable credentials exist) plus the always-advertised
+/// terminal setup method. Method ids here are exactly the ids
+/// `authenticate` accepts; anything else is an honest
+/// `AuthRequired` error naming the unknown id.
+pub fn auth_methods_for(provider: Option<&str>) -> Vec<Value> {
+    let mut methods = Vec::new();
+    if let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty()) {
+        methods.push(json!({
+            "id": provider,
+            "name": format!("{provider} runtime credentials"),
+            "description": format!(
+                "Authenticate Hermes using the currently configured {provider} runtime credentials."
+            ),
+        }));
+    }
+    methods.push(json!({
+        "id": TERMINAL_SETUP_AUTH_METHOD_ID,
+        "name": "Configure Hermes provider",
+        "type": "terminal",
+        "args": ["--setup"],
+        "description": "Open Hermes' interactive model/provider setup in a terminal. \
+                        Use this when Hermes has not been configured on this machine yet.",
+    }));
+    methods
+}
+
 /// JSON-RPC 2.0 error codes used by this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
@@ -24,6 +59,9 @@ pub enum ErrorCode {
     InvalidParams,
     /// `-32603`: backing store / responder failure.
     InternalError,
+    /// `-32000`: ACP `auth_required` — the `authenticate` method id is
+    /// unknown, or no credentials are configured for it.
+    AuthRequired,
 }
 
 impl ErrorCode {
@@ -35,6 +73,7 @@ impl ErrorCode {
             ErrorCode::MethodNotFound => -32601,
             ErrorCode::InvalidParams => -32602,
             ErrorCode::InternalError => -32603,
+            ErrorCode::AuthRequired => -32000,
         }
     }
 
@@ -46,6 +85,7 @@ impl ErrorCode {
             ErrorCode::MethodNotFound => "Method not found",
             ErrorCode::InvalidParams => "Invalid params",
             ErrorCode::InternalError => "Internal error",
+            ErrorCode::AuthRequired => "Authentication required",
         }
     }
 }
@@ -185,6 +225,53 @@ pub struct CancelParams {
     pub session_id: String,
 }
 
+/// Params of `session/load` and `session/resume` (same wire shape).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionParams {
+    /// Existing ACP session to load or resume.
+    pub session_id: String,
+    /// Working directory for the resumed session; defaults to `"."`.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Editor MCP servers offered by the client. Accepted and
+    /// ignored (no MCP registration in this crate).
+    #[serde(default)]
+    pub mcp_servers: Option<Value>,
+}
+
+/// Params of `authenticate`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticateParams {
+    /// Auth method id from the `initialize` result's `authMethods`.
+    pub method_id: String,
+}
+
+/// Result of `session/resume`: the session the client now owns —
+/// the requested id when it existed, a fresh id otherwise
+/// (upstream `resume_session` creates a new session for an
+/// unknown id instead of failing).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeSessionResult {
+    /// ACP session id to continue prompting.
+    pub session_id: String,
+}
+
+/// One `user_message_chunk` update, used only when replaying
+/// history for `session/load` / `session/resume`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserMessageChunk {
+    /// Discriminator, always `"user_message_chunk"` here.
+    pub session_update: &'static str,
+    /// Delta content block.
+    pub content: TextContent,
+    /// Stable id for this replayed message.
+    pub message_id: String,
+}
+
 /// `session/update` params carrying one streamed text delta.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,8 +319,9 @@ pub struct InitializeResult {
     /// creates new sessions; `loadSession`/fork/list/resume are *not*
     /// implemented here and therefore not advertised.
     pub agent_capabilities: AgentCapabilities,
-    /// Authentication methods. Empty: this subset performs no auth
-    /// negotiation (Python advertises provider + terminal setup methods).
+    /// Authentication methods (see [`auth_methods_for`]): the
+    /// configured-provider method when credentials resolve, plus
+    /// the terminal setup method, always.
     pub auth_methods: Vec<Value>,
 }
 
@@ -272,14 +360,21 @@ pub struct PromptCapabilities {
     pub embedded_context: bool,
 }
 
-/// `sessionCapabilities` object (subset).
+/// `sessionCapabilities` object (subset): `resume` is advertised
+/// exactly when the responder can load stored history; `fork` and
+/// `list` are not implemented and are omitted, never advertised.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCapabilities {
-    /// Forking is not implemented in this subset.
-    #[serde(skip)]
-    pub _private: (),
+    /// Present (empty object) when `session/resume` — and, with it,
+    /// `session/load` — is implemented by the responder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumeSessionCapabilities>,
 }
+
+/// `sessionCapabilities.resume` object (no options yet).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ResumeSessionCapabilities {}
 
 #[cfg(test)]
 mod tests {
@@ -302,6 +397,36 @@ mod tests {
             serde_json::to_string(&StopReason::EndTurn).unwrap(),
             "\"end_turn\""
         );
+    }
+
+    #[test]
+    fn auth_methods_always_advertise_terminal_setup() {
+        let methods = auth_methods_for(None);
+        assert_eq!(methods.len(), 1);
+        assert_eq!(methods[0]["id"], TERMINAL_SETUP_AUTH_METHOD_ID);
+        assert_eq!(methods[0]["type"], "terminal");
+        assert_eq!(methods[0]["args"], json!(["--setup"]));
+    }
+
+    #[test]
+    fn auth_methods_prepend_the_configured_provider() {
+        let methods = auth_methods_for(Some("anthropic"));
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0]["id"], "anthropic");
+        assert_eq!(methods[1]["id"], TERMINAL_SETUP_AUTH_METHOD_ID);
+        // A blank provider is no provider (never advertised).
+        assert_eq!(auth_methods_for(Some("  ")).len(), 1);
+    }
+
+    #[test]
+    fn session_capabilities_omit_resume_unless_advertised() {
+        let bare = serde_json::to_value(SessionCapabilities::default()).unwrap();
+        assert!(bare.get("resume").is_none(), "bare caps: {bare}");
+        let with_resume = serde_json::to_value(SessionCapabilities {
+            resume: Some(ResumeSessionCapabilities {}),
+        })
+        .unwrap();
+        assert_eq!(with_resume["resume"], json!({}));
     }
 
     #[test]
