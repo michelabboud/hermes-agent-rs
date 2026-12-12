@@ -319,10 +319,13 @@ pub fn build_router(state: ApiState) -> axum::Router {
 
 /// Parse a `PORT_GATEWAY` value: a full socket address, a bare port
 /// number (bound on loopback), else `None` (caller falls back).
+/// A full address whose IP is not loopback also returns `None`:
+/// this build binds loopback only, so a public address never
+/// parses into a bind (see [`gateway_addr_from_env`], which warns).
 pub fn parse_port_value(value: &str) -> Option<SocketAddr> {
     let value = value.trim();
     if let Ok(addr) = value.parse::<SocketAddr>() {
-        return Some(addr);
+        return addr.ip().is_loopback().then_some(addr);
     }
     if let Ok(port) = value.parse::<u16>() {
         return Some(SocketAddr::from(([127, 0, 0, 1], port)));
@@ -331,10 +334,22 @@ pub fn parse_port_value(value: &str) -> Option<SocketAddr> {
 }
 
 /// Bind address from `PORT_GATEWAY`, falling back to `127.0.0.1:0`.
+/// A non-loopback value is refused (warned on stderr, naming the
+/// address and the loopback-only rule) and falls back to loopback
+/// ephemeral — it is never bound as given.
 pub fn gateway_addr_from_env() -> SocketAddr {
-    std::env::var("PORT_GATEWAY")
-        .ok()
-        .and_then(|value| parse_port_value(&value))
+    let raw = std::env::var("PORT_GATEWAY").ok();
+    if let Some(value) = raw.as_deref()
+        && let Ok(addr) = value.trim().parse::<SocketAddr>()
+        && !addr.ip().is_loopback()
+    {
+        eprintln!(
+            "hermes-gateway: refusing PORT_GATEWAY={addr}: address {addr} is not loopback; \
+             this build binds loopback only (use an SSH tunnel for remote access); \
+             falling back to 127.0.0.1:0"
+        );
+    }
+    raw.and_then(|value| parse_port_value(&value))
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)))
 }
 
@@ -381,6 +396,16 @@ mod tests {
         assert_eq!(parse_port_value("not-a-port"), None);
         assert_eq!(parse_port_value("99999"), None);
         assert_eq!(parse_port_value(""), None);
+        // Non-loopback full addresses never parse into a bind:
+        // this build binds loopback only.
+        assert_eq!(parse_port_value("0.0.0.0:0"), None);
+        assert_eq!(parse_port_value("[::]:0"), None);
+        assert_eq!(parse_port_value("192.0.2.1:8642"), None);
+        assert_eq!(
+            parse_port_value("[::1]:0").map(|a| a.port()),
+            Some(0),
+            "IPv6 loopback still parses"
+        );
     }
 
     #[tokio::test]

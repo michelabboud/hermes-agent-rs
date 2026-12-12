@@ -195,12 +195,25 @@ impl std::fmt::Debug for PidLock {
 }
 
 impl PidLock {
-    /// Acquire the lock for `home`, creating the directory and lock
-    /// file when absent. Fails fast with
-    /// [`DaemonError::AlreadyRunning`] when another instance holds
-    /// the flock. A stale `gateway.pid` next to a free flock (dead
-    /// holder) is simply overwritten.
+    /// Acquire the lock for `home` and publish the PID record in
+    /// one step. Prefer [`Self::acquire_locked`] +
+    /// [`Self::publish_record`] when the record must only become
+    /// visible after the listeners bind (daemon start path), so
+    /// `gateway status` can never name a process that is not
+    /// actually serving yet.
     pub fn acquire(home: &Path) -> DaemonResult<Self> {
+        let lock = Self::acquire_locked(home)?;
+        lock.publish_record()?;
+        Ok(lock)
+    }
+
+    /// Acquire the flock for `home`, creating the directory and
+    /// lock file when absent, WITHOUT publishing the PID record.
+    /// Fails fast with [`DaemonError::AlreadyRunning`] when
+    /// another instance holds the flock. A stale `gateway.pid`
+    /// next to a free flock (dead holder) is left untouched
+    /// until [`Self::publish_record`] overwrites it.
+    pub fn acquire_locked(home: &Path) -> DaemonResult<Self> {
         std::fs::create_dir_all(home).map_err(|source| DaemonError::Io {
             path: home.to_path_buf(),
             source,
@@ -249,7 +262,6 @@ impl PidLock {
         }
 
         let record = current_pid_record(home);
-        write_pid_record_atomic(&pid_path, &record)?;
         Ok(Self {
             home: home.to_path_buf(),
             lock_path,
@@ -257,6 +269,14 @@ impl PidLock {
             record,
             _lock_file: lock,
         })
+    }
+
+    /// Publish this process's PID record to `gateway.pid`
+    /// (atomic temp-file rename). The daemon start path calls
+    /// this only after both listeners have bound, so the record
+    /// is always a post-bind readiness signal.
+    pub fn publish_record(&self) -> DaemonResult<()> {
+        write_pid_record_atomic(&self.pid_path, &self.record)
     }
 
     /// Profile home this lock belongs to.
@@ -343,6 +363,24 @@ mod tests {
         assert_eq!(record.pid, std::process::id());
         assert_eq!(record.kind, GATEWAY_KIND);
         assert!(is_lock_active(dir.path()));
+    }
+
+    #[test]
+    fn acquire_locked_defers_pid_record_until_publish() {
+        // The daemon start path holds the flock BEFORE binding
+        // but must not publish gateway.pid until both listeners
+        // are bound: status must never name a non-serving process.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = PidLock::acquire_locked(dir.path()).expect("locked acquire");
+        assert!(lock.lock_path().exists());
+        assert!(
+            !lock.pid_path().exists(),
+            "no pid record before publish_record"
+        );
+        assert!(is_lock_active(dir.path()), "flock is held pre-publish");
+        lock.publish_record().expect("publish");
+        let record = read_pid_record(lock.pid_path()).expect("pid record readable");
+        assert_eq!(record.pid, std::process::id());
     }
 
     #[test]

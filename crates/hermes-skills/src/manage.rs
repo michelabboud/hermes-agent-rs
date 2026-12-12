@@ -34,12 +34,20 @@
 //!   not ported: creates land in `<profile>/skills` and the
 //!   description budget uses upstream's default limit (60).
 //! - Not-found errors name no other profiles (single-profile here).
-//! - Batch snapshots refuse a skill tree containing a symlinked
-//!   directory instead of copying links (nothing is applied).
+//! - Batch snapshots keep symlinks as symlinks (the link target is
+//!   copied verbatim, never dereferenced) and refuse any other
+//!   non-regular entry (fifo/socket/device) instead of copying it.
+//!   Snapshot directory names are opaque (counter + pid), never
+//!   derived from a supplied skill name, and every op is fully
+//!   validated (names, targets, scans, locks) before the first
+//!   snapshot copy. Usage-ledger and audit mutations are deferred
+//!   until the whole batch succeeds, so a rolled-back batch leaves
+//!   no ledger or audit trace of the reverted ops.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -404,6 +412,129 @@ pub fn resolve_within_skill_dir(skill_dir: &Path, file_path: &str) -> Result<Pat
     Ok(target)
 }
 
+/// Canonical containment check for one skill file: the skill
+/// directory must canonicalize strictly inside `canonical_root`
+/// (a configured skills root, already canonicalized) and the file
+/// must canonicalize inside that canonical skill directory. A
+/// symlinked skill/category directory pointing outside the root,
+/// or a `SKILL.md` symlink landing outside its own skill directory,
+/// is refused. A symlink whose canonical target stays inside the
+/// same root and skill directory is allowed (documented policy:
+/// containment is judged on canonical paths, not on link-ness).
+fn contained_skill_file(
+    canonical_root: &Path,
+    skill_dir: &Path,
+    file: &Path,
+) -> Result<PathBuf, String> {
+    let canonical_skill_dir = std::fs::canonicalize(skill_dir).map_err(|e| {
+        format!(
+            "cannot resolve skill directory {}: {e}",
+            skill_dir.display()
+        )
+    })?;
+    if canonical_skill_dir == canonical_root || !canonical_skill_dir.starts_with(canonical_root) {
+        return Err(format!(
+            "skill directory {} resolves outside the configured skills directories; refusing to follow it",
+            skill_dir.display()
+        ));
+    }
+    let canonical_file = std::fs::canonicalize(file)
+        .map_err(|e| format!("cannot resolve {}: {e}", file.display()))?;
+    if !canonical_file.starts_with(&canonical_skill_dir) {
+        return Err(format!(
+            "skill file {} resolves outside its skill directory; refusing to follow it",
+            file.display()
+        ));
+    }
+    Ok(canonical_file)
+}
+
+/// True when a discovered entry's canonical dir/file stay inside
+/// its canonical root (see [`contained_skill_file`]). Discovery
+/// does not follow symlinks today, so this is defense in depth:
+/// an escaped entry is invisible to `skill_manage` rather than
+/// writable outside the roots.
+fn entry_contained(entry: &SkillEntry) -> bool {
+    let (Ok(root), Ok(dir), Ok(file)) = (
+        std::fs::canonicalize(&entry.root),
+        std::fs::canonicalize(&entry.dir),
+        std::fs::canonicalize(&entry.path),
+    ) else {
+        return false;
+    };
+    dir != root && dir.starts_with(&root) && file.starts_with(&dir)
+}
+
+/// The ONE canonical skill-file resolver shared by `skill_view`,
+/// `skill_manage` (via [`entry_contained`] on discovery entries),
+/// and the cron/CLI preload paths (`hermes_tools::skill_file_for`
+/// and friends delegate here).
+///
+/// `name` must be a single directory name: no path separators, no
+/// `..`, no absolute/drive spellings — lexically refused before
+/// any filesystem touch, in every caller including preload. Each
+/// configured root is canonicalized; the flat
+/// `<root>/<name>/SKILL.md` candidate wins over categorized
+/// `<root>/<category>/<name>/SKILL.md` candidates (categories in
+/// sorted order), first root winning. The first properly
+/// contained candidate wins; a candidate that exists but resolves
+/// outside its root or skill directory is never followed — when
+/// no contained candidate exists, the refusal is returned
+/// honestly (`Err` naming the escape) rather than a silent
+/// not-found. Returns the canonical file path on success,
+/// `Ok(None)` when no root holds the skill.
+pub fn resolve_skill_file_in_roots(
+    roots: &[PathBuf],
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Skill name is required.".to_owned());
+    }
+    if let Some(err) = skill_lookup_path_error(name) {
+        return Err(err);
+    }
+    if name == "." || name.contains('/') || name.contains('\\') {
+        return Err(format!(
+            "Invalid skill name '{name}': a skill name is a single directory name without path separators."
+        ));
+    }
+    let mut refused: Option<String> = None;
+    for root in roots {
+        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        let mut candidates = vec![root.join(name).join("SKILL.md")];
+        if let Ok(entries) = std::fs::read_dir(root) {
+            let mut categories: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            categories.sort();
+            for category in categories {
+                candidates.push(category.join(name).join("SKILL.md"));
+            }
+        }
+        for candidate in candidates {
+            if !candidate.is_file() {
+                continue;
+            }
+            let Some(skill_dir) = candidate.parent() else {
+                continue;
+            };
+            match contained_skill_file(&canonical_root, skill_dir, &candidate) {
+                Ok(canonical_file) => return Ok(Some(canonical_file)),
+                Err(reason) => {
+                    if refused.is_none() {
+                        refused = Some(reason);
+                    }
+                }
+            }
+        }
+    }
+    match refused {
+        Some(reason) => Err(reason),
+        None => Ok(None),
+    }
+}
+
 /// Extensions grouped as "other" support files (upstream
 /// `_SKILL_FILE_EXTS`).
 const SKILL_FILE_EXTS: [&str; 7] = [".md", ".py", ".yaml", ".yml", ".json", ".tex", ".sh"];
@@ -470,6 +601,9 @@ pub fn find_skill(ctx: &ManageContext, name: &str) -> Option<SkillEntry> {
             .unwrap_or_default()
     };
     for entry in &report.entries {
+        if !entry_contained(entry) {
+            continue;
+        }
         if dir_name_of(entry) == name {
             return Some(entry.clone());
         }
@@ -483,6 +617,7 @@ pub fn find_skill(ctx: &ManageContext, name: &str) -> Option<SkillEntry> {
     report
         .entries
         .iter()
+        .filter(|entry| entry_contained(entry))
         .find(|entry| crate::discovery::entry_matches_key(entry, name))
         .cloned()
 }
@@ -1158,10 +1293,25 @@ fn remove_support_file(ctx: &ManageContext, op: &ManageOp) -> Value {
 
 /// Apply one `skill_manage` op. Always returns an upstream-shaped
 /// payload (success or `{success:false, error}`); never panics.
+/// On success the usage-ledger and audit side effects are recorded
+/// immediately (see `record_success`).
 pub fn apply_manage_op(
     ctx: &ManageContext,
     scanner: Option<&Arc<dyn SecretScanner>>,
     op: &ManageOp,
+) -> Value {
+    apply_manage_op_inner(ctx, scanner, op, true)
+}
+
+/// As [`apply_manage_op`], with the ledger/audit side effects made
+/// explicit: batch application passes `record: false` and records
+/// every op only after the whole batch succeeds, so a rolled-back
+/// batch leaves no ledger/audit trace of reverted ops.
+fn apply_manage_op_inner(
+    ctx: &ManageContext,
+    scanner: Option<&Arc<dyn SecretScanner>>,
+    op: &ManageOp,
+    record: bool,
 ) -> Value {
     let scanner_ref = scanner.map(|s| s.as_ref() as &dyn SecretScanner);
     if let Some(err) = op_shape_error(op) {
@@ -1201,12 +1351,60 @@ pub fn apply_manage_op(
             ));
         }
     };
-    if payload.get("success").and_then(Value::as_bool) == Some(true) {
+    if record && payload.get("success").and_then(Value::as_bool) == Some(true) {
         record_success(ctx, op, &mut payload);
     }
     payload
 }
 
+/// Recreate a symlink at `link` pointing at `target` (verbatim,
+/// never resolved): snapshot and rollback both preserve links as
+/// links instead of dereferencing them into regular files.
+fn make_link(target: &Path, link: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).map_err(|e| {
+            format!(
+                "cannot link {} -> {}: {e}",
+                link.display(),
+                target.display()
+            )
+        })
+    }
+    #[cfg(windows)]
+    {
+        let resolved = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            link.parent()
+                .map(|parent| parent.join(target))
+                .unwrap_or_else(|| target.to_path_buf())
+        };
+        let result = if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        result.map_err(|e| {
+            format!(
+                "cannot link {} -> {}: {e}",
+                link.display(),
+                target.display()
+            )
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err("cannot recreate symlink on this platform".to_owned())
+    }
+}
+
+/// Copy a skill tree for snapshot/rollback. Symlinks are recreated
+/// as symlinks with their verbatim targets (a symlinked directory
+/// is stored as a link, never descended); regular files are
+/// copied; anything else (fifo, socket, device) is refused
+/// honestly instead of being copied or silently dropped.
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
     let entries =
@@ -1216,20 +1414,21 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let meta = std::fs::symlink_metadata(&from).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() {
-            if from.is_dir() {
-                return Err(format!(
-                    "refusing to snapshot symlinked directory {}",
-                    from.display()
-                ));
-            }
-            std::fs::copy(&from, &to)
-                .map_err(|e| format!("cannot copy {}: {e}", from.display()))?;
-        } else if meta.is_dir() {
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let target = std::fs::read_link(&from)
+                .map_err(|e| format!("cannot read link {}: {e}", from.display()))?;
+            make_link(&target, &to)?;
+        } else if file_type.is_dir() {
             copy_tree(&from, &to)?;
-        } else {
+        } else if file_type.is_file() {
             std::fs::copy(&from, &to)
                 .map_err(|e| format!("cannot copy {}: {e}", from.display()))?;
+        } else {
+            return Err(format!(
+                "refusing to snapshot {}: unsupported file type (not a regular file, directory, or symlink)",
+                from.display()
+            ));
         }
     }
     Ok(())
@@ -1319,10 +1518,273 @@ fn resolve_create_dir(ctx: &ManageContext, op: &ManageOp) -> PathBuf {
     }
 }
 
+/// Opaque snapshot directory inside `snap_root`: a monotonic
+/// counter plus the process id. No user-supplied name component
+/// ever reaches the snapshot path, so a path-shaped skill name
+/// cannot steer a snapshot copy outside the temp dir.
+static SNAPSHOT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn opaque_snapshot_dir(snap_root: &Path) -> PathBuf {
+    let n = SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    snap_root.join(format!("snap-{}-{n}", std::process::id()))
+}
+
+/// Batch preflight refusal payload: the batch aborted before any
+/// snapshot or effect, so nothing changed and nothing was recorded.
+fn validation_failure(index: usize, action: &str, name: &str, err: String) -> Value {
+    json!({
+        "success": false,
+        "error": format!(
+            "operations[{index}] ({action} on '{name}') failed validation: {err} — batch aborted before any snapshot or effect; nothing was changed."
+        ),
+        "failed_index": index,
+        "validated_before_failure": index,
+    })
+}
+
+/// POSIX relative key for the batch virtual overlay.
+fn rel_posix(file_path: &str) -> String {
+    file_path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Content of one skill file in the batch virtual state: the
+/// overlay value when an earlier op touched the file (`None` =
+/// removed), otherwise the current on-disk content.
+fn virtual_read(
+    overlay: &BTreeMap<(String, String), Option<String>>,
+    name: &str,
+    rel: &str,
+    disk_path: &Path,
+) -> Option<String> {
+    match overlay.get(&(name.to_owned(), rel.to_owned())) {
+        Some(value) => value.clone(),
+        None => read_text_lossy(disk_path).ok(),
+    }
+}
+
+/// Directory an op's skill will live in: the discovered entry's
+/// dir, or the dir an earlier `create` op in this batch planned.
+fn planned_skill_dir(
+    name: &str,
+    entry: Option<&SkillEntry>,
+    create_dirs: &BTreeMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    entry
+        .map(|e| e.dir.clone())
+        .or_else(|| create_dirs.get(name).cloned())
+}
+
+/// Full-rewrite validation shared by `edit` and content-mode
+/// `patch` (mirrors `edit_skill` checks, no effects).
+fn validate_full_rewrite(
+    scanner: Option<&dyn SecretScanner>,
+    op: &ManageOp,
+    entry: Option<&SkillEntry>,
+    create_dirs: &BTreeMap<String, PathBuf>,
+    overlay: &mut BTreeMap<(String, String), Option<String>>,
+) -> Result<(), String> {
+    let content = op.content.as_deref().unwrap_or("");
+    if let Some(err) =
+        validate_frontmatter(content).or_else(|| validate_content_size(content, "SKILL.md"))
+    {
+        return Err(err);
+    }
+    let dir = planned_skill_dir(&op.name, entry, create_dirs)
+        .ok_or_else(|| skill_not_found_error(&op.name, ""))?;
+    let before = virtual_read(overlay, &op.name, "SKILL.md", &dir.join("SKILL.md"));
+    if let Some(err) = description_budget_error(content, before.as_deref()) {
+        return Err(err);
+    }
+    if let Some(err) = scan_refusal(scanner, content) {
+        return Err(err);
+    }
+    overlay.insert(
+        (op.name.clone(), "SKILL.md".to_owned()),
+        Some(content.to_owned()),
+    );
+    Ok(())
+}
+
+/// Full pre-effect validation of one batch op against the virtual
+/// state earlier ops leave behind. Mirrors the per-action appliers'
+/// checks (resolve targets, scan supplied/resulting content,
+/// frontmatter/shape guards, patch matching) so an op that passes
+/// here fails at apply time only on real I/O errors, which the
+/// snapshot rollback then covers honestly. Locks are checked by
+/// the caller (`locked_refusal`), as in the appliers' caller.
+fn validate_batch_op(
+    ctx: &ManageContext,
+    scanner: Option<&dyn SecretScanner>,
+    op: &ManageOp,
+    entry: Option<&SkillEntry>,
+    create_dirs: &mut BTreeMap<String, PathBuf>,
+    overlay: &mut BTreeMap<(String, String), Option<String>>,
+) -> Result<(), String> {
+    match op.action.as_str() {
+        "create" => {
+            let content = op.content.as_deref().unwrap_or("");
+            if let Some(existing) = entry {
+                return Err(format!(
+                    "A skill named '{}' already exists at {}.",
+                    op.name,
+                    existing.dir.display()
+                ));
+            }
+            if let Some(err) = validate_frontmatter(content)
+                .or_else(|| validate_content_size(content, "SKILL.md"))
+                .or_else(|| description_budget_error(content, None))
+            {
+                return Err(err);
+            }
+            if let Some(err) = scan_refusal(scanner, content) {
+                return Err(err);
+            }
+            overlay.insert(
+                (op.name.clone(), "SKILL.md".to_owned()),
+                Some(content.to_owned()),
+            );
+            create_dirs.insert(op.name.clone(), resolve_create_dir(ctx, op));
+            Ok(())
+        }
+        "edit" => validate_full_rewrite(scanner, op, entry, create_dirs, overlay),
+        "patch" => {
+            // Content-only patch is a full rewrite (as in `patch_skill`).
+            if op.content.as_deref().is_some_and(|c| !c.is_empty()) {
+                return validate_full_rewrite(scanner, op, entry, create_dirs, overlay);
+            }
+            let old_string = op.old_string.as_deref().unwrap_or("");
+            let new_string = op.new_string.as_deref().unwrap_or("");
+            if old_string == new_string {
+                return Err(
+                    "old_string and new_string are identical; nothing would change. Provide a different replacement."
+                        .to_owned(),
+                );
+            }
+            let dir = planned_skill_dir(&op.name, entry, create_dirs)
+                .ok_or_else(|| skill_not_found_error(&op.name, ""))?;
+            let file_path = op.file_path.as_deref().filter(|p| !p.trim().is_empty());
+            let (target, rel) = match file_path {
+                Some(file_path) => {
+                    if let Some(err) = validate_file_path(file_path) {
+                        return Err(err);
+                    }
+                    let target = resolve_within_skill_dir(&dir, file_path)?;
+                    (target, rel_posix(file_path))
+                }
+                None => (dir.join("SKILL.md"), "SKILL.md".to_owned()),
+            };
+            let label = file_path.unwrap_or("SKILL.md");
+            let content = virtual_read(overlay, &op.name, &rel, &target)
+                .ok_or_else(|| format!("File not found: {rel}"))?;
+            let matches = content.matches(old_string).count();
+            if matches == 0 {
+                return Err(format!(
+                    "No exact match for old_string in {label} of skill '{}'. Read the file via skill_view and copy the snippet verbatim.",
+                    op.name
+                ));
+            }
+            if matches > 1 && !op.replace_all {
+                return Err(format!(
+                    "old_string occurs {matches} times in {label} of skill '{}'; refusing to guess. Add surrounding context to make it unique, or pass replace_all=true.",
+                    op.name
+                ));
+            }
+            let new_content = if op.replace_all {
+                content.replace(old_string, new_string)
+            } else {
+                content.replacen(old_string, new_string, 1)
+            };
+            if let Some(err) = validate_content_size(&new_content, label) {
+                return Err(err);
+            }
+            let is_skill_md = target == dir.join("SKILL.md");
+            if file_path.is_none()
+                && let Some(err) = validate_frontmatter(&new_content)
+            {
+                return Err(format!("Patch would break SKILL.md structure: {err}"));
+            }
+            if is_skill_md && let Some(err) = description_budget_error(&new_content, Some(&content))
+            {
+                return Err(err);
+            }
+            if let Some(err) = scan_refusal(scanner, &new_content) {
+                return Err(err);
+            }
+            overlay.insert((op.name.clone(), rel), Some(new_content));
+            Ok(())
+        }
+        "write_file" => {
+            let file_path = op.file_path.as_deref().unwrap_or("");
+            if let Some(err) = validate_file_path(file_path) {
+                return Err(err);
+            }
+            let content = op.file_content.as_deref().unwrap_or("");
+            if content.len() > MAX_SKILL_FILE_BYTES {
+                return Err(format!(
+                    "File content is {} bytes (limit: {} bytes / 1 MiB). Consider splitting into smaller files.",
+                    grouped(content.len()),
+                    grouped(MAX_SKILL_FILE_BYTES)
+                ));
+            }
+            if let Some(err) = validate_content_size(content, file_path) {
+                return Err(err);
+            }
+            let dir = planned_skill_dir(&op.name, entry, create_dirs).ok_or_else(|| {
+                skill_not_found_error(&op.name, " Create it first with action='create'.")
+            })?;
+            let target = resolve_within_skill_dir(&dir, file_path)?;
+            if target == dir.join("SKILL.md") {
+                if let Some(err) = validate_frontmatter(content) {
+                    return Err(err);
+                }
+                let before = virtual_read(overlay, &op.name, "SKILL.md", &target);
+                if let Some(err) = description_budget_error(content, before.as_deref()) {
+                    return Err(err);
+                }
+            }
+            if let Some(err) = scan_refusal(scanner, content) {
+                return Err(err);
+            }
+            overlay.insert(
+                (op.name.clone(), rel_posix(file_path)),
+                Some(content.to_owned()),
+            );
+            Ok(())
+        }
+        "remove_file" => {
+            let file_path = op.file_path.as_deref().unwrap_or("");
+            if let Some(err) = validate_file_path(file_path) {
+                return Err(err);
+            }
+            let dir = planned_skill_dir(&op.name, entry, create_dirs)
+                .ok_or_else(|| skill_not_found_error(&op.name, ""))?;
+            let target = resolve_within_skill_dir(&dir, file_path)?;
+            let rel = rel_posix(file_path);
+            if virtual_read(overlay, &op.name, &rel, &target).is_none() {
+                return Err(format!(
+                    "File '{file_path}' not found in skill '{}'.",
+                    op.name
+                ));
+            }
+            overlay.insert((op.name.clone(), rel), None);
+            Ok(())
+        }
+        // Unreachable: the batch loop refuses non-batchable actions
+        // (and handles delete) before validation.
+        _ => Ok(()),
+    }
+}
+
 /// Apply an atomic multi-op batch (upstream `_skill_manage_batch`):
-/// shape-check everything before any effect, snapshot every touched
-/// skill, apply in order, roll ALL of them back on any failure.
-/// `delete` is legal only as the sole op.
+/// fully validate every op before any snapshot copy or effect,
+/// snapshot every touched skill (opaque dir names), apply in
+/// order, roll ALL of them back on any failure. Ledger/audit
+/// recording is deferred until the batch succeeds, so rolled-back
+/// ops leave no trace there. `delete` is legal only as the sole op.
 pub fn apply_manage_batch(
     ctx: &ManageContext,
     scanner: Option<&Arc<dyn SecretScanner>>,
@@ -1355,8 +1817,20 @@ pub fn apply_manage_batch(
         }
         return apply_manage_op(ctx, scanner, &op);
     }
-    // Preflight: shapes, names, categories, locked state — no effects.
+    // Preflight: shape-check and fully validate EVERY op before
+    // any snapshot copy or effect — names, categories, resolved
+    // targets, frontmatter/sizes, secret scans, locks, and patch
+    // matching against the virtual state earlier ops leave behind
+    // (`validate_batch_op`). A refusal here changes nothing: no
+    // snapshot is taken and no ledger/audit entry is written.
+    let scanner_ref = scanner.map(|s| s.as_ref() as &dyn SecretScanner);
     let mut names: Vec<String> = Vec::with_capacity(operations.len());
+    let mut entries: BTreeMap<String, Option<SkillEntry>> = BTreeMap::new();
+    let mut create_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    // Virtual file contents keyed by (skill name, POSIX rel path):
+    // `Some(content)` after an op writes the file, `None` after an
+    // op removes it; misses fall through to disk.
+    let mut overlay: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
     for (i, op) in operations.iter().enumerate() {
         if op.action.is_empty() {
             return refusal(format!("operations[{i}] needs an 'action'."));
@@ -1386,6 +1860,20 @@ pub fn apply_manage_batch(
                 op.action
             ));
         }
+        // Name validation mirrors `apply_manage_op` (basename for
+        // non-create actions) so a name that would fail at apply
+        // time is refused before any snapshot copy.
+        let name_to_validate: String = if op.action == "create" {
+            name.clone()
+        } else {
+            Path::new(&name)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.clone())
+        };
+        if let Some(err) = validate_name(&name_to_validate) {
+            return validation_failure(i, &op.action, &name, err);
+        }
         if op.action == "create"
             && let Some(cat_err) = validate_category(op.category.as_deref())
         {
@@ -1396,15 +1884,24 @@ pub fn apply_manage_batch(
                 "operations[{i}]: create for '{name}' must precede that skill's other ops."
             ));
         }
-        let entry = if op.action == "create" {
-            None
-        } else {
-            find_skill(ctx, &name)
-        };
+        let entry = entries
+            .entry(name.clone())
+            .or_insert_with(|| find_skill(ctx, &name))
+            .clone();
         let mut guard_op = resolved.clone();
         guard_op.name = name.clone();
         if let Some(payload) = locked_refusal(ctx, &guard_op, entry.as_ref()) {
             return payload;
+        }
+        if let Err(err) = validate_batch_op(
+            ctx,
+            scanner_ref,
+            &resolved,
+            entry.as_ref(),
+            &mut create_dirs,
+            &mut overlay,
+        ) {
+            return validation_failure(i, &op.action, &name, err);
         }
         names.push(name);
     }
@@ -1429,30 +1926,39 @@ pub fn apply_manage_batch(
         }
         touched.insert((names[i].clone(), target));
     }
-    // Snapshot every touched skill before the first effect.
+    // Snapshot every touched skill before the first effect. Dir
+    // names are opaque (counter + pid): a supplied skill name —
+    // path-shaped or not — never contributes a path component, so
+    // no snapshot copy can land outside the temp snapshot root.
     let snap_root = match tempfile::tempdir() {
         Ok(dir) => dir,
         Err(e) => return refusal(format!("Could not snapshot skills for atomic batch: {e}")),
     };
     let mut snapshots: BTreeMap<String, Snapshot> = BTreeMap::new();
-    for (i, op) in operations.iter().enumerate() {
-        let name = &names[i];
+    for name in &names {
         if snapshots.contains_key(name) {
             continue;
         }
-        let existing = find_skill(ctx, name);
-        let (pre_dir, snap_dir, pre_existed_empty) = match &existing {
+        let existing = entries.get(name).and_then(|e| e.as_ref());
+        let (pre_dir, snap_dir, pre_existed_empty) = match existing {
             Some(entry) => {
-                let snap = snap_root.path().join(name);
+                let snap = opaque_snapshot_dir(snap_root.path());
                 if let Err(e) = copy_tree(&entry.dir, &snap) {
                     return refusal(format!("Could not snapshot '{name}' for atomic batch: {e}"));
                 }
                 (Some(entry.dir.clone()), Some(snap), false)
             }
             None => {
-                let mut resolved = op.clone();
-                resolved.name = name.clone();
-                let target = resolve_create_dir(ctx, &resolved);
+                // Created by this batch (preflight registered its
+                // dir); the fallback only guards unreachable state.
+                let target = create_dirs.get(name).cloned().unwrap_or_else(|| {
+                    ctx.create_root.join(
+                        Path::new(name)
+                            .file_name()
+                            .map(|n| n.to_os_string())
+                            .unwrap_or_else(|| name.into()),
+                    )
+                });
                 let empty = std::fs::symlink_metadata(&target).is_ok_and(|m| {
                     !m.file_type().is_symlink()
                         && m.is_dir()
@@ -1471,10 +1977,15 @@ pub fn apply_manage_batch(
         );
     }
     let mut results: Vec<Value> = Vec::with_capacity(operations.len());
+    let mut payloads: Vec<Value> = Vec::with_capacity(operations.len());
     for (i, op) in operations.iter().enumerate() {
         let mut resolved = op.clone();
         resolved.name = names[i].clone();
-        let payload = apply_manage_op(ctx, scanner, &resolved);
+        // Deferred ledger/audit: `record_success` runs only after
+        // every op succeeds (below), so a batch that fails here
+        // and rolls back leaves no usage-ledger or audit trace of
+        // the reverted ops.
+        let payload = apply_manage_op_inner(ctx, scanner, &resolved, false);
         if payload.get("success").and_then(Value::as_bool) != Some(true) {
             let (note, rollback_failed) = rollback_batch(ctx, &snapshots, snap_root.path());
             let error = payload
@@ -1508,6 +2019,7 @@ pub fn apply_manage_batch(
             }
             return failure;
         }
+        payloads.push(payload);
         results.push(json!({
             "name": names[i],
             "action": op.action,
@@ -1515,11 +2027,33 @@ pub fn apply_manage_batch(
             "success": true,
         }));
     }
-    json!({
+    // The batch succeeded: now (and only now) record the
+    // usage-ledger and audit side effects for every op, surfacing
+    // telemetry failures on the batch payload instead of hiding
+    // them (`record_success` annotates each op payload; the batch
+    // payload carries the flattened warnings).
+    let mut ledger_warnings: Vec<String> = Vec::new();
+    for (i, payload) in payloads.iter_mut().enumerate() {
+        let mut resolved = operations[i].clone();
+        resolved.name = names[i].clone();
+        record_success(ctx, &resolved, payload);
+        if let Some(warnings) = payload.get("ledger_warnings").and_then(Value::as_array) {
+            ledger_warnings.extend(
+                warnings
+                    .iter()
+                    .filter_map(|w| w.as_str().map(ToOwned::to_owned)),
+            );
+        }
+    }
+    let mut success = json!({
         "success": true,
         "operations_applied": results.len(),
         "results": results,
-    })
+    });
+    if !ledger_warnings.is_empty() {
+        success["ledger_warnings"] = json!(ledger_warnings);
+    }
+    success
 }
 
 #[cfg(test)]
@@ -1572,5 +2106,123 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(100_000), "100,000");
         assert_eq!(grouped(1_048_576), "1,048,576");
+    }
+
+    #[test]
+    fn opaque_snapshot_dirs_stay_inside_the_snapshot_root() {
+        let root = Path::new("/tmp/snap-root");
+        let first = opaque_snapshot_dir(root);
+        let second = opaque_snapshot_dir(root);
+        assert_ne!(first, second);
+        for dir in [&first, &second] {
+            assert_eq!(dir.parent(), Some(root));
+            assert!(
+                dir.file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .starts_with("snap-"),
+                "{dir:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_preserves_symlinks_as_links_and_refuses_other_types() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("realdir")).expect("mkdir");
+        std::fs::write(src.join("real.txt"), "real body").expect("write");
+        std::fs::write(src.join("realdir/inner.txt"), "inner").expect("write");
+        std::os::unix::fs::symlink("real.txt", src.join("filelink")).expect("link");
+        std::os::unix::fs::symlink("realdir", src.join("dirlink")).expect("link");
+        std::os::unix::fs::symlink("nowhere", src.join("dangling")).expect("link");
+
+        let snap = dir.path().join("snap");
+        copy_tree(&src, &snap).expect("copy preserves links");
+        for link in ["filelink", "dirlink", "dangling"] {
+            let meta = std::fs::symlink_metadata(snap.join(link)).expect("stat");
+            assert!(meta.file_type().is_symlink(), "{link} must stay a link");
+        }
+        assert_eq!(
+            std::fs::read_link(snap.join("filelink")).expect("read_link"),
+            Path::new("real.txt")
+        );
+        assert_eq!(
+            std::fs::read_link(snap.join("dirlink")).expect("read_link"),
+            Path::new("realdir")
+        );
+        // Rollback uses the same copy: links survive the round trip.
+        let restored = dir.path().join("restored");
+        copy_tree(&snap, &restored).expect("restore preserves links");
+        assert!(
+            std::fs::symlink_metadata(restored.join("filelink"))
+                .expect("stat")
+                .file_type()
+                .is_symlink()
+        );
+
+        // A fifo is neither regular, directory, nor link: refused.
+        let status = std::process::Command::new("mkfifo")
+            .arg(src.join("pipe"))
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let err = copy_tree(&src, &dir.path().join("snap2")).expect_err("fifo refused");
+        assert!(err.contains("unsupported file type"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolver_refuses_escapes_and_bad_names_but_allows_in_root_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("evil")).expect("mkdir");
+        std::fs::write(outside.join("evil/SKILL.md"), "outside body").expect("write");
+        std::fs::create_dir_all(outside.join("catonly")).expect("mkdir");
+        std::fs::write(outside.join("catonly/SKILL.md"), "cat body").expect("write");
+        std::fs::create_dir_all(root.join("good")).expect("mkdir");
+        std::fs::write(root.join("good/SKILL.md"), "good body").expect("write");
+        std::os::unix::fs::symlink(outside.join("evil"), root.join("evil")).expect("link");
+        std::os::unix::fs::symlink(&outside, root.join("catlink")).expect("link");
+        // In-root alias: link to a real skill dir inside the root.
+        std::os::unix::fs::symlink(root.join("good"), root.join("alias")).expect("link");
+        // SKILL.md symlink landing in a sibling skill (inside the
+        // root, outside its own skill dir): refused.
+        std::fs::create_dir_all(root.join("weird")).expect("mkdir");
+        std::os::unix::fs::symlink(root.join("good/SKILL.md"), root.join("weird/SKILL.md"))
+            .expect("link");
+
+        let roots = vec![root.clone()];
+        // Symlinked skill dir escaping the root: refused by name.
+        let err = resolve_skill_file_in_roots(&roots, "evil").expect_err("escape refused");
+        assert!(err.contains("outside"), "{err}");
+        // Symlinked category dir escaping the root: a skill only
+        // reachable through the linked category is refused too.
+        let err = resolve_skill_file_in_roots(&roots, "catonly").expect_err("escape refused");
+        assert!(err.contains("outside"), "{err}");
+        // SKILL.md resolving outside its own skill dir: refused.
+        let err = resolve_skill_file_in_roots(&roots, "weird").expect_err("escape refused");
+        assert!(err.contains("outside its skill directory"), "{err}");
+        // Lexically invalid names: refused before any fs touch
+        // (this is the preload path too — same resolver).
+        for bad in ["../evil", "a/b", "a\\b", "/etc/passwd", ".", "..", ""] {
+            assert!(resolve_skill_file_in_roots(&roots, bad).is_err(), "{bad:?}");
+        }
+        // Contained skills resolve; in-root alias follows the
+        // documented canonical-containment policy.
+        let good = resolve_skill_file_in_roots(&roots, "good")
+            .expect("resolve")
+            .expect("found");
+        assert_eq!(std::fs::read_to_string(&good).expect("read"), "good body");
+        let alias = resolve_skill_file_in_roots(&roots, "alias")
+            .expect("resolve")
+            .expect("found");
+        assert_eq!(alias, good);
+        assert_eq!(
+            resolve_skill_file_in_roots(&roots, "ghost").expect("resolve"),
+            None
+        );
     }
 }

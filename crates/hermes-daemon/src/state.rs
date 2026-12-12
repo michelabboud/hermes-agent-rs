@@ -55,6 +55,13 @@ pub struct RuntimeState {
     /// trigger and ticker paths (production builds the real
     /// agent-turn port; tests substitute a fake).
     cron_turn_port: Mutex<Option<std::sync::Arc<dyn hermes_cron::CronTurnPort>>>,
+    /// Process env captured once at daemon startup (transport
+    /// keys only). `serve_daemon` replaces the default capture
+    /// with the one Arc shared by every driver; the dashboard
+    /// manual trigger resolves its profile secrets against the
+    /// same snapshot. Process env is never mutated for `.env`
+    /// layering.
+    env_snapshot: Mutex<std::sync::Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>>,
     inflight: AtomicUsize,
     received: AtomicUsize,
     completed: AtomicUsize,
@@ -74,6 +81,9 @@ impl RuntimeState {
             scheduler_active: AtomicBool::new(false),
             python_root: Mutex::new(None),
             cron_turn_port: Mutex::new(None),
+            env_snapshot: Mutex::new(std::sync::Arc::new(
+                hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+            )),
             inflight: AtomicUsize::new(0),
             received: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
@@ -155,6 +165,28 @@ impl RuntimeState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Process-env snapshot captured once at startup; the
+    /// dashboard trigger builds its production turn port over
+    /// exactly this snapshot.
+    pub fn env_snapshot(&self) -> std::sync::Arc<hermes_agent::turn_factory::ProcessEnvSnapshot> {
+        self.env_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replace the captured process-env snapshot (daemon
+    /// startup: the single capture shared by all drivers).
+    pub fn set_env_snapshot(
+        &self,
+        snapshot: std::sync::Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    ) {
+        *self
+            .env_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
     }
 
     /// Inject a cron turn port (tests; production leaves unset

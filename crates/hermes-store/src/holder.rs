@@ -2,7 +2,10 @@
 //!
 //! [`StoreHolder::open_own_db`] opens *only* the path it is given (tests
 //! pass throwaway paths inside `tempfile::TempDir`s; never a Python-owned
-//! database), puts the connection in WAL mode with `foreign_keys=ON` and
+//! database — [`guard_owned_db_path`] refuses the Python live DB
+//! lexically and after canonicalization, plus any existing file that
+//! resolves outside its own directory, before any lock or DB is
+//! touched), puts the connection in WAL mode with `foreign_keys=ON` and
 //! a 1000 ms busy timeout, and initializes the schema inside a
 //! `BEGIN IMMEDIATE` transaction with the Python ordering: `SCHEMA_SQL`,
 //! column reconciliation, the two PK heals, the state-meta/platform
@@ -75,11 +78,38 @@ const WRITE_RETRY_SLOW_MAX_S: f64 = 1.000;
 pub struct StoreHolder {
     path: PathBuf,
     conn: Mutex<Connection>,
-    // The fd-lock guard borrows the RwLock; the RwLock is leaked at open so
-    // the guard can be stored without a self-referential struct. The lock
-    // itself is released on holder drop when the guard drops (the leaked
-    // RwLock allocation is one per open).
-    _writer_guard: fd_lock::RwLockWriteGuard<'static, File>,
+    _writer_lock: OwnedWriterLock,
+}
+
+/// Owned writer lock: the `RwLock` lives in a `Box` owned by this
+/// struct and the write guard borrows it, so dropping the holder
+/// unlocks and then closes the lock file's fd. (Leaking the
+/// `RwLock` instead would leak one fd per open — and one per
+/// contended lock attempt — forever.)
+struct OwnedWriterLock {
+    // Declaration order is drop order: the guard unlocks first,
+    // then the boxed lock (and its file) drops and closes.
+    _guard: fd_lock::RwLockWriteGuard<'static, File>,
+    _lock: Box<fd_lock::RwLock<File>>,
+}
+
+impl OwnedWriterLock {
+    fn from_parts(
+        lock: Box<fd_lock::RwLock<File>>,
+        guard: fd_lock::RwLockWriteGuard<'static, File>,
+    ) -> Self {
+        // SAFETY (at the `transmute` call site in
+        // `acquire_writer_lock`): the guard borrows the `RwLock`
+        // inside the box. The box allocation never moves for the
+        // life of this struct (moving the struct moves only the
+        // box pointer), and the guard field is declared before
+        // `lock`, so the guard is dropped before the lock it
+        // borrows.
+        Self {
+            _guard: guard,
+            _lock: lock,
+        }
+    }
 }
 
 /// Whether a rusqlite failure is lock contention worth a jittered retry
@@ -218,14 +248,7 @@ impl StoreHolder {
     /// budget in seconds. The public open uses [`WRITE_PATIENCE_S`]; tests
     /// pass a short budget so contention fails fast instead of waiting.
     fn open_own_db_patience(path: &Path, lock_patience_s: f64) -> StoreResult<Self> {
-        if is_python_live_db_path(path) {
-            return Err(StoreError::Contracts(
-                hermes_contracts::ContractsError::InvalidInput(format!(
-                    "refusing to open Python live database at {}: Rust owns its own profile DB; import into it instead of opening this file",
-                    path.display()
-                )),
-            ));
-        }
+        guard_owned_db_path(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -239,8 +262,7 @@ impl StoreHolder {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        let writer_guard: fd_lock::RwLockWriteGuard<'static, File> =
-            acquire_writer_lock(&lock_file, &lock_path, path, lock_patience_s)?;
+        let writer_lock = acquire_writer_lock(lock_file, &lock_path, path, lock_patience_s)?;
 
         let mut conn = Connection::open(path)?;
         conn.execute_batch(
@@ -295,7 +317,7 @@ impl StoreHolder {
         Ok(Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
-            _writer_guard: writer_guard,
+            _writer_lock: writer_lock,
         })
     }
 
@@ -910,24 +932,33 @@ fn next_title_in_lineage(conn: &Connection, parent_title: &str) -> StoreResult<S
 /// file), retry `try_write` until the patience budget expires, then fail
 /// with [`StoreError::WriterLockHeld`] naming the database and holder.
 fn acquire_writer_lock(
-    lock_file: &File,
+    lock_file: File,
     lock_path: &Path,
     db_path: &Path,
     patience_s: f64,
-) -> StoreResult<fd_lock::RwLockWriteGuard<'static, File>> {
-    // Each attempt wraps a `try_clone` of the lock file (a dup shares the
-    // open file description, so flock semantics are unchanged) in a fresh
-    // leaked `RwLock`; a failed attempt leaks that small box and fd, which
-    // is bounded by the patience budget and only on the contended path.
+) -> StoreResult<OwnedWriterLock> {
+    // One owned `RwLock` for the whole patience loop: retries reuse
+    // it, so a contended open leaks no fd per attempt, and the
+    // winner's lock (with its file) is owned by the holder and
+    // closed on drop.
+    let mut lock = Box::new(fd_lock::RwLock::new(lock_file));
     let started = Instant::now();
     let mut announced = false;
     loop {
-        let lock: &'static mut fd_lock::RwLock<File> =
-            Box::leak(Box::new(fd_lock::RwLock::new(lock_file.try_clone()?)));
-        match lock.try_write() {
+        let acquired = match lock.try_write() {
             Ok(guard) => {
                 record_holder_pid(&guard);
-                return Ok(guard);
+                // SAFETY: the guard borrows the `RwLock` inside
+                // the box below. The box allocation never moves
+                // for the life of `OwnedWriterLock` (moving the
+                // struct moves only the box pointer), and the
+                // guard field is declared before `lock`, so the
+                // guard is dropped before the lock it borrows.
+                // Extending the lifetime here also ends the borrow
+                // of `lock`, letting the box move into the struct.
+                let guard: fd_lock::RwLockWriteGuard<'static, File> =
+                    unsafe { std::mem::transmute(guard) };
+                Some(guard)
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if !announced {
@@ -956,15 +987,19 @@ fn acquire_writer_lock(
                     });
                 }
                 std::thread::sleep(Duration::from_millis(250));
+                None
             }
             Err(err) => return Err(err.into()),
+        };
+        if let Some(guard) = acquired {
+            return Ok(OwnedWriterLock::from_parts(lock, guard));
         }
     }
 }
 
 /// Stamp this process's PID into the lock file so a contender can name
 /// the holder. Best-effort: the lock itself is already held.
-fn record_holder_pid(guard: &fd_lock::RwLockWriteGuard<'static, File>) {
+fn record_holder_pid(guard: &fd_lock::RwLockWriteGuard<'_, File>) {
     let mut file: &File = guard;
     if file.seek(SeekFrom::Start(0)).is_ok() {
         let _ = file.set_len(0);
@@ -1124,6 +1159,126 @@ pub(crate) fn writer_lock_path(path: &Path) -> PathBuf {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "state.db".to_owned());
     path.with_file_name(format!("{file_name}.writer.lock"))
+}
+
+/// Constraint 1 guard, symlink-aware: refuse to open `path` when it
+/// is the Python live DB either lexically (the
+/// [`is_python_live_db_path`] shape) or after canonicalization —
+/// a symlinked `state.db`, or a symlinked profile directory,
+/// resolving onto `<home>/.hermes/state.db` must not pass. Also
+/// refuse when an existing database file resolves outside its own
+/// directory (a `state.db` symlink aliasing another profile's DB):
+/// the resolved parent must stay the expected profile home.
+/// Runs before any lock file or database is touched, and creates
+/// nothing. Shared by the writer holder and the read-only door so
+/// every store caller inherits the same boundary.
+pub fn guard_owned_db_path(path: &Path) -> StoreResult<()> {
+    if is_python_live_db_path(path) {
+        return Err(python_live_refusal(path, path));
+    }
+    let canonical_parent = canonical_parent_dir(path)?;
+    let file_name = path.file_name().map(|name| name.to_os_string());
+    // An existing entry (including a dangling symlink) must resolve;
+    // an absent file resolves through its canonical parent instead.
+    let entry_exists = path.symlink_metadata().is_ok();
+    let resolved = if entry_exists {
+        match path.canonicalize() {
+            Ok(resolved) => resolved,
+            Err(source) => {
+                return Err(StoreError::Contracts(
+                    hermes_contracts::ContractsError::InvalidInput(format!(
+                        "refusing to open database at {}: it cannot be resolved ({source}); \
+                         a symlink alias must not be followed into another home",
+                        path.display()
+                    )),
+                ));
+            }
+        }
+    } else {
+        match file_name {
+            Some(name) => canonical_parent.join(name),
+            None => canonical_parent.clone(),
+        }
+    };
+    // Checked for absent files too: creating through a symlinked
+    // parent would mint the Python live DB.
+    if is_python_live_db_path(&resolved) {
+        return Err(python_live_refusal(path, &resolved));
+    }
+    if entry_exists
+        && let Some(resolved_parent) = resolved.parent()
+        && resolved_parent != canonical_parent
+    {
+        return Err(StoreError::Contracts(
+            hermes_contracts::ContractsError::InvalidInput(format!(
+                "refusing to open database at {}: it resolves to {}, outside its profile \
+                 home directory {}; remove the symlink alias or import into an owned DB instead",
+                path.display(),
+                resolved.display(),
+                canonical_parent.display()
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// The Constraint 1 refusal error, naming the given path and (when
+/// different) the canonical path it resolves to.
+fn python_live_refusal(path: &Path, resolved: &Path) -> StoreError {
+    let via = if resolved == path {
+        String::new()
+    } else {
+        format!(" (resolving to {})", resolved.display())
+    };
+    StoreError::Contracts(hermes_contracts::ContractsError::InvalidInput(format!(
+        "refusing to open Python live database at {}{via}: Rust owns its own profile DB; import into it instead of opening this file",
+        path.display()
+    )))
+}
+
+/// Canonical form of `path`'s parent directory: the longest existing
+/// ancestor canonicalized (resolving any symlinked components),
+/// with any not-yet-created trailing components appended. Creates
+/// nothing. A bare file name resolves against the current directory.
+fn canonical_parent_dir(path: &Path) -> StoreResult<PathBuf> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    // Absolutize relative parents against the cwd so the ancestor
+    // walk always terminates at an existing root.
+    let absolute = if parent.is_absolute() {
+        parent
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor: &Path = &absolute;
+    loop {
+        if ancestor.symlink_metadata().is_ok() {
+            let mut resolved = ancestor.canonicalize()?;
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return Ok(resolved);
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(up), Some(name)) => {
+                missing.push(name.to_os_string());
+                ancestor = up;
+            }
+            // Unreachable for absolute paths (the root exists), but
+            // fail closed rather than guessing a resolution.
+            _ => {
+                return Err(StoreError::Contracts(
+                    hermes_contracts::ContractsError::InvalidInput(format!(
+                        "refusing to open database at {}: its directory cannot be resolved",
+                        path.display()
+                    )),
+                ));
+            }
+        }
+    }
 }
 
 /// Constraint 1 guard: the Python install's live default-profile DB is

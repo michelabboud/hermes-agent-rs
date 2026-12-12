@@ -69,6 +69,25 @@ pub trait GoalsTurnPort: Send + Sync {
         source: &str,
         prompt: &str,
     ) -> Result<String, String>;
+    /// Turn over the watcher cycle's already-open `state.db`
+    /// holder. The watcher holds the profile's writer lock for
+    /// the whole cycle, so a turn that opens a second holder for
+    /// the same file waits out the 20 s lock patience and fails;
+    /// production-shaped ports MUST run through this shared
+    /// holder (see `run_unattended_turn_with_store`). The default
+    /// forwards to [`Self::run_turn`] for seams whose turns never
+    /// open `state.db` themselves.
+    fn run_turn_with_store(
+        &self,
+        info: &ProfileInfo,
+        session_id: &str,
+        source: &str,
+        prompt: &str,
+        store: Option<Arc<hermes_store::StoreHolder>>,
+    ) -> Result<String, String> {
+        let _ = store;
+        self.run_turn(info, session_id, source, prompt)
+    }
     /// Transport preflight (missing key skips the profile).
     fn preflight(&self, info: &ProfileInfo) -> Result<(), String> {
         let _ = info;
@@ -77,7 +96,25 @@ pub trait GoalsTurnPort: Send + Sync {
 }
 
 /// Production turn port over the W3 unattended-turn pipeline.
-pub struct ProductionGoalsTurnPort;
+/// Holds the process-env snapshot captured once at daemon
+/// startup; each profile's `.env` resolves against it per turn.
+pub struct ProductionGoalsTurnPort {
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+}
+
+impl ProductionGoalsTurnPort {
+    pub fn new(env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>) -> Self {
+        Self { env_snapshot }
+    }
+}
+
+impl Default for ProductionGoalsTurnPort {
+    fn default() -> Self {
+        Self::new(Arc::new(
+            hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+        ))
+    }
+}
 
 impl GoalsTurnPort for ProductionGoalsTurnPort {
     fn run_turn(
@@ -87,25 +124,60 @@ impl GoalsTurnPort for ProductionGoalsTurnPort {
         source: &str,
         prompt: &str,
     ) -> Result<String, String> {
+        self.run_turn_with_store(info, session_id, source, prompt, None)
+    }
+
+    fn run_turn_with_store(
+        &self,
+        info: &ProfileInfo,
+        session_id: &str,
+        source: &str,
+        prompt: &str,
+        store: Option<Arc<hermes_store::StoreHolder>>,
+    ) -> Result<String, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("cannot build turn runtime: {e}"))?;
-        runtime
-            .block_on(hermes_agent::turn_factory::run_unattended_turn(
+        let secrets = info.secrets(&self.env_snapshot);
+        // With a shared cycle holder the turn runs on it directly
+        // (no second open against the watcher's writer lock);
+        // without one it opens the profile's own holder as before.
+        let turn = match store {
+            Some(holder) => {
+                runtime.block_on(hermes_agent::turn_factory::run_unattended_turn_with_store(
+                    &info.home,
+                    &info.name,
+                    info.python_root.as_deref(),
+                    &secrets,
+                    &info.skills_roots(),
+                    session_id,
+                    prompt,
+                    source,
+                    holder,
+                ))
+            }
+            None => runtime.block_on(hermes_agent::turn_factory::run_unattended_turn(
                 &info.home,
                 &info.name,
                 info.python_root.as_deref(),
+                &secrets,
                 &info.skills_roots(),
                 session_id,
                 prompt,
                 source,
-            ))
-            .map(|outcome| outcome.text)
+            )),
+        };
+        turn.map(|outcome| outcome.text)
     }
 
     fn preflight(&self, info: &ProfileInfo) -> Result<(), String> {
-        hermes_agent::turn_factory::cron_preflight(&info.home, info.python_root.as_deref())
+        let secrets = info.secrets(&self.env_snapshot);
+        hermes_agent::turn_factory::cron_preflight(
+            &info.home,
+            info.python_root.as_deref(),
+            &secrets,
+        )
     }
 }
 
@@ -122,6 +194,11 @@ pub type GateRunnerFactory =
     dyn Fn(&ProfileInfo) -> Arc<dyn hermes_goals::GateRunner> + Send + Sync;
 /// Per-profile `state_meta` store factory.
 pub type GoalsStoreFactory<S> = dyn Fn(&ProfileInfo) -> Result<S, String> + Send + Sync;
+/// Extracts a cycle store's shared `StoreHolder` (the holder the
+/// store wraps) so turns run on it instead of opening a second
+/// holder against the cycle's writer lock.
+pub type SharedHolderExtractor<S> =
+    dyn Fn(&S) -> Option<Arc<hermes_store::StoreHolder>> + Send + Sync;
 
 /// `auxiliary.goal_judge` block (upstream `_aux` shape), read
 /// with the same trimmed-string rules as the CLI judge builder
@@ -233,7 +310,11 @@ impl GoalJudgeTransport {
 /// via the turn factory). Returns `None` — never a fake
 /// transport — for an unknown provider (warning names it) or
 /// when no API key resolves.
-pub fn make_goal_judge(profile_home: &Path, chat_model: &str) -> Option<Arc<GoalJudgeTransport>> {
+pub fn make_goal_judge(
+    profile_home: &Path,
+    chat_model: &str,
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
+) -> Option<Arc<GoalJudgeTransport>> {
     use hermes_agent::turn_factory::{
         VALID_REASONING_EFFORTS, judge_wire_for, make_judge_transport, resolve_judge_base,
         resolve_judge_key,
@@ -253,8 +334,8 @@ pub fn make_goal_judge(profile_home: &Path, chat_model: &str) -> Option<Arc<Goal
         );
         return None;
     };
-    let key = resolve_judge_key(wire, &cfg.api_key, profile_home)?;
-    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home);
+    let key = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets)?;
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
@@ -275,12 +356,25 @@ pub fn make_goal_judge(profile_home: &Path, chat_model: &str) -> Option<Arc<Goal
 /// call (the watcher cycle runs on the blocking pool).
 pub struct ProductionGoalJudge {
     cache: Mutex<HashMap<PathBuf, Option<Arc<GoalJudgeTransport>>>>,
+    /// Process env captured once at daemon startup; each
+    /// profile's judge resolves against it (never process env
+    /// mutation, so one profile's keys cannot shadow another's).
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
 }
 
 impl ProductionGoalJudge {
     pub fn new() -> Self {
+        Self::new_with_env_snapshot(Arc::new(
+            hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+        ))
+    }
+
+    pub fn new_with_env_snapshot(
+        env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    ) -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            env_snapshot,
         }
     }
 
@@ -292,12 +386,13 @@ impl ProductionGoalJudge {
         cache
             .entry(info.home.clone())
             .or_insert_with(|| {
-                hermes_agent::turn_factory::load_profile_dotenv(&info.home);
+                let secrets = info.secrets(&self.env_snapshot);
                 let chat_model = hermes_agent::turn_factory::resolve_chat_model(
                     &info.home,
                     info.python_root.as_deref(),
+                    &secrets,
                 );
-                make_goal_judge(&info.home, &chat_model)
+                make_goal_judge(&info.home, &chat_model, &secrets)
             })
             .clone()
     }
@@ -488,12 +583,20 @@ struct LoopTurnAdapter {
     port: Arc<dyn GoalsTurnPort>,
     info: ProfileInfo,
     session_id: String,
+    /// The cycle's shared `state.db` holder (see
+    /// `GoalsWatcher::holder_of`); loop turns run on it too.
+    store: Option<Arc<hermes_store::StoreHolder>>,
 }
 
 impl hermes_goals::TurnFn for LoopTurnAdapter {
     fn run_turn(&self, prompt: &str) -> Result<String, String> {
-        self.port
-            .run_turn(&self.info, &self.session_id, "loop", prompt)
+        self.port.run_turn_with_store(
+            &self.info,
+            &self.session_id,
+            "loop",
+            prompt,
+            self.store.clone(),
+        )
     }
 }
 
@@ -504,6 +607,12 @@ pub struct GoalsWatcher<S: StateMetaStore + Clone + 'static> {
     root: PathBuf,
     python_root: Option<PathBuf>,
     store_factory: Arc<GoalsStoreFactory<S>>,
+    /// Extracts the cycle store's shared `StoreHolder` (the same
+    /// holder the store wraps) so goal/loop turns run on it via
+    /// `run_turn_with_store` instead of opening a second holder
+    /// against the writer lock this cycle already holds.
+    /// `None` for seams whose turns never open `state.db`.
+    holder_of: Arc<SharedHolderExtractor<S>>,
     turn_port: Arc<dyn GoalsTurnPort>,
     judge: Arc<GoalsJudgeSeam>,
     loop_judge: Arc<LoopJudgeSeam>,
@@ -514,16 +623,39 @@ pub struct GoalsWatcher<S: StateMetaStore + Clone + 'static> {
 
 impl GoalsWatcher<StateMetaHolder> {
     /// Production watcher (real turns/judge/gates, own-profile
-    /// `state.db` stores).
+    /// `state.db` stores), capturing the process env at
+    /// construction.
     pub fn production(root: PathBuf, python_root: Option<PathBuf>) -> Self {
-        let judge = Arc::new(ProductionGoalJudge::new());
+        Self::production_with_env_snapshot(
+            root,
+            python_root,
+            Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
+        )
+    }
+
+    /// Production watcher over a process-env snapshot captured
+    /// once by the caller (daemon startup, shared across the
+    /// turn port and the judge).
+    pub fn production_with_env_snapshot(
+        root: PathBuf,
+        python_root: Option<PathBuf>,
+        env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    ) -> Self {
+        let judge = Arc::new(ProductionGoalJudge::new_with_env_snapshot(
+            env_snapshot.clone(),
+        ));
         let goal_judge = judge.clone();
         let loop_judge = judge.clone();
         GoalsWatcher {
             root,
             python_root,
             store_factory: production_store_factory(),
-            turn_port: Arc::new(ProductionGoalsTurnPort),
+            // Production turns share the cycle's holder: the
+            // watcher holds state.db's writer lock across the
+            // cycle, so a turn opening its own holder would wait
+            // out the 20 s lock patience and fail every turn.
+            holder_of: Arc::new(|store: &StateMetaHolder| Some(store.holder().clone())),
+            turn_port: Arc::new(ProductionGoalsTurnPort::new(env_snapshot)),
             judge: Arc::new(move |info, state, reply, now| {
                 goal_judge.goal_judge(info, state, reply, now)
             }),
@@ -553,6 +685,11 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
             root,
             python_root,
             store_factory,
+            // Injected seams share no holder by default; a seam
+            // whose turns open state.db must supply an extractor
+            // (or be built as production) so its turns run on the
+            // cycle holder instead of contending for the lock.
+            holder_of: Arc::new(|_| None),
             turn_port,
             judge,
             loop_judge,
@@ -608,6 +745,7 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
         gate_runner: &dyn hermes_goals::GateRunner,
         session_id: &str,
         now: f64,
+        shared_holder: Option<Arc<hermes_store::StoreHolder>>,
     ) -> i64 {
         let mut pending: Option<String> = None;
         let mut turns: i64 = 0;
@@ -672,8 +810,17 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
                 return turns;
             };
             // No fake firing: evaluation below only ever sees a
-            // reply a real turn seam actually returned.
-            let reply = match self.turn_port.run_turn(info, session_id, "goal", &prompt) {
+            // reply a real turn seam actually returned. The turn
+            // runs on the cycle's shared holder (this cycle holds
+            // state.db's writer lock; a second open would wait
+            // out the lock patience and fail).
+            let reply = match self.turn_port.run_turn_with_store(
+                info,
+                session_id,
+                "goal",
+                &prompt,
+                shared_holder.clone(),
+            ) {
                 Ok(reply) => reply,
                 Err(error) => {
                     eprintln!(
@@ -733,10 +880,20 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
             };
             let goals = hermes_goals::GoalStore::new(store.clone());
             let loops = LoopStore::new(store.clone());
+            // Same holder the stores above wrap: goal/loop turns
+            // in this cycle run on it (no second writer-lock open).
+            let shared_holder = (self.holder_of)(&store);
             let gate_runner = (self.gate_factory)(&info);
             let mut handled: HashSet<String> = HashSet::new();
             for session_id in Self::session_ids(&store, GOAL_KEY_PREFIX) {
-                let ran = self.drive_goal(&info, &goals, gate_runner.as_ref(), &session_id, now);
+                let ran = self.drive_goal(
+                    &info,
+                    &goals,
+                    gate_runner.as_ref(),
+                    &session_id,
+                    now,
+                    shared_holder.clone(),
+                );
                 report.goal_turns += ran;
                 if ran > 0 {
                     handled.insert(session_id);
@@ -752,6 +909,7 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
                     port: self.turn_port.clone(),
                     info: info.clone(),
                     session_id: session_id.clone(),
+                    store: shared_holder.clone(),
                 };
                 let loop_judge =
                     |goal: &str, reply: &str| (self.loop_judge)(&info, goal, reply, now);
@@ -1067,6 +1225,193 @@ mod tests {
         assert_eq!(state.ticks_fired, 1);
     }
 
+    /// Production-shaped turn seam: like `run_unattended_turn`, it
+    /// uses `state.db` through the holder it is handed (seed the
+    /// session, append the prompt, load it back) and never opens
+    /// a second holder. The plain `run_turn` path refuses, so a
+    /// watcher that fails to share the cycle holder fails loudly
+    /// here instead of silently contending for the writer lock.
+    #[derive(Clone, Default)]
+    struct SharedHolderTurnPort {
+        holder_paths: Arc<Mutex<Vec<PathBuf>>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        bare_calls: Arc<std::sync::atomic::AtomicUsize>,
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl GoalsTurnPort for SharedHolderTurnPort {
+        fn run_turn(
+            &self,
+            _info: &ProfileInfo,
+            _session_id: &str,
+            _source: &str,
+            _prompt: &str,
+        ) -> Result<String, String> {
+            self.bare_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("production-shaped seam must receive the cycle holder".to_owned())
+        }
+
+        fn run_turn_with_store(
+            &self,
+            _info: &ProfileInfo,
+            session_id: &str,
+            source: &str,
+            prompt: &str,
+            store: Option<Arc<hermes_store::StoreHolder>>,
+        ) -> Result<String, String> {
+            use hermes_contracts::SessionPort;
+            let holder = store.ok_or("watcher passed no shared holder")?;
+            self.holder_paths
+                .lock()
+                .unwrap()
+                .push(holder.path().to_path_buf());
+            self.prompts.lock().unwrap().push(prompt.to_owned());
+            let sid = hermes_contracts::SessionId::new(session_id.to_owned());
+            let prompt = prompt.to_owned();
+            let source = source.to_owned();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("cannot build turn runtime: {e}"))?;
+            runtime.block_on(async {
+                holder
+                    .ensure_session(hermes_contracts::EnsureSessionRequest {
+                        session_id: sid.clone(),
+                        source,
+                        parent_session_id: None,
+                        model: None,
+                        user_id: None,
+                        session_key: None,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                holder
+                    .append_messages(hermes_contracts::AppendMessagesRequest {
+                        session_id: sid.clone(),
+                        messages: vec![hermes_contracts::MessageRecord {
+                            role: "user".to_owned(),
+                            content: Some(prompt),
+                            tool_name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                            timestamp: 0.0,
+                            message_uid: None,
+                        }],
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let messages = holder
+                    .load_messages(&sid)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if messages.is_empty() {
+                    return Err("turn wrote no messages through the shared holder".to_owned());
+                }
+                Ok(())
+            })?;
+            let n = self
+                .counter
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            Ok(format!("reply-{n}"))
+        }
+    }
+
+    fn sharing_watcher(
+        root: PathBuf,
+        turn: SharedHolderTurnPort,
+        judge: Arc<GoalsJudgeSeam>,
+    ) -> GoalsWatcher<StateMetaHolder> {
+        let mut watcher = GoalsWatcher::with_seams(
+            root,
+            None,
+            production_store_factory(),
+            Arc::new(turn),
+            judge,
+            Arc::new(|_info, _goal, _reply, _now| {
+                Ok(ParsedJudge {
+                    verdict: JudgeVerdict::Done,
+                    reason: "loop scripted".into(),
+                    parse_failed: false,
+                })
+            }),
+            fake_gate_factory(),
+        );
+        watcher.holder_of = Arc::new(|store: &StateMetaHolder| Some(store.holder().clone()));
+        watcher
+    }
+
+    #[test]
+    fn due_loop_turn_runs_end_to_end_on_shared_cycle_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap();
+            let loops = LoopStore::new(StateMetaHolder::new(Arc::new(holder)));
+            loops
+                .set_loop(
+                    "sess-loop",
+                    &LoopDefinition::new("check ci", LoopCadence::IntervalSeconds(30.0)),
+                    0.0,
+                )
+                .unwrap();
+        }
+        let turn = SharedHolderTurnPort::default();
+        let holder_paths = turn.holder_paths.clone();
+        let bare_calls = turn.bare_calls.clone();
+        let judged: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut watcher = sharing_watcher(root.clone(), turn, scripted_judge(vec![], judged));
+        // The watcher holds state.db's writer lock for the whole
+        // cycle; the turn must complete on the shared holder, not
+        // contend for a second open (20 s patience, then failure).
+        let report = watcher.tick_cycle_at(100.0);
+        assert_eq!(report.loops_driven, 1, "{report:?}");
+        assert_eq!(
+            bare_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "turn never ran down the holder-less path"
+        );
+        assert_eq!(
+            holder_paths.lock().unwrap().as_slice(),
+            &[root.join("state.db")],
+            "turn ran on the cycle store's own holder"
+        );
+        let holder = hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap();
+        let state = LoopStore::new(StateMetaHolder::new(Arc::new(holder)))
+            .get_loop("sess-loop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.ticks_fired, 1);
+    }
+
+    #[test]
+    fn goal_turn_runs_on_shared_cycle_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        seed_goal(&root, "sess1", "ship it", 20);
+        let turn = SharedHolderTurnPort::default();
+        let holder_paths = turn.holder_paths.clone();
+        let bare_calls = turn.bare_calls.clone();
+        let judged: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let judge = scripted_judge(vec![Ok(JudgeVerdict::Done)], judged);
+        let mut watcher = sharing_watcher(root.clone(), turn, judge);
+        let report = watcher.tick_cycle_at(100.0);
+        assert_eq!(report.goal_turns, 1, "{report:?}");
+        assert_eq!(
+            bare_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "goal turn never ran down the holder-less path"
+        );
+        assert_eq!(
+            holder_paths.lock().unwrap().as_slice(),
+            &[root.join("state.db")],
+            "goal turn ran on the cycle store's own holder"
+        );
+        assert_eq!(load_goal(&root, "sess1").status, GoalStatus::Done);
+    }
+
     #[test]
     fn active_goal_defers_loop_for_same_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -1139,8 +1484,16 @@ mod tests {
         assert_eq!(cfg.model, "judge-model");
         assert_eq!(cfg.max_tokens, Some(2048));
         assert_eq!(config_aux_timeout_at(dir.path(), "goal_judge"), Some(12.5));
+        let secrets = hermes_agent::turn_factory::ProfileSecrets::load(
+            &hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
+                &str,
+                &str,
+            )>()),
+            dir.path(),
+            None,
+        );
         assert!(
-            make_goal_judge(dir.path(), "chat-model").is_none(),
+            make_goal_judge(dir.path(), "chat-model", &secrets).is_none(),
             "unknown provider builds no judge (never fake)"
         );
     }

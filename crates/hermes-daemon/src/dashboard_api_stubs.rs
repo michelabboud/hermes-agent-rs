@@ -6,7 +6,12 @@
 //! `{ "detail": "<group> is not available in this build", "error":
 //! "not_implemented" }`. Handlers take no state and perform no I/O,
 //! so a stubbed call can never mutate a profile store, create a
-//! file, or claim work happened. Whole groups register a prefix
+//! file, or claim work happened. The exception is the three
+//! sessions subroutes whose static paths collide with real
+//! session ids (`search`/`import`/`prune`): those probe the
+//! store read-only and defer GET/DELETE to the real handlers
+//! when such a session exists, so a real session is never
+//! shadowed by its namesake stub. Whole groups register a prefix
 //! (`/api/<group>` plus `/api/<group>/{*path}`) so a future real
 //! handler slots in by replacing the stub registration; subroutes
 //! under groups that already have real handlers register their
@@ -31,6 +36,9 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+
+use axum::extract::{Path as AxPath, State};
+use axum::http::{Method, Uri};
 
 use crate::dashboard_api::DashboardState;
 
@@ -135,8 +143,19 @@ pub async fn webapp_access_unavailable() -> Response {
 
 const SESSION_SEARCH_UNAVAILABLE: &str = "session search is not available in this build";
 /// `GET /api/sessions/search` — upstream `sessions.py` search router.
-pub async fn session_search_unavailable() -> Response {
-    not_implemented(SESSION_SEARCH_UNAVAILABLE)
+///
+/// The static stub path collides with a real session id named
+/// `search` (the `/api/sessions/{id}` routes win nowhere against
+/// a static segment), so GET/DELETE defer to the real
+/// detail/delete handler whenever a session with that id
+/// exists; every other method (and a definite absence) keeps
+/// the honest 501.
+pub async fn session_search_unavailable(
+    State(state): State<DashboardState>,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    session_stub_or_real(state, method, uri, "search", SESSION_SEARCH_UNAVAILABLE).await
 }
 
 const SESSION_EXPORT_UNAVAILABLE: &str = "session export is not available in this build";
@@ -147,8 +166,16 @@ pub async fn session_export_unavailable() -> Response {
 
 const SESSION_PRUNE_UNAVAILABLE: &str = "session prune is not available in this build";
 /// `POST /api/sessions/prune` — upstream `sessions.py`.
-pub async fn session_prune_unavailable() -> Response {
-    not_implemented(SESSION_PRUNE_UNAVAILABLE)
+///
+/// POST keeps the honest 501 always; GET/DELETE defer to the
+/// real `/api/sessions/{id}` handlers when a session named
+/// `prune` exists (see [`session_search_unavailable`]).
+pub async fn session_prune_unavailable(
+    State(state): State<DashboardState>,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    session_stub_or_real(state, method, uri, "prune", SESSION_PRUNE_UNAVAILABLE).await
 }
 
 const SESSION_TIMELINE_UNAVAILABLE: &str = "session timeline is not available in this build";
@@ -159,8 +186,40 @@ pub async fn session_timeline_unavailable() -> Response {
 
 const SESSION_IMPORT_UNAVAILABLE: &str = "session import is not available in this build";
 /// `POST /api/sessions/import` — upstream `sessions.py`.
-pub async fn session_import_unavailable() -> Response {
-    not_implemented(SESSION_IMPORT_UNAVAILABLE)
+///
+/// POST keeps the honest 501 always; GET/DELETE defer to the
+/// real `/api/sessions/{id}` handlers when a session named
+/// `import` exists (see [`session_search_unavailable`]).
+pub async fn session_import_unavailable(
+    State(state): State<DashboardState>,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    session_stub_or_real(state, method, uri, "import", SESSION_IMPORT_UNAVAILABLE).await
+}
+
+/// Shared deferral for the three stub paths that collide with
+/// real session ids: GET/DELETE serve the real detail/delete
+/// flow when the session exists, everything else is the 501.
+async fn session_stub_or_real(
+    state: DashboardState,
+    method: Method,
+    uri: Uri,
+    id: &str,
+    detail: &'static str,
+) -> Response {
+    if matches!(method, Method::GET | Method::DELETE) {
+        let query = crate::dashboard_api::parse_query(uri.query().unwrap_or(""));
+        if crate::dashboard_api::session_exists_for_stub(&state, id, query.profile.as_deref()) {
+            let path = AxPath(id.to_owned());
+            return if method == Method::GET {
+                crate::dashboard_api::get_session(State(state), uri, path).await
+            } else {
+                crate::dashboard_api::delete_session(State(state), uri, path).await
+            };
+        }
+    }
+    not_implemented(detail)
 }
 
 // ---- profiles subroutes -----------------------------------------------------------
@@ -485,6 +544,11 @@ mod tests {
 
     #[tokio::test]
     async fn every_stub_handler_is_501_and_names_its_group() {
+        // The three colliding session stubs probe the store: a
+        // home with no state.db is a definite absence, so they
+        // still answer their honest 501 here.
+        let stub_state = State(test_state(Path::new("/nonexistent-hermes-home")));
+        let stub_uri: Uri = "/api/sessions/search".parse().expect("uri");
         let cases: Vec<(&str, Response)> = vec![
             ("audio", audio_unavailable().await),
             ("cloud", cloud_unavailable().await),
@@ -499,11 +563,20 @@ mod tests {
             ("ui-preferences", ui_preferences_unavailable().await),
             ("webapp", webapp_unavailable().await),
             ("webapp-access", webapp_access_unavailable().await),
-            ("session search", session_search_unavailable().await),
+            (
+                "session search",
+                session_search_unavailable(stub_state.clone(), Method::GET, stub_uri.clone()).await,
+            ),
             ("session export", session_export_unavailable().await),
-            ("session prune", session_prune_unavailable().await),
+            (
+                "session prune",
+                session_prune_unavailable(stub_state.clone(), Method::POST, stub_uri.clone()).await,
+            ),
             ("session timeline", session_timeline_unavailable().await),
-            ("session import", session_import_unavailable().await),
+            (
+                "session import",
+                session_import_unavailable(stub_state, Method::POST, stub_uri).await,
+            ),
             ("profiles", profiles_unavailable().await),
             ("local-models", local_models_unavailable().await),
             ("ops backup chunk", ops_backup_chunk_unavailable().await),
@@ -753,5 +826,91 @@ mod tests {
     #[test]
     fn stub_router_constructs_without_state() {
         let _router: axum::Router = routes().with_state(test_state(Path::new("/tmp")));
+    }
+
+    /// A real session whose id collides with a stub path
+    /// (`search`) must be served by the real detail/delete flow,
+    /// not shadowed by the static stub: GET returns the session,
+    /// DELETE removes it, while POST (the actual upstream search
+    /// surface) and unknown colliding ids stay honest 501s.
+    #[tokio::test]
+    async fn colliding_session_id_serves_real_detail_and_delete() {
+        let dir = tempfile::tempdir().expect("tempdir home");
+        let home = dir.path();
+        {
+            let holder =
+                hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at) VALUES (?1, 'tui', 1.0)",
+                        ["search"],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed session");
+        }
+        let base = serve_on_ephemeral(routes().with_state(test_state(home))).await;
+        let client = http_client();
+
+        let resp = client
+            .get(format!("{base}/api/sessions/search"))
+            .send()
+            .await
+            .expect("GET colliding id");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "real detail must win"
+        );
+        let body: Value = resp.json().await.expect("detail json");
+        assert_eq!(body["id"], "search");
+
+        let resp = client
+            .post(format!("{base}/api/sessions/search"))
+            .send()
+            .await
+            .expect("POST colliding id");
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+        let body: Value = resp.json().await.expect("501 json");
+        assert_eq!(
+            body["detail"],
+            "session search is not available in this build"
+        );
+
+        let resp = client
+            .delete(format!("{base}/api/sessions/search"))
+            .send()
+            .await
+            .expect("DELETE colliding id");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "real delete must win"
+        );
+        let body: Value = resp.json().await.expect("delete json");
+        assert_eq!(body["ok"], true);
+
+        // Deleted: the probe now answers definite absence, so
+        // GET falls back to the honest stub 501 again.
+        let resp = client
+            .get(format!("{base}/api/sessions/search"))
+            .send()
+            .await
+            .expect("GET deleted colliding id");
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+
+        // Unknown colliding id + subroute POST: always the stub.
+        let resp = client
+            .post(format!("{base}/api/sessions/import"))
+            .send()
+            .await
+            .expect("POST unknown colliding id");
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+        let body: Value = resp.json().await.expect("501 json");
+        assert_eq!(
+            body["detail"],
+            "session import is not available in this build"
+        );
     }
 }

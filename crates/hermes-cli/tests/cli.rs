@@ -560,6 +560,111 @@ fn unknown_top_level_command_prints_one_honest_line_and_exits_1() {
 }
 
 #[test]
+fn quoted_multiword_prompt_routes_to_chat_not_unknown_command() {
+    let home = tempfile::tempdir().unwrap();
+    // Both quoted forms reach the legacy chat path (no-key
+    // failure): one argv token holding a whole shell-quoted
+    // sentence, and one argv token holding literal quotes. A
+    // bare single word still refuses as an unknown command
+    // (pinned by the test above), and neither form may print
+    // the unknown-command refusal.
+    for args in [
+        &["hello wide world"][..],
+        &["\"hello wide world\""][..],
+        &["'hello wide world'"][..],
+    ] {
+        let out = run(home.path(), args);
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{args:?} stderr: {err}");
+        assert!(
+            !err.contains("is not available in this build"),
+            "{args:?} must not refuse as unknown command: {err}"
+        );
+        assert!(
+            err.contains("no LLM API key configured"),
+            "{args:?} must reach the chat path: {err}"
+        );
+    }
+}
+
+#[test]
+fn tui_flag_with_oneshot_or_prompt_refuses_before_starting() {
+    let home = tempfile::tempdir().unwrap();
+    // --tui starts the interactive frontend, which has no
+    // surface for --oneshot/--query/positional prompts: refuse
+    // by name (exit 2, nothing started, no home work) instead
+    // of silently discarding the prompt.
+    for (args, needle) in [
+        (&["chat", "--tui", "--oneshot", "hi"][..], "--oneshot"),
+        (&["--oneshot", "hi", "--tui"][..], "--oneshot"),
+        (
+            &["chat", "--tui", "hello", "there"][..],
+            "positional prompt",
+        ),
+        (&["--tui", "hello", "there"][..], "positional prompt"),
+        (&["chat", "--tui", "--query", "hi"][..], "--query"),
+    ] {
+        let out = run(home.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        assert!(
+            err.contains("--tui cannot be combined with") && err.contains(needle),
+            "{args:?} refusal must name the combination: {err}"
+        );
+        assert!(err.contains("Nothing was changed."), "{err}");
+    }
+    assert_eq!(
+        std::fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "refusals must not start the TUI or create home work"
+    );
+}
+
+#[test]
+fn toolsets_all_and_composite_select_tools() {
+    let home = tempfile::tempdir().unwrap();
+    // --toolsets all/debugging resolve through the legacy
+    // resolver on the listing surface: tools are present, and
+    // the debugging composite includes the file tools.
+    let out = run(home.path(), &["--list-tools", "--toolsets", "all"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("read_file"), "all lists file tools: {text}");
+    assert!(text.contains("terminal"), "all lists terminal: {text}");
+    let out = run(home.path(), &["--list-tools", "--toolsets", "debugging"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("read_file"),
+        "debugging composite includes file tools: {text}"
+    );
+    assert!(
+        text.contains("terminal"),
+        "debugging lists terminal: {text}"
+    );
+    // The chat surface accepts --toolsets all (it reaches the
+    // turn and fails only on the missing key) instead of
+    // erroring on or silently emptying the selection. Unknown
+    // names still refuse by name (pinned elsewhere).
+    let out = run(
+        home.path(),
+        &["chat", "--oneshot", "hi", "--toolsets", "all"],
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "stderr: {err}");
+    assert!(
+        err.contains("no LLM API key"),
+        "chat --toolsets all must reach the turn: {err}"
+    );
+    assert!(!err.contains("Unknown toolset"), "{err}");
+}
+
+#[test]
 fn refused_flag_family_exits_1_and_changes_nothing() {
     // Every defined-but-unwired flag refuses by name with exit 1
     // before any home/profile work (never an accept-and-ignore).
@@ -999,6 +1104,15 @@ fn gateway_and_dashboard_status_verbs_without_daemon() {
     assert!(!home.path().join("gateway.pid").exists());
 }
 
+/// Exact positive status form (`"<verb>: running (pid N..."` at
+/// line start) — a bare substring like `running (pid` would
+/// also match looser negative phrasings, so readiness polls and
+/// assertions must pin the exact positive line shape.
+fn status_is_running(output: &str, verb: &str) -> bool {
+    let prefix = format!("{verb}: running (pid ");
+    output.lines().any(|line| line.starts_with(&prefix))
+}
+
 #[test]
 fn gateway_start_status_stop_lifecycle_on_ephemeral_ports() {
     // Real detached-daemon lifecycle on OS-assigned loopback ports
@@ -1011,10 +1125,10 @@ fn gateway_start_status_stop_lifecycle_on_ephemeral_ports() {
     ];
     let start = run_with_env(home.path(), &["gateway", "start"], env);
     let mut running = String::new();
-    for _ in 0..50 {
+    for _ in 0..100 {
         let out = run(home.path(), &["gateway", "status"]);
         running = stdout(&out);
-        if running.contains("running (pid") {
+        if status_is_running(&running, "gateway") {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1025,17 +1139,98 @@ fn gateway_start_status_stop_lifecycle_on_ephemeral_ports() {
     let after = run(home.path(), &["gateway", "status"]);
     assert!(start.status.success(), "start stderr: {}", stderr(&start));
     assert!(
-        stdout(&start).contains("started (pid"),
-        "got: {}",
+        stdout(&start)
+            .lines()
+            .any(|line| line.starts_with("gateway: started (pid ")),
+        "exact started form required, got: {}",
         stdout(&start)
     );
-    assert!(running.contains("running (pid"), "got: {running}");
     assert!(
-        stdout(&dash).contains("running (pid"),
+        status_is_running(&running, "gateway"),
+        "exact positive form required, got: {running}"
+    );
+    assert!(
+        status_is_running(&stdout(&dash), "dashboard"),
         "dashboard status got: {}",
         stdout(&dash)
     );
     assert!(stop.status.success(), "stop stderr: {}", stderr(&stop));
+    assert!(
+        stdout(&after).contains("not running"),
+        "got: {}",
+        stdout(&after)
+    );
+}
+
+#[test]
+fn dashboard_launched_daemon_is_visible_to_gateway_status_and_stop() {
+    // A daemon launched via the `dashboard` subcommand (not
+    // `gateway start`) must be recognised by gateway
+    // status/stop identity checks: all serving subcommands run
+    // the same daemon behind the one pid record.
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hermes-agent"))
+        .args(["dashboard"])
+        .env("HOME", home.path())
+        .env("HERMES_HOME", home.path())
+        .env("PORT_GATEWAY", "127.0.0.1:0")
+        .env("PORT_DASHBOARD", "127.0.0.1:0")
+        .env("PORT_TUI_WS", "127.0.0.1:0")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("HERMES_LLM_API_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dashboard daemon");
+    // Poll gateway status for the exact positive form.
+    let mut running = String::new();
+    for _ in 0..100 {
+        let out = run(home.path(), &["gateway", "status"]);
+        running = stdout(&out);
+        if status_is_running(&running, "gateway") {
+            break;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let dash_status = run(home.path(), &["dashboard", "--status"]);
+    // Gateway stop must reach the dashboard-launched daemon.
+    let stop = run(home.path(), &["gateway", "stop"]);
+    // Reap the child (bounded), killing it if stop did not land.
+    let mut exited = false;
+    for _ in 0..50 {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let after = run(home.path(), &["gateway", "status"]);
+    assert!(
+        status_is_running(&running, "gateway"),
+        "gateway status must see the dashboard-launched daemon, got: {running}"
+    );
+    assert!(
+        status_is_running(&stdout(&dash_status), "dashboard"),
+        "dashboard status got: {}",
+        stdout(&dash_status)
+    );
+    assert!(stop.status.success(), "stop stderr: {}", stderr(&stop));
+    assert!(
+        exited,
+        "dashboard child must exit after gateway stop (stop output: {})",
+        stdout(&stop)
+    );
     assert!(
         stdout(&after).contains("not running"),
         "got: {}",

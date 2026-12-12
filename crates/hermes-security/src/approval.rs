@@ -2519,6 +2519,237 @@ pub fn classify_command(command: &str) -> RiskAssessment {
     }
 }
 
+/// Whether `needle` occurs in `haystack` at a position that is not
+/// glued to a preceding identifier character (so `myeval(` does not
+/// count as a call to `eval`), with optional whitespace before the
+/// following `(` when `call` is set.
+fn python_construct_present(haystack: &str, needle: &str, call: bool) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let glued_before =
+            start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if !glued_before {
+            if !call {
+                return true;
+            }
+            let mut i = start + needle.len();
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'(') {
+                return true;
+            }
+        }
+        from = start + needle.len();
+    }
+    false
+}
+
+/// True when the argument text following an `open(` contains a
+/// quoted mode string that opens for writing (contains `w`, `a`,
+/// `x`, or `+` among mode letters). Scans to the closing paren
+/// (nesting- and string-aware enough for a heuristic classifier:
+/// it stops at the first `)` outside a quote).
+fn python_open_has_write_mode(after_open: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut current = String::new();
+    let mut strings: Vec<String> = Vec::new();
+    let mut chars = after_open.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else if ch == q {
+                    quote = None;
+                    strings.push(std::mem::take(&mut current));
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == ')' {
+                    break;
+                }
+            }
+        }
+        if strings.len() > 8 || current.len() > 4096 {
+            break;
+        }
+    }
+    strings.iter().any(|mode| {
+        !mode.is_empty()
+            && mode.len() <= 4
+            && mode
+                .chars()
+                .all(|c| matches!(c, 'r' | 'w' | 'a' | 'x' | 'b' | 't' | '+'))
+            && mode.chars().any(|c| matches!(c, 'w' | 'a' | 'x' | '+'))
+    })
+}
+
+/// Classify `execute_code` Python source. Pure; never runs the
+/// shell classifier over Python (shell tokenization of Python is
+/// meaningless: `rm -rf /` is not valid Python and `print(1+1)`
+/// has shell operators but cannot escape the interpreter).
+///
+/// Any escape-capable construct — subprocess or `os` process/file
+/// mutation, `eval`/`exec`/`compile` calls, `__import__`/
+/// `importlib`, `open(` with a write mode, pathlib/shutil writes,
+/// socket/urllib network I/O — classifies [`RiskClass::Dangerous`].
+/// Source with none of those is [`RiskClass::Safe`] carrying one
+/// advisory reason; callers must still Ask-tier it (see
+/// [`decide_python_source`]): running Python is never a silent
+/// allow. Substring hits inside Python strings/comments also
+/// count (fail-closed direction).
+pub fn classify_python_source(code: &str) -> RiskAssessment {
+    if code.chars().count() > MAX_COMMAND_CHARS {
+        return RiskAssessment {
+            risk: RiskClass::ScanIncomplete,
+            reasons: vec![
+                "execute_code source exceeds scanner parser limit (128k chars)".to_string(),
+            ],
+            sudo_stdin: false,
+        };
+    }
+    let lower = code.to_lowercase();
+    let mut reasons: Vec<String> = Vec::new();
+    let mut push = |reason: &str| {
+        if !reasons.iter().any(|r| r == reason) {
+            reasons.push(reason.to_owned());
+        }
+    };
+    if lower.contains("subprocess") {
+        push("execute_code source uses subprocess");
+    }
+    if ["os.system", "os.popen", "os.exec", "os.spawn", "os.fork"]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        push("execute_code source uses os process execution");
+    }
+    if [
+        "os.remove",
+        "os.rename",
+        "os.unlink",
+        "os.rmdir",
+        "os.removedirs",
+        "os.replace",
+        "os.mkdir",
+        "os.makedirs",
+        "os.chmod",
+        "os.chown",
+        "os.kill",
+        "os.symlink",
+        "os.link",
+        "os.truncate",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        push("execute_code source mutates files via os");
+    }
+    for name in ["eval", "exec", "compile"] {
+        if python_construct_present(&lower, name, true) {
+            push("execute_code source calls eval/exec/compile");
+            break;
+        }
+    }
+    if lower.contains("__import__") || lower.contains("importlib") {
+        push("execute_code source uses dynamic import (__import__/importlib)");
+    }
+    // open( / .open( with a write mode anywhere in its arguments.
+    {
+        let mut from = 0usize;
+        let mut write_open = false;
+        while let Some(rel) = lower[from..].find("open(") {
+            let at = from + rel;
+            if python_open_has_write_mode(&lower[at + "open(".len()..]) {
+                write_open = true;
+                break;
+            }
+            from = at + "open(".len();
+        }
+        if write_open {
+            push("execute_code source opens a file for writing");
+        }
+    }
+    if [
+        ".write_text(",
+        ".write_bytes(",
+        ".unlink(",
+        ".rename(",
+        ".replace(",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        push("execute_code source writes via pathlib");
+    }
+    if lower.contains("shutil") {
+        push("execute_code source uses shutil");
+    }
+    if lower.contains("socket") || lower.contains("urllib") || lower.contains(".urlopen(") {
+        push("execute_code source performs network I/O (socket/urllib)");
+    }
+    if reasons.is_empty() {
+        RiskAssessment {
+            risk: RiskClass::Safe,
+            reasons: vec![
+                "execute_code runs Python source; no escape-capable constructs detected".to_owned(),
+            ],
+            sudo_stdin: false,
+        }
+    } else {
+        RiskAssessment {
+            risk: RiskClass::Dangerous,
+            reasons,
+            sudo_stdin: false,
+        }
+    }
+}
+
+/// Decision for `execute_code` Python source classified by
+/// [`classify_python_source`]. Unlike shell commands, Python is
+/// never silently allowed by allowlist: clean pure-computation
+/// source is Ask-tier (prompt interactively, deny unattended);
+/// escape-capable source is Dangerous. Yolo/off allows either
+/// (the operator opted out of prompts). User deny globs match
+/// against the whole source. Callers that are unattended must
+/// pass `yolo_or_off: false` so unattended execution of Python
+/// is always denied.
+pub fn decide_python_source(
+    code: &str,
+    assessment: &RiskAssessment,
+    policy: &ApprovalPolicy,
+) -> ApprovalDecision {
+    if assessment.risk == RiskClass::ScanIncomplete {
+        return ApprovalDecision::Ask;
+    }
+    let lowered = code.trim().to_lowercase();
+    for glob in &policy.deny_globs {
+        let g = glob.trim().to_lowercase();
+        if !g.is_empty() && glob_match(&g, &lowered) {
+            return ApprovalDecision::Deny;
+        }
+    }
+    // Dangerous and clean source share the tiering here (unattended
+    // deny, yolo allow, else ask); they differ only in the risk
+    // class and reasons the prompt card shows.
+    if policy.unattended {
+        ApprovalDecision::Deny
+    } else if policy.yolo_or_off {
+        ApprovalDecision::Allow
+    } else {
+        ApprovalDecision::Ask
+    }
+}
+
 /// Floor-ordered pure decision. See module docs for the order.
 pub fn decide(
     command: &str,
@@ -2832,6 +3063,132 @@ mod tests {
         assert_eq!(
             prompt.ask_choice(&request).await,
             ApprovalChoice::Deny(None)
+        );
+    }
+
+    #[test]
+    fn python_escape_capable_payloads_are_dangerous() {
+        let payloads = [
+            "import subprocess\nsubprocess.run(['ls'])",
+            "import os\nos.system('id')",
+            "import os\nos.popen('id').read()",
+            "exec(open('x.py').read())",
+            "value = eval(input())",
+            "code = compile('1+1', '<s>', 'eval')",
+            "mod = __import__('os')",
+            "import importlib\nimportlib.import_module('os')",
+            "open('/tmp/out.txt', 'w').write('x')",
+            "open(path, 'a')",
+            "from pathlib import Path\nPath('/tmp/x').write_text('evil')",
+            "import shutil\nshutil.rmtree('/tmp/x')",
+            "import socket\nsocket.create_connection(('127.0.0.1', 9))",
+            "import urllib.request\nurllib.request.urlopen('http://example.invalid/')",
+            "import os\nos.remove('/tmp/x')",
+        ];
+        for payload in payloads {
+            let assessment = classify_python_source(payload);
+            assert_eq!(
+                assessment.risk,
+                RiskClass::Dangerous,
+                "payload must be Dangerous: {payload:?} -> {assessment:?}"
+            );
+            assert!(!assessment.reasons.is_empty(), "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn python_pure_computation_is_clean_not_dangerous() {
+        for payload in [
+            "print('hello')",
+            "x = 1 + 2 * 3\nprint(x)",
+            "data = open('/tmp/notes.txt').read()\nprint(len(data))",
+            "name = 'eval'\nprint(name)",
+            "def f():\n    return sorted([3, 1, 2])\nprint(f())",
+        ] {
+            let assessment = classify_python_source(payload);
+            assert_eq!(
+                assessment.risk,
+                RiskClass::Safe,
+                "pure payload must be Safe (Ask tier, not Dangerous): {payload:?} -> {assessment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_decision_never_silently_allows_unattended() {
+        let clean = classify_python_source("print(1 + 2)");
+        let dangerous = classify_python_source("import subprocess\nsubprocess.run(['ls'])");
+        let unattended = ApprovalPolicy {
+            unattended: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_python_source("print(1 + 2)", &clean, &unattended),
+            ApprovalDecision::Deny
+        );
+        assert_eq!(
+            decide_python_source(
+                "import subprocess\nsubprocess.run(['ls'])",
+                &dangerous,
+                &unattended
+            ),
+            ApprovalDecision::Deny
+        );
+        let interactive = ApprovalPolicy::default();
+        assert_eq!(
+            decide_python_source("print(1 + 2)", &clean, &interactive),
+            ApprovalDecision::Ask,
+            "clean python prompts interactively"
+        );
+        assert_eq!(
+            decide_python_source(
+                "import subprocess\nsubprocess.run(['ls'])",
+                &dangerous,
+                &interactive
+            ),
+            ApprovalDecision::Ask
+        );
+        let yolo = ApprovalPolicy {
+            yolo_or_off: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_python_source("print(1 + 2)", &clean, &yolo),
+            ApprovalDecision::Allow
+        );
+        // Allowlist never applies to python, even interactively.
+        let allowlisted = ApprovalPolicy {
+            allowlist: vec!["print(1 + 2)".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_python_source("print(1 + 2)", &clean, &allowlisted),
+            ApprovalDecision::Ask
+        );
+        // Deny glob wins over yolo for dangerous payloads.
+        let denied = ApprovalPolicy {
+            yolo_or_off: true,
+            deny_globs: vec!["*subprocess*".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_python_source(
+                "import subprocess\nsubprocess.run(['ls'])",
+                &dangerous,
+                &denied
+            ),
+            ApprovalDecision::Deny
+        );
+    }
+
+    #[test]
+    fn python_oversized_source_is_scan_incomplete() {
+        let big = "x = 1\n".repeat(MAX_COMMAND_CHARS);
+        let assessment = classify_python_source(&big);
+        assert_eq!(assessment.risk, RiskClass::ScanIncomplete);
+        assert_eq!(
+            decide_python_source(&big, &assessment, &ApprovalPolicy::default()),
+            ApprovalDecision::Ask
         );
     }
 }

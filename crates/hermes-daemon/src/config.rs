@@ -15,7 +15,16 @@
 //! - bare port number, e.g. `"0"` or any decimal port: loopback host
 //! - full socket address, e.g. `"127.0.0.1:0"` or `"[::1]:0"`
 //!
-//! Anything else is a typed [`DaemonError::InvalidBind`], never a panic.
+//! Loopback only: a resolved address whose IP is not loopback is
+//! refused with a typed [`DaemonError::InvalidBind`] naming the
+//! address and the loopback-only build rule. Neither listener has
+//! remote authentication that would make a public bind safe (the
+//! dashboard session token is served to anyone who can connect),
+//! so the env/config path enforces the same rule the CLI `--host`
+//! refusal applies. Bare port `0` stays ephemeral loopback.
+//!
+//! Anything else unparseable is a typed [`DaemonError::InvalidBind`],
+//! never a panic.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -69,6 +78,36 @@ impl BindConfig {
             gateway: parse_bind(PORT_GATEWAY_ENV, lookup(PORT_GATEWAY_ENV))?,
             dashboard: parse_bind(PORT_DASHBOARD_ENV, lookup(PORT_DASHBOARD_ENV))?,
         })
+    }
+
+    /// Refuse any non-loopback resolved address. [`Self::from_env`]
+    /// already rejects non-loopback values while parsing; this is
+    /// the daemon startup boundary check for configs built any
+    /// other way (e.g. [`Self::with_addrs`]), run before the PID
+    /// lock and before binding. The error names the offending
+    /// address, its variable, and the loopback-only build rule.
+    pub fn validate_loopback(&self) -> DaemonResult<()> {
+        for (var, addr) in [
+            (PORT_GATEWAY_ENV, self.gateway),
+            (PORT_DASHBOARD_ENV, self.dashboard),
+        ] {
+            if !addr.ip().is_loopback() {
+                return Err(non_loopback_bind_error(var, &addr.to_string(), addr));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Typed refusal for a resolved non-loopback bind address.
+fn non_loopback_bind_error(var: &str, value: &str, addr: SocketAddr) -> DaemonError {
+    DaemonError::InvalidBind {
+        var: var.to_owned(),
+        value: value.to_owned(),
+        detail: format!(
+            "address {addr} is not loopback; this build binds loopback only \
+             (no remote authentication on either listener; use an SSH tunnel for remote access)"
+        ),
     }
 }
 
@@ -148,8 +187,20 @@ pub fn parse_bind(var: &str, raw: Option<String>) -> DaemonResult<SocketAddr> {
     if let Ok(port) = value.parse::<u16>() {
         return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
-    // Full socket address.
+    // Bare IP with no port: loopback means ephemeral loopback;
+    // anything else refuses naming the loopback rule (same error
+    // as the host:port form, never a bare syntax error).
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        if ip.is_loopback() {
+            return Ok(SocketAddr::new(ip, 0));
+        }
+        return Err(non_loopback_bind_error(var, value, SocketAddr::new(ip, 0)));
+    }
+    // Full socket address. Non-loopback refuses here, at the
+    // resolution boundary, so no env/config path can carry a
+    // public bind into the daemon.
     match value.parse::<SocketAddr>() {
+        Ok(addr) if !addr.ip().is_loopback() => Err(non_loopback_bind_error(var, value, addr)),
         Ok(addr) => Ok(addr),
         Err(source) => Err(DaemonError::InvalidBind {
             var: var.to_owned(),
@@ -242,10 +293,89 @@ mod tests {
     }
 
     #[test]
+    fn non_loopback_env_values_are_refused_naming_address_and_rule() {
+        for (var, value) in [
+            ("PORT_DASHBOARD", "0.0.0.0:0"),
+            ("PORT_DASHBOARD", "0.0.0.0:10002"),
+            ("PORT_GATEWAY", "[::]:0"),
+            ("PORT_GATEWAY", "192.0.2.1:8642"),
+            // IPv4-mapped IPv6 is not loopback to `IpAddr` and
+            // refuses rather than guessing at the bind family.
+            ("PORT_DASHBOARD", "[::ffff:127.0.0.1]:0"),
+        ] {
+            let err = BindConfig::from_lookup(lookup(&[(var, value)]))
+                .expect_err("non-loopback env bind must refuse at startup resolution");
+            let message = err.to_string();
+            assert!(
+                matches!(
+                    err,
+                    DaemonError::InvalidBind {
+                        var: ref v,
+                        ..
+                    } if v == var
+                ),
+                "expected InvalidBind for {var}, got {err:?}"
+            );
+            assert!(message.contains("loopback only"), "{message}");
+            // The refusal names the resolved address, not just the var.
+            let addr: SocketAddr = value.parse().expect("test value parses");
+            assert!(message.contains(&addr.to_string()), "{message}");
+        }
+    }
+
+    #[test]
+    fn validate_loopback_refuses_explicit_non_loopback_and_accepts_loopback() {
+        let bad = BindConfig::with_addrs(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+        );
+        let err = bad
+            .validate_loopback()
+            .expect_err("explicit non-loopback dashboard must refuse");
+        assert!(err.to_string().contains("0.0.0.0:0"), "{err}");
+        assert!(err.to_string().contains("loopback only"), "{err}");
+
+        let good = BindConfig::with_addrs(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        );
+        good.validate_loopback().expect("loopback config passes");
+    }
+
+    #[test]
+    fn loopback_ephemeral_binds_fine() {
+        // `PORT_DASHBOARD=0` (bare zero) stays ephemeral loopback,
+        // and a resolved loopback config actually binds port 0.
+        let cfg = BindConfig::from_lookup(lookup(&[
+            ("PORT_GATEWAY", "0"),
+            ("PORT_DASHBOARD", "127.0.0.1:0"),
+        ]))
+        .expect("loopback ephemeral values are valid");
+        cfg.validate_loopback().expect("loopback passes");
+        assert_eq!(cfg.dashboard.port(), 0);
+        let listener = std::net::TcpListener::bind(cfg.dashboard).expect("loopback:0 binds");
+        let bound = listener.local_addr().expect("local addr");
+        assert!(bound.ip().is_loopback());
+    }
+
+    #[test]
     fn parse_bind_none_and_blank_mean_ephemeral() {
         let none = parse_bind("PORT_GATEWAY", None).expect("none is valid");
         let blank = parse_bind("PORT_GATEWAY", Some("   ".to_owned())).expect("blank valid");
         assert_eq!(none.port(), 0);
         assert_eq!(blank, none);
+    }
+
+    #[test]
+    fn parse_bind_bare_ip_refuses_non_loopback_naming_rule() {
+        let err = parse_bind("PORT_DASHBOARD", Some("230.0.0.1".to_owned()))
+            .expect_err("bare non-loopback IP must refuse");
+        let text = err.to_string();
+        assert!(text.contains("230.0.0.1"), "names address: {text}");
+        assert!(text.contains("loopback"), "names rule: {text}");
+        let loopback = parse_bind("PORT_DASHBOARD", Some("127.0.0.1".to_owned()))
+            .expect("bare loopback IP is ephemeral loopback");
+        assert_eq!(loopback.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(loopback.port(), 0);
     }
 }

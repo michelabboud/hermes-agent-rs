@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use hermes_contracts::{ContractsError, MessageRecord, SessionId, SessionRecord};
 
-use crate::holder::is_python_live_db_path;
+use crate::holder::guard_owned_db_path;
 use crate::repo::{
     count_empty_on_conn, decode_content, load_messages_on_conn, load_session_on_conn,
     load_user_turns_on_conn,
@@ -93,14 +93,10 @@ impl ReadOnlyStore {
     /// the Python live default DB, or when SQLite cannot open it
     /// read-only.
     pub fn open_read_only(path: &Path) -> StoreResult<Self> {
-        if is_python_live_db_path(path) {
-            return Err(StoreError::Contracts(ContractsError::InvalidInput(
-                format!(
-                    "refusing to open Python live database at {}: Rust owns its own profile DB; import into it instead of opening this file",
-                    path.display()
-                ),
-            )));
-        }
+        // Same symlink-aware Constraint 1 guard as the writer door:
+        // a symlinked path resolving onto the Python live DB (or
+        // outside its own directory) refuses here too.
+        guard_owned_db_path(path)?;
         if !path.exists() {
             return Err(StoreError::Contracts(ContractsError::NotFound {
                 kind: "database",

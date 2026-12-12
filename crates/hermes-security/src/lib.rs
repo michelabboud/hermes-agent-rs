@@ -29,8 +29,9 @@ pub mod scan;
 pub use approval::{
     ApprovalChoice, ApprovalDecision, ApprovalPolicy, ApprovalPrompt, ApprovalRequest,
     DENY_REASON_MAX_CHARS, DenyPrompt, OSASCRIPT_OPAQUE_REASON, OSASCRIPT_RISKY_REASON,
-    RiskAssessment, RiskClass, StaticPrompt, classify_command, decide, deny_reason_of, glob_match,
-    has_shell_operator, normalize_deny_reason, run_approval_gate, run_approval_gate_choice,
+    RiskAssessment, RiskClass, StaticPrompt, classify_command, classify_python_source, decide,
+    decide_python_source, deny_reason_of, glob_match, has_shell_operator, normalize_deny_reason,
+    run_approval_gate, run_approval_gate_choice,
 };
 pub use audit::{AuditEntry, AuditError, AuditWriter, read_entries};
 pub use credentials::{CredentialError, CredentialStore, InMemoryCredentialStore};

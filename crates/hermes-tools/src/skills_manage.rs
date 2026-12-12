@@ -670,7 +670,9 @@ mod tests {
         assert_eq!(applied["operations_applied"], 3);
         assert!(ctx.create_root.join("demo/references/api.md").is_file());
 
-        // Second op fails (no match): the created skill rolls back.
+        // Second op fails validation (no match): full preflight
+        // validation aborts the batch before any snapshot or
+        // effect, so the created skill never appears.
         let rolled_back = skill_manage_payload(
             &ctx,
             None,
@@ -685,7 +687,7 @@ mod tests {
             rolled_back["error"]
                 .as_str()
                 .expect("error")
-                .contains("batch aborted, all touched skills rolled back"),
+                .contains("batch aborted before any snapshot or effect"),
             "{rolled_back}"
         );
         assert!(!ctx.create_root.join("fresh").exists());
@@ -731,5 +733,136 @@ mod tests {
                 .contains("Unknown action"),
             "{unknown_action}"
         );
+    }
+
+    fn audit_text(home: &std::path::Path) -> String {
+        std::fs::read_to_string(home.join("logs/curator/audit.jsonl")).unwrap_or_default()
+    }
+
+    #[test]
+    fn batch_success_records_ledger_and_audit_for_every_op() {
+        let (_dir, home, ctx) = fixture_home();
+        let applied = skill_manage_payload(
+            &ctx,
+            None,
+            &json!({"operations": [
+                {"action": "create", "name": "demo", "content": skill_md("demo", "alpha body")},
+                {"action": "patch", "name": "demo", "old_string": "alpha body", "new_string": "beta body"},
+            ]}),
+        );
+        assert_eq!(applied["success"], true, "{applied}");
+        assert!(applied.get("ledger_warnings").is_none(), "{applied}");
+        let ledger = UsageLedger::load(&ctx.ledger_path).expect("ledger");
+        assert!(ledger.get("demo").is_some(), "created record landed");
+        let audit = audit_text(&home);
+        assert_eq!(audit.lines().count(), 2, "one audit line per op: {audit}");
+        assert!(
+            audit.contains("\"create\"") && audit.contains("\"patch\""),
+            "{audit}"
+        );
+    }
+
+    #[test]
+    fn batch_validation_failure_leaves_no_ledger_or_audit_trace() {
+        let (_dir, home, ctx) = fixture_home();
+        let scanner: Arc<dyn SecretScanner> = Arc::new(MarkerScanner);
+        // Op 0 would succeed (and, pre-fix, record ledger+audit);
+        // op 1 is scan-blocked, so the whole batch must vanish
+        // without a trace in either ledger.
+        let refused = skill_manage_payload(
+            &ctx,
+            Some(&scanner),
+            &json!({"operations": [
+                {"action": "create", "name": "fresh", "content": skill_md("fresh", "fresh body")},
+                {"action": "patch", "name": "fresh", "old_string": "fresh body", "new_string": "leak SECRET-MARKER"},
+            ]}),
+        );
+        assert_eq!(refused["success"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .expect("error")
+                .contains("Security scan blocked"),
+            "{refused}"
+        );
+        assert!(!ctx.create_root.join("fresh").exists());
+        let ledger = UsageLedger::load(&ctx.ledger_path).expect("ledger");
+        assert!(
+            ledger.get("fresh").is_none(),
+            "no ledger trace of reverted op"
+        );
+        assert!(
+            !audit_text(&home).contains("fresh"),
+            "no audit trace of reverted op"
+        );
+    }
+
+    #[test]
+    fn batch_path_shaped_name_never_copies_a_snapshot_outside_temp() {
+        let (_dir, _home, ctx) = fixture_home();
+        // A skill whose frontmatter name is path-shaped: pre-fix,
+        // the snapshot dir was `<temp>/<raw name>`, copying the
+        // skill outside the temp dir before validation ran.
+        let escape_name = format!("../escaped-evil-{}", std::process::id());
+        let dir = ctx.create_root.join("weirddir");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let body = format!(
+            "---\nname: {escape_name}\ndescription: Use when testing escape.\n---\n# weird\nalpha body\n"
+        );
+        std::fs::write(dir.join("SKILL.md"), &body).expect("write");
+        let scanner: Arc<dyn SecretScanner> = Arc::new(MarkerScanner);
+        let refused = skill_manage_payload(
+            &ctx,
+            Some(&scanner),
+            &json!({"operations": [
+                {"action": "patch", "name": escape_name, "old_string": "alpha body", "new_string": "leak SECRET-MARKER"},
+            ]}),
+        );
+        assert_eq!(refused["success"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .expect("error")
+                .contains("Security scan blocked"),
+            "scan validation must run before any snapshot copy: {refused}"
+        );
+        // The skill file is untouched and no escaped copy exists
+        // beside the snapshot temp root (its parent is /tmp).
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SKILL.md")).expect("read"),
+            body
+        );
+        let escaped = std::env::temp_dir().join(format!("escaped-evil-{}", std::process::id()));
+        assert!(
+            !escaped.exists(),
+            "snapshot escaped to {}",
+            escaped.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manage_refuses_symlinked_skill_dir_escaping_the_root() {
+        let (_dir, _home, ctx) = fixture_home();
+        let outside = _dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir");
+        let outside_file = outside.join("SKILL.md");
+        std::fs::write(&outside_file, skill_md("evil", "outside body")).expect("write");
+        std::os::unix::fs::symlink(&outside, ctx.create_root.join("evil")).expect("link");
+        let refused = skill_manage_payload(
+            &ctx,
+            None,
+            &json!({"action": "patch", "name": "evil", "old_string": "outside body", "new_string": "pwned"}),
+        );
+        assert_eq!(refused["success"], false, "{refused}");
+        assert!(
+            std::fs::read_to_string(&outside_file)
+                .expect("read")
+                .contains("outside body"),
+            "outside file must be unchanged"
+        );
+        // Viewing the escaped skill is refused too, never served.
+        let viewed = crate::skills_view::skill_view_payload(&ctx.roots, &json!({"name": "evil"}));
+        assert_eq!(viewed["is_error"], true, "{viewed}");
     }
 }

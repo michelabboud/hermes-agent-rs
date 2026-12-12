@@ -88,7 +88,9 @@ pub use skills_manage::{
     SKILL_MANAGE_NAME, SKILLS_LIST_NAME, skill_manage_handler, skill_manage_payload,
     skill_manage_spec, skills_list_handler, skills_list_payload, skills_list_spec,
 };
-pub use skills_view::{SKILL_VIEW_NAME, skill_file_for, skill_view_handler, skill_view_spec};
+pub use skills_view::{
+    SKILL_VIEW_NAME, resolve_skill_file_for, skill_file_for, skill_view_handler, skill_view_spec,
+};
 pub use spill::{
     BUDGET_TOOL_NAME, BudgetConfig, DEFAULT_MAX_BYTES, DEFAULT_MCP_RESULT_SIZE_CHARS,
     DEFAULT_PREVIEW_SIZE_CHARS, DEFAULT_RESULT_SIZE_CHARS, DEFAULT_TURN_BUDGET_CHARS, SpillConfig,

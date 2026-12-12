@@ -74,20 +74,26 @@ use async_trait::async_trait;
 use hermes_contracts::{ContractsResult, SessionId, ToolCall, ToolRegistry, ToolSpec};
 use hermes_llm::{NormalizedRequest, Transport};
 use hermes_security::{
-    ApprovalChoice, ApprovalDecision, ApprovalPolicy, ApprovalPrompt, ApprovalRequest,
-    OSASCRIPT_OPAQUE_REASON, OSASCRIPT_RISKY_REASON, RiskClass, SecretScanner, classify_command,
-    decide, normalize_deny_reason,
+    ApprovalChoice, ApprovalDecision, ApprovalPrompt, ApprovalRequest, OSASCRIPT_OPAQUE_REASON,
+    OSASCRIPT_RISKY_REASON, RiskClass, SecretScanner, classify_command, decide,
+    normalize_deny_reason,
 };
 use tokio::sync::{mpsc, oneshot};
 
-/// Default per-prompt approval wait (`approvals.timeout` overrides).
-pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
-/// Upper bound honored for a configured `approvals.timeout`.
-const MAX_APPROVAL_TIMEOUT_SECS: f64 = 3600.0;
-/// Environment flag read once at startup into the frozen yolo bit.
-const YOLO_ENV: &str = "HERMES_YOLO_MODE";
-/// Env var whose presence (non-empty) configures sudo passwords.
-const SUDO_PASSWORD_ENV: &str = "SUDO_PASSWORD";
+// Shared policy snapshot, skill-lock guard, and protected-write
+// classification live in `hermes-agent` (`policy` module) so the
+// CLI gate and the daemon's unattended gate run one construction.
+// The timeout defaults are re-exported under their historical
+// paths; the per-dispatch builder is wrapped below.
+#[cfg(test)]
+use hermes_agent::policy::{
+    DEFAULT_DENIAL_BREAKER_THRESHOLD, config_breaker_threshold, fnmatch_basename,
+};
+use hermes_agent::policy::{
+    PolicySnapshot, config_string_list_top, locked_python_refusal, locked_terminal_refusal,
+    locked_write_refusal, protected_instruction_label, read_profile_config, user_home,
+    write_approval_class, write_candidates, yolo_env_enabled,
+};
 
 /// BLOCKED envelope text when the user answers Deny on the card.
 const BLOCKED_USER_DENY: &str = "BLOCKED: user denied this command. The command was not run.";
@@ -96,13 +102,6 @@ const BLOCKED_USER_DENY: &str = "BLOCKED: user denied this command. The command 
 const BLOCKED_WITHDRAWN: &str = "BLOCKED: approval withdrawn because the turn was cancelled; denied by default. \
      The command was not run.";
 
-/// Default smart-judge timeout (`auxiliary.approval.timeout`
-/// overrides; upstream `config_defaults.py` `_aux(30)`).
-pub const DEFAULT_JUDGE_TIMEOUT_SECS: u64 = 30;
-/// Default consecutive guardian-denial breaker threshold
-/// (`approvals.denial_breaker_threshold` overrides, <= 0 disables;
-/// upstream default 3).
-const DEFAULT_DENIAL_BREAKER_THRESHOLD: i64 = 3;
 /// Cap on per-session denial tallies (upstream
 /// `_DENIAL_TALLY_MAX_SESSIONS`); oldest entries evict first.
 const DENIAL_TALLY_MAX_SESSIONS: usize = 256;
@@ -132,68 +131,6 @@ Respond with exactly one word: APPROVE, DENY, or ESCALATE";
 /// are the `hermes-security` detector's own reason constants, so
 /// the set can never drift from what `classify_command` emits.
 const SMART_MANUAL_ONLY_REASONS: [&str; 2] = [OSASCRIPT_RISKY_REASON, OSASCRIPT_OPAQUE_REASON];
-
-/// Protected agent-instruction basenames (upstream
-/// `_PROTECTED_INSTRUCTION_BASENAMES`): matched case-insensitively
-/// in ANY directory, because project-context instruction files are
-/// loaded from cwd trees.
-const PROTECTED_INSTRUCTION_BASENAMES: [&str; 4] =
-    ["agents.md", "claude.md", "soul.md", ".cursorrules"];
-/// Directory name whose immediate children are protected when the
-/// dir is project-local (upstream `.hermes` component rule).
-const PROJECT_HERMES_DIR_NAME: &str = ".hermes";
-/// Approval class key for writes to `~/.ssh/config` (upstream
-/// `write_approval_key`).
-const SSH_CONFIG_WRITE_KEY: &str = "ssh_config_write";
-/// Approval class key for writes to login shell rc files.
-const SHELL_RC_WRITE_KEY: &str = "shell_rc_write";
-/// Skills dir name under the profile home holding the lock ledger.
-const SKILLS_DIR_NAME: &str = "skills";
-/// Lock ledger file name (upstream `skill_usage._usage_file`).
-const LOCK_LEDGER_FILENAME: &str = ".usage.json";
-/// Lock-record refusal when the target IS the ledger (upstream
-/// `RECORD_REFUSAL`).
-const LOCK_RECORD_REFUSAL: &str = "skills/.usage.json holds the user's skill locks, so the \
-agent cannot change it while any skill is locked.";
-/// Unlock refusal for agent-run unlock commands (upstream
-/// `UNLOCK_REFUSAL`, `/curator` spelling for this build).
-const LOCK_UNLOCK_REFUSAL: &str = "Only the user can unlock a skill. Ask them to run \
-`/curator unlock <skill>` themselves in the terminal UI.";
-
-/// Locked-skill refusal naming the skill (upstream `skill_refusal`,
-/// honestly scoped to the write paths this gate enforces).
-fn locked_skill_refusal(name: &str) -> String {
-    format!(
-        "Skill '{name}' is locked by the user, so the agent cannot change it: \
-         write_file, patch and terminal commands that write there all refuse. \
-         Don't retry or work around it (no copying it under another name); \
-         tell the user what you would change. They can unlock it with \
-         `/curator unlock {name}`."
-    )
-}
-
-/// Unreadable-lock-record refusal (upstream
-/// `UNREADABLE_RECORD_REFUSAL`): the lock set is unknown, so every
-/// skill is judged locked.
-fn locked_unreadable_refusal(detail: &str) -> String {
-    format!(
-        "skills/.usage.json holds the user's skill locks but cannot be read right now \
-         ({detail}), so the agent cannot tell which skills are locked and refuses to \
-         change any of them. Don't retry or work around it (no copying a skill under \
-         another name); tell the user their lock record is damaged — repairing or \
-         deleting that file restores the guards."
-    )
-}
-
-/// Login shell rc basenames in the user home (upstream
-/// `agent/file_safety.py` `SHELL_RC_FILES`).
-const SHELL_RC_FILE_NAMES: [&str; 5] = [
-    ".bashrc",
-    ".zshrc",
-    ".profile",
-    ".bash_profile",
-    ".zprofile",
-];
 
 /// Consecutive guardian-denial tallies per session, with an
 /// insertion-order list so the oldest session evicts first once
@@ -330,914 +267,6 @@ impl Default for ApprovalState {
     }
 }
 
-/// `HERMES_YOLO_MODE` truthiness: `1`/`true`/`on`/`yes`
-/// (case-insensitive); anything else, including unset, is off.
-fn yolo_env_enabled() -> bool {
-    match std::env::var(YOLO_ENV) {
-        Ok(value) => matches!(
-            value.trim().to_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        ),
-        Err(_) => false,
-    }
-}
-
-/// Sudo password configured when `SUDO_PASSWORD` is set non-empty.
-/// The value is never read beyond presence/emptiness here.
-fn sudo_password_configured() -> bool {
-    std::env::var(SUDO_PASSWORD_ENV)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
-}
-
-/// Profile config read for policy building. A missing file reads
-/// empty; a file that exists but cannot be read, parsed, or is not
-/// a mapping sets `malformed` (callers fail closed unattended).
-struct ConfigRead {
-    value: serde_json::Value,
-    malformed: bool,
-}
-
-fn read_profile_config(home: &Path) -> ConfigRead {
-    let path = home.join("config.yaml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ConfigRead {
-                value: serde_json::json!({}),
-                malformed: false,
-            };
-        }
-        Err(_) => {
-            return ConfigRead {
-                value: serde_json::json!({}),
-                malformed: true,
-            };
-        }
-    };
-    match hermes_yaml::parse_yaml_to_value(&text) {
-        Ok(serde_json::Value::Null) => ConfigRead {
-            value: serde_json::json!({}),
-            malformed: false,
-        },
-        Ok(object @ serde_json::Value::Object(_)) => ConfigRead {
-            value: object,
-            malformed: false,
-        },
-        _ => ConfigRead {
-            value: serde_json::json!({}),
-            malformed: true,
-        },
-    }
-}
-
-/// String list at `value[section][key]` (or a lone string as a
-/// one-element list); non-string entries are dropped.
-fn config_string_list(value: &serde_json::Value, section: &str, key: &str) -> Vec<String> {
-    config_string_list_top(value, &[section, key])
-}
-
-/// String list at a top-level key (or a lone string).
-fn config_string_list_top(value: &serde_json::Value, path: &[&str]) -> Vec<String> {
-    let mut current = value;
-    for part in path {
-        let Some(next) = current.get(*part) else {
-            return Vec::new();
-        };
-        current = next;
-    }
-    match current {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-        serde_json::Value::String(single) => {
-            let trimmed = single.trim();
-            if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                vec![trimmed.to_owned()]
-            }
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// `approvals.mode` label after normalization: `off` and `smart`
-/// stay themselves; everything else (including unknown values)
-/// is manual.
-fn approval_mode_label(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" => "off",
-        "smart" => "smart",
-        _ => "manual",
-    }
-}
-
-/// Configured `auxiliary.approval.timeout` in seconds: a positive
-/// finite value wins; anything else uses
-/// [`DEFAULT_JUDGE_TIMEOUT_SECS`].
-fn judge_timeout(value: &serde_json::Value) -> Duration {
-    let raw = value
-        .get("auxiliary")
-        .and_then(|a| a.get("approval"))
-        .and_then(|a| a.get("timeout"));
-    if let Some(secs) = raw.and_then(serde_json::Value::as_f64)
-        && secs.is_finite()
-        && secs > 0.0
-    {
-        return Duration::from_secs_f64(secs);
-    }
-    Duration::from_secs(DEFAULT_JUDGE_TIMEOUT_SECS)
-}
-
-/// `approvals.smart_policy` (trimmed; default empty).
-fn config_smart_policy(value: &serde_json::Value) -> String {
-    value
-        .get("approvals")
-        .and_then(|a| a.get("smart_policy"))
-        .and_then(serde_json::Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
-}
-
-/// `approvals.denial_breaker_threshold` (default 3; a non-integer
-/// keeps the default; <= 0 disables the breaker downstream).
-fn config_breaker_threshold(value: &serde_json::Value) -> i64 {
-    value
-        .get("approvals")
-        .and_then(|a| a.get("denial_breaker_threshold"))
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(DEFAULT_DENIAL_BREAKER_THRESHOLD)
-}
-
-/// Configured `approvals.timeout` as a duration. Integer seconds
-/// win; a fractional value in (0, MAX] is honored (tests inject
-/// millisecond waits this way); anything else uses the default.
-fn approval_timeout(value: &serde_json::Value) -> Duration {
-    let Some(raw) = value.get("approvals").and_then(|a| a.get("timeout")) else {
-        return Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS);
-    };
-    if let Some(secs) = raw.as_u64()
-        && secs > 0
-    {
-        return Duration::from_secs(secs);
-    }
-    if let Some(secs) = raw.as_f64()
-        && secs > 0.0
-        && secs <= MAX_APPROVAL_TIMEOUT_SECS
-    {
-        return Duration::from_secs_f64(secs);
-    }
-    Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS)
-}
-
-/// One turn's policy snapshot, rebuilt per gated dispatch so config
-/// edits and `/yolo` toggles apply to the very next command.
-struct PolicySnapshot {
-    policy: ApprovalPolicy,
-    timeout: Duration,
-    mode_label: &'static str,
-    malformed: bool,
-    /// `approvals.smart_policy` for the guardian system prompt.
-    smart_policy: String,
-    /// `approvals.denial_breaker_threshold` (default 3).
-    breaker_threshold: i64,
-    /// `auxiliary.approval.timeout` for one guardian call.
-    judge_timeout: Duration,
-    /// `security.protected_instruction_files` (default on; a
-    /// malformed or non-bool value keeps the gate on, mirroring
-    /// upstream `_protected_instruction_config`).
-    protected_enabled: bool,
-    /// `security.protected_instruction_extra_patterns` fnmatch
-    /// patterns over basenames.
-    protected_extra_patterns: Vec<String>,
-    /// Locked skills as `(display name, canonical dir)` resolved
-    /// from the usage ledger this dispatch; EVERY discovered skill
-    /// when the ledger is unreadable (fail closed).
-    locked_skills: Vec<(String, PathBuf)>,
-    /// Lexical `<profile>/skills/.usage.json` path.
-    lock_record_lexical: PathBuf,
-    /// Canonical lock-record path when resolvable.
-    lock_record_canonical: Option<PathBuf>,
-    /// `Some(detail)` when the ledger exists but cannot be read or
-    /// parsed (`UsageLedger::load` error); a missing ledger is a
-    /// readable empty lock set, not unreadable.
-    lock_unreadable: Option<String>,
-}
-
-fn build_policy_snapshot(home: &Path, state: &ApprovalState) -> PolicySnapshot {
-    let config = read_profile_config(home);
-    let mode_raw = config
-        .value
-        .get("approvals")
-        .and_then(|a| a.get("mode"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    let mode_label = approval_mode_label(&mode_raw);
-    let timeout = approval_timeout(&config.value);
-    let policy = ApprovalPolicy {
-        yolo_or_off: mode_label == "off" || state.effective_yolo(),
-        unattended: config.malformed,
-        deny_globs: config_string_list(&config.value, "approvals", "deny"),
-        allowlist: config_string_list_top(&config.value, &["command_allowlist"]),
-        sudo_password_configured: sudo_password_configured(),
-    };
-    let protected_enabled = match config
-        .value
-        .get("security")
-        .and_then(|s| s.get("protected_instruction_files"))
-    {
-        Some(serde_json::Value::Bool(enabled)) => *enabled,
-        _ => true,
-    };
-    let protected_extra_patterns = config_string_list(
-        &config.value,
-        "security",
-        "protected_instruction_extra_patterns",
-    );
-    let (locked_skills, lock_record_lexical, lock_record_canonical, lock_unreadable) =
-        resolve_lock_state(home);
-    PolicySnapshot {
-        policy,
-        timeout,
-        mode_label,
-        malformed: config.malformed,
-        smart_policy: config_smart_policy(&config.value),
-        breaker_threshold: config_breaker_threshold(&config.value),
-        judge_timeout: judge_timeout(&config.value),
-        protected_enabled,
-        protected_extra_patterns,
-        locked_skills,
-        lock_record_lexical,
-        lock_record_canonical,
-        lock_unreadable,
-    }
-}
-
-/// One discovered skill directory under a skills root:
-/// `(frontmatter name when parseable, directory name, dir path)`.
-fn discover_skill_dirs(skills_root: &Path) -> Vec<(Option<String>, String, PathBuf)> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(Option<String>, String, PathBuf)>) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        entries.sort();
-        for path in entries {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if path.is_dir() && !path.is_symlink() {
-                // Hidden state dirs (.curator_backups, .archive,
-                // .hub, .git, ...) never hold live skills.
-                if name.starts_with('.') {
-                    continue;
-                }
-                walk(root, &path, out);
-            } else if name == "SKILL.md"
-                && let Some(parent) = path.parent()
-            {
-                let dir_name = parent
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let frontmatter = hermes_skills::parse_skill_file(&path).ok().and_then(|p| {
-                    p.frontmatter
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                });
-                out.push((frontmatter, dir_name, parent.to_path_buf()));
-            }
-        }
-        let _ = root;
-    }
-    let mut out = Vec::new();
-    walk(skills_root, skills_root, &mut out);
-    out
-}
-
-/// Resolve the lock state for one snapshot (upstream
-/// `_guard_state`): locked names from the ledger matched against
-/// discovered skills by directory name OR frontmatter name (the
-/// TUI locks by frontmatter `entry.name`; upstream keys by
-/// dirname — match either). An unreadable ledger fails closed
-/// over every discovered skill.
-type LockState = (
-    Vec<(String, PathBuf)>,
-    PathBuf,
-    Option<PathBuf>,
-    Option<String>,
-);
-
-fn resolve_lock_state(home: &Path) -> LockState {
-    let skills_root = home.join(SKILLS_DIR_NAME);
-    let record_lexical = normalize_lexically(&skills_root.join(LOCK_LEDGER_FILENAME));
-    let record_canonical = std::fs::canonicalize(&record_lexical).ok().or_else(|| {
-        let parent = record_lexical.parent()?;
-        let name = record_lexical.file_name()?;
-        std::fs::canonicalize(parent).ok().map(|p| p.join(name))
-    });
-    let ledger_path = skills_root.join(LOCK_LEDGER_FILENAME);
-    let (locked_names, unreadable): (std::collections::HashSet<String>, Option<String>) =
-        match hermes_skills::UsageLedger::load(&ledger_path) {
-            Ok(ledger) => (ledger.locked_skill_names().into_iter().collect(), None),
-            Err(e) => (std::collections::HashSet::new(), Some(e.to_string())),
-        };
-    if unreadable.is_none() && locked_names.is_empty() {
-        return (Vec::new(), record_lexical, record_canonical, None);
-    }
-    let mut locked = Vec::new();
-    for (frontmatter, dir_name, dir) in discover_skill_dirs(&skills_root) {
-        let matched = unreadable.is_some()
-            || locked_names.contains(&dir_name)
-            || frontmatter
-                .as_deref()
-                .is_some_and(|fm| locked_names.contains(fm));
-        if !matched {
-            continue;
-        }
-        let display = frontmatter.unwrap_or(dir_name);
-        let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| normalize_lexically(&dir));
-        locked.push((display, canonical));
-    }
-    (locked, record_lexical, record_canonical, unreadable)
-}
-
-/// Lock refusal for one judged write candidate set, or `None`
-/// (upstream `path_refusal`): the lock record itself, or any path
-/// inside a locked skill (lexical or canonical form). Unreadable
-/// wraps every hit in the unreadable text.
-fn locked_write_refusal(candidates: &WriteCandidates, snapshot: &PolicySnapshot) -> Option<String> {
-    if snapshot.lock_unreadable.is_none() && snapshot.locked_skills.is_empty() {
-        return None;
-    }
-    let mut reason: Option<String> = None;
-    for candidate in candidates.all() {
-        if *candidate == snapshot.lock_record_lexical
-            || snapshot.lock_record_canonical.as_deref() == Some(candidate)
-        {
-            reason = Some(LOCK_RECORD_REFUSAL.to_owned());
-            break;
-        }
-        if let Some((name, _)) = snapshot
-            .locked_skills
-            .iter()
-            .find(|(_, dir)| candidate.starts_with(dir))
-        {
-            reason = Some(locked_skill_refusal(name));
-            break;
-        }
-    }
-    match (reason, &snapshot.lock_unreadable) {
-        (Some(_), Some(detail)) => Some(locked_unreadable_refusal(detail)),
-        (Some(r), None) => Some(r),
-        (None, _) => None,
-    }
-}
-
-/// Terminal verbs whose every path operand is written (upstream
-/// `_WRITES_EVERY_OPERAND` + `tee`, subset honestly limited to the
-/// commands below).
-const LOCK_TERMINAL_WRITE_EVERY: [&str; 19] = [
-    "rm", "rmdir", "unlink", "truncate", "shred", "touch", "chmod", "chown", "chgrp", "chattr",
-    "setfacl", "mkdir", "mv", "patch", "dos2unix", "unix2dos", "xattr", "tee", "install",
-];
-/// Terminal verbs writing only to their LAST operand (upstream
-/// `_WRITES_LAST_OPERAND`).
-const LOCK_TERMINAL_WRITE_LAST: [&str; 4] = ["cp", "ln", "rsync", "scp"];
-/// Write-verbs reaching INTO a directory operand recursively
-/// (upstream `_RECURSIVE`): an ancestor of a locked skill counts.
-const LOCK_TERMINAL_RECURSIVE: [&str; 7] =
-    ["rm", "mv", "chmod", "chown", "chgrp", "chattr", "rsync"];
-/// In-place editors checked when `-i` is present (upstream
-/// `_INPLACE_EDITORS`).
-const LOCK_TERMINAL_INPLACE_EDITORS: [&str; 3] = ["sed", "perl", "ruby"];
-/// Git subcommands mutating the tree (upstream `_GIT_MUTATIONS`).
-const LOCK_TERMINAL_GIT_MUTATIONS: [&str; 17] = [
-    "add",
-    "am",
-    "apply",
-    "checkout",
-    "clean",
-    "commit",
-    "merge",
-    "mv",
-    "pull",
-    "rebase",
-    "reset",
-    "restore",
-    "revert",
-    "rm",
-    "stash",
-    "switch",
-    "cherry-pick",
-];
-/// Leading wrapper words skipped before the verb (upstream
-/// `_WRAPPERS`).
-const LOCK_TERMINAL_WRAPPERS: [&str; 10] = [
-    "sudo", "env", "command", "builtin", "exec", "nohup", "setsid", "time", "nice", "xargs",
-];
-/// Interpreter basenames whose inline code gets the writeish scan
-/// (upstream `_INTERPRETERS`).
-const LOCK_TERMINAL_INTERPRETERS: [&str; 14] = [
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "ruby",
-    "perl",
-    "php",
-    "bash",
-    "sh",
-    "zsh",
-    "dash",
-    "ksh",
-    "pwsh",
-    "powershell",
-];
-
-/// One shell token for the lock terminal scan (subset tokenizer:
-/// quotes and escapes honored; heredoc bodies are NOT skipped —
-/// they tokenize as ordinary words, a documented subset limit).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LockTok {
-    Word(String),
-    Sep,
-    Out,
-    In,
-}
-
-#[allow(unused_assignments)]
-fn tokenize_for_lock(command: &str) -> Vec<LockTok> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut toks: Vec<LockTok> = Vec::new();
-    let mut cur = String::new();
-    let mut has_cur = false;
-    let mut quote: Option<char> = None;
-    let mut i = 0usize;
-    macro_rules! flush {
-        () => {
-            if has_cur {
-                toks.push(LockTok::Word(std::mem::take(&mut cur)));
-                has_cur = false;
-            }
-        };
-    }
-    while i < chars.len() {
-        let ch = chars[i];
-        if quote == Some('\'') {
-            if ch == '\'' {
-                quote = None;
-            } else {
-                cur.push(ch);
-                has_cur = true;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\\' && quote != Some('\'') && i + 1 < chars.len() {
-            cur.push(chars[i + 1]);
-            has_cur = true;
-            i += 2;
-            continue;
-        }
-        if Some(ch) == quote || (quote.is_none() && (ch == '\'' || ch == '"')) {
-            quote = if quote.is_none() { Some(ch) } else { None };
-            i += 1;
-            continue;
-        }
-        if quote.is_some() {
-            cur.push(ch);
-            has_cur = true;
-            i += 1;
-            continue;
-        }
-        match ch {
-            ' ' | '\t' | '\r' => {
-                flush!();
-                i += 1;
-            }
-            '\n' | ';' | '(' | ')' => {
-                flush!();
-                toks.push(LockTok::Sep);
-                i += 1;
-            }
-            '&' => {
-                flush!();
-                if chars.get(i + 1) == Some(&'&') {
-                    i += 2;
-                } else if chars.get(i + 1) == Some(&'>') {
-                    i += 1; // &>file: consume &, > handled next round
-                    continue;
-                } else {
-                    i += 1;
-                }
-                toks.push(LockTok::Sep);
-            }
-            '|' => {
-                flush!();
-                if chars.get(i + 1) == Some(&'|') {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                toks.push(LockTok::Sep);
-            }
-            '>' => {
-                flush!();
-                i += 1;
-                if matches!(chars.get(i), Some('>') | Some('|') | Some('&')) {
-                    i += 1;
-                }
-                toks.push(LockTok::Out);
-            }
-            '<' => {
-                flush!();
-                i += 1;
-                if chars.get(i) == Some(&'<') {
-                    i += 1;
-                    if chars.get(i) == Some(&'<') {
-                        i += 1; // <<< here-string: target word follows
-                    }
-                }
-                toks.push(LockTok::In);
-            }
-            _ => {
-                cur.push(ch);
-                has_cur = true;
-                i += 1;
-            }
-        }
-    }
-    flush!();
-    toks
-}
-
-/// Expand one shell word to an absolute lexical path (upstream
-/// `_expand` subset): `$VAR`/`${VAR}` from `env` (unknown stays
-/// literal), `~`/`~/`, relative-to-`cwd`, lexical normalization;
-/// a glob's literal directory prefix stands in for the match set.
-fn expand_lock_word(
-    word: &str,
-    cwd: &Path,
-    env: &std::collections::HashMap<String, String>,
-) -> PathBuf {
-    let mut out = String::with_capacity(word.len());
-    let chars: Vec<char> = word.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '$' && i + 1 < chars.len() {
-            if chars[i + 1] == '{' {
-                if let Some(close) = chars[i + 2..].iter().position(|&c| c == '}') {
-                    let name: String = chars[i + 2..i + 2 + close].iter().collect();
-                    match env.get(&name) {
-                        Some(v) => out.push_str(v),
-                        None => {
-                            out.push_str("${");
-                            out.push_str(&name);
-                            out.push('}');
-                        }
-                    }
-                    i = i + 2 + close + 1;
-                    continue;
-                }
-            } else if chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_' {
-                let mut j = i + 1;
-                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                    j += 1;
-                }
-                let name: String = chars[i + 1..j].iter().collect();
-                match env.get(&name) {
-                    Some(v) => out.push_str(v),
-                    None => {
-                        out.push('$');
-                        out.push_str(&name);
-                    }
-                }
-                i = j;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    let mut expanded = out;
-    if (expanded == "~" || expanded.starts_with("~/"))
-        && let Some(home) = env.get("HOME").filter(|h| !h.is_empty())
-    {
-        expanded = format!("{home}{}", &expanded[1..]);
-    }
-    if expanded.contains(['*', '?', '[']) {
-        let cut = expanded
-            .char_indices()
-            .find(|(_, c)| matches!(c, '*' | '?' | '['))
-            .map(|(idx, _)| idx)
-            .unwrap_or(expanded.len());
-        let prefix = &expanded[..cut];
-        let dir = prefix
-            .rsplit_once('/')
-            .map(|(d, _)| d)
-            .filter(|d| !d.is_empty())
-            .unwrap_or("");
-        let base = if dir.is_empty() {
-            cwd.to_path_buf()
-        } else if Path::new(dir).is_absolute() {
-            PathBuf::from(dir)
-        } else {
-            cwd.join(dir)
-        };
-        return normalize_lexically(&base);
-    }
-    let path = PathBuf::from(expanded);
-    if path.is_absolute() {
-        normalize_lexically(&path)
-    } else {
-        normalize_lexically(&cwd.join(path))
-    }
-}
-
-/// Raw lock reason when `path` hits the record or a locked skill
-/// (lexical + canonical forms; `ancestor` also counts an ancestor
-/// of a locked skill for recursive verbs).
-fn lock_path_reason(path: &Path, snapshot: &PolicySnapshot, ancestor: bool) -> Option<String> {
-    let candidates = write_candidates(&path.to_string_lossy(), path);
-    for form in candidates.all() {
-        if *form == snapshot.lock_record_lexical
-            || snapshot.lock_record_canonical.as_deref() == Some(form)
-        {
-            return Some(LOCK_RECORD_REFUSAL.to_owned());
-        }
-        for (name, dir) in &snapshot.locked_skills {
-            if form.starts_with(dir)
-                || (ancestor && form.as_os_str() != "/" && dir.starts_with(form))
-            {
-                return Some(locked_skill_refusal(name));
-            }
-        }
-    }
-    None
-}
-
-fn wrap_lock_reason(reason: String, snapshot: &PolicySnapshot) -> String {
-    match &snapshot.lock_unreadable {
-        Some(detail) => locked_unreadable_refusal(detail),
-        None => reason,
-    }
-}
-
-/// `NAME=value` shell assignment word (segment-leading only).
-fn lock_assignment(word: &str) -> Option<(String, String)> {
-    let (name, value) = word.split_once('=')?;
-    let valid = !name.is_empty()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-    valid.then(|| (name.to_owned(), value.to_owned()))
-}
-
-fn lock_writeish_code(code: &str) -> bool {
-    const MARKERS: [&str; 13] = [
-        "open(",
-        ".write",
-        "writeFile",
-        "unlink",
-        "rmtree",
-        "rename(",
-        "mkdir",
-        "makedirs",
-        "shutil.",
-        "sed -i",
-        "cp ",
-        "mv ",
-        "rm ",
-    ];
-    code.contains('>') || MARKERS.iter().any(|m| code.contains(m))
-}
-
-fn lock_is_interpreter(verb: &str) -> bool {
-    LOCK_TERMINAL_INTERPRETERS.contains(&verb)
-        || (verb.starts_with("python")
-            && verb[6..].chars().all(|c| c.is_ascii_digit() || c == '.')
-            && verb.len() > 6)
-}
-
-/// Terminal lock subset (upstream `command_refusal`, honestly
-/// subsetted): refuse when a redirect target, a write-verb
-/// operand, an in-place editor target, a `find -delete/-exec`
-/// path, a mutating `git` path (or a locked `cwd`), or writeish
-/// interpreter `-c`/`-e` code naming a path lands in a locked
-/// skill or on the lock record; refuse `curator unlock` token
-/// sequences outright. `cd` only retargets later relative paths.
-/// Scripts writing through their own logic are not seen.
-fn locked_terminal_refusal(
-    command: &str,
-    base_dir: &Path,
-    snapshot: &PolicySnapshot,
-) -> Option<String> {
-    if snapshot.lock_unreadable.is_none() && snapshot.locked_skills.is_empty() {
-        return None;
-    }
-    let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let toks = tokenize_for_lock(command);
-    let mut segments: Vec<Vec<LockTok>> = vec![Vec::new()];
-    for tok in &toks {
-        match tok {
-            LockTok::Sep => segments.push(Vec::new()),
-            other => segments.last_mut().expect("segment").push(other.clone()),
-        }
-    }
-    let mut cwd = base_dir.to_path_buf();
-    for seg in &segments {
-        // Words vs redirect targets (the word after Out/In is a
-        // target, not an operand).
-        let mut words: Vec<String> = Vec::new();
-        let mut redirects: Vec<String> = Vec::new();
-        let mut skip_next_word = false;
-        let mut pending_out = false;
-        for tok in seg {
-            match tok {
-                LockTok::Word(w) => {
-                    if skip_next_word {
-                        if pending_out {
-                            redirects.push(w.clone());
-                        }
-                        skip_next_word = false;
-                        pending_out = false;
-                    } else {
-                        words.push(w.clone());
-                    }
-                }
-                LockTok::Out => {
-                    skip_next_word = true;
-                    pending_out = true;
-                }
-                LockTok::In => {
-                    skip_next_word = true;
-                    pending_out = false;
-                }
-                LockTok::Sep => {}
-            }
-        }
-        for target in &redirects {
-            let path = expand_lock_word(target, &cwd, &env);
-            if let Some(reason) = lock_path_reason(&path, snapshot, false) {
-                return Some(wrap_lock_reason(reason, snapshot));
-            }
-        }
-        // Agent-run unlock is refused regardless of target skill.
-        if words
-            .windows(2)
-            .any(|w| w[0].eq_ignore_ascii_case("curator") && w[1].eq_ignore_ascii_case("unlock"))
-        {
-            return Some(LOCK_UNLOCK_REFUSAL.to_owned());
-        }
-        // Leading assignments update the env overlay; wrappers
-        // (and their flags) are skipped to reach the verb.
-        let mut idx = 0usize;
-        let mut wrapped = false;
-        while idx < words.len() {
-            if let Some((name, value)) = lock_assignment(&words[idx]) {
-                env.insert(name, value);
-                idx += 1;
-                continue;
-            }
-            let base = words[idx]
-                .rsplit('/')
-                .next()
-                .unwrap_or(&words[idx])
-                .to_lowercase();
-            if LOCK_TERMINAL_WRAPPERS.contains(&base.as_str()) {
-                wrapped = true;
-                idx += 1;
-                continue;
-            }
-            if wrapped && words[idx].starts_with('-') {
-                idx += 1;
-                continue;
-            }
-            break;
-        }
-        if idx >= words.len() {
-            continue;
-        }
-        let rest = &words[idx..];
-        let verb = rest[0]
-            .rsplit('/')
-            .next()
-            .unwrap_or(&rest[0])
-            .to_lowercase();
-        let operands: Vec<&String> = rest[1..]
-            .iter()
-            .filter(|w| !w.starts_with('-') || w.as_str() == "-")
-            .collect();
-        let check = |word: &str, ancestor: bool, cwd: &Path, snapshot: &PolicySnapshot| {
-            let path = expand_lock_word(word, cwd, &env);
-            lock_path_reason(&path, snapshot, ancestor).map(|r| wrap_lock_reason(r, snapshot))
-        };
-        if verb == "cd" {
-            if let Some(op) = operands.first() {
-                cwd = expand_lock_word(op, &cwd, &env);
-            }
-            continue;
-        }
-        if LOCK_TERMINAL_WRITE_EVERY.contains(&verb.as_str()) {
-            let ancestor = LOCK_TERMINAL_RECURSIVE.contains(&verb.as_str());
-            for op in &operands {
-                if let Some(text) = check(op, ancestor, &cwd, snapshot) {
-                    return Some(text);
-                }
-            }
-            continue;
-        }
-        if LOCK_TERMINAL_WRITE_LAST.contains(&verb.as_str()) {
-            if let Some(op) = operands.last()
-                && let Some(text) = check(
-                    op,
-                    LOCK_TERMINAL_RECURSIVE.contains(&verb.as_str()),
-                    &cwd,
-                    snapshot,
-                )
-            {
-                return Some(text);
-            }
-            continue;
-        }
-        if LOCK_TERMINAL_INPLACE_EDITORS.contains(&verb.as_str())
-            && rest[1..].iter().any(|a| a.starts_with("-i"))
-        {
-            for op in &operands {
-                if let Some(text) = check(op, false, &cwd, snapshot) {
-                    return Some(text);
-                }
-            }
-            continue;
-        }
-        if verb == "find"
-            && rest
-                .iter()
-                .any(|w| matches!(w.as_str(), "-delete" | "-exec" | "-execdir"))
-        {
-            for op in &operands {
-                if let Some(text) = check(op, true, &cwd, snapshot) {
-                    return Some(text);
-                }
-            }
-            continue;
-        }
-        if verb == "git" {
-            let sub = rest.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
-            if LOCK_TERMINAL_GIT_MUTATIONS.contains(&sub.as_str()) {
-                if let Some(reason) = lock_path_reason(&cwd, snapshot, false) {
-                    return Some(wrap_lock_reason(reason, snapshot));
-                }
-                for op in rest[2..].iter().filter(|w| !w.starts_with('-')) {
-                    if let Some(text) = check(op, false, &cwd, snapshot) {
-                        return Some(text);
-                    }
-                }
-            }
-            continue;
-        }
-        if lock_is_interpreter(&verb) {
-            let code_at = rest
-                .iter()
-                .position(|w| w == "-c" || w == "-e")
-                .and_then(|p| rest.get(p + 1));
-            if let Some(code) = code_at
-                && lock_writeish_code(code)
-            {
-                let mut probes: Vec<String> = rest.to_vec();
-                for piece in code.split(|c: char| {
-                    c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\'')
-                }) {
-                    if !piece.is_empty() {
-                        probes.push(piece.to_owned());
-                    }
-                }
-                for w in &probes {
-                    if let Some(text) = check(w, false, &cwd, snapshot) {
-                        return Some(text);
-                    }
-                }
-            }
-            continue;
-        }
-    }
-    None
-}
-
 /// Read-only status for `/approvals`: mode, yolo bits, session
 /// grant count, allowlist size, and timeout — all from the same
 /// snapshot the gate builds, so the report cannot drift from it.
@@ -1251,6 +280,14 @@ pub struct ApprovalStatus {
     pub malformed: bool,
     /// `approvals.denial_breaker_threshold` (smart mode).
     pub breaker_threshold: i64,
+}
+
+/// CLI wrapper over the shared snapshot builder in
+/// `hermes-agent::policy` (no forked copy): interactive surfaces
+/// pass the live yolo bit and never force unattended (a malformed
+/// config still fails closed inside the shared builder).
+fn build_policy_snapshot(home: &Path, state: &ApprovalState) -> PolicySnapshot {
+    hermes_agent::policy::build_policy_snapshot(home, state.effective_yolo(), false)
 }
 
 pub fn approval_status_snapshot(
@@ -1819,223 +856,6 @@ impl SmartJudge for TransportJudge {
     }
 }
 
-/// Expand a leading `~` or `~/` against `$HOME` (mirrors
-/// `hermes-tools`' crate-private `expand_tilde`; `~user` forms are
-/// left as-is and resolve as relative paths under the base dir).
-fn expand_tilde_path(path: &str) -> PathBuf {
-    if (path == "~" || path.starts_with("~/"))
-        && let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(format!("{home}{}", &path[1..]));
-    }
-    PathBuf::from(path)
-}
-
-/// Normalize `.`/`..` lexically (no filesystem access), mirroring
-/// `hermes-tools`' crate-private `normalize_lexically`.
-fn normalize_lexically(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push(".");
-    }
-    out
-}
-
-/// The two judged forms of a write target, mirroring upstream's
-/// normalized-input + realpath pair: the lexical resolution
-/// (tilde-expanded, joined under `base_dir` when relative,
-/// `.`/`..` normalized) and, when the filesystem allows, the
-/// canonical form (the file itself if it exists, else its
-/// canonicalized parent plus the final component — so a symlink
-/// pointing AT a protected file still matches).
-struct WriteCandidates {
-    lexical: PathBuf,
-    canonical: Option<PathBuf>,
-}
-
-fn write_candidates(raw: &str, base_dir: &Path) -> WriteCandidates {
-    let expanded = expand_tilde_path(raw);
-    let joined = if expanded.is_absolute() {
-        expanded
-    } else {
-        base_dir.join(expanded)
-    };
-    let lexical = normalize_lexically(&joined);
-    let canonical = std::fs::canonicalize(&lexical).ok().or_else(|| {
-        let parent = lexical.parent()?;
-        let name = lexical.file_name()?;
-        std::fs::canonicalize(parent).ok().map(|p| p.join(name))
-    });
-    WriteCandidates { lexical, canonical }
-}
-
-impl WriteCandidates {
-    fn all(&self) -> Vec<&Path> {
-        match &self.canonical {
-            Some(canonical) => vec![&self.lexical, canonical],
-            None => vec![&self.lexical],
-        }
-    }
-}
-
-/// Hermes homes exempt from the project-`.hermes` component rule
-/// (upstream `_hermes_exempt_homes`): the active profile home,
-/// plus the Hermes root when the profile home is a named profile
-/// (`<root>/profiles/<name>`). Both lexical and canonical forms
-/// are included so either judged candidate can match.
-fn hermes_exempt_homes(profile_home: &Path) -> Vec<PathBuf> {
-    let mut homes = vec![profile_home.to_path_buf()];
-    if let Ok(canonical) = std::fs::canonicalize(profile_home) {
-        homes.push(canonical);
-    }
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for home in homes.clone() {
-        if home.file_name().is_some_and(|n| n == "profiles") {
-            continue;
-        }
-        if let Some(profiles) = home.parent()
-            && profiles.file_name().is_some_and(|n| n == "profiles")
-            && let Some(root) = profiles.parent()
-        {
-            roots.push(root.to_path_buf());
-        }
-    }
-    homes.extend(roots);
-    homes
-}
-
-fn is_under_any(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| path.starts_with(root))
-}
-
-/// `fnmatch`-style basename match supporting `*`, `?`, and
-/// `[...]` classes (with ranges and `[!...]` negation). Both
-/// inputs are expected already case-folded by the caller.
-fn fnmatch_basename(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let name: Vec<char> = name.chars().collect();
-    fn inner(pattern: &[char], name: &[char]) -> bool {
-        if pattern.is_empty() {
-            return name.is_empty();
-        }
-        match pattern[0] {
-            '*' => (0..=name.len()).any(|skip| inner(&pattern[1..], &name[skip..])),
-            '?' => !name.is_empty() && inner(&pattern[1..], &name[1..]),
-            '[' => {
-                if name.is_empty() {
-                    return false;
-                }
-                let (negated, rest) = match pattern.get(1) {
-                    Some('!') => (true, &pattern[2..]),
-                    _ => (false, &pattern[1..]),
-                };
-                let Some(close) = rest.iter().position(|&c| c == ']') else {
-                    // Unterminated class: `[` matches literally.
-                    return name[0] == '[' && inner(&pattern[1..], &name[1..]);
-                };
-                let class = &rest[..close];
-                let mut hit = false;
-                let mut i = 0;
-                while i < class.len() {
-                    if i + 2 < class.len() && class[i + 1] == '-' {
-                        hit |= (class[i]..=class[i + 2]).contains(&name[0]);
-                        i += 3;
-                    } else {
-                        hit |= class[i] == name[0];
-                        i += 1;
-                    }
-                }
-                (hit != negated) && inner(&rest[close + 1..], &name[1..])
-            }
-            expected => !name.is_empty() && name[0] == expected && inner(&pattern[1..], &name[1..]),
-        }
-    }
-    inner(&pattern, &name)
-}
-
-/// Protected-instruction label for a write target, or `None` when
-/// the path may proceed past this gate. The label is the matched
-/// basename for instruction/pattern matches, or the candidate
-/// path for the project-`.hermes` rule (upstream returns the
-/// candidate for the latter). Residual vs upstream: Rust
-/// `to_lowercase` does not apply full Unicode case folding
-/// (`ß`→`ss`, `ſ`→`s`), so exotic APFS-fold spellings are not
-/// matched here.
-fn protected_instruction_label(
-    candidates: &WriteCandidates,
-    profile_home: &Path,
-    extra_patterns: &[String],
-) -> Option<String> {
-    for candidate in candidates.all() {
-        let base = candidate.file_name()?.to_string_lossy().into_owned();
-        let folded = base.to_lowercase();
-        if PROTECTED_INSTRUCTION_BASENAMES.contains(&folded.as_str()) {
-            return Some(base);
-        }
-        if extra_patterns
-            .iter()
-            .any(|pattern| fnmatch_basename(&pattern.to_lowercase(), &folded))
-        {
-            return Some(base);
-        }
-    }
-    let exempt = hermes_exempt_homes(profile_home);
-    for candidate in candidates.all() {
-        if is_under_any(candidate, &exempt) {
-            continue;
-        }
-        let parent_name = candidate.parent().and_then(|p| p.file_name());
-        if parent_name.is_some_and(|n| n.eq_ignore_ascii_case(PROJECT_HERMES_DIR_NAME)) {
-            return Some(candidate.display().to_string());
-        }
-    }
-    None
-}
-
-/// User home for the approval-required paths (`$HOME`, mirroring
-/// upstream `expanduser`); `None` when unset/empty.
-fn user_home() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .ok()
-        .filter(|home| !home.trim().is_empty())
-        .map(PathBuf::from)
-}
-
-/// Approval class key gating a write target (`ssh_config_write` /
-/// `shell_rc_write`), or `None`. Both the judged candidates and
-/// the expected paths are compared in lexical and canonical form.
-fn write_approval_class(candidates: &WriteCandidates, home: Option<&Path>) -> Option<&'static str> {
-    let home = home?;
-    let mut expected: Vec<(PathBuf, &'static str)> =
-        vec![(home.join(".ssh").join("config"), SSH_CONFIG_WRITE_KEY)];
-    for name in SHELL_RC_FILE_NAMES {
-        expected.push((home.join(name), SHELL_RC_WRITE_KEY));
-    }
-    for (path, key) in &expected {
-        let lexical_expected = normalize_lexically(path);
-        let canonical_expected = std::fs::canonicalize(path).ok();
-        for candidate in candidates.all() {
-            if *candidate == lexical_expected || canonical_expected.as_deref() == Some(candidate) {
-                return Some(key);
-            }
-        }
-    }
-    None
-}
-
 /// Outcome of one raced approval prompt (see
 /// `GatedRegistry::ask_raced`).
 enum PromptOutcome {
@@ -2338,12 +1158,14 @@ impl ToolRegistry for GatedRegistry {
             return self.dispatch_write(call).await;
         }
         if call.name == hermes_tools::EXECUTE_CODE_NAME {
-            // execute_code runs arbitrary Python: gate its code
-            // through the exact terminal path (same classifier,
-            // policy snapshot, grants, guardian, and prompt race)
-            // so it can never bypass terminal approvals. Missing/
-            // empty code delegates so the tool emits its own
-            // validation error verbatim.
+            // execute_code runs arbitrary Python: gate its source
+            // through the Python classifier (never the shell
+            // classifier) over the same policy snapshot, lock
+            // guard, and prompt race as terminal, so it can never
+            // bypass approvals. Clean pure-computation source is
+            // Ask-tier (prompts, never a silent allow); the prompt
+            // preview shows the code. Missing/empty code delegates
+            // so the tool emits its own validation error verbatim.
             let Some(code) = call
                 .arguments
                 .get("code")
@@ -2353,7 +1175,7 @@ impl ToolRegistry for GatedRegistry {
                 return self.dispatch_terminal_inner(call).await;
             };
             let code = code.to_owned();
-            return self.dispatch_gated_command(call, code).await;
+            return self.dispatch_gated_command(call, code, true).await;
         }
         if call.name != hermes_tools::TERMINAL_NAME {
             return self.inner.dispatch(call).await;
@@ -2369,29 +1191,47 @@ impl ToolRegistry for GatedRegistry {
             return self.dispatch_terminal_inner(call).await;
         };
         let command = command.to_owned();
-        self.dispatch_gated_command(call, command).await
+        self.dispatch_gated_command(call, command, false).await
     }
 }
 
 impl GatedRegistry {
-    /// The shared terminal gate over one command string: lock
-    /// hard-deny, classification, session grants, policy floors,
-    /// smart guardian, then the raced prompt. `terminal` calls
-    /// arrive with their `command`; `execute_code` calls arrive
-    /// with their Python source as the gated text. Approved calls
-    /// dispatch untouched via [`Self::dispatch_terminal_inner`].
+    /// The shared gate over one command string: lock hard-deny,
+    /// classification, session grants, policy floors, smart
+    /// guardian, then the raced prompt. `terminal` calls arrive
+    /// with their `command` (`python=false`, shell classifier);
+    /// `execute_code` calls arrive with their Python source
+    /// (`python=true`, Python classifier, no guardian, no
+    /// session-grant pre-approval, one-shot prompt answers).
+    /// Approved calls dispatch untouched via
+    /// [`Self::dispatch_terminal_inner`].
     async fn dispatch_gated_command(
         &self,
         call: ToolCall,
         command: String,
+        python: bool,
     ) -> ContractsResult<serde_json::Value> {
         let snapshot = build_policy_snapshot(&self.profile_home, &self.state);
         // Lock hard-deny before classification: a locked-skill
         // write refuses even under yolo/allowlist/grants.
-        if let Some(text) = locked_terminal_refusal(&command, &self.base_dir, &snapshot) {
+        let lock_refusal = if python {
+            locked_python_refusal(&command, &self.base_dir, &snapshot)
+        } else {
+            locked_terminal_refusal(&command, &self.base_dir, &snapshot)
+        };
+        if let Some(text) = lock_refusal {
             return Ok(blocked_envelope(format!("BLOCKED: {text}")));
         }
-        let assessment = classify_command(&command);
+        let assessment = if python {
+            hermes_security::classify_python_source(&command)
+        } else {
+            classify_command(&command)
+        };
+        let decision = if python {
+            hermes_security::decide_python_source(&command, &assessment, &snapshot.policy)
+        } else {
+            decide(&command, &assessment, &snapshot.policy)
+        };
         // Manual-only classes (osascript) skip the guardian AND
         // session-grant pre-approval (upstream gate.py `one_shot`):
         // a human must answer every such command individually.
@@ -2402,16 +1242,17 @@ impl GatedRegistry {
         // Session-grant pre-check: an Ask whose reason keys are all
         // already granted this session dispatches without prompting.
         // ScanIncomplete never pre-grants (it is one-shot only).
-        if !manual_only
+        if !python
+            && !manual_only
             && assessment.risk != RiskClass::ScanIncomplete
-            && decide(&command, &assessment, &snapshot.policy) == ApprovalDecision::Ask
+            && decision == ApprovalDecision::Ask
             && self
                 .state
                 .has_all_grants(&self.session_id, &assessment.reasons)
         {
             return self.dispatch_terminal_inner(call).await;
         }
-        match decide(&command, &assessment, &snapshot.policy) {
+        match decision {
             ApprovalDecision::Allow => self.dispatch_terminal_inner(call).await,
             ApprovalDecision::Deny => {
                 if assessment.risk == RiskClass::Hardline {
@@ -2433,7 +1274,8 @@ impl GatedRegistry {
                 // one-shot card; ESCALATE (incl. garbage, error, and
                 // timeout) falls through to the manual prompt.
                 let mut smart_denied = false;
-                if snapshot.mode_label == "smart"
+                if !python
+                    && snapshot.mode_label == "smart"
                     && assessment.risk != RiskClass::ScanIncomplete
                     && !manual_only
                     && let Some(judge) = &self.judge
@@ -2491,8 +1333,10 @@ impl GatedRegistry {
                 // smart-denied overrides never grant or persist
                 // (upstream gate.py `one_shot`); Session/Always
                 // become Once.
-                let one_shot =
-                    assessment.risk == RiskClass::ScanIncomplete || smart_denied || manual_only;
+                let one_shot = python
+                    || assessment.risk == RiskClass::ScanIncomplete
+                    || smart_denied
+                    || manual_only;
                 let choice = if one_shot
                     && matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always)
                 {
@@ -2600,6 +1444,8 @@ mod tests {
         choice: ApprovalChoice,
         interactive: bool,
         last_smart_denied: StdMutex<bool>,
+        last_command: StdMutex<String>,
+        last_risk: StdMutex<Option<RiskClass>>,
     }
 
     impl ChoicePrompt {
@@ -2612,6 +1458,8 @@ mod tests {
                 choice,
                 interactive,
                 last_smart_denied: StdMutex::new(false),
+                last_command: StdMutex::new(String::new()),
+                last_risk: StdMutex::new(None),
             })
         }
         fn count(&self) -> usize {
@@ -2619,6 +1467,12 @@ mod tests {
         }
         fn last_smart_denied(&self) -> bool {
             *self.last_smart_denied.lock().unwrap()
+        }
+        fn last_command(&self) -> String {
+            self.last_command.lock().unwrap().clone()
+        }
+        fn last_risk(&self) -> Option<RiskClass> {
+            *self.last_risk.lock().unwrap()
         }
     }
 
@@ -2633,6 +1487,8 @@ mod tests {
         async fn ask_choice(&self, request: &ApprovalRequest) -> ApprovalChoice {
             *self.calls.lock().unwrap() += 1;
             *self.last_smart_denied.lock().unwrap() = request.smart_denied;
+            *self.last_command.lock().unwrap() = request.command.clone();
+            *self.last_risk.lock().unwrap() = Some(request.risk);
             self.choice.clone()
         }
     }
@@ -2765,7 +1621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_code_gates_like_terminal() {
+    async fn execute_code_gates_python_source() {
         let dir = tempfile::tempdir().unwrap();
         let spy = SpyRegistry::new();
         let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
@@ -2775,30 +1631,51 @@ mod tests {
             prompt.clone(),
             Arc::new(ApprovalState::default()),
         );
-        // Safe code dispatches without prompting.
-        let out = reg
-            .dispatch(ToolCall {
-                name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
-                arguments: serde_json::json!({"code": "print('hello')"}),
-            })
-            .await
-            .unwrap();
-        assert_eq!(out["content"], "ran", "{out}");
-        assert_eq!(spy.count(), 1);
-        assert_eq!(prompt.count(), 0);
-        // Hardline code is denied by the floor before dispatch.
-        let out = reg
-            .dispatch(ToolCall {
-                name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
-                arguments: serde_json::json!({"code": "rm -rf /"}),
-            })
-            .await
-            .unwrap();
+        let exec_call = |code: &str| ToolCall {
+            name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
+            arguments: serde_json::json!({"code": code}),
+        };
+        // Clean pure-computation Python is Ask-tier: it PROMPTS
+        // (preview shows the code), never silently allows. The
+        // scripted Deny blocks it before dispatch.
+        let out = reg.dispatch(exec_call("print('hello')")).await.unwrap();
         assert!(
-            blocked_text(&out).contains("BLOCKED"),
-            "hardline code blocked: {out}"
+            blocked_text(&out).starts_with("BLOCKED: user denied"),
+            "{out}"
         );
-        assert_eq!(spy.count(), 1, "blocked code never dispatched");
+        assert_eq!(spy.count(), 0, "denied code never dispatched");
+        assert_eq!(prompt.count(), 1);
+        assert_eq!(prompt.last_command(), "print('hello')");
+        assert_eq!(
+            prompt.last_risk(),
+            Some(RiskClass::Safe),
+            "clean python prompts at Ask tier, not Dangerous"
+        );
+        // Valid-Python dangerous payloads prompt as Dangerous and
+        // block on Deny (the old test used `rm -rf /`, invalid
+        // Python misclassified by the shell classifier).
+        for payload in [
+            "import subprocess\nsubprocess.run(['ls'])",
+            "open('/tmp/out.txt', 'w').write('x')",
+            "import os\nos.system('id')",
+        ] {
+            let out = reg.dispatch(exec_call(payload)).await.unwrap();
+            assert!(
+                blocked_text(&out).starts_with("BLOCKED: user denied"),
+                "{payload:?}: {out}"
+            );
+            assert_eq!(
+                prompt.last_risk(),
+                Some(RiskClass::Dangerous),
+                "{payload:?}"
+            );
+            assert!(
+                prompt.last_command().contains(payload),
+                "prompt preview shows the code: {}",
+                prompt.last_command()
+            );
+        }
+        assert_eq!(spy.count(), 0, "denied python never dispatched");
         // Missing code delegates untouched (tool validation error).
         let out = reg
             .dispatch(ToolCall {
@@ -2808,7 +1685,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["content"], "ran", "{out}");
-        assert_eq!(spy.count(), 2);
+        assert_eq!(spy.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_code_once_runs_after_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Once);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(ToolCall {
+                name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
+                arguments: serde_json::json!({"code": "print(1 + 2)"}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 1);
+        assert_eq!(prompt.count(), 1);
     }
 
     #[tokio::test]

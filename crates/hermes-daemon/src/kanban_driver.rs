@@ -38,8 +38,8 @@
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hermes_kanban::{
@@ -141,6 +141,38 @@ pub fn build_kanban_worker_prompt(ctx: &WorkerContext) -> String {
 pub struct ProductionKanbanWorker {
     info: ProfileInfo,
     db_path: PathBuf,
+    /// Process env captured once at daemon startup; this
+    /// profile's `.env` layer resolves against it per turn.
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+}
+
+/// RAII stop for a worker's lease-heartbeat thread: dropping
+/// the guard — normal return, panic unwind, or scope exit on a
+/// detached blocking thread — signals the heartbeat thread to
+/// stop and joins it, so the heartbeat can never outlive the
+/// worker turn that owned the claim (a leaked heartbeat would
+/// keep renewing a lease nobody is driving).
+struct HeartbeatGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HeartbeatGuard {
+    fn new(stop: Arc<AtomicBool>, handle: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl ProductionKanbanWorker {
@@ -198,20 +230,28 @@ impl ProductionKanbanWorker {
 impl WorkerFn for ProductionKanbanWorker {
     fn run(&self, ctx: &WorkerContext) -> WorkerOutcome {
         let stop = Arc::new(AtomicBool::new(false));
-        let heartbeat = Self::spawn_heartbeat(
-            self.db_path.clone(),
-            ctx.task_id.clone(),
-            ctx.claim_lock.clone(),
+        // The guard owns heartbeat cleanup: it stops and joins
+        // the heartbeat thread when this scope exits for ANY
+        // reason (return or unwind), never after-the-fact only.
+        let _heartbeat_guard = HeartbeatGuard::new(
             stop.clone(),
+            Self::spawn_heartbeat(
+                self.db_path.clone(),
+                ctx.task_id.clone(),
+                ctx.claim_lock.clone(),
+                stop,
+            ),
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
+        let secrets = self.info.secrets(&self.env_snapshot);
         let outcome = match runtime {
             Ok(runtime) => runtime.block_on(hermes_agent::turn_factory::run_unattended_turn(
                 &self.info.home,
                 &self.info.name,
                 self.info.python_root.as_deref(),
+                &secrets,
                 &self.info.skills_roots(),
                 &format!("kanban-{}", ctx.task_id),
                 &build_kanban_worker_prompt(ctx),
@@ -219,8 +259,8 @@ impl WorkerFn for ProductionKanbanWorker {
             )),
             Err(error) => Err(format!("cannot build worker runtime: {error}")),
         };
-        stop.store(true, Ordering::SeqCst);
-        let _ = heartbeat.join();
+        // `_heartbeat_guard` drops at scope exit (stop + join),
+        // including on the unwind path if the turn panics.
         match outcome {
             Err(error) => WorkerOutcome::Failed {
                 error,
@@ -242,14 +282,28 @@ impl WorkerFn for ProductionKanbanWorker {
     }
 }
 
-/// Production worker factory (fresh worker per board tick).
+/// Production worker factory (fresh worker per board tick),
+/// capturing the process env at factory construction.
 pub fn production_worker_factory() -> Arc<KanbanWorkerFactory> {
-    Arc::new(|info: &ProfileInfo, db_path: &Path| -> Arc<dyn WorkerFn> {
-        Arc::new(ProductionKanbanWorker {
-            info: info.clone(),
-            db_path: db_path.to_path_buf(),
-        })
-    })
+    production_worker_factory_with_env_snapshot(Arc::new(
+        hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+    ))
+}
+
+/// Production worker factory over a process-env snapshot captured
+/// once by the caller (daemon startup).
+pub fn production_worker_factory_with_env_snapshot(
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+) -> Arc<KanbanWorkerFactory> {
+    Arc::new(
+        move |info: &ProfileInfo, db_path: &Path| -> Arc<dyn WorkerFn> {
+            Arc::new(ProductionKanbanWorker {
+                info: info.clone(),
+                db_path: db_path.to_path_buf(),
+                env_snapshot: env_snapshot.clone(),
+            })
+        },
+    )
 }
 
 /// One profile's outcome in a driver cycle.
@@ -267,6 +321,9 @@ pub enum KanbanTickOutcome {
 pub struct KanbanDriver {
     root: PathBuf,
     python_root: Option<PathBuf>,
+    /// Process env captured once (daemon startup in production);
+    /// preflight per profile resolves against this.
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
     factory: Arc<KanbanWorkerFactory>,
     /// Injected-factory drivers (tests) skip the transport
     /// preflight; production always preflights.
@@ -277,12 +334,28 @@ pub struct KanbanDriver {
 }
 
 impl KanbanDriver {
-    /// Production driver (real agent-turn workers, preflight on).
+    /// Production driver (real agent-turn workers, preflight on),
+    /// capturing the process env at construction.
     pub fn production(root: PathBuf, python_root: Option<PathBuf>) -> Self {
+        Self::production_with_env_snapshot(
+            root,
+            python_root,
+            Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
+        )
+    }
+
+    /// Production driver over a process-env snapshot captured once
+    /// by the caller (daemon startup, shared across drivers).
+    pub fn production_with_env_snapshot(
+        root: PathBuf,
+        python_root: Option<PathBuf>,
+        env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    ) -> Self {
         Self {
             root,
             python_root,
-            factory: production_worker_factory(),
+            factory: production_worker_factory_with_env_snapshot(env_snapshot.clone()),
+            env_snapshot,
             skip_preflight: false,
             warned: HashSet::new(),
             dry_run_warned: HashSet::new(),
@@ -299,6 +372,7 @@ impl KanbanDriver {
         Self {
             root,
             python_root,
+            env_snapshot: Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
             factory,
             skip_preflight: true,
             warned: HashSet::new(),
@@ -322,6 +396,12 @@ impl KanbanDriver {
     /// `(profile, outcome)` for boards actually considered
     /// (absent boards, dry-run refusals, preflight/open failures
     /// produce no entry — they are warned once instead).
+    ///
+    /// Synchronous by design (the dispatcher and worker seams are
+    /// sync; the production worker owns a runtime and `block_on`s
+    /// inside `WorkerFn::run`). Call only from a non-async thread:
+    /// `block_on` panics inside a runtime context. The async
+    /// [`Self::run`] loop dispatches cycles via `spawn_blocking`.
     pub fn tick_cycle_at(&mut self, now: i64) -> Vec<(String, KanbanTickOutcome)> {
         let mut outcomes = Vec::new();
         for info in enumerate_profiles(&self.root, self.python_root.as_deref()) {
@@ -343,6 +423,7 @@ impl KanbanDriver {
                 && let Err(error) = hermes_agent::turn_factory::cron_preflight(
                     &info.home,
                     info.python_root.as_deref(),
+                    &info.secrets(&self.env_snapshot),
                 )
             {
                 self.warn_once(&info.home, &error);
@@ -430,9 +511,26 @@ impl KanbanDriver {
     }
 
     /// Tick forever on the 60 s cadence until shutdown flips.
-    pub async fn run(mut self, mut shutdown_rx: ShutdownReceiver) {
+    /// Each cycle runs on the blocking pool: the sync cycle's
+    /// production worker builds its own runtime and `block_on`s,
+    /// which panics if called inline in this async context (after
+    /// the claim and heartbeat start, before any booking).
+    /// Aborting this task at shutdown does not cancel an
+    /// in-flight blocking cycle — the worker turn settles through
+    /// the dispatcher on its thread (its heartbeat guard stops
+    /// the lease thread however the turn exits) and process exit
+    /// reaps the thread; a claim never settled that way simply
+    /// expires for a later tick.
+    pub async fn run(self, mut shutdown_rx: ShutdownReceiver) {
+        let driver = Arc::new(Mutex::new(self));
         loop {
-            self.tick_cycle_at(now_unix());
+            let shared = driver.clone();
+            let now = now_unix();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut driver = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                driver.tick_cycle_at(now);
+            })
+            .await;
             tokio::select! {
                 _ = shutdown_rx.wait_for(|v| *v) => break,
                 _ = tokio::time::sleep(Duration::from_secs(KANBAN_DISPATCH_INTERVAL_SECS)) => {}
@@ -445,7 +543,6 @@ impl KanbanDriver {
 mod tests {
     use super::*;
     use hermes_kanban::{CreateTask, TaskStatus};
-    use std::sync::Mutex;
 
     const T0: i64 = 1_700_000_000;
 
@@ -660,5 +757,169 @@ mod tests {
         assert_eq!(cfg.max_in_progress_per_profile, Some(4));
         assert_eq!(cfg.failure_limit, Some(3));
         assert!(!cfg.dry_run);
+    }
+
+    /// Production-shaped worker double: like
+    /// `ProductionKanbanWorker`, it runs a heartbeat thread under
+    /// a [`HeartbeatGuard`] and owns a current-thread runtime it
+    /// `block_on`s inside the sync `run` — the exact shape that
+    /// panicked when the async driver called the sync cycle
+    /// inline.
+    struct ProdShapedWorker {
+        started: Arc<AtomicBool>,
+        heartbeat_exited: Arc<AtomicBool>,
+        turn_delay: Duration,
+    }
+
+    impl WorkerFn for ProdShapedWorker {
+        fn run(&self, _ctx: &WorkerContext) -> WorkerOutcome {
+            self.started.store(true, Ordering::SeqCst);
+            let stop = Arc::new(AtomicBool::new(false));
+            let exited = self.heartbeat_exited.clone();
+            let thread_stop = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                exited.store(true, Ordering::SeqCst);
+            });
+            let _guard = HeartbeatGuard::new(stop, handle);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("worker runtime builds");
+            let delay = self.turn_delay;
+            runtime.block_on(async move {
+                tokio::time::sleep(delay).await;
+            });
+            WorkerOutcome::Done {
+                result: Some("did the work".to_owned()),
+                summary: None,
+                observed_pr_head_sha: None,
+            }
+        }
+    }
+
+    fn prod_shaped_factory(
+        started: Arc<AtomicBool>,
+        heartbeat_exited: Arc<AtomicBool>,
+        turn_delay: Duration,
+    ) -> Arc<KanbanWorkerFactory> {
+        Arc::new(
+            move |_info: &ProfileInfo, _db: &Path| -> Arc<dyn WorkerFn> {
+                Arc::new(ProdShapedWorker {
+                    started: started.clone(),
+                    heartbeat_exited: heartbeat_exited.clone(),
+                    turn_delay,
+                })
+            },
+        )
+    }
+
+    async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn async_driver_completes_task_with_prod_shaped_blockon_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let task_id = seed_task(&root, "async work");
+        let started = Arc::new(AtomicBool::new(false));
+        let heartbeat_exited = Arc::new(AtomicBool::new(false));
+        let factory = prod_shaped_factory(
+            started.clone(),
+            heartbeat_exited.clone(),
+            Duration::from_millis(20),
+        );
+        let drv = KanbanDriver::with_worker_factory(root.clone(), None, factory);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(drv.run(shutdown_rx));
+        // The claimed task must book Done through the real async
+        // driver. Against the inline-call bug the worker's
+        // `block_on` panicked inside the runtime, the driver
+        // task died after claim+heartbeat, and nothing booked.
+        let db_path = root.join("kanban.db");
+        let probe_id = task_id.clone();
+        wait_until("task booked done", move || {
+            KanbanDb::open(&db_path)
+                .ok()
+                .and_then(|db| db.get_task(&probe_id).ok().flatten())
+                .is_some_and(|task| task.status == TaskStatus::Done)
+        })
+        .await;
+        assert!(started.load(Ordering::SeqCst), "worker ran");
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("driver exits promptly on shutdown")
+            .expect("driver task must not panic");
+        assert!(
+            heartbeat_exited.load(Ordering::SeqCst),
+            "heartbeat guard stopped the heartbeat thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_driver_mid_worker_still_stops_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let _task_id = seed_task(&root, "cancelled work");
+        let started = Arc::new(AtomicBool::new(false));
+        let heartbeat_exited = Arc::new(AtomicBool::new(false));
+        let factory = prod_shaped_factory(
+            started.clone(),
+            heartbeat_exited.clone(),
+            Duration::from_millis(500),
+        );
+        let drv = KanbanDriver::with_worker_factory(root, None, factory);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(drv.run(shutdown_rx));
+        let started_probe = started.clone();
+        wait_until("worker started", move || {
+            started_probe.load(Ordering::SeqCst)
+        })
+        .await;
+        // Cancel the async driver mid-turn. The blocking cycle
+        // is detached (not cancelled): the worker finishes its
+        // turn on its thread and the heartbeat guard must still
+        // stop the heartbeat thread when the worker scope exits.
+        handle.abort();
+        let _ = handle.await;
+        let exited_probe = heartbeat_exited.clone();
+        wait_until("heartbeat stopped after abort", move || {
+            exited_probe.load(Ordering::SeqCst)
+        })
+        .await;
+    }
+
+    #[test]
+    fn heartbeat_guard_stops_thread_on_unwind() {
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_thread = exited.clone();
+        let join = std::thread::spawn(move || {
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                exited_thread.store(true, Ordering::SeqCst);
+            });
+            let _guard = HeartbeatGuard::new(stop, handle);
+            panic!("simulated worker unwind");
+        });
+        assert!(join.join().is_err(), "worker thread panicked as simulated");
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "guard drop during unwind stopped the heartbeat thread"
+        );
     }
 }

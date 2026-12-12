@@ -58,6 +58,18 @@ fn server_err(detail: impl Into<String>) -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, detail)
 }
 
+/// JSON kind name for refusal messages (never echoes the value).
+fn json_kind_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Query parameters shared by dashboard endpoints.
 #[derive(Debug, Default)]
 pub struct ApiQuery {
@@ -1465,6 +1477,36 @@ pub async fn get_session_stats(
     }
 }
 
+/// Existence probe for the sessions stub routes in
+/// `dashboard_api_stubs`: the static stub paths (`search`,
+/// `import`, `prune`) collide with real session ids of the same
+/// names, so a stub must defer to the real detail/delete flow
+/// when a session with that id actually exists. Only a proven
+/// existence (`Ok(Some(..))` from a readable store) answers
+/// `true`; every other outcome — no store, no such row, bad
+/// profile, unreadable/corrupt store — answers `false` (the
+/// stub's honest 501), because existence cannot be proven and
+/// the stub must never guess its way into the real handlers.
+/// Non-colliding ids keep the real handlers' own errors.
+pub(crate) fn session_exists_for_stub(
+    state: &DashboardState,
+    id: &str,
+    profile: Option<&str>,
+) -> bool {
+    let Ok(home) = profile_home(state, profile) else {
+        return false;
+    };
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return false;
+    }
+    let Ok(store) = hermes_store::ReadOnlyStore::open_read_only(&db) else {
+        return false;
+    };
+    let session_id = hermes_contracts::SessionId::new(id.to_owned());
+    matches!(store.load_session(&session_id), Ok(Some(_)))
+}
+
 pub async fn get_session(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
@@ -2004,15 +2046,18 @@ pub async fn update_cron_job(
 /// [`hermes_cron::AgentCronRunner`] the ticker uses (shared
 /// `CronTurnPort`: production agent turns with the deny-prompt
 /// gate, or the port injected on `RuntimeState` in tests):
-/// platform check -> skill assembly + tiered prompt scan
+/// platform check -> preflight (missing key refuses 409 before
+/// any claim) -> skill assembly + tiered prompt scan
 /// (400 when blocked, nothing claimed) -> CAS claim -> turn ->
 /// settle. Refusal semantics mirror the CLI's manual run:
 /// non-local delivery is 501 naming the platform, paused or
-/// already-running is 409. An executed run whose turn fails
+/// already-running is 409; every refusal carries
+/// `executed: false`. A wrong-type `prompt`/`payload` field is
+/// a 400 naming the field, before anything is claimed. An executed run whose turn fails
 /// settles its attempt `failed` and answers 200 with
 /// `success: false` + the booked error (the attempt row is the
 /// durable record). Local output is saved under
-/// `<home>/cron/output/<job>/<ts>.md` like scheduled fires.
+/// `<home>/cron/output/<job>/<ts>-<attempt>.md` like scheduled fires.
 pub async fn trigger_cron_job(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
@@ -2030,13 +2075,39 @@ pub async fn trigger_cron_job(
         Err(e) => return server_err(format!("get cron job: {e}")),
     };
     drop(store);
-    let extra = body
-        .as_ref()
-        .and_then(|Json(value)| value.get("prompt").or_else(|| value.get("payload")))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    // A present-but-wrong-type prompt/payload refuses 400 naming
+    // the field instead of silently running without the extra
+    // prompt the caller asked for.
+    let mut extra: Option<String> = None;
+    if let Some(Json(value)) = body.as_ref() {
+        if !value.is_object() {
+            return bad(format!(
+                "request body must be a JSON object (got {})",
+                json_kind_name(value)
+            ));
+        }
+        for field in ["prompt", "payload"] {
+            match value.get(field) {
+                None => continue,
+                Some(Value::String(text)) => {
+                    extra = Some(text.clone());
+                    break;
+                }
+                Some(other) => {
+                    return bad(format!(
+                        "field \"{field}\" must be a string (got {})",
+                        json_kind_name(other)
+                    ));
+                }
+            }
+        }
+    }
     let port = state.cron_turn_port().unwrap_or_else(|| {
-        crate::cron_ticker::production_port(&root_of(&state), state.python_root().as_deref())
+        crate::cron_ticker::production_port(
+            &root_of(&state),
+            state.python_root().as_deref(),
+            state.env_snapshot(),
+        )
     });
     let runner = hermes_cron::AgentCronRunner::new(port, "hermes-daemon-dashboard");
     match runner
@@ -2063,11 +2134,37 @@ pub async fn trigger_cron_job(
             Json(json!({
                 "error": "cron_delivery_not_wired",
                 "detail": detail,
+                "executed": false,
             })),
         )
             .into_response(),
-        Err(hermes_cron::ManualRunRefusal::Blocked(detail)) => bad(detail),
-        Err(hermes_cron::ManualRunRefusal::NotRunnable(detail)) => conflict(detail),
+        Err(hermes_cron::ManualRunRefusal::Blocked(detail)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "cron_prompt_blocked",
+                "detail": detail,
+                "executed": false,
+            })),
+        )
+            .into_response(),
+        Err(hermes_cron::ManualRunRefusal::Preflight(detail)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "cron_preflight_failed",
+                "detail": detail,
+                "executed": false,
+            })),
+        )
+            .into_response(),
+        Err(hermes_cron::ManualRunRefusal::NotRunnable(detail)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "cron_not_runnable",
+                "detail": detail,
+                "executed": false,
+            })),
+        )
+            .into_response(),
         Err(hermes_cron::ManualRunRefusal::Store(detail)) => {
             server_err(format!("manual cron run: {detail}"))
         }
@@ -2354,11 +2451,27 @@ mod tests {
 
     /// Fake cron turn port for trigger tests: real tiered scan in
     /// assemble (so blocked prompts 400 exactly like production),
-    /// fixed output from the turn.
-    struct FakeTriggerPort;
+    /// fixed output from the turn, optional preflight failure.
+    struct FakeTriggerPort {
+        preflight_error: Option<String>,
+    }
+
+    impl FakeTriggerPort {
+        fn ok() -> Self {
+            Self {
+                preflight_error: None,
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl hermes_cron::CronTurnPort for FakeTriggerPort {
+        async fn preflight(&self, _home: &Path) -> Result<(), String> {
+            match &self.preflight_error {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
+        }
         async fn assemble(
             &self,
             _home: &Path,
@@ -2804,7 +2917,7 @@ mod tests {
         // Trigger executes a real manual run through the injected
         // fake port: 200, output returned, file saved, attempt
         // settled delivered under the manual fence.
-        state.set_cron_turn_port(Arc::new(FakeTriggerPort));
+        state.set_cron_turn_port(Arc::new(FakeTriggerPort::ok()));
         let resp = trigger_cron_job(
             State(state.clone()),
             uri(&format!("/api/cron/jobs/{id}/trigger")),
@@ -2832,7 +2945,67 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
-        let _ = body_json(resp).await;
+        let body = body_json(resp).await;
+        assert_eq!(body["executed"], false, "blocked refusal body: {body}");
+        assert_eq!(body["error"], "cron_prompt_blocked");
+        // A wrong-type prompt is a 400 naming the field, before
+        // any claim (never silently dropped to a bare run).
+        let resp = trigger_cron_job(
+            State(state.clone()),
+            uri(&format!("/api/cron/jobs/{id}/trigger")),
+            AxPath(id.clone()),
+            Some(Json(json!({ "prompt": 42 }))),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(
+            detail.contains("\"prompt\""),
+            "detail names field: {detail}"
+        );
+        assert!(detail.contains("must be a string"), "{detail}");
+        // The payload alias is validated the same way.
+        let resp = trigger_cron_job(
+            State(state.clone()),
+            uri(&format!("/api/cron/jobs/{id}/trigger")),
+            AxPath(id.clone()),
+            Some(Json(json!({ "payload": ["x"] }))),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(
+            body["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("\"payload\""),
+            "{body}"
+        );
+        // Missing-key preflight refuses 409 executed:false with
+        // no attempt booked (never a burned failed attempt).
+        state.set_cron_turn_port(Arc::new(FakeTriggerPort {
+            preflight_error: Some("no LLM API key configured".into()),
+        }));
+        let resp = trigger_cron_job(
+            State(state.clone()),
+            uri(&format!("/api/cron/jobs/{id}/trigger")),
+            AxPath(id.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+        let body = body_json(resp).await;
+        assert_eq!(body["executed"], false, "preflight refusal body: {body}");
+        assert_eq!(body["error"], "cron_preflight_failed");
+        assert!(
+            body["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("no LLM API key"),
+            "{body}"
+        );
+        state.set_cron_turn_port(Arc::new(FakeTriggerPort::ok()));
         // Paused job trigger is a 409 and claims nothing.
         let resp = patch(json!({ "enabled": false })).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
@@ -2845,7 +3018,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
-        let _ = body_json(resp).await;
+        let body = body_json(resp).await;
+        assert_eq!(body["executed"], false, "paused refusal body: {body}");
+        assert_eq!(body["error"], "cron_not_runnable");
         let resp = patch(json!({ "enabled": true })).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let _ = body_json(resp).await;
@@ -2871,6 +3046,7 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
         let body = body_json(resp).await;
         assert_eq!(body["error"], "cron_delivery_not_wired");
+        assert_eq!(body["executed"], false, "501 refusal body: {body}");
         assert!(
             body["detail"]
                 .as_str()

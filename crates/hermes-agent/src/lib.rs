@@ -35,6 +35,7 @@ pub mod compact;
 pub mod error;
 pub mod gates;
 pub mod partial;
+pub mod policy;
 pub mod result;
 pub mod retry;
 pub mod truncation;

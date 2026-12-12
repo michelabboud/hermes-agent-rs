@@ -28,7 +28,7 @@ use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -1501,6 +1501,14 @@ impl PendingApproval {
 /// redacted command, reason keys, and the choice keys.
 fn approval_card_lines_for(request: &ApprovalRequest) -> Vec<String> {
     let mut lines = vec!["Approval needed:".to_owned(), request.command.clone()];
+    let risk_label = match request.risk {
+        hermes_security::RiskClass::Safe => "Safe",
+        hermes_security::RiskClass::Suspicious => "Suspicious",
+        hermes_security::RiskClass::Dangerous => "Dangerous",
+        hermes_security::RiskClass::Hardline => "Hardline (always denied)",
+        hermes_security::RiskClass::ScanIncomplete => "Scan incomplete",
+    };
+    lines.push(format!("Risk: {risk_label}"));
     for reason in &request.reasons {
         lines.push(format!("  - {reason}"));
     }
@@ -3385,6 +3393,7 @@ pub(crate) fn clone_context(ctx: &ChatContext) -> ChatContext {
         profile_name: ctx.profile_name.clone(),
         profile_home: ctx.profile_home.clone(),
         model: ctx.model.clone(),
+        secrets: ctx.secrets.clone(),
         session_id: ctx.session_id.clone(),
         store: ctx.store.clone(),
         context_length: ctx.context_length,
@@ -6372,6 +6381,119 @@ fn atomic_write_file(path: &std::path::Path, data: &str, mode: u32) -> Result<()
     }
 }
 
+/// Unix mode for a config.yaml rewrite: the existing file's
+/// mode when present (a rewrite must never widen a `0600`
+/// config to `0644`), `0600` for a brand-new file, `0644` on
+/// non-Unix.
+fn config_mode_for_write(path: &std::path::Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(path) {
+            Ok(meta) => meta.permissions().mode() & 0o777,
+            Err(_) => 0o600,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        0o644
+    }
+}
+
+/// A lock file older than this (by mtime) is stale: its writer
+/// died without dropping the guard, so the next writer breaks
+/// it instead of refusing forever.
+const CONFIG_WRITE_LOCK_STALE_SECS: u64 = 30;
+/// How long a config writer waits for a live lock holder before
+/// refusing honestly (concurrent writers serialize; a holder
+/// that never finishes surfaces as an error, not a deadlock).
+const CONFIG_WRITE_LOCK_WAIT_MS: u64 = 50;
+const CONFIG_WRITE_LOCK_ATTEMPTS: u32 = 40;
+
+static CONFIG_WRITE_LOCK_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// O_EXCL lockfile guard serializing profile-config
+/// read-modify-write (`<home>/config.yaml.lock`, token-owned so
+/// a stale-break race can never remove a successor's lock).
+/// Writers re-read the config AFTER acquiring, so concurrent
+/// edits by other lock-respecting writers merge instead of
+/// clobbering each other.
+struct ConfigWriteLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl ConfigWriteLock {
+    fn acquire(home: &std::path::Path) -> Result<Self, String> {
+        let path = home.join("config.yaml.lock");
+        std::fs::create_dir_all(home)
+            .map_err(|e| format!("cannot create {}: {e}", home.display()))?;
+        let token = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            CONFIG_WRITE_LOCK_COUNTER.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        for attempt in 0..CONFIG_WRITE_LOCK_ATTEMPTS {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    file.write_all(token.as_bytes())
+                        .and_then(|()| file.sync_all())
+                        .map_err(|e| format!("cannot write config lock {}: {e}", path.display()))?;
+                    return Ok(Self { path, token });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|modified| {
+                            modified
+                                .elapsed()
+                                .is_ok_and(|age| age.as_secs() >= CONFIG_WRITE_LOCK_STALE_SECS)
+                        });
+                    if stale {
+                        // Break the dead holder's lock and retry
+                        // at once; a racing successor simply wins
+                        // the create_new and we poll as usual.
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if attempt + 1 >= CONFIG_WRITE_LOCK_ATTEMPTS {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(CONFIG_WRITE_LOCK_WAIT_MS));
+                }
+                Err(e) => {
+                    return Err(format!("cannot lock {}: {e}", path.display()));
+                }
+            }
+        }
+        Err(format!(
+            "config.yaml is locked by another writer ({}); retry shortly. Nothing was changed.",
+            path.display()
+        ))
+    }
+}
+
+impl Drop for ConfigWriteLock {
+    fn drop(&mut self) {
+        // Remove only when the lock is still ours (a stale-break
+        // successor may already own the path).
+        if let Ok(current) = std::fs::read_to_string(&self.path)
+            && current.trim() == self.token
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Apply `section.key = value` to the profile config (read,
 /// patch, atomic write). Errors name the config path.
 fn write_config_patch(
@@ -6380,11 +6502,16 @@ fn write_config_patch(
     key: &str,
     value: serde_json::Value,
 ) -> Result<(), String> {
+    // Serialize the read-modify-write and re-read under the
+    // lock, so a concurrent writer's edits survive ours.
+    let _lock = ConfigWriteLock::acquire(home)?;
     let mut root = read_profile_config_value(home)?;
     config_set_nested(&mut root, section, key, value);
     let emitted = hermes_yaml::emit_yaml(&root)
         .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
-    atomic_write_file(&home.join("config.yaml"), &emitted, 0o644)
+    let config_path = home.join("config.yaml");
+    let mode = config_mode_for_write(&config_path);
+    atomic_write_file(&config_path, &emitted, mode)
 }
 
 /// Strip `--global`/`--session` words (case-insensitive) from a
@@ -6480,6 +6607,7 @@ pub(crate) fn write_model_config(
     default: Option<&str>,
     provider: Option<&str>,
 ) -> Result<(), String> {
+    let _lock = ConfigWriteLock::acquire(home)?;
     let mut root = read_profile_config_value(home)?;
     if let Some(model) = default {
         config_set_nested(&mut root, "model", "default", serde_json::json!(model));
@@ -6489,7 +6617,9 @@ pub(crate) fn write_model_config(
     }
     let emitted = hermes_yaml::emit_yaml(&root)
         .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
-    atomic_write_file(&home.join("config.yaml"), &emitted, 0o644)
+    let config_path = home.join("config.yaml");
+    let mode = config_mode_for_write(&config_path);
+    atomic_write_file(&config_path, &emitted, mode)
 }
 
 /// Three-level config patch (`a.b.key`), same atomic write path
@@ -6501,6 +6631,7 @@ fn write_config_patch3(
     key: &str,
     value: serde_json::Value,
 ) -> Result<(), String> {
+    let _lock = ConfigWriteLock::acquire(home)?;
     let mut root = read_profile_config_value(home)?;
     if !root.is_object() {
         root = serde_json::json!({});
@@ -6525,7 +6656,9 @@ fn write_config_patch3(
         .insert(key.to_owned(), value);
     let emitted = hermes_yaml::emit_yaml(&root)
         .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
-    atomic_write_file(&home.join("config.yaml"), &emitted, 0o644)
+    let config_path = home.join("config.yaml");
+    let mode = config_mode_for_write(&config_path);
+    atomic_write_file(&config_path, &emitted, mode)
 }
 
 /// Extensions accepted by `/image` (upstream `_IMAGE_EXTENSIONS`).
@@ -6809,7 +6942,7 @@ async fn run_btw_task(ctx: ChatContext, question: String, tx: mpsc::Sender<Strin
         })
         .collect();
     trim_snapshot_for_fork(&mut snapshot);
-    let transport = match super::make_transport(&ctx.model, &ctx.profile_home) {
+    let transport = match super::make_transport(&ctx.model, &ctx.profile_home, &ctx.secrets) {
         Ok(transport) => transport,
         Err(e) => {
             let _ = tx.send(format!("❌ /btw failed: \"{preview}\"\n{e}")).await;
@@ -7333,7 +7466,8 @@ pub(crate) fn apply_setup_draft(
     let write_config = (|| -> Result<(), String> {
         let emitted = hermes_yaml::emit_yaml(&patched)
             .map_err(|e| format!("cannot emit {}: {e}", config_path.display()))?;
-        atomic_write_file(&config_path, &emitted, 0o644)
+        let mode = config_mode_for_write(&config_path);
+        atomic_write_file(&config_path, &emitted, mode)
     })();
     if let Err(e) = write_config {
         let mut created: Vec<&PathBuf> = Vec::new();
@@ -17707,13 +17841,16 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
                 };
             }
         };
-        match runtime.block_on(super::run_one_turn_with_usage(
+        // Background worker: fail-closed unattended gate (shared
+        // daemon DenyPromptRegistry), NOT the raw concrete
+        // registry and NOT the interactive prompt/yolo state.
+        // The user launched dispatch explicitly; the worker must
+        // not inherit raw terminal/execute_code access.
+        match runtime.block_on(super::run_one_turn_unattended_gate(
             &task_ctx,
             &prompt,
             &[],
             Some(evidence.clone() as std::sync::Arc<dyn hermes_agent::TurnObserver>),
-            None,
-            None,
         )) {
             Ok((reply, _))
                 if hermes_kanban::turn_satisfies_done_gate(
@@ -18382,7 +18519,7 @@ async fn run_compress_task(
     }
     let prompt = compress_prompt_for(&excerpt, focus.as_deref());
     let model = ctx.model.clone();
-    let transport = match super::make_transport(&model, &ctx.profile_home) {
+    let transport = match super::make_transport(&model, &ctx.profile_home, &ctx.secrets) {
         Ok(transport) => transport,
         Err(e) => {
             let _ = tx.send(format!("Compression failed: {e}")).await;
@@ -20843,6 +20980,7 @@ mod tests {
             profile_name: "default".to_owned(),
             profile_home: home.to_path_buf(),
             model: "gpt-4o-mini".to_owned(),
+            secrets: Arc::new(crate::ProfileSecrets::load_from_process_env(home, None)),
             session_id: "test-session".to_owned(),
             store: Arc::new(store),
             context_length: None,
@@ -22271,6 +22409,100 @@ mod tests {
             std::fs::read_to_string(dir.path().join("config.yaml")).expect("config"),
             "approvals: [unclosed\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_patch_preserves_existing_mode_and_defaults_new_file_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config.yaml");
+        let mode_of = |p: &std::path::Path| {
+            std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+        };
+        // A 0600 config stays 0600 (never widened to 0644), and
+        // a 0640 config keeps its exact mode.
+        std::fs::write(&config, "approvals:\n  mode: manual\n").expect("seed 0600");
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        write_config_patch(dir.path(), "approvals", "mode", serde_json::json!("smart"))
+            .expect("patch over 0600");
+        assert_eq!(mode_of(&config), 0o600, "0600 must survive rewrite");
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod 0640");
+        write_config_patch(dir.path(), "approvals", "mode", serde_json::json!("off"))
+            .expect("patch over 0640");
+        assert_eq!(mode_of(&config), 0o640, "0640 must survive rewrite");
+        // A brand-new config file is created 0600.
+        let fresh = tempfile::tempdir().expect("fresh tempdir");
+        write_config_patch(
+            fresh.path(),
+            "approvals",
+            "mode",
+            serde_json::json!("manual"),
+        )
+        .expect("patch creates config");
+        assert_eq!(
+            mode_of(&fresh.path().join("config.yaml")),
+            0o600,
+            "new config must be 0600"
+        );
+    }
+
+    #[test]
+    fn config_patch_refuses_fresh_foreign_lock_and_breaks_stale_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, "custom: keep\n").expect("seed config");
+        let lock_path = dir.path().join("config.yaml.lock");
+        // Fresh foreign lock: honest refusal, config untouched.
+        std::fs::write(&lock_path, "99999-foreign").expect("seed fresh lock");
+        let err = write_config_patch(dir.path(), "approvals", "mode", serde_json::json!("smart"))
+            .expect_err("fresh foreign lock must refuse");
+        assert!(err.contains("locked by another writer"), "{err}");
+        assert!(err.contains("Nothing was changed."), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("config"),
+            "custom: keep\n"
+        );
+        // Stale lock (dead holder): backdated past the stale
+        // horizon, the next writer breaks it and proceeds.
+        let stale_time = std::time::SystemTime::now() - Duration::from_secs(120);
+        let lock_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock");
+        lock_file
+            .set_times(std::fs::FileTimes::new().set_modified(stale_time))
+            .expect("backdate lock");
+        drop(lock_file);
+        write_config_patch(dir.path(), "approvals", "mode", serde_json::json!("smart"))
+            .expect("stale lock must be broken");
+        let saved = std::fs::read_to_string(&config).expect("config after stale break");
+        assert!(saved.contains("mode: smart"), "{saved}");
+        assert!(saved.contains("keep"), "{saved}");
+        assert!(!lock_path.exists(), "lock released after write");
+    }
+
+    #[test]
+    fn concurrent_config_patches_merge_instead_of_clobbering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.yaml"), "custom: keep\n").expect("seed config");
+        let home = dir.path().to_path_buf();
+        let writer = |section: &'static str, key: &'static str, value: &'static str| {
+            let home = home.clone();
+            std::thread::spawn(move || {
+                write_config_patch(&home, section, key, serde_json::json!(value))
+            })
+        };
+        let first = writer("approvals", "mode", "smart");
+        let second = writer("display", "skin", "dark");
+        first.join().expect("thread").expect("first patch");
+        second.join().expect("thread").expect("second patch");
+        let saved = std::fs::read_to_string(dir.path().join("config.yaml")).expect("final config");
+        assert!(saved.contains("mode: smart"), "first key survived: {saved}");
+        assert!(saved.contains("skin: dark"), "second key survived: {saved}");
+        assert!(saved.contains("keep"), "seeded key survived: {saved}");
     }
 
     #[test]

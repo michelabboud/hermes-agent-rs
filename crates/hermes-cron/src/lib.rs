@@ -54,6 +54,6 @@ pub use scheduler::{
 };
 pub use store::{
     Attempt, ClaimedJob, CronStore, DelegationRecord, DelegationState, Job, JobPatch, JobState,
-    NewJob, canonical_skill_names,
+    NewJob, canonical_skill_names, validate_job_id,
 };
 pub use suggestions::{AcceptOutcome, JobSpec, SUGGESTIONS_FILE_NAME, Suggestion, SuggestionStore};

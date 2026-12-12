@@ -284,7 +284,34 @@ pub struct Attempt {
 pub struct CronStore {
     path: PathBuf,
     conn: Mutex<Connection>,
-    _writer_guard: fd_lock::RwLockWriteGuard<'static, File>,
+    _writer_lock: OwnedWriterLock,
+}
+
+/// Owned writer lock: the `RwLock` lives in a `Box` owned by this
+/// struct and the write guard borrows it, so dropping the store
+/// unlocks and then closes the lock file's fd. (Leaking the
+/// `RwLock` instead would leak one fd per open forever.)
+struct OwnedWriterLock {
+    // Declaration order is drop order: the guard unlocks first,
+    // then the boxed lock (and its file) drops and closes.
+    _guard: fd_lock::RwLockWriteGuard<'static, File>,
+    _lock: Box<fd_lock::RwLock<File>>,
+}
+
+impl OwnedWriterLock {
+    fn new(mut lock: Box<fd_lock::RwLock<File>>) -> CronResult<Self> {
+        let guard = lock.write()?;
+        // SAFETY: the guard borrows the `RwLock` inside the box.
+        // The box allocation never moves for the life of this
+        // struct (moving the struct moves only the box pointer),
+        // and the guard field is declared before `lock`, so the
+        // guard is dropped before the lock it borrows.
+        let guard: fd_lock::RwLockWriteGuard<'static, File> = unsafe { std::mem::transmute(guard) };
+        Ok(Self {
+            _guard: guard,
+            _lock: lock,
+        })
+    }
 }
 
 /// `<db>.writer.lock` sidecar path next to the database file.
@@ -302,6 +329,27 @@ fn now_ts(now: &Zoned) -> i64 {
 
 fn mint_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+/// Job ids double as a single path component under
+/// `<home>/cron/output/<job_id>/…`, so the store boundary admits
+/// only ids that are exactly one safe component: 1–64 chars of
+/// `[A-Za-z0-9_-]`. Anything else (separators, `..`, leading dots)
+/// is refused at create time rather than escaping the output root
+/// at delivery time. Minted ids (12 hex) always pass.
+pub fn validate_job_id(id: &str) -> CronResult<()> {
+    let valid = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(CronError::InvalidSchedule(format!(
+            "job id {id:?} must be 1-64 characters of [A-Za-z0-9_-]"
+        )))
+    }
 }
 
 const JOB_COLUMNS: &str = "id, name, kind, expr, interval_minutes, run_at_ts, tz, \
@@ -393,9 +441,7 @@ impl CronStore {
             .create(true)
             .truncate(false)
             .open(writer_lock_path(path))?;
-        let lock: &'static mut fd_lock::RwLock<File> =
-            Box::leak(Box::new(fd_lock::RwLock::new(lock_file)));
-        let writer_guard: fd_lock::RwLockWriteGuard<'static, File> = lock.write()?;
+        let writer_lock = OwnedWriterLock::new(Box::new(fd_lock::RwLock::new(lock_file)))?;
 
         let mut conn = Connection::open(path)?;
         conn.execute_batch(
@@ -427,7 +473,7 @@ impl CronStore {
         Ok(Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
-            _writer_guard: writer_guard,
+            _writer_lock: writer_lock,
         })
     }
 
@@ -481,6 +527,7 @@ impl CronStore {
             },
         };
         let id = input.id.clone().unwrap_or_else(mint_id);
+        validate_job_id(&id)?;
         let (expr, interval_minutes, run_at_ts) = match &input.schedule {
             Schedule::Cron { expr } => (Some(expr.clone()), None, None),
             Schedule::Interval { minutes } => (None, Some(*minutes), None),
@@ -547,6 +594,23 @@ impl CronStore {
             .query_map([], job_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(jobs)
+    }
+
+    /// Checkpoint the WAL into the main database file and
+    /// truncate it, so a byte-level copy of the file alone (the
+    /// staged-import publish path) carries every committed write.
+    /// Errors when the checkpoint cannot complete (busy frames
+    /// remain) instead of silently leaving writes in the WAL.
+    pub fn wal_checkpoint_truncate(&self) -> CronResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(CronError::InvalidState(
+                "wal_checkpoint".into(),
+                "checkpoint busy: WAL frames could not be folded into the main file".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Delete a job (attempts cascade via FK). Returns whether a row existed.
@@ -1113,6 +1177,148 @@ impl CronStore {
         Ok(changed == 1)
     }
 
+    /// Release a won claim without delivering: the claimed attempt
+    /// settles `failed` with `reason`, the claim fields clear, and
+    /// the repeat budget is NOT consumed. When `restore_due_ts` is
+    /// given (a scheduled fire whose claim advanced `next_due_ts`),
+    /// the stored slot is put back so the same slot can be claimed
+    /// again — used when the job row changed between scan and
+    /// claim and the runner re-assembles from the fresh row. A
+    /// claim-time `error` state (schedule exhausted at advance)
+    /// returns to `scheduled` alongside the restored slot; any
+    /// other state (e.g. a mid-setup pause) is preserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_claim(
+        &self,
+        job_id: &str,
+        token: &str,
+        attempt_id: &str,
+        reason: &str,
+        restore_due_ts: Option<i64>,
+        now: &Zoned,
+    ) -> CronResult<()> {
+        let now_s = now_ts(now);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
+        let Some(job) = tx
+            .query_row(&sql, params![job_id], job_from_row)
+            .optional()?
+        else {
+            return Err(CronError::NotFound(format!("job {job_id}")));
+        };
+        if job.claim_token.as_deref() != Some(token) {
+            return Err(CronError::ClaimLost(job_id.into()));
+        }
+        let changed = tx.execute(
+            "UPDATE attempts SET status = 'failed', error = ?3, finished_ts = ?4 \
+             WHERE id = ?1 AND job_id = ?2 AND status = 'claimed'",
+            params![attempt_id, job_id, reason, now_s],
+        )?;
+        if changed != 1 {
+            return Err(CronError::InvalidState(
+                format!("attempt {attempt_id}"),
+                "attempt is not in claimed state".into(),
+            ));
+        }
+        if let Some(ts) = restore_due_ts {
+            tx.execute(
+                "UPDATE jobs SET claim_token = NULL, claim_owner = NULL, \
+                 claim_at_ts = NULL, claim_expires_ts = NULL, next_due_ts = ?2, \
+                 state = CASE WHEN state = 'error' THEN 'scheduled' ELSE state END, \
+                 updated_ts = ?3 \
+                 WHERE id = ?1 AND claim_token = ?4",
+                params![job_id, ts, now_s, token],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE jobs SET claim_token = NULL, claim_owner = NULL, \
+                 claim_at_ts = NULL, claim_expires_ts = NULL, updated_ts = ?2 \
+                 WHERE id = ?1 AND claim_token = ?3",
+                params![job_id, now_s, token],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Startup recovery: settle every expired claim (lease passed,
+    /// or token with no lease) whose owner never finished — the
+    /// attempt settles `failed` naming the expiry and the claim
+    /// fields clear, so the job is claimable again and the ledger
+    /// says what happened instead of a `claimed` row dangling
+    /// forever. Recurring slots stay advanced (at-most-once: the
+    /// expired fire is booked failed, not re-fired). Returns the
+    /// `(job_id, attempt_id)` pairs recovered (attempt id empty
+    /// when the claim had no claimed attempt row).
+    pub fn recover_expired_claims(&self, now: &Zoned) -> CronResult<Vec<(String, String)>> {
+        let now_s = now_ts(now);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM jobs WHERE claim_token IS NOT NULL \
+                 AND (claim_expires_ts IS NULL OR claim_expires_ts <= ?1) \
+                 ORDER BY id",
+            )?;
+            stmt.query_map(params![now_s], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut recovered = Vec::new();
+        for job_id in job_ids {
+            let attempt_id = fail_latest_claimed_attempt(
+                &tx,
+                &job_id,
+                "claim lease expired; recovered without a result",
+                now_s,
+            )?;
+            tx.execute(
+                "UPDATE jobs SET claim_token = NULL, claim_owner = NULL, \
+                 claim_at_ts = NULL, claim_expires_ts = NULL, updated_ts = ?2 \
+                 WHERE id = ?1 AND claim_token IS NOT NULL",
+                params![job_id, now_s],
+            )?;
+            recovered.push((job_id, attempt_id.unwrap_or_default()));
+        }
+        tx.commit()?;
+        Ok(recovered)
+    }
+
+    /// Drain-settle every still-claimed attempt owned by `owner`
+    /// (daemon shutdown): each settles `failed` with `reason` and
+    /// its claim clears, in one transaction per job under the
+    /// owner fence. Claims owned by anyone else are untouched.
+    /// Returns the job ids settled.
+    pub fn settle_own_claims(
+        &self,
+        owner: &str,
+        reason: &str,
+        now: &Zoned,
+    ) -> CronResult<Vec<String>> {
+        let now_s = now_ts(now);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM jobs WHERE claim_owner = ?1 AND claim_token IS NOT NULL \
+                 ORDER BY id",
+            )?;
+            stmt.query_map(params![owner], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for job_id in &job_ids {
+            fail_latest_claimed_attempt(&tx, job_id, reason, now_s)?;
+            tx.execute(
+                "UPDATE jobs SET claim_token = NULL, claim_owner = NULL, \
+                 claim_at_ts = NULL, claim_expires_ts = NULL, updated_ts = ?2 \
+                 WHERE id = ?1 AND claim_owner = ?3",
+                params![job_id, now_s, owner],
+            )?;
+        }
+        tx.commit()?;
+        Ok(job_ids)
+    }
+
     /// Settle a manual-fire claim (upstream extra-fire `mark_job_run`):
     /// same token fence and attempt stamping as [`Self::finish_claim`]
     /// but the repeat budget is NOT consumed and a one-shot is NOT
@@ -1478,6 +1684,40 @@ pub struct DelegationRecord {
     pub created_ts: i64,
     pub started_ts: Option<i64>,
     pub finished_ts: Option<i64>,
+}
+
+/// Settle one job's latest `claimed` attempt as `failed` with
+/// `error` inside an open transaction. Returns the attempt id, or
+/// `None` when the job has no claimed attempt row (callers still
+/// clear the claim fields so a legacy half-claim cannot wedge).
+fn fail_latest_claimed_attempt(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: &str,
+    error: &str,
+    now_s: i64,
+) -> CronResult<Option<String>> {
+    let attempt_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM attempts WHERE job_id = ?1 AND status = 'claimed' \
+             ORDER BY claimed_ts DESC, id DESC LIMIT 1",
+            params![job_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(attempt_id) = &attempt_id {
+        let changed = tx.execute(
+            "UPDATE attempts SET status = 'failed', error = ?3, finished_ts = ?4 \
+             WHERE id = ?1 AND job_id = ?2 AND status = 'claimed'",
+            params![attempt_id, job_id, error, now_s],
+        )?;
+        if changed != 1 {
+            return Err(CronError::InvalidState(
+                format!("attempt {attempt_id}"),
+                "attempt is not in claimed state".into(),
+            ));
+        }
+    }
+    Ok(attempt_id)
 }
 
 fn delegation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationRecord> {

@@ -71,32 +71,26 @@ fn error_payload(message: String) -> Value {
     json!({"error": message, "is_error": true})
 }
 
-/// Find `<root>/[<category>/]<name>/SKILL.md` for `name`, first root
-/// winning. Flat skills sit directly under the root; categorized
-/// skills sit one level deeper.
-fn find_skill_file(roots: &[PathBuf], name: &str) -> Option<PathBuf> {
-    for root in roots {
-        let flat = root.join(name).join("SKILL.md");
-        if flat.is_file() {
-            return Some(flat);
-        }
-        let Ok(categories) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for category in categories.flatten() {
-            let candidate = category.path().join(name).join("SKILL.md");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+/// Resolve `<root>/[<category>/]<name>/SKILL.md` for `name`
+/// through the one canonical resolver in `hermes-skills`
+/// ([`hermes_skills::resolve_skill_file_in_roots`]): the name must
+/// be a single directory name (no separators/`..`/absolute forms,
+/// refused lexically in every caller including preload), each
+/// root is canonicalized, and the skill directory and file must
+/// canonicalize inside that root — a symlinked skill/category dir
+/// escaping the roots is refused, never followed. `Ok(None)` =
+/// no root holds the skill; `Err` = lexically invalid name or a
+/// containment refusal.
+pub fn resolve_skill_file_for(roots: &[PathBuf], name: &str) -> Result<Option<PathBuf>, String> {
+    hermes_skills::resolve_skill_file_in_roots(roots, name)
 }
 
 /// Serve one linked file inside a skill directory (upstream
 /// `_serve_skill_file` subset): traversal refused, containment
-/// enforced by `hermes_skills::resolve_within_skill_dir`, binary
-/// files reported by size instead of decoded.
+/// enforced by `hermes_skills::resolve_within_skill_dir` against
+/// the canonical skill directory the resolver returned (already
+/// proven inside a configured root), binary files reported by
+/// size instead of decoded.
 fn serve_skill_file(skill_dir: &std::path::Path, name: &str, file_path: &str) -> Value {
     if hermes_skills::has_traversal_component(file_path) {
         return error_payload("skill_view: Path traversal ('..') is not allowed.".to_string());
@@ -158,13 +152,16 @@ pub(crate) fn skill_view_payload(roots: &[PathBuf], args: &Value) -> Value {
     if name.is_empty() {
         return error_payload("skill_view: missing required field 'name'".to_string());
     }
-    if let Some(err) = hermes_skills::skill_lookup_path_error(name) {
-        return error_payload(format!("skill_view: {err}"));
-    }
-    let Some(path) = find_skill_file(roots, name) else {
-        return error_payload(format!(
-            "skill_view: no skill named '{name}' found in the configured skills directories"
-        ));
+    let path = match resolve_skill_file_for(roots, name) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            return error_payload(format!(
+                "skill_view: no skill named '{name}' found in the configured skills directories"
+            ));
+        }
+        Err(e) => {
+            return error_payload(format!("skill_view: {e}"));
+        }
     };
     if let Some(file_path) = args
         .get("file_path")
@@ -194,9 +191,13 @@ pub(crate) fn skill_view_payload(roots: &[PathBuf], args: &Value) -> Value {
 }
 
 /// The skill file path type alias kept for callers that only need
-/// existence checks (tests, catalog builders).
+/// existence checks (tests, catalog builders). Delegates to the
+/// canonical resolver ([`resolve_skill_file_for`]); both
+/// not-found and refused (lexically invalid name or containment
+/// escape) collapse to `None` — callers that must distinguish a
+/// refusal from an unknown skill use `resolve_skill_file_for`.
 pub fn skill_file_for(roots: &[PathBuf], name: &str) -> Option<PathBuf> {
-    find_skill_file(roots, name)
+    resolve_skill_file_for(roots, name).ok().flatten()
 }
 
 #[cfg(test)]
@@ -290,6 +291,78 @@ mod tests {
             let payload = skill_view_payload(std::slice::from_ref(&root), &json!({"name": evil}));
             assert_eq!(payload["is_error"], true, "{evil}: {payload}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_skill_and_category_escapes_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("evil")).expect("mkdir");
+        std::fs::write(outside.join("evil/SKILL.md"), "outside secret body").expect("write");
+        std::fs::create_dir_all(outside.join("catonly")).expect("mkdir");
+        std::fs::write(outside.join("catonly/SKILL.md"), "cat secret body").expect("write");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        // Symlinked skill dir pointing outside the root.
+        std::os::unix::fs::symlink(outside.join("evil"), root.join("evil")).expect("link");
+        // Symlinked category dir pointing outside the root.
+        std::os::unix::fs::symlink(&outside, root.join("catlink")).expect("link");
+
+        for name in ["evil", "catonly"] {
+            let payload = skill_view_payload(std::slice::from_ref(&root), &json!({"name": name}));
+            assert_eq!(payload["is_error"], true, "{payload}");
+            assert!(
+                payload["error"].as_str().expect("msg").contains("outside"),
+                "{payload}"
+            );
+            assert!(
+                payload.get("content").is_none(),
+                "escaped body never served: {payload}"
+            );
+        }
+        // Preload shares the resolver: escape refused, not unknown.
+        let err = resolve_skill_file_for(std::slice::from_ref(&root), "evil")
+            .expect_err("escape refused");
+        assert!(err.contains("outside"), "{err}");
+        assert!(skill_file_for(std::slice::from_ref(&root), "evil").is_none());
+        let err = resolve_skill_file_for(std::slice::from_ref(&root), "../evil")
+            .expect_err("lex refused");
+        assert!(err.contains(".."), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_skill_support_symlink_inside_allowed_outside_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let file = write_skill(&root, "general", "demo", "demo body");
+        let skill_dir = file.parent().expect("skill dir");
+        std::fs::create_dir_all(skill_dir.join("references")).expect("mkdir");
+        std::fs::write(skill_dir.join("references/inside.md"), "inside body").expect("write");
+        std::fs::write(dir.path().join("outside.md"), "outside body").expect("write");
+        // Link to a file inside the same skill: allowed (canonical
+        // containment policy, documented on the resolver).
+        std::os::unix::fs::symlink("inside.md", skill_dir.join("references/linkin.md"))
+            .expect("link");
+        std::os::unix::fs::symlink(
+            dir.path().join("outside.md"),
+            skill_dir.join("references/linkout.md"),
+        )
+        .expect("link");
+
+        let payload = skill_view_payload(
+            std::slice::from_ref(&root),
+            &json!({"name": "demo", "file_path": "references/linkin.md"}),
+        );
+        assert_eq!(payload["content"], "inside body", "{payload}");
+
+        let payload = skill_view_payload(
+            std::slice::from_ref(&root),
+            &json!({"name": "demo", "file_path": "references/linkout.md"}),
+        );
+        assert_eq!(payload["is_error"], true, "{payload}");
+        assert!(payload.get("content").is_none(), "{payload}");
     }
 
     #[test]

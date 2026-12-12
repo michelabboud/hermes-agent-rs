@@ -46,7 +46,7 @@ pub mod state_meta;
 mod error;
 
 pub use error::{StoreError, StoreResult};
-pub use holder::StoreHolder;
+pub use holder::{StoreHolder, guard_owned_db_path};
 pub use portability::{
     ExportReport, ForeignImportOutcome, ForeignParseReport, ForeignSession, ForeignTurn,
     ImportReport, PortabilityError, PortabilityResult, WriterLease,

@@ -40,6 +40,23 @@ pub fn config_max_turns_at(home: &Path) -> Option<usize> {
         .filter(|n| *n > 0)
 }
 
+/// `cron.catch_up_missed` from one home's `config.yaml` (nested
+/// `cron:` map or flat dotted key; bool only). `None` = unset, so
+/// callers keep the Python default (`true`); a per-job `catch_up`
+/// override still wins over this global at claim time.
+pub fn config_catch_up_missed_at(home: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
+    if let Some(flag) = value
+        .get("cron")
+        .and_then(|cron| cron.get("catch_up_missed"))
+        .and_then(|v| v.as_bool())
+    {
+        return Some(flag);
+    }
+    value.get("cron.catch_up_missed").and_then(|v| v.as_bool())
+}
+
 /// `model.base_url` from one home's `config.yaml` (trimmed,
 /// non-empty). Only the OpenAI wire falls through to it (see
 /// `resolve_judge_base`); Anthropic/Codex chat wires use their
@@ -109,25 +126,121 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
     matches!(tier, "priority" | "ultrafast").then(|| tier.to_owned())
 }
 
-/// Load the profile's own `.env` into process env for keys that are
-/// not already set, mirroring Python's startup dotenv loading. This
-/// is the default-value layer for terminal launches: a key or model
-/// recorded in `~/.hermes-rs/.env` (or the active profile's `.env`)
-/// applies without exporting anything in the shell. Explicit shell
-/// environment always wins; a missing or malformed file is ignored.
-pub fn load_profile_dotenv(profile_home: &std::path::Path) {
-    let Ok(text) = std::fs::read_to_string(profile_home.join(".env")) else {
-        return;
-    };
-    let Ok(vars) = hermes_config::parse_dotenv_layer(&text) else {
-        return;
-    };
-    for (key, value) in vars {
-        if std::env::var_os(&key).is_none() {
-            unsafe {
-                std::env::set_var(key, value);
+/// Process-env keys the transport factory resolves. Only these are
+/// captured into a [`ProcessEnvSnapshot`]: the daemon holds other
+/// variables (tokens for unrelated surfaces) in the real process
+/// env only, never copied into per-profile secret snapshots.
+pub const TRANSPORT_ENV_KEYS: [&str; 7] = [
+    "OPENAI_API_KEY",
+    "HERMES_LLM_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "HERMES_LLM_BASE_URL",
+    "HERMES_LLM_MODEL",
+];
+
+/// Real process environment, captured once. The daemon captures
+/// this a single time at startup and shares the `Arc` across its
+/// drivers, so a profile's `.env` values can never leak into (or
+/// be shadowed by) another profile's resolution through mutated
+/// process env. The CLI, a single-profile short-lived process,
+/// captures once when it builds its chat context (or, on the
+/// one-shot `doctor`/`model`/`setup` paths, at that call).
+// No `Debug` on the snapshot types: derived formatting would
+// print captured secret values.
+#[derive(Clone, Default)]
+pub struct ProcessEnvSnapshot {
+    vars: std::collections::HashMap<String, String>,
+}
+
+impl ProcessEnvSnapshot {
+    /// Capture the [`TRANSPORT_ENV_KEYS`] currently set in the
+    /// process environment (UTF-8 values; a non-UTF-8 value reads
+    /// as unset, exactly as `std::env::var` based resolution did).
+    pub fn capture() -> Self {
+        let vars = TRANSPORT_ENV_KEYS
+            .iter()
+            .filter_map(|key| std::env::var(key).ok().map(|v| ((*key).to_owned(), v)))
+            .collect();
+        Self { vars }
+    }
+
+    /// Snapshot from explicit pairs (daemon startup injection and
+    /// tests that must not depend on the ambient process env).
+    pub fn from_vars<I, K, V>(vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        Self {
+            vars: vars
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    /// Captured value for `key` (`Some("")` when set-but-empty: a
+    /// set-but-empty shell value still blocks the `.env` layer,
+    /// matching the old load-if-absent precedence byte-for-byte).
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.vars.get(key).map(String::as_str)
+    }
+}
+
+/// One profile's resolved secret view: the parse of its `.env`
+/// (then, when diverted, the Python home's `.env` filling whatever
+/// the profile file did not set), overlaid by the captured process
+/// env snapshot (explicit shell environment always wins). This is
+/// the old `load_profile_dotenv` layering — real env, then profile
+/// file, then Python file — without ever mutating process env:
+/// `set_var` from a multithreaded runtime is unsound on Unix, and
+/// in the daemon (many profiles, one process) the first profile's
+/// values would have won forever and could be sent to a later
+/// profile's endpoint. Missing or malformed files contribute
+/// nothing. Resolution reads only this struct (via `get`); nothing
+/// here prints values.
+#[derive(Clone, Default)]
+pub struct ProfileSecrets {
+    vars: std::collections::HashMap<String, String>,
+}
+
+impl ProfileSecrets {
+    /// Resolve `profile_home`'s `.env` (then `python_root`'s, when
+    /// given) against an already-captured process-env snapshot.
+    /// The file layer is re-read on every call, so a profile whose
+    /// `.env` rotates keys is picked up on the next turn; the env
+    /// fallback never changes after capture.
+    pub fn load(env: &ProcessEnvSnapshot, profile_home: &Path, python_root: Option<&Path>) -> Self {
+        let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for home in std::iter::once(profile_home).chain(python_root) {
+            let Ok(text) = std::fs::read_to_string(home.join(".env")) else {
+                continue;
+            };
+            let Ok(parsed) = hermes_config::parse_dotenv_layer(&text) else {
+                continue;
+            };
+            for (key, value) in parsed {
+                vars.entry(key).or_insert(value);
             }
         }
+        for (key, value) in &env.vars {
+            vars.insert(key.clone(), value.clone());
+        }
+        Self { vars }
+    }
+
+    /// Resolve against a process-env snapshot captured at this
+    /// call (single-profile CLI paths).
+    pub fn load_from_process_env(profile_home: &Path, python_root: Option<&Path>) -> Self {
+        Self::load(&ProcessEnvSnapshot::capture(), profile_home, python_root)
+    }
+
+    /// Resolved value for `key` under the precedence above.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.vars.get(key).map(String::as_str)
     }
 }
 
@@ -163,12 +276,17 @@ pub fn config_model_at(home: &Path) -> Option<String> {
     }
 }
 
-/// Chat model resolution: `HERMES_LLM_MODEL` env, then the Rust
-/// profile's `config.yaml`, then (only when diverted from the
-/// Python-live home) that home's `config.yaml`, then the built-in
-/// default.
-pub fn resolve_chat_model(profile_home: &Path, python_root: Option<&Path>) -> String {
-    if let Ok(m) = std::env::var("HERMES_LLM_MODEL") {
+/// Chat model resolution: `HERMES_LLM_MODEL` from the profile
+/// secrets snapshot (captured process env over the profile/Python
+/// `.env` layering), then the Rust profile's `config.yaml`, then
+/// (only when diverted from the Python-live home) that home's
+/// `config.yaml`, then the built-in default.
+pub fn resolve_chat_model(
+    profile_home: &Path,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+) -> String {
+    if let Some(m) = secrets.get("HERMES_LLM_MODEL") {
         let m = m.trim().to_owned();
         if !m.is_empty() {
             return m;
@@ -284,9 +402,9 @@ pub fn chat_wire_for(configured_provider: Option<&str>, model: &str) -> Result<J
     }
 }
 
-pub fn judge_env_key(envs: &[&str]) -> Option<String> {
+pub fn judge_env_key(envs: &[&str], secrets: &ProfileSecrets) -> Option<String> {
     envs.iter()
-        .find_map(|name| std::env::var(name).ok())
+        .find_map(|name| secrets.get(name).map(str::to_owned))
         .filter(|k| !k.trim().is_empty())
 }
 
@@ -315,13 +433,18 @@ pub fn codex_oauth_key(profile_home: &Path) -> Option<String> {
 /// Judge key resolution: the aux `api_key` first (any wire), then
 /// the wire's env order (names only ever surface in warnings), or
 /// for Codex the profile `auth.json` OAuth token.
-pub fn resolve_judge_key(wire: JudgeWire, aux_key: &str, profile_home: &Path) -> Option<String> {
+pub fn resolve_judge_key(
+    wire: JudgeWire,
+    aux_key: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+) -> Option<String> {
     if !aux_key.trim().is_empty() {
         return Some(aux_key.trim().to_owned());
     }
     match wire {
-        JudgeWire::OpenAi => judge_env_key(&JUDGE_OPENAI_KEY_ENVS),
-        JudgeWire::Anthropic => judge_env_key(&JUDGE_ANTHROPIC_KEY_ENVS),
+        JudgeWire::OpenAi => judge_env_key(&JUDGE_OPENAI_KEY_ENVS, secrets),
+        JudgeWire::Anthropic => judge_env_key(&JUDGE_ANTHROPIC_KEY_ENVS, secrets),
         JudgeWire::Codex => codex_oauth_key(profile_home),
     }
 }
@@ -331,14 +454,20 @@ pub fn resolve_judge_key(wire: JudgeWire, aux_key: &str, profile_home: &Path) ->
 /// only to the OpenAI wire (existing semantics); Anthropic/Codex
 /// fall back to their provider defaults so a chat endpoint can
 /// never poison those wires.
-pub fn resolve_judge_base(wire: JudgeWire, aux_base: &str, profile_home: &Path) -> String {
+pub fn resolve_judge_base(
+    wire: JudgeWire,
+    aux_base: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+) -> String {
     if !aux_base.trim().is_empty() {
         return aux_base.trim().to_owned();
     }
     match wire {
-        JudgeWire::OpenAi => std::env::var("HERMES_LLM_BASE_URL")
-            .ok()
+        JudgeWire::OpenAi => secrets
+            .get("HERMES_LLM_BASE_URL")
             .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned)
             .or_else(|| config_base_url_at(profile_home))
             .unwrap_or_else(|| JUDGE_OPENAI_BASE_URL.to_owned()),
         JudgeWire::Anthropic => JUDGE_ANTHROPIC_BASE_URL.to_owned(),
@@ -346,6 +475,12 @@ pub fn resolve_judge_base(wire: JudgeWire, aux_base: &str, profile_home: &Path) 
     }
 }
 
+/// Build a judge/chat transport from an already-resolved key and
+/// base URL. This constructor reads no environment and no `.env`:
+/// callers resolve key/base through [`resolve_judge_key`] /
+/// [`resolve_judge_base`] against a [`ProfileSecrets`] snapshot
+/// and pass the results in, so the credentials on the wire are
+/// always the ones belonging to the profile being driven.
 pub fn make_judge_transport(
     wire: JudgeWire,
     base_url: String,
@@ -819,9 +954,10 @@ impl Transport for CodexRefreshingTransport {
 }
 
 /// Real chat transport for the resolved provider wire when a
-/// provider key is configured (from the shell environment or the
-/// profile `.env` layering in `build_chat_context`; Codex reads
-/// the profile `auth.json` OAuth token). Routing:
+/// provider key is configured (from the profile's
+/// [`ProfileSecrets`] snapshot: captured process env over the
+/// profile/Python `.env` layering; Codex reads the profile
+/// `auth.json` OAuth token). Routing:
 /// `model.provider` config wins, else model-prefix inference
 /// (see [`chat_wire_for`]); key and base resolve per wire via
 /// the judge helpers ([`resolve_judge_key`] /
@@ -829,25 +965,50 @@ impl Transport for CodexRefreshingTransport {
 /// byte-identical requests. Without a key — or for an unknown
 /// configured provider — the turn fails loudly naming only
 /// env-var/file names, never values: no fake replies.
-pub fn make_transport(model: &str, profile_home: &Path) -> Result<Arc<dyn Transport>, String> {
-    let configured = config_model_provider_at(profile_home);
+pub fn make_transport(
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+) -> Result<Arc<dyn Transport>, String> {
+    make_transport_with_provider(model, profile_home, secrets, None)
+}
+
+/// [`make_transport`] with an explicit provider override: the
+/// override wins over the profile's `model.provider` config,
+/// which wins over model-prefix inference (see [`chat_wire_for`]).
+/// The one constructor every surface shares (chat `--provider`,
+/// doctor `--live` probe, plain chat): wire, key, base-url, and
+/// missing-key errors are identical everywhere by construction.
+pub fn make_transport_with_provider(
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    provider_override: Option<&str>,
+) -> Result<Arc<dyn Transport>, String> {
+    let configured = provider_override
+        .map(str::to_owned)
+        .or_else(|| config_model_provider_at(profile_home));
     let wire = chat_wire_for(configured.as_deref(), model)?;
     let key = match wire {
-        JudgeWire::OpenAi => resolve_judge_key(wire, "", profile_home).ok_or_else(|| {
-            format!(
-                "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
+        JudgeWire::OpenAi => {
+            resolve_judge_key(wire, "", profile_home, secrets).ok_or_else(|| {
+                format!(
+                    "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
                  in {} or your shell environment to chat with model {model}",
-                profile_home.join(".env").display()
-            )
-        })?,
-        JudgeWire::Anthropic => resolve_judge_key(wire, "", profile_home).ok_or_else(|| {
-            format!(
-                "no Anthropic API key configured: set ANTHROPIC_API_KEY \
+                    profile_home.join(".env").display()
+                )
+            })?
+        }
+        JudgeWire::Anthropic => {
+            resolve_judge_key(wire, "", profile_home, secrets).ok_or_else(|| {
+                format!(
+                    "no Anthropic API key configured: set ANTHROPIC_API_KEY \
                  (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
                  or your shell environment to chat with model {model}",
-                profile_home.join(".env").display()
-            )
-        })?,
+                    profile_home.join(".env").display()
+                )
+            })?
+        }
         JudgeWire::Codex => codex_oauth_key(profile_home).ok_or_else(|| {
             format!(
                 "no Codex OAuth token configured: sign in so {} holds \
@@ -866,7 +1027,7 @@ pub fn make_transport(model: &str, profile_home: &Path) -> Result<Arc<dyn Transp
         JudgeWire::Anthropic => config_base_url_at(profile_home).unwrap_or_default(),
         _ => String::new(),
     };
-    let base_url = resolve_judge_base(wire, &aux_base, profile_home);
+    let base_url = resolve_judge_base(wire, &aux_base, profile_home, secrets);
     Ok(make_judge_transport(
         wire,
         base_url,
@@ -901,9 +1062,14 @@ pub fn assemble_cron_prompt(
 ) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
     for name in &job.skills {
-        let path = hermes_tools::skill_file_for(skills_roots, name).ok_or_else(|| {
-            format!("unknown skill '{name}' (not found in the configured skills directories)")
-        })?;
+        // Shared canonical resolver (same as skill_view): lexically
+        // invalid names and containment escapes are hard errors
+        // here, never silently loaded into the prompt.
+        let path = hermes_tools::resolve_skill_file_for(skills_roots, name)
+            .map_err(|e| format!("refusing to preload skill '{name}': {e}"))?
+            .ok_or_else(|| {
+                format!("unknown skill '{name}' (not found in the configured skills directories)")
+            })?;
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read skill '{name}' ({}): {e}", path.display()))?;
         let body = if text.chars().count() > MAX_CRON_SKILL_CHARS {
@@ -985,36 +1151,59 @@ fn blocked_envelope(message: String) -> serde_json::Value {
     })
 }
 
-/// Basenames of protected instruction files an unattended turn
-/// may never write (mirrors the CLI gate's protected set): these
-/// files steer future agent behavior, so a cron turn writing one
-/// without a human in the loop is denied outright.
-const PROTECTED_WRITE_BASENAMES: [&str; 4] = ["agents.md", "claude.md", "soul.md", ".cursorrules"];
-
-/// Unattended tool gate for cron turns: a deny-prompt decorator
-/// over `hermes-security` classification. `terminal` calls are
-/// classified per dispatch — hardline floors and policy denies
-/// block, safe commands dispatch, and anything that would prompt
-/// a human is denied (there is no human). `write_file`/`patch`
-/// calls targeting protected instruction files are denied.
-/// Every other tool delegates untouched. This is the daemon-grade
-/// subset of the CLI's full interactive gate; the CLI keeps its
-/// richer gate for attended surfaces.
+/// Unattended tool gate for cron/kanban/goals turns: a
+/// deny-prompt decorator over the SAME shared policy snapshot
+/// the CLI interactive gate builds ([`crate::policy`]), rebuilt
+/// per dispatch so config edits and skill locks apply to the
+/// very next call. Parity with the operator's config is the
+/// point: `approvals.deny` globs deny, hardline floors deny,
+/// user-locked skills hard-deny (writes and terminal writes),
+/// protected instruction files (configured basenames, extra
+/// patterns, and the project-`.hermes` rule) deny, and the
+/// approval-required write classes (`~/.ssh/config`, shell rc
+/// files) deny — there is no human to ask. Yolo/mode-off
+/// auto-allow is stripped for unattended turns; an exact
+/// operator allowlist entry still allows via the shared
+/// decision. `execute_code` Python is classified as Python
+/// (never shell) and always denied unattended. Every other
+/// tool delegates untouched.
 pub struct DenyPromptRegistry {
     inner: Arc<dyn ToolRegistry>,
+    /// Profile home the policy snapshot is built from.
+    profile_home: PathBuf,
+    /// Registry base dir relative write paths resolve under.
+    base_dir: PathBuf,
     /// Tool calls that reached this gate (all names).
     attempted: std::sync::atomic::AtomicUsize,
-    /// Calls this gate blocked (terminal policy + protected writes).
+    /// Calls this gate blocked (policy, locks, protected writes).
     blocked: std::sync::atomic::AtomicUsize,
 }
 
 impl DenyPromptRegistry {
-    pub fn new(inner: Arc<dyn ToolRegistry>) -> Self {
+    pub fn new(inner: Arc<dyn ToolRegistry>, profile_home: PathBuf, base_dir: PathBuf) -> Self {
         Self {
             inner,
+            profile_home,
+            base_dir,
             attempted: std::sync::atomic::AtomicUsize::new(0),
             blocked: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Fresh unattended snapshot for one dispatch.
+    fn snapshot(&self) -> crate::policy::PolicySnapshot {
+        crate::policy::build_policy_snapshot(&self.profile_home, false, true)
+    }
+
+    /// Snapshot policy with yolo/mode-off auto-allow stripped:
+    /// unattended turns never silently allow on that basis.
+    fn unattended_policy(
+        snapshot: &crate::policy::PolicySnapshot,
+    ) -> hermes_security::ApprovalPolicy {
+        let mut policy = snapshot.policy.clone();
+        policy.yolo_or_off = false;
+        policy.unattended = true;
+        policy
     }
 
     /// Tool calls that reached this gate this run.
@@ -1043,12 +1232,15 @@ impl DenyPromptRegistry {
     }
 
     fn gate_terminal(&self, command: &str) -> Option<serde_json::Value> {
-        let policy = hermes_security::ApprovalPolicy {
-            unattended: true,
-            sudo_password_configured: std::env::var_os("SUDO_PASSWORD")
-                .is_some_and(|v| !v.is_empty()),
-            ..Default::default()
-        };
+        let snapshot = self.snapshot();
+        // Skill-lock hard-deny before classification (same guard
+        // order as the CLI gate): no allowlist entry bypasses it.
+        if let Some(text) =
+            crate::policy::locked_terminal_refusal(command, &self.base_dir, &snapshot)
+        {
+            return Some(blocked_envelope(format!("BLOCKED: {text}")));
+        }
+        let policy = Self::unattended_policy(&snapshot);
         let assessment = hermes_security::classify_command(command);
         match hermes_security::decide(command, &assessment, &policy) {
             hermes_security::ApprovalDecision::Allow => None,
@@ -1079,16 +1271,57 @@ impl DenyPromptRegistry {
             .get("path")
             .and_then(serde_json::Value::as_str)
             .filter(|p| !p.trim().is_empty())?;
-        let base = Path::new(path_arg)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if PROTECTED_WRITE_BASENAMES.contains(&base.as_str()) {
+        let snapshot = self.snapshot();
+        let candidates = crate::policy::write_candidates(path_arg, &self.base_dir);
+        // Lock hard-deny first (CLI guard order).
+        if let Some(text) = crate::policy::locked_write_refusal(&candidates, &snapshot) {
+            return Some(blocked_envelope(format!("BLOCKED: {text}")));
+        }
+        if snapshot.protected_enabled
+            && let Some(label) = crate::policy::protected_instruction_label(
+                &candidates,
+                &self.profile_home,
+                &snapshot.protected_extra_patterns,
+            )
+        {
             return Some(blocked_envelope(format!(
-                "BLOCKED: unattended cron turns may not write protected agent-instruction file '{base}'. The write was not made."
+                "BLOCKED: unattended turns may not write protected agent-instruction file '{label}'. The write was not made."
+            )));
+        }
+        // Approval-required write classes (ssh config, shell rc)
+        // would prompt a human interactively; unattended denies.
+        if let Some(class) =
+            crate::policy::write_approval_class(&candidates, crate::policy::user_home().as_deref())
+        {
+            return Some(blocked_envelope(format!(
+                "BLOCKED: command denied by approval policy ({class}). The write was not made."
             )));
         }
         None
+    }
+
+    /// Gate one `execute_code` Python source unattended: lock
+    /// refusal first, then Python classification — every tier
+    /// (Dangerous, clean Ask-tier, ScanIncomplete) denies
+    /// unattended, so this always returns a refusal envelope.
+    fn gate_python(&self, code: &str) -> serde_json::Value {
+        let snapshot = self.snapshot();
+        if let Some(text) = crate::policy::locked_python_refusal(code, &self.base_dir, &snapshot) {
+            return blocked_envelope(format!("BLOCKED: {text}"));
+        }
+        let policy = Self::unattended_policy(&snapshot);
+        let assessment = hermes_security::classify_python_source(code);
+        let reasons = assessment.reasons.join("; ");
+        match hermes_security::decide_python_source(code, &assessment, &policy) {
+            hermes_security::ApprovalDecision::Deny => blocked_envelope(format!(
+                "BLOCKED: execute_code denied by approval policy ({reasons}). The code was not run."
+            )),
+            _ => blocked_envelope(
+                "BLOCKED: unattended turns cannot prompt for approval; execute_code denied by default. \
+                 The code was not run."
+                    .to_owned(),
+            ),
+        }
     }
 }
 
@@ -1124,18 +1357,18 @@ impl ToolRegistry for DenyPromptRegistry {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Ok(blocked);
         }
-        // execute_code is not registered on daemon turns today, but
-        // if a caller layers it under this gate its Python source
-        // gets the same unattended classification as a terminal
-        // command (fail closed on anything that would prompt).
+        // execute_code is not registered on core daemon turns
+        // today, but if a caller layers it under this gate its
+        // Python source is classified as Python (never shell)
+        // and always denied unattended.
         if call.name == hermes_tools::EXECUTE_CODE_NAME
             && let Some(code) = call
                 .arguments
                 .get("code")
                 .and_then(serde_json::Value::as_str)
                 .filter(|c| !c.trim().is_empty())
-            && let Some(blocked) = self.gate_terminal(code)
         {
+            let blocked = self.gate_python(code);
             self.blocked
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Ok(blocked);
@@ -1163,13 +1396,13 @@ const SOUL_IDENTITY_CHAR_LIMIT: usize = 4000;
 /// without touching any database or the network. Missing keys
 /// error here so the ticker can skip the profile tick without
 /// burning attempts; the error names env vars/files only.
-pub fn cron_preflight(profile_home: &Path, python_root: Option<&Path>) -> Result<(), String> {
-    load_profile_dotenv(profile_home);
-    if let Some(root) = python_root {
-        load_profile_dotenv(root);
-    }
-    let model = resolve_chat_model(profile_home, python_root);
-    make_transport(&model, profile_home).map(|_| ())
+pub fn cron_preflight(
+    profile_home: &Path,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+) -> Result<(), String> {
+    let model = resolve_chat_model(profile_home, python_root, secrets);
+    make_transport(&model, profile_home, secrets).map(|_| ())
 }
 
 /// Skills index text for the seeded system prompt (profile root
@@ -1420,17 +1653,20 @@ impl UnattendedTurnOutcome {
 
 /// Run one real unattended cron turn and return the final text.
 ///
-/// Order matters for failure honesty: profile `.env` layering,
-/// model resolution, and transport construction (missing-key
-/// refusal) all happen BEFORE any database is opened; the tool
-/// registry is the shared core builder wrapped in the
-/// deny-prompt gate; the session is seeded like a chat session
-/// (source `cron`). The caller owns session naming
-/// (`cron-{job}-{attempt}`), claiming, heartbeat, and settling.
+/// Order matters for failure honesty: model resolution and
+/// transport construction from the caller's [`ProfileSecrets`]
+/// snapshot (missing-key refusal) all happen BEFORE any database
+/// is opened; the tool registry is the shared core builder
+/// wrapped in the deny-prompt gate; the session is seeded like a
+/// chat session (source `cron`). The caller owns session naming
+/// (`cron-{job}-{attempt}`), claiming, heartbeat, and settling,
+/// and builds the snapshot from the daemon's captured process
+/// env plus this profile's `.env` layering.
 pub async fn run_cron_turn(
     profile_home: &Path,
     profile_name: &str,
     python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
     skills_roots: &[PathBuf],
     session_id: &str,
     prompt: &str,
@@ -1439,6 +1675,7 @@ pub async fn run_cron_turn(
         profile_home,
         profile_name,
         python_root,
+        secrets,
         skills_roots,
         session_id,
         prompt,
@@ -1451,28 +1688,129 @@ pub async fn run_cron_turn(
 /// Run one real unattended turn under any session `source`
 /// (`cron`, `kanban`, `goal`, `loop`, …) and return its text
 /// plus tool evidence. Identical pipeline to [`run_cron_turn`];
-/// the source only stamps the seeded session row.
+/// the source only stamps the seeded session row. Opens the
+/// profile's own `state.db` holder for the turn.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_unattended_turn(
     profile_home: &Path,
     profile_name: &str,
     python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
     skills_roots: &[PathBuf],
     session_id: &str,
     prompt: &str,
     source: &str,
 ) -> Result<UnattendedTurnOutcome, String> {
-    load_profile_dotenv(profile_home);
-    if let Some(root) = python_root {
-        load_profile_dotenv(root);
+    run_unattended_turn_inner(
+        profile_home,
+        profile_name,
+        python_root,
+        secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        source,
+        None,
+    )
+    .await
+}
+
+/// [`run_unattended_turn`] over a caller-shared [`StoreHolder`]
+/// for the same profile `state.db`, instead of opening a second
+/// holder. Callers that already hold the profile's writer lock
+/// for the surrounding cycle (the daemon goals watcher) MUST use
+/// this variant: a second `open_own_db` on the same file waits
+/// out the 20 s writer-lock patience and then fails. Refuses
+/// (before any transport or session work) when the holder's path
+/// is not this profile's `state.db`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unattended_turn_with_store(
+    profile_home: &Path,
+    profile_name: &str,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    skills_roots: &[PathBuf],
+    session_id: &str,
+    prompt: &str,
+    source: &str,
+    store: Arc<hermes_store::StoreHolder>,
+) -> Result<UnattendedTurnOutcome, String> {
+    ensure_shared_holder_matches(&store, profile_home)?;
+    run_unattended_turn_inner(
+        profile_home,
+        profile_name,
+        python_root,
+        secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        source,
+        Some(store),
+    )
+    .await
+}
+
+/// Refuse a shared holder opened for any database other than
+/// `profile_home/state.db` (canonical comparison when both paths
+/// resolve, lexical otherwise).
+fn ensure_shared_holder_matches(
+    store: &hermes_store::StoreHolder,
+    profile_home: &Path,
+) -> Result<(), String> {
+    let expected = profile_home.join("state.db");
+    let same = match (store.path().canonicalize(), expected.canonicalize()) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => store.path() == expected,
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(format!(
+            "shared store holder {} does not match this profile's state.db {}; refusing to run a turn against the wrong database",
+            store.path().display(),
+            expected.display()
+        ))
     }
-    let model = resolve_chat_model(profile_home, python_root);
-    let transport = make_transport(&model, profile_home)?;
-    let store = hermes_store::StoreHolder::open_own_db(&profile_home.join("state.db"))
-        .map_err(|e| e.to_string())?;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_unattended_turn_inner(
+    profile_home: &Path,
+    profile_name: &str,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    skills_roots: &[PathBuf],
+    session_id: &str,
+    prompt: &str,
+    source: &str,
+    shared_store: Option<Arc<hermes_store::StoreHolder>>,
+) -> Result<UnattendedTurnOutcome, String> {
+    // Emergency stop first, before transport or any database is
+    // touched (shared sentinel semantics with the CLI): an
+    // engaged ESTOP refuses the turn honestly and the caller
+    // settles the attempt failed; nothing runs, nothing changes.
+    if crate::policy::estop_is_engaged(profile_home) {
+        return Err(crate::policy::estop_paused_notice(profile_home));
+    }
+    let model = resolve_chat_model(profile_home, python_root, secrets);
+    let transport = make_transport(&model, profile_home, secrets)?;
+    // Model/transport resolve before any database is touched
+    // (missing-key refusal opens nothing); only then take the
+    // shared holder or open the profile's own.
+    let store = match shared_store {
+        Some(store) => store,
+        None => Arc::new(
+            hermes_store::StoreHolder::open_own_db(&profile_home.join("state.db"))
+                .map_err(|e| e.to_string())?,
+        ),
+    };
     let core = build_core_tool_registry(skills_roots, profile_home)?;
     let tool_names: Vec<String> = core.list().iter().map(|s| s.name.clone()).collect();
-    let gate = Arc::new(DenyPromptRegistry::new(core));
+    let gate = Arc::new(DenyPromptRegistry::new(
+        core.clone(),
+        profile_home.to_path_buf(),
+        core.base_dir().to_path_buf(),
+    ));
     let registry: Arc<dyn ToolRegistry> = gate.clone();
     seed_cron_system_once(
         &store,
@@ -1492,7 +1830,7 @@ pub async fn run_unattended_turn(
     }
     config.reasoning_effort = config_reasoning_effort_at(profile_home);
     config.service_tier = config_service_tier_at(profile_home);
-    let agent = crate::Agent::new(transport, Arc::new(store), registry, config);
+    let agent = crate::Agent::new(transport, store, registry, config);
     let result = agent
         .run_conversation(
             &hermes_contracts::SessionId::new(session_id.to_owned()),
@@ -1508,15 +1846,37 @@ pub async fn run_unattended_turn(
     if let Some(error) = gate.all_refused_error() {
         return Err(error);
     }
-    match result.final_response {
-        Some(text) if !result.failed && !result.interrupted => Ok(UnattendedTurnOutcome {
-            text,
-            tools_attempted: gate.attempted(),
-            tools_blocked: gate.blocked(),
-        }),
-        Some(text) => Err(text),
-        None => Err(format!("turn ended: {}", result.turn_exit_reason)),
+    let text = unattended_turn_text(&result)?;
+    Ok(UnattendedTurnOutcome {
+        text,
+        tools_attempted: gate.attempted(),
+        tools_blocked: gate.blocked(),
+    })
+}
+
+/// Acceptance fence for unattended turns: only a `completed` turn
+/// delivers. A failed turn surfaces its error detail as the error;
+/// an interrupted or merely incomplete turn (budget exhausted,
+/// truncated, … — `completed == false` with partial text present)
+/// is refused with an honest incomplete/interrupted error instead
+/// of delivering the partial text as if the work had finished.
+fn unattended_turn_text(result: &crate::TurnResult) -> Result<String, String> {
+    if result.failed {
+        return Err(result
+            .final_response
+            .clone()
+            .unwrap_or_else(|| format!("turn failed: {}", result.turn_exit_reason)));
     }
+    if result.interrupted {
+        return Err(format!("turn interrupted ({})", result.turn_exit_reason));
+    }
+    if !result.completed {
+        return Err(format!("incomplete turn ({})", result.turn_exit_reason));
+    }
+    result
+        .final_response
+        .clone()
+        .ok_or_else(|| format!("turn ended: {}", result.turn_exit_reason))
 }
 
 #[cfg(test)]
@@ -1547,10 +1907,27 @@ mod tests {
         }
     }
 
-    fn gated() -> (DenyPromptRegistry, Arc<StdMutex<Vec<String>>>) {
+    fn gated_at(profile_home: &Path) -> (DenyPromptRegistry, Arc<StdMutex<Vec<String>>>) {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let inner: Arc<dyn ToolRegistry> = Arc::new(RecordingRegistry { seen: seen.clone() });
-        (DenyPromptRegistry::new(inner), seen)
+        (
+            DenyPromptRegistry::new(
+                inner,
+                profile_home.to_path_buf(),
+                profile_home.to_path_buf(),
+            ),
+            seen,
+        )
+    }
+
+    fn gated() -> (
+        DenyPromptRegistry,
+        Arc<StdMutex<Vec<String>>>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, seen) = gated_at(dir.path());
+        (gate, seen, dir)
     }
 
     fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
@@ -1562,7 +1939,7 @@ mod tests {
 
     #[tokio::test]
     async fn deny_gate_allows_safe_terminal_and_delegates_other_tools() {
-        let (gate, seen) = gated();
+        let (gate, seen, _home) = gated();
         let out = gate
             .dispatch(call("terminal", serde_json::json!({"command": "ls -la"})))
             .await
@@ -1585,38 +1962,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deny_gate_gates_execute_code_like_terminal() {
-        let (gate, seen) = gated();
-        // Safe code dispatches (inner spy records it).
+    async fn deny_gate_denies_all_python_unattended() {
+        let (gate, seen, _home) = gated();
+        // Clean pure-computation Python is Ask-tier interactively,
+        // which denies unattended (never a silent allow), and
+        // escape-capable Python denies as Dangerous. Neither
+        // reaches the inner registry.
+        for code in [
+            "print('hello')",
+            "import subprocess\nsubprocess.run(['ls'])",
+            "open('/tmp/x.txt', 'w').write('y')",
+        ] {
+            let out = gate
+                .dispatch(call(
+                    hermes_tools::EXECUTE_CODE_NAME,
+                    serde_json::json!({"code": code}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(out["is_error"], true, "{code}: {out}");
+            assert!(
+                out["content"].as_str().unwrap().contains("BLOCKED"),
+                "{code}: {out}"
+            );
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no python dispatch reached the inner registry"
+        );
+        assert_eq!(gate.blocked(), 3);
+        // Missing code delegates untouched (tool validation error),
+        // matching the CLI gate's empty-code pass-through.
         let out = gate
-            .dispatch(call(
-                hermes_tools::EXECUTE_CODE_NAME,
-                serde_json::json!({"code": "print('hello')"}),
-            ))
+            .dispatch(call(hermes_tools::EXECUTE_CODE_NAME, serde_json::json!({})))
             .await
             .unwrap();
         assert_eq!(out["ran"], hermes_tools::EXECUTE_CODE_NAME, "{out}");
-        assert_eq!(gate.blocked(), 0);
-        // Hardline code blocks before dispatch, counted as refused.
-        let out = gate
-            .dispatch(call(
-                hermes_tools::EXECUTE_CODE_NAME,
-                serde_json::json!({"code": "rm -rf /"}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(out["is_error"], true, "{out}");
-        assert!(
-            out["content"].as_str().unwrap().contains("BLOCKED"),
-            "{out}"
-        );
-        assert_eq!(seen.lock().unwrap().len(), 1, "only the safe call ran");
-        assert_eq!(gate.blocked(), 1);
     }
 
     #[tokio::test]
     async fn deny_gate_blocks_hardline_and_prompt_class_without_dispatch() {
-        let (gate, seen) = gated();
+        let (gate, seen, _home) = gated();
         for command in ["rm -rf /", "echo hi | sudo -S id"] {
             let out = gate
                 .dispatch(call("terminal", serde_json::json!({"command": command})))
@@ -1640,7 +2026,7 @@ mod tests {
 
     #[tokio::test]
     async fn deny_gate_blocks_protected_writes_without_dispatch() {
-        let (gate, seen) = gated();
+        let (gate, seen, _home) = gated();
         let out = gate
             .dispatch(call(
                 "write_file",
@@ -1650,6 +2036,133 @@ mod tests {
             .unwrap();
         assert_eq!(out["is_error"], true, "{out}");
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deny_gate_honors_configured_deny_globs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "approvals:\n  deny:\n    - '*deploy-prod*'\n",
+        )
+        .unwrap();
+        let (gate, seen) = gated_at(dir.path());
+        // Otherwise-safe command matching the operator deny glob.
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": "echo deploy-prod now"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(seen.lock().unwrap().is_empty(), "deny glob must block");
+        // A non-matching safe command still dispatches.
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": "echo hello now"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["ran"], "terminal", "{out}");
+    }
+
+    #[tokio::test]
+    async fn deny_gate_honors_protected_extra_patterns_and_disable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "security:\n  protected_instruction_extra_patterns:\n    - 'ops-*.md'\n",
+        )
+        .unwrap();
+        let (gate, seen) = gated_at(dir.path());
+        let out = gate
+            .dispatch(call(
+                "write_file",
+                serde_json::json!({"path": "team/ops-runbook.md", "content": "x"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(seen.lock().unwrap().is_empty());
+        // Disabling the protected gate in config turns it off
+        // (shared-snapshot parity with the CLI gate).
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "security:\n  protected_instruction_files: false\n",
+        )
+        .unwrap();
+        let out = gate
+            .dispatch(call(
+                "write_file",
+                serde_json::json!({"path": "proj/SOUL.md", "content": "x"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["ran"], "write_file", "{out}");
+    }
+
+    #[tokio::test]
+    async fn deny_gate_blocks_locked_skill_writes_and_terminal_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let skill_dir = home.join("skills").join("alpha");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: test skill\n---\nbody\n",
+        )
+        .unwrap();
+        let ledger_path = home.join("skills").join(".usage.json");
+        let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).unwrap();
+        ledger.set_locked("alpha", true).unwrap();
+        drop(ledger);
+        let (gate, seen) = gated_at(home);
+        let target = skill_dir.join("extra.md").display().to_string();
+        let out = gate
+            .dispatch(call(
+                "write_file",
+                serde_json::json!({"path": target, "content": "x"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(out["content"].as_str().unwrap().contains("locked"), "{out}");
+        // Terminal write into the locked skill refuses too.
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": format!("cp notes.md {}", target)}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(out["content"].as_str().unwrap().contains("locked"), "{out}");
+        assert!(seen.lock().unwrap().is_empty(), "locked writes never ran");
+        // Writes outside the locked skill still dispatch.
+        let out = gate
+            .dispatch(call(
+                "write_file",
+                serde_json::json!({"path": "notes.md", "content": "x"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["ran"], "write_file", "{out}");
+    }
+
+    #[test]
+    fn estop_refuses_unattended_turn_before_work() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!crate::policy::estop_is_engaged(dir.path()));
+        crate::policy::estop_engage(dir.path(), "test halt").expect("engage");
+        assert!(crate::policy::estop_is_engaged(dir.path()));
+        assert!(
+            crate::policy::estop_paused_notice(dir.path()).starts_with("Hermes is paused"),
+            "run_unattended_turn_inner returns this notice as its Err"
+        );
+        crate::policy::estop_disengage(dir.path());
+        assert!(!crate::policy::estop_is_engaged(dir.path()));
     }
 
     #[test]
@@ -1665,37 +2178,472 @@ mod tests {
 
     #[test]
     fn preflight_names_missing_openai_key_without_leaking_values() {
-        // One sequential test owns these env vars for its scope.
-        let keys = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY", "HERMES_LLM_MODEL"];
-        let saved: Vec<(String, Option<String>)> = keys
-            .iter()
-            .map(|k| ((*k).to_owned(), std::env::var(k).ok()))
-            .collect();
-        // SAFETY: this test solely owns these vars for its scope;
-        // no other test in this binary reads them concurrently.
-        unsafe {
-            for k in keys {
-                std::env::remove_var(k);
-            }
-        }
+        // Explicit empty env snapshot: no ambient-env dependence
+        // and no process-env mutation anywhere in the test.
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
         let dir = tempfile::tempdir().expect("tempdir");
-        let err = cron_preflight(dir.path(), None).unwrap_err();
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let err = cron_preflight(dir.path(), None, &secrets).unwrap_err();
         assert!(err.contains("OPENAI_API_KEY"), "{err}");
-        // With a key present (value never echoed), preflight passes.
-        // SAFETY: same sole ownership as above.
-        unsafe { std::env::set_var("OPENAI_API_KEY", "test-key-value-must-not-leak") };
-        let ok = cron_preflight(dir.path(), None);
+        // With a key in the profile `.env`, preflight passes and
+        // the value never appears in errors.
+        std::fs::write(
+            dir.path().join(".env"),
+            "OPENAI_API_KEY=test-key-value-must-not-leak\n",
+        )
+        .expect("seed .env");
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let ok = cron_preflight(dir.path(), None, &secrets);
         assert!(ok.is_ok(), "preflight with key: {ok:?}");
-        // SAFETY: same sole ownership as above.
-        unsafe {
-            std::env::remove_var("OPENAI_API_KEY");
-            for (k, v) in saved {
-                match v {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
+        assert_eq!(
+            secrets.get("OPENAI_API_KEY"),
+            Some("test-key-value-must-not-leak")
+        );
+    }
+
+    #[test]
+    fn profile_secrets_precedence_env_over_profile_over_python() {
+        let profile = tempfile::tempdir().expect("profile tempdir");
+        let python = tempfile::tempdir().expect("python tempdir");
+        std::fs::write(
+            profile.path().join(".env"),
+            "OPENAI_API_KEY=file-key\nHERMES_LLM_BASE_URL=file-base\nONLY_PROFILE=profile-val\n",
+        )
+        .expect("seed profile .env");
+        std::fs::write(
+            python.path().join(".env"),
+            "OPENAI_API_KEY=python-key\nHERMES_LLM_API_KEY=python-fallback\nONLY_PROFILE=python-val\n",
+        )
+        .expect("seed python .env");
+        std::fs::write(
+            profile.path().join("config.yaml"),
+            "model:\n  default: cfg-model\n",
+        )
+        .expect("seed config");
+        // Captured shell env wins over the whole file layer.
+        let env = ProcessEnvSnapshot::from_vars([("OPENAI_API_KEY", "shell-key")]);
+        let secrets = ProfileSecrets::load(&env, profile.path(), Some(python.path()));
+        assert_eq!(secrets.get("OPENAI_API_KEY"), Some("shell-key"));
+        assert_eq!(secrets.get("ONLY_PROFILE"), Some("profile-val"));
+        assert_eq!(secrets.get("HERMES_LLM_API_KEY"), Some("python-fallback"));
+        assert_eq!(
+            judge_env_key(&JUDGE_OPENAI_KEY_ENVS, &secrets).as_deref(),
+            Some("shell-key")
+        );
+        assert_eq!(
+            resolve_judge_base(JudgeWire::OpenAi, "", profile.path(), &secrets),
+            "file-base"
+        );
+        assert_eq!(
+            resolve_chat_model(profile.path(), Some(python.path()), &secrets),
+            "cfg-model"
+        );
+        // `HERMES_LLM_MODEL` in the captured env beats config.
+        let env = ProcessEnvSnapshot::from_vars([("HERMES_LLM_MODEL", "shell-model")]);
+        let secrets = ProfileSecrets::load(&env, profile.path(), Some(python.path()));
+        assert_eq!(
+            resolve_chat_model(profile.path(), Some(python.path()), &secrets),
+            "shell-model"
+        );
+        // Set-but-empty shell value blocks the file layer and the
+        // first-hit-empty filter fails closed (old quirk, kept).
+        let env = ProcessEnvSnapshot::from_vars([("OPENAI_API_KEY", "")]);
+        let secrets = ProfileSecrets::load(&env, profile.path(), Some(python.path()));
+        assert_eq!(secrets.get("OPENAI_API_KEY"), Some(""));
+        assert_eq!(judge_env_key(&JUDGE_OPENAI_KEY_ENVS, &secrets), None);
+        // Missing files contribute nothing.
+        let empty = tempfile::tempdir().expect("empty tempdir");
+        let bare = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            empty.path(),
+            None,
+        );
+        assert_eq!(bare.get("OPENAI_API_KEY"), None);
+    }
+
+    /// Loopback fake OpenAI server: records every raw request and
+    /// answers with `reply` as a plain assistant text (SSE when
+    /// the client asks to stream, JSON otherwise). Bound to
+    /// `127.0.0.1:0`; the thread serves until the process exits.
+    fn fake_openai_server(reply: &'static str) -> (String, Arc<StdMutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen = captured.clone();
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .ok();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read headers, then the Content-Length body.
+                let header_end = loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                Some(pos) => break Some(pos + 4),
+                                None => continue,
+                            }
+                        }
+                    }
+                };
+                let Some(header_end) = header_end else {
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    return;
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            value.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() - header_end < content_length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf).into_owned();
+                let streaming = raw.contains("\"stream\":true");
+                seen.lock().unwrap().push(raw);
+                let (content_type, body) = if streaming {
+                    let delta = serde_json::json!({
+                        "choices": [{"delta": {"content": reply}}]
+                    })
+                    .to_string();
+                    // A real stream ends with a finish_reason chunk
+                    // before [DONE]; without it the turn is rightly
+                    // truncated/incomplete and the unattended fence
+                    // refuses the partial text.
+                    let finish = serde_json::json!({
+                        "choices": [{"delta": {}, "finish_reason": "stop"}]
+                    })
+                    .to_string();
+                    (
+                        "text/event-stream",
+                        format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n"),
+                    )
+                } else {
+                    (
+                        "application/json",
+                        serde_json::json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": reply},
+                                "finish_reason": "stop"
+                            }]
+                        })
+                        .to_string(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(response.as_bytes()).is_err() {
+                    return;
                 }
             }
+        });
+        (format!("http://{addr}/v1"), captured)
+    }
+
+    #[tokio::test]
+    async fn two_profiles_tick_with_own_keys_and_endpoints_in_one_process() {
+        // Regression for the process-env `.env` leak: profile A's
+        // key/base used to be set into process env first and win
+        // forever, so profile B's turn sent A's key to B's (or
+        // A's) endpoint. Both snapshots resolve against one
+        // captured-once env (empty here, daemon-startup shape);
+        // each turn must carry its own key to its own endpoint.
+        let (base_a, cap_a) = fake_openai_server("reply from A");
+        let (base_b, cap_b) = fake_openai_server("reply from B");
+        let dir_a = tempfile::tempdir().expect("profile A tempdir");
+        let dir_b = tempfile::tempdir().expect("profile B tempdir");
+        std::fs::write(
+            dir_a.path().join(".env"),
+            format!(
+                "OPENAI_API_KEY=profile-a-key\nHERMES_LLM_BASE_URL={base_a}\nHERMES_AGENT_TEST_SECRETS_SENTINEL=from-a\n"
+            ),
+        )
+        .expect("seed A .env");
+        std::fs::write(
+            dir_b.path().join(".env"),
+            format!("OPENAI_API_KEY=profile-b-key\nHERMES_LLM_BASE_URL={base_b}\n"),
+        )
+        .expect("seed B .env");
+        let env_before = std::env::var("OPENAI_API_KEY").ok();
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets_a = ProfileSecrets::load(&env, dir_a.path(), None);
+        let secrets_b = ProfileSecrets::load(&env, dir_b.path(), None);
+        assert_eq!(secrets_a.get("OPENAI_API_KEY"), Some("profile-a-key"));
+        assert_eq!(secrets_b.get("OPENAI_API_KEY"), Some("profile-b-key"));
+        assert_eq!(secrets_a.get("HERMES_LLM_BASE_URL"), Some(base_a.as_str()));
+        assert_eq!(secrets_b.get("HERMES_LLM_BASE_URL"), Some(base_b.as_str()));
+
+        cron_preflight(dir_a.path(), None, &secrets_a).expect("A preflight");
+        let out_a = run_cron_turn(
+            dir_a.path(),
+            "a",
+            None,
+            &secrets_a,
+            &[],
+            "cron-a-1",
+            "hello from A job",
+        )
+        .await
+        .expect("A turn runs");
+        assert!(out_a.contains("reply from A"), "{out_a}");
+
+        cron_preflight(dir_b.path(), None, &secrets_b).expect("B preflight");
+        let out_b = run_cron_turn(
+            dir_b.path(),
+            "b",
+            None,
+            &secrets_b,
+            &[],
+            "cron-b-1",
+            "hello from B job",
+        )
+        .await
+        .expect("B turn runs");
+        assert!(out_b.contains("reply from B"), "{out_b}");
+
+        // Each endpoint saw only its own profile's credential.
+        // (Values asserted by membership only; never printed on
+        // success paths — failure output shows counts instead.)
+        let reqs_a = cap_a.lock().unwrap().clone();
+        let reqs_b = cap_b.lock().unwrap().clone();
+        assert!(!reqs_a.is_empty(), "A server saw no request");
+        assert!(!reqs_b.is_empty(), "B server saw no request");
+        assert!(
+            reqs_a.iter().all(|r| r
+                .to_lowercase()
+                .contains("authorization: bearer profile-a-key")),
+            "A endpoint saw a foreign or missing credential (count {})",
+            reqs_a.len()
+        );
+        assert!(
+            reqs_b.iter().all(|r| r
+                .to_lowercase()
+                .contains("authorization: bearer profile-b-key")),
+            "B endpoint saw a foreign or missing credential after A ticked (count {})",
+            reqs_b.len()
+        );
+        // Snapshot resolution never mutated process env.
+        assert_eq!(std::env::var("OPENAI_API_KEY").ok(), env_before);
+        assert!(std::env::var("HERMES_AGENT_TEST_SECRETS_SENTINEL").is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_holder_for_wrong_profile_is_refused_before_any_turn() {
+        // A holder opened for another profile's state.db must be
+        // refused by path, never silently used for this profile's
+        // session (which would write one profile's transcript into
+        // another profile's database).
+        let home = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("tempdir");
+        let wrong = Arc::new(
+            hermes_store::StoreHolder::open_own_db(&other.path().join("state.db"))
+                .expect("holder opens"),
+        );
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            home.path(),
+            None,
+        );
+        let refused = run_unattended_turn_with_store(
+            home.path(),
+            "default",
+            None,
+            &secrets,
+            &[],
+            "sess1",
+            "hello",
+            "goal",
+            wrong,
+        )
+        .await;
+        let error = refused.expect_err("mismatched shared holder must refuse");
+        assert!(
+            error.contains("does not match") && error.contains("state.db"),
+            "{error}"
+        );
+    }
+
+    fn turn_result(
+        completed: bool,
+        failed: bool,
+        interrupted: bool,
+        final_response: Option<&str>,
+        turn_exit_reason: &str,
+    ) -> crate::TurnResult {
+        crate::TurnResult {
+            final_response: final_response.map(str::to_owned),
+            api_calls: 1,
+            completed,
+            failed,
+            interrupted,
+            turn_exit_reason: turn_exit_reason.to_owned(),
+            messages_len: 1,
         }
+    }
+
+    #[test]
+    fn unattended_fence_requires_a_completed_turn() {
+        // Completed with text delivers.
+        assert_eq!(
+            unattended_turn_text(&turn_result(
+                true,
+                false,
+                false,
+                Some("done"),
+                "text_response"
+            ))
+            .unwrap(),
+            "done"
+        );
+        // Budget-exhausted partial text (completed/failed/interrupted
+        // all false) is refused as incomplete, never delivered.
+        let err = unattended_turn_text(&turn_result(
+            false,
+            false,
+            false,
+            Some("partial work"),
+            "budget_exhausted",
+        ))
+        .unwrap_err();
+        assert!(err.contains("incomplete turn"), "{err}");
+        assert!(err.contains("budget_exhausted"), "{err}");
+        // Interrupted turns are refused as interrupted.
+        let err = unattended_turn_text(&turn_result(
+            false,
+            false,
+            true,
+            Some("half typed"),
+            "interrupted",
+        ))
+        .unwrap_err();
+        assert!(err.contains("interrupted"), "{err}");
+        // Failed turns surface their error detail.
+        let err = unattended_turn_text(&turn_result(
+            false,
+            true,
+            false,
+            Some("transport exploded"),
+            "api_error",
+        ))
+        .unwrap_err();
+        assert_eq!(err, "transport exploded");
+        // No text at all is an error naming the exit reason.
+        let err =
+            unattended_turn_text(&turn_result(false, false, false, None, "truncated")).unwrap_err();
+        assert!(err.contains("incomplete turn"), "{err}");
+    }
+
+    #[test]
+    fn catch_up_missed_config_reads_nested_flat_and_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(config_catch_up_missed_at(dir.path()), None);
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "cron:\n  catch_up_missed: false\n",
+        )
+        .unwrap();
+        assert_eq!(config_catch_up_missed_at(dir.path()), Some(false));
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "cron:\n  catch_up_missed: true\n",
+        )
+        .unwrap();
+        assert_eq!(config_catch_up_missed_at(dir.path()), Some(true));
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "cron.catch_up_missed: false\n",
+        )
+        .unwrap();
+        assert_eq!(config_catch_up_missed_at(dir.path()), Some(false));
+        std::fs::write(dir.path().join("config.yaml"), "agent:\n  max_turns: 3\n").unwrap();
+        assert_eq!(config_catch_up_missed_at(dir.path()), None);
+        std::fs::write(dir.path().join("config.yaml"), "not: [valid\n").unwrap();
+        assert_eq!(config_catch_up_missed_at(dir.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cron_preload_refuses_symlink_escape_and_traversal_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("evil")).expect("mkdir");
+        std::fs::write(outside.join("evil/SKILL.md"), "outside secret body").expect("write");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::os::unix::fs::symlink(outside.join("evil"), root.join("evil")).expect("link");
+
+        let job_with = |skills: Vec<String>| hermes_cron::Job {
+            id: "job1".to_owned(),
+            name: None,
+            schedule: hermes_cron::Schedule::Interval { minutes: 60 },
+            tz: "UTC".to_owned(),
+            payload_kind: "prompt".to_owned(),
+            payload: "do the thing".to_owned(),
+            platform: "local".to_owned(),
+            target: String::new(),
+            next_due_ts: None,
+            enabled: true,
+            state: hermes_cron::JobState::Scheduled,
+            claim_token: None,
+            claim_owner: None,
+            claim_expires_ts: None,
+            last_run_ts: None,
+            last_status: None,
+            repeat_times: None,
+            repeat_completed: 0,
+            grace_minutes: None,
+            catch_up: None,
+            skills,
+        };
+
+        // Escaping symlink: hard refusal, body never enters prompt.
+        let err = assemble_cron_prompt(
+            &job_with(vec!["evil".to_owned()]),
+            std::slice::from_ref(&root),
+            None,
+        )
+        .expect_err("escape refused");
+        assert!(err.contains("refusing to preload skill 'evil'"), "{err}");
+        assert!(!err.contains("outside secret body"), "{err}");
+        // Path-shaped job skill name: refused lexically by the
+        // shared resolver (preload previously skipped validation).
+        let err = assemble_cron_prompt(
+            &job_with(vec!["../evil".to_owned()]),
+            std::slice::from_ref(&root),
+            None,
+        )
+        .expect_err("traversal refused");
+        assert!(err.contains("refusing to preload skill '../evil'"), "{err}");
+        // Unknown skill keeps its distinct hard error.
+        let err = assemble_cron_prompt(
+            &job_with(vec!["ghost".to_owned()]),
+            std::slice::from_ref(&root),
+            None,
+        )
+        .expect_err("unknown skill");
+        assert!(err.contains("unknown skill 'ghost'"), "{err}");
     }
 
     #[test]

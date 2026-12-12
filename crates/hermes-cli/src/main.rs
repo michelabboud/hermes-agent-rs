@@ -69,11 +69,11 @@ pub(crate) use hermes_agent::turn_factory::{
 /// Turn-factory surface extracted to `hermes-agent` (wave 10):
 /// the CLI calls these exact functions — no forked copies.
 pub(crate) use hermes_agent::turn_factory::{
-    JudgeWire, MAX_CRON_SKILL_CHARS, VALID_REASONING_EFFORTS, chat_wire_for, codex_oauth_key,
-    config_base_url_at, config_max_turns_at, config_model_at, config_model_provider_at,
-    config_reasoning_effort_at, config_service_tier_at, config_terminal_backend_at, judge_wire_for,
-    load_profile_dotenv, make_judge_transport, make_transport, resolve_chat_model,
-    resolve_judge_base, resolve_judge_key, terminal_tool_allowed,
+    MAX_CRON_SKILL_CHARS, ProfileSecrets, VALID_REASONING_EFFORTS, chat_wire_for,
+    config_max_turns_at, config_model_at, config_model_provider_at, config_reasoning_effort_at,
+    config_service_tier_at, config_terminal_backend_at, judge_wire_for, make_judge_transport,
+    make_transport, make_transport_with_provider, resolve_chat_model, resolve_judge_base,
+    resolve_judge_key, terminal_tool_allowed,
 };
 
 use legacy_tools::ToolsetFilters;
@@ -395,14 +395,19 @@ fn load_preloaded_skill_bodies(
         if bodies.iter().any(|(existing, _)| *existing == name) {
             continue;
         }
-        let path = hermes_tools::skill_file_for(roots, &name).ok_or_else(|| {
-            (
-                1,
-                format!(
-                    "unknown skill '{name}' (not found in the configured skills directories). Nothing was changed."
-                ),
-            )
-        })?;
+        // Shared canonical resolver (same as skill_view): lexically
+        // invalid names and containment escapes are refused here,
+        // never silently loaded.
+        let path = hermes_tools::resolve_skill_file_for(roots, &name)
+            .map_err(|e| (1, format!("refusing to preload skill '{name}': {e}. Nothing was changed.")))?
+            .ok_or_else(|| {
+                (
+                    1,
+                    format!(
+                        "unknown skill '{name}' (not found in the configured skills directories). Nothing was changed."
+                    ),
+                )
+            })?;
         let text = std::fs::read_to_string(&path).map_err(|e| {
             (
                 1,
@@ -681,7 +686,14 @@ fn validate_chat_flags(
             );
         }
         if raw.model.is_none() && provider.is_some() {
-            let base = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref());
+            let base = resolve_chat_model(
+                &paths.profile_home,
+                paths.python_root.as_deref(),
+                &ProfileSecrets::load_from_process_env(
+                    &paths.profile_home,
+                    paths.python_root.as_deref(),
+                ),
+            );
             resolved.model_override = Some(folded_model(&base, None, provider.as_deref()));
         }
     }
@@ -707,21 +719,6 @@ fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &Re
     if let Some(session_id) = &resolved.session_id {
         ctx.session_id = session_id.clone();
     }
-}
-
-/// Toolset name for one chat-registry tool (legacy mapping first,
-/// then the CLI-only tools the legacy table does not name).
-fn chat_toolset_for_tool(name: &str) -> Option<&'static str> {
-    legacy_tools::toolset_for_tool(name).or(match name {
-        "skill_view" | "skills_list" | "skill_manage" => Some("skills"),
-        "memory" => Some("memory"),
-        "cronjob_manage" => Some("cronjob"),
-        "session_search" => Some("session_search"),
-        "todo_list" => Some("todo"),
-        "delegate_task" => Some("delegation"),
-        "execute_code" => Some("code_execution"),
-        _ => None,
-    })
 }
 
 /// Dispatch-level toolset filter: tools outside the selected
@@ -773,66 +770,43 @@ impl hermes_contracts::ToolRegistry for ToolsetFilterRegistry {
 }
 
 /// Wrap a registry so only tools in the selected toolsets pass.
+/// Selection resolves through the legacy resolver
+/// (`resolve_toolset`): `all`/`*` select every registered tool,
+/// composites (`debugging`, `development`, `safe`, …) expand
+/// their `includes`, and a plain toolset selects its direct
+/// tools. Unknown names never reach here — `validate_chat_flags`
+/// refuses them honestly before any registry is built — so a
+/// `None` resolution contributes no tools rather than silently
+/// widening or narrowing the selection.
 fn wrap_toolset_filter(
     inner: Arc<dyn hermes_contracts::ToolRegistry>,
     selected: &[String],
 ) -> Arc<dyn hermes_contracts::ToolRegistry> {
-    let allowed: std::collections::BTreeSet<String> = inner
-        .list()
-        .iter()
-        .map(|spec| spec.name.clone())
-        .filter(|name| {
-            chat_toolset_for_tool(name)
-                .is_some_and(|toolset| selected.iter().any(|sel| sel == toolset))
-        })
-        .collect();
+    let specs = inner.list();
+    let available: std::collections::BTreeSet<&str> =
+        specs.iter().map(|spec| spec.name.as_str()).collect();
+    let mut allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for name in selected {
+        if let Some(tools) = legacy_tools::resolve_toolset(name, &available) {
+            allowed.extend(tools);
+        }
+    }
     Arc::new(ToolsetFilterRegistry { inner, allowed })
 }
 
-/// Chat transport with an explicit provider override (mirrors
-/// `make_transport`'s key/base resolution through the shared
-/// judge helpers, with the wire chosen from the override instead
-/// of `model.provider` config). No override keeps `make_transport`.
+/// Chat transport with an explicit provider override: the one
+/// shared constructor in `hermes-agent` (override > config >
+/// model-prefix inference). No override keeps `make_transport`.
 fn chat_transport_for(
     ctx: &ChatContext,
     provider_override: Option<&str>,
 ) -> Result<Arc<dyn Transport>, String> {
-    let Some(provider) = provider_override else {
-        return make_transport(&ctx.model, &ctx.profile_home);
-    };
-    let wire = chat_wire_for(Some(provider), &ctx.model)?;
-    let model = &ctx.model;
-    let home = &ctx.profile_home;
-    let key = match wire {
-        JudgeWire::OpenAi => resolve_judge_key(wire, "", home).ok_or_else(|| {
-            format!(
-                "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
-                 in {} or your shell environment to chat with model {model}",
-                home.join(".env").display()
-            )
-        })?,
-        JudgeWire::Anthropic => resolve_judge_key(wire, "", home).ok_or_else(|| {
-            format!(
-                "no Anthropic API key configured: set ANTHROPIC_API_KEY \
-                 (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
-                 or your shell environment to chat with model {model}",
-                home.join(".env").display()
-            )
-        })?,
-        JudgeWire::Codex => codex_oauth_key(home).ok_or_else(|| {
-            format!(
-                "no Codex OAuth token configured: sign in so {} holds \
-                 providers.openai-codex tokens to chat with model {model}",
-                home.join("auth.json").display()
-            )
-        })?,
-    };
-    let aux_base = match wire {
-        JudgeWire::Anthropic => config_base_url_at(home).unwrap_or_default(),
-        _ => String::new(),
-    };
-    let base_url = resolve_judge_base(wire, &aux_base, home);
-    Ok(make_judge_transport(wire, base_url, key, model, home))
+    make_transport_with_provider(
+        &ctx.model,
+        &ctx.profile_home,
+        &ctx.secrets,
+        provider_override,
+    )
 }
 
 #[derive(Parser, Debug)]
@@ -1212,13 +1186,74 @@ const UNIMPLEMENTED_TOP_LEVEL_COMMANDS: &[&str] = &[
     "whatsapp-cloud",
 ];
 
+/// Lexical word count of one argv token (prescan only): a
+/// minimal shlex-like scan where a quote at word start groups
+/// until its match and a backslash escapes the next character
+/// outside quotes. A mid-word quote is a literal character, so
+/// an apostrophe (`it's fine`) never swallows the rest of the
+/// sentence. A quoted multiword prompt arriving as ONE
+/// argv token (`"hello wide world"` from a shell, or a single
+/// `"hello wide world"` argument) is one lexical word when the
+/// quotes are literal, three when the shell already split them
+/// inside the token — either way the count reflects words,
+/// not argv slots, so it is never mistaken for a bare command
+/// word.
+fn lexical_word_count(token: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in token.chars() {
+        if escaped {
+            escaped = false;
+            in_word = true;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+                in_word = true;
+            }
+            None => match ch {
+                '\\' => {
+                    escaped = true;
+                    in_word = true;
+                }
+                '\'' | '"' => {
+                    if !in_word {
+                        quote = Some(ch);
+                    }
+                    in_word = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        count += 1;
+                        in_word = false;
+                    }
+                }
+                _ => in_word = true,
+            },
+        }
+    }
+    if in_word {
+        count += 1;
+    }
+    count
+}
+
 /// Whether an unknown leading word is an attempted (unavailable)
 /// command rather than a legacy bare prompt. Legacy flags
 /// (`-q`/`--oneshot`/`--list-tools`/…) mean prompt intent and
-/// always route legacy. Otherwise a known upstream command name,
-/// or a single bare word, reads as a command attempt; a
+/// always route legacy. A quoted head (`"hello wide world"` as
+/// one literal argument) is prompt intent too: command names
+/// are never quoted phrases. Otherwise a known upstream command
+/// name, or a single bare word, reads as a command attempt; a
 /// multi-word sentence stays a legacy prompt (one-word prompts
-/// still work via `-q`/`--query`/`--oneshot`).
+/// still work via `-q`/`--query`/`--oneshot`). `positional_count`
+/// is the LEXICAL word count across the positional tokens (see
+/// [`lexical_word_count`]), not the argv slot count.
 fn unknown_head_is_unavailable(
     head: &str,
     positional_count: usize,
@@ -1227,7 +1262,11 @@ fn unknown_head_is_unavailable(
     if legacy_flags_present || positional_count == 0 {
         return false;
     }
-    let head = head.trim().to_lowercase();
+    let trimmed = head.trim();
+    if trimmed.starts_with('\'') || trimmed.starts_with('"') {
+        return false;
+    }
+    let head = trimmed.to_lowercase();
     positional_count == 1
         || UNIMPLEMENTED_TOP_LEVEL_COMMANDS
             .iter()
@@ -1237,9 +1276,10 @@ fn unknown_head_is_unavailable(
 /// Tokens captured by the external-subcommand catch-all: see
 /// [`unknown_head_is_unavailable`].
 fn unknown_tokens_are_unavailable(tokens: &[String], legacy_flags_present: bool) -> bool {
+    let lexical_count = tokens.iter().map(|t| lexical_word_count(t)).sum();
     tokens
         .first()
-        .is_some_and(|head| unknown_head_is_unavailable(head, tokens.len(), legacy_flags_present))
+        .is_some_and(|head| unknown_head_is_unavailable(head, lexical_count, legacy_flags_present))
 }
 
 /// The one honest line for an unknown top-level command.
@@ -1379,7 +1419,10 @@ fn prescan_unknown_command(raw: &[String]) -> Option<String> {
             }
             return None;
         }
-        positional_count += 1;
+        // Lexical words, not argv slots: one quoted argument
+        // holding a whole sentence is a prompt, not a bare
+        // command word (see `lexical_word_count`).
+        positional_count += lexical_word_count(token);
         if head.is_none() {
             head = Some(token.clone());
         }
@@ -2408,6 +2451,12 @@ struct ChatContext {
     /// Resolved chat model (env > profile config > Python-home
     /// config when diverted > built-in default).
     model: String,
+    /// Profile secret snapshot (captured process env over the
+    /// profile/Python `.env` layering), built once at boot. Every
+    /// transport this context builds (chat, judges, side
+    /// questions, compression) resolves its key/base against this
+    /// snapshot; process env is never mutated for `.env` loading.
+    secrets: Arc<ProfileSecrets>,
     /// Session this context converses in (the TUI's `/new` and
     /// `/resume` rotate a per-submit clone, never this base).
     session_id: String,
@@ -2489,30 +2538,33 @@ fn build_chat_context(
     if let Some(python_root) = &paths.python_root {
         std::fs::create_dir_all(&paths.profile_home).map_err(|e| e.to_string())?;
         note_python_live_fallback(python_root, &paths.root);
-        // Layered defaults: the Rust profile's own `.env` first,
-        // then the Python home's `.env` fills whatever is still
-        // unset (keys only; the Python DB is never touched).
-        load_profile_dotenv(&paths.profile_home);
-        load_profile_dotenv(python_root);
     } else {
         resolver
             .ensure_profile_home(profile)
             .map_err(|e| e.to_string())?;
-        load_profile_dotenv(&paths.profile_home);
     }
-    let model = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref());
-    let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model);
+    // Layered defaults as an in-memory snapshot (no process-env
+    // mutation): captured shell env wins, then the Rust profile's
+    // own `.env`, then the Python home's `.env` fills whatever is
+    // still unset (keys only; the Python DB is never touched).
+    let secrets = Arc::new(ProfileSecrets::load_from_process_env(
+        &paths.profile_home,
+        paths.python_root.as_deref(),
+    ));
+    let model = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref(), &secrets);
+    let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model, &secrets);
     let context_length =
         resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
     let skills_roots = skills_roots_for_paths(&paths);
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
     let (gate_registry, gate_workspace) = gate_registry_for_workspace(&paths.profile_home);
-    let goal_judge = make_goal_judge(&paths.profile_home, &model);
-    let curator_judge = make_curator_consolidator(&paths.profile_home, &model);
+    let goal_judge = make_goal_judge(&paths.profile_home, &model, &secrets);
+    let curator_judge = make_curator_consolidator(&paths.profile_home, &model, &secrets);
     Ok(ChatContext {
         profile_name: profile.to_owned(),
         profile_home: paths.profile_home.clone(),
         model,
+        secrets,
         session_id: DEMO_SESSION_ID.to_owned(),
         store: Arc::new(store),
         context_length,
@@ -2653,6 +2705,7 @@ fn config_aux_approval_at(home: &Path) -> AuxApprovalConfig {
 fn make_smart_judge(
     profile_home: &Path,
     chat_model: &str,
+    secrets: &ProfileSecrets,
 ) -> (Option<Arc<dyn approval::SmartJudge>>, Option<String>) {
     let cfg = config_aux_approval_at(profile_home);
     let model = if cfg.model.is_empty() {
@@ -2669,10 +2722,10 @@ fn make_smart_judge(
         );
         return (None, None);
     };
-    let Some(key) = resolve_judge_key(wire, &cfg.api_key, profile_home) else {
+    let Some(key) = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets) else {
         return (None, None);
     };
-    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home);
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     // Reasoning off for the one-word verdict unless the operator
     // configured an effort (mirrors upstream `_verdict_reasoning`).
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
@@ -2807,7 +2860,11 @@ impl GoalJudgeTransport {
 /// unknown provider (with a one-time warning naming it) or when
 /// no API key resolves. `None` means the goal/loop drivers fail
 /// closed: turns are recorded, no continuation is enqueued.
-fn make_goal_judge(profile_home: &Path, chat_model: &str) -> Option<Arc<GoalJudgeTransport>> {
+fn make_goal_judge(
+    profile_home: &Path,
+    chat_model: &str,
+    secrets: &ProfileSecrets,
+) -> Option<Arc<GoalJudgeTransport>> {
     let cfg = config_aux_goal_judge_at(profile_home);
     let model = if cfg.model.is_empty() {
         chat_model.to_owned()
@@ -2823,8 +2880,8 @@ fn make_goal_judge(profile_home: &Path, chat_model: &str) -> Option<Arc<GoalJudg
         );
         return None;
     };
-    let key = resolve_judge_key(wire, &cfg.api_key, profile_home)?;
-    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home);
+    let key = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets)?;
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
@@ -2978,6 +3035,7 @@ pub(crate) fn curator_complete_text_sync(
 fn make_curator_consolidator(
     profile_home: &Path,
     chat_model: &str,
+    secrets: &ProfileSecrets,
 ) -> Option<Arc<CuratorTransport>> {
     let cfg = config_aux_curator_at(profile_home);
     let model = if cfg.model.is_empty() {
@@ -2994,8 +3052,8 @@ fn make_curator_consolidator(
         );
         return None;
     };
-    let key = resolve_judge_key(wire, &cfg.api_key, profile_home)?;
-    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home);
+    let key = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets)?;
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
@@ -4137,104 +4195,15 @@ async fn seed_system_once(
     Ok(())
 }
 
-/// Emergency-stop sentinel file name (upstream `agent/estop.py`).
-pub(crate) const ESTOP_SENTINEL_NAME: &str = "ESTOP";
-
-/// Candidate sentinel paths: the profile home plus the fleet root
-/// when the profile sits under `<root>/profiles/<name>`.
-pub(crate) fn estop_sentinel_paths(profile_home: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![profile_home.join(ESTOP_SENTINEL_NAME)];
-    if let Some(profiles_dir) = profile_home.parent()
-        && profiles_dir.file_name().is_some_and(|n| n == "profiles")
-        && let Some(root) = profiles_dir.parent()
-    {
-        let root_path = root.join(ESTOP_SENTINEL_NAME);
-        if !paths.contains(&root_path) {
-            paths.push(root_path);
-        }
-    }
-    paths
-}
-
-/// Whether the emergency stop is engaged; a stat error on an
-/// existing candidate fails safe to engaged (upstream parity).
-pub(crate) fn estop_is_engaged(profile_home: &Path) -> bool {
-    estop_sentinel_paths(profile_home)
-        .iter()
-        .any(|path| match std::fs::metadata(path) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => path.exists(),
-        })
-}
-
-/// Reason recorded in the sentinel, when readable JSON.
-pub(crate) fn estop_reason(profile_home: &Path) -> Option<String> {
-    for path in estop_sentinel_paths(profile_home) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-                && let Some(reason) = value.get("reason").and_then(serde_json::Value::as_str)
-                && !reason.is_empty()
-            {
-                return Some(reason.to_owned());
-            }
-            return None;
-        }
-    }
-    None
-}
-
-/// Exact paused notice shown when a new turn is refused.
-pub(crate) fn estop_paused_notice(profile_home: &Path) -> String {
-    match estop_reason(profile_home) {
-        Some(reason) => format!(
-            "Hermes is paused ({reason}). New work is on hold; run /pause off to pick things back up."
-        ),
-        None => "Hermes is paused. New work is on hold; run /pause off to pick things back up."
-            .to_owned(),
-    }
-}
-
-/// Engage the emergency stop: write the JSON sentinel (reason +
-/// engaged_at) to every candidate, touching on write failure.
-pub(crate) fn estop_engage(profile_home: &Path, reason: &str) -> Result<(), String> {
-    let engaged_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let body = format!(
-        "{{\n  \"reason\": {},\n  \"engaged_at\": {engaged_at}\n}}\n",
-        serde_json::to_string(reason).unwrap_or_else(|_| "\"\"".to_owned())
-    );
-    let mut first_err: Option<String> = None;
-    for path in estop_sentinel_paths(profile_home) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(e) = std::fs::write(&path, &body) {
-            // Still mark engaged with an empty sentinel.
-            let _ = std::fs::write(&path, "");
-            if first_err.is_none() {
-                first_err = Some(e.to_string());
-            }
-        }
-    }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-/// Disengage everywhere; true when any sentinel was removed.
-pub(crate) fn estop_disengage(profile_home: &Path) -> bool {
-    let mut removed = false;
-    for path in estop_sentinel_paths(profile_home) {
-        if std::fs::remove_file(&path).is_ok() {
-            removed = true;
-        }
-    }
-    removed
-}
+#[cfg(test)]
+pub(crate) use hermes_agent::policy::estop_reason;
+/// Emergency-stop sentinel helpers live in
+/// `hermes_agent::policy` (shared with the daemon's unattended
+/// turns); re-exported at the crate root under their historical
+/// `crate::estop_*` paths.
+pub(crate) use hermes_agent::policy::{
+    estop_disengage, estop_engage, estop_is_engaged, estop_paused_notice,
+};
 
 fn cli_tool_registry(
     skills_roots: &[PathBuf],
@@ -6890,6 +6859,7 @@ async fn maybe_proactive_compress(
 /// transcript afterwards (the TUI status bar's `ctx` segment).
 /// `observer`, when set, receives live text/tool fragments;
 /// `cancel`, when set, interrupts the turn at the next boundary.
+#[cfg(test)]
 async fn run_one_turn_with_usage(
     ctx: &ChatContext,
     user_text: &str,
@@ -6907,8 +6877,26 @@ async fn run_one_turn_with_usage(
         approval_prompt,
         0,
         None,
+        false,
     )
     .await
+}
+
+/// One turn under the fail-closed unattended gate (the shared
+/// daemon `DenyPromptRegistry` over the CLI concrete registry):
+/// background workers the user launched explicitly (TUI kanban
+/// dispatch) must not inherit the raw terminal/`execute_code`
+/// registry or the interactive yolo bit — dangerous and
+/// Ask-tier calls deny, locks and protected writes deny, safe
+/// calls run. The emergency-stop gate in the depth runner
+/// applies first.
+pub(crate) async fn run_one_turn_unattended_gate(
+    ctx: &ChatContext,
+    user_text: &str,
+    images: &[PathBuf],
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+) -> Result<(String, Option<usize>), String> {
+    run_one_turn_with_usage_depth(ctx, user_text, images, observer, None, None, 0, None, true).await
 }
 
 /// `run_one_turn_with_usage` with a compression-notice sink (the
@@ -6933,6 +6921,7 @@ pub(crate) async fn run_one_turn_with_usage_notice(
         approval_prompt,
         0,
         notice,
+        false,
     )
     .await
 }
@@ -6947,6 +6936,7 @@ async fn run_one_turn_with_usage_depth(
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
     depth: u8,
     notice: Option<NoticeSink>,
+    unattended_gate: bool,
 ) -> Result<(String, Option<usize>), String> {
     if estop_is_engaged(&ctx.profile_home) {
         return Err(estop_paused_notice(&ctx.profile_home));
@@ -6959,15 +6949,24 @@ async fn run_one_turn_with_usage_depth(
         cron_turn_runner_for(ctx, depth, &ChatOverrides::default()),
         delegate_turn_fn_for(ctx, depth, &ChatOverrides::default()),
     )?;
-    let registry: Arc<dyn hermes_contracts::ToolRegistry> = match approval_prompt {
-        Some(prompt) => gated_registry(ctx, concrete, prompt, cancel.clone()),
-        None => concrete,
+    let registry: Arc<dyn hermes_contracts::ToolRegistry> = if unattended_gate {
+        let base_dir = concrete.base_dir().to_path_buf();
+        Arc::new(hermes_agent::turn_factory::DenyPromptRegistry::new(
+            concrete,
+            ctx.profile_home.clone(),
+            base_dir,
+        ))
+    } else {
+        match approval_prompt {
+            Some(prompt) => gated_registry(ctx, concrete, prompt, cancel.clone()),
+            None => concrete,
+        }
     };
     // One transport serves both the proactive summarizer (when
     // the stored transcript crosses the threshold) and the turn
     // itself; the summarizer never fails the turn (see
     // `maybe_proactive_compress`).
-    let transport = make_transport(&ctx.model, &ctx.profile_home)?;
+    let transport = make_transport(&ctx.model, &ctx.profile_home, &ctx.secrets)?;
     maybe_proactive_compress(ctx, user_text, transport.as_ref(), notice.as_ref()).await;
     let reply = run_turn_with(
         ctx,
@@ -7135,12 +7134,23 @@ const DOCTOR_FIX_UNAVAILABLE: &[&str] =
 /// and opens no database. `--ack` exits through its own path,
 /// `--fix` additionally runs the backed repairs, `--live`
 /// additionally probes the configured provider endpoint for real.
+/// Doctor paths must pass the store's canonical ownership guard
+/// before anything prints or writes: a symlinked profile home or
+/// `state.db` resolving onto the Python live DB refuses here
+/// (naming the resolution), so `doctor --fix` can never create
+/// directories or SOUL.md inside the Python home.
+fn guard_doctor_paths(paths: &EffectivePaths) -> Result<(), String> {
+    hermes_store::guard_owned_db_path(&paths.state_db)
+        .map_err(|e| format!("{e}; nothing was changed"))
+}
+
 async fn run_doctor(profile: &str, args: &DoctorArgs) -> Result<ExitCode, String> {
     if let Some(advisory_id) = &args.ack {
         return doctor_ack(profile, advisory_id);
     }
     let resolver = HomeResolver::<ProcessEnv>::process();
     let paths = effective_profile_paths(&resolver, profile)?;
+    guard_doctor_paths(&paths)?;
     if let Some(python_root) = &paths.python_root {
         note_python_live_fallback(python_root, &paths.root);
     }
@@ -7177,6 +7187,7 @@ fn doctor_ack(profile: &str, advisory_id: &str) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(2));
     }
     let paths = cli_command_paths(profile)?;
+    guard_doctor_paths(&paths)?;
     let config_path = paths.config.clone();
     let mut value: serde_json::Value = match std::fs::read_to_string(&config_path) {
         Ok(text) if !text.trim().is_empty() => {
@@ -7337,14 +7348,11 @@ fn doctor_fix(paths: &EffectivePaths) -> bool {
 /// skipped line, not a failure.
 async fn doctor_live(paths: &EffectivePaths) -> bool {
     let home = &paths.profile_home;
-    // Same dotenv loading as the chat context build: without it a
-    // key that lives only in the profile `.env` reads as
+    // Same secret snapshot as the chat context build: without it
+    // a key that lives only in the profile `.env` reads as
     // "not configured" here while chat would find it.
-    load_profile_dotenv(home);
-    if let Some(python_root) = &paths.python_root {
-        load_profile_dotenv(python_root);
-    }
-    let model = resolve_chat_model(home, paths.python_root.as_deref());
+    let secrets = ProfileSecrets::load_from_process_env(home, paths.python_root.as_deref());
+    let model = resolve_chat_model(home, paths.python_root.as_deref(), &secrets);
     let configured = config_model_provider_at(home);
     let wire = match chat_wire_for(configured.as_deref(), &model) {
         Ok(wire) => wire,
@@ -7354,7 +7362,7 @@ async fn doctor_live(paths: &EffectivePaths) -> bool {
         }
     };
     let label = wire.label();
-    let transport = match chat_transport_for_probe(&model, home, configured.as_deref()) {
+    let transport = match chat_transport_for_probe(&model, home, configured.as_deref(), &secrets) {
         Ok(t) => t,
         Err(e) => {
             println!("live probe: {label} (model {model}) not configured: {e}; skipped");
@@ -7387,34 +7395,15 @@ async fn doctor_live(paths: &EffectivePaths) -> bool {
 }
 
 /// Build the probe transport for a model/profile/provider triple
-/// through the same mirror `chat_transport_for` uses, without a
+/// through the same shared constructor chat uses, without a
 /// `ChatContext` (doctor must not open the state DB).
 fn chat_transport_for_probe(
     model: &str,
     profile_home: &Path,
     configured_provider: Option<&str>,
+    secrets: &ProfileSecrets,
 ) -> Result<Arc<dyn Transport>, String> {
-    let wire = chat_wire_for(configured_provider, model)?;
-    let key = match wire {
-        JudgeWire::OpenAi => resolve_judge_key(wire, "", profile_home)
-            .ok_or_else(|| "no OpenAI-compatible API key configured".to_owned())?,
-        JudgeWire::Anthropic => resolve_judge_key(wire, "", profile_home)
-            .ok_or_else(|| "no Anthropic API key configured".to_owned())?,
-        JudgeWire::Codex => codex_oauth_key(profile_home)
-            .ok_or_else(|| "no Codex OAuth token configured".to_owned())?,
-    };
-    let aux_base = match wire {
-        JudgeWire::Anthropic => config_base_url_at(profile_home).unwrap_or_default(),
-        _ => String::new(),
-    };
-    let base_url = resolve_judge_base(wire, &aux_base, profile_home);
-    Ok(make_judge_transport(
-        wire,
-        base_url,
-        key,
-        model,
-        profile_home,
-    ))
+    make_transport_with_provider(model, profile_home, secrets, configured_provider)
 }
 
 /// Stable dashboard URL printed by `dashboard` before serving, when
@@ -7445,9 +7434,11 @@ fn apply_rust_home_defaults(profile: &str) {
 
 /// Grace wait after SIGTERM before escalating a gateway stop.
 const GATEWAY_STOP_GRACE_SECS: u64 = 5;
-/// Poll budget for a spawned gateway's pid record to appear.
+/// Poll budget for a spawned gateway to prove readiness (live
+/// post-bind pid record with daemon cmdline, plus a listener
+/// accept when the bind port is concrete).
 const GATEWAY_START_POLL_MS: u64 = 100;
-const GATEWAY_START_POLL_ATTEMPTS: u32 = 30;
+const GATEWAY_START_POLL_ATTEMPTS: u32 = 100;
 
 /// Stop the live gateway (SIGTERM, grace wait, then SIGKILL when
 /// still alive; every step verified live). `Ok(true)` when the
@@ -7460,8 +7451,56 @@ fn stop_live_gateway(pid: u32) -> bool {
     sigkill_and_wait(pid, Duration::from_secs(2))
 }
 
+/// Concrete gateway listen address for the readiness probe,
+/// resolved from this process's environment exactly as the
+/// spawned child resolves it. `None` when the bind is ephemeral
+/// (port 0 — the parent cannot know the assigned port, and the
+/// post-bind pid record below is the readiness signal then) or
+/// unparseable (the child will fail its own bind and never
+/// publish a record, which the poll timeout reports honestly).
+fn concrete_gateway_bind() -> Option<std::net::SocketAddr> {
+    hermes_daemon::BindConfig::from_env()
+        .ok()
+        .map(|binds| binds.gateway)
+        .filter(|addr| addr.port() != 0)
+}
+
+/// One bounded TCP connect: true when something accepts on the
+/// gateway listener address.
+fn gateway_listener_accepts(addr: std::net::SocketAddr) -> bool {
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+/// Best-effort cleanup of a spawned gateway that never proved
+/// readiness: stop the pid-record pid when identity-verified,
+/// else the spawned pid when its live cmdline still proves it
+/// is our daemon. Returns true when nothing spawned remains
+/// alive (already dead counts as stopped).
+fn cleanup_spawned_gateway(root: &Path, spawned_pid: u32) -> bool {
+    let mut stopped = true;
+    if let Some(pid) = live_gateway_pid(root) {
+        stopped = stop_live_gateway(pid);
+    }
+    if hermes_daemon::pid_lock::pid_is_live(spawned_pid) {
+        let mine =
+            read_cmdline_flat(spawned_pid).is_some_and(|cmdline| cmdline_is_gateway(&cmdline));
+        if mine {
+            stopped = stop_live_gateway(spawned_pid) && stopped;
+        } else {
+            stopped = false;
+        }
+    }
+    stopped
+}
+
 /// Start the gateway detached from this binary (the restarter's
-/// spawn path): returns the spawned pid, or an honest error.
+/// spawn path): returns the daemon pid only once readiness is
+/// proven — the spawned process is alive under the post-bind
+/// pid record (identity-checked cmdline), and the gateway
+/// listener accepts a connection when its port is concrete.
+/// On timeout the spawned child is stopped (identity-checked)
+/// and an honest error names the outcome; success is never
+/// reported for a wrapper pid with no live daemon behind it.
 fn start_gateway_detached(root: &Path) -> Result<u32, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let mut env = vec![(
@@ -7471,15 +7510,35 @@ fn start_gateway_detached(root: &Path) -> Result<u32, String> {
     env.extend(port_env_snapshot());
     let log_path = root.join("logs").join("gateway.log");
     let pid = spawn_detached(&exe, &["gateway".to_owned()], &env, &log_path)?;
-    // Poll the pid record so the report names the daemon pid,
-    // not the setsid wrapper.
+    let listener = concrete_gateway_bind();
+    // Poll readiness so the report names the daemon pid, not
+    // the setsid wrapper. The pid record publishes only after
+    // the daemon's binds succeed, so its live, identity-checked
+    // appearance is itself the post-bind signal; a concrete
+    // listener address must additionally accept a connection.
     for _ in 0..GATEWAY_START_POLL_ATTEMPTS {
-        if let Some(live) = live_gateway_pid(root) {
+        if let Some(live) = live_gateway_pid(root)
+            && listener.is_none_or(gateway_listener_accepts)
+        {
             return Ok(live);
         }
         std::thread::sleep(Duration::from_millis(GATEWAY_START_POLL_MS));
     }
-    Ok(pid)
+    let cleaned = cleanup_spawned_gateway(root, pid);
+    let budget_secs = GATEWAY_START_POLL_MS * u64::from(GATEWAY_START_POLL_ATTEMPTS) / 1000;
+    Err(format!(
+        "gateway did not become ready within {budget_secs}s (no live post-bind pid record{}); spawned pid {pid} {}; see {}",
+        match listener {
+            Some(addr) => format!(" accepting on {addr}"),
+            None => String::new(),
+        },
+        if cleaned {
+            "was stopped"
+        } else {
+            "could NOT be stopped — check and stop it manually"
+        },
+        log_path.display()
+    ))
 }
 
 /// `hermes gateway [verb]`: bare/`run` keeps the foreground serve;
@@ -7575,7 +7634,7 @@ fn gateway_start(paths: &EffectivePaths) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("gateway: could not start: {e}. Nothing was started.");
+            eprintln!("gateway: could not start: {e}");
             ExitCode::FAILURE
         }
     }
@@ -8613,35 +8672,64 @@ fn publish_staged_import(
     Ok(published)
 }
 
+/// Pause every enabled job in the cron store at `db` (the
+/// `--routines-paused` staged pause). Returns the count paused;
+/// a missing store file is a legitimate `Ok(0)` (the backup
+/// brought no cron store), but every open/list/pause/checkpoint
+/// failure propagates as `Err` — never a silent zero that reads
+/// as "no enabled jobs". The WAL is checkpointed into the main
+/// file before returning so the byte-copy publish carries the
+/// pauses.
+fn pause_enabled_cron_jobs(db: &Path) -> Result<usize, String> {
+    if !db.is_file() {
+        return Ok(0);
+    }
+    let store = hermes_cron::CronStore::open(db)
+        .map_err(|e| format!("cannot open {}: {e}", db.display()))?;
+    let jobs = store
+        .list_jobs()
+        .map_err(|e| format!("cannot list jobs in {}: {e}", db.display()))?;
+    let now = jiff::ZonedDateTime::now();
+    let mut paused = 0usize;
+    for job in &jobs {
+        if job.enabled {
+            store
+                .pause_job(&job.id, &now)
+                .map_err(|e| format!("cannot pause job {} in {}: {e}", job.id, db.display()))?;
+            paused += 1;
+        }
+    }
+    store
+        .wal_checkpoint_truncate()
+        .map_err(|e| format!("cannot checkpoint {}: {e}", db.display()))?;
+    Ok(paused)
+}
+
+/// Count enabled jobs in the cron store at `db` (post-publish
+/// verification for `--routines-paused`). Missing file is
+/// `Ok(0)`; open/list failures propagate as `Err`.
+fn count_enabled_cron_jobs(db: &Path) -> Result<usize, String> {
+    if !db.is_file() {
+        return Ok(0);
+    }
+    let store = hermes_cron::CronStore::open(db)
+        .map_err(|e| format!("cannot open {}: {e}", db.display()))?;
+    let jobs = store
+        .list_jobs()
+        .map_err(|e| format!("cannot list jobs in {}: {e}", db.display()))?;
+    Ok(jobs.iter().filter(|job| job.enabled).count())
+}
+
 /// `hermes import <zip> [--force]`: stage a backup zip into the
 /// selected own profile (never the Python-live tree — effective
 /// paths divert first, and this command opens no store). Without
 /// `--force` staging is the whole job; with it, a confirmation
-/// prompt gates the live publish.
-/// `--routines-paused` after publish: pause every enabled job in
-/// the restored profile's own cron store. Returns the count
-/// paused (0 when the backup brought no cron store).
-fn pause_all_restored_cron_jobs(home: &Path) -> usize {
-    let db = home.join("cron.db");
-    if !db.is_file() {
-        return 0;
-    }
-    let Ok(store) = hermes_cron::CronStore::open(&db) else {
-        return 0;
-    };
-    let Ok(jobs) = store.list_jobs() else {
-        return 0;
-    };
-    let now = jiff::ZonedDateTime::now();
-    let mut paused = 0usize;
-    for job in &jobs {
-        if job.enabled && store.pause_job(&job.id, &now).is_ok() {
-            paused += 1;
-        }
-    }
-    paused
-}
-
+/// prompt gates the live publish. `--routines-paused` pauses
+/// every enabled job in the STAGED backup's cron store before
+/// publish (so no live ticker can fire a restored job between
+/// publish and pause), then verifies the live store afterwards;
+/// any store failure is a nonzero command failure, never a
+/// silent "no enabled jobs".
 fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
     // Publish-filter refusals fire before the zip is even read:
     // `--messaging-off` has no staging surface in this build, and
@@ -8714,6 +8802,24 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
     } else {
         Vec::new()
     };
+    // `--routines-paused`: pause in the STAGED store before
+    // anything publishes, so a live ticker can never observe (or
+    // fire) a restored enabled job. A staged-store failure
+    // refuses the publish entirely; the live profile is
+    // untouched at this point.
+    let staged_paused = if args.routines_paused {
+        match pause_enabled_cron_jobs(&staging.join("cron.db")) {
+            Ok(paused) => paused,
+            Err(e) => {
+                eprintln!(
+                    "Backup publish failed: --routines-paused: cannot pause jobs in the staged backup ({e}); nothing was published."
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        0
+    };
     match publish_staged_import(&home, &staging, args.keep_host) {
         Ok(published) => {
             println!(
@@ -8734,15 +8840,36 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
                 }
             }
             if args.routines_paused {
-                let paused = pause_all_restored_cron_jobs(&home);
-                if paused > 0 {
-                    println!(
-                        "note: --routines-paused: paused {paused} scheduled job(s) from the restored backup."
-                    );
-                } else {
-                    println!(
-                        "note: --routines-paused: the restored profile has no enabled cron jobs to pause."
-                    );
+                // Verify the LIVE store actually arrived paused:
+                // a verification failure is a command failure
+                // (the publish itself is NOT rolled back — say
+                // so honestly), never a swallowed zero.
+                match count_enabled_cron_jobs(&home.join("cron.db")) {
+                    Ok(0) => {
+                        if staged_paused > 0 {
+                            println!(
+                                "note: --routines-paused: paused {staged_paused} scheduled job(s) from the restored backup."
+                            );
+                        } else {
+                            println!(
+                                "note: --routines-paused: the restored profile has no enabled cron jobs to pause."
+                            );
+                        }
+                    }
+                    Ok(still_enabled) => {
+                        eprintln!(
+                            "error: --routines-paused: backup published but verification failed: {still_enabled} cron job(s) in {} are still enabled. The published files were NOT rolled back; pause them manually (hermes cron pause <id>) before restarting any Hermes processes.",
+                            home.join("cron.db").display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "error: --routines-paused: backup published but the restored cron store could not be verified ({e}). The published files were NOT rolled back; check {} and pause restored jobs manually before restarting any Hermes processes.",
+                            home.join("cron.db").display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
             ExitCode::SUCCESS
@@ -9227,7 +9354,14 @@ fn run_model(profile: &str, args: ModelArgs) -> ExitCode {
         if args.refresh {
             return ExitCode::SUCCESS;
         }
-        let current = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref());
+        let current = resolve_chat_model(
+            &paths.profile_home,
+            paths.python_root.as_deref(),
+            &ProfileSecrets::load_from_process_env(
+                &paths.profile_home,
+                paths.python_root.as_deref(),
+            ),
+        );
         let (provider, base) = match current.split_once('/') {
             Some((provider, rest)) if !provider.is_empty() && !rest.is_empty() => {
                 (provider.to_owned(), rest.to_owned())
@@ -9331,7 +9465,11 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
     let home = &paths.profile_home;
     match args.section.as_deref() {
         None | Some("status") => {
-            let base = resolve_chat_model(home, paths.python_root.as_deref());
+            let base = resolve_chat_model(
+                home,
+                paths.python_root.as_deref(),
+                &ProfileSecrets::load_from_process_env(home, paths.python_root.as_deref()),
+            );
             match tui::current_setup_draft(home, &base) {
                 Ok(draft) => {
                     println!("model: {}", tui::setup_effective_model(&draft));
@@ -9368,7 +9506,11 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
                 eprintln!("Cannot save setup: {e}. Nothing was changed.");
                 return ExitCode::FAILURE;
             }
-            let base = resolve_chat_model(home, paths.python_root.as_deref());
+            let base = resolve_chat_model(
+                home,
+                paths.python_root.as_deref(),
+                &ProfileSecrets::load_from_process_env(home, paths.python_root.as_deref()),
+            );
             let mut draft = match tui::current_setup_draft(home, &base) {
                 Ok(draft) => draft,
                 Err(e) => {
@@ -9712,6 +9854,27 @@ async fn main() -> ExitCode {
     match command {
         Command::Chat(chat) => {
             if raw_flags.tui {
+                // --tui starts the interactive frontend; a
+                // --oneshot/--query/positional prompt would be
+                // silently discarded there, so refuse honestly
+                // before anything starts (the non-TUI arm below
+                // is where those prompts run).
+                if chat.oneshot.is_some() {
+                    eprintln!(
+                        "error: --tui cannot be combined with --oneshot. Nothing was changed."
+                    );
+                    return ExitCode::from(2);
+                }
+                if chat.query.is_some() {
+                    eprintln!("error: --tui cannot be combined with --query. Nothing was changed.");
+                    return ExitCode::from(2);
+                }
+                if !chat.prompt.is_empty() {
+                    eprintln!(
+                        "error: --tui cannot be combined with a positional prompt. Nothing was changed."
+                    );
+                    return ExitCode::from(2);
+                }
                 run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await
             } else {
                 // Mode resolution: an explicit --oneshot value wins;
@@ -9888,9 +10051,16 @@ fn read_cmdline_flat(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).replace('\0', " "))
 }
 
-/// Identity predicate (pure): a flattened cmdline naming a gateway.
+/// Identity predicate (pure): a flattened cmdline naming the
+/// shared daemon under any of its serving subcommands —
+/// `gateway`, `dashboard`, and `serve` all run the same daemon
+/// (`run_gateway`), so status/stop must recognise all three or
+/// a dashboard/serve-launched daemon becomes invisible.
 fn cmdline_is_gateway(cmdline: &str) -> bool {
-    cmdline.contains("hermes-agent") && cmdline.split_whitespace().any(|token| token == "gateway")
+    cmdline.contains("hermes-agent")
+        && cmdline
+            .split_whitespace()
+            .any(|token| matches!(token, "gateway" | "dashboard" | "serve"))
 }
 
 /// Identity predicate (pure): a flattened cmdline naming tui-gateway.
@@ -9933,7 +10103,8 @@ fn find_tui_gateway_pids() -> Vec<u32> {
 }
 
 /// Live gateway pid from the profile's own `gateway.pid` record,
-/// verified live with a matching cmdline (PID-reuse guard).
+/// verified live with a matching daemon cmdline (`gateway`,
+/// `dashboard`, or `serve` — PID-reuse guard).
 fn live_gateway_pid(home: &std::path::Path) -> Option<u32> {
     let record = hermes_daemon::pid_lock::read_pid_record(
         &home.join(hermes_daemon::pid_lock::PID_FILENAME),
@@ -10003,7 +10174,10 @@ fn spawn_detached(
 fn wait_pid_exit(pid: u32, timeout: std::time::Duration) -> bool {
     let started = std::time::Instant::now();
     loop {
-        if !hermes_update::lock::pid_is_live(pid) {
+        // Zombie-aware liveness (daemon pid_lock): a finished
+        // child whose parent has not reaped it yet still answers
+        // kill(pid, 0) but is dead and must count as exited.
+        if !hermes_daemon::pid_lock::pid_is_live(pid) {
             return true;
         }
         if started.elapsed() >= timeout {
@@ -10349,6 +10523,34 @@ async fn run_acp(args: &AcpArgs) -> ExitCode {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn doctor_paths_guard_refuses_symlink_to_python_live_db() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let live_home = base.path().join(".hermes");
+        std::fs::create_dir_all(&live_home).expect("live home");
+        let live_db = live_home.join("state.db");
+        std::fs::write(&live_db, b"live").expect("live db");
+        let profile_home = base.path().join("evil");
+        std::fs::create_dir_all(&profile_home).expect("profile home");
+        std::os::unix::fs::symlink(&live_db, profile_home.join("state.db")).expect("symlink db");
+        let paths = EffectivePaths {
+            root: base.path().to_path_buf(),
+            profile_home: profile_home.clone(),
+            config: profile_home.join("config.yaml"),
+            state_db: profile_home.join("state.db"),
+            python_root: None,
+        };
+        let err = guard_doctor_paths(&paths).expect_err("symlinked live DB must refuse");
+        assert!(err.contains("Python live"), "names ownership: {err}");
+        assert!(err.contains("nothing was changed"), "{err}");
+        let owned = EffectivePaths {
+            state_db: profile_home.join("own.db"),
+            ..paths
+        };
+        guard_doctor_paths(&owned).expect("owned db path passes");
+    }
+
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
     }
@@ -10414,30 +10616,31 @@ mod tests {
     }
 
     #[test]
-    fn profile_dotenv_loads_missing_keys_and_preserves_existing() {
+    fn profile_secrets_snapshot_resolves_file_layer_without_mutating_env() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join(".env"),
-            "HERMES_CLI_TEST_DOTENV_MARKER=from-dotenv\nHERMES_CLI_TEST_DOTENV_EXISTING=from-file\n",
+            "HERMES_CLI_TEST_DOTENV_MARKER=from-dotenv\n",
         )
         .expect("seed .env");
         unsafe {
             std::env::remove_var("HERMES_CLI_TEST_DOTENV_MARKER");
-            std::env::set_var("HERMES_CLI_TEST_DOTENV_EXISTING", "from-shell");
         }
-        load_profile_dotenv(dir.path());
-        assert_eq!(
-            std::env::var("HERMES_CLI_TEST_DOTENV_MARKER").as_deref(),
-            Ok("from-dotenv")
+        let secrets = ProfileSecrets::load(
+            &hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+            dir.path(),
+            None,
         );
         assert_eq!(
-            std::env::var("HERMES_CLI_TEST_DOTENV_EXISTING").as_deref(),
-            Ok("from-shell")
+            secrets.get("HERMES_CLI_TEST_DOTENV_MARKER"),
+            Some("from-dotenv")
         );
-        unsafe {
-            std::env::remove_var("HERMES_CLI_TEST_DOTENV_MARKER");
-            std::env::remove_var("HERMES_CLI_TEST_DOTENV_EXISTING");
-        }
+        // Resolution never mutates process env: the marker stays
+        // absent from the real environment after the load. (The
+        // shell-wins-over-file precedence for real transport keys
+        // is pinned in the hermes-agent snapshot tests, which use
+        // an explicit env snapshot instead of ambient env.)
+        assert!(std::env::var("HERMES_CLI_TEST_DOTENV_MARKER").is_err());
     }
 
     #[test]
@@ -10650,6 +10853,101 @@ mod tests {
         assert_eq!(prescan_unknown_command(&words(&["doctor"])), None);
         assert_eq!(prescan_unknown_command(&words(&["--", "bogus"])), None);
         assert_eq!(prescan_unknown_command(&words(&["--bogus-flag"])), None);
+        // Quoted prompts: one argv token holding a whole quoted
+        // sentence is prompt intent, never a bare command word —
+        // both the shell-split form (one token, spaces inside)
+        // and the literal-quotes form (one token, quotes inside).
+        assert_eq!(
+            prescan_unknown_command(&words(&["hello wide world"])),
+            None,
+            "single argv token with spaces is a multiword prompt"
+        );
+        assert_eq!(
+            prescan_unknown_command(&words(&["\"hello wide world\""])),
+            None,
+            "literal-quoted phrase is one quoted prompt word"
+        );
+        assert_eq!(
+            prescan_unknown_command(&words(&["'hello wide world'"])),
+            None
+        );
+        assert_eq!(
+            prescan_unknown_command(&words(&["say \"hi there\" now"])),
+            None
+        );
+        // A quoted upstream command name is still prompt text,
+        // while the same bare words keep refusing above.
+        assert_eq!(prescan_unknown_command(&words(&["\"skills\""])), None);
+    }
+
+    #[test]
+    fn wrap_toolset_filter_resolves_all_and_composites() {
+        // The probe registry carries exactly the five legacy
+        // tools: read_file, write_file, patch, search_files,
+        // terminal. Selection must resolve like the legacy
+        // resolver — `all` selects everything, composites expand
+        // their includes — never direct name equality.
+        let names = |selected: &[&str]| -> Vec<String> {
+            let registry: Arc<dyn hermes_contracts::ToolRegistry> =
+                Arc::new(legacy_probe_registry().expect("probe registry"));
+            let selected: Vec<String> = selected.iter().map(|s| (*s).to_owned()).collect();
+            wrap_toolset_filter(registry, &selected)
+                .list()
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        };
+        assert_eq!(
+            names(&["all"]),
+            vec![
+                "patch",
+                "read_file",
+                "search_files",
+                "terminal",
+                "write_file"
+            ],
+            "all selects the full registered set"
+        );
+        assert_eq!(names(&["*"]), names(&["all"]), "* is the all alias");
+        let debugging = names(&["debugging"]);
+        for tool in [
+            "read_file",
+            "write_file",
+            "patch",
+            "search_files",
+            "terminal",
+        ] {
+            assert!(
+                debugging.iter().any(|n| n == tool),
+                "debugging composite includes file tool {tool}: {debugging:?}"
+            );
+        }
+        assert_eq!(
+            names(&["file"]),
+            vec!["patch", "read_file", "search_files", "write_file"],
+            "plain toolset keeps only its direct tools"
+        );
+        assert_eq!(
+            names(&["terminal"]),
+            vec!["terminal"],
+            "terminal toolset excludes file tools"
+        );
+        assert!(
+            names(&["file", "terminal"]).len() == 5,
+            "union of plain toolsets"
+        );
+    }
+
+    #[test]
+    fn lexical_word_count_honors_quotes() {
+        assert_eq!(lexical_word_count("hello"), 1);
+        assert_eq!(lexical_word_count("hello wide world"), 3);
+        assert_eq!(lexical_word_count("\"hello wide world\""), 1);
+        assert_eq!(lexical_word_count("say \"hi there\" now"), 3);
+        assert_eq!(lexical_word_count("it's fine"), 2);
+        assert_eq!(lexical_word_count(""), 0);
+        assert_eq!(lexical_word_count("  spaced  out  "), 2);
+        assert_eq!(lexical_word_count("a\\ b"), 1);
     }
 
     #[test]
@@ -10728,6 +11026,13 @@ mod tests {
     fn service_cmdline_predicates_require_hermes_agent_token() {
         assert!(cmdline_is_gateway("/home/u/hermes-agent gateway"));
         assert!(cmdline_is_gateway("hermes-agent gateway --flag"));
+        // dashboard/serve launches run the same daemon and must
+        // be recognised by status/stop identity checks.
+        assert!(cmdline_is_gateway("hermes-agent dashboard"));
+        assert!(cmdline_is_gateway("hermes-agent dashboard --port 0"));
+        assert!(cmdline_is_gateway("hermes-agent serve"));
+        assert!(!cmdline_is_gateway("hermes-agent chat"));
+        assert!(!cmdline_is_gateway("hermes-agent gatewayz"));
         assert!(!cmdline_is_gateway("hermes-agent tui-gateway"));
         assert!(!cmdline_is_gateway("/usr/bin/gateway"));
         assert!(cmdline_is_tui_gateway("hermes-agent tui-gateway"));
@@ -10877,7 +11182,7 @@ mod tests {
             "auxiliary:\n  approval:\n    provider: bogus\n    api_key: test-key\n",
         )
         .expect("write config");
-        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model", &secrets_for(dir.path()));
         assert!(judge.is_none());
         assert!(label.is_none());
         // Supported provider with a configured key: judge + label.
@@ -10886,7 +11191,7 @@ mod tests {
             "auxiliary:\n  approval:\n    provider: auto\n    model: judge-1\n    api_key: test-key\n",
         )
         .expect("write config");
-        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model", &secrets_for(dir.path()));
         assert!(judge.is_some());
         assert_eq!(label.as_deref(), Some("judge-1 via openai"));
         // No aux model: falls back to the chat model.
@@ -10895,14 +11200,14 @@ mod tests {
             "auxiliary:\n  approval:\n    api_key: test-key\n",
         )
         .expect("write config");
-        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model", &secrets_for(dir.path()));
         assert!(judge.is_some());
         assert_eq!(label.as_deref(), Some("chat-model via openai"));
     }
 
     #[test]
     fn judge_wire_routing_table() {
-        use JudgeWire::{Anthropic, Codex, OpenAi};
+        use hermes_agent::turn_factory::JudgeWire::{Anthropic, Codex, OpenAi};
         assert_eq!(judge_wire_for("openai", "gpt-4o"), Some(OpenAi));
         assert_eq!(judge_wire_for(" OPENAI ", "gpt-4o"), Some(OpenAi));
         assert_eq!(judge_wire_for("anthropic", "gpt-4o"), Some(Anthropic));
@@ -10925,7 +11230,7 @@ mod tests {
 
     #[test]
     fn chat_wire_routing_table() {
-        use JudgeWire::{Anthropic, Codex, OpenAi};
+        use hermes_agent::turn_factory::JudgeWire::{Anthropic, Codex, OpenAi};
         // Explicit config provider beats the model prefix.
         assert_eq!(chat_wire_for(Some("anthropic"), "gpt-4o"), Ok(Anthropic));
         assert_eq!(
@@ -11051,6 +11356,13 @@ mod tests {
         }
     }
 
+    /// Fresh snapshot from the current process env (the test
+    /// equivalent of the CLI's capture-once-at-boot): call after
+    /// each `ScopedEnv` mutation, mirroring startup ordering.
+    fn secrets_for(home: &Path) -> ProfileSecrets {
+        ProfileSecrets::load_from_process_env(home, None)
+    }
+
     const TRANSPORT_ENV_KEYS: [&str; 6] = [
         "OPENAI_API_KEY",
         "HERMES_LLM_API_KEY",
@@ -11071,26 +11383,26 @@ mod tests {
             "model:\n  provider: bogus\n  default: gpt-4o\n",
         )
         .expect("write config");
-        let err = make_transport("gpt-4o", home)
+        let err = make_transport("gpt-4o", home, &secrets_for(home))
             .err()
             .expect("bogus provider errs");
         assert!(err.contains("bogus"), "{err}");
         // Anthropic via prefix: missing key names env vars only.
         std::fs::remove_file(home.join("config.yaml")).ok();
-        let err = make_transport("anthropic/claude-opus-4-6", home)
+        let err = make_transport("anthropic/claude-opus-4-6", home, &secrets_for(home))
             .err()
             .expect("missing anthropic key errs");
         assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
         assert!(err.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{err}");
         env.set("ANTHROPIC_API_KEY", "test-anthropic-key");
-        assert!(make_transport("anthropic/claude-opus-4-6", home).is_ok());
-        assert!(make_transport("claude-sonnet-4-5", home).is_ok());
+        assert!(make_transport("anthropic/claude-opus-4-6", home, &secrets_for(home)).is_ok());
+        assert!(make_transport("claude-sonnet-4-5", home, &secrets_for(home)).is_ok());
         env.clear_one("ANTHROPIC_API_KEY");
         // OpenAI default model: unchanged missing-key message, and
         // constructs once the classic key vars exist (the
         // byte-identical-request pin lives in hermes-llm's body
         // tests plus the routing table above).
-        let err = make_transport("gpt-4o-mini", home)
+        let err = make_transport("gpt-4o-mini", home, &secrets_for(home))
             .err()
             .expect("missing openai key errs");
         assert!(
@@ -11098,7 +11410,7 @@ mod tests {
             "{err}"
         );
         env.set("HERMES_LLM_API_KEY", "test-openai-key");
-        assert!(make_transport("gpt-4o-mini", home).is_ok());
+        assert!(make_transport("gpt-4o-mini", home, &secrets_for(home)).is_ok());
         // Explicit openai provider keeps the OpenAI wire even for
         // an anthropic-looking model id.
         std::fs::write(
@@ -11106,12 +11418,12 @@ mod tests {
             "model:\n  provider: openai\n  default: anthropic/claude-x\n",
         )
         .expect("write config");
-        assert!(make_transport("anthropic/claude-x", home).is_ok());
+        assert!(make_transport("anthropic/claude-x", home, &secrets_for(home)).is_ok());
         std::fs::remove_file(home.join("config.yaml")).ok();
         env.clear_one("HERMES_LLM_API_KEY");
         // Codex via auth.json (no env key involved); missing file
         // names the file only.
-        let err = make_transport("openai-codex/gpt-5-codex", home)
+        let err = make_transport("openai-codex/gpt-5-codex", home, &secrets_for(home))
             .err()
             .expect("missing codex token errs");
         assert!(err.contains("auth.json"), "{err}");
@@ -11120,8 +11432,8 @@ mod tests {
             "{\"providers\": {\"openai-codex\": {\"tokens\": {\"access_token\": \"test-codex-token\"}}}}",
         )
         .expect("write auth.json");
-        assert!(make_transport("openai-codex/gpt-5-codex", home).is_ok());
-        assert!(make_transport("gpt-5-codex", home).is_err()); // no prefix: OpenAI wire, no key
+        assert!(make_transport("openai-codex/gpt-5-codex", home, &secrets_for(home)).is_ok());
+        assert!(make_transport("gpt-5-codex", home, &secrets_for(home)).is_err()); // no prefix: OpenAI wire, no key
         drop(env);
     }
 
@@ -11372,7 +11684,7 @@ mod tests {
             "auxiliary:\n  approval:\n    provider: anthropic\n    model: claude-sonnet-4-5\n    api_key: test-key\n",
         )
         .expect("write config");
-        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model", &secrets_for(dir.path()));
         assert!(judge.is_some());
         assert_eq!(label.as_deref(), Some("claude-sonnet-4-5 via anthropic"));
         // auto + claude aux model infers anthropic.
@@ -11381,7 +11693,7 @@ mod tests {
             "auxiliary:\n  approval:\n    provider: auto\n    model: claude-sonnet-4-5\n    api_key: test-key\n",
         )
         .expect("write config");
-        let (judge, label) = make_smart_judge(dir.path(), "gpt-4o");
+        let (judge, label) = make_smart_judge(dir.path(), "gpt-4o", &secrets_for(dir.path()));
         assert!(judge.is_some());
         assert_eq!(label.as_deref(), Some("claude-sonnet-4-5 via anthropic"));
         // auto + claude chat model (no aux model) infers anthropic.
@@ -11390,7 +11702,11 @@ mod tests {
             "auxiliary:\n  approval:\n    api_key: test-key\n",
         )
         .expect("write config");
-        let (judge, label) = make_smart_judge(dir.path(), "anthropic/claude-opus-4-6");
+        let (judge, label) = make_smart_judge(
+            dir.path(),
+            "anthropic/claude-opus-4-6",
+            &secrets_for(dir.path()),
+        );
         assert!(judge.is_some());
         assert_eq!(
             label.as_deref(),
@@ -11402,7 +11718,7 @@ mod tests {
             "auxiliary:\n  approval:\n    provider: openai-codex\n    model: gpt-5-codex\n    api_key: test-key\n",
         )
         .expect("write config");
-        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model", &secrets_for(dir.path()));
         assert!(judge.is_some());
         assert_eq!(label.as_deref(), Some("gpt-5-codex via openai-codex"));
         // Codex via the profile auth.json OAuth token (no aux key).
@@ -11412,7 +11728,7 @@ mod tests {
             "auxiliary:\n  approval:\n    provider: codex\n    model: gpt-5-codex\n",
         )
         .expect("write config");
-        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model", &secrets_for(dir.path()));
         assert!(judge.is_none(), "no auth.json token: no codex judge");
         assert!(label.is_none());
         std::fs::write(
@@ -11420,7 +11736,7 @@ mod tests {
             "{\"providers\": {\"openai-codex\": {\"tokens\": {\"access_token\": \"oauth-test-token\"}}}}",
         )
         .expect("write auth.json");
-        let (judge, label) = make_smart_judge(dir.path(), "chat-model");
+        let (judge, label) = make_smart_judge(dir.path(), "chat-model", &secrets_for(dir.path()));
         assert!(judge.is_some());
         assert_eq!(label.as_deref(), Some("gpt-5-codex via openai-codex"));
         // Goal judge shares the routing: anthropic provider builds.
@@ -11429,7 +11745,8 @@ mod tests {
             "auxiliary:\n  goal_judge:\n    provider: anthropic\n    model: claude-sonnet-4-5\n    api_key: test-key\n    max_tokens: 2048\n",
         )
         .expect("write config");
-        let goal = make_goal_judge(dir.path(), "chat-model").expect("goal judge builds");
+        let goal = make_goal_judge(dir.path(), "chat-model", &secrets_for(dir.path()))
+            .expect("goal judge builds");
         assert_eq!(goal.max_tokens, 2048);
         // Unknown goal provider stays honestly unavailable.
         std::fs::write(
@@ -11437,7 +11754,7 @@ mod tests {
             "auxiliary:\n  goal_judge:\n    provider: bogus\n    api_key: test-key\n",
         )
         .expect("write config");
-        assert!(make_goal_judge(dir.path(), "chat-model").is_none());
+        assert!(make_goal_judge(dir.path(), "chat-model", &secrets_for(dir.path())).is_none());
     }
 
     #[test]
@@ -11454,6 +11771,7 @@ mod tests {
             profile_name: "default".to_owned(),
             profile_home: profile_home.to_path_buf(),
             model: "gpt-4o-mini".to_owned(),
+            secrets: Arc::new(ProfileSecrets::load_from_process_env(profile_home, None)),
             session_id: DEMO_SESSION_ID.to_owned(),
             store: Arc::new(store),
             context_length: None,
@@ -11553,6 +11871,7 @@ mod tests {
 
     #[test]
     fn config_max_turns_and_base_url_read_profile_config() {
+        use hermes_agent::turn_factory::config_base_url_at;
         let dir = tempfile::tempdir().expect("tempdir");
         // Missing config: both stay unset (unbounded / built-in URL).
         assert_eq!(config_max_turns_at(dir.path()), None);
@@ -11894,7 +12213,7 @@ mod tests {
         assert_eq!(aux.reasoning_effort, "HIGH");
         assert_eq!(config_aux_timeout_at(dir.path(), "goal_judge"), Some(12.5));
         // Non-OpenAI provider: honestly unavailable, never faked.
-        assert!(make_goal_judge(dir.path(), "gpt-4o").is_none());
+        assert!(make_goal_judge(dir.path(), "gpt-4o", &secrets_for(dir.path())).is_none());
         // Garbage values fall back to defaults (enabled, unset
         // threshold, default judge timeout).
         std::fs::write(
@@ -13506,6 +13825,31 @@ mod tests {
         assert!(line.contains("unknown skill 'ghost'"), "{line}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn preloaded_skill_bodies_refuse_symlink_escape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("evil")).expect("mkdir");
+        std::fs::write(outside.join("evil/SKILL.md"), "outside secret body").expect("write");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::os::unix::fs::symlink(outside.join("evil"), root.join("evil")).expect("link");
+        let roots = vec![root];
+        let (code, line) =
+            load_preloaded_skill_bodies(&roots, &["evil".to_owned()]).expect_err("escape refused");
+        assert_eq!(code, 1);
+        assert!(line.contains("refusing to preload skill 'evil'"), "{line}");
+        assert!(!line.contains("outside secret body"), "{line}");
+        let (code, line) = load_preloaded_skill_bodies(&roots, &["../evil".to_owned()])
+            .expect_err("traversal refused");
+        assert_eq!(code, 1);
+        assert!(
+            line.contains("refusing to preload skill '../evil'"),
+            "{line}"
+        );
+    }
+
     #[test]
     fn dashboard_bind_env_loopback_only_and_port_forms() {
         assert_eq!(
@@ -13694,8 +14038,11 @@ mod tests {
     #[test]
     fn pause_all_restored_cron_jobs_pauses_only_enabled_jobs() {
         let home = tempfile::tempdir().expect("home");
-        assert_eq!(pause_all_restored_cron_jobs(home.path()), 0);
-        let store = hermes_cron::CronStore::open(&home.path().join("cron.db")).expect("store");
+        let db = home.path().join("cron.db");
+        // No store file yet: a legitimate zero, not an error.
+        assert_eq!(pause_enabled_cron_jobs(&db).expect("missing db"), 0);
+        assert_eq!(count_enabled_cron_jobs(&db).expect("missing db"), 0);
+        let store = hermes_cron::CronStore::open(&db).expect("store");
         let mut job = hermes_cron::NewJob::prompt(
             hermes_cron::Schedule::interval(30).expect("schedule"),
             "ship it",
@@ -13705,14 +14052,60 @@ mod tests {
             .create_job(&job, &jiff::ZonedDateTime::now())
             .expect("create");
         drop(store);
-        assert_eq!(pause_all_restored_cron_jobs(home.path()), 1);
+        assert_eq!(pause_enabled_cron_jobs(&db).expect("pause"), 1);
         {
-            let store = hermes_cron::CronStore::open(&home.path().join("cron.db")).expect("reopen");
+            let store = hermes_cron::CronStore::open(&db).expect("reopen");
             let job = store.get_job(&created.id).expect("get").expect("job");
             assert!(!job.enabled);
             // `store` must drop before the next open: CronStore
             // holds an exclusive writer flock for its lifetime.
         }
-        assert_eq!(pause_all_restored_cron_jobs(home.path()), 0);
+        assert_eq!(pause_enabled_cron_jobs(&db).expect("pause again"), 0);
+        assert_eq!(count_enabled_cron_jobs(&db).expect("count"), 0);
+    }
+
+    #[test]
+    fn pause_and_count_propagate_corrupt_store_errors() {
+        // A present-but-unopenable store must error honestly —
+        // never read as "no enabled jobs to pause".
+        let home = tempfile::tempdir().expect("home");
+        let db = home.path().join("cron.db");
+        std::fs::write(&db, b"not a sqlite database").expect("seed garbage");
+        let pause_err = pause_enabled_cron_jobs(&db).expect_err("corrupt must error");
+        assert!(pause_err.contains("cannot open"), "{pause_err}");
+        assert!(pause_err.contains("cron.db"), "{pause_err}");
+        let count_err = count_enabled_cron_jobs(&db).expect_err("corrupt must error");
+        assert!(count_err.contains("cannot open"), "{count_err}");
+    }
+
+    #[test]
+    fn staged_pause_survives_byte_copy_publish() {
+        // The publish path copies file bytes (WAL sidecars are
+        // excluded), so a staged pause only counts if the WAL
+        // checkpoint folded it into the main cron.db file.
+        let staging = tempfile::tempdir().expect("staging");
+        let staged_db = staging.path().join("cron.db");
+        {
+            let store = hermes_cron::CronStore::open(&staged_db).expect("staged store");
+            let mut job = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(30).expect("schedule"),
+                "restored enabled job",
+            );
+            job.enabled = true;
+            store
+                .create_job(&job, &jiff::ZonedDateTime::now())
+                .expect("create staged job");
+        }
+        assert_eq!(
+            pause_enabled_cron_jobs(&staged_db).expect("staged pause"),
+            1
+        );
+        let home = tempfile::tempdir().expect("home");
+        publish_staged_import(home.path(), staging.path(), false).expect("publish");
+        assert_eq!(
+            count_enabled_cron_jobs(&home.path().join("cron.db")).expect("live count"),
+            0,
+            "restored job must arrive paused, never enabled"
+        );
     }
 }

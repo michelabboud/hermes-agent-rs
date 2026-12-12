@@ -29,22 +29,26 @@
 //! injected [`CronTurnPort`] in session `cron-{job}-{attempt}`
 //! (production wiring gates tools deny-prompt style), heartbeats
 //! the claim every [`CRON_HEARTBEAT_INTERVAL_SECS`] seconds from a
-//! reopened scope, then settles: local output is saved under
-//! `<home>/cron/output/<job>/<scheduled_ts>.md` and finished
-//! `delivered` with the file path as receipt; `[SILENT]` finishes
+//! reopened scope (ownership loss cancels the turn), then settles:
+//! local output goes to a temp file in the verified output dir,
+//! the claim finishes `delivered` FIRST, and only then is the temp
+//! renamed to `<home>/cron/output/<job>/<ts>-<attempt>.md` with the
+//! path as receipt; `[SILENT]` finishes
 //! delivered with no file; a first-line `[CRON_FAILURE]` finishes
 //! failed with its evidence; turn errors finish failed with the
 //! error text; non-local platforms finish failed naming the
 //! platform (never fake-delivered, and the turn never runs).
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hermes_contracts::{DeliveryPort, OutboundMessage};
 use jiff::ZonedDateTime as Zoned;
+use tokio_util::sync::CancellationToken;
 
-use crate::store::{ClaimedJob, CronStore, Job};
+use crate::store::{ClaimedJob, CronStore, Job, validate_job_id};
 use crate::{CronError, CronResult};
 
 /// Default fire-claim lease (Python `FIRE_CLAIM_TTL_SECONDS`).
@@ -132,12 +136,17 @@ impl Scheduler {
     /// delivery is booked, never propagated — one bad target must not
     /// abort the jobs behind it (Python per-job containment).
     pub async fn tick_once(&self, now: &Zoned) -> CronResult<Vec<DueJob>> {
+        let started = Instant::now();
         let mut fired = Vec::new();
         for job_id in self.store.due_job_ids(now)? {
+            // Fresh clock per job: serial deliveries must not start
+            // later claims already part-expired by one shared tick
+            // timestamp.
+            let claim_now = fresh_now(now, started);
             let Some(claim) = self.store.claim_due(
                 &job_id,
                 &self.owner,
-                now,
+                &claim_now,
                 self.claim_ttl_seconds,
                 self.catch_up_missed,
             )?
@@ -157,7 +166,7 @@ impl Scheduler {
                     true,
                     None,
                     None,
-                    now,
+                    &fresh_now(now, started),
                 )?;
                 due.outcome = TickOutcome::Delivered;
                 fired.push(due);
@@ -181,7 +190,7 @@ impl Scheduler {
                         true,
                         Some(&receipt.delivery_id),
                         None,
-                        now,
+                        &fresh_now(now, started),
                     )?;
                     due.outcome = TickOutcome::Delivered;
                 }
@@ -193,7 +202,7 @@ impl Scheduler {
                         false,
                         None,
                         Some(&error.to_string()),
-                        now,
+                        &fresh_now(now, started),
                     )?;
                     due.outcome = TickOutcome::DeliveryFailed;
                 }
@@ -331,6 +340,9 @@ pub enum ManualRunRefusal {
     Blocked(String),
     /// Paused / already running / not runnable: no attempt booked.
     NotRunnable(String),
+    /// Profile preflight failed (e.g. missing API key) before any
+    /// claim: nothing ran, no attempt booked.
+    Preflight(String),
     /// Store failure mid-run (corrupt db, lost claim on settle).
     Store(String),
 }
@@ -356,6 +368,31 @@ pub struct SettledTurn {
     pub delivery_file: Option<PathBuf>,
     pub error: Option<String>,
     pub text: Option<String>,
+}
+
+/// Fresh per-job clock for one tick: the tick instant advanced by
+/// the wall time elapsed since the tick started, so a later serial
+/// job's claim lease is stamped from when that job actually starts
+/// instead of the shared tick timestamp (which could already be
+/// part-expired for jobs queued behind long turns).
+fn fresh_now(tick_now: &Zoned, started: Instant) -> Zoned {
+    let elapsed = started.elapsed();
+    let secs = i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX);
+    let nanos = i32::try_from(elapsed.subsec_nanos()).unwrap_or(i32::MAX);
+    tick_now
+        .checked_add(jiff::SignedDuration::new(secs, nanos))
+        .unwrap_or_else(|_| tick_now.clone())
+}
+
+/// Whether the claimed row differs from the scanned snapshot in
+/// anything the assembled prompt or the delivery depends on
+/// (prompt body, platform, target, skills). The store has no
+/// revision column, so these fields are the revision proxy.
+fn job_changed(scanned: &Job, claimed: &Job) -> bool {
+    scanned.payload != claimed.payload
+        || scanned.platform != claimed.platform
+        || scanned.target != claimed.target
+        || scanned.skills != claimed.skills
 }
 
 /// Agent-running cron runner over short-lived store scopes.
@@ -419,52 +456,169 @@ impl AgentCronRunner {
         CronStore::open(&home.join("cron.db"))
     }
 
-    /// Local output path for one fired slot.
-    fn output_path(home: &Path, job_id: &str, scheduled_ts: i64) -> PathBuf {
-        home.join("cron")
-            .join("output")
-            .join(job_id)
-            .join(format!("{scheduled_ts}.md"))
+    /// Verified canonical output dir for one job: the job id must
+    /// be a single safe path component (store-boundary charset),
+    /// and the job dir — created when absent — must canonicalize
+    /// to a direct child of the canonical output root, so a
+    /// symlinked job dir escaping the root is refused instead of
+    /// followed.
+    fn verified_output_dir(home: &Path, job_id: &str) -> Result<PathBuf, String> {
+        validate_job_id(job_id)
+            .map_err(|e| format!("refusing output for invalid job id {job_id:?}: {e}"))?;
+        let output_root = home.join("cron").join("output");
+        std::fs::create_dir_all(&output_root)
+            .map_err(|e| format!("cannot create output dir {}: {e}", output_root.display()))?;
+        let canonical_root = output_root
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve output dir {}: {e}", output_root.display()))?;
+        let job_dir = output_root.join(job_id);
+        if job_dir.symlink_metadata().is_ok() {
+            let canonical = job_dir
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve output dir {}: {e}", job_dir.display()))?;
+            if canonical.parent() != Some(canonical_root.as_path()) {
+                return Err(format!(
+                    "refusing output dir {}: it resolves to {}, outside the verified output root {}",
+                    job_dir.display(),
+                    canonical.display(),
+                    canonical_root.display()
+                ));
+            }
+            if !canonical.is_dir() {
+                return Err(format!(
+                    "refusing output dir {}: {} is not a directory",
+                    job_dir.display(),
+                    canonical.display()
+                ));
+            }
+            Ok(canonical)
+        } else {
+            std::fs::create_dir(&job_dir)
+                .map_err(|e| format!("cannot create output dir {}: {e}", job_dir.display()))?;
+            let canonical = job_dir
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve output dir {}: {e}", job_dir.display()))?;
+            if canonical.parent() != Some(canonical_root.as_path()) {
+                return Err(format!(
+                    "refusing output dir {}: it resolves outside the verified output root",
+                    job_dir.display()
+                ));
+            }
+            Ok(canonical)
+        }
     }
 
-    /// Save local turn output; the receipt is the file path.
-    fn save_local_output(
+    /// Write turn output to an attempt-specific temp file inside
+    /// the verified output dir. Returns `(temp, final_canonical,
+    /// final_lexical)`: the caller finishes the claim FIRST (with
+    /// the lexical final path as receipt) and renames temp into
+    /// place only on success — a lost claim therefore publishes
+    /// nothing. The final name carries the attempt id, so rival
+    /// attempts can never overwrite each other.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_output_temp(
         home: &Path,
         job_id: &str,
         scheduled_ts: i64,
+        attempt_id: &str,
         text: &str,
-    ) -> Result<PathBuf, String> {
-        let path = Self::output_path(home, job_id, scheduled_ts);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create output dir {}: {e}", parent.display()))?;
+    ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+        let dir = Self::verified_output_dir(home, job_id)?;
+        let temp = dir.join(format!(".{scheduled_ts}.{attempt_id}.tmp"));
+        let write_result = (|| -> Result<(), String> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|e| format!("cannot create output temp {}: {e}", temp.display()))?;
+            file.write_all(text.as_bytes())
+                .map_err(|e| format!("cannot write output temp {}: {e}", temp.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("cannot sync output temp {}: {e}", temp.display()))?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
         }
-        std::fs::write(&path, text)
-            .map_err(|e| format!("cannot write output file {}: {e}", path.display()))?;
-        Ok(path)
+        let final_name = format!("{scheduled_ts}-{attempt_id}.md");
+        let final_canonical = dir.join(&final_name);
+        let final_lexical = home
+            .join("cron")
+            .join("output")
+            .join(job_id)
+            .join(&final_name);
+        Ok((temp, final_canonical, final_lexical))
     }
 
-    /// Spawn the claim heartbeat: reopen the store per beat so no
-    /// writer lock is ever held across the turn.
-    fn spawn_heartbeat(
+    /// Claim heartbeat loop: reopen the store per beat so no writer
+    /// lock is ever held across the turn. A store-open failure is
+    /// transient (retried next beat); ownership loss (`Ok(false)`)
+    /// or a heartbeat store error cancels `cancel`, which drops
+    /// the turn future in [`Self::run_turn_guarded`].
+    async fn heartbeat_loop(
+        home: PathBuf,
+        job_id: String,
+        token: String,
+        ttl: i64,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) {
+        let db = home.join("cron.db");
+        loop {
+            tokio::time::sleep(interval).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let store = match CronStore::open(&db) {
+                Ok(store) => store,
+                Err(_) => continue, // transient store-open failure
+            };
+            match store.heartbeat_claim(&job_id, &token, &Zoned::now(), ttl) {
+                Ok(true) => {}
+                Ok(false) => {
+                    cancel.cancel();
+                    return;
+                }
+                Err(_) => {
+                    cancel.cancel();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Run one turn raced against claim-ownership loss: when the
+    /// heartbeat reports the claim gone, the token fires and the
+    /// turn future is dropped (cancelled) instead of running to
+    /// completion against a claim we no longer own. The heartbeat
+    /// task is aborted and awaited — never detached on drop.
+    async fn run_turn_guarded(
         &self,
         home: &Path,
         job_id: &str,
         token: &str,
-    ) -> tokio::task::JoinHandle<()> {
-        let db = home.join("cron.db");
-        let job = job_id.to_owned();
-        let token = token.to_owned();
-        let ttl = self.claim_ttl_seconds;
-        let interval = self.heartbeat_interval;
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(interval).await;
-                if let Ok(store) = CronStore::open(&db) {
-                    let _ = store.heartbeat_claim(&job, &token, &Zoned::now(), ttl);
-                }
+        session_id: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        let cancel = CancellationToken::new();
+        let heartbeat = tokio::spawn(Self::heartbeat_loop(
+            home.to_path_buf(),
+            job_id.to_owned(),
+            token.to_owned(),
+            self.claim_ttl_seconds,
+            self.heartbeat_interval,
+            cancel.clone(),
+        ));
+        let turn = tokio::select! {
+            result = self.port.run_turn(home, session_id, prompt) => result,
+            _ = cancel.cancelled() => {
+                Err("claim lost during turn; turn cancelled".to_owned())
             }
-        })
+        };
+        heartbeat.abort();
+        let _ = heartbeat.await;
+        turn
     }
 
     /// Interpret one finished turn and settle its claim in a fresh
@@ -532,16 +686,47 @@ impl AgentCronRunner {
                         text: Some(text),
                     });
                 }
-                match Self::save_local_output(home, &claim.job.id, claim.scheduled_ts, &text) {
-                    Ok(path) => {
-                        let receipt = path.display().to_string();
-                        finish(true, Some(&receipt), None)?;
-                        Ok(SettledTurn {
-                            outcome: TurnTickOutcome::Delivered,
-                            delivery_file: Some(path),
-                            error: None,
-                            text: Some(text),
-                        })
+                // Publish-after-claim: stage the temp file, finish
+                // the claim FIRST (the receipt names only the
+                // winning attempt's final path), and rename into
+                // place only when the finish succeeded. A lost
+                // claim deletes the temp and publishes nothing.
+                match Self::prepare_output_temp(
+                    home,
+                    &claim.job.id,
+                    claim.scheduled_ts,
+                    &claim.attempt_id,
+                    &text,
+                ) {
+                    Ok((temp, final_canonical, final_lexical)) => {
+                        let receipt = final_lexical.display().to_string();
+                        match finish(true, Some(&receipt), None) {
+                            Ok(()) => {
+                                if let Err(rename_error) = std::fs::rename(&temp, &final_canonical)
+                                {
+                                    let _ = std::fs::remove_file(&temp);
+                                    return Ok(SettledTurn {
+                                        outcome: TurnTickOutcome::Delivered,
+                                        delivery_file: Some(final_lexical.clone()),
+                                        error: Some(format!(
+                                            "attempt settled delivered with receipt {} but publishing the output file failed: {rename_error}",
+                                            final_lexical.display()
+                                        )),
+                                        text: Some(text),
+                                    });
+                                }
+                                Ok(SettledTurn {
+                                    outcome: TurnTickOutcome::Delivered,
+                                    delivery_file: Some(final_lexical),
+                                    error: None,
+                                    text: Some(text),
+                                })
+                            }
+                            Err(error) => {
+                                let _ = std::fs::remove_file(&temp);
+                                Err(error)
+                            }
+                        }
                     }
                     Err(error) => {
                         finish(false, None, Some(&error))?;
@@ -561,16 +746,24 @@ impl AgentCronRunner {
     ///
     /// Order per due job: assemble+scan (refusal claims nothing)
     /// -> CAS claim in a short-lived scope (dropped before the
-    /// turn) -> heartbeat while the turn runs -> settle in a fresh
-    /// scope. A preflight failure (missing API key) errors before
-    /// any job is touched so the caller can skip the profile tick
-    /// without burning attempts. Non-local jobs settle `failed`
-    /// naming the platform and never run a turn.
+    /// turn) -> re-read check: when the claimed row differs from
+    /// the scanned snapshot (edited during setup), the claim is
+    /// released untouched (slot restored) and the job is
+    /// re-assembled and re-claimed once from the fresh row; a
+    /// second mismatch books an honest `failed` attempt -> guarded
+    /// turn (ownership loss cancels it) -> settle in a fresh scope.
+    /// Every claim/settle stamps a fresh clock (`now` plus elapsed
+    /// tick time), never the shared tick timestamp. A preflight
+    /// failure (missing API key) errors before any job is touched
+    /// so the caller can skip the profile tick without burning
+    /// attempts. Non-local jobs settle `failed` naming the
+    /// platform and never run a turn.
     pub async fn tick_profile(&self, home: &Path, now: &Zoned) -> CronResult<Vec<TurnDueJob>> {
         self.port
             .preflight(home)
             .await
             .map_err(|e| CronError::InvalidState("cron turn preflight".into(), e))?;
+        let started = Instant::now();
         let due: Vec<Job> = {
             let store = Self::open_store(home)?;
             let mut jobs = Vec::new();
@@ -582,8 +775,9 @@ impl AgentCronRunner {
             jobs
         };
         let mut fired = Vec::new();
-        for job in due {
-            let assembled = match self.port.assemble(home, &job, None).await {
+        'jobs: for scanned in due {
+            let mut job = scanned;
+            let mut assembled = match self.port.assemble(home, &job, None).await {
                 Ok(prompt) => prompt,
                 Err(error) => {
                     fired.push(TurnDueJob {
@@ -595,83 +789,166 @@ impl AgentCronRunner {
                         delivery_file: None,
                         error: Some(error),
                     });
-                    continue;
+                    continue 'jobs;
                 }
             };
-            let claim = {
-                let store = Self::open_store(home)?;
-                store.claim_due(
-                    &job.id,
-                    &self.owner,
-                    now,
-                    self.claim_ttl_seconds,
-                    self.catch_up_missed,
-                )?
-            };
-            let Some(claim) = claim else {
-                continue; // lost the CAS to a racing ticker/holder
-            };
-            if !claim.fire {
+            for round in 0..2u8 {
+                let claim_now = fresh_now(now, started);
+                let claim = {
+                    let store = Self::open_store(home)?;
+                    store.claim_due(
+                        &job.id,
+                        &self.owner,
+                        &claim_now,
+                        self.claim_ttl_seconds,
+                        self.catch_up_missed,
+                    )?
+                };
+                let Some(claim) = claim else {
+                    continue 'jobs; // lost the CAS to a racing ticker/holder
+                };
+                if !claim.fire {
+                    fired.push(TurnDueJob {
+                        job: claim.job.clone(),
+                        attempt_id: Some(claim.attempt_id.clone()),
+                        scheduled_ts: claim.scheduled_ts,
+                        missed_count: claim.missed_count,
+                        outcome: TurnTickOutcome::SkippedMissed,
+                        delivery_file: None,
+                        error: None,
+                    });
+                    continue 'jobs;
+                }
+                if job_changed(&job, &claim.job) {
+                    if round == 0 {
+                        let released_attempt = claim.attempt_id.clone();
+                        {
+                            let store = Self::open_store(home)?;
+                            store.release_claim(
+                                &claim.job.id,
+                                &claim.token,
+                                &claim.attempt_id,
+                                "job changed during run setup; released for re-assemble",
+                                Some(claim.scheduled_ts),
+                                &fresh_now(now, started),
+                            )?;
+                        }
+                        match jobs_fresh(home, &claim.job.id) {
+                            Ok(fresh) => job = fresh,
+                            Err(error) => {
+                                fired.push(TurnDueJob {
+                                    job: claim.job.clone(),
+                                    attempt_id: Some(released_attempt),
+                                    scheduled_ts: claim.scheduled_ts,
+                                    missed_count: claim.missed_count,
+                                    outcome: TurnTickOutcome::DeliveryFailed,
+                                    delivery_file: None,
+                                    error: Some(format!("job vanished during run setup: {error}")),
+                                });
+                                continue 'jobs;
+                            }
+                        }
+                        assembled = match self.port.assemble(home, &job, None).await {
+                            Ok(prompt) => prompt,
+                            Err(error) => {
+                                fired.push(TurnDueJob {
+                                    scheduled_ts: job.next_due_ts.unwrap_or(claim.scheduled_ts),
+                                    job,
+                                    attempt_id: Some(released_attempt),
+                                    missed_count: claim.missed_count,
+                                    outcome: TurnTickOutcome::AssembleFailed,
+                                    delivery_file: None,
+                                    error: Some(error),
+                                });
+                                continue 'jobs;
+                            }
+                        };
+                        continue;
+                    }
+                    let error = "job changed during run setup".to_owned();
+                    {
+                        let store = Self::open_store(home)?;
+                        store.finish_claim(
+                            &claim.job.id,
+                            &claim.token,
+                            &claim.attempt_id,
+                            false,
+                            None,
+                            Some(&error),
+                            &fresh_now(now, started),
+                        )?;
+                    }
+                    fired.push(TurnDueJob {
+                        job: claim.job,
+                        attempt_id: Some(claim.attempt_id),
+                        scheduled_ts: claim.scheduled_ts,
+                        missed_count: claim.missed_count,
+                        outcome: TurnTickOutcome::TurnFailed,
+                        delivery_file: None,
+                        error: Some(error),
+                    });
+                    continue 'jobs;
+                }
+                if claim.job.platform != "local" {
+                    let error = format!(
+                        "delivery to {} is not wired in this build",
+                        claim.job.platform
+                    );
+                    let store = Self::open_store(home)?;
+                    store.finish_claim(
+                        &claim.job.id,
+                        &claim.token,
+                        &claim.attempt_id,
+                        false,
+                        None,
+                        Some(&error),
+                        &fresh_now(now, started),
+                    )?;
+                    fired.push(TurnDueJob {
+                        job: claim.job.clone(),
+                        attempt_id: Some(claim.attempt_id.clone()),
+                        scheduled_ts: claim.scheduled_ts,
+                        missed_count: claim.missed_count,
+                        outcome: TurnTickOutcome::DeliveryFailed,
+                        delivery_file: None,
+                        error: Some(error),
+                    });
+                    continue 'jobs;
+                }
+                let session_id = format!("cron-{}-{}", claim.job.id, claim.attempt_id);
+                let turn = self
+                    .run_turn_guarded(home, &claim.job.id, &claim.token, &session_id, &assembled)
+                    .await;
+                let settled =
+                    self.settle_turn(home, &claim, false, turn, &fresh_now(now, started))?;
+                let outcome = settled.outcome;
+                let delivery_file = settled.delivery_file;
+                let error = settled.error;
                 fired.push(TurnDueJob {
-                    job: claim.job.clone(),
-                    attempt_id: Some(claim.attempt_id.clone()),
+                    job: claim.job,
+                    attempt_id: Some(claim.attempt_id),
                     scheduled_ts: claim.scheduled_ts,
                     missed_count: claim.missed_count,
-                    outcome: TurnTickOutcome::SkippedMissed,
-                    delivery_file: None,
-                    error: None,
+                    outcome,
+                    delivery_file,
+                    error,
                 });
-                continue;
+                continue 'jobs;
             }
-            if job.platform != "local" {
-                let error = format!("delivery to {} is not wired in this build", job.platform);
-                let store = Self::open_store(home)?;
-                store.finish_claim(
-                    &job.id,
-                    &claim.token,
-                    &claim.attempt_id,
-                    false,
-                    None,
-                    Some(&error),
-                    now,
-                )?;
-                fired.push(TurnDueJob {
-                    job: claim.job.clone(),
-                    attempt_id: Some(claim.attempt_id.clone()),
-                    scheduled_ts: claim.scheduled_ts,
-                    missed_count: claim.missed_count,
-                    outcome: TurnTickOutcome::DeliveryFailed,
-                    delivery_file: None,
-                    error: Some(error),
-                });
-                continue;
-            }
-            let heartbeat = self.spawn_heartbeat(home, &job.id, &claim.token);
-            let session_id = format!("cron-{}-{}", job.id, claim.attempt_id);
-            let turn = self.port.run_turn(home, &session_id, &assembled).await;
-            heartbeat.abort();
-            let settled = self.settle_turn(home, &claim, false, turn, now)?;
-            let outcome = settled.outcome;
-            let delivery_file = settled.delivery_file;
-            let error = settled.error;
-            fired.push(TurnDueJob {
-                job: claim.job,
-                attempt_id: Some(claim.attempt_id),
-                scheduled_ts: claim.scheduled_ts,
-                missed_count: claim.missed_count,
-                outcome,
-                delivery_file,
-                error,
-            });
         }
         Ok(fired)
     }
 
     /// Execute one manual run end to end through the same port
-    /// (dashboard trigger): non-local and assemble refusals happen
-    /// before any claim; a lost claim reads back as paused /
+    /// (dashboard trigger): non-local, preflight, and assemble
+    /// refusals happen before any claim; a lost claim reads back
+    /// as paused /
     /// already-running; an executed run settles under the manual
-    /// fence (pending slot and repeat budget untouched).
+    /// fence (pending slot and repeat budget untouched). Like the
+    /// tick path, a claim whose row no longer matches the assembled
+    /// snapshot is released untouched and re-assembled once from
+    /// the fresh row; a second mismatch settles an honest `failed`
+    /// attempt (`job changed during run setup`).
     pub async fn run_manual(
         &self,
         home: &Path,
@@ -685,58 +962,153 @@ impl AgentCronRunner {
                 job.platform
             )));
         }
-        let assembled = self
+        // Preflight (missing API key etc.) before any claim, like
+        // the tick path: a configuration error must refuse without
+        // burning an attempt, never settle a failed attempt.
+        self.port
+            .preflight(home)
+            .await
+            .map_err(ManualRunRefusal::Preflight)?;
+        let started = Instant::now();
+        let mut current = job.clone();
+        let mut assembled = self
             .port
-            .assemble(home, job, extra_prompt)
+            .assemble(home, &current, extra_prompt)
             .await
             .map_err(ManualRunRefusal::Blocked)?;
-        let claim = {
-            let store =
-                Self::open_store(home).map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
-            store
-                .claim_manual(&job.id, &self.owner, now, self.claim_ttl_seconds)
-                .map_err(|e| ManualRunRefusal::Store(e.to_string()))?
-        };
-        let Some(claim) = claim else {
-            let fresh =
-                jobs_fresh(home, &job.id).map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
-            let now_s = now.timestamp().as_second();
-            let running = fresh.claim_token.is_some()
-                && fresh
-                    .claim_expires_ts
-                    .is_some_and(|expires| expires > now_s);
-            let reason = if running {
-                "job is already running"
-            } else if !fresh.enabled || fresh.state == crate::store::JobState::Paused {
-                "job is paused"
-            } else {
-                "job is not runnable"
+        for round in 0..2u8 {
+            let claim = {
+                let store =
+                    Self::open_store(home).map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
+                store
+                    .claim_manual(
+                        &current.id,
+                        &self.owner,
+                        &fresh_now(now, started),
+                        self.claim_ttl_seconds,
+                    )
+                    .map_err(|e| ManualRunRefusal::Store(e.to_string()))?
             };
-            return Err(ManualRunRefusal::NotRunnable(reason.to_owned()));
-        };
-        let heartbeat = self.spawn_heartbeat(home, &job.id, &claim.token);
-        let session_id = format!("cron-{}-{}", job.id, claim.attempt_id);
-        let turn = self.port.run_turn(home, &session_id, &assembled).await;
-        heartbeat.abort();
-        let settled = self
-            .settle_turn(home, &claim, true, turn, now)
-            .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
-        let outcome = settled.outcome;
-        let delivery_file = settled.delivery_file;
-        let error = settled.error;
-        let text = settled.text;
-        let success = matches!(
-            outcome,
-            TurnTickOutcome::Delivered | TurnTickOutcome::Silent
-        );
-        Ok(ManualRunOutcome {
-            job: jobs_fresh(home, &job.id).map_err(|e| ManualRunRefusal::Store(e.to_string()))?,
-            attempt_id: claim.attempt_id.clone(),
-            success,
-            output: text,
-            delivery_file,
-            error,
-        })
+            let Some(claim) = claim else {
+                let fresh = jobs_fresh(home, &current.id)
+                    .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
+                let now_s = fresh_now(now, started).timestamp().as_second();
+                let running = fresh.claim_token.is_some()
+                    && fresh
+                        .claim_expires_ts
+                        .is_some_and(|expires| expires > now_s);
+                let reason = if running {
+                    "job is already running"
+                } else if !fresh.enabled || fresh.state == crate::store::JobState::Paused {
+                    "job is paused"
+                } else {
+                    "job is not runnable"
+                };
+                return Err(ManualRunRefusal::NotRunnable(reason.to_owned()));
+            };
+            if job_changed(&current, &claim.job) {
+                if round == 0 {
+                    {
+                        let store = Self::open_store(home)
+                            .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
+                        store
+                            .release_claim(
+                                &claim.job.id,
+                                &claim.token,
+                                &claim.attempt_id,
+                                "job changed during run setup; released for re-assemble",
+                                None,
+                                &fresh_now(now, started),
+                            )
+                            .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
+                    }
+                    current = jobs_fresh(home, &claim.job.id)
+                        .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
+                    assembled = self
+                        .port
+                        .assemble(home, &current, extra_prompt)
+                        .await
+                        .map_err(ManualRunRefusal::Blocked)?;
+                    continue;
+                }
+                let error = "job changed during run setup".to_owned();
+                {
+                    let store = Self::open_store(home)
+                        .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
+                    store
+                        .finish_claim_manual(
+                            &claim.job.id,
+                            &claim.token,
+                            &claim.attempt_id,
+                            false,
+                            None,
+                            Some(&error),
+                            &fresh_now(now, started),
+                        )
+                        .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
+                }
+                return Ok(ManualRunOutcome {
+                    job: claim.job,
+                    attempt_id: claim.attempt_id,
+                    success: false,
+                    output: None,
+                    delivery_file: None,
+                    error: Some(error),
+                });
+            }
+            let session_id = format!("cron-{}-{}", claim.job.id, claim.attempt_id);
+            let turn = self
+                .run_turn_guarded(home, &claim.job.id, &claim.token, &session_id, &assembled)
+                .await;
+            let settled = self
+                .settle_turn(home, &claim, true, turn, &fresh_now(now, started))
+                .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
+            let outcome = settled.outcome;
+            let delivery_file = settled.delivery_file;
+            let error = settled.error;
+            let text = settled.text;
+            let success = matches!(
+                outcome,
+                TurnTickOutcome::Delivered | TurnTickOutcome::Silent
+            );
+            return Ok(ManualRunOutcome {
+                job: jobs_fresh(home, &claim.job.id)
+                    .map_err(|e| ManualRunRefusal::Store(e.to_string()))?,
+                attempt_id: claim.attempt_id.clone(),
+                success,
+                output: text,
+                delivery_file,
+                error,
+            });
+        }
+        Err(ManualRunRefusal::Store(
+            "manual run setup exhausted rescan rounds".into(),
+        ))
+    }
+
+    /// Startup recovery for one profile: settle expired claims
+    /// whose owner never finished (attempt `failed` naming the
+    /// expiry, claim cleared). Returns the recovered
+    /// `(job_id, attempt_id)` pairs for logging.
+    pub fn recover_expired_claims(
+        &self,
+        home: &Path,
+        now: &Zoned,
+    ) -> CronResult<Vec<(String, String)>> {
+        Self::open_store(home)?.recover_expired_claims(now)
+    }
+
+    /// Drain-settle this runner's own still-claimed attempts for
+    /// one profile (daemon shutdown): each settles `failed` with
+    /// `reason` where the claim token is still ours. Returns the
+    /// job ids settled.
+    pub fn settle_own_claims(
+        &self,
+        home: &Path,
+        reason: &str,
+        now: &Zoned,
+    ) -> CronResult<Vec<String>> {
+        Self::open_store(home)?.settle_own_claims(&self.owner, reason, now)
     }
 }
 

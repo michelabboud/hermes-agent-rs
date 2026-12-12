@@ -3,10 +3,12 @@
 //!
 //! Startup order (mirrors the Python daemon's ownership-first boot):
 //! 1. Resolve the profile home (`HERMES_HOME` via `hermes-home`).
-//! 2. Take the per-home PID lock — a second instance fails fast here,
+//! 2. Resolve binds from `PORT_GATEWAY` / `PORT_DASHBOARD` env vars
+//!    (unset falls back to `127.0.0.1:0` ephemeral loopback) and
+//!    refuse any non-loopback resolved address — before the PID
+//!    lock, so a refused config starts nothing at all.
+//! 3. Take the per-home PID lock — a second instance fails fast here,
 //!    before touching any port.
-//! 3. Resolve binds from `PORT_GATEWAY` / `PORT_DASHBOARD` env vars
-//!    (unset falls back to `127.0.0.1:0` ephemeral loopback).
 //! 4. Bind both listeners, serve gateway + dashboard routers, and
 //!    run the tick supervisor over the adapter registry.
 //! 5. On SIGINT/SIGTERM: flip the shutdown flag — listeners stop
@@ -133,10 +135,20 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
         }
     };
 
-    // Ownership first: refuse a second instance before binding.
-    let _pid_lock = PidLock::acquire(&home)?;
-
+    // Binds before ownership: a non-loopback env/config bind is
+    // refused here (loopback-only build; neither listener has
+    // remote authentication), before the PID lock is taken and
+    // before anything binds. `from_env` already rejects
+    // non-loopback values while parsing; `validate_loopback` is
+    // the startup-boundary check for every resolved address.
     let binds = BindConfig::from_env()?;
+    binds.validate_loopback()?;
+
+    // Ownership: refuse a second instance before binding. The
+    // PID record itself publishes only after both binds succeed
+    // (below), so `gateway.pid` is a post-bind readiness signal
+    // and never names a process that failed to start serving.
+    let _pid_lock = PidLock::acquire_locked(&home)?;
     // Loud at startup, not on first chat connect: without a valid
     // tui upstream the dashboard chat socket can only 503. The
     // lease default counts (same resolution as the chat socket).
@@ -151,6 +163,15 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     // cycle by the ticker's preflight (warned once per profile).
     let state = Arc::new(RuntimeState::new(std::process::id(), home.clone()));
     state.set_python_root(python_root.clone());
+    // Process env for transport resolution is captured exactly
+    // once, here at daemon startup, and the same snapshot is
+    // shared by the cron ticker, kanban driver, goals watcher,
+    // and the dashboard trigger path. Per-profile `.env` layering
+    // resolves against it in memory; process env is never
+    // mutated, so no profile can inherit another profile's keys
+    // or endpoint.
+    let env_snapshot = Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture());
+    state.set_env_snapshot(env_snapshot.clone());
     let (shutdown_tx, shutdown_rx) = crate::shutdown_pair();
 
     let gateway_listener =
@@ -168,6 +189,9 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
             listener: "dashboard".to_owned(),
             source,
         })?;
+    // Both listeners are bound: only now publish the PID record
+    // that `gateway start`/`status` poll for readiness.
+    _pid_lock.publish_record()?;
     eprintln!(
         "hermes-agent gateway: home={} gateway={} dashboard=http://{}/",
         home.display(),
@@ -240,8 +264,12 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
         None
     } else {
         let task = tokio::spawn(
-            crate::cron_ticker::CronTicker::production(home.clone(), python_root.clone())
-                .run(shutdown_tx.subscribe()),
+            crate::cron_ticker::CronTicker::production_with_env_snapshot(
+                home.clone(),
+                python_root.clone(),
+                env_snapshot.clone(),
+            )
+            .run(shutdown_tx.subscribe()),
         );
         state.set_scheduler_active(true);
         eprintln!(
@@ -260,8 +288,12 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
         None
     } else {
         let task = tokio::spawn(
-            crate::kanban_driver::KanbanDriver::production(home.clone(), python_root.clone())
-                .run(shutdown_tx.subscribe()),
+            crate::kanban_driver::KanbanDriver::production_with_env_snapshot(
+                home.clone(),
+                python_root.clone(),
+                env_snapshot.clone(),
+            )
+            .run(shutdown_tx.subscribe()),
         );
         eprintln!(
             "hermes-agent gateway: kanban dispatcher active: ticks every {}s per profile board (per-profile cap from kanban.max_in_progress_per_profile, default {})",
@@ -280,8 +312,12 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
         None
     } else {
         let task = tokio::spawn(
-            crate::goals_watcher::GoalsWatcher::production(home.clone(), python_root.clone())
-                .run(shutdown_tx.subscribe()),
+            crate::goals_watcher::GoalsWatcher::production_with_env_snapshot(
+                home.clone(),
+                python_root.clone(),
+                env_snapshot.clone(),
+            )
+            .run(shutdown_tx.subscribe()),
         );
         eprintln!(
             "hermes-agent gateway: goals watcher active: idle goals/loops continue every {}s per profile via real turns; note: no synthetic gateway-message surface in this daemon (continuations run unattended in-session, verdicts log here)",
@@ -299,9 +335,13 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     let _ = gateway_task.await;
     let _ = dashboard_task.await;
     if let Some(task) = kanban_task {
-        // Shutdown already flipped: an in-flight worker turn is
-        // abandoned at its next await point; its claim simply
-        // expires (lease) for a later tick — never fake-settled.
+        // Shutdown already flipped: aborting the driver task
+        // bounds the wait, but a dispatch cycle already running
+        // on the blocking pool keeps its worker turn on that
+        // thread until it returns (its heartbeat guard stops the
+        // lease thread however the turn exits); if the process
+        // exits first, the claim lease simply expires for a
+        // later tick — never fake-settled.
         task.abort();
         let _ = task.await;
     }
@@ -311,13 +351,21 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
         // its own thread (see goals_watcher::run docs).
         task.abort();
     }
-    if let Some(task) = ticker_task {
-        // Shutdown already flipped: the ticker exits after its
-        // current cycle; abort bounds the wait for a long turn.
-        // An aborted mid-turn claim simply expires (300 s lease)
-        // with its slot already advanced — never fake-settled.
-        task.abort();
-        let _ = task.await;
+    if let Some(mut task) = ticker_task {
+        // Shutdown already flipped: the ticker races its cycle
+        // against shutdown and drain-settles its own claimed
+        // attempts as failed ("daemon shutting down") before
+        // exiting. Give it a bounded grace to finish that drain;
+        // abort only bounds a pathological hang — any residue is
+        // settled by the next startup's expired-claim recovery,
+        // never fake-delivered.
+        if tokio::time::timeout(std::time::Duration::from_secs(10), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
         state.set_scheduler_active(false);
     }
 
