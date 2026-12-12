@@ -40,6 +40,7 @@ pub mod stt;
 pub mod transport;
 pub mod tts;
 pub mod video;
+pub mod video_gen;
 pub mod vision;
 pub mod web_search;
 

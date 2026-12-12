@@ -145,6 +145,16 @@ impl DelegateRunner {
         Ok(cancelled)
     }
 
+    /// Every persisted delegation record, newest first (the
+    /// store's `list_delegations`, exposed so control-plane
+    /// callers holding this runner can list/own-check rows
+    /// without opening a second store — `CronStore::open` takes
+    /// an exclusive writer flock, so a second concurrent open
+    /// would block).
+    pub fn list_records(&self) -> CronResult<Vec<DelegationRecord>> {
+        self.store.list_delegations()
+    }
+
     /// Current snapshot, or `NotFound`.
     pub fn result(&self, id: &str) -> CronResult<DelegateResult> {
         let record = self

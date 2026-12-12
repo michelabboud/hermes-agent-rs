@@ -1,0 +1,823 @@
+//! `video_generate` tool: text/image-to-video through the configured
+//! provider, ported from Python `tools/video_generation_tool.py` +
+//! `agent/video_gen_provider.py` response contracts.
+//!
+//! Implemented providers (this build): `fal` only (queue submit -> poll ->
+//! result URL, optional SeedVR upscale). DeepInfra/XAI/OpenRouter video,
+//! video edit/extend operations, and the Nous managed gateway (`nous`,
+//! which upstream forbids silently falling back from) are named
+//! `unsupported_provider` / rejection errors at call time — never fake
+//! success. Selection mirrors upstream `video_gen.provider`: the
+//! registering layer resolves keys/bases/models into
+//! [`VideoGenToolConfig`]; this crate never reads env or config, and keys
+//! never appear in envelopes. The backend/model are user configuration,
+//! never agent choice (upstream ruling): a `model` agent arg is ignored
+//! in favour of the configured family pin.
+//!
+//! Envelopes mirror upstream `success_response` / `error_response`:
+//! `{success, video, model, prompt, modality, aspect_ratio, duration,
+//! provider}` (+ `endpoint`/`upscaled` extras) or the error shape with
+//! `video: null`. Local source paths are inlined to data URLs only from
+//! under `profile_home`; delivery videos are cached best-effort under
+//! `cache_dir/generated/videos/` (bare URL on failure).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hermes_contracts::ToolSpec;
+use hermes_media::MediaError;
+use hermes_media::image_gen::{FAL_DEFAULT_BASE_URL, FAL_POLL_INTERVAL, FAL_VIDEO_MAX_POLLS};
+use hermes_media::media_files::{GENERATED_VIDEO_KIND, save_bytes};
+use hermes_media::transport::HttpTransport;
+use hermes_media::video::{VideoGenProvider, VideoGenRequest};
+use hermes_media::video_gen::{
+    FalVideoClient, FalVideoFamily, VIDEO_DOWNLOAD_MAX_BYTES, resolve_fal_video_family,
+};
+use serde_json::{Value, json};
+
+use crate::image_generate::{
+    ProviderEndpoint, download_best_effort, inline_local_sources, safe_prefix,
+    validate_cache_confined,
+};
+use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
+
+/// Canonical (upstream) tool name.
+pub const VIDEO_GENERATE_NAME: &str = "video_generate";
+/// Providers this build actually implements for video.
+pub const IMPLEMENTED_VIDEO_PROVIDERS: [&str; 1] = ["fal"];
+/// Upstream video providers deliberately not ported here.
+pub const UNSUPPORTED_VIDEO_PROVIDERS: [&str; 4] = ["deepinfra", "xai", "openrouter", "nous"];
+/// Delivery-video download timeout (upstream `save_url_video` timeout).
+pub const VIDEO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Resolved video tool configuration (see module docs). `providers` maps
+/// names to endpoints; only `fal` is honoured by this build.
+#[derive(Clone)]
+pub struct VideoGenToolConfig {
+    /// Provider name -> resolved endpoint.
+    pub providers: HashMap<String, ProviderEndpoint>,
+    /// `video_gen.provider` selection; `None` falls back to `fal`.
+    pub default_provider: Option<String>,
+    /// HTTP transport for provider calls and delivery downloads.
+    pub transport: Arc<dyn HttpTransport>,
+    /// Profile cache root; writes go under `generated/videos/` inside it.
+    pub cache_dir: PathBuf,
+    /// Profile home confining local source reads and cache writes.
+    pub profile_home: PathBuf,
+    /// FAL queue poll cadence (tests shrink to zero).
+    pub poll_interval: Duration,
+    /// FAL queue poll budget (tests shrink).
+    pub max_polls: usize,
+}
+
+impl VideoGenToolConfig {
+    /// Production defaults: upstream poll cadence/budget (900s deadline).
+    pub fn new(
+        providers: HashMap<String, ProviderEndpoint>,
+        transport: Arc<dyn HttpTransport>,
+        cache_dir: PathBuf,
+        profile_home: PathBuf,
+    ) -> Self {
+        Self {
+            providers,
+            default_provider: None,
+            transport,
+            cache_dir,
+            profile_home,
+            poll_interval: FAL_POLL_INTERVAL,
+            max_polls: FAL_VIDEO_MAX_POLLS,
+        }
+    }
+}
+
+/// Tool schema for one FAL family (upstream dynamic schema subset:
+/// capability-gated args advertised only when the family honours them).
+pub fn video_generate_spec_for(family: &FalVideoFamily) -> ToolSpec {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "prompt".into(),
+        json!({
+            "type": "string",
+            "description": "Text instruction describing the desired video, motion, subject, style, camera movement, etc."
+        }),
+    );
+    if family.image_endpoint.is_some() {
+        properties.insert(
+            "image_url".into(),
+            json!({
+                "type": "string",
+                "description": "Still image to animate (image-to-video): a public HTTPS URL or a local file path. Omit for text-to-video."
+            }),
+        );
+    }
+    let mut duration = json!({
+        "type": "integer",
+        "description": "Desired video duration in seconds. Providers clamp to their supported range. Omit for the provider default."
+    });
+    if let Some((lo, hi)) = family.durations {
+        duration["minimum"] = json!(lo);
+        duration["maximum"] = json!(hi);
+        duration["description"] =
+            json!("Video duration in seconds. Omit for the provider default.");
+    }
+    properties.insert("duration".into(), duration);
+    let mut aspect = json!({
+        "type": "string",
+        "description": "Output aspect ratio.",
+        "default": "16:9"
+    });
+    if let Some(allowed) = family.aspect_ratios {
+        aspect["enum"] = json!(allowed);
+    } else {
+        aspect["enum"] = json!(["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"]);
+    }
+    properties.insert("aspect_ratio".into(), aspect);
+    let mut resolution = json!({
+        "type": "string",
+        "description": "Output resolution.",
+        "default": "720p"
+    });
+    if let Some(allowed) = family.resolutions {
+        resolution["enum"] = json!(allowed);
+    } else {
+        resolution["enum"] = json!(["480p", "540p", "720p", "768p", "1080p"]);
+    }
+    properties.insert("resolution".into(), resolution);
+    if family.negative {
+        properties.insert(
+            "negative_prompt".into(),
+            json!({"type": "string", "description": "Content to avoid in the output."}),
+        );
+    }
+    if family.audio {
+        properties.insert(
+            "audio".into(),
+            json!({
+                "type": "boolean",
+                "description": "Enable native audio generation (affects pricing tier)."
+            }),
+        );
+    }
+    if family.seed {
+        properties.insert(
+            "seed".into(),
+            json!({"type": "integer", "description": "Seed for reproducible outputs."}),
+        );
+    }
+    properties.insert(
+        "upscale".into(),
+        json!({
+            "type": "boolean",
+            "description": "High-resolution pass via the backend's video upscaler (~2x, extra cost/latency). Omit for native resolution."
+        }),
+    );
+    ToolSpec {
+        name: VIDEO_GENERATE_NAME.to_string(),
+        description: "Generate video from text or a still image (configured model). Pass `image_url` to animate an image. Video edit/extend workflows are not part of this unified surface. The backend and model family are user-configured; the agent does not pick them. Long-running generations may take 30 seconds to several minutes — the call blocks until the video is ready.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": Value::Object(properties),
+            "required": ["prompt"]
+        }),
+    }
+}
+
+/// Static base schema (prompt/duration/aspect/resolution only); the
+/// registered schema comes from [`video_generate_spec_for`].
+pub fn video_generate_spec() -> ToolSpec {
+    let (_, family) = resolve_fal_video_family(None, None);
+    let mut spec = video_generate_spec_for(&family);
+    if let Value::Object(params) = &mut spec.parameters
+        && let Some(Value::Object(props)) = params.get_mut("properties")
+    {
+        props.retain(|k, _| {
+            ["prompt", "duration", "aspect_ratio", "resolution"].contains(&k.as_str())
+        });
+    }
+    spec
+}
+
+impl HermesToolRegistry {
+    /// Register `video_generate` over resolved `config`.
+    pub fn register_video_generate(
+        &self,
+        config: VideoGenToolConfig,
+    ) -> hermes_contracts::ContractsResult<()> {
+        let provider = config
+            .default_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("fal")
+            .to_ascii_lowercase();
+        let model_pin = config
+            .providers
+            .get(&provider)
+            .and_then(|e| e.model.as_deref());
+        let (_, family) = resolve_fal_video_family(None, model_pin);
+        self.register_with_handler_opts(
+            video_generate_spec_for(&family),
+            video_generate_handler(config),
+            RegistrationOptions {
+                parallel_safe: true,
+            },
+        )
+    }
+}
+
+/// Build the `video_generate` handler.
+pub fn video_generate_handler(config: VideoGenToolConfig) -> ToolHandler {
+    handler_fn(move |args: Value| {
+        let config = config.clone();
+        async move { Ok(video_generate_payload(&config, &args).await) }
+    })
+}
+
+/// Upstream `error_response` shape for video.
+fn video_error(
+    error: &str,
+    error_type: &str,
+    provider: &str,
+    model: &str,
+    prompt: &str,
+    aspect: &str,
+) -> Value {
+    json!({
+        "success": false,
+        "video": Value::Null,
+        "error": error,
+        "error_type": error_type,
+        "model": model,
+        "prompt": prompt,
+        "aspect_ratio": aspect,
+        "provider": provider,
+    })
+}
+
+/// Python `_coerce_int`: numbers truncate, parseable strings count,
+/// anything else (incl. absent/empty) is `None`.
+fn coerce_opt_int(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Python `_coerce_bool`: bools pass through; known words parse.
+fn coerce_opt_bool(value: Option<&Value>) -> Option<bool> {
+    match value {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn arg_string(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn arg_ref_list(args: &Value, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn configured_list(config: &VideoGenToolConfig) -> String {
+    if config.providers.is_empty() {
+        "none".to_string()
+    } else {
+        let mut names: Vec<&str> = config.providers.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names.join(", ")
+    }
+}
+
+/// Map a media error to upstream video `error_type` names.
+fn map_media_error(error: &MediaError) -> (&'static str, String) {
+    let message = error.to_string();
+    match error {
+        MediaError::InvalidArgument(_) => ("invalid_argument", message),
+        MediaError::Unsupported(_) => ("modality_unsupported", message),
+        MediaError::HttpStatus { .. } | MediaError::Transport { .. } => ("api_error", message),
+        MediaError::InvalidResponse { detail, .. } => {
+            if detail.contains("did not finish within") {
+                ("timeout", message)
+            } else if detail.contains("no video URL") {
+                ("empty_response", message)
+            } else {
+                ("invalid_response", message)
+            }
+        }
+        MediaError::Io(_) | MediaError::ForeignDatabase(_) => ("io_error", message),
+        MediaError::SidecarMissing { .. } | MediaError::SidecarFailed { .. } => {
+            ("api_error", message)
+        }
+    }
+}
+/// Upstream `_handle_video_generate` order: source confinement/inlining
+/// -> coercion/validation -> provider dispatch -> materialise.
+async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Value {
+    let prompt = arg_string(args, "prompt")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let aspect_raw = arg_string(args, "aspect_ratio")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "16:9".to_string());
+    let resolution_raw = arg_string(args, "resolution")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "720p".to_string());
+
+    // Source confinement/inlining first (mirrors the tool chokepoint):
+    // local paths become data URLs under profile confinement; reference
+    // images ride along for providers that honour them (FAL ignores them).
+    let mut raw_sources: Vec<String> = Vec::new();
+    if let Some(u) = arg_string(args, "image_url").filter(|s| !s.trim().is_empty()) {
+        raw_sources.push(u);
+    }
+    raw_sources.extend(arg_ref_list(args, "reference_image_urls"));
+    let had_image_url = !raw_sources.is_empty()
+        && arg_string(args, "image_url").is_some_and(|s| !s.trim().is_empty());
+    let inlined = match inline_local_sources(&config.profile_home, &raw_sources).await {
+        Ok(v) => v,
+        Err(message) => {
+            return video_error(&message, "io_error", "", "", &prompt, &aspect_raw);
+        }
+    };
+    let (image_source, ref_sources): (Option<String>, Vec<String>) = if inlined.is_empty() {
+        (None, Vec::new())
+    } else if had_image_url {
+        (Some(inlined[0].clone()), inlined[1..].to_vec())
+    } else {
+        (None, inlined)
+    };
+
+    let duration = coerce_opt_int(args.get("duration"));
+    let seed = coerce_opt_int(args.get("seed"));
+    let negative_prompt = arg_string(args, "negative_prompt")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let audio = coerce_opt_bool(args.get("audio"));
+    let upscale = coerce_opt_bool(args.get("upscale"));
+
+    if prompt.is_empty() {
+        return video_error(
+            "prompt is required for video generation",
+            "invalid_argument",
+            "",
+            "",
+            "",
+            &aspect_raw,
+        );
+    }
+    if args.get("operation").is_some() || args.get("video_url").is_some() {
+        return video_error(
+            "video_generate only supports text-to-video, image-to-video, and reference-to-video; use a provider-specific tool for video edit/extend",
+            "invalid_argument",
+            "",
+            "",
+            &prompt,
+            &aspect_raw,
+        );
+    }
+
+    // Provider selection: compat `provider` arg -> configured default ->
+    // fal fallback. Anything but fal is a named refusal (module docs).
+    let wanted = arg_string(args, "provider")
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            config
+                .default_provider
+                .as_deref()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+        })
+        .unwrap_or_else(|| "fal".to_string());
+    if wanted == "nous" {
+        return video_error(
+            &format!(
+                "video_gen.provider='nous' selects the managed Nous gateway, which is not wired in this build (it never falls back to a direct FAL_KEY). Implemented providers: fal. Configured providers: {}.",
+                configured_list(config)
+            ),
+            "unsupported_provider",
+            "nous",
+            "",
+            &prompt,
+            &aspect_raw,
+        );
+    }
+    if wanted != "fal" {
+        let known = UNSUPPORTED_VIDEO_PROVIDERS.contains(&wanted.as_str());
+        return video_error(
+            &format!(
+                "video_gen.provider='{wanted}' is not implemented in this build. Implemented providers: fal. Configured providers: {}. Upstream providers not ported: deepinfra (video), xai, openrouter. Video edit/extend operations are likewise not part of this tool.",
+                configured_list(config)
+            ),
+            if known {
+                "unsupported_provider"
+            } else {
+                "provider_not_registered"
+            },
+            &wanted,
+            "",
+            &prompt,
+            &aspect_raw,
+        );
+    }
+    let Some(endpoint) = config.providers.get("fal") else {
+        return video_error(
+            "FAL_KEY is not configured for provider 'fal'. Implemented providers: fal. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> FAL or `hermes setup`.",
+            "auth_required",
+            "fal",
+            "",
+            &prompt,
+            &aspect_raw,
+        );
+    };
+    let key_ready = endpoint
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    if !key_ready {
+        return video_error(
+            &format!(
+                "FAL_KEY is not set for provider 'fal'. Implemented providers: fal. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                configured_list(config)
+            ),
+            "auth_required",
+            "fal",
+            "",
+            &prompt,
+            &aspect_raw,
+        );
+    }
+    if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir) {
+        return video_error(&message, "io_error", "fal", "", &prompt, &aspect_raw);
+    }
+    let base = if endpoint.base_url.trim().is_empty() {
+        FAL_DEFAULT_BASE_URL.to_string()
+    } else {
+        endpoint.base_url.trim().to_string()
+    };
+    let client = match FalVideoClient::new(
+        &base,
+        endpoint.api_key.clone(),
+        endpoint.model.clone(),
+        config.transport.clone(),
+    ) {
+        Ok(c) => c.with_poll(config.poll_interval, config.max_polls),
+        Err(e) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "fal", "", &prompt, &aspect_raw);
+        }
+    };
+    let request = VideoGenRequest {
+        prompt: prompt.clone(),
+        model: endpoint.model.clone(),
+        image_url: image_source,
+        duration,
+        aspect_ratio: Some(aspect_raw.clone()),
+        resolution: Some(resolution_raw),
+        negative_prompt,
+        audio,
+        seed,
+        reference_image_urls: ref_sources,
+        upscale,
+    };
+    let result = match client.generate(&request).await {
+        Ok(r) => r,
+        Err(e) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "fal", "", &prompt, &aspect_raw);
+        }
+    };
+
+    // Cache the delivery video best-effort; bare URL on any failure.
+    let video_ref: String = match download_best_effort(
+        config.transport.as_ref(),
+        &result.video,
+        VIDEO_DOWNLOAD_MAX_BYTES,
+        VIDEO_DOWNLOAD_TIMEOUT,
+        "video",
+    )
+    .await
+    {
+        Some((bytes, ext)) => {
+            let dir = config.cache_dir.join(GENERATED_VIDEO_KIND);
+            let prefix = safe_prefix("fal", &result.model, "video");
+            match save_bytes(&dir, &prefix, &ext, &bytes) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(_) => result.video.clone(),
+            }
+        }
+        None => result.video.clone(),
+    };
+
+    let mut payload = json!({
+        "success": true,
+        "video": video_ref,
+        "model": result.model,
+        "prompt": prompt,
+        "modality": result.modality,
+        "aspect_ratio": result.aspect_ratio,
+        "duration": result.duration,
+        "provider": "fal",
+        "endpoint": result.endpoint,
+        "upscaled": result.upscaled,
+    });
+    if result.upscaled {
+        payload["upscale_factor"] = json!(2);
+    }
+    payload
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_generate::encode_base64;
+    use hermes_media::transport::{HttpBody, HttpRequest, HttpResponse};
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::Mutex as StdMutex;
+
+    struct ScriptedTransport {
+        responses: StdMutex<VecDeque<HttpResponse>>,
+        requests: Arc<StdMutex<Vec<HttpRequest>>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: StdMutex::new(responses.into()),
+                requests: Arc::new(StdMutex::new(Vec::new())),
+            })
+        }
+        fn captured(&self) -> Vec<HttpRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for ScriptedTransport {
+        async fn execute(&self, req: &HttpRequest) -> hermes_media::Result<HttpResponse> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(req.clone());
+            self.responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .ok_or_else(|| MediaError::Transport {
+                    provider: "scripted".into(),
+                    detail: "no queued response".into(),
+                })
+        }
+    }
+
+    fn json_resp(status: u16, value: Value) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(&value).unwrap_or_default(),
+        }
+    }
+
+    fn bytes_resp(status: u16, content_type: &str, body: Vec<u8>) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("content-type".into(), content_type.into())],
+            body,
+        }
+    }
+
+    fn submit_resp() -> HttpResponse {
+        json_resp(
+            200,
+            json!({
+                "request_id": "req-9",
+                "status_url": "https://queue.example.test/status/req-9",
+                "response_url": "https://queue.example.test/result/req-9",
+                "cancel_url": "https://queue.example.test/cancel/req-9",
+            }),
+        )
+    }
+
+    fn config(
+        transport: Arc<ScriptedTransport>,
+        profile: &Path,
+        providers: HashMap<String, ProviderEndpoint>,
+    ) -> VideoGenToolConfig {
+        VideoGenToolConfig {
+            providers,
+            default_provider: None,
+            transport,
+            cache_dir: profile.join("cache"),
+            profile_home: profile.to_path_buf(),
+            poll_interval: Duration::ZERO,
+            max_polls: 5,
+        }
+    }
+
+    fn fal_endpoint(key: &str) -> ProviderEndpoint {
+        ProviderEndpoint {
+            api_key: Some(key.into()),
+            base_url: "https://queue.example.test".into(),
+            model: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fal_end_to_end_text_video_caches_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"video":{"url":"https://cdn.example.test/v.mp4","content_type":"video/mp4"}}),
+            ),
+            bytes_resp(200, "video/mp4", b"VIDDATA".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert("fal".to_string(), fal_endpoint("fal-secret-for-test"));
+        let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+            json!({"prompt": "waves", "duration": 7}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "fal");
+        assert_eq!(out["modality"], "text");
+        assert_eq!(out["model"], "pixverse-v6");
+        assert_eq!(out["endpoint"], "fal-ai/pixverse/v6/text-to-video");
+        assert_eq!(out["duration"], 7);
+        assert_eq!(out["upscaled"], false);
+        let p = Path::new(out["video"].as_str().expect("video path"));
+        assert!(p.starts_with(dir.path().join("cache")), "{p:?}");
+        assert_eq!(std::fs::read(p).unwrap(), b"VIDDATA".to_vec());
+        assert!(!out.to_string().contains("fal-secret-for-test"), "{out}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 4);
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                assert_eq!(v["prompt"], "waves");
+                assert_eq!(v["duration"], "7");
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fal_image_to_video_routes_i2v_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_url = format!("data:image/png;base64,{}", encode_base64(b"SRC"));
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"video":{"url":"https://cdn.example.test/i2v.mp4"}}),
+            ),
+            bytes_resp(200, "video/mp4", b"I2V".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert("fal".to_string(), fal_endpoint("k"));
+        let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+            json!({"prompt": "animate", "image_url": data_url}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["modality"], "image");
+        assert_eq!(out["endpoint"], "fal-ai/pixverse/v6/image-to-video");
+        let captured = fake.captured();
+        assert_eq!(
+            captured[0].url,
+            "https://queue.example.test/fal-ai/pixverse/v6/image-to-video"
+        );
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                assert!(
+                    v["image_url"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("data:image/png"),
+                    "{v}"
+                );
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_key_unknown_provider_and_operation_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unkeyed fal endpoint.
+        let fake = ScriptedTransport::new(vec![]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "fal".to_string(),
+            ProviderEndpoint {
+                api_key: None,
+                base_url: "https://queue.example.test".into(),
+                model: None,
+            },
+        );
+        let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+            json!({"prompt": "waves"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["error_type"], "auth_required", "{out}");
+        assert!(out["error"].as_str().unwrap().contains("FAL_KEY"), "{out}");
+        assert!(fake.captured().is_empty());
+
+        // Known upstream video providers not ported here.
+        for (provider, expected) in [
+            ("deepinfra", "unsupported_provider"),
+            ("xai", "unsupported_provider"),
+            ("nous", "unsupported_provider"),
+            ("bogus-xyz", "provider_not_registered"),
+        ] {
+            let fake = ScriptedTransport::new(vec![]);
+            let out = video_generate_handler(config(fake.clone(), dir.path(), HashMap::new()))(
+                json!({"prompt": "waves", "provider": provider}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["success"], false, "{out}");
+            assert_eq!(out["error_type"], expected, "{out}");
+            assert_eq!(out["provider"], provider, "{out}");
+            let err = out["error"].as_str().unwrap();
+            assert!(err.contains("Implemented providers: fal"), "{err}");
+            assert!(fake.captured().is_empty());
+        }
+
+        // Video edit/extend operations refused by the unified tool.
+        let fake = ScriptedTransport::new(vec![]);
+        let mut providers = HashMap::new();
+        providers.insert("fal".to_string(), fal_endpoint("k"));
+        let handler = video_generate_handler(config(fake.clone(), dir.path(), providers));
+        let out = handler(json!({"prompt": "waves", "operation": "extend"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"].as_str().unwrap().contains("edit/extend"),
+            "{out}"
+        );
+        assert!(fake.captured().is_empty());
+
+        // Missing prompt.
+        let out = handler(json!({})).await.unwrap();
+        assert_eq!(out["error_type"], "invalid_argument", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("prompt is required"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn register_advertises_pixverse_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![]);
+        let mut providers = HashMap::new();
+        providers.insert("fal".to_string(), fal_endpoint("k"));
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_video_generate(config(fake, dir.path(), providers))
+            .unwrap();
+        let defs = registry.definitions();
+        let def = defs
+            .iter()
+            .find(|d| d["function"]["name"] == "video_generate")
+            .expect("video_generate definition");
+        let props = &def["function"]["parameters"]["properties"];
+        assert!(props.get("image_url").is_some(), "{def}");
+        assert!(props.get("seed").is_some(), "{def}");
+        assert!(props.get("negative_prompt").is_some(), "{def}");
+        assert_eq!(props["duration"]["maximum"], 15, "{def}");
+    }
+}

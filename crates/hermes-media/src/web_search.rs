@@ -1,13 +1,17 @@
 //! Web search providers over the injected HTTP transport.
 //!
 //! Ports the upstream keyless/keyed subset (`plugins/web/ddgs`,
-//! `plugins/web/brave_free` in Python `tools/web_tools.py`'s backend
-//! ladder): DuckDuckGo lite HTML (no API key, the default keyless rung)
-//! and Brave Search free tier (`BRAVE_SEARCH_API_KEY`). Paid backends
-//! (Exa/Tavily/Perplexity/Firecrawl/Parallel/Keenable/SearXNG) are not
-//! implemented in this build; selecting one by name is an honest error,
-//! never a silent reroute (upstream `_get_search_backend` strict-pin
-//! semantics).
+//! `plugins/web/brave_free`, `plugins/web/tavily`, `plugins/web/exa`
+//! in Python `tools/web_tools.py`'s backend ladder): DuckDuckGo lite
+//! HTML (no API key, the default keyless rung), Brave Search free tier
+//! (`BRAVE_SEARCH_API_KEY`), Tavily REST (`TAVILY_API_KEY`, or the
+//! opt-in keyless mode when Tavily is explicitly selected), and Exa
+//! REST (`EXA_API_KEY`; upstream calls the same fields through the
+//! `exa-py` SDK). Remaining paid backends
+//! (Firecrawl/Parallel/Perplexity/SearXNG/Keenable/xAI/OpenAI-native)
+//! are not implemented in this build; selecting one by name is an
+//! honest error, never a silent reroute (upstream
+//! `_get_search_backend` strict-pin semantics).
 //!
 //! Endpoint base URLs are operator-injected (validated like every media
 //! base URL: http(s), no userinfo, no cloud-metadata host; loopback
@@ -46,6 +50,27 @@ pub const BRAVE_PROVIDER_NAME: &str = "brave-free";
 pub const BRAVE_BACKEND_NAME: &str = "brave-free";
 /// Backend name for the keyless DuckDuckGo subset (upstream `NAME = "ddgs"`).
 pub const DDG_BACKEND_NAME: &str = "ddgs";
+/// Default Tavily API base (upstream `_tavily_request` default
+/// `https://api.tavily.com`; search posts to `{base}/search`).
+pub const DEFAULT_TAVILY_BASE_URL: &str = "https://api.tavily.com";
+/// Default Exa API base. Upstream reaches Exa through the `exa-py`
+/// SDK, whose REST base is `https://api.exa.ai` (`POST /search`).
+pub const DEFAULT_EXA_BASE_URL: &str = "https://api.exa.ai";
+/// Per-request wall clock for a Tavily call (upstream httpx `timeout=60`).
+pub const TAVILY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-request wall clock for an Exa REST call.
+pub const EXA_TIMEOUT: Duration = Duration::from_secs(30);
+/// Tavily `max_results` cap (upstream `SEARCH_LIMIT_CAP = 20`, the
+/// server-side ceiling every vendor here shares).
+pub const TAVILY_MAX_RESULTS: usize = 20;
+/// Provider name reported in errors for the Tavily backend.
+pub const TAVILY_PROVIDER_NAME: &str = "tavily";
+/// Provider name reported in errors for the Exa backend.
+pub const EXA_PROVIDER_NAME: &str = "exa";
+/// Backend name for the Tavily subset (upstream `NAME = "tavily"`).
+pub const TAVILY_BACKEND_NAME: &str = "tavily";
+/// Backend name for the Exa subset (upstream `NAME = "exa"`).
+pub const EXA_BACKEND_NAME: &str = "exa";
 
 /// One normalized search hit (upstream `title_hit` row shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,9 +94,15 @@ pub struct WebSearchClient {
     transport: Arc<dyn HttpTransport>,
     ddg_base_url: String,
     brave_base_url: String,
+    tavily_base_url: String,
+    exa_base_url: String,
     brave_api_key: Option<String>,
+    tavily_api_key: Option<String>,
+    exa_api_key: Option<String>,
     ddg_timeout: Duration,
     brave_timeout: Duration,
+    tavily_timeout: Duration,
+    exa_timeout: Duration,
 }
 
 impl WebSearchClient {
@@ -104,29 +135,88 @@ impl WebSearchClient {
         )
     }
 
-    /// Client with injected endpoint bases (tests point these at a
-    /// loopback fake server; production uses the defaults).
+    /// Client with injected DuckDuckGo/Brave endpoint bases (tests
+    /// point these at a loopback fake server; production uses the
+    /// defaults). Tavily/Exa keep production endpoints and no keys
+    /// until [`Self::with_tavily_api_key`] / [`Self::with_exa_api_key`]
+    /// (or [`Self::with_all_endpoints`]) configure them.
     pub fn with_endpoints(
         transport: Arc<dyn HttpTransport>,
         ddg_base_url: &str,
         brave_base_url: &str,
         brave_api_key: Option<String>,
     ) -> Result<Self> {
+        Self::with_all_endpoints(
+            transport,
+            ddg_base_url,
+            brave_base_url,
+            DEFAULT_TAVILY_BASE_URL,
+            DEFAULT_EXA_BASE_URL,
+            brave_api_key,
+            None,
+            None,
+        )
+    }
+
+    /// Client with every endpoint base and key injected (the
+    /// registering layer resolves keys from profile secrets/config;
+    /// this crate never reads the environment).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_endpoints(
+        transport: Arc<dyn HttpTransport>,
+        ddg_base_url: &str,
+        brave_base_url: &str,
+        tavily_base_url: &str,
+        exa_base_url: &str,
+        brave_api_key: Option<String>,
+        tavily_api_key: Option<String>,
+        exa_api_key: Option<String>,
+    ) -> Result<Self> {
         Ok(Self {
             transport,
             ddg_base_url: validate_base_url(ddg_base_url)?,
             brave_base_url: validate_base_url(brave_base_url)?,
+            tavily_base_url: validate_base_url(tavily_base_url)?,
+            exa_base_url: validate_base_url(exa_base_url)?,
             brave_api_key: brave_api_key.filter(|k| !k.trim().is_empty()),
+            tavily_api_key: tavily_api_key.filter(|k| !k.trim().is_empty()),
+            exa_api_key: exa_api_key.filter(|k| !k.trim().is_empty()),
             ddg_timeout: DDG_TIMEOUT,
             brave_timeout: BRAVE_TIMEOUT,
+            tavily_timeout: TAVILY_TIMEOUT,
+            exa_timeout: EXA_TIMEOUT,
         })
     }
 
-    /// Backend that `search(..., None)` would dispatch to: Brave when
-    /// its key is configured (upstream autodetect places the keyed
-    /// free tier above the keyless rung), else keyless DuckDuckGo.
+    /// Configure the Tavily key (empty/whitespace means unconfigured,
+    /// which selects Tavily's opt-in keyless mode when — and only
+    /// when — the `tavily` backend is explicitly pinned; autodetect
+    /// never selects keyless Tavily, mirroring upstream).
+    pub fn with_tavily_api_key(mut self, api_key: Option<String>) -> Self {
+        self.tavily_api_key = api_key.filter(|k| !k.trim().is_empty());
+        self
+    }
+
+    /// Configure the Exa key (empty/whitespace means unconfigured;
+    /// a keyless Exa pin is the honest missing-key error, since
+    /// upstream's keyless ring is MCP failover machinery this build
+    /// does not port).
+    pub fn with_exa_api_key(mut self, api_key: Option<String>) -> Self {
+        self.exa_api_key = api_key.filter(|k| !k.trim().is_empty());
+        self
+    }
+
+    /// Backend that `search(..., None)` would dispatch to, following
+    /// upstream's autodetect ladder over the implemented subset
+    /// (`tavily` > `exa` > `brave-free` > keyless `ddgs`): the first
+    /// keyed backend wins, else keyless DuckDuckGo. Keyless Tavily is
+    /// opt-in by explicit pin only and never autodetected.
     pub fn default_backend(&self) -> &'static str {
-        if self.brave_api_key.is_some() {
+        if self.tavily_api_key.is_some() {
+            TAVILY_BACKEND_NAME
+        } else if self.exa_api_key.is_some() {
+            EXA_BACKEND_NAME
+        } else if self.brave_api_key.is_some() {
             BRAVE_BACKEND_NAME
         } else {
             DDG_BACKEND_NAME
@@ -137,8 +227,9 @@ impl WebSearchClient {
     /// `web.search_backend`/`web.backend` name (strict pin, upstream
     /// semantics): `None` autodetects the implemented subset, `"ddgs"`
     /// forces keyless DuckDuckGo, `"brave-free"`/`"brave"` force Brave,
-    /// and any other name is an honest `InvalidArgument` — never a
-    /// silent fallback to a different vendor.
+    /// `"tavily"` forces Tavily, `"exa"` forces Exa, and any other name
+    /// is an honest `InvalidArgument` — never a silent fallback to a
+    /// different vendor.
     pub async fn search(
         &self,
         query: &str,
@@ -148,6 +239,8 @@ impl WebSearchClient {
         let limit = limit.max(1);
         match backend.map(str::trim).filter(|b| !b.is_empty()) {
             None => match self.default_backend() {
+                TAVILY_BACKEND_NAME => self.search_tavily(query, limit).await,
+                EXA_BACKEND_NAME => self.search_exa(query, limit).await,
                 BRAVE_BACKEND_NAME => self.search_brave(query, limit).await,
                 _ => self.search_ddg(query, limit).await,
             },
@@ -163,10 +256,20 @@ impl WebSearchClient {
             {
                 self.search_brave(query, limit).await
             }
+            Some(name) if name.eq_ignore_ascii_case(TAVILY_BACKEND_NAME) => {
+                self.search_tavily(query, limit).await
+            }
+            Some(name) if name.eq_ignore_ascii_case(EXA_BACKEND_NAME) => {
+                self.search_exa(query, limit).await
+            }
             Some(name) => Err(MediaError::InvalidArgument(format!(
                 "unsupported web search backend {name:?}: this build implements \
-                 '{DDG_BACKEND_NAME}' (keyless DuckDuckGo) and '{BRAVE_BACKEND_NAME}' \
-                 (BRAVE_SEARCH_API_KEY); configure one of those or unset \
+                 '{DDG_BACKEND_NAME}' (keyless DuckDuckGo), '{BRAVE_BACKEND_NAME}' \
+                 (BRAVE_SEARCH_API_KEY), '{TAVILY_BACKEND_NAME}' (TAVILY_API_KEY \
+                 or keyless when explicitly selected) and '{EXA_BACKEND_NAME}' \
+                 (EXA_API_KEY); firecrawl, parallel, perplexity, searxng, \
+                 keenable, xai and openai-native are not implemented in this \
+                 build. Configure one of the implemented names or unset \
                  web.search_backend/web.backend"
             ))),
         }
@@ -263,6 +366,167 @@ impl WebSearchClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
+                position: (i + 1) as u32,
+            })
+            .collect();
+        Ok(hits)
+    }
+
+    /// Tavily search (upstream `plugins/web/tavily/provider.py`
+    /// `search`): `POST {base}/search` with
+    /// `{query, max_results: min(limit, 20), include_raw_content:
+    /// false, include_images: false}`, `X-Client-Name: hermes-agent`
+    /// and either `Authorization: Bearer <key>` (keyed) or
+    /// `X-Tavily-Access-Mode: keyless` (unkeyed — upstream's opt-in
+    /// keyless mode, reachable here only through an explicit
+    /// `tavily` pin or a configured key, never autodetect).
+    /// Response rows are `{title, url, content}`; `content` becomes
+    /// the description (upstream `_normalize_tavily_search_results`).
+    /// A non-2xx reply surfaces the response body text verbatim
+    /// (upstream `http_status_detail`), never the key.
+    pub async fn search_tavily(&self, query: &str, limit: usize) -> Result<Vec<WebHit>> {
+        let max_results = limit.clamp(1, TAVILY_MAX_RESULTS);
+        let mut headers = vec![("x-client-name".into(), "hermes-agent".into())];
+        match &self.tavily_api_key {
+            Some(api_key) => headers.push(("authorization".into(), format!("Bearer {api_key}"))),
+            None => headers.push(("x-tavily-access-mode".into(), "keyless".into())),
+        }
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(&self.tavily_base_url, "/search"),
+            headers,
+            body: HttpBody::Json(serde_json::json!({
+                "query": query,
+                "max_results": max_results,
+                "include_raw_content": false,
+                "include_images": false,
+            })),
+        };
+        let resp = tokio::time::timeout(self.tavily_timeout, self.transport.execute(&req))
+            .await
+            .map_err(|_| MediaError::Transport {
+                provider: TAVILY_PROVIDER_NAME.into(),
+                detail: format!("timed out after {}", self.tavily_timeout.as_secs()),
+            })??;
+        check_size_cap(TAVILY_PROVIDER_NAME, &resp.body)?;
+        if resp.status >= 400 {
+            let detail = String::from_utf8_lossy(&resp.body).trim().to_string();
+            return Err(MediaError::Transport {
+                provider: TAVILY_PROVIDER_NAME.into(),
+                detail: if detail.is_empty() {
+                    format!("HTTP {}", resp.status)
+                } else {
+                    detail
+                },
+            });
+        }
+        resp.require_success(TAVILY_PROVIDER_NAME)?;
+        let data: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            MediaError::invalid_response(TAVILY_PROVIDER_NAME, format!("not JSON: {e}"))
+        })?;
+        let raw = data
+            .get("results")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let hits = raw
+            .iter()
+            .take(limit.max(1))
+            .enumerate()
+            .map(|(i, r)| WebHit {
+                title: r
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                url: r
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                description: r
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                position: (i + 1) as u32,
+            })
+            .collect();
+        Ok(hits)
+    }
+
+    /// Exa search over REST (upstream `plugins/web/exa/provider.py`
+    /// `search` calls the `exa-py` SDK as
+    /// `search(query, num_results=limit, contents={"highlights":
+    /// true})` and joins each result's `highlights` into the
+    /// description; the REST twin is `POST {base}/search` with the
+    /// same fields in wire spelling (`numResults`), the key in
+    /// `x-api-key`, and upstream's `x-exa-integration: hermes-agent`
+    /// header). Requires the configured key; the keyless ring is not
+    /// ported, so an unkeyed call is upstream's missing-key error.
+    pub async fn search_exa(&self, query: &str, limit: usize) -> Result<Vec<WebHit>> {
+        let Some(api_key) = self.exa_api_key.as_deref() else {
+            return Err(MediaError::InvalidArgument(
+                "EXA_API_KEY environment variable not set. Get your API key at https://exa.ai"
+                    .into(),
+            ));
+        };
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(&self.exa_base_url, "/search"),
+            headers: vec![
+                ("x-api-key".into(), api_key.to_string()),
+                ("x-exa-integration".into(), "hermes-agent".into()),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: HttpBody::Json(serde_json::json!({
+                "query": query,
+                "numResults": limit.max(1),
+                "contents": {"highlights": true},
+            })),
+        };
+        let resp = tokio::time::timeout(self.exa_timeout, self.transport.execute(&req))
+            .await
+            .map_err(|_| MediaError::Transport {
+                provider: EXA_PROVIDER_NAME.into(),
+                detail: format!("timed out after {}", self.exa_timeout.as_secs()),
+            })??;
+        resp.require_success(EXA_PROVIDER_NAME)?;
+        check_size_cap(EXA_PROVIDER_NAME, &resp.body)?;
+        let data: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            MediaError::invalid_response(EXA_PROVIDER_NAME, format!("not JSON: {e}"))
+        })?;
+        let raw = data
+            .get("results")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let hits = raw
+            .iter()
+            .take(limit.max(1))
+            .enumerate()
+            .map(|(i, r)| WebHit {
+                title: r
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                url: r
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                description: r
+                    .get("highlights")
+                    .and_then(|v| v.as_array())
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default(),
                 position: (i + 1) as u32,
             })
             .collect();
@@ -581,20 +845,160 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn autodetect_prefers_brave_only_with_key_and_unknown_pin_is_honest() {
+    async fn autodetect_ladder_and_unknown_pin_is_honest() {
         let (keyed, _) = client_with(vec![], Some("k"));
         assert_eq!(keyed.default_backend(), "brave-free");
         let (keyless, _) = client_with(vec![], None);
         assert_eq!(keyless.default_backend(), "ddgs");
 
-        let err = keyless.search("q", 5, Some("exa")).await.unwrap_err();
-        let text = err.to_string();
+        // Upstream autodetect order over the implemented subset:
+        // tavily (keyed) > exa (keyed) > brave-free (keyed) > ddgs.
+        let tavily_keyed =
+            WebSearchClient::new(Arc::new(FakeTransport::new(vec![])), Some("brave-k".into()))
+                .unwrap()
+                .with_tavily_api_key(Some("tavily-k".into()))
+                .with_exa_api_key(Some("exa-k".into()));
+        assert_eq!(tavily_keyed.default_backend(), "tavily");
+        let exa_keyed =
+            WebSearchClient::new(Arc::new(FakeTransport::new(vec![])), Some("brave-k".into()))
+                .unwrap()
+                .with_exa_api_key(Some("exa-k".into()));
+        assert_eq!(exa_keyed.default_backend(), "exa");
+
+        // Still-unimplemented vendor names stay an honest error that
+        // names the implemented subset — never a silent reroute.
+        for name in ["firecrawl", "parallel", "perplexity", "searxng"] {
+            let err = keyless.search("q", 5, Some(name)).await.unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("unsupported web search backend \"{name}\"")),
+                "{text}"
+            );
+            assert!(text.contains("ddgs"), "{text}");
+            assert!(text.contains("brave-free"), "{text}");
+            assert!(text.contains("tavily"), "{text}");
+            assert!(text.contains("exa"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tavily_request_shape_keyed_and_keyless() {
+        let body = serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "content": "C1"},
+            {"title": "T2", "url": "https://a.test/2", "content": "C2"}
+        ]});
+        let fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200, body,
+        )]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_tavily_api_key(Some("tavily-secret".into()));
+        let hits = client.search("cats", 5, Some("tavily")).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].description, "C1");
+        assert_eq!(hits[1].position, 2);
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].url, "https://api.tavily.com/search");
+        assert!(captured[0].headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization") && v == "Bearer tavily-secret"
+        }));
         assert!(
-            text.contains("unsupported web search backend \"exa\""),
-            "{text}"
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-client-name") && v == "hermes-agent")
         );
-        assert!(text.contains("ddgs"), "{text}");
-        assert!(text.contains("brave-free"), "{text}");
+        match &captured[0].body {
+            HttpBody::Json(payload) => {
+                assert_eq!(payload["query"], "cats");
+                assert_eq!(payload["max_results"], 5);
+                assert_eq!(payload["include_raw_content"], false);
+                assert_eq!(payload["include_images"], false);
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
+
+        // Keyless: an explicit tavily pin with no key sends the
+        // keyless header instead of a credential (upstream opt-in).
+        let fake2 = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"results": []}),
+        )]));
+        let client2 = WebSearchClient::new(fake2.clone(), None).unwrap();
+        let hits2 = client2.search("q", 99, Some("tavily")).await.unwrap();
+        assert!(hits2.is_empty());
+        let captured2 = fake2.captured();
+        assert!(
+            captured2[0]
+                .headers
+                .iter()
+                .any(|(k, v)| { k.eq_ignore_ascii_case("x-tavily-access-mode") && v == "keyless" })
+        );
+        assert!(
+            !captured2[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        );
+        match &captured2[0].body {
+            HttpBody::Json(payload) => {
+                // SEARCH_LIMIT_CAP clamps max_results at 20 upstream.
+                assert_eq!(payload["max_results"], 20);
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exa_request_shape_and_missing_key_never_calls_transport() {
+        let body = serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "highlights": ["h1", "h2"]},
+            {"title": "T2", "url": "https://a.test/2", "highlights": []}
+        ]});
+        let fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200, body,
+        )]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_exa_api_key(Some("exa-secret".into()));
+        let hits = client.search("cats", 5, Some("exa")).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].description, "h1 h2");
+        assert_eq!(hits[1].description, "");
+        assert_eq!(hits[1].position, 2);
+        let captured = fake.captured();
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].url, "https://api.exa.ai/search");
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-api-key") && v == "exa-secret")
+        );
+        assert!(
+            captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-exa-integration") && v == "hermes-agent"
+            })
+        );
+        match &captured[0].body {
+            HttpBody::Json(payload) => {
+                assert_eq!(payload["query"], "cats");
+                assert_eq!(payload["numResults"], 5);
+                assert_eq!(payload["contents"]["highlights"], true);
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
+
+        let (client2, fake2) = client_with(vec![], None);
+        let err = client2.search("q", 5, Some("exa")).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("EXA_API_KEY environment variable not set"),
+            "{err}"
+        );
+        assert!(fake2.captured().is_empty());
     }
 
     #[tokio::test]

@@ -58,7 +58,7 @@ fn foreign_db_names_refused_and_not_created() {
 #[test]
 fn migration_from_empty_and_reopen_idempotent() {
     let (_dir, db, path) = open_temp();
-    assert_eq!(db.schema_version().expect("version"), 1);
+    assert_eq!(db.schema_version().expect("version"), 2);
     let mode: String = db
         .with_connection(|c| Ok(c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))
         .expect("pragma");
@@ -67,7 +67,7 @@ fn migration_from_empty_and_reopen_idempotent() {
     drop(db);
     // Re-open: schema applies idempotently, data survives.
     let db2 = KanbanDb::open(&path).expect("reopen");
-    assert_eq!(db2.schema_version().expect("version"), 1);
+    assert_eq!(db2.schema_version().expect("version"), 2);
     let loaded = db2.get_task(&task.id).expect("get").expect("present");
     assert_eq!(loaded.title, "persist me");
     assert_eq!(loaded.status, TaskStatus::Ready);
@@ -1379,4 +1379,163 @@ fn model_and_reasoning_overrides_gate_archived() {
         db.set_reasoning_effort(&task.id, Some("low"), T0 + 9)
             .is_err()
     );
+}
+
+#[test]
+fn attachment_rows_roundtrip_and_unknown_task_refused() {
+    let (_dir, db, _path) = open_temp();
+    let task = db.create_task(&spec("attachable"), T0).expect("create");
+    let id = db
+        .store_attachment(
+            &task.id,
+            &hermes_kanban::StoreAttachment {
+                filename: "report.pdf",
+                stored_path: "/tmp/report.pdf",
+                content_type: Some("application/pdf"),
+                size: 42,
+                uploaded_by: Some("agent"),
+            },
+            T0 + 1,
+        )
+        .expect("store");
+    assert!(id > 0);
+    let rows = db.list_attachments(&task.id).expect("list");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].filename, "report.pdf");
+    assert_eq!(rows[0].size, 42);
+    assert_eq!(rows[0].uploaded_by.as_deref(), Some("agent"));
+    assert!(matches!(
+        db.store_attachment(
+            "t_missing",
+            &hermes_kanban::StoreAttachment {
+                filename: "x.bin",
+                stored_path: "/tmp/x.bin",
+                content_type: None,
+                size: 1,
+                uploaded_by: None,
+            },
+            T0 + 2,
+        ),
+        Err(KanbanError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn heartbeat_task_stamps_running_only() {
+    let (_dir, db, _path) = open_temp();
+    let mut s = spec("runner");
+    s.assignee = Some("w".into());
+    let task = db.create_task(&s, T0).expect("create");
+    assert!(
+        !db.heartbeat_task(&task.id, Some("early"), T0 + 1)
+            .expect("hb")
+    );
+    db.recompute_ready(2, T0 + 1).expect("recompute");
+    let claim = db
+        .claim_task(&task.id, Some("w1"), 900, None, T0 + 2)
+        .expect("claim call")
+        .expect("claimed");
+    assert!(
+        db.heartbeat_task(&task.id, Some("halfway"), T0 + 3)
+            .expect("hb")
+    );
+    let loaded = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(loaded.last_heartbeat_at, Some(T0 + 3));
+    let run = db.latest_run(&task.id).expect("run").expect("present");
+    assert_eq!(run.id, claim.run_id);
+    assert_eq!(run.last_heartbeat_at, Some(T0 + 3));
+    let kinds: Vec<String> = db
+        .list_events(&task.id)
+        .expect("events")
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(kinds.iter().any(|k| k == "heartbeat"), "{kinds:?}");
+    assert!(!db.heartbeat_task("t_missing", None, T0 + 4).expect("hb"));
+}
+
+#[test]
+fn complete_with_metadata_persists_run_metadata() {
+    let (_dir, db, _path) = open_temp();
+    let task = db.create_task(&spec("meta"), T0).expect("create");
+    let opts = CompleteOpts {
+        summary: Some("done".into()),
+        ..Default::default()
+    };
+    assert!(
+        db.complete_task_with_metadata(
+            &task.id,
+            &opts,
+            Some(serde_json::json!({"tests_run": 7})),
+            T0 + 1,
+        )
+        .expect("complete")
+    );
+    let run = db.latest_run(&task.id).expect("run").expect("present");
+    assert_eq!(run.outcome.as_deref(), Some("completed"));
+    let meta: serde_json::Value =
+        serde_json::from_str(run.metadata.as_deref().expect("metadata")).expect("meta json");
+    assert_eq!(meta["tests_run"], 7);
+}
+
+#[test]
+fn worker_context_renders_sections() {
+    let (_dir, db, _path) = open_temp();
+    let parent = db
+        .create_task(&spec("upstream parent"), T0)
+        .expect("parent");
+    let mut child_spec = spec("child body task");
+    child_spec.body = Some("do the thing".into());
+    child_spec.parents = vec![parent.id.clone()];
+    let child = db.create_task(&child_spec, T0).expect("child");
+    let opts = CompleteOpts {
+        summary: Some("parent handoff summary".into()),
+        ..Default::default()
+    };
+    assert!(
+        db.complete_task(&parent.id, &opts, T0 + 1)
+            .expect("complete")
+    );
+    db.add_comment(&child.id, "worker-a", "first note", T0 + 2)
+        .expect("comment");
+    let ctx = db.build_worker_context(&child.id, T0 + 3).expect("ctx");
+    assert!(ctx.contains("# Kanban task"), "{ctx}");
+    assert!(ctx.contains("do the thing"), "{ctx}");
+    assert!(ctx.contains("## Parent task results"), "{ctx}");
+    assert!(ctx.contains("parent handoff summary"), "{ctx}");
+    assert!(ctx.contains("comment from worker `worker-a`"), "{ctx}");
+    assert!(ctx.contains("first note"), "{ctx}");
+    assert!(matches!(
+        db.build_worker_context("t_missing", T0),
+        Err(KanbanError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn link_demotes_ready_child_gated_by_open_parent() {
+    let (_dir, db, _path) = open_temp();
+    let parent = db.create_task(&spec("p"), T0).expect("parent");
+    let child = db.create_task(&spec("c"), T0).expect("child");
+    assert_eq!(
+        db.get_task(&child.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Ready
+    );
+    assert!(db.link_tasks(&parent.id, &child.id).expect("link"));
+    assert_eq!(
+        db.get_task(&child.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Todo
+    );
+    let kinds: Vec<String> = db
+        .list_events(&child.id)
+        .expect("events")
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(kinds.iter().any(|k| k == "dependency_wait"), "{kinds:?}");
 }

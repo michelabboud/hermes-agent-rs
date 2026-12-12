@@ -1633,3 +1633,88 @@ fn longtail_commands_run_end_to_end() {
         stderr(&out)
     );
 }
+
+#[test]
+fn kanban_cli_board_lifecycle_smoke() {
+    // Stage-2 wiring: `hermes kanban` runs the profile-local board
+    // verbs for real over <profile>/kanban.db; unsupported board
+    // verbs refuse by name with exit 1.
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+
+    let out = run(root, &["kanban", "init"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("kanban.db"), "got: {}", stdout(&out));
+
+    let out = run(root, &["kanban", "create", "smoke task one"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let created = stdout(&out);
+    let task_id = created
+        .split_whitespace()
+        .next()
+        .expect("create prints the task id first")
+        .to_owned();
+    assert!(task_id.starts_with("t_"), "got: {created}");
+
+    let out = run(root, &["kanban", "list"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("smoke task one"),
+        "got: {}",
+        stdout(&out)
+    );
+
+    let out = run(root, &["kanban", "show", &task_id]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains(&task_id), "got: {}", stdout(&out));
+
+    let out = run(root, &["kanban", "comment", &task_id, "smoke", "note"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out = run(root, &["kanban", "complete", &task_id, "--result", "done"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out = run(root, &["kanban", "stats", "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let stats: serde_json::Value =
+        serde_json::from_str(&stdout(&out)).expect("stats --json parses");
+    assert_eq!(stats["by_status"]["done"], 1, "got: {stats}");
+
+    let out = run(root, &["kanban", "dispatch"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("promoted"), "got: {}", stdout(&out));
+
+    let out = run(root, &["kanban", "gc"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let out = run(root, &["kanban", "repair"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("integrity ok"),
+        "got: {}",
+        stdout(&out)
+    );
+
+    // Unsupported multi-board verb: named refusal, exit 1.
+    let out = run(root, &["kanban", "boards", "create", "other-board"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("hermes kanban boards create: not available in this build:"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("Nothing was changed."),
+        "got: {}",
+        stderr(&out)
+    );
+
+    // Unknown sub-verb: prescan refusal before clap, exit 1.
+    let out = run(root, &["kanban", "bogusverb"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("kanban bogusverb is not available in this build:"),
+        "got: {}",
+        stderr(&out)
+    );
+}

@@ -1190,6 +1190,8 @@ enum Command {
     Memory(MemoryArgs),
     /// MCP servers (`mcp list`)
     Mcp(McpArgs),
+    /// Multi-profile collaboration board (`kanban boards/list/create/...`)
+    Kanban(KanbanArgs),
     /// Self-update from remote checkpoint tags (`--check` reports
     /// without applying; default applies in the foreground)
     Update(UpdateArgs),
@@ -1372,6 +1374,7 @@ const KNOWN_TOP_LEVEL_COMMANDS: &[&str] = &[
     "tools",
     "memory",
     "mcp",
+    "kanban",
     "update",
     "restart-services",
 ];
@@ -1709,6 +1712,58 @@ const KNOWN_SUBVERBS: &[(&str, &[&str])] = &[
             "disable",
         ],
     ),
+    (
+        "kanban",
+        &[
+            "init",
+            "boards",
+            "create",
+            "swarm",
+            "list",
+            "ls",
+            "show",
+            "assign",
+            "set-model",
+            "reclaim",
+            "reassign",
+            "diagnostics",
+            "diag",
+            "link",
+            "unlink",
+            "claim",
+            "comment",
+            "attach",
+            "attachments",
+            "attach-rm",
+            "complete",
+            "edit",
+            "block",
+            "schedule",
+            "unblock",
+            "request-review",
+            "request-changes",
+            "reopen-review",
+            "promote",
+            "archive",
+            "tail",
+            "dispatch",
+            "daemon",
+            "watch",
+            "stats",
+            "notify-subscribe",
+            "notify-list",
+            "notify-unsubscribe",
+            "log",
+            "runs",
+            "heartbeat",
+            "assignees",
+            "context",
+            "specify",
+            "decompose",
+            "gc",
+            "repair",
+        ],
+    ),
 ];
 
 /// The one honest line for an unknown sub-verb of a known
@@ -1873,6 +1928,627 @@ struct RestartServicesArgs {
     /// Old tui-gateway pids (comma-separated) to wait for
     #[arg(long = "tui-pids", value_name = "PID,PID", hide = true)]
     tui_pids: Option<String>,
+}
+
+/// `hermes kanban [--board <slug>] <verb>`: the profile-local
+/// board over `hermes-kanban` (upstream `hermes_cli/kanban_parser.py`
+/// tree). Only the profile's own default board exists in this
+/// build; verbs the kernel backs run for real, the rest refuse
+/// by name (exit 1, nothing changed) in `run_kanban_verb`.
+#[derive(Args, Debug, Default)]
+struct KanbanArgs {
+    /// Board slug to operate on. Only `default` (or omitted)
+    /// exists in this build; any other slug refuses by name.
+    #[arg(
+        long = "board",
+        value_name = "SLUG",
+        help = "Board slug (only 'default' exists in this build)"
+    )]
+    board: Option<String>,
+    #[command(subcommand)]
+    verb: Option<KanbanCommand>,
+}
+
+#[derive(Args, Debug, Default)]
+struct KanbanBoardsArgs {
+    #[command(subcommand)]
+    verb: Option<BoardsCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum BoardsCommand {
+    /// List boards with task counts (only `default` exists)
+    #[command(alias = "ls")]
+    List {
+        /// Include archived boards too (accepted; only `default` exists)
+        #[arg(long = "all", help = "Include archived boards too")]
+        all: bool,
+    },
+    /// Create a board (not available in this build)
+    #[command(alias = "new")]
+    Create {
+        slug: String,
+        #[arg(long = "name", help = "Display name (not available in this build)")]
+        name: Option<String>,
+        #[arg(
+            long = "description",
+            help = "Optional description (not available in this build)"
+        )]
+        description: Option<String>,
+        #[arg(long = "icon", help = "Dashboard icon (not available in this build)")]
+        icon: Option<String>,
+        #[arg(long = "color", help = "Dashboard color (not available in this build)")]
+        color: Option<String>,
+        #[arg(
+            long = "switch",
+            help = "Switch after creating (not available in this build)"
+        )]
+        switch: bool,
+        #[arg(
+            long = "default-workdir",
+            help = "Default workdir (not available in this build)"
+        )]
+        default_workdir: Option<String>,
+    },
+    /// Archive or delete a board (not available in this build)
+    #[command(alias = "remove", alias = "delete")]
+    Rm {
+        slug: String,
+        #[arg(
+            long = "delete",
+            help = "Delete instead of archive (not available in this build)"
+        )]
+        delete: bool,
+    },
+    /// Set the active board (not available in this build)
+    #[command(alias = "use")]
+    Switch { slug: String },
+    /// Print the active board slug (`default`)
+    #[command(alias = "current")]
+    Show,
+    /// Rename a board (not available in this build)
+    Rename { slug: String, name: String },
+    /// Set a board default workdir (not available in this build)
+    #[command(name = "set-default-workdir")]
+    SetDefaultWorkdir {
+        #[arg(
+            value_name = "PATH",
+            help = "Absolute path (not available in this build)"
+        )]
+        path: Option<String>,
+    },
+    /// Export a board archive (not available in this build)
+    Export {
+        #[arg(value_name = "SLUG", help = "Board slug (not available in this build)")]
+        slug: Option<String>,
+        #[arg(
+            short = 'o',
+            long = "output",
+            help = "Archive path (not available in this build)"
+        )]
+        output: Option<String>,
+    },
+    /// Import a board archive (not available in this build)
+    Import {
+        archive: String,
+        #[arg(
+            long = "as",
+            value_name = "SLUG",
+            help = "Imported slug (not available in this build)"
+        )]
+        as_slug: Option<String>,
+        #[arg(
+            long = "switch",
+            help = "Switch afterwards (not available in this build)"
+        )]
+        switch: bool,
+    },
+}
+
+#[derive(Args, Debug, Default)]
+struct KanbanCreateArgs {
+    /// Task title
+    title: String,
+    /// Optional opening post
+    #[arg(long = "body", help = "Optional opening post")]
+    body: Option<String>,
+    /// Profile name to assign
+    #[arg(long = "assignee", help = "Profile name to assign")]
+    assignee: Option<String>,
+    /// Parent task id (repeatable)
+    #[arg(long = "parent", help = "Parent task id (repeatable)")]
+    parent: Vec<String>,
+    /// Priority tiebreaker
+    #[arg(long = "priority", default_value_t = 0, help = "Priority tiebreaker")]
+    priority: i64,
+    /// Park in triage instead of the normal initial status
+    #[arg(
+        long = "triage",
+        help = "Park in triage instead of the normal initial status"
+    )]
+    triage: bool,
+    /// Dedup key: an existing non-archived task with this key is returned
+    #[arg(long = "idempotency-key", help = "Dedup key for the created task")]
+    idempotency_key: Option<String>,
+    /// Max runtime in seconds
+    #[arg(
+        long = "max-runtime",
+        value_name = "SECONDS",
+        help = "Max runtime in seconds"
+    )]
+    max_runtime: Option<i64>,
+    /// Author recorded on the task (default: user)
+    #[arg(
+        long = "created-by",
+        default_value = "user",
+        help = "Author recorded on the task"
+    )]
+    created_by: String,
+    /// Skill to preload (repeatable)
+    #[arg(long = "skill", help = "Skill to preload (repeatable)")]
+    skill: Vec<String>,
+    /// Refused by name when set (no project worktree resolution in this build)
+    #[arg(
+        long = "project",
+        help = "Project id (not available in this build: refused)"
+    )]
+    project: Option<String>,
+    /// Refused by name when set (worktree tasks need workspace resolution)
+    #[arg(
+        long = "branch",
+        help = "Branch name (not available in this build: refused)"
+    )]
+    branch: Option<String>,
+    /// Refused by name when set (explicit workspace paths are not resolved in this build)
+    #[arg(
+        long = "workspace",
+        help = "Workspace spec (not available in this build: refused)"
+    )]
+    workspace: Option<String>,
+}
+
+#[derive(Args, Debug, Default)]
+struct KanbanSwarmArgs {
+    /// Swarm goal / final outcome (root card title)
+    goal: String,
+    /// Worker spec `PROFILE:TITLE[:SKILL,SKILL]` (repeatable, required)
+    #[arg(
+        long = "worker",
+        value_name = "PROFILE:TITLE[:SKILL,SKILL]",
+        help = "Worker spec (repeatable, required)"
+    )]
+    worker: Vec<String>,
+    /// Verifier profile (required)
+    #[arg(long = "verifier", required = true, help = "Verifier profile")]
+    verifier: String,
+    /// Synthesizer/writer profile (required)
+    #[arg(
+        long = "synthesizer",
+        required = true,
+        help = "Synthesizer/writer profile"
+    )]
+    synthesizer: String,
+    /// Creator/anchor profile recorded on the cards
+    #[arg(long = "created-by", help = "Creator/anchor profile")]
+    created_by: Option<String>,
+    /// Dedup key for the root card
+    #[arg(long = "idempotency-key", help = "Dedup key for the root card")]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Args, Debug, Default)]
+struct KanbanListArgs {
+    /// Filter by assignee profile
+    #[arg(long = "assignee", help = "Filter by assignee profile")]
+    assignee: Option<String>,
+    /// Filter by status
+    #[arg(
+        long = "status",
+        help = "Filter by status (triage, todo, ready, running, blocked, review, done, archived, scheduled)"
+    )]
+    status: Option<String>,
+    /// Filter by tenant
+    #[arg(long = "tenant", help = "Filter by tenant")]
+    tenant: Option<String>,
+    /// Include archived tasks (default-excluded unless --status archived)
+    #[arg(long = "archived", help = "Include archived tasks")]
+    archived: bool,
+    /// Emit machine-readable JSON
+    #[arg(long = "json", help = "Emit machine-readable JSON")]
+    json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum KanbanCommand {
+    /// Create kanban.db if missing (idempotent)
+    Init,
+    /// Board management (only the profile-local `default` board exists)
+    Boards(KanbanBoardsArgs),
+    /// Create a task
+    Create(KanbanCreateArgs),
+    /// Build a swarm graph: root + workers + verifier + synthesizer
+    Swarm(KanbanSwarmArgs),
+    /// List tasks
+    #[command(alias = "ls")]
+    List(KanbanListArgs),
+    /// Show one task (and its comments)
+    Show {
+        task_id: String,
+        #[arg(long = "json", help = "Emit machine-readable JSON")]
+        json: bool,
+    },
+    /// Assign (or with profile `none`, unassign) a task
+    Assign { task_id: String, profile: String },
+    /// Pin (or clear with `none`) a task's model override
+    #[command(name = "set-model")]
+    SetModel {
+        task_id: String,
+        #[arg(value_name = "MODEL", help = "Model to pin, or 'none' to clear")]
+        model: Option<String>,
+        #[arg(long = "provider", help = "Provider to pin alongside the model")]
+        provider: Option<String>,
+    },
+    /// Release an active worker claim on a running task
+    Reclaim {
+        task_id: String,
+        #[arg(long = "reason", help = "Human-readable reason recorded on the event")]
+        reason: Option<String>,
+    },
+    /// Reassign a task, optionally reclaiming first
+    Reassign {
+        task_id: String,
+        profile: String,
+        #[arg(long = "reclaim", help = "Release any active claim before reassigning")]
+        reclaim: bool,
+        #[arg(long = "reason", help = "Reason recorded when reclaiming")]
+        reason: Option<String>,
+    },
+    /// List active diagnostics (not available in this build)
+    #[command(alias = "diag")]
+    Diagnostics {
+        #[arg(value_name = "ARGS", num_args = 0.., help = "Not available in this build")]
+        args: Vec<String>,
+    },
+    /// Add a parent->child dependency
+    Link { parent_id: String, child_id: String },
+    /// Remove a parent->child dependency
+    Unlink { parent_id: String, child_id: String },
+    /// Claim a ready task for a worker identity
+    Claim {
+        task_id: String,
+        #[arg(long = "ttl", default_value_t = 900, help = "Claim TTL in seconds")]
+        ttl: i64,
+        #[arg(
+            long = "claimer",
+            default_value = "cli",
+            help = "Claimer identity recorded on the run"
+        )]
+        claimer: String,
+    },
+    /// Comment on a task
+    Comment {
+        task_id: String,
+        #[arg(value_name = "TEXT", num_args = 1.., help = "Comment body")]
+        text: Vec<String>,
+        #[arg(long = "author", default_value = "user", help = "Author name")]
+        author: String,
+        #[arg(
+            long = "max-len",
+            value_name = "N",
+            help = "Trim the stored comment to N characters"
+        )]
+        max_len: Option<usize>,
+    },
+    /// Attach a local file to a task
+    Attach {
+        task_id: String,
+        path: String,
+        #[arg(
+            long = "content-type",
+            help = "MIME type (default: guessed from the extension)"
+        )]
+        content_type: Option<String>,
+        #[arg(long = "name", help = "Stored filename (default: the source basename)")]
+        name: Option<String>,
+        #[arg(long = "author", default_value = "user", help = "uploaded_by label")]
+        author: String,
+    },
+    /// List a task's attachments
+    Attachments {
+        task_id: String,
+        #[arg(long = "json", help = "Emit machine-readable JSON")]
+        json: bool,
+    },
+    /// Delete an attachment (not available in this build)
+    #[command(name = "attach-rm")]
+    AttachRm { attachment_id: i64 },
+    /// Mark one or more tasks done
+    Complete {
+        #[arg(value_name = "TASK_IDS", num_args = 1.., help = "One or more task ids")]
+        task_ids: Vec<String>,
+        #[arg(long = "result", help = "Result summary")]
+        result: Option<String>,
+        #[arg(
+            long = "summary",
+            help = "Structured handoff summary (falls back to --result)"
+        )]
+        summary: Option<String>,
+        #[arg(long = "metadata", help = "JSON dict stored on the closing run")]
+        metadata: Option<String>,
+        #[arg(long = "force", help = "Override the live-claim guard")]
+        force: bool,
+    },
+    /// Edit task title/body/priority/result
+    Edit {
+        task_id: String,
+        #[arg(long = "title", help = "Replace the task title")]
+        title: Option<String>,
+        #[arg(long = "body", help = "Replace the task body")]
+        body: Option<String>,
+        #[arg(long = "priority", help = "Replace the task priority")]
+        priority: Option<i64>,
+        #[arg(long = "result", help = "Backfilled task result text for a done task")]
+        result: Option<String>,
+    },
+    /// Mark a task blocked (typed kind optional)
+    Block {
+        task_id: String,
+        #[arg(value_name = "REASON", num_args = 0.., help = "Reason (also appended as a comment)")]
+        reason: Vec<String>,
+        #[arg(
+            long = "kind",
+            help = "Typed block kind: dependency, needs_input, capability, transient"
+        )]
+        kind: Option<String>,
+        #[arg(
+            long = "ids",
+            value_name = "TASK_IDS",
+            help = "Additional task ids to block with the same reason"
+        )]
+        ids: Vec<String>,
+    },
+    /// Park a task in Scheduled until a deadline
+    Schedule {
+        task_id: String,
+        #[arg(value_name = "REASON", num_args = 0.., help = "Reason/timing note")]
+        reason: Vec<String>,
+        #[arg(
+            long = "until",
+            value_name = "ISO8601",
+            help = "Wake deadline (ISO8601 with offset)"
+        )]
+        until: Option<String>,
+        #[arg(
+            long = "ids",
+            value_name = "TASK_IDS",
+            help = "Additional task ids to schedule"
+        )]
+        ids: Vec<String>,
+    },
+    /// Return blocked/scheduled tasks to ready (or todo behind open parents)
+    Unblock {
+        #[arg(value_name = "TASK_IDS", num_args = 1.., help = "One or more task ids")]
+        task_ids: Vec<String>,
+        #[arg(long = "reason", help = "Optional reason recorded as a comment first")]
+        reason: Option<String>,
+    },
+    /// Move a task to review (implementation done, awaiting review)
+    #[command(name = "request-review")]
+    RequestReview {
+        task_id: String,
+        #[arg(
+            long = "summary",
+            help = "What was implemented and how it was verified"
+        )]
+        summary: Option<String>,
+        #[arg(
+            long = "reviewer",
+            help = "Optional reviewer profile; reassigns before review"
+        )]
+        reviewer: Option<String>,
+        #[arg(long = "metadata", help = "JSON object with reviewer handoff facts")]
+        metadata: Option<String>,
+        #[arg(long = "force", help = "Override the live-claim guard")]
+        force: bool,
+    },
+    /// Reviewer verdict: return the active review run to its implementer
+    #[command(name = "request-changes")]
+    RequestChanges {
+        task_id: String,
+        #[arg(value_name = "REASON", num_args = 1.., help = "Concrete changes required")]
+        reason: Vec<String>,
+    },
+    /// Send review tasks back for changes (review -> ready/todo)
+    #[command(name = "reopen-review")]
+    ReopenReview {
+        #[arg(value_name = "TASK_IDS", num_args = 1.., help = "One or more task ids")]
+        task_ids: Vec<String>,
+        #[arg(long = "reason", help = "Optional reason recorded as a comment first")]
+        reason: Option<String>,
+    },
+    /// Manually move todo/blocked tasks to ready
+    Promote {
+        task_id: String,
+        #[arg(value_name = "REASON", num_args = 0.., help = "Audit-trail reason")]
+        reason: Vec<String>,
+        #[arg(
+            long = "ids",
+            value_name = "TASK_IDS",
+            help = "Additional task ids to promote"
+        )]
+        ids: Vec<String>,
+        #[arg(
+            long = "dry-run",
+            help = "Refused by name in this build (no dry-run kernel op)"
+        )]
+        dry_run: bool,
+        #[arg(long = "json", help = "Emit machine-readable JSON result")]
+        json: bool,
+    },
+    /// Archive tasks (or permanently delete already-archived ones with --rm)
+    Archive {
+        #[arg(value_name = "TASK_IDS", num_args = 0.., help = "Task ids to archive")]
+        task_ids: Vec<String>,
+        #[arg(
+            long = "rm",
+            value_name = "TASK_IDS",
+            help = "Permanently delete already-archived task ids"
+        )]
+        purge_ids: Vec<String>,
+    },
+    /// Follow a task's event stream
+    Tail {
+        task_id: String,
+        #[arg(
+            long = "interval",
+            default_value_t = 1.0,
+            help = "Poll interval in seconds"
+        )]
+        interval: f64,
+    },
+    /// One dispatcher pass: reclaim stale leases, promote ready tasks
+    Dispatch {
+        #[arg(
+            long = "dry-run",
+            help = "Refused by name in this build (no dry-run kernel op)"
+        )]
+        dry_run: bool,
+        #[arg(
+            long = "max",
+            value_name = "N",
+            help = "Accepted for parity; this pass spawns no workers"
+        )]
+        max: Option<usize>,
+        #[arg(
+            long = "failure-limit",
+            default_value_t = 2,
+            help = "Consecutive failures before auto-block"
+        )]
+        failure_limit: i64,
+        #[arg(long = "json", help = "Emit machine-readable JSON")]
+        json: bool,
+    },
+    /// Run the dispatcher daemon loop (not available in this build; use `gateway start`)
+    Daemon {
+        #[arg(value_name = "ARGS", num_args = 0.., help = "Not available in this build")]
+        args: Vec<String>,
+    },
+    /// Live-stream task events to the terminal (Ctrl+C to exit)
+    Watch {
+        #[arg(
+            long = "assignee",
+            help = "Only show events for tasks assigned to this profile"
+        )]
+        assignee: Option<String>,
+        #[arg(long = "tenant", help = "Only show events from tasks in this tenant")]
+        tenant: Option<String>,
+        #[arg(long = "kinds", help = "Comma-separated event kinds to include")]
+        kinds: Option<String>,
+        #[arg(
+            long = "interval",
+            default_value_t = 0.5,
+            help = "Poll interval in seconds"
+        )]
+        interval: f64,
+    },
+    /// Per-status + per-assignee counts
+    Stats {
+        #[arg(long = "json", help = "Emit machine-readable JSON")]
+        json: bool,
+    },
+    /// Subscribe a gateway source to task events (not available in this build)
+    NotifySubscribe {
+        #[arg(value_name = "ARGS", num_args = 0.., help = "Not available in this build")]
+        args: Vec<String>,
+    },
+    /// List notification subscriptions (not available in this build)
+    NotifyList {
+        #[arg(value_name = "ARGS", num_args = 0.., help = "Not available in this build")]
+        args: Vec<String>,
+    },
+    /// Remove a gateway subscription (not available in this build)
+    NotifyUnsubscribe {
+        #[arg(value_name = "ARGS", num_args = 0.., help = "Not available in this build")]
+        args: Vec<String>,
+    },
+    /// Print the worker log for a task (not available in this build)
+    Log { task_id: String },
+    /// Show attempt history for a task
+    Runs {
+        task_id: String,
+        #[arg(long = "json", help = "Emit machine-readable JSON")]
+        json: bool,
+    },
+    /// Emit a heartbeat event for a running task
+    Heartbeat {
+        task_id: String,
+        #[arg(long = "note", help = "Optional short note attached to the heartbeat")]
+        note: Option<String>,
+    },
+    /// List known profiles + per-profile task counts on this board
+    Assignees {
+        #[arg(long = "json", help = "Emit machine-readable JSON")]
+        json: bool,
+    },
+    /// Print the full context a worker sees for a task
+    Context { task_id: String },
+    /// Flesh out a triage task with explicit --title/--body (the LLM specifier is not wired)
+    Specify {
+        task_id: String,
+        #[arg(long = "title", help = "Replacement title")]
+        title: Option<String>,
+        #[arg(long = "body", help = "Replacement body")]
+        body: Option<String>,
+        #[arg(long = "assignee", help = "Profile to assign")]
+        assignee: Option<String>,
+        #[arg(long = "author", help = "Author recorded on the specifier event")]
+        author: Option<String>,
+        #[arg(
+            long = "all",
+            help = "Refused by name in this build (one task at a time)"
+        )]
+        all: bool,
+    },
+    /// Decompose a triage task into explicit --child cards
+    Decompose {
+        task_id: String,
+        #[arg(
+            long = "child",
+            value_name = "PROFILE|TITLE",
+            help = "Child card 'PROFILE|TITLE' or 'TITLE' (repeatable, required)"
+        )]
+        child: Vec<String>,
+        #[arg(
+            long = "author",
+            help = "Author recorded on the children (default: user)"
+        )]
+        author: Option<String>,
+        #[arg(
+            long = "all",
+            help = "Refused by name in this build (one task at a time)"
+        )]
+        all: bool,
+    },
+    /// Garbage-collect old events and worker logs
+    Gc {
+        #[arg(
+            long = "event-retention-days",
+            default_value_t = 30,
+            help = "Delete events for terminal tasks older than N days (0 disables)"
+        )]
+        event_retention_days: i64,
+        #[arg(
+            long = "log-retention-days",
+            default_value_t = 30,
+            help = "Delete worker log files older than N days (0 disables)"
+        )]
+        log_retention_days: i64,
+    },
+    /// Check kanban.db integrity; auto-repair index-only corruption
+    Repair {
+        #[arg(long = "json", help = "Emit the repair report as JSON")]
+        json: bool,
+    },
 }
 
 /// `hermes gateway [verb]`: bare (or `run`) serves in the
@@ -5726,10 +6402,14 @@ fn cli_tool_registry_with_runner_and_clarify(
     // skill view, terminal) is built by the shared agent-crate
     // builder; the CLI layers its memory + cronjob tools on top.
     // Wave-10 W6 layers session_search (read-only own-profile DB),
-    // todo_list (per-session state_meta), delegate_task (injected
-    // child-turn seam), and execute_code (fresh python3 subprocess,
-    // approval-gated like terminal) on the same builder. Daemon
-    // turns use the core builder alone and do not get these tools.
+    // todo_list (per-session state_meta), and delegate_task
+    // (injected child-turn seam) on the same builder. Daemon
+    // turns use the core builder alone and do not get these
+    // tools. `execute_code` registers in the core builder over a
+    // persistent python3 kernel (stage-2 wave); the CLI approval
+    // gate (`approval.rs`) still classifies its Python source
+    // exactly like a terminal command before dispatch, so this
+    // cannot bypass terminal approvals.
     let registry =
         hermes_agent::turn_factory::build_core_tool_registry(skills_roots, profile_home, secrets)?;
     register_memory_tool(&registry, profile_home).map_err(|e| e.to_string())?;
@@ -5739,8 +6419,6 @@ fn cli_tool_registry_with_runner_and_clarify(
     register_todo_tool(&registry, store, session_id).map_err(|e| e.to_string())?;
     register_delegate_tool(&registry, profile_home, session_id, delegate_turn)
         .map_err(|e| e.to_string())?;
-    let base_dir = registry.base_dir().to_path_buf();
-    register_execute_code_tool(&registry, &base_dir).map_err(|e| e.to_string())?;
     register_clarify_tool(&registry, profile_home, clarify_prompt).map_err(|e| e.to_string())?;
     Ok(registry)
 }
@@ -6889,6 +7567,14 @@ fn delegate_turn_fn_for(
     }
 }
 
+/// Actions this build truly supports (upstream
+/// `DELEGATE_TASK_SCHEMA` action enum, `agent/subagents/registry.py`
+/// `_CONTROL_ACTIONS` plus `continuation.py`): spawn, list/status,
+/// and stop. `steer` and `continue` are recognized upstream actions
+/// this build refuses by name (see the refusal helpers below).
+const DELEGATE_SUPPORTED_ACTIONS: [&str; 4] = ["spawn", "list", "status", "stop"];
+const DELEGATE_UNSUPPORTED_ACTIONS: [&str; 2] = ["steer", "continue"];
+
 /// Register the real `delegate_task` tool (upstream
 /// `tools/delegate_task_tool.py`, toolset `delegation`). Subset of
 /// the upstream schema: `tasks[]` of `{goal, context}` plus the
@@ -6896,7 +7582,14 @@ fn delegate_turn_fn_for(
 /// through the cron crate's [`hermes_cron::DelegateRunner`] over
 /// the injected child-turn seam and are awaited synchronously in
 /// this build (upstream top-level calls run in the background);
-/// children never receive the blocked tools above.
+/// children never receive the blocked tools above. Live control:
+/// the runner is shared for this registry's lifetime, so
+/// `action='stop'` really fires a running child's cancellation
+/// token; `list`/`status` read this conversation's persisted
+/// delegation records. `steer` has no live-child channel in this
+/// build (child turns receive a prompt and a cancellation token
+/// only) and `continue` has no persisted child resume spec, so
+/// both return named refusals instead of faking delivery.
 fn register_delegate_tool(
     registry: &HermesToolRegistry,
     profile_home: &Path,
@@ -6914,7 +7607,9 @@ fn register_delegate_tool(
              at depth 1 of 1 (children cannot delegate further). This build runs tasks \
              synchronously: the call waits for each child (up to 600s per task) and returns its \
              final text inline; a task still running at the wait is reported with its \
-             delegation id."
+             delegation id. Live control via action: 'list'/'status' returns this conversation's \
+             delegations (subagent_id, goal, state); 'stop' with subagent_id cancels a \
+             pending/running child; 'steer' and 'continue' return named refusals in this build."
                 .to_owned(),
         parameters: serde_json::json!({
             "type": "object",
@@ -6933,16 +7628,34 @@ fn register_delegate_tool(
                     }
                 },
                 "goal": {"type": "string", "description": "Legacy single-task shape: what this subagent should accomplish."},
-                "context": {"type": "string", "description": "Legacy single-task shape: background for the child."}
+                "context": {"type": "string", "description": "Legacy single-task shape: background for the child."},
+                "action": {"type": "string", "enum": ["spawn", "list", "status", "steer", "stop", "continue"], "default": "spawn", "description": "Live control of delegations: 'list'/'status' = this conversation's subagent_id/goal/state records; 'stop' = cancel one child by subagent_id; 'steer'/'continue' are recognized but refused by name in this build. Omit or 'spawn' to run tasks; control actions ignore tasks."},
+                "subagent_id": {"type": "string", "description": "Required for action='steer'/'stop'/'continue' (ids from spawn results or action='list')."},
+                "message": {"type": "string", "description": "Required for action='steer' (course correction) and 'continue' (the child's next instruction)."}
             },
             "required": []
         }),
     };
+    // One shared runner per registry: its cancellation-token map is
+    // what makes action='stop' real for children this registry
+    // spawned (a per-call runner would lose the token). All store
+    // access goes through this runner (a second `CronStore::open`
+    // would block on the exclusive writer flock), and the cell is
+    // released once no delegation is live (see
+    // `delegate_drop_runner_if_idle`).
+    let runner_cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
         let home = home.clone();
         let parent_session = parent_session.clone();
         let delegate_turn = delegate_turn.clone();
-        async move { Ok(delegate_tool_payload(&home, &parent_session, &delegate_turn, &args).await) }
+        let runner_cell = runner_cell.clone();
+        async move {
+            Ok(
+                delegate_tool_payload(&home, &parent_session, &delegate_turn, &runner_cell, &args)
+                    .await,
+            )
+        }
     });
     registry.register_with_handler(spec, handler)
 }
@@ -6955,12 +7668,375 @@ fn delegate_tool_error(message: impl Into<String>) -> serde_json::Value {
 /// through the delegation runner, then wait each to a terminal
 /// state (bounded). Per-task failures ride in `results`; batch
 /// validation failures change nothing.
+/// The registry-lifetime shared runner, opened lazily over the
+/// profile's `cron.db` (retried on the next call when the open
+/// fails, so a transient store failure stays an honest per-call
+/// error instead of a poisoned cell).
+fn delegate_runner_for(
+    profile_home: &Path,
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+) -> Result<Arc<hermes_cron::DelegateRunner>, String> {
+    let mut slot = cell
+        .lock()
+        .map_err(|_| "delegate_task: delegation runner lock poisoned".to_owned())?;
+    if let Some(runner) = slot.as_ref() {
+        return Ok(runner.clone());
+    }
+    let store = hermes_cron::CronStore::open(&profile_home.join("cron.db"))
+        .map_err(|e| format!("delegate_task: cannot open delegation store: {e}"))?;
+    let runner = Arc::new(hermes_cron::DelegateRunner::new(Arc::new(store)));
+    *slot = Some(runner.clone());
+    Ok(runner)
+}
+
+/// Named refusal/error payload listing what this build supports.
+fn delegate_action_error(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({
+        "success": false,
+        "error": message.into(),
+        "supported_actions": DELEGATE_SUPPORTED_ACTIONS,
+        "unsupported_actions": DELEGATE_UNSUPPORTED_ACTIONS,
+    })
+}
+
+fn delegate_not_live_error(sid: &str) -> serde_json::Value {
+    delegate_action_error(format!(
+        "No live subagent '{sid}' in this conversation's spawn tree. It may have already \
+         finished (its result is in action='list'), or the id is unknown/not yours. \
+         Use action='list' to see this conversation's delegations."
+    ))
+}
+
+/// This conversation's owned delegation row for `sid`, if any
+/// (ownership = persisted `parent_session`, upstream registry.py
+/// `_owns_subagent_record` durable-lineage tier).
+fn delegate_owned_row(
+    runner: &hermes_cron::DelegateRunner,
+    parent_session: &str,
+    sid: &str,
+) -> Result<Option<hermes_cron::DelegationRecord>, String> {
+    Ok(runner
+        .list_records()
+        .map_err(|e| format!("delegate_task: cannot read delegation '{sid}': {e}"))?
+        .into_iter()
+        .find(|row| row.id == sid && row.parent_session.as_deref() == Some(parent_session)))
+}
+
+/// Release the shared runner (and its store's exclusive writer
+/// flock) once no delegation is pending/running, so short-lived
+/// `CronStore::open` callers (cronjob tool, tests) never block
+/// behind an idle registry. While a child is still running the
+/// runner — and its cancellation token — stay alive.
+fn delegate_drop_runner_if_idle(
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+) {
+    let Ok(mut slot) = cell.lock() else {
+        return;
+    };
+    let Some(runner) = slot.as_ref() else {
+        return;
+    };
+    let any_live = runner
+        .list_records()
+        .map(|rows| rows.iter().any(|row| !row.state.is_terminal()))
+        .unwrap_or(false);
+    if !any_live {
+        *slot = None;
+    }
+}
+
+fn delegate_required_sid(
+    args: &serde_json::Value,
+    action: &str,
+) -> Result<String, serde_json::Value> {
+    let sid = args
+        .get("subagent_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if sid.is_empty() {
+        return Err(delegate_action_error(format!(
+            "action='{action}' requires subagent_id (from the spawn response results or action='list')."
+        )));
+    }
+    Ok(sid)
+}
+
+fn delegate_required_message(
+    args: &serde_json::Value,
+    action: &str,
+) -> Result<String, serde_json::Value> {
+    let message = args
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if message.is_empty() {
+        return Err(delegate_action_error(format!(
+            "action='{action}' requires a non-empty 'message'."
+        )));
+    }
+    Ok(message)
+}
+
+/// `action='list'`/`'status'`: this conversation's persisted
+/// delegation records (upstream `_list_payload` shape; model and
+/// live transcript do not exist in this build's records and are
+/// reported as such, never invented).
+fn delegate_list_payload(
+    profile_home: &Path,
+    parent_session: &str,
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+    action: &str,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let runner = match delegate_runner_for(profile_home, cell) {
+        Ok(runner) => runner,
+        Err(e) => return delegate_action_error(e),
+    };
+    let rows = match runner.list_records() {
+        Ok(rows) => rows,
+        Err(e) => {
+            return delegate_action_error(format!("delegate_task: cannot list delegations: {e}"));
+        }
+    };
+    let only = args
+        .get("subagent_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let now_ts = jiff::ZonedDateTime::now().timestamp().as_second();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for row in &rows {
+        if row.parent_session.as_deref() != Some(parent_session) {
+            continue;
+        }
+        if !only.is_empty() && row.id != only {
+            continue;
+        }
+        let goal: String = row.prompt.chars().take(200).collect();
+        let since = row.started_ts.unwrap_or(row.created_ts);
+        entries.push(serde_json::json!({
+            "subagent_id": row.id,
+            "parent_id": row.parent_session,
+            "goal": goal,
+            "status": row.state.as_str(),
+            "state": row.state.as_str(),
+            "running_seconds": (now_ts - since).max(0),
+            "accepting_steer": false,
+            "live_transcript": null,
+        }));
+    }
+    if !only.is_empty() && entries.is_empty() {
+        return delegate_not_live_error(only);
+    }
+    let mut payload = serde_json::json!({
+        "success": true,
+        "action": action,
+        "count": entries.len(),
+        "subagents": entries,
+    });
+    if payload["count"] == 0 {
+        payload["note"] = serde_json::json!(
+            "No delegations for this conversation yet. Spawn tasks first; finished \
+             children keep their records here with their final state."
+        );
+    }
+    payload
+}
+
+/// `action='stop'`: cancel one owned pending/running delegation
+/// through the shared runner (CAS to `cancelled` in the persisted
+/// record, then fire the child's cancellation token).
+fn delegate_stop_payload(
+    profile_home: &Path,
+    parent_session: &str,
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let sid = match delegate_required_sid(args, "stop") {
+        Ok(sid) => sid,
+        Err(payload) => return payload,
+    };
+    let runner = match delegate_runner_for(profile_home, cell) {
+        Ok(runner) => runner,
+        Err(e) => return delegate_action_error(e),
+    };
+    let row = match delegate_owned_row(&runner, parent_session, &sid) {
+        Ok(row) => row,
+        Err(e) => return delegate_action_error(e),
+    };
+    let Some(row) = row else {
+        return delegate_not_live_error(&sid);
+    };
+    if row.state.is_terminal() {
+        return delegate_action_error(format!(
+            "Subagent '{sid}' already finished (state '{}'); there is nothing to stop. \
+             Use action='list' to see this conversation's delegations.",
+            row.state.as_str()
+        ));
+    }
+    match runner.cancel(&sid) {
+        Ok(true) => serde_json::json!({
+            "success": true,
+            "action": "stop",
+            "subagent_id": sid,
+            "status": "interrupt_requested",
+            "note": "The subagent was cancelled: its record is 'cancelled' and its \
+                     cancellation token was fired, so it stops at its next iteration \
+                     boundary. Its partial result remains recorded as cancelled — \
+                     do not wait or poll.",
+        }),
+        Ok(false) => delegate_not_live_error(&sid),
+        Err(e) => delegate_action_error(format!("delegate_task: stop failed for '{sid}': {e}")),
+    }
+}
+
+/// `action='steer'` refusal: upstream queues text into the live
+/// child via `AIAgent.steer()` (registry.py `steer_subagent`);
+/// this build's child turns receive only a prompt and a
+/// `CancellationToken` — there is no channel a running child
+/// drains between iterations, and inventing a queue nothing
+/// reads would fake delivery. Refused by name; nothing sent.
+fn delegate_steer_refusal(
+    profile_home: &Path,
+    parent_session: &str,
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let sid = match delegate_required_sid(args, "steer") {
+        Ok(sid) => sid,
+        Err(payload) => return payload,
+    };
+    if let Err(payload) = delegate_required_message(args, "steer") {
+        return payload;
+    }
+    let runner = match delegate_runner_for(profile_home, cell) {
+        Ok(runner) => runner,
+        Err(e) => return delegate_action_error(e),
+    };
+    let row = match delegate_owned_row(&runner, parent_session, &sid) {
+        Ok(row) => row,
+        Err(e) => return delegate_action_error(e),
+    };
+    let Some(row) = row else {
+        return delegate_not_live_error(&sid);
+    };
+    if row.state.is_terminal() {
+        return delegate_action_error(format!(
+            "Subagent '{sid}' already finished (state '{}'); there is no live child to steer.",
+            row.state.as_str()
+        ));
+    }
+    delegate_action_error(format!(
+        "action='steer' is not supported in this build: no live-child steer channel exists \
+         (child turns receive a prompt and a cancellation token only; there is no queue a \
+         running child drains between iterations). Subagent '{sid}' was NOT messaged and \
+         keeps running unchanged. Supported actions: spawn, list, status, stop."
+    ))
+}
+
+/// `action='continue'` refusal: upstream rebuilds the finished
+/// child from a retained resume spec (route, toolsets, session id,
+/// transcript — continuation.py `_resume_spec`); this build's
+/// delegation records persist only prompt/result/state and the
+/// child-turn seam mints a fresh session per run, so a true
+/// same-conversation resume cannot be honored. Refused by name;
+/// spawn a new task instead. Nothing was run.
+fn delegate_continue_refusal(
+    profile_home: &Path,
+    parent_session: &str,
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let sid = match delegate_required_sid(args, "continue") {
+        Ok(sid) => sid,
+        Err(payload) => return payload,
+    };
+    if let Err(payload) = delegate_required_message(args, "continue") {
+        return payload;
+    }
+    let runner = match delegate_runner_for(profile_home, cell) {
+        Ok(runner) => runner,
+        Err(e) => return delegate_action_error(e),
+    };
+    let row = match delegate_owned_row(&runner, parent_session, &sid) {
+        Ok(row) => row,
+        Err(e) => return delegate_action_error(e),
+    };
+    let Some(row) = row else {
+        return delegate_action_error(format!(
+            "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
+             (unknown id, not yours, or no longer retained). Spawn a new task instead."
+        ));
+    };
+    if !row.state.is_terminal() {
+        return delegate_action_error(format!(
+            "Subagent '{sid}' is still running (state '{}'): action='continue' applies only \
+             to finished children, and action='steer' is not supported in this build. \
+             Stop it first (action='stop') or wait for it to finish.",
+            row.state.as_str()
+        ));
+    }
+    delegate_action_error(format!(
+        "action='continue' is not supported in this build: delegation records persist \
+         prompt/result/state only — not the child session id, route, toolsets, or \
+         transcript a resume would rebuild from — and the child-turn seam mints a fresh \
+         session per run. Subagent '{sid}' was NOT resumed and nothing was run. Spawn a \
+         new task with action='spawn' instead. Supported actions: spawn, list, status, stop."
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn delegate_tool_payload(
     profile_home: &Path,
     parent_session: &str,
     delegate_turn: &Option<Arc<dyn hermes_cron::TurnFn>>,
+    runner_cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
+    // Live-control actions dispatch first (upstream: synchronous,
+    // bypassing the spawn gates); spawn falls through below.
+    let action = match args.get("action") {
+        None | Some(serde_json::Value::Null) => "spawn",
+        Some(serde_json::Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                "spawn"
+            } else {
+                match trimmed {
+                    "spawn" | "list" | "status" | "steer" | "stop" | "continue" => trimmed,
+                    other => {
+                        return delegate_action_error(format!(
+                            "Unknown action '{other}'. Supported actions: spawn, list, status, \
+                             stop. 'steer' and 'continue' are recognized upstream actions but \
+                             are not supported in this build (they return named refusals)."
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return delegate_action_error(
+                "delegate_task: 'action' must be a string (spawn, list, status, steer, stop, \
+                 or continue)."
+                    .to_owned(),
+            );
+        }
+    };
+    match action {
+        "list" | "status" => {
+            return delegate_list_payload(profile_home, parent_session, runner_cell, action, args);
+        }
+        "stop" => return delegate_stop_payload(profile_home, parent_session, runner_cell, args),
+        "steer" => return delegate_steer_refusal(profile_home, parent_session, runner_cell, args),
+        "continue" => {
+            return delegate_continue_refusal(profile_home, parent_session, runner_cell, args);
+        }
+        _ => {}
+    }
     // Parse (goal, context) pairs: tasks[] wins, else legacy goal.
     let mut tasks: Vec<(String, String)> = Vec::new();
     match args.get("tasks") {
@@ -7028,15 +8104,10 @@ async fn delegate_tool_payload(
             "delegate_task is unavailable at this nesting depth (max depth {MAX_DELEGATE_DEPTH}); tasks not run, nothing changed"
         ));
     };
-    let store = match hermes_cron::CronStore::open(&profile_home.join("cron.db")) {
-        Ok(store) => Arc::new(store),
-        Err(e) => {
-            return delegate_tool_error(format!(
-                "delegate_task: cannot open delegation store: {e}"
-            ));
-        }
+    let runner = match delegate_runner_for(profile_home, runner_cell) {
+        Ok(runner) => runner,
+        Err(e) => return delegate_tool_error(e),
     };
-    let runner = hermes_cron::DelegateRunner::new(store);
     // Spawn the whole batch first (children run concurrently),
     // then wait each in order.
     let mut spawned: Vec<(usize, String, String)> = Vec::new(); // (index, goal, id)
@@ -7096,6 +8167,7 @@ async fn delegate_tool_payload(
             })),
         }
     }
+    delegate_drop_runner_if_idle(runner_cell);
     results.sort_by_key(|entry| entry["index"].as_u64().unwrap_or(0));
     let count = results.len();
     serde_json::json!({
@@ -7105,172 +8177,11 @@ async fn delegate_tool_payload(
     })
 }
 
-/// `execute_code` timeout (upstream 5-minute sandbox limit).
-const EXECUTE_CODE_TIMEOUT_SECS: u64 = 300;
-/// Head/tail cap on captured stdout/stderr (upstream shows ~50KB
-/// inline; the full text spills to a file upstream — this build
-/// truncates with a marker instead).
-const EXECUTE_CODE_MAX_OUTPUT_CHARS: usize = 50_000;
-/// Marker for capped execute_code output.
-const EXECUTE_CODE_TRUNCATION_MARKER: &str = "… [truncated]";
-
-/// Register the real `execute_code` tool (upstream
-/// `tools/code_execution_tool.py`, toolset `code_execution`).
-/// Subset of upstream: each call is a fresh `python3 -c`
-/// subprocess in the workspace directory — no persistent kernel,
-/// no `hermes_tools` helpers, `reset` accepted and ignored — with
-/// the upstream 300s timeout and output cap. The CLI approval
-/// gate classifies the code exactly like a terminal command
-/// before dispatch, so this cannot bypass terminal approvals.
-fn register_execute_code_tool(
-    registry: &HermesToolRegistry,
-    base_dir: &Path,
-) -> hermes_contracts::ContractsResult<()> {
-    let base_dir = base_dir.to_path_buf();
-    let spec = hermes_contracts::ToolSpec {
-        name: hermes_tools::EXECUTE_CODE_NAME.to_owned(),
-        description: "Run Python code in a fresh python3 subprocess (one-shot: no state persists \
-             between calls, no hermes_tools helpers; reset is accepted and ignored). \
-             Runs in the workspace directory with a 300 second timeout; stdout/stderr are \
-             capped head/tail at 50k characters. Print your final result to stdout. \
-             For shell commands use terminal instead."
-            .to_owned(),
-        parameters: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "code": {"type": "string", "description": "Python code to execute; print your final result to stdout."},
-                "reset": {"type": "boolean", "description": "Accepted for upstream compatibility; ignored (every call is a fresh process)."}
-            },
-            "required": ["code"]
-        }),
-    };
-    let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
-        let base_dir = base_dir.clone();
-        async move { Ok(execute_code_payload(&base_dir, &args).await) }
-    });
-    registry.register_with_handler(spec, handler)
-}
-
-fn execute_code_tool_error(message: impl Into<String>) -> serde_json::Value {
-    serde_json::json!({"success": false, "status": "error", "error": message.into()})
-}
-
-/// Cap one captured stream head/tail with a truncation marker.
-fn execute_code_cap_output(text: &str) -> String {
-    let total = text.chars().count();
-    if total <= EXECUTE_CODE_MAX_OUTPUT_CHARS {
-        return text.to_owned();
-    }
-    let marker = EXECUTE_CODE_TRUNCATION_MARKER;
-    let budget = EXECUTE_CODE_MAX_OUTPUT_CHARS - marker.chars().count();
-    let head_len = budget / 2;
-    let tail_len = budget - head_len;
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(total - tail_len).collect();
-    format!("{head}\n{marker}\n{tail}")
-}
-
-async fn execute_code_payload(base_dir: &Path, args: &serde_json::Value) -> serde_json::Value {
-    execute_code_payload_with_timeout(base_dir, args, EXECUTE_CODE_TIMEOUT_SECS).await
-}
-
-/// `execute_code` dispatch with an explicit timeout (tests use a
-/// short one). Misdirected `command` calls and non-string code
-/// answer with upstream's actionable redirect errors.
-async fn execute_code_payload_with_timeout(
-    base_dir: &Path,
-    args: &serde_json::Value,
-    timeout_secs: u64,
-) -> serde_json::Value {
-    if args.get("code").is_none() && args.get("command").is_some() {
-        return execute_code_tool_error(
-            "execute_code received a 'command' parameter, but it requires Python source in 'code'. Use terminal(command=...) for shell commands; for Python, retry as execute_code(code=...).",
-        );
-    }
-    let code = match args.get("code") {
-        None | Some(serde_json::Value::Null) => {
-            return execute_code_tool_error(
-                "No code provided. execute_code requires a non-empty 'code' parameter containing Python source. To run shell commands, use terminal(command=...).",
-            );
-        }
-        Some(serde_json::Value::String(text)) => text.clone(),
-        Some(other) => {
-            let kind = match other {
-                serde_json::Value::Bool(_) => "bool",
-                serde_json::Value::Number(_) => "number",
-                serde_json::Value::Array(_) => "array",
-                serde_json::Value::Object(_) => "object",
-                _ => "value",
-            };
-            return execute_code_tool_error(format!(
-                "execute_code received a {kind} in 'code', but it requires Python source as a string. Retry as execute_code(code=\"...\")."
-            ));
-        }
-    };
-    if code.trim().is_empty() {
-        return execute_code_tool_error(
-            "No code provided. execute_code requires a non-empty 'code' parameter containing Python source. To run shell commands, use terminal(command=...).",
-        );
-    }
-    let mut command = tokio::process::Command::new("python3");
-    command
-        .arg("-c")
-        .arg(&code)
-        .current_dir(base_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            return execute_code_tool_error(format!("execute_code: failed to launch python3: {e}"));
-        }
-    };
-    let output = match tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        child.wait_with_output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            return execute_code_tool_error(format!(
-                "execute_code: python3 did not run to completion: {e}"
-            ));
-        }
-        Err(_) => {
-            return serde_json::json!({
-                "success": false,
-                "status": "timeout",
-                "error": format!("execute_code timed out after {timeout_secs}s; the process was killed"),
-                "output": "",
-                "stderr": "",
-                "exit_code": null,
-            });
-        }
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let exit_code = output.status.code();
-    if output.status.success() {
-        serde_json::json!({
-            "success": true,
-            "status": "success",
-            "output": execute_code_cap_output(&stdout),
-            "stderr": execute_code_cap_output(&stderr),
-            "exit_code": exit_code,
-        })
-    } else {
-        serde_json::json!({
-            "success": false,
-            "status": "error",
-            "output": execute_code_cap_output(&stdout),
-            "stderr": execute_code_cap_output(&stderr),
-            "exit_code": exit_code,
-        })
-    }
-}
+// `execute_code` registration moved to the core builder
+// (`turn_factory::build_core_tool_registry`, stage-2 wave) over
+// the persistent python3 kernel; the CLI approval gate here
+// still classifies its Python source exactly like a terminal
+// command before dispatch (see `approval.rs`), unchanged.
 
 /// Heartbeat cadence for a running manual cron run: the claim
 /// lease is `DEFAULT_CLAIM_TTL_SECONDS` (300 s), so 60 s refreshes
@@ -11303,6 +12214,1433 @@ fn cli_command_paths(profile: &str) -> Result<EffectivePaths, String> {
     Ok(paths)
 }
 
+/// `hermes kanban` dispatch: the profile-local default board
+/// (`<profile_home>/kanban.db`, the same store the `kanban_*`
+/// tools serve). Verbs the kernel backs run for real; every
+/// other upstream verb refuses by name with exit 1 and changes
+/// nothing. Exit codes mirror `run_cron`.
+fn run_kanban(profile: &str, args: KanbanArgs) -> ExitCode {
+    match args.board.as_deref() {
+        None | Some("default") => {}
+        Some(slug) => {
+            eprintln!(
+                "hermes kanban --board {slug}: not available in this build: only the profile-local 'default' board exists (multi-board storage is not wired). Nothing was changed."
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    let Some(verb) = args.verb else {
+        eprintln!(
+            "hermes kanban: a verb is required (boards, init, create, swarm, list, show, dispatch, watch, stats, decompose, gc, repair, ...). Nothing was changed."
+        );
+        return ExitCode::from(2);
+    };
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_kanban_verb(&paths.profile_home, &paths.root, &verb)
+}
+
+/// Open (creating if absent) the profile's kanban store.
+fn kanban_open(home: &Path) -> Result<hermes_kanban::KanbanDb, String> {
+    hermes_kanban::KanbanDb::open(&home.join("kanban.db")).map_err(|e| {
+        format!(
+            "cannot open kanban store {}: {e}",
+            home.join("kanban.db").display()
+        )
+    })
+}
+
+/// Named refusal for a kanban verb/flag this build does not wire.
+fn kanban_refusal(verb: &str, reason: &str) -> ExitCode {
+    eprintln!("hermes kanban {verb}: not available in this build: {reason}. Nothing was changed.");
+    ExitCode::FAILURE
+}
+
+/// One-line task rendering for `list`/snapshot output.
+fn kanban_task_line(task: &hermes_kanban::Task) -> String {
+    format!(
+        "{} {} {} {}",
+        task.id,
+        task.status,
+        task.assignee.as_deref().unwrap_or("-"),
+        task.title
+    )
+}
+
+/// Run one parsed kanban verb against `home`'s store. Split from
+/// `run_kanban` so tests drive it with a temp profile home.
+fn run_kanban_verb(home: &Path, root: &Path, verb: &KanbanCommand) -> ExitCode {
+    let now = hermes_kanban::now_unix();
+    let fail = |message: String| -> ExitCode {
+        eprintln!("error: {message}");
+        ExitCode::FAILURE
+    };
+    macro_rules! open_db {
+        () => {
+            match kanban_open(home) {
+                Ok(db) => db,
+                Err(e) => return fail(e),
+            }
+        };
+    }
+    macro_rules! kernel {
+        ($expr:expr) => {
+            match $expr {
+                Ok(value) => value,
+                Err(e) => return fail(format!("{e}")),
+            }
+        };
+    }
+    match verb {
+        KanbanCommand::Init => {
+            let db = open_db!();
+            println!("kanban board initialized at {}", db.path().display());
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::Boards(args) => match &args.verb {
+            None => {
+                eprintln!(
+                    "hermes kanban boards: a verb is required (list, show). Nothing was changed."
+                );
+                ExitCode::from(2)
+            }
+            Some(BoardsCommand::List { .. } | BoardsCommand::Show) => {
+                let db = open_db!();
+                let total = kernel!(db.list_tasks(None, None)).len();
+                if matches!(args.verb, Some(BoardsCommand::Show)) {
+                    println!("default");
+                } else {
+                    println!("default\t{total} task(s)\t{}", db.path().display());
+                }
+                ExitCode::SUCCESS
+            }
+            Some(BoardsCommand::Create { .. }) => kanban_refusal(
+                "boards create",
+                "multi-board storage is not wired in this build (only the profile-local 'default' board exists)",
+            ),
+            Some(BoardsCommand::Rm { .. }) => kanban_refusal(
+                "boards rm",
+                "multi-board storage is not wired in this build (only the profile-local 'default' board exists)",
+            ),
+            Some(BoardsCommand::Switch { .. }) => kanban_refusal(
+                "boards switch",
+                "multi-board storage is not wired in this build (only the profile-local 'default' board exists)",
+            ),
+            Some(BoardsCommand::Rename { .. }) => kanban_refusal(
+                "boards rename",
+                "multi-board storage is not wired in this build (only the profile-local 'default' board exists)",
+            ),
+            Some(BoardsCommand::SetDefaultWorkdir { .. }) => kanban_refusal(
+                "boards set-default-workdir",
+                "multi-board storage is not wired in this build (only the profile-local 'default' board exists)",
+            ),
+            Some(BoardsCommand::Export { .. }) => kanban_refusal(
+                "boards export",
+                "board archive export is not wired in this build (only the profile-local 'default' board exists)",
+            ),
+            Some(BoardsCommand::Import { .. }) => kanban_refusal(
+                "boards import",
+                "board archive import is not wired in this build (only the profile-local 'default' board exists)",
+            ),
+        },
+        KanbanCommand::Create(args) => {
+            if let Some(flag) =
+                ["project", "branch", "workspace"]
+                    .into_iter()
+                    .find(|flag| match *flag {
+                        "project" => args.project.is_some(),
+                        "branch" => args.branch.is_some(),
+                        _ => args.workspace.is_some(),
+                    })
+            {
+                return kanban_refusal(
+                    "create",
+                    &format!(
+                        "--{flag} needs project/workspace resolution, which is not wired in this build"
+                    ),
+                );
+            }
+            let db = open_db!();
+            let spec = hermes_kanban::CreateTask {
+                title: args.title.clone(),
+                body: args.body.clone(),
+                assignee: args.assignee.clone(),
+                created_by: Some(args.created_by.clone()),
+                priority: args.priority,
+                parents: args.parent.clone(),
+                triage: args.triage,
+                idempotency_key: args.idempotency_key.clone(),
+                max_runtime_seconds: args.max_runtime,
+                skills: (!args.skill.is_empty()).then(|| args.skill.clone()),
+                ..Default::default()
+            };
+            let task = kernel!(db.create_task(&spec, now));
+            println!("{}", kanban_task_line(&task));
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::Swarm(args) => {
+            if args.worker.is_empty() {
+                return fail("swarm requires at least one --worker PROFILE:TITLE".to_owned());
+            }
+            let db = open_db!();
+            let created_by = args.created_by.clone();
+            let root_spec = hermes_kanban::CreateTask {
+                title: args.goal.clone(),
+                created_by: created_by.clone(),
+                idempotency_key: args.idempotency_key.clone(),
+                ..Default::default()
+            };
+            let root = kernel!(db.create_task(&root_spec, now));
+            let mut worker_ids: Vec<String> = Vec::new();
+            for spec_text in &args.worker {
+                let Some((profile, rest)) = spec_text.split_once(':') else {
+                    return fail(format!(
+                        "invalid --worker '{spec_text}': expected PROFILE:TITLE[:SKILL,SKILL]"
+                    ));
+                };
+                let (title, skills) = match rest.split_once(':') {
+                    Some((title, csv)) => (
+                        title,
+                        csv.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect::<Vec<String>>(),
+                    ),
+                    None => (rest, Vec::new()),
+                };
+                if profile.trim().is_empty() || title.trim().is_empty() {
+                    return fail(format!(
+                        "invalid --worker '{spec_text}': expected PROFILE:TITLE[:SKILL,SKILL]"
+                    ));
+                }
+                let spec = hermes_kanban::CreateTask {
+                    title: title.trim().to_owned(),
+                    assignee: Some(profile.trim().to_owned()),
+                    created_by: created_by.clone(),
+                    parents: vec![root.id.clone()],
+                    skills: (!skills.is_empty()).then_some(skills),
+                    ..Default::default()
+                };
+                let worker = kernel!(db.create_task(&spec, now));
+                worker_ids.push(worker.id.clone());
+            }
+            let verifier_spec = hermes_kanban::CreateTask {
+                title: format!("Verify swarm: {}", args.goal),
+                assignee: Some(args.verifier.clone()),
+                created_by: created_by.clone(),
+                parents: worker_ids.clone(),
+                ..Default::default()
+            };
+            let verifier = kernel!(db.create_task(&verifier_spec, now));
+            let synth_spec = hermes_kanban::CreateTask {
+                title: format!("Synthesize swarm: {}", args.goal),
+                assignee: Some(args.synthesizer.clone()),
+                created_by,
+                parents: vec![verifier.id.clone()],
+                ..Default::default()
+            };
+            let synthesizer = kernel!(db.create_task(&synth_spec, now));
+            println!("root\t{}", kanban_task_line(&root));
+            for id in &worker_ids {
+                println!("worker\t{id}");
+            }
+            println!("verifier\t{}", verifier.id);
+            println!("synthesizer\t{}", synthesizer.id);
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::List(args) => {
+            let status = match &args.status {
+                None => None,
+                Some(text) => match hermes_kanban::TaskStatus::from_db_str(text) {
+                    Some(status) => Some(status),
+                    None => {
+                        return fail(format!(
+                            "unknown --status '{text}' (triage, todo, ready, running, blocked, review, done, archived, scheduled)"
+                        ));
+                    }
+                },
+            };
+            let db = open_db!();
+            let mut tasks = kernel!(db.list_tasks(status, None));
+            if !args.archived && status != Some(hermes_kanban::TaskStatus::Archived) {
+                tasks.retain(|t| t.status != hermes_kanban::TaskStatus::Archived);
+            }
+            if let Some(assignee) = &args.assignee {
+                tasks.retain(|t| t.assignee.as_deref() == Some(assignee.as_str()));
+            }
+            if let Some(tenant) = &args.tenant {
+                tasks.retain(|t| t.tenant.as_deref() == Some(tenant.as_str()));
+            }
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&tasks).unwrap_or_else(|_| "[]".to_owned())
+                );
+            } else {
+                for task in &tasks {
+                    println!("{}", kanban_task_line(task));
+                }
+                if tasks.is_empty() {
+                    println!("No tasks.");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::Show { task_id, json } => {
+            let db = open_db!();
+            let Some(task) = kernel!(db.get_task(task_id)) else {
+                return fail(format!("unknown task {task_id}"));
+            };
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&task).unwrap_or_else(|_| "{}".to_owned())
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!("id: {}", task.id);
+            println!("title: {}", task.title);
+            println!("status: {}", task.status);
+            println!("assignee: {}", task.assignee.as_deref().unwrap_or("-"));
+            println!("priority: {}", task.priority);
+            println!("created_by: {}", task.created_by.as_deref().unwrap_or("-"));
+            if let Some(body) = &task.body {
+                println!("body:\n{body}");
+            }
+            if let Some(result) = &task.result {
+                println!("result: {result}");
+            }
+            let comments = kernel!(db.list_comments(task_id));
+            for comment in &comments {
+                println!(
+                    "comment {} {}: {}",
+                    comment.id, comment.author, comment.body
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::Assign { task_id, profile } => {
+            let db = open_db!();
+            let target = (profile != "none").then_some(profile.as_str());
+            if kernel!(db.assign_task(task_id, target, now)) {
+                println!("{task_id} assigned to {}", target.unwrap_or("-"));
+                ExitCode::SUCCESS
+            } else {
+                fail(format!("unknown task {task_id}"))
+            }
+        }
+        KanbanCommand::SetModel {
+            task_id,
+            model,
+            provider,
+        } => {
+            let db = open_db!();
+            let cleared = model.as_deref() == Some("none");
+            let model_arg = if cleared { None } else { model.as_deref() };
+            let provider_arg = if cleared { None } else { provider.as_deref() };
+            if kernel!(db.set_model_override(task_id, model_arg, provider_arg, now)) {
+                println!("{task_id} model override: {}", model_arg.unwrap_or("-"));
+                ExitCode::SUCCESS
+            } else {
+                fail(format!("unknown task {task_id}"))
+            }
+        }
+        KanbanCommand::Reclaim { task_id, reason } => {
+            let db = open_db!();
+            if kernel!(db.reclaim_task(task_id, reason.as_deref(), now)) {
+                println!("{task_id} reclaimed");
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "task {task_id} has no active claim to reclaim (or is unknown)"
+                ))
+            }
+        }
+        KanbanCommand::Reassign {
+            task_id,
+            profile,
+            reclaim,
+            reason,
+        } => {
+            let db = open_db!();
+            if *reclaim {
+                let _ = db.reclaim_task(task_id, reason.as_deref(), now);
+            }
+            let target = (profile != "none").then_some(profile.as_str());
+            match db.assign_task(task_id, target, now) {
+                Ok(true) => {
+                    println!("{task_id} assigned to {}", target.unwrap_or("-"));
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => fail(format!("unknown task {task_id}")),
+                Err(e) => fail(format!(
+                    "cannot reassign {task_id}: {e} (a running task needs --reclaim first)"
+                )),
+            }
+        }
+        KanbanCommand::Diagnostics { .. } => kanban_refusal(
+            "diagnostics",
+            "board diagnostics (blocked-loop/reviewer-wait analysis) are not wired in this build; use `kanban list --status blocked` for the blocked set",
+        ),
+        KanbanCommand::Link {
+            parent_id,
+            child_id,
+        } => {
+            let db = open_db!();
+            if kernel!(db.link_tasks(parent_id, child_id)) {
+                println!("linked {parent_id} -> {child_id}");
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "unknown task (parent {parent_id}, child {child_id})"
+                ))
+            }
+        }
+        KanbanCommand::Unlink {
+            parent_id,
+            child_id,
+        } => {
+            let db = open_db!();
+            if kernel!(db.unlink_tasks(parent_id, child_id, now)) {
+                println!("unlinked {parent_id} -> {child_id}");
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "no link {parent_id} -> {child_id} (or unknown task)"
+                ))
+            }
+        }
+        KanbanCommand::Claim {
+            task_id,
+            ttl,
+            claimer,
+        } => {
+            let db = open_db!();
+            match kernel!(db.claim_task(task_id, Some(claimer), *ttl, None, now)) {
+                Some(claim) => {
+                    println!(
+                        "claimed {task_id} run {} expires {}",
+                        claim.run_id, claim.claim_expires
+                    );
+                    ExitCode::SUCCESS
+                }
+                None => fail(format!(
+                    "task {task_id} is not claimable (not ready, or unknown)"
+                )),
+            }
+        }
+        KanbanCommand::Comment {
+            task_id,
+            text,
+            author,
+            max_len,
+        } => {
+            let db = open_db!();
+            let mut body = text.join(" ");
+            if let Some(cap) = max_len {
+                body = body.chars().take(*cap).collect();
+            }
+            match db.add_comment(task_id, author, &body, now) {
+                Ok(id) => {
+                    println!("comment {id} on {task_id}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("cannot comment on {task_id}: {e}")),
+            }
+        }
+        KanbanCommand::Attach {
+            task_id,
+            path,
+            content_type,
+            name,
+            author,
+        } => {
+            let source = Path::new(path);
+            if !source.is_file() {
+                return fail(format!("attach source is not a file: {path}"));
+            }
+            let filename = name.clone().unwrap_or_else(|| {
+                source
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "attachment".to_owned())
+            });
+            let db = open_db!();
+            if kernel!(db.get_task(task_id)).is_none() {
+                return fail(format!("unknown task {task_id}"));
+            }
+            let dest_dir = home.join("kanban").join("attachments").join(task_id);
+            if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                return fail(format!("cannot create attachment dir: {e}"));
+            }
+            let dest = dest_dir.join(&filename);
+            if let Err(e) = std::fs::copy(source, &dest) {
+                return fail(format!(
+                    "cannot copy attachment into {}: {e}",
+                    dest.display()
+                ));
+            }
+            let size = std::fs::metadata(&dest)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            let guessed = match dest
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("png") => Some("image/png"),
+                Some("jpg" | "jpeg") => Some("image/jpeg"),
+                Some("gif") => Some("image/gif"),
+                Some("webp") => Some("image/webp"),
+                Some("svg") => Some("image/svg+xml"),
+                Some("pdf") => Some("application/pdf"),
+                Some("txt") => Some("text/plain"),
+                Some("md") => Some("text/markdown"),
+                Some("json") => Some("application/json"),
+                _ => None,
+            };
+            let att = hermes_kanban::StoreAttachment {
+                filename: &filename,
+                stored_path: &dest.to_string_lossy(),
+                content_type: content_type.as_deref().or(guessed),
+                size,
+                uploaded_by: Some(author.as_str()),
+            };
+            match db.store_attachment(task_id, &att, now) {
+                Ok(id) => {
+                    println!("attachment {id} on {task_id}: {filename}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("cannot attach to {task_id}: {e}")),
+            }
+        }
+        KanbanCommand::Attachments { task_id, json } => {
+            let db = open_db!();
+            let items = kernel!(db.list_attachments(task_id));
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned())
+                );
+            } else {
+                for item in &items {
+                    println!("{} {} ({})", item.id, item.filename, item.stored_path);
+                }
+                if items.is_empty() {
+                    println!("No attachments.");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::AttachRm { .. } => kanban_refusal(
+            "attach-rm",
+            "deleting attachment rows is not wired in this build (no kernel delete op); remove the stored file under kanban/attachments manually if needed",
+        ),
+        KanbanCommand::Complete {
+            task_ids,
+            result,
+            summary,
+            metadata,
+            force,
+        } => {
+            let parsed_metadata = match metadata {
+                None => None,
+                Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(value) => Some(value),
+                    Err(e) => return fail(format!("--metadata is not valid JSON: {e}")),
+                },
+            };
+            let db = open_db!();
+            let opts = hermes_kanban::CompleteOpts {
+                result: result.clone(),
+                summary: summary.clone(),
+                expected_run_id: None,
+                force: *force,
+                observed_pr_head_sha: None,
+            };
+            let mut failures: Vec<String> = Vec::new();
+            for id in task_ids {
+                match db.complete_task_with_metadata(id, &opts, parsed_metadata.clone(), now) {
+                    Ok(true) => println!("{id} completed"),
+                    Ok(false) => failures.push(id.clone()),
+                    Err(e) => return fail(format!("cannot complete {id}: {e}")),
+                }
+            }
+            if failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "tasks not completed (unknown, parents unsatisfied, or live-claim guard): {}",
+                    failures.join(", ")
+                ))
+            }
+        }
+        KanbanCommand::Edit {
+            task_id,
+            title,
+            body,
+            priority,
+            result,
+        } => {
+            let db = open_db!();
+            let edit = hermes_kanban::EditTask {
+                title: title.clone(),
+                body: body.clone(),
+                priority: *priority,
+                result: result.clone(),
+            };
+            if kernel!(db.edit_task(task_id, &edit, now)) {
+                println!("{task_id} updated");
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "cannot edit {task_id} (unknown task, or --result on a task that is not done)"
+                ))
+            }
+        }
+        KanbanCommand::Block {
+            task_id,
+            reason,
+            kind,
+            ids,
+        } => {
+            let kind = match kind {
+                None => None,
+                Some(text) => match hermes_kanban::BlockKind::from_db_str(text) {
+                    Some(kind) => Some(kind),
+                    None => {
+                        return fail(format!(
+                            "unknown --kind '{text}' (dependency, needs_input, capability, transient)"
+                        ));
+                    }
+                },
+            };
+            let reason_text = reason.join(" ");
+            let reason_arg = (!reason_text.trim().is_empty()).then_some(reason_text.as_str());
+            let db = open_db!();
+            let mut failures: Vec<String> = Vec::new();
+            for id in std::iter::once(task_id).chain(ids.iter()) {
+                match db.block_task(id, kind, reason_arg, None, now) {
+                    Ok(true) => {
+                        if let Some(text) = reason_arg
+                            && let Err(e) = db.add_comment(id, "user", text, now)
+                        {
+                            eprintln!("warning: blocked {id} but comment failed: {e}");
+                        }
+                        println!("{id} blocked");
+                    }
+                    Ok(false) => failures.push(id.clone()),
+                    Err(e) => return fail(format!("cannot block {id}: {e}")),
+                }
+            }
+            if failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "tasks not blocked (unknown?): {}",
+                    failures.join(", ")
+                ))
+            }
+        }
+        KanbanCommand::Schedule {
+            task_id,
+            reason,
+            until,
+            ids,
+        } => {
+            let until_epoch = match until {
+                None => None,
+                Some(text) => match kanban_parse_until(text) {
+                    Ok(epoch) => Some(epoch),
+                    Err(e) => return fail(e),
+                },
+            };
+            let reason_text = reason.join(" ");
+            let reason_arg = (!reason_text.trim().is_empty()).then_some(reason_text.as_str());
+            let db = open_db!();
+            let mut failures: Vec<String> = Vec::new();
+            for id in std::iter::once(task_id).chain(ids.iter()) {
+                match db.schedule_task(id, until_epoch, reason_arg, None, now) {
+                    Ok(true) => println!("{id} scheduled"),
+                    Ok(false) => failures.push(id.clone()),
+                    Err(e) => return fail(format!("cannot schedule {id}: {e}")),
+                }
+            }
+            if failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "tasks not scheduled (unknown?): {}",
+                    failures.join(", ")
+                ))
+            }
+        }
+        KanbanCommand::Unblock { task_ids, reason } => {
+            let db = open_db!();
+            let mut failures: Vec<String> = Vec::new();
+            for id in task_ids {
+                if let Some(text) = reason
+                    && let Err(e) = db.add_comment(id, "user", text, now)
+                {
+                    eprintln!("warning: comment on {id} failed before unblock: {e}");
+                }
+                match db.unblock_task(id, now) {
+                    Ok(true) => println!("{id} unblocked"),
+                    Ok(false) => failures.push(id.clone()),
+                    Err(e) => return fail(format!("cannot unblock {id}: {e}")),
+                }
+            }
+            if failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "tasks not unblocked (unknown?): {}",
+                    failures.join(", ")
+                ))
+            }
+        }
+        KanbanCommand::RequestReview {
+            task_id,
+            summary,
+            reviewer,
+            metadata,
+            force,
+        } => {
+            let parsed_metadata = match metadata {
+                None => None,
+                Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(value) => Some(value),
+                    Err(e) => return fail(format!("--metadata is not valid JSON: {e}")),
+                },
+            };
+            let db = open_db!();
+            let handoff = hermes_kanban::ReviewHandoff {
+                summary: summary.as_deref(),
+                reviewer: reviewer.as_deref(),
+                metadata: parsed_metadata.as_ref(),
+                expected_run_id: None,
+                force: *force,
+            };
+            if kernel!(db.request_review_with_metadata(task_id, &handoff, now)) {
+                println!("{task_id} moved to review");
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "cannot request review on {task_id} (unknown, or live-claim guard)"
+                ))
+            }
+        }
+        KanbanCommand::RequestChanges { task_id, reason } => {
+            let db = open_db!();
+            let text = reason.join(" ");
+            match kernel!(db.request_changes(task_id, &text, None, now)) {
+                Some(assignee) => {
+                    println!("{task_id} returned for changes to {}", assignee);
+                    ExitCode::SUCCESS
+                }
+                None => fail(format!(
+                    "cannot request changes on {task_id} (not in review, or unknown)"
+                )),
+            }
+        }
+        KanbanCommand::ReopenReview { task_ids, reason } => {
+            let db = open_db!();
+            let mut failures: Vec<String> = Vec::new();
+            for id in task_ids {
+                if let Some(text) = reason
+                    && let Err(e) = db.add_comment(id, "user", text, now)
+                {
+                    eprintln!("warning: comment on {id} failed before reopen: {e}");
+                }
+                match db.reopen_review_task(id, now) {
+                    Ok(true) => println!("{id} reopened"),
+                    Ok(false) => failures.push(id.clone()),
+                    Err(e) => return fail(format!("cannot reopen {id}: {e}")),
+                }
+            }
+            if failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "tasks not reopened (not in review, or unknown): {}",
+                    failures.join(", ")
+                ))
+            }
+        }
+        KanbanCommand::Promote {
+            task_id,
+            reason,
+            ids,
+            dry_run,
+            json,
+        } => {
+            if *dry_run {
+                return kanban_refusal(
+                    "promote --dry-run",
+                    "dry-run validation is not wired in this build (the kernel promote is a real mutation); run without --dry-run to promote",
+                );
+            }
+            let reason_text = reason.join(" ");
+            let reason_arg = (!reason_text.trim().is_empty()).then_some(reason_text.as_str());
+            let db = open_db!();
+            let mut failures: Vec<String> = Vec::new();
+            let mut promoted: Vec<String> = Vec::new();
+            for id in std::iter::once(task_id).chain(ids.iter()) {
+                match db.promote_task(id, "cli", reason_arg, now) {
+                    Ok(true) => promoted.push(id.clone()),
+                    Ok(false) => failures.push(id.clone()),
+                    Err(e) => return fail(format!("cannot promote {id}: {e}")),
+                }
+            }
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::json!({"promoted": promoted, "failed": failures})
+                );
+            } else {
+                for id in &promoted {
+                    println!("{id} promoted");
+                }
+            }
+            if failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "tasks not promoted (unknown or wrong status): {}",
+                    failures.join(", ")
+                ))
+            }
+        }
+        KanbanCommand::Archive {
+            task_ids,
+            purge_ids,
+        } => {
+            let db = open_db!();
+            let mut failures: Vec<String> = Vec::new();
+            for id in task_ids {
+                match db.archive_task(id, now) {
+                    Ok(true) => println!("{id} archived"),
+                    Ok(false) => failures.push(id.clone()),
+                    Err(e) => return fail(format!("cannot archive {id}: {e}")),
+                }
+            }
+            for id in purge_ids {
+                match db.delete_archived_task(id) {
+                    Ok(true) => println!("{id} deleted"),
+                    Ok(false) => failures.push(id.clone()),
+                    Err(e) => return fail(format!("cannot delete {id}: {e}")),
+                }
+            }
+            if failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "tasks not archived/deleted (unknown?): {}",
+                    failures.join(", ")
+                ))
+            }
+        }
+        KanbanCommand::Tail { task_id, interval } => {
+            let db = open_db!();
+            if kernel!(db.get_task(task_id)).is_none() {
+                return fail(format!("unknown task {task_id}"));
+            }
+            kanban_follow_events(&db, std::slice::from_ref(task_id), None, *interval)
+        }
+        KanbanCommand::Dispatch {
+            dry_run,
+            max,
+            failure_limit,
+            json,
+        } => {
+            if *dry_run {
+                return kanban_refusal(
+                    "dispatch --dry-run",
+                    "dry-run is not wired in this build (a dispatch pass mutates for real); run without --dry-run",
+                );
+            }
+            let db = open_db!();
+            let released = kernel!(db.release_expired_leases(*failure_limit, now));
+            let promoted = kernel!(db.recompute_ready(*failure_limit, now));
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "released_expired": released,
+                        "promoted_ready": promoted,
+                        "max": max,
+                        "note": "worker spawning is not wired in the kanban CLI dispatch pass; reclaim/promote only",
+                    })
+                );
+            } else {
+                for id in &released {
+                    println!("released expired lease: {id}");
+                }
+                println!("promoted {promoted} task(s) to ready");
+                println!(
+                    "note: this dispatch pass reclaims and promotes only; it spawns no workers in this build{}",
+                    match max {
+                        Some(cap) => format!(" (--max {cap} accepted; no spawns to cap)"),
+                        None => String::new(),
+                    }
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::Daemon { .. } => kanban_refusal(
+            "daemon",
+            "the standalone dispatcher daemon is deprecated upstream and not wired here; use `hermes gateway start`",
+        ),
+        KanbanCommand::Watch {
+            assignee,
+            tenant,
+            kinds,
+            interval,
+        } => {
+            let db = open_db!();
+            let tasks = kernel!(db.list_tasks(None, None));
+            let ids: Vec<String> = tasks
+                .iter()
+                .filter(|t| {
+                    assignee
+                        .as_ref()
+                        .is_none_or(|a| t.assignee.as_deref() == Some(a.as_str()))
+                        && tenant
+                            .as_ref()
+                            .is_none_or(|tn| t.tenant.as_deref() == Some(tn.as_str()))
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            let kind_filter: Vec<String> = kinds
+                .as_ref()
+                .map(|k| {
+                    k.split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            eprintln!("watching kanban events (Ctrl+C to exit)...");
+            let kinds_arg: Option<&[String]> =
+                (!kind_filter.is_empty()).then_some(kind_filter.as_slice());
+            kanban_follow_events(&db, &ids, kinds_arg, *interval)
+        }
+        KanbanCommand::Stats { json } => {
+            let db = open_db!();
+            let statuses = [
+                hermes_kanban::TaskStatus::Triage,
+                hermes_kanban::TaskStatus::Todo,
+                hermes_kanban::TaskStatus::Ready,
+                hermes_kanban::TaskStatus::Running,
+                hermes_kanban::TaskStatus::Blocked,
+                hermes_kanban::TaskStatus::Review,
+                hermes_kanban::TaskStatus::Done,
+                hermes_kanban::TaskStatus::Archived,
+                hermes_kanban::TaskStatus::Scheduled,
+            ];
+            let mut counts: Vec<(&str, i64)> = Vec::new();
+            for status in statuses {
+                counts.push((status.as_str(), kernel!(db.count_status(status))));
+            }
+            let tasks = kernel!(db.list_tasks(None, None));
+            let mut by_assignee: std::collections::BTreeMap<String, i64> =
+                std::collections::BTreeMap::new();
+            for task in &tasks {
+                *by_assignee
+                    .entry(task.assignee.clone().unwrap_or_else(|| "-".to_owned()))
+                    .or_default() += 1;
+            }
+            if *json {
+                let by_status: serde_json::Map<String, serde_json::Value> = counts
+                    .iter()
+                    .map(|(s, n)| (s.to_string(), serde_json::json!(n)))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "by_status": by_status,
+                        "by_assignee": by_assignee,
+                        "total": tasks.len(),
+                    })
+                );
+            } else {
+                for (status, count) in &counts {
+                    println!("{status}\t{count}");
+                }
+                for (assignee, count) in &by_assignee {
+                    println!("assignee {assignee}\t{count}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::NotifySubscribe { .. } => kanban_refusal(
+            "notify-subscribe",
+            "notify subscriptions are not in the Rust kernel yet (gateway /kanban subscribe is not wired)",
+        ),
+        KanbanCommand::NotifyList { .. } => kanban_refusal(
+            "notify-list",
+            "notify subscriptions are not in the Rust kernel yet",
+        ),
+        KanbanCommand::NotifyUnsubscribe { .. } => kanban_refusal(
+            "notify-unsubscribe",
+            "notify subscriptions are not in the Rust kernel yet",
+        ),
+        KanbanCommand::Log { .. } => kanban_refusal(
+            "log",
+            "worker logs are not captured by this build's kanban workers (no log files are written)",
+        ),
+        KanbanCommand::Runs { task_id, json } => {
+            let db = open_db!();
+            let runs = kernel!(db.list_runs(task_id));
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&runs).unwrap_or_else(|_| "[]".to_owned())
+                );
+            } else {
+                for run in &runs {
+                    println!(
+                        "run {} {} {} {} {}",
+                        run.id,
+                        run.status,
+                        run.profile.as_deref().unwrap_or("-"),
+                        run.outcome.as_deref().unwrap_or("-"),
+                        run.summary.as_deref().unwrap_or("")
+                    );
+                }
+                if runs.is_empty() {
+                    println!("No runs.");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::Heartbeat { task_id, note } => {
+            let db = open_db!();
+            if kernel!(db.heartbeat_task(task_id, note.as_deref(), now)) {
+                println!("{task_id} heartbeat recorded");
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "task {task_id} is not running (or unknown); heartbeat not recorded"
+                ))
+            }
+        }
+        KanbanCommand::Assignees { json } => {
+            let db = open_db!();
+            let tasks = kernel!(db.list_tasks(None, None));
+            let mut counts: std::collections::BTreeMap<String, i64> =
+                std::collections::BTreeMap::new();
+            for task in &tasks {
+                if let Some(assignee) = &task.assignee {
+                    *counts.entry(assignee.clone()).or_default() += 1;
+                }
+            }
+            // Union with profile homes on disk (upstream assignees list).
+            if let Ok(entries) = std::fs::read_dir(root.join("profiles")) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir()
+                        && let Some(name) = entry.file_name().to_str()
+                    {
+                        counts.entry(name.to_owned()).or_insert(0);
+                    }
+                }
+            }
+            if *json {
+                println!("{}", serde_json::json!({"assignees": counts}));
+            } else {
+                for (name, count) in &counts {
+                    println!("{name}\t{count}");
+                }
+                if counts.is_empty() {
+                    println!("No assignees.");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::Context { task_id } => {
+            let db = open_db!();
+            match db.build_worker_context(task_id, now) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("cannot build context for {task_id}: {e}")),
+            }
+        }
+        KanbanCommand::Specify {
+            task_id,
+            title,
+            body,
+            assignee,
+            author,
+            all,
+        } => {
+            if *all {
+                return kanban_refusal(
+                    "specify --all",
+                    "bulk triage specify is not wired in this build; specify one task at a time",
+                );
+            }
+            if title.is_none() && body.is_none() {
+                return kanban_refusal(
+                    "specify",
+                    "fleshing out a triage task from its vague title needs the auxiliary triage specifier (auxiliary.triage_specifier), which is not wired in this build; pass explicit --title/--body to specify the task directly",
+                );
+            }
+            let db = open_db!();
+            if kernel!(db.specify_triage_task(
+                task_id,
+                title.as_deref(),
+                body.as_deref(),
+                assignee.as_deref(),
+                author.as_deref(),
+                now
+            )) {
+                println!("{task_id} specified");
+                ExitCode::SUCCESS
+            } else {
+                fail(format!(
+                    "cannot specify {task_id} (not in triage, or unknown)"
+                ))
+            }
+        }
+        KanbanCommand::Decompose {
+            task_id,
+            child,
+            author,
+            all,
+        } => {
+            if *all {
+                return kanban_refusal(
+                    "decompose --all",
+                    "bulk triage decompose is not wired in this build (the LLM decomposer is not wired); decompose one task at a time with explicit --child cards",
+                );
+            }
+            if child.is_empty() {
+                return fail("decompose requires at least one --child PROFILE|TITLE".to_owned());
+            }
+            let mut children: Vec<hermes_kanban::DecomposedChild> = Vec::new();
+            for text in child {
+                let (assignee, title) = match text.split_once('|') {
+                    Some((profile, title)) if !profile.trim().is_empty() => {
+                        (Some(profile.trim().to_owned()), title.trim().to_owned())
+                    }
+                    _ => (None, text.trim().to_owned()),
+                };
+                if title.is_empty() {
+                    return fail(format!(
+                        "invalid --child '{text}': expected PROFILE|TITLE or TITLE"
+                    ));
+                }
+                children.push(hermes_kanban::DecomposedChild {
+                    title,
+                    body: None,
+                    assignee,
+                    parents: Vec::new(),
+                });
+            }
+            let db = open_db!();
+            match db.decompose_triage_task(task_id, None, &children, author.as_deref(), true, now) {
+                Ok(Some(ids)) => {
+                    for id in &ids {
+                        println!("child {id}");
+                    }
+                    println!("{task_id} decomposed into {} task(s)", ids.len());
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => fail(format!(
+                    "cannot decompose {task_id} (not in triage, already decomposed, or unknown)"
+                )),
+                Err(e) => fail(format!("cannot decompose {task_id}: {e}")),
+            }
+        }
+        KanbanCommand::Gc {
+            event_retention_days,
+            log_retention_days,
+        } => {
+            if *event_retention_days < 0 || *log_retention_days < 0 {
+                return fail("retention days must be >= 0 (0 disables that sweep)".to_owned());
+            }
+            let db = open_db!();
+            let mut events_deleted: usize = 0;
+            if *event_retention_days > 0 {
+                let cutoff = now - event_retention_days * 86_400;
+                let sql = format!(
+                    "DELETE FROM task_events WHERE created_at < {cutoff} AND task_id IN \
+                     (SELECT id FROM tasks WHERE status IN ('done', 'archived'))"
+                );
+                match db.with_connection(|conn| Ok(conn.execute(&sql, [])?)) {
+                    Ok(n) => events_deleted = n,
+                    Err(e) => return fail(format!("cannot sweep old events: {e}")),
+                }
+            }
+            let mut logs_deleted: usize = 0;
+            if *log_retention_days > 0 {
+                let cutoff = now - log_retention_days * 86_400;
+                logs_deleted = kanban_gc_old_files(&home.join("kanban").join("logs"), cutoff);
+            }
+            println!("deleted {events_deleted} old task_event(s) for terminal tasks");
+            println!("deleted {logs_deleted} old worker log file(s)");
+            println!(
+                "note: archived-task workspace sweep is not wired in this build; nothing else was removed"
+            );
+            ExitCode::SUCCESS
+        }
+        KanbanCommand::Repair { json } => kanban_repair(home, *json),
+    }
+}
+
+/// Parse an ISO8601 wake deadline to epoch seconds (offset
+/// required; naive timestamps refuse by name instead of guessing
+/// a timezone this build does not resolve).
+fn kanban_parse_until(text: &str) -> Result<i64, String> {
+    if let Ok(zoned) = text.parse::<jiff::ZonedDateTime>() {
+        return Ok(zoned.timestamp().as_second());
+    }
+    if let Ok(stamp) = text.parse::<jiff::Timestamp>() {
+        return Ok(stamp.as_second());
+    }
+    Err(format!(
+        "--until '{text}' is not an ISO8601 timestamp with offset (e.g. 2026-10-14T09:30+03:00)"
+    ))
+}
+
+/// Print backlog events for `ids`, then poll for new ones forever
+/// (Ctrl+C exits). `kinds=None` prints every kind.
+fn kanban_follow_events(
+    db: &hermes_kanban::KanbanDb,
+    ids: &[String],
+    kinds: Option<&[String]>,
+    interval: f64,
+) -> ExitCode {
+    use std::io::Write;
+    eprintln!("following kanban events (Ctrl+C to exit)...");
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    loop {
+        // An empty id set means "the whole board" (watch with no
+        // filters), resolved fresh each poll so tasks created
+        // while watching are followed too; a filtered watch passes
+        // its snapshot ids.
+        let current: Vec<String> = if ids.is_empty() {
+            match db.list_tasks(None, None) {
+                Ok(tasks) => tasks.into_iter().map(|t| t.id).collect(),
+                Err(e) => {
+                    eprintln!("error: cannot list tasks: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            ids.to_vec()
+        };
+        for id in &current {
+            match db.list_events(id) {
+                Ok(events) => {
+                    for event in events {
+                        if !seen.insert(event.id) {
+                            continue;
+                        }
+                        if let Some(kinds) = kinds
+                            && !kinds.contains(&event.kind.to_ascii_lowercase())
+                        {
+                            continue;
+                        }
+                        let payload: String = event
+                            .payload
+                            .as_deref()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(200)
+                            .collect();
+                        println!("[{}] {id} {} {payload}", event.created_at, event.kind);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: cannot read events for {id}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(Duration::from_secs_f64(interval.clamp(0.01, 3600.0)));
+    }
+}
+
+/// Recursively delete files under `dir` modified before `cutoff`
+/// (epoch seconds). Missing/unreadable entries count as kept.
+/// Returns the deleted count.
+fn kanban_gc_old_files(dir: &Path, cutoff: i64) -> usize {
+    let mut deleted = 0usize;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            deleted += kanban_gc_old_files(&path, cutoff);
+            continue;
+        }
+        let modified_epoch = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        if let Some(epoch) = modified_epoch
+            && epoch < cutoff
+            && std::fs::remove_file(&path).is_ok()
+        {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
+/// Index name from an index-only integrity error message
+/// (`wrong # of entries in index X` / `row N missing from index X`),
+/// validated as a bare SQLite identifier before any REINDEX.
+fn kanban_repair_index_name(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    if !lower.contains("wrong # of entries in index") && !lower.contains("missing from index") {
+        return None;
+    }
+    let token = message.split_whitespace().last()?;
+    let name: String = token
+        .trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .to_owned();
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then_some(name)
+}
+
+/// `kanban repair`: PRAGMA integrity_check on the board DB;
+/// index-only corruption is quarantined (copy kept beside the DB)
+/// and repaired with REINDEX, mirroring upstream's narrow
+/// auto-repair. Any other corruption reports and changes nothing.
+fn kanban_repair(home: &Path, json: bool) -> ExitCode {
+    let db = match kanban_open(home) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let db_path = db.path().to_path_buf();
+    let integrity = |db: &hermes_kanban::KanbanDb| -> Result<Vec<String>, String> {
+        db.with_connection(|conn| {
+            let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let text: String = row.get(0)?;
+                out.push(text);
+            }
+            Ok(out)
+        })
+        .map_err(|e| e.to_string())
+    };
+    let report = |healthy: bool, repaired: bool, errors: &[String], quarantined: Option<&Path>| {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "board": "default",
+                    "db": db_path.display().to_string(),
+                    "healthy": healthy,
+                    "repaired": repaired,
+                    "errors": errors,
+                    "quarantined_to": quarantined.map(|p| p.display().to_string()),
+                })
+            );
+        } else if healthy {
+            println!(
+                "kanban.db integrity ok{}",
+                if repaired {
+                    " (index corruption repaired)"
+                } else {
+                    ""
+                }
+            );
+        } else {
+            eprintln!("kanban.db is corrupt; left untouched (fail-closed):");
+            for message in errors {
+                eprintln!("  {message}");
+            }
+        }
+    };
+    let messages = match integrity(&db) {
+        Ok(messages) => messages,
+        Err(e) => {
+            eprintln!("error: integrity_check failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if messages.iter().all(|m| m.trim().eq_ignore_ascii_case("ok")) {
+        report(true, false, &[], None);
+        return ExitCode::SUCCESS;
+    }
+    let mut indexes: Vec<String> = Vec::new();
+    for message in &messages {
+        match kanban_repair_index_name(message) {
+            Some(name) if !indexes.contains(&name) => indexes.push(name),
+            _ => {
+                report(false, false, &messages, None);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    // Quarantine copies first (main file plus WAL/SHM siblings), so
+    // the pre-repair bytes survive whatever REINDEX does.
+    let quarantine = db_path.with_extension(format!("corrupt.{}.bak", hermes_kanban::now_unix()));
+    for suffix in ["", "-wal", "-shm"] {
+        let source = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if source.exists() {
+            let dest = PathBuf::from(format!("{}{suffix}", quarantine.display()));
+            if let Err(e) = std::fs::copy(&source, &dest) {
+                eprintln!(
+                    "error: cannot quarantine corrupt DB copy {}: {e}; nothing repaired",
+                    source.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    for index in &indexes {
+        if let Err(e) = db.with_connection(|conn| {
+            conn.execute_batch(&format!("REINDEX {index}"))?;
+            Ok(())
+        }) {
+            eprintln!("error: REINDEX {index} failed: {e}");
+            report(false, false, &messages, Some(&quarantine));
+            return ExitCode::FAILURE;
+        }
+    }
+    match integrity(&db) {
+        Ok(after) if after.iter().all(|m| m.trim().eq_ignore_ascii_case("ok")) => {
+            report(true, true, &[], Some(&quarantine));
+            ExitCode::SUCCESS
+        }
+        Ok(after) => {
+            report(false, false, &after, Some(&quarantine));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("error: integrity_check after REINDEX failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `hermes cron` dispatch. Exit codes: 0 ok, 1 operational
 /// failure (honest not-available notices included), 2 clap
 /// usage (handled by clap itself before reaching here).
@@ -15053,6 +17391,7 @@ async fn main() -> ExitCode {
                 Some(Command::Tools(_)) => "tools",
                 Some(Command::Memory(_)) => "memory",
                 Some(Command::Mcp(_)) => "mcp",
+                Some(Command::Kanban(_)) => "kanban",
                 Some(Command::Update(_)) => "update",
                 Some(Command::RestartServices(_)) => "restart-services",
                 Some(Command::Unknown(_)) | None => "chat",
@@ -15307,6 +17646,7 @@ async fn main() -> ExitCode {
         Command::Tools(args) => run_tools(&profile, args),
         Command::Memory(args) => run_memory(&profile, args),
         Command::Mcp(args) => run_mcp(&profile, args),
+        Command::Kanban(args) => run_kanban(&profile, args),
         // Unreachable: the catch-all is resolved before this match
         // (refused or folded back into the legacy prompt). Stay
         // honest if that invariant ever breaks.
@@ -16509,6 +18849,12 @@ mod tests {
             prescan_unknown_command(&words(&["skills", "search", "x"])),
             None
         );
+        // Kanban is implemented (stage-2 wave): its head defers to
+        // clap like the other long-tail heads above.
+        assert_eq!(
+            prescan_unknown_command(&words(&["kanban", "boards", "list"])),
+            None
+        );
         assert_eq!(
             prescan_unknown_command(&words(&["-p", "coder", "bogus"])).as_deref(),
             Some("bogus")
@@ -16522,7 +18868,6 @@ mod tests {
         );
         for argv in [
             words(&["send", "--to", "x"]),
-            words(&["kanban", "boards", "list"]),
             words(&["migrate", "x"]),
             words(&["proxy", "start"]),
             words(&["vault", "list"]),
@@ -19384,17 +21729,245 @@ mod tests {
         );
     }
 
+    /// Blocking child-turn fake for live-control tests: runs until
+    /// its cancellation token fires (the real stop path).
+    struct BlockingDelegateTurn;
+
+    #[async_trait::async_trait]
+    impl hermes_cron::TurnFn for BlockingDelegateTurn {
+        async fn run_turn(
+            &self,
+            prompt: &str,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<String, String> {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err("delegate cancelled before completion".to_owned()),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => Ok(format!("done: {prompt}")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_live_control_list_stop_and_named_refusals() {
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let registry = Arc::new(hermes_tools::HermesToolRegistry::with_base_dir(home));
+        register_delegate_tool(
+            &registry,
+            home,
+            "parent-session",
+            Some(Arc::new(BlockingDelegateTurn) as Arc<dyn hermes_cron::TurnFn>),
+        )
+        .expect("register delegate");
+        let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
+            name: "delegate_task".to_owned(),
+            arguments,
+        };
+        // Empty list/status before any spawn.
+        for action in ["list", "status"] {
+            let out = registry
+                .dispatch(call(serde_json::json!({"action": action})))
+                .await
+                .expect("dispatch");
+            let out = tool_payload(&out);
+            assert_eq!(out["success"], true, "action {action}: {out}");
+            assert_eq!(out["action"], action, "{out}");
+            assert_eq!(out["count"], 0, "{out}");
+        }
+        // Unknown action and control-validation errors name the supported set.
+        let out = registry
+            .dispatch(call(serde_json::json!({"action": "explode"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("Unknown action"),
+            "{out}"
+        );
+        assert_eq!(
+            out["supported_actions"]
+                .as_array()
+                .expect("supported")
+                .len(),
+            4,
+            "{out}"
+        );
+        let out = registry
+            .dispatch(call(serde_json::json!({"action": "stop"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("subagent_id"),
+            "{out}"
+        );
+        // Spawn a blocking child in the background (sync wait inside the call).
+        let spawn_registry = registry.clone();
+        let spawn_call = call(serde_json::json!({"goal": "long running task"}));
+        let spawn_task = tokio::spawn(async move { spawn_registry.dispatch(spawn_call).await });
+        // Poll list until the child is visible and running.
+        let mut sid = String::new();
+        for _ in 0..200 {
+            // Yield so the spawned dispatch task gets runtime slices.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let out = registry
+                .dispatch(call(serde_json::json!({"action": "list"})))
+                .await
+                .expect("dispatch");
+            let out = tool_payload(&out);
+            if out["count"] == 1 {
+                sid = out["subagents"][0]["subagent_id"]
+                    .as_str()
+                    .expect("sid")
+                    .to_owned();
+                assert_eq!(out["subagents"][0]["status"], "running", "{out}");
+                assert!(
+                    out["subagents"][0]["goal"]
+                        .as_str()
+                        .expect("goal")
+                        .contains("long running task"),
+                    "{out}"
+                );
+                break;
+            }
+        }
+        assert!(!sid.is_empty(), "child never appeared in list");
+        // steer: named refusal, child NOT messaged (keeps running).
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "steer", "subagent_id": sid, "message": "focus on tests"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("not supported"),
+            "{out}"
+        );
+        assert!(
+            out["unsupported_actions"]
+                .as_array()
+                .expect("unsupported")
+                .iter()
+                .any(|v| v == "steer"),
+            "{out}"
+        );
+        // continue on a running child: named refusal.
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "and also lint"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("still running"),
+            "{out}"
+        );
+        // stop: real cancel through the shared runner token.
+        let out = registry
+            .dispatch(call(
+                serde_json::json!({"action": "stop", "subagent_id": sid}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["status"], "interrupt_requested", "{out}");
+        // The blocked spawn call settles as cancelled.
+        let spawned = spawn_task.await.expect("spawn task").expect("dispatch");
+        let spawned = tool_payload(&spawned);
+        assert_eq!(spawned["success"], true, "{spawned}");
+        assert_eq!(spawned["results"][0]["state"], "cancelled", "{spawned}");
+        // Records now show the cancelled child; re-stop and steer name the finish.
+        let out = registry
+            .dispatch(call(
+                serde_json::json!({"action": "status", "subagent_id": sid}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["count"], 1, "{out}");
+        assert_eq!(out["subagents"][0]["status"], "cancelled", "{out}");
+        for args in [
+            serde_json::json!({"action": "stop", "subagent_id": sid}),
+            serde_json::json!({"action": "continue", "subagent_id": sid, "message": "again"}),
+        ] {
+            let out = registry.dispatch(call(args)).await.expect("dispatch");
+            let out = tool_payload(&out);
+            assert_eq!(out["success"], false, "{out}");
+        }
+        // Another conversation's records are invisible and
+        // untouchable. The first registry must drop (releasing
+        // its store's writer flock) before a direct store open.
+        drop(registry);
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            store
+                .create_delegation(
+                    "foreign-1",
+                    "someone else's task",
+                    Some("other-session"),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .expect("create foreign");
+        }
+        let registry2 = Arc::new(hermes_tools::HermesToolRegistry::with_base_dir(home));
+        register_delegate_tool(&registry2, home, "parent-session", None).expect("register 2");
+        let out = registry2
+            .dispatch(call(serde_json::json!({"action": "list"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["count"], 1, "{out}");
+        let out = registry2
+            .dispatch(call(
+                serde_json::json!({"action": "stop", "subagent_id": "foreign-1"}),
+            ))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        drop(registry2);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+        let foreign = store
+            .get_delegation("foreign-1")
+            .expect("get")
+            .expect("row");
+        assert_eq!(foreign.state, hermes_cron::DelegationState::Pending);
+    }
+
     #[tokio::test]
     async fn execute_code_payload_runs_real_python() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
-        // Happy path: stdout captured, exit 0.
-        let out = execute_code_payload_with_timeout(
-            home,
-            &serde_json::json!({"code": "print('hello-exec')"}),
-            30,
-        )
-        .await;
+        let kernel = Arc::new(hermes_tools::ExecuteCodeKernel::new(
+            hermes_tools::ExecuteCodeConfig::new(home),
+        ));
+        // Happy path + persistence: variable set in call 1 reads in call 2.
+        let out = kernel
+            .execute(&serde_json::json!({"code": "print('hello-exec') "}))
+            .await;
         assert_eq!(out["success"], true, "{out}");
         assert_eq!(out["status"], "success", "{out}");
         assert!(
@@ -19405,26 +21978,32 @@ mod tests {
             "{out}"
         );
         assert_eq!(out["exit_code"], 0, "{out}");
+        let out = kernel.execute(&serde_json::json!({"code": "x = 1"})).await;
+        assert_eq!(out["success"], true, "{out}");
+        let out = kernel
+            .execute(&serde_json::json!({"code": "print(x)"}))
+            .await;
+        assert_eq!(out["success"], true, "{out}");
+        assert!(
+            out["output"].as_str().expect("output").contains("1"),
+            "{out}"
+        );
         // Workspace cwd: code sees the temp dir as its directory.
-        let out = execute_code_payload_with_timeout(
-            home,
-            &serde_json::json!({"code": "import os; print(os.getcwd())"}),
-            30,
-        )
-        .await;
+        let out = kernel
+            .execute(&serde_json::json!({"code": "import os; print(os.getcwd())"}))
+            .await;
         assert_eq!(out["success"], true, "{out}");
         let printed = out["output"].as_str().expect("output").trim().to_owned();
         assert_eq!(
             std::fs::canonicalize(&printed).expect("canon printed"),
             std::fs::canonicalize(home).expect("canon home")
         );
-        // Non-zero exit: stderr captured, success false.
-        let out = execute_code_payload_with_timeout(
-            home,
-            &serde_json::json!({"code": "import sys; sys.stderr.write('oops\\n'); sys.exit(2)"}),
-            30,
-        )
-        .await;
+        // Non-zero exit: stderr captured, success false, kernel survives.
+        let out = kernel
+            .execute(
+                &serde_json::json!({"code": "import sys; sys.stderr.write('oops\\n'); sys.exit(2)"}),
+            )
+            .await;
         assert_eq!(out["success"], false, "{out}");
         assert_eq!(out["status"], "error", "{out}");
         assert_eq!(out["exit_code"], 2, "{out}");
@@ -19433,12 +22012,9 @@ mod tests {
             "{out}"
         );
         // Syntax error surfaces on stderr.
-        let out = execute_code_payload_with_timeout(
-            home,
-            &serde_json::json!({"code": "def broken(:"}),
-            30,
-        )
-        .await;
+        let out = kernel
+            .execute(&serde_json::json!({"code": "def broken(:"}))
+            .await;
         assert_eq!(out["success"], false, "{out}");
         assert!(
             out["stderr"]
@@ -19448,9 +22024,7 @@ mod tests {
             "{out}"
         );
         // Misdirected / invalid args answer upstream redirect errors.
-        let out =
-            execute_code_payload_with_timeout(home, &serde_json::json!({"command": "ls"}), 30)
-                .await;
+        let out = kernel.execute(&serde_json::json!({"command": "ls"})).await;
         assert_eq!(out["success"], false, "{out}");
         assert!(
             out["error"]
@@ -19459,8 +22033,7 @@ mod tests {
                 .contains("terminal(command="),
             "{out}"
         );
-        let out =
-            execute_code_payload_with_timeout(home, &serde_json::json!({"code": 42}), 30).await;
+        let out = kernel.execute(&serde_json::json!({"code": 42})).await;
         assert_eq!(out["success"], false, "{out}");
         assert!(
             out["error"]
@@ -19469,15 +22042,15 @@ mod tests {
                 .contains("requires Python source as a string"),
             "{out}"
         );
-        let out = execute_code_payload_with_timeout(home, &serde_json::json!({}), 30).await;
+        let out = kernel.execute(&serde_json::json!({})).await;
         assert_eq!(out["success"], false, "{out}");
-        // Timeout kills the subprocess promptly (1s budget, 10s sleep).
-        let out = execute_code_payload_with_timeout(
-            home,
-            &serde_json::json!({"code": "import time; time.sleep(10)"}),
-            1,
-        )
-        .await;
+        // Timeout kills the kernel; the next call respawns fresh (1s budget).
+        let mut fast_config = hermes_tools::ExecuteCodeConfig::new(home);
+        fast_config.timeout = Duration::from_secs(1);
+        let fast = hermes_tools::ExecuteCodeKernel::new(fast_config);
+        let out = fast
+            .execute(&serde_json::json!({"code": "import time; time.sleep(10)"}))
+            .await;
         assert_eq!(out["success"], false, "{out}");
         assert_eq!(out["status"], "timeout", "{out}");
         assert!(
@@ -19487,8 +22060,15 @@ mod tests {
                 .contains("timed out after 1s"),
             "{out}"
         );
+        let out = fast
+            .execute(&serde_json::json!({"code": "print('alive') "}))
+            .await;
+        assert_eq!(out["success"], true, "{out}");
+        assert!(
+            out["output"].as_str().expect("output").contains("alive"),
+            "{out}"
+        );
     }
-
     #[tokio::test]
     async fn cronjob_tool_cancel_clears_live_claim() {
         use hermes_contracts::ToolRegistry as _;
@@ -21605,7 +24185,7 @@ mod tests {
         // prescan no longer refuses them; unknown sub-verbs still
         // refuse by name via the subverb prescan.
         for head in [
-            "auth", "backup", "skills", "curator", "tools", "memory", "mcp",
+            "auth", "backup", "skills", "curator", "tools", "memory", "mcp", "kanban",
         ] {
             assert!(
                 KNOWN_TOP_LEVEL_COMMANDS.contains(&head),
@@ -21629,6 +24209,7 @@ mod tests {
             "tools bogus",
             "memory bogus",
             "mcp bogus",
+            "kanban bogus",
         ] {
             let words: Vec<&str> = phrase.split(' ').collect();
             assert_eq!(
@@ -21650,6 +24231,18 @@ mod tests {
             ("memory", "status"),
             ("mcp", "list"),
             ("mcp", "ls"),
+            ("kanban", "boards"),
+            ("kanban", "create"),
+            ("kanban", "list"),
+            ("kanban", "show"),
+            ("kanban", "dispatch"),
+            ("kanban", "watch"),
+            ("kanban", "stats"),
+            ("kanban", "decompose"),
+            ("kanban", "gc"),
+            ("kanban", "repair"),
+            ("kanban", "swarm"),
+            ("kanban", "init"),
         ] {
             assert_eq!(
                 prescan_unknown_subverb(&argv(&[head, verb])),

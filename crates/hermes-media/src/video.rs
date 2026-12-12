@@ -127,6 +127,10 @@ pub struct VideoGenRequest {
     pub audio: Option<bool>,
     /// Seed.
     pub seed: Option<i64>,
+    /// Extra reference images (providers clamp/ignore per capabilities).
+    pub reference_image_urls: Vec<String>,
+    /// Post-generation upscale request (best-effort; see result flag).
+    pub upscale: Option<bool>,
 }
 
 /// Successful video generation.
@@ -144,6 +148,10 @@ pub struct VideoGenResult {
     pub aspect_ratio: String,
     /// Resolved duration seconds.
     pub duration: i64,
+    /// Whether a post-generation upscale pass produced this video.
+    pub upscaled: bool,
+    /// Provider endpoint that produced this video (empty when generic).
+    pub endpoint: String,
 }
 
 /// Job status parsed from a poll response.
@@ -334,6 +342,8 @@ impl VideoGenProvider for HttpVideoClient {
                 modality: modality.into(),
                 aspect_ratio: aspect.into(),
                 duration,
+                upscaled: false,
+                endpoint: String::new(),
             }),
             VideoJobStatus::Failed(msg) => Err(MediaError::invalid_response(&self.name, msg)),
             VideoJobStatus::Pending => {
@@ -377,6 +387,8 @@ impl VideoGenProvider for HttpVideoClient {
                                 modality: modality.into(),
                                 aspect_ratio: aspect.into(),
                                 duration,
+                                upscaled: false,
+                                endpoint: String::new(),
                             });
                         }
                         VideoJobStatus::Failed(msg) => {

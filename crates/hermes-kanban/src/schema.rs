@@ -3,8 +3,9 @@
 //! The DDL follows the Python `SCHEMA_SQL` (`kanban_db.py`) for the
 //! tables this kernel owns — `tasks`, `task_links`, `task_comments`,
 //! `task_events`, `task_runs` — plus `kanban_meta` for the schema
-//! version and the two Rust PR-link columns. `task_attachments` and
-//! `kanban_notify_subs` are deferred (see crate docs).
+//! version and the two Rust PR-link columns. `kanban_notify_subs`
+//! remains deferred (see crate docs); `task_attachments` landed with
+//! schema v2 (the `kanban_attach*` tools).
 //!
 //! Migration is declarative and re-runnable (the `hermes-store`
 //! precedent): `CREATE TABLE/INDEX IF NOT EXISTS`, then column
@@ -18,7 +19,7 @@ use rusqlite::Transaction;
 use crate::error::{KanbanError, KanbanResult};
 
 /// Current schema version stamped in `kanban_meta`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Base DDL, applied idempotently on every open.
 const BASE_DDL: &str = "\
@@ -113,6 +114,17 @@ CREATE INDEX IF NOT EXISTS idx_comments_task ON task_comments(task_id, created_a
 CREATE INDEX IF NOT EXISTS idx_events_task  ON task_events(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_task    ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status  ON task_runs(status);
+CREATE TABLE IF NOT EXISTS task_attachments (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    filename     TEXT NOT NULL,
+    stored_path  TEXT NOT NULL,
+    content_type TEXT,
+    size         INTEGER NOT NULL DEFAULT 0,
+    uploaded_by  TEXT,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_task ON task_attachments(task_id, created_at);
 ";
 
 /// `(column, ADD COLUMN ddl)` pairs reconciliation can add to a

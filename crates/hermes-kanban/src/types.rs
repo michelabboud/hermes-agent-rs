@@ -296,6 +296,28 @@ pub struct RecordFailure<'a> {
     pub force_trip: bool,
 }
 
+/// Parameters for [`crate::KanbanDb::store_attachment`] (Python
+/// `add_attachment` kwargs): the metadata half of a stored blob.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreAttachment<'a> {
+    pub filename: &'a str,
+    pub stored_path: &'a str,
+    pub content_type: Option<&'a str>,
+    pub size: i64,
+    pub uploaded_by: Option<&'a str>,
+}
+
+/// Handoff parameters for `request_review_with_metadata` (Python
+/// `request_review` kwargs).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReviewHandoff<'a> {
+    pub summary: Option<&'a str>,
+    pub reviewer: Option<&'a str>,
+    pub metadata: Option<&'a serde_json::Value>,
+    pub expected_run_id: Option<i64>,
+    pub force: bool,
+}
+
 /// One `task_comments` row (Python `Comment.from_row`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskComment {
@@ -303,6 +325,22 @@ pub struct TaskComment {
     pub task_id: String,
     pub author: String,
     pub body: String,
+    /// Epoch seconds.
+    pub created_at: i64,
+}
+
+/// One `task_attachments` row (Python `Attachment.from_row`): the
+/// metadata half of a stored blob. The blob itself lives under the
+/// per-task attachments dir; `stored_path` is its absolute path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskAttachment {
+    pub id: i64,
+    pub task_id: String,
+    pub filename: String,
+    pub stored_path: String,
+    pub content_type: Option<String>,
+    pub size: i64,
+    pub uploaded_by: Option<String>,
     /// Epoch seconds.
     pub created_at: i64,
 }

@@ -106,6 +106,16 @@ pub struct ImageGenRequest {
     pub upscale: bool,
     /// Seed, when the provider supports it.
     pub seed: Option<i64>,
+    /// Model override; falls back to the client default.
+    pub model: Option<String>,
+    /// FAL generation override (filtered to the model whitelist).
+    pub num_inference_steps: Option<i64>,
+    /// FAL generation override (filtered to the model whitelist).
+    pub guidance_scale: Option<f64>,
+    /// FAL generation override (filtered to the model whitelist).
+    pub num_images: Option<i64>,
+    /// FAL generation override (filtered to the model whitelist).
+    pub output_format: Option<String>,
 }
 
 /// Generated image payload.
@@ -130,6 +140,12 @@ pub struct ImageGenResult {
     pub aspect_ratio: String,
     /// Whether an upscale pass ran.
     pub upscaled: bool,
+    /// Provider-reported revised prompt (OpenAI-shaped results).
+    pub revised_prompt: Option<String>,
+    /// Wire `size` actually sent (OpenAI-shaped results).
+    pub size: Option<String>,
+    /// Quality tier actually sent (OpenAI-shaped results).
+    pub quality: Option<String>,
 }
 
 /// Image generation provider trait.
@@ -225,6 +241,13 @@ impl HttpImageClient {
             provider: self.name.clone(),
             aspect_ratio: aspect.to_string(),
             upscaled: false,
+            revised_prompt: first
+                .get("revised_prompt")
+                .and_then(|r| r.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            size: None,
+            quality: None,
         })
     }
 }
@@ -295,6 +318,1179 @@ impl ImageGenProvider for HttpImageClient {
         let mut result = self.parse_response(&resp.body, aspect)?;
         result.upscaled = req.upscale && self.capabilities.supports_upscale;
         Ok(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real provider subset (B6-3): FAL queue, DeepInfra sync, OpenAI images.
+// Ports: tools/fal_common.py queue submit/poll (FAL_QUEUE_POLL_SECONDS=2.0),
+// tools/image_generation_catalog.py payload rules, plugins/image_gen/_common.py
+// OPENAI_SIZES + materialize order (b64 first), plugins/image_gen/openai tiers.
+// ---------------------------------------------------------------------------
+
+/// FAL queue poll cadence (upstream `FAL_QUEUE_POLL_SECONDS`).
+pub const FAL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// FAL queue poll budget: 300 polls at 2s = 600s wall clock.
+pub const FAL_MAX_POLLS: usize = 300;
+/// FAL video poll budget: 450 polls at 2s = 900s (upstream OpenAI-compat deadline).
+pub const FAL_VIDEO_MAX_POLLS: usize = 450;
+/// Inlined source budget in data-URL chars (upstream `_FAL_INLINE_BUDGET`).
+pub const FAL_INLINE_BUDGET: usize = 3_500_000;
+/// Delivery-image download cap (upstream `save_url_image` max_bytes).
+pub const IMAGE_DOWNLOAD_MAX_BYTES: usize = 25 * 1024 * 1024;
+/// FAL queue origin used when the operator config leaves base_url empty.
+pub const FAL_DEFAULT_BASE_URL: &str = "https://queue.fal.run";
+/// DeepInfra OpenAI-compatible base (upstream `deepinfra_base_url` default).
+pub const DEEPINFRA_DEFAULT_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
+/// OpenAI API base used when the operator config leaves base_url empty.
+pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+/// OpenAI model default tier label (upstream `_common.GPT_IMAGE_2_DEFAULT`).
+pub const OPENAI_DEFAULT_IMAGE_MODEL: &str = "gpt-image-2-medium";
+/// FAL image catalog default (upstream catalog `DEFAULT_MODEL`).
+pub const FAL_DEFAULT_IMAGE_MODEL: &str = "fal-ai/flux-2/klein/9b";
+/// FAL Clarity upscaler endpoint (upstream catalog `UPSCALER_MODEL`).
+pub const FAL_UPSCALER_MODEL: &str = "fal-ai/clarity-upscaler";
+/// Clarity upscale factor (upstream catalog `UPSCALER_FACTOR`).
+pub const FAL_UPSCALER_FACTOR: i64 = 2;
+
+/// OpenAI-shaped `size` per semantic aspect (upstream `_common.OPENAI_SIZES`).
+pub fn size_for_openai(aspect: &str) -> &'static str {
+    match resolve_aspect_ratio(Some(aspect)) {
+        "landscape" => "1536x1024",
+        "portrait" => "1024x1536",
+        _ => "1024x1024",
+    }
+}
+
+fn fal_auth_headers(api_key: &Option<String>, submit: bool) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if let Some(key) = api_key
+        && !key.trim().is_empty()
+    {
+        headers.push(("authorization".into(), format!("Key {key}")));
+    }
+    if submit {
+        headers.push(("x-idempotency-key".into(), uuid::Uuid::new_v4().to_string()));
+    }
+    headers
+}
+
+/// Submit one FAL queue job and wait for its result payload.
+///
+/// Wire shape (upstream `tools/fal_common.py` managed client + fal SDK):
+/// POST `{base}/{endpoint}` -> `{request_id, status_url, response_url}`;
+/// GET `status_url` until `COMPLETED`; GET `response_url` -> result JSON.
+/// A submit body already carrying `images`/`video` counts as completed
+/// (synchronous endpoints). Returns `(result_json, request_id)`.
+#[allow(clippy::too_many_arguments)] // one queue run: origin+auth+job+poll budget
+pub(crate) async fn fal_submit_and_wait(
+    transport: &dyn HttpTransport,
+    base_url: &str,
+    api_key: &Option<String>,
+    endpoint: &str,
+    payload: serde_json::Value,
+    poll_interval: std::time::Duration,
+    max_polls: usize,
+    provider: &str,
+) -> Result<(serde_json::Value, String)> {
+    let submit = HttpRequest {
+        method: "POST".into(),
+        url: join_url(base_url, endpoint),
+        headers: fal_auth_headers(api_key, true),
+        body: HttpBody::Json(payload),
+    };
+    let resp = transport.execute(&submit).await?;
+    resp.require_success(provider)?;
+    let submitted: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| MediaError::invalid_response(provider, format!("not JSON: {e}")))?;
+    let request_id = submitted
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if submitted.get("images").is_some() || submitted.get("video").is_some() {
+        return Ok((submitted, request_id));
+    }
+    let status_url = submitted
+        .get("status_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            MediaError::invalid_response(provider, "submit response missing status_url")
+        })?
+        .to_string();
+    let response_url = submitted
+        .get("response_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            MediaError::invalid_response(provider, "submit response missing response_url")
+        })?
+        .to_string();
+    let mut completed = false;
+    for _ in 0..max_polls {
+        if !poll_interval.is_zero() {
+            tokio::time::sleep(poll_interval).await;
+        }
+        let poll = HttpRequest {
+            method: "GET".into(),
+            url: status_url.clone(),
+            headers: fal_auth_headers(api_key, false),
+            body: HttpBody::Empty,
+        };
+        let r = transport.execute(&poll).await?;
+        r.require_success(provider)?;
+        let v: serde_json::Value = serde_json::from_slice(&r.body)
+            .map_err(|e| MediaError::invalid_response(provider, format!("not JSON: {e}")))?;
+        let status = v
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        match status.as_str() {
+            "COMPLETED" | "COMPLETE" | "SUCCEEDED" | "DONE" => {
+                completed = true;
+                break;
+            }
+            "FAILED" | "ERROR" | "CANCELLED" | "CANCELED" => {
+                let detail = v
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .or_else(|| v.get("detail").and_then(|d| d.as_str()))
+                    .unwrap_or("provider reported failure");
+                return Err(MediaError::invalid_response(provider, detail.to_string()));
+            }
+            "IN_QUEUE" | "IN_PROGRESS" | "PENDING" | "RUNNING" | "QUEUED" | "" => {}
+            other => {
+                return Err(MediaError::invalid_response(
+                    provider,
+                    format!("unknown queue status {other:?}"),
+                ));
+            }
+        }
+    }
+    if !completed {
+        return Err(MediaError::invalid_response(
+            provider,
+            format!("fal job did not finish within {max_polls} polls (endpoint {endpoint})"),
+        ));
+    }
+    let get = HttpRequest {
+        method: "GET".into(),
+        url: response_url,
+        headers: fal_auth_headers(api_key, false),
+        body: HttpBody::Empty,
+    };
+    let r = transport.execute(&get).await?;
+    r.require_success(provider)?;
+    let result: serde_json::Value = serde_json::from_slice(&r.body)
+        .map_err(|e| MediaError::invalid_response(provider, format!("not JSON: {e}")))?;
+    Ok((result, request_id))
+}
+
+/// One ported FAL image catalog row (upstream `image_generation_catalog._model`).
+/// The ported subset covers every size style and edit shape upstream ships;
+/// endpoint-like ids outside the table are sent verbatim (generic row below).
+#[derive(Debug, Clone)]
+pub struct FalImageModel {
+    /// Catalog model id / endpoint path.
+    pub id: String,
+    /// Payload size key: `image_size` or `aspect_ratio`.
+    pub size_key: &'static str,
+    /// Native size per aspect (landscape, square, portrait).
+    pub sizes: [&'static str; 3],
+    /// Catalog defaults merged under caller overrides.
+    pub defaults: Vec<(String, serde_json::Value)>,
+    /// Text-to-image whitelist.
+    pub supports: &'static [&'static str],
+    /// Edit endpoint, when the model can edit.
+    pub edit_endpoint: Option<&'static str>,
+    /// Edit whitelist (size key sent only when listed here).
+    pub edit_supports: &'static [&'static str],
+    /// Declared reference-image cap for edits.
+    pub max_reference_images: usize,
+    /// Singular edit image key (e.g. `image_url`) when not `image_urls`.
+    pub edit_image_param: Option<&'static str>,
+}
+
+/// Resolve a FAL image model id: catalog hit, verbatim endpoint (ids with
+/// `/`), else the upstream default (upstream `_resolve_fal_model` fallback).
+pub fn resolve_fal_image_model(requested: Option<&str>, configured: Option<&str>) -> FalImageModel {
+    let wanted = [requested, configured]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    match wanted {
+        Some(id) => {
+            if let Some(model) = fal_image_catalog(id) {
+                return model;
+            }
+            if id.contains('/') {
+                return FalImageModel {
+                    id: id.to_string(),
+                    size_key: "image_size",
+                    sizes: ["landscape_16_9", "square_hd", "portrait_16_9"],
+                    defaults: Vec::new(),
+                    supports: &[
+                        "prompt",
+                        "image_size",
+                        "seed",
+                        "num_inference_steps",
+                        "guidance_scale",
+                        "num_images",
+                        "output_format",
+                    ],
+                    edit_endpoint: None,
+                    edit_supports: &[],
+                    max_reference_images: 0,
+                    edit_image_param: None,
+                };
+            }
+            fal_image_catalog(FAL_DEFAULT_IMAGE_MODEL).expect("default in catalog")
+        }
+        None => fal_image_catalog(FAL_DEFAULT_IMAGE_MODEL).expect("default in catalog"),
+    }
+}
+
+/// Ported catalog subset (upstream `FAL_MODELS`): default plus one row per
+/// size style / edit shape. Defaults and whitelists mirror upstream verbatim.
+pub fn fal_image_catalog(id: &str) -> Option<FalImageModel> {
+    let preset = ["landscape_16_9", "square_hd", "portrait_16_9"];
+    let model = match id {
+        "fal-ai/flux-2/klein/9b" => FalImageModel {
+            id: id.into(),
+            size_key: "image_size",
+            sizes: preset,
+            defaults: vec![
+                ("num_inference_steps".into(), serde_json::json!(4)),
+                ("output_format".into(), serde_json::json!("png")),
+                ("enable_safety_checker".into(), serde_json::json!(false)),
+            ],
+            supports: &[
+                "prompt",
+                "image_size",
+                "num_inference_steps",
+                "seed",
+                "output_format",
+                "enable_safety_checker",
+            ],
+            edit_endpoint: Some("fal-ai/flux-2/klein/9b/edit"),
+            edit_supports: &[
+                "prompt",
+                "image_urls",
+                "num_inference_steps",
+                "seed",
+                "output_format",
+                "enable_safety_checker",
+            ],
+            max_reference_images: 9,
+            edit_image_param: None,
+        },
+        "fal-ai/flux-2-pro" => FalImageModel {
+            id: id.into(),
+            size_key: "image_size",
+            sizes: preset,
+            defaults: vec![
+                ("num_inference_steps".into(), serde_json::json!(50)),
+                ("guidance_scale".into(), serde_json::json!(4.5)),
+                ("num_images".into(), serde_json::json!(1)),
+                ("output_format".into(), serde_json::json!("png")),
+                ("enable_safety_checker".into(), serde_json::json!(false)),
+                ("safety_tolerance".into(), serde_json::json!("5")),
+                ("sync_mode".into(), serde_json::json!(true)),
+            ],
+            supports: &[
+                "prompt",
+                "image_size",
+                "num_inference_steps",
+                "guidance_scale",
+                "num_images",
+                "output_format",
+                "enable_safety_checker",
+                "safety_tolerance",
+                "sync_mode",
+                "seed",
+            ],
+            edit_endpoint: Some("fal-ai/flux-2-pro/edit"),
+            edit_supports: &[
+                "prompt",
+                "image_urls",
+                "num_inference_steps",
+                "guidance_scale",
+                "num_images",
+                "output_format",
+                "enable_safety_checker",
+                "safety_tolerance",
+                "sync_mode",
+                "seed",
+            ],
+            max_reference_images: 9,
+            edit_image_param: None,
+        },
+        "fal-ai/z-image/turbo" => FalImageModel {
+            id: id.into(),
+            size_key: "image_size",
+            sizes: preset,
+            defaults: vec![
+                ("num_inference_steps".into(), serde_json::json!(8)),
+                ("num_images".into(), serde_json::json!(1)),
+                ("output_format".into(), serde_json::json!("png")),
+                ("enable_safety_checker".into(), serde_json::json!(false)),
+                ("enable_prompt_expansion".into(), serde_json::json!(false)),
+            ],
+            supports: &[
+                "prompt",
+                "image_size",
+                "num_inference_steps",
+                "num_images",
+                "seed",
+                "output_format",
+                "enable_safety_checker",
+                "enable_prompt_expansion",
+            ],
+            edit_endpoint: None,
+            edit_supports: &[],
+            max_reference_images: 0,
+            edit_image_param: None,
+        },
+        "fal-ai/nano-banana-pro" => FalImageModel {
+            id: id.into(),
+            size_key: "aspect_ratio",
+            sizes: ["16:9", "1:1", "9:16"],
+            defaults: vec![
+                ("num_images".into(), serde_json::json!(1)),
+                ("output_format".into(), serde_json::json!("png")),
+                ("safety_tolerance".into(), serde_json::json!("5")),
+                ("resolution".into(), serde_json::json!("1K")),
+            ],
+            supports: &[
+                "prompt",
+                "aspect_ratio",
+                "num_images",
+                "output_format",
+                "safety_tolerance",
+                "seed",
+                "sync_mode",
+                "resolution",
+                "enable_web_search",
+                "limit_generations",
+            ],
+            edit_endpoint: Some("fal-ai/nano-banana-pro/edit"),
+            edit_supports: &[
+                "prompt",
+                "image_urls",
+                "aspect_ratio",
+                "num_images",
+                "output_format",
+                "safety_tolerance",
+                "seed",
+                "sync_mode",
+                "resolution",
+                "enable_web_search",
+                "limit_generations",
+            ],
+            max_reference_images: 2,
+            edit_image_param: None,
+        },
+        "fal-ai/gpt-image-1.5" => FalImageModel {
+            id: id.into(),
+            size_key: "image_size",
+            sizes: ["1536x1024", "1024x1024", "1024x1536"],
+            defaults: vec![
+                ("quality".into(), serde_json::json!("medium")),
+                ("num_images".into(), serde_json::json!(1)),
+                ("output_format".into(), serde_json::json!("png")),
+            ],
+            supports: &[
+                "prompt",
+                "image_size",
+                "quality",
+                "num_images",
+                "output_format",
+                "background",
+                "sync_mode",
+            ],
+            edit_endpoint: Some("fal-ai/gpt-image-1.5/edit"),
+            edit_supports: &[
+                "prompt",
+                "image_urls",
+                "image_size",
+                "quality",
+                "num_images",
+                "output_format",
+                "sync_mode",
+            ],
+            max_reference_images: 16,
+            edit_image_param: None,
+        },
+        "fal-ai/gpt-image-2" => FalImageModel {
+            id: id.into(),
+            size_key: "image_size",
+            sizes: ["landscape_4_3", "square_hd", "portrait_4_3"],
+            defaults: vec![
+                ("quality".into(), serde_json::json!("medium")),
+                ("num_images".into(), serde_json::json!(1)),
+                ("output_format".into(), serde_json::json!("png")),
+            ],
+            supports: &[
+                "prompt",
+                "image_size",
+                "quality",
+                "num_images",
+                "output_format",
+                "sync_mode",
+            ],
+            edit_endpoint: Some("openai/gpt-image-2/edit"),
+            edit_supports: &[
+                "prompt",
+                "image_urls",
+                "quality",
+                "num_images",
+                "output_format",
+                "sync_mode",
+                "mask_image_url",
+            ],
+            max_reference_images: 16,
+            edit_image_param: None,
+        },
+        "fal-ai/ideogram/v3" => FalImageModel {
+            id: id.into(),
+            size_key: "image_size",
+            sizes: preset,
+            defaults: vec![
+                ("rendering_speed".into(), serde_json::json!("BALANCED")),
+                ("expand_prompt".into(), serde_json::json!(true)),
+                ("style".into(), serde_json::json!("AUTO")),
+            ],
+            supports: &[
+                "prompt",
+                "image_size",
+                "rendering_speed",
+                "expand_prompt",
+                "style",
+                "seed",
+            ],
+            edit_endpoint: Some("fal-ai/ideogram/v3/edit"),
+            edit_supports: &[
+                "prompt",
+                "image_urls",
+                "rendering_speed",
+                "expand_prompt",
+                "style",
+                "seed",
+            ],
+            max_reference_images: 1,
+            edit_image_param: None,
+        },
+        _ => return None,
+    };
+    Some(model)
+}
+
+fn fal_size_for(model: &FalImageModel, aspect: &str) -> &'static str {
+    match aspect {
+        "square" => model.sizes[1],
+        "portrait" => model.sizes[2],
+        _ => model.sizes[0],
+    }
+}
+
+/// Build a FAL payload (upstream `_build_payload`): defaults + prompt +
+/// native size (edit endpoints infer size unless whitelisted) + seed +
+/// overrides, filtered to the model whitelist; prompt and the edit image
+/// key always survive.
+pub fn build_fal_image_payload(
+    model: &FalImageModel,
+    prompt: &str,
+    aspect: &str,
+    seed: Option<i64>,
+    overrides: &serde_json::Map<String, serde_json::Value>,
+    sources: Option<&[String]>,
+) -> serde_json::Value {
+    let edit = sources.is_some();
+    let supports: &[&str] = if edit {
+        model.edit_supports
+    } else {
+        model.supports
+    };
+    let mut payload = serde_json::Map::new();
+    for (k, v) in &model.defaults {
+        payload.insert(k.clone(), v.clone());
+    }
+    payload.insert(
+        "prompt".into(),
+        serde_json::Value::String(prompt.trim().to_string()),
+    );
+    let mut required: Vec<&str> = vec!["prompt"];
+    if let Some(urls) = sources {
+        let key = model.edit_image_param.unwrap_or("image_urls");
+        let value = if key == "image_urls" {
+            serde_json::json!(urls)
+        } else {
+            serde_json::json!(urls.first().map_or("", String::as_str))
+        };
+        payload.insert(key.to_string(), value);
+        required.push(key);
+    }
+    if !edit || supports.contains(&model.size_key) {
+        payload.insert(
+            model.size_key.to_string(),
+            serde_json::Value::String(fal_size_for(model, aspect).to_string()),
+        );
+    }
+    if let Some(seed) = seed {
+        payload.insert("seed".into(), serde_json::json!(seed));
+    }
+    for (k, v) in overrides {
+        if !v.is_null() {
+            payload.insert(k.clone(), v.clone());
+        }
+    }
+    let kept: serde_json::Map<String, serde_json::Value> = payload
+        .into_iter()
+        .filter(|(k, _)| supports.contains(&k.as_str()) || required.contains(&k.as_str()))
+        .collect();
+    serde_json::Value::Object(kept)
+}
+
+/// Shrink one `data:` image URL until its encoded length fits `budget`
+/// chars (upstream `_shrink_data_url`): JPEG unless the image has alpha;
+/// undecodable payloads pass through unchanged for the provider to reject.
+pub fn shrink_data_url(url: &str, budget: usize) -> String {
+    if url.len() <= budget || !url.starts_with("data:") {
+        return url.to_string();
+    }
+    let Some((header, b64)) = url.split_once(',') else {
+        return url.to_string();
+    };
+    let Ok(bytes) = BASE64.decode(b64.trim()) else {
+        return url.to_string();
+    };
+    let Ok(img) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.decode().ok())
+        .ok_or(())
+    else {
+        return url.to_string();
+    };
+    let _ = header;
+    let has_alpha = img.color().has_alpha();
+    let (fmt, mime) = if has_alpha {
+        (image::ImageFormat::Png, "image/png")
+    } else {
+        (image::ImageFormat::Jpeg, "image/jpeg")
+    };
+    let base: image::DynamicImage = if has_alpha {
+        image::DynamicImage::ImageRgba8(img.to_rgba8())
+    } else {
+        image::DynamicImage::ImageRgb8(img.to_rgb8())
+    };
+    let mut side = base.width().max(base.height()).max(1);
+    loop {
+        let frame = base.thumbnail(side, side);
+        let mut buf: Vec<u8> = Vec::new();
+        let encoded = if has_alpha {
+            frame
+                .write_to(&mut std::io::Cursor::new(&mut buf), fmt)
+                .is_ok()
+        } else {
+            frame
+                .to_rgb8()
+                .write_to(&mut std::io::Cursor::new(&mut buf), fmt)
+                .is_ok()
+        };
+        if !encoded {
+            return url.to_string();
+        }
+        let out = format!("data:{mime};base64,{}", BASE64.encode(&buf));
+        if out.len() <= budget || side <= 256 {
+            return out;
+        }
+        side = (side as f64 * 0.75) as u32;
+    }
+}
+
+/// Downscale inlined `data:` sources together under `budget` chars
+/// (upstream `_fit_inline_budget`); URLs pass through untouched.
+pub fn fit_inline_budget(urls: &[String], budget: usize) -> Vec<String> {
+    let inline_total: usize = urls
+        .iter()
+        .filter(|u| u.starts_with("data:"))
+        .map(String::len)
+        .sum();
+    if inline_total <= budget {
+        return urls.to_vec();
+    }
+    let inline_count = urls
+        .iter()
+        .filter(|u| u.starts_with("data:"))
+        .count()
+        .max(1);
+    let share = budget / inline_count;
+    urls.iter()
+        .map(|u| {
+            if u.starts_with("data:") && u.len() > share {
+                shrink_data_url(u, share)
+            } else {
+                u.clone()
+            }
+        })
+        .collect()
+}
+
+fn fal_request_overrides(req: &ImageGenRequest) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(v) = req.num_inference_steps {
+        map.insert("num_inference_steps".into(), serde_json::json!(v));
+    }
+    if let Some(v) = req.guidance_scale {
+        map.insert("guidance_scale".into(), serde_json::json!(v));
+    }
+    if let Some(v) = req.num_images {
+        map.insert("num_images".into(), serde_json::json!(v));
+    }
+    if let Some(v) = &req.output_format {
+        map.insert("output_format".into(), serde_json::json!(v));
+    }
+    map
+}
+
+fn collect_sources(req: &ImageGenRequest) -> Vec<String> {
+    let mut sources: Vec<String> = Vec::new();
+    if let Some(u) = &req.image_url
+        && !u.trim().is_empty()
+    {
+        sources.push(u.trim().to_string());
+    }
+    if let Some(refs) = normalize_reference_images(&req.reference_image_urls) {
+        sources.extend(refs);
+    }
+    sources
+}
+
+/// FAL.ai image client: queue submit -> poll -> result URL (plus optional
+/// Clarity upscale chain). Key/base come from the injected config; sources
+/// must already be http(s) or `data:` URLs (the tool inlines local paths,
+/// mirroring upstream `_inline_fal_sources`).
+pub struct FalImageClient {
+    base_url: String,
+    api_key: Option<String>,
+    configured_model: Option<String>,
+    poll_interval: std::time::Duration,
+    max_polls: usize,
+    transport: std::sync::Arc<dyn HttpTransport>,
+}
+
+impl FalImageClient {
+    /// Construct with the queue origin + direct FAL key from resolved config.
+    pub fn new(
+        base_url: &str,
+        api_key: Option<String>,
+        configured_model: Option<String>,
+        transport: std::sync::Arc<dyn HttpTransport>,
+    ) -> Result<Self> {
+        Ok(Self {
+            base_url: validate_base_url(base_url)?,
+            api_key,
+            configured_model,
+            poll_interval: FAL_POLL_INTERVAL,
+            max_polls: FAL_MAX_POLLS,
+            transport,
+        })
+    }
+
+    /// Poll cadence + budget (tests shrink both).
+    pub fn with_poll(mut self, interval: std::time::Duration, max_polls: usize) -> Self {
+        self.poll_interval = interval;
+        self.max_polls = max_polls;
+        self
+    }
+
+    async fn run_queue(
+        &self,
+        endpoint: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let (result, _) = fal_submit_and_wait(
+            self.transport.as_ref(),
+            &self.base_url,
+            &self.api_key,
+            endpoint,
+            payload,
+            self.poll_interval,
+            self.max_polls,
+            "fal",
+        )
+        .await?;
+        Ok(result)
+    }
+
+    async fn upscale(&self, image_url: &str, prompt: &str) -> Option<String> {
+        let payload = serde_json::json!({
+            "image_url": image_url,
+            "prompt": format!("masterpiece, best quality, highres, {prompt}"),
+            "upscale_factor": FAL_UPSCALER_FACTOR,
+            "negative_prompt": "(worst quality, low quality, normal quality:2)",
+            "creativity": 0.35,
+            "resemblance": 0.6,
+            "guidance_scale": 4,
+            "num_inference_steps": 18,
+            "enable_safety_checker": false,
+        });
+        let result = self.run_queue(FAL_UPSCALER_MODEL, payload).await.ok()?;
+        result
+            .get("image")
+            .and_then(|i| i.get("url"))
+            .and_then(|u| u.as_str())
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageGenProvider for FalImageClient {
+    fn name(&self) -> &str {
+        "fal"
+    }
+
+    fn capabilities(&self) -> ImageCapabilities {
+        let model = resolve_fal_image_model(None, self.configured_model.as_deref());
+        if model.edit_endpoint.is_some() {
+            ImageCapabilities {
+                modalities: vec!["text".into(), "image".into()],
+                max_reference_images: model.max_reference_images,
+                supports_upscale: true,
+            }
+        } else {
+            ImageCapabilities {
+                modalities: vec!["text".into()],
+                max_reference_images: 0,
+                supports_upscale: true,
+            }
+        }
+    }
+
+    async fn generate(&self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        if req.prompt.trim().is_empty() {
+            return Err(MediaError::InvalidArgument("image prompt is empty".into()));
+        }
+        let aspect = resolve_aspect_ratio(req.aspect_ratio.as_deref());
+        let model = resolve_fal_image_model(req.model.as_deref(), self.configured_model.as_deref());
+        let sources = collect_sources(req);
+        let overrides = fal_request_overrides(req);
+        let (endpoint, payload) = if sources.is_empty() {
+            let payload =
+                build_fal_image_payload(&model, &req.prompt, aspect, req.seed, &overrides, None);
+            (model.id.clone(), payload)
+        } else {
+            let Some(edit_endpoint) = model.edit_endpoint else {
+                return Err(MediaError::Unsupported(format!(
+                    "model '{}' is not capable of image-to-image/editing; omit image_url for text-to-image or pick an edit-capable model",
+                    model.id
+                )));
+            };
+            let cap = model.max_reference_images;
+            let mut clamped: Vec<String> = sources.clone();
+            if cap > 0 {
+                clamped.truncate(cap);
+            }
+            let fitted = fit_inline_budget(&clamped, FAL_INLINE_BUDGET);
+            let payload = build_fal_image_payload(
+                &model,
+                &req.prompt,
+                aspect,
+                req.seed,
+                &overrides,
+                Some(&fitted),
+            );
+            (edit_endpoint.to_string(), payload)
+        };
+        let result = self.run_queue(&endpoint, payload).await?;
+        let first = result
+            .get("images")
+            .and_then(|i| i.as_array())
+            .and_then(|a| a.first())
+            .ok_or_else(|| {
+                MediaError::invalid_response(
+                    "fal",
+                    "Invalid response from FAL.ai API — no images returned",
+                )
+            })?;
+        let url = first
+            .get("url")
+            .and_then(|u| u.as_str())
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| MediaError::invalid_response("fal", "FAL result image missing url"))?
+            .to_string();
+        let mut upscaled = false;
+        let mut final_url = url;
+        if req.upscale
+            && let Some(up) = self.upscale(&final_url, req.prompt.trim()).await
+        {
+            final_url = up;
+            upscaled = true;
+        }
+        Ok(ImageGenResult {
+            image: ImageOutput::Url(final_url),
+            model: model.id.clone(),
+            provider: "fal".into(),
+            aspect_ratio: aspect.to_string(),
+            upscaled,
+            revised_prompt: result
+                .get("revised_prompt")
+                .and_then(|r| r.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    first
+                        .get("revised_prompt")
+                        .and_then(|r| r.as_str())
+                        .map(str::to_string)
+                }),
+            size: None,
+            quality: None,
+        })
+    }
+}
+
+/// Parse an OpenAI-shaped images result (`data[0]`, b64 preferred — upstream
+/// `materialize_image` order), capturing `revised_prompt`.
+fn parse_openai_image_result(
+    body: &[u8],
+    provider: &str,
+    model: &str,
+    aspect: &str,
+    size: Option<String>,
+    quality: Option<String>,
+) -> Result<ImageGenResult> {
+    let v: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| MediaError::invalid_response(provider, format!("not JSON: {e}")))?;
+    if let Some(err) = v
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+    {
+        return Err(MediaError::invalid_response(provider, err.to_string()));
+    }
+    let first = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| MediaError::invalid_response(provider, "missing data[0]"))?;
+    let image = if let Some(b64) = first.get("b64_json").and_then(|b| b.as_str()) {
+        if b64.trim().is_empty() {
+            return Err(MediaError::invalid_response(provider, "empty b64_json"));
+        }
+        ImageOutput::Bytes(decode_b64(provider, b64)?)
+    } else if let Some(url) = first.get("url").and_then(|u| u.as_str()) {
+        if url.is_empty() {
+            return Err(MediaError::invalid_response(provider, "empty url"));
+        }
+        ImageOutput::Url(url.to_string())
+    } else {
+        return Err(MediaError::invalid_response(
+            provider,
+            "data[0] has neither b64_json nor url",
+        ));
+    };
+    Ok(ImageGenResult {
+        image,
+        model: model.to_string(),
+        provider: provider.to_string(),
+        aspect_ratio: aspect.to_string(),
+        upscaled: false,
+        revised_prompt: first
+            .get("revised_prompt")
+            .and_then(|r| r.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        size,
+        quality,
+    })
+}
+
+/// DeepInfra image client: synchronous OpenAI-shaped POST (upstream
+/// `plugins/image_gen/deepinfra` via `client.images.generate`). Text-only.
+pub struct DeepInfraImageClient {
+    base_url: String,
+    api_key: Option<String>,
+    default_model: String,
+    transport: std::sync::Arc<dyn HttpTransport>,
+}
+
+impl DeepInfraImageClient {
+    /// Construct with the OpenAI-compatible base + key from resolved config.
+    pub fn new(
+        base_url: &str,
+        api_key: Option<String>,
+        default_model: impl Into<String>,
+        transport: std::sync::Arc<dyn HttpTransport>,
+    ) -> Result<Self> {
+        Ok(Self {
+            base_url: validate_base_url(base_url)?,
+            api_key,
+            default_model: default_model.into(),
+            transport,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageGenProvider for DeepInfraImageClient {
+    fn name(&self) -> &str {
+        "deepinfra"
+    }
+
+    fn capabilities(&self) -> ImageCapabilities {
+        ImageCapabilities {
+            modalities: vec!["text".into()],
+            max_reference_images: 0,
+            supports_upscale: false,
+        }
+    }
+
+    async fn generate(&self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let prompt = req.prompt.trim();
+        let aspect = resolve_aspect_ratio(req.aspect_ratio.as_deref());
+        if !collect_sources(req).is_empty() {
+            return Err(MediaError::Unsupported(
+                "DeepInfra image generation is text-to-image only in this backend; image_url and reference_image_urls are unsupported.".into(),
+            ));
+        }
+        if prompt.is_empty() {
+            return Err(MediaError::InvalidArgument("image prompt is empty".into()));
+        }
+        let model = req
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.default_model.trim().to_string());
+        if model.is_empty() {
+            return Err(MediaError::InvalidArgument(
+                "No DeepInfra image-gen model available. Pin one in image_gen.deepinfra.model or check connectivity so the live catalog can be fetched.".into(),
+            ));
+        }
+        let size = size_for_openai(aspect);
+        let body = serde_json::json!({
+            "model": model,
+            "prompt": prompt,
+            "size": size,
+            "n": 1,
+        });
+        let http_req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(&self.base_url, "/images/generations"),
+            headers: auth_header(&self.api_key),
+            body: HttpBody::Json(body),
+        };
+        let resp = self.transport.execute(&http_req).await?;
+        resp.require_success("deepinfra")?;
+        parse_openai_image_result(
+            &resp.body,
+            "deepinfra",
+            &model,
+            aspect,
+            Some(size.into()),
+            None,
+        )
+    }
+}
+
+/// Resolve an OpenAI image tier label to `(api_model, quality, label)`
+/// (upstream `plugins/image_gen/openai` + `_common` tiers). Unknown ids pass
+/// through verbatim with no quality (gateways reject unknown enums).
+pub fn resolve_openai_image_tier(id: &str) -> (String, Option<String>, String) {
+    let id = id.trim();
+    match id {
+        "gpt-image-2-low" => ("gpt-image-2".into(), Some("low".into()), id.into()),
+        "gpt-image-2-medium" => ("gpt-image-2".into(), Some("medium".into()), id.into()),
+        "gpt-image-2-high" => ("gpt-image-2".into(), Some("high".into()), id.into()),
+        _ => {
+            for base in ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst"] {
+                if id == base {
+                    return (base.into(), Some("auto".into()), id.into());
+                }
+                if let Some(rest) = id.strip_prefix(&format!("{base}-")) {
+                    return (base.into(), Some(rest.to_string()), id.into());
+                }
+            }
+            (id.to_string(), None, id.to_string())
+        }
+    }
+}
+
+/// Load one edit source to `(bytes, filename)`: `data:` decoded, http(s)
+/// fetched through the injected transport under the download cap.
+async fn load_edit_source(
+    transport: &dyn HttpTransport,
+    source: &str,
+) -> Result<(Vec<u8>, String)> {
+    if let Some(rest) = source.strip_prefix("data:") {
+        let (header, b64) = rest
+            .split_once(',')
+            .ok_or_else(|| MediaError::InvalidArgument("malformed data URL source".into()))?;
+        let ext = header
+            .strip_prefix("image/")
+            .map(|e| e.split(';').next().unwrap_or("png").trim().to_string())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "png".into());
+        let bytes = BASE64
+            .decode(b64.trim())
+            .map_err(|e| MediaError::invalid_response("openai", format!("bad base64: {e}")))?;
+        return Ok((bytes, format!("image.{ext}")));
+    }
+    if source.starts_with("https://") || source.starts_with("http://") {
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: source.to_string(),
+            headers: vec![],
+            body: HttpBody::Empty,
+        };
+        let resp = transport
+            .execute_limited(&req, IMAGE_DOWNLOAD_MAX_BYTES)
+            .await?;
+        resp.require_success("openai")?;
+        let name = source
+            .split('?')
+            .next()
+            .unwrap_or(source)
+            .rsplit('/')
+            .next()
+            .filter(|n| !n.is_empty())
+            .unwrap_or("image.png")
+            .to_string();
+        return Ok((resp.body, name));
+    }
+    Err(MediaError::InvalidArgument(
+        "openai edit sources must be http(s) URLs or data URLs (local paths are inlined by the tool layer)".into(),
+    ))
+}
+
+/// OpenAI image client: POST `/images/generations` (b64/url) and multipart
+/// `/images/edits` for source-image requests (upstream
+/// `plugins/image_gen/openai`). No `response_format` is sent (gpt-image
+/// rejects it) and no project header is ever added by this layer.
+pub struct OpenAiImageClient {
+    base_url: String,
+    api_key: Option<String>,
+    default_tier: String,
+    transport: std::sync::Arc<dyn HttpTransport>,
+}
+
+impl OpenAiImageClient {
+    /// Construct with the API base + key from resolved config.
+    pub fn new(
+        base_url: &str,
+        api_key: Option<String>,
+        default_tier: impl Into<String>,
+        transport: std::sync::Arc<dyn HttpTransport>,
+    ) -> Result<Self> {
+        Ok(Self {
+            base_url: validate_base_url(base_url)?,
+            api_key,
+            default_tier: default_tier.into(),
+            transport,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageGenProvider for OpenAiImageClient {
+    fn name(&self) -> &str {
+        "openai"
+    }
+
+    fn capabilities(&self) -> ImageCapabilities {
+        ImageCapabilities {
+            modalities: vec!["text".into(), "image".into()],
+            max_reference_images: 16,
+            supports_upscale: false,
+        }
+    }
+
+    async fn generate(&self, req: &ImageGenRequest) -> Result<ImageGenResult> {
+        let prompt = req.prompt.trim();
+        if prompt.is_empty() {
+            return Err(MediaError::InvalidArgument("image prompt is empty".into()));
+        }
+        let aspect = resolve_aspect_ratio(req.aspect_ratio.as_deref());
+        let tier_id = req
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| {
+                let d = self.default_tier.trim();
+                if d.is_empty() {
+                    OPENAI_DEFAULT_IMAGE_MODEL.to_string()
+                } else {
+                    d.to_string()
+                }
+            });
+        let (api_model, quality, label) = resolve_openai_image_tier(&tier_id);
+        let size = size_for_openai(aspect);
+        let mut sources = collect_sources(req);
+        sources.truncate(16);
+        let http_req = if sources.is_empty() {
+            let mut body = serde_json::json!({
+                "model": api_model,
+                "prompt": prompt,
+                "size": size,
+                "n": 1,
+            });
+            if let Some(q) = &quality {
+                body["quality"] = serde_json::json!(q);
+            }
+            HttpRequest {
+                method: "POST".into(),
+                url: join_url(&self.base_url, "/images/generations"),
+                headers: auth_header(&self.api_key),
+                body: HttpBody::Json(body),
+            }
+        } else {
+            let mut parts = vec![
+                MultipartPart::field("model", api_model.clone()),
+                MultipartPart::field("prompt", prompt.to_string()),
+                MultipartPart::field("size", size),
+                MultipartPart::field("n", "1"),
+            ];
+            if let Some(q) = &quality {
+                parts.push(MultipartPart::field("quality", q.clone()));
+            }
+            let multi = sources.len() > 1;
+            for source in &sources {
+                let (bytes, filename) = load_edit_source(self.transport.as_ref(), source).await?;
+                let ctype = filename
+                    .rsplit('.')
+                    .next()
+                    .map(|e| format!("image/{e}"))
+                    .unwrap_or_else(|| "image/png".into());
+                parts.push(MultipartPart::file(
+                    if multi { "image[]" } else { "image" },
+                    filename,
+                    ctype,
+                    bytes,
+                ));
+            }
+            HttpRequest {
+                method: "POST".into(),
+                url: join_url(&self.base_url, "/images/edits"),
+                headers: auth_header(&self.api_key),
+                body: HttpBody::Multipart(parts),
+            }
+        };
+        let resp = self.transport.execute(&http_req).await?;
+        resp.require_success("openai")?;
+        parse_openai_image_result(
+            &resp.body,
+            "openai",
+            &label,
+            aspect,
+            Some(size.into()),
+            quality,
+        )
     }
 }
 
@@ -473,5 +1669,475 @@ mod tests {
                 .unwrap();
         assert!(client.generate(&ImageGenRequest::default()).await.is_err());
         assert!(fake.captured().is_empty());
+    }
+
+    fn fal_submit(status: &str) -> crate::transport::HttpResponse {
+        FakeTransport::json_response(
+            200,
+            serde_json::json!({
+                "request_id": "req-1",
+                "status_url": "https://queue.example.test/status/req-1",
+                "response_url": "https://queue.example.test/result/req-1",
+                "cancel_url": "https://queue.example.test/cancel/req-1",
+                "status": status,
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn fal_submit_poll_download_path() {
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit("IN_QUEUE"),
+            FakeTransport::json_response(200, serde_json::json!({"status":"IN_PROGRESS"})),
+            FakeTransport::json_response(200, serde_json::json!({"status":"COMPLETED"})),
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"images":[{"url":"https://cdn.example.test/a.png","width":1024,"height":576}]}),
+            ),
+        ]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("fal-secret".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5);
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "a cat".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.image,
+            ImageOutput::Url("https://cdn.example.test/a.png".into())
+        );
+        assert_eq!(out.model, FAL_DEFAULT_IMAGE_MODEL);
+        assert_eq!(out.provider, "fal");
+        assert!(!out.upscaled);
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 4);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(
+            captured[0].url,
+            "https://queue.example.test/fal-ai/flux-2/klein/9b"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Key fal-secret"),
+            "{:?}",
+            captured[0].headers
+        );
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-idempotency-key")),
+            "submit must carry an idempotency key"
+        );
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                assert_eq!(v["prompt"], "a cat");
+                assert_eq!(v["image_size"], "landscape_16_9");
+                assert_eq!(v["num_inference_steps"], 4);
+                assert_eq!(v["output_format"], "png");
+            }
+            other => panic!("expected JSON payload, got {other:?}"),
+        }
+        assert_eq!(captured[1].method, "GET");
+        assert_eq!(captured[1].url, "https://queue.example.test/status/req-1");
+        assert_eq!(captured[3].url, "https://queue.example.test/result/req-1");
+    }
+
+    #[tokio::test]
+    async fn fal_edit_clamps_and_text_only_gate() {
+        // Edit routing + ref clamp (nano-banana-pro: max 2, aspect_ratio style).
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit("IN_QUEUE"),
+            FakeTransport::json_response(200, serde_json::json!({"status":"COMPLETED"})),
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"images":[{"url":"https://cdn.example.test/edit.png"}]}),
+            ),
+        ]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("k".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5);
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "edit it".into(),
+                aspect_ratio: Some("portrait".into()),
+                model: Some("fal-ai/nano-banana-pro".into()),
+                image_url: Some("https://i.example.test/1.png".into()),
+                reference_image_urls: vec![
+                    "https://i.example.test/2.png".into(),
+                    "https://i.example.test/3.png".into(),
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.image,
+            ImageOutput::Url("https://cdn.example.test/edit.png".into())
+        );
+        let captured = fake.captured();
+        assert_eq!(
+            captured[0].url,
+            "https://queue.example.test/fal-ai/nano-banana-pro/edit"
+        );
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                let urls = v["image_urls"].as_array().expect("image_urls array");
+                assert_eq!(urls.len(), 2, "third ref must clamp away: {v}");
+                assert_eq!(v["aspect_ratio"], "9:16");
+            }
+            other => panic!("expected JSON payload, got {other:?}"),
+        }
+
+        // Text-only model refuses edit sources before any transport call.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("k".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap();
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                model: Some("fal-ai/z-image/turbo".into()),
+                image_url: Some("https://i.example.test/x.png".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::Unsupported(ref m)) if m.contains("not capable")),
+            "got {r:?}"
+        );
+        assert!(fake.captured().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fal_upscale_chains_and_falls_back() {
+        let done = |url: &str| {
+            FakeTransport::json_response(200, serde_json::json!({"images":[{"url":url}]}))
+        };
+        // Happy chain: native -> Clarity upscaler result wins.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit("IN_QUEUE"),
+            FakeTransport::json_response(200, serde_json::json!({"status":"COMPLETED"})),
+            done("https://cdn.example.test/native.png"),
+            fal_submit("IN_QUEUE"),
+            FakeTransport::json_response(200, serde_json::json!({"status":"COMPLETED"})),
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"image":{"url":"https://cdn.example.test/big.png","width":2048,"height":1152}}),
+            ),
+        ]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("k".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5);
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "cat".into(),
+                upscale: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.image,
+            ImageOutput::Url("https://cdn.example.test/big.png".into())
+        );
+        assert!(out.upscaled);
+        let captured = fake.captured();
+        assert_eq!(
+            captured[3].url,
+            "https://queue.example.test/fal-ai/clarity-upscaler"
+        );
+
+        // Upscaler failure keeps the native image (upstream fallback).
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit("IN_QUEUE"),
+            FakeTransport::json_response(200, serde_json::json!({"status":"COMPLETED"})),
+            done("https://cdn.example.test/native.png"),
+            FakeTransport::json_response(500, serde_json::json!({"detail":"boom"})),
+        ]));
+        let client =
+            FalImageClient::new("https://queue.example.test", Some("k".into()), None, fake)
+                .unwrap()
+                .with_poll(std::time::Duration::ZERO, 5);
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "cat".into(),
+                upscale: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.image,
+            ImageOutput::Url("https://cdn.example.test/native.png".into())
+        );
+        assert!(!out.upscaled);
+    }
+
+    #[tokio::test]
+    async fn fal_poll_timeout_and_failure_are_named() {
+        // Poll budget exhausted -> named timeout detail.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit("IN_QUEUE"),
+            FakeTransport::json_response(200, serde_json::json!({"status":"IN_PROGRESS"})),
+            FakeTransport::json_response(200, serde_json::json!({"status":"IN_PROGRESS"})),
+        ]));
+        let client =
+            FalImageClient::new("https://queue.example.test", Some("k".into()), None, fake)
+                .unwrap()
+                .with_poll(std::time::Duration::ZERO, 2);
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidResponse{ref detail,..}) if detail.contains("did not finish within 2 polls")),
+            "got {r:?}"
+        );
+
+        // Provider failure status surfaces its message, never success.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit("IN_QUEUE"),
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"status":"FAILED","error":{"message":"OOM"}}),
+            ),
+        ]));
+        let client =
+            FalImageClient::new("https://queue.example.test", Some("k".into()), None, fake)
+                .unwrap()
+                .with_poll(std::time::Duration::ZERO, 5);
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidResponse{ref detail,..}) if detail.contains("OOM")),
+            "got {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deepinfra_sync_url_b64_and_gates() {
+        // URL result (b64 absent) + wire size for square.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"data":[{"url":"https://cdn.example.test/d.png"}]}),
+        )]));
+        let client = DeepInfraImageClient::new(
+            "https://api.deepinfra.test/v1/openai",
+            Some("di-secret".into()),
+            "black-forest-labs/FLUX-1-schnell",
+            fake.clone(),
+        )
+        .unwrap();
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "cat".into(),
+                aspect_ratio: Some("square".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.image,
+            ImageOutput::Url("https://cdn.example.test/d.png".into())
+        );
+        assert_eq!(out.size.as_deref(), Some("1024x1024"));
+        let captured = fake.captured();
+        assert_eq!(
+            captured[0].url,
+            "https://api.deepinfra.test/v1/openai/images/generations"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer di-secret"),
+            "{:?}",
+            captured[0].headers
+        );
+
+        // b64 preferred over url (materialize order).
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"data":[{"b64_json": BASE64.encode(b"DI"), "url":"https://cdn.example.test/ignored.png"}]}),
+        )]));
+        let client = DeepInfraImageClient::new(
+            "https://api.deepinfra.test/v1/openai",
+            Some("k".into()),
+            "vendor/img",
+            fake,
+        )
+        .unwrap();
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.image, ImageOutput::Bytes(b"DI".to_vec()));
+
+        // Edit sources refused pre-transport; missing model named.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![]));
+        let client = DeepInfraImageClient::new(
+            "https://api.deepinfra.test/v1/openai",
+            Some("k".into()),
+            "vendor/img",
+            fake.clone(),
+        )
+        .unwrap();
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                image_url: Some("https://i.example.test/x.png".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(r, Err(MediaError::Unsupported(_))), "got {r:?}");
+        assert!(fake.captured().is_empty());
+
+        let client = DeepInfraImageClient::new(
+            "https://api.deepinfra.test/v1/openai",
+            Some("k".into()),
+            "",
+            fake,
+        )
+        .unwrap();
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidArgument(ref m)) if m.contains("No DeepInfra image-gen model")),
+            "got {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_tiers_b64_revised_and_edit() {
+        assert_eq!(
+            resolve_openai_image_tier("gpt-image-2-medium"),
+            (
+                "gpt-image-2".to_string(),
+                Some("medium".to_string()),
+                "gpt-image-2-medium".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_openai_image_tier("custom-gateway-model"),
+            (
+                "custom-gateway-model".to_string(),
+                None,
+                "custom-gateway-model".to_string()
+            )
+        );
+
+        // Generation: b64 decode + revised prompt + quality on the wire.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"data":[{"b64_json": BASE64.encode(b"PNG"), "revised_prompt":"a revised cat"}]}),
+        )]));
+        let client = OpenAiImageClient::new(
+            "https://api.openai.test/v1",
+            Some("oa-secret".into()),
+            OPENAI_DEFAULT_IMAGE_MODEL,
+            fake.clone(),
+        )
+        .unwrap();
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "cat".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.image, ImageOutput::Bytes(b"PNG".to_vec()));
+        assert_eq!(out.revised_prompt.as_deref(), Some("a revised cat"));
+        assert_eq!(out.quality.as_deref(), Some("medium"));
+        assert_eq!(out.model, "gpt-image-2-medium");
+        let captured = fake.captured();
+        assert_eq!(
+            captured[0].url,
+            "https://api.openai.test/v1/images/generations"
+        );
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                assert_eq!(v["model"], "gpt-image-2");
+                assert_eq!(v["quality"], "medium");
+                assert_eq!(v["size"], "1536x1024");
+                assert!(
+                    v.get("response_format").is_none(),
+                    "response_format must never be sent: {v}"
+                );
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+
+        // Edit: data-URL sources ride as multipart image[] file parts.
+        let data_url = format!("data:image/png;base64,{}", BASE64.encode(b"SRC"));
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"data":[{"b64_json": BASE64.encode(b"OUT")}]}),
+        )]));
+        let client = OpenAiImageClient::new(
+            "https://api.openai.test/v1",
+            Some("k".into()),
+            OPENAI_DEFAULT_IMAGE_MODEL,
+            fake.clone(),
+        )
+        .unwrap();
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "animate".into(),
+                image_url: Some(data_url.clone()),
+                reference_image_urls: vec![data_url],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.image, ImageOutput::Bytes(b"OUT".to_vec()));
+        let captured = fake.captured();
+        assert_eq!(captured[0].url, "https://api.openai.test/v1/images/edits");
+        match &captured[0].body {
+            HttpBody::Multipart(parts) => {
+                let images: Vec<_> = parts.iter().filter(|p| p.name == "image[]").collect();
+                assert_eq!(images.len(), 2);
+                assert_eq!(images[0].data, b"SRC".to_vec());
+                assert_eq!(images[0].filename.as_deref(), Some("image.png"));
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
     }
 }

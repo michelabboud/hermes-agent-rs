@@ -60,11 +60,15 @@
 //!   gate is [`turn_satisfies_done_gate`]: never `Done` on a bare
 //!   reply — the turn must have run tools.
 //! - Comments, assign/edit/archive/delete/unlink/reclaim, triage
-//!   specify, and atomic decompose are kernel-backed (see
-//!   [`kernel`]); attachments, notify subscriptions, swarm graph
-//!   builders beyond decompose, dashboard/CLI adapters, respawn
-//!   guard, worker log trailers, and the `gh` PR-acceptance
-//!   collector remain deferred.
+//!   specify, atomic decompose, attachment metadata rows
+//!   (`store_attachment`/`list_attachments` — blob storage stays the
+//!   caller's), and `build_worker_context` are kernel-backed (see
+//!   [`kernel`]); notify subscriptions, swarm graph builders beyond
+//!   decompose, dashboard/CLI adapters, respawn guard, worker log
+//!   trailers, and the `gh` PR-acceptance collector remain deferred.
+//! - The tool-level [`kernel::KanbanDb::heartbeat_task`] keys on
+//!   `running` status alone (no claim-lock proof): the `kanban_*`
+//!   tool layer carries no worker claim identity in this build.
 
 pub mod db;
 pub mod dispatch;
@@ -87,5 +91,6 @@ pub use kernel::{
 };
 pub use types::{
     BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, EditTask, FailureDisposition,
-    RecordFailure, Task, TaskComment, TaskEvent, TaskRun, TaskStatus,
+    RecordFailure, ReviewHandoff, StoreAttachment, Task, TaskAttachment, TaskComment, TaskEvent,
+    TaskRun, TaskStatus,
 };

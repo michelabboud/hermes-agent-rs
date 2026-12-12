@@ -48,12 +48,17 @@
 /// fresh `python3 -c` subprocess; gated like `terminal` there).
 pub const EXECUTE_CODE_NAME: &str = "execute_code";
 
+mod browser_exec;
 mod catalog;
 mod clarify;
 mod coerce;
+mod execute_code;
 mod executor;
 mod file_read;
 mod file_write;
+mod image_generate;
+mod kanban_tools;
+mod mcp_tools;
 mod process_registry;
 mod registry;
 mod search;
@@ -62,9 +67,17 @@ mod skills_view;
 mod spill;
 mod terminal;
 pub mod url_guard;
+mod video_generate;
 mod vision_analyze;
+mod web_extract;
 mod web_search;
 
+pub use browser_exec::{
+    BROWSER_CDP_NAME, BROWSER_DIALOG_NAME, BROWSER_EXEC_NAME, BROWSER_VAULT_NAME,
+    BrowserExecConfig, SUPPORTED_ACTIONS, browser_cdp_handler, browser_cdp_spec,
+    browser_dialog_handler, browser_dialog_spec, browser_exec_handler, browser_exec_spec,
+    browser_vault_handler, browser_vault_spec,
+};
 pub use catalog::{
     BRIDGE_TOOL_NAMES, CATALOG_SUMMARY_MAX_CHARS, CHARS_PER_TOKEN as CATALOG_CHARS_PER_TOKEN,
     CatalogEntry, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, build_catalog,
@@ -78,6 +91,10 @@ pub use clarify::{
     normalize_questions, questions_to_json, strip_recommended,
 };
 pub use coerce::coerce_tool_args;
+pub use execute_code::{
+    EXECUTE_CODE_MAX_OUTPUT_CHARS, EXECUTE_CODE_TIMEOUT_SECS, ExecuteCodeConfig, ExecuteCodeKernel,
+    cap_output, execute_code_handler, execute_code_spec, execute_code_tool_error,
+};
 pub use executor::{
     DEFAULT_PER_CALL_TIMEOUT, ExecutorOptions, MAX_PARALLEL, NEVER_PARALLEL_TOOLS, Segment,
     execute_concurrent, execute_concurrent_with_limit, execute_segmented, plan_segments,
@@ -90,6 +107,14 @@ pub use file_read::{
 pub use file_write::{
     PATCH_NAME, WRITE_FILE_NAME, file_patch_handler, file_patch_spec, file_write_handler,
     file_write_spec, unified_diff,
+};
+pub use image_generate::{
+    IMAGE_DOWNLOAD_TIMEOUT, IMAGE_GENERATE_NAME, IMPLEMENTED_IMAGE_PROVIDERS, ImageGenToolConfig,
+    ProviderEndpoint, image_generate_handler, image_generate_spec, image_generate_spec_for,
+};
+pub use mcp_tools::{
+    DEFAULT_MCP_TOOL_TIMEOUT_SECS, MCP_PROTOCOL_VERSION, McpServerConfig, mcp_prefixed_tool_name,
+    sanitize_mcp_name_component,
 };
 pub use process_registry::{
     COMPLETION_OUTPUT_CHARS, DEFAULT_LOG_LINES, DEFAULT_WAIT_TIMEOUT_SECS, MAX_OUTPUT_CHARS,
@@ -124,10 +149,19 @@ pub use terminal::{
     DEFAULT_TIMEOUT_SECS, FOREGROUND_MAX_TIMEOUT_SECS, TERMINAL_NAME, strip_ansi, terminal_handler,
     terminal_handler_with_processes, terminal_spec,
 };
+pub use video_generate::{
+    IMPLEMENTED_VIDEO_PROVIDERS, VIDEO_DOWNLOAD_TIMEOUT, VIDEO_GENERATE_NAME, VideoGenToolConfig,
+    video_generate_handler, video_generate_spec, video_generate_spec_for,
+};
 pub use vision_analyze::{
     AUXILIARY_VISION_MODEL_ENV, VISION_ANALYZE_NAME, VISION_DOWNLOAD_TIMEOUT,
     VISION_MAX_DOWNLOAD_BYTES, VisionToolConfig, resolve_vision_model, vision_analyze_handler,
     vision_analyze_spec,
+};
+pub use web_extract::{
+    DEFAULT_EXTRACT_CHAR_LIMIT, EXTRACT_CHAR_LIMIT_CEILING, EXTRACT_CHAR_LIMIT_FLOOR,
+    MAX_STORED_TEXT_CHARS, WEB_EXTRACT_MAX_BYTES, WEB_EXTRACT_MAX_REDIRECTS, WEB_EXTRACT_MAX_URLS,
+    WEB_EXTRACT_NAME, WEB_EXTRACT_TIMEOUT, WebExtractConfig, web_extract_handler, web_extract_spec,
 };
 pub use web_search::{
     DEFAULT_WEB_SEARCH_LIMIT, MAX_WEB_SEARCH_LIMIT, MIN_WEB_SEARCH_LIMIT, WEB_SEARCH_NAME,

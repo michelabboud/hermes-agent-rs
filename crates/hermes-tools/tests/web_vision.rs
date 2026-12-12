@@ -152,6 +152,8 @@ async fn web_search_empty_query_and_unknown_backend_are_honest_errors() {
     );
     assert!(fake.captured().is_empty(), "empty query must not fetch");
 
+    // Exa is implemented now: an unkeyed pin is upstream's
+    // missing-key error, still without touching the transport.
     let exa_registry = search_registry(
         Arc::new(WebSearchClient::new(fake.clone(), None).unwrap()),
         Some("exa"),
@@ -160,10 +162,29 @@ async fn web_search_empty_query_and_unknown_backend_are_honest_errors() {
     assert_eq!(out["success"], json!(false), "{out}");
     let error = out["error"].as_str().unwrap();
     assert!(
-        error.contains("unsupported web search backend \"exa\""),
+        error.contains("EXA_API_KEY environment variable not set"),
+        "{error}"
+    );
+    assert!(
+        fake.captured().is_empty(),
+        "missing-key backend must not fetch"
+    );
+
+    // Still-unimplemented vendor names name the implemented subset.
+    let firecrawl_registry = search_registry(
+        Arc::new(WebSearchClient::new(fake.clone(), None).unwrap()),
+        Some("firecrawl"),
+    );
+    let out = dispatch(&firecrawl_registry, "web_search", json!({"query": "cats"})).await;
+    assert_eq!(out["success"], json!(false), "{out}");
+    let error = out["error"].as_str().unwrap();
+    assert!(
+        error.contains("unsupported web search backend \"firecrawl\""),
         "{error}"
     );
     assert!(error.contains("ddgs"), "{error}");
+    assert!(error.contains("tavily"), "{error}");
+    assert!(error.contains("exa"), "{error}");
     assert!(
         fake.captured().is_empty(),
         "unsupported backend must not fetch"

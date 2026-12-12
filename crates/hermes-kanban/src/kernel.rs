@@ -21,13 +21,14 @@ use serde_json::json;
 use crate::db::{
     EndRun, TASK_COLUMNS, append_event, cap_chars, claim_is_live, claimer_id, current_run_id,
     end_or_synthesize_run, end_run, event_from_row, first_line, has_sticky_block, landing_status,
-    load_task, parents_satisfied, reclaim_dangling_run_in, resume_status, retry_status_for_run,
-    run_from_row, substantive, task_from_row,
+    load_task, now_unix, parents_satisfied, reclaim_dangling_run_in, resume_status,
+    retry_status_for_run, run_from_row, substantive, task_from_row,
 };
 use crate::error::{KanbanError, KanbanResult};
 use crate::types::{
     BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, EditTask, FailureDisposition,
-    RecordFailure, Task, TaskComment, TaskEvent, TaskRun, TaskStatus,
+    RecordFailure, ReviewHandoff, StoreAttachment, Task, TaskAttachment, TaskComment, TaskEvent,
+    TaskRun, TaskStatus,
 };
 
 /// Default claim lease TTL (Python `DEFAULT_CLAIM_TTL_SECONDS`).
@@ -48,6 +49,26 @@ const VALID_WORKSPACE_KINDS: [&str; 3] = ["scratch", "worktree", "dir"];
 const VALID_REASONING_EFFORTS: [&str; 8] = [
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
+
+/// `YYYY-MM-DD HH:MM` in UTC for an epoch stamp (civil-from-days;
+/// Python `_ctx_stamp` renders server-local time — this crate
+/// carries no timezone, see `build_worker_context`).
+fn format_utc(ts: i64) -> String {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    let (hh, mm) = (secs / 3600, (secs % 3600) / 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
 
 /// `t_<8hex>` task id (Python `_new_task_id`).
 fn new_task_id() -> String {
@@ -531,30 +552,488 @@ impl crate::db::KanbanDb {
         })
     }
 
+    /// Newest run row for one task, if any (Python `latest_run`).
+    pub fn latest_run(&self, task_id: &str) -> KanbanResult<Option<TaskRun>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, profile, step_key, status, claim_lock, claim_expires, \
+                    worker_pid, worker_started_at, max_runtime_seconds, last_heartbeat_at, \
+                    started_at, ended_at, outcome, summary, metadata, error \
+                 FROM task_runs WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query([task_id])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(run_from_row(row)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Record the metadata row (+ `attached` event) for a blob the
+    /// caller already wrote under the per-task attachments dir
+    /// (Python `add_attachment`). The task must exist.
+    pub fn store_attachment(
+        &self,
+        task_id: &str,
+        att: &StoreAttachment<'_>,
+        now: i64,
+    ) -> KanbanResult<i64> {
+        let StoreAttachment {
+            filename,
+            stored_path,
+            content_type,
+            size,
+            uploaded_by,
+        } = *att;
+        if filename.trim().is_empty() {
+            return Err(KanbanError::InvalidInput(
+                "attachment filename is required".into(),
+            ));
+        }
+        if stored_path.trim().is_empty() {
+            return Err(KanbanError::InvalidInput(
+                "attachment stored_path is required".into(),
+            ));
+        }
+        let filename = filename.trim().to_string();
+        self.write_txn(|tx| {
+            if load_task(tx, task_id)?.is_none() {
+                return Err(KanbanError::InvalidInput(format!("unknown task {task_id}")));
+            }
+            tx.execute(
+                "INSERT INTO task_attachments \
+                    (task_id, filename, stored_path, content_type, size, uploaded_by, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    task_id,
+                    filename,
+                    stored_path,
+                    content_type,
+                    size,
+                    uploaded_by,
+                    now
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            append_event(
+                tx,
+                task_id,
+                "attached",
+                Some(json!({"filename": filename, "size": size, "by": uploaded_by})),
+                None,
+                now,
+            )?;
+            Ok(id)
+        })
+    }
+
+    /// All attachments for one task, oldest first (Python
+    /// `list_attachments`).
+    pub fn list_attachments(&self, task_id: &str) -> KanbanResult<Vec<TaskAttachment>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, filename, stored_path, content_type, size, \
+                    uploaded_by, created_at \
+                 FROM task_attachments WHERE task_id = ?1 \
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            let mut rows = stmt.query([task_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(TaskAttachment {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    filename: row.get(2)?,
+                    stored_path: row.get(3)?,
+                    content_type: row.get(4)?,
+                    size: row.get(5)?,
+                    uploaded_by: row.get(6)?,
+                    created_at: row.get(7)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Tool-level heartbeat (Python `heartbeat_claim` + `heartbeat_worker`
+    /// composed by the `kanban_heartbeat` tool): stamp liveness on the
+    /// task and its active run, extend the lease by the default TTL,
+    /// and append a `heartbeat` event. Unlike the claim-lock-keyed
+    /// kernel heartbeat, this keys on `running` status alone — the
+    /// tool layer in this build carries no worker claim identity
+    /// (see the crate docs deviation note). Returns `false` when the
+    /// task is unknown or not `running`.
+    pub fn heartbeat_task(
+        &self,
+        task_id: &str,
+        note: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        let expires = now + DEFAULT_CLAIM_TTL_SECONDS;
+        self.write_txn(|tx| {
+            let n = tx.execute(
+                "UPDATE tasks SET last_heartbeat_at = ?1, claim_expires = ?2 \
+                 WHERE id = ?3 AND status = 'running'",
+                rusqlite::params![now, expires, task_id],
+            )?;
+            if n != 1 {
+                return Ok(false);
+            }
+            let run_id = current_run_id(tx, task_id)?;
+            if let Some(rid) = run_id {
+                tx.execute(
+                    "UPDATE task_runs SET last_heartbeat_at = ?1, claim_expires = ?2 \
+                     WHERE id = ?3",
+                    rusqlite::params![now, expires, rid],
+                )?;
+            }
+            let payload = note.filter(|n| !n.is_empty()).map(|n| json!({"note": n}));
+            append_event(tx, task_id, "heartbeat", payload, run_id, now)?;
+            Ok(true)
+        })
+    }
+
+    /// The pre-formatted worker context for one task (Python
+    /// `build_worker_context` via `kanban_db_context`): header, body,
+    /// attachments, prior attempts, done-parent handoffs, the
+    /// assignee's recent work, and the comment thread — tail-capped
+    /// and char-capped. Deviations from Python: stamps render in UTC
+    /// (Python renders server-local time; this crate carries no
+    /// timezone), and the env-derived "Terminal timeout" header line
+    /// is omitted (no environment reads in this crate).
+    pub fn build_worker_context(&self, task_id: &str, now: i64) -> KanbanResult<String> {
+        const MAX_PRIOR_ATTEMPTS: usize = 10;
+        const MAX_COMMENTS: usize = 30;
+        const MAX_FIELD_CHARS: usize = 4 * 1024;
+        const MAX_BODY_CHARS: usize = 8 * 1024;
+        const MAX_COMMENT_CHARS: usize = 2 * 1024;
+
+        fn relative_age(ts: Option<i64>, now: i64) -> String {
+            let Some(ts) = ts else { return String::new() };
+            let delta = now - ts;
+            if delta < 60 {
+                "just now".to_string()
+            } else if delta < 3600 {
+                format!("{}m ago", delta / 60)
+            } else if delta < 86400 {
+                format!("{}h ago", delta / 3600)
+            } else {
+                format!("{}d ago", delta / 86400)
+            }
+        }
+
+        fn ctx_cap(s: Option<&str>, limit: usize) -> String {
+            let Some(s) = s else { return String::new() };
+            let s = s.trim();
+            if s.chars().count() <= limit {
+                return s.to_string();
+            }
+            let kept: String = s.chars().take(limit).collect();
+            format!(
+                "{kept}… [truncated, {} chars omitted]",
+                s.chars().count() - limit
+            )
+        }
+
+        fn stamp(ts: i64, now: i64) -> String {
+            let disp = format_utc(ts);
+            let age = relative_age(Some(ts), now);
+            if age.is_empty() {
+                disp
+            } else {
+                format!("{disp}, {age}")
+            }
+        }
+
+        fn metadata_line(metadata: Option<&str>) -> Option<String> {
+            let raw = metadata?;
+            if raw.is_empty() {
+                return None;
+            }
+            let rendered = match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(v) => v.to_string(),
+                Err(_) => raw.to_string(),
+            };
+            Some(format!(
+                "_metadata_: `{}`",
+                ctx_cap(Some(&rendered), MAX_FIELD_CHARS)
+            ))
+        }
+
+        fn tail<'a, T>(items: &'a [T], cap: usize, noun: &str) -> (&'a [T], Option<String>) {
+            let omitted = items.len().saturating_sub(cap);
+            if omitted == 0 {
+                (items, None)
+            } else {
+                (
+                    &items[items.len() - cap..],
+                    Some(format!(
+                        "_({omitted} earlier {noun}{} omitted; showing most recent {cap})_",
+                        if omitted == 1 { "" } else { "s" }
+                    )),
+                )
+            }
+        }
+
+        let Some(task) = self.get_task(task_id)? else {
+            return Err(KanbanError::InvalidInput(format!("unknown task {task_id}")));
+        };
+        let mut lines: Vec<String> = Vec::new();
+        // Header.
+        lines.push(format!("# Kanban task {}: {}", task.id, task.title));
+        lines.push(String::new());
+        lines.push(format!(
+            "Assignee: {}",
+            task.assignee.as_deref().unwrap_or("(unassigned)")
+        ));
+        lines.push(format!("Status:   {}", task.status.as_str()));
+        if let Some(tenant) = task.tenant.as_deref() {
+            lines.push(format!("Tenant:   {tenant}"));
+        }
+        lines.push(format!(
+            "Workspace: {} @ {}",
+            task.workspace_kind,
+            task.workspace_path.as_deref().unwrap_or("(unresolved)")
+        ));
+        if let Some(max_runtime) = task.max_runtime_seconds {
+            lines.push(format!("Max runtime: {max_runtime}s"));
+        }
+        if let Some(branch) = task.branch_name.as_deref() {
+            lines.push(format!("Branch:   {branch}"));
+        }
+        lines.push(String::new());
+        if let Some(body) = task.body.as_deref()
+            && !body.trim().is_empty()
+        {
+            lines.push("## Body".to_string());
+            lines.push(ctx_cap(Some(body), MAX_BODY_CHARS));
+            lines.push(String::new());
+        }
+        // Attachments.
+        let attachments = self.list_attachments(task_id)?;
+        if !attachments.is_empty() {
+            lines.push("## Attachments".to_string());
+            lines.push(
+                "Files attached to this task. Read them with the file/terminal \
+                 tools at the absolute paths below:"
+                    .to_string(),
+            );
+            for att in &attachments {
+                let size_kb = if att.size > 0 {
+                    (att.size + 1023) / 1024
+                } else {
+                    0
+                };
+                let size_str = if size_kb > 0 {
+                    format!(", {size_kb} KB")
+                } else {
+                    String::new()
+                };
+                let ctype = att
+                    .content_type
+                    .as_ref()
+                    .map(|c| format!(", {c}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- `{}`{ctype}{size_str} → `{}`",
+                    att.filename, att.stored_path
+                ));
+            }
+            lines.push(String::new());
+        }
+        // Prior attempts.
+        let runs = self.list_runs(task_id)?;
+        let prior: Vec<&TaskRun> = runs.iter().filter(|r| r.ended_at.is_some()).collect();
+        let (shown, omitted_note) = tail(&prior, MAX_PRIOR_ATTEMPTS, "attempt");
+        if !shown.is_empty() {
+            lines.push("## Prior attempts on this task".to_string());
+            if let Some(note) = omitted_note {
+                lines.push(note);
+            }
+            let first_shown_idx = prior.len() - shown.len() + 1;
+            for (offset, run) in shown.iter().enumerate() {
+                let profile = run.profile.as_deref().unwrap_or("(unknown)");
+                let outcome = run.outcome.as_deref().unwrap_or(run.status.as_str());
+                lines.push(format!(
+                    "### Attempt {} — {outcome} ({profile}, {})",
+                    first_shown_idx + offset,
+                    stamp(run.started_at, now)
+                ));
+                if run.summary.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    lines.push(ctx_cap(run.summary.as_deref(), MAX_FIELD_CHARS));
+                }
+                if run.error.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    lines.push(format!(
+                        "_error_: {}",
+                        ctx_cap(run.error.as_deref(), MAX_FIELD_CHARS)
+                    ));
+                }
+                if let Some(meta) = metadata_line(run.metadata.as_deref()) {
+                    lines.push(meta);
+                }
+                lines.push(String::new());
+            }
+        }
+        // Done-parent handoffs.
+        let mut parent_ids = self.parent_ids(task_id)?;
+        parent_ids.sort();
+        let mut wrote_header = false;
+        for pid in &parent_ids {
+            let Some(pt) = self.get_task(pid)? else {
+                continue;
+            };
+            if pt.status != TaskStatus::Done {
+                continue;
+            }
+            let parent_runs = self.list_runs(pid)?;
+            let run = parent_runs
+                .iter()
+                .filter(|r| r.outcome.as_deref() == Some("completed"))
+                .max_by_key(|r| r.started_at);
+            if !wrote_header {
+                lines.push("## Parent task results".to_string());
+                lines.push(
+                    "_Handoffs from upstream tasks, captured when each parent \
+                     completed (see age below). These are point-in-time \
+                     snapshots, not live state — if a result drives your \
+                     current work and it's not recent, re-verify against the \
+                     source before acting on it as current._"
+                        .to_string(),
+                );
+                wrote_header = true;
+            }
+            let done_ts = run.and_then(|r| r.ended_at).or(pt.completed_at);
+            let age = relative_age(done_ts, now);
+            lines.push(if age.is_empty() {
+                format!("### {pid}")
+            } else {
+                format!("### {pid} (completed {age})")
+            });
+            if let Some(summary) = run.and_then(|r| r.summary.as_deref())
+                && !summary.trim().is_empty()
+            {
+                lines.push(ctx_cap(Some(summary), MAX_FIELD_CHARS));
+                if let Some(meta) = metadata_line(run.and_then(|r| r.metadata.as_deref())) {
+                    lines.push(meta);
+                }
+                continue;
+            }
+            if let Some(result) = pt.result.as_deref() {
+                lines.push(ctx_cap(Some(result), MAX_FIELD_CHARS));
+            } else {
+                lines.push("(no result recorded)".to_string());
+            }
+            if let Some(meta) = metadata_line(run.and_then(|r| r.metadata.as_deref())) {
+                lines.push(meta);
+            }
+        }
+        // Assignee role history.
+        if let Some(assignee) = task.assignee.as_deref() {
+            let rows = self.with_connection(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT t.id, t.title, r.summary, r.ended_at \
+                     FROM task_runs r JOIN tasks t ON r.task_id = t.id \
+                     WHERE r.profile = ?1 AND r.task_id != ?2 \
+                       AND r.outcome = 'completed' \
+                     ORDER BY r.ended_at DESC LIMIT 5",
+                )?;
+                let mut rows = stmt.query(rusqlite::params![assignee, task_id])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ));
+                }
+                Ok(out)
+            })?;
+            if !rows.is_empty() {
+                lines.push(format!("## Recent work by @{assignee}"));
+                for (rid, title, summary, ended_at) in &rows {
+                    let first = first_line(summary.as_deref(), 200);
+                    let first = if first.is_empty() {
+                        "(no summary)"
+                    } else {
+                        &first
+                    };
+                    lines.push(format!(
+                        "- {rid} — {title} ({}): {first}",
+                        stamp(ended_at.unwrap_or(0), now)
+                    ));
+                }
+                lines.push(String::new());
+            }
+        }
+        // Comment thread.
+        let comments = self.list_comments(task_id)?;
+        let (shown_comments, comments_note) = tail(&comments, MAX_COMMENTS, "comment");
+        if !shown_comments.is_empty() {
+            lines.push("## Comment thread".to_string());
+            if let Some(note) = comments_note {
+                lines.push(note);
+            }
+            for c in shown_comments {
+                let safe_author = c.author.replace('`', "");
+                lines.push(format!(
+                    "comment from worker `{safe_author}` at {}:",
+                    stamp(c.created_at, now)
+                ));
+                lines.push(ctx_cap(Some(&c.body), MAX_COMMENT_CHARS));
+            }
+        }
+        Ok(lines.join("\n").trim_end().to_string() + "\n")
+    }
+
     /// Add a dependency edge `parent -> child` (idempotent).
     /// Parents must exist (`UnknownParent`); an unknown child is
-    /// `InvalidInput`. Refuses self-links.
+    /// `InvalidInput`. Refuses self-links. A `ready` child gated by
+    /// a non-terminal parent is demoted back to `todo` with a
+    /// `dependency_wait` event (Python `link_tasks`). Returns
+    /// whether the edge was newly inserted.
     pub fn link_tasks(&self, parent_id: &str, child_id: &str) -> KanbanResult<bool> {
+        self.link_tasks_at(parent_id, child_id, now_unix())
+    }
+
+    /// [`Self::link_tasks`] at an explicit clock reading.
+    pub fn link_tasks_at(&self, parent_id: &str, child_id: &str, now: i64) -> KanbanResult<bool> {
         if parent_id == child_id {
             return Err(KanbanError::InvalidInput(
                 "a task cannot be its own parent".into(),
             ));
         }
         self.write_txn(|tx| {
-            if load_task(tx, parent_id)?.is_none() {
-                return Err(KanbanError::UnknownParent {
-                    parent_id: parent_id.to_string(),
-                });
-            }
-            if load_task(tx, child_id)?.is_none() {
-                return Err(KanbanError::InvalidInput(format!(
-                    "unknown child task {child_id}"
-                )));
-            }
+            let parent = load_task(tx, parent_id)?.ok_or_else(|| KanbanError::UnknownParent {
+                parent_id: parent_id.to_string(),
+            })?;
+            let child = load_task(tx, child_id)?.ok_or_else(|| {
+                KanbanError::InvalidInput(format!("unknown child task {child_id}"))
+            })?;
             let n = tx.execute(
                 "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?1, ?2)",
                 rusqlite::params![parent_id, child_id],
             )?;
+            if child.status == TaskStatus::Ready && !parent.status.is_terminal_for_parents() {
+                let demoted = tx.execute(
+                    "UPDATE tasks SET status = 'todo' WHERE id = ?1 AND status = 'ready'",
+                    [child_id],
+                )?;
+                if demoted == 1 {
+                    append_event(
+                        tx,
+                        child_id,
+                        "dependency_wait",
+                        Some(json!({
+                            "reason": "parent_not_done",
+                            "demoted": true,
+                            "parent": parent_id,
+                        })),
+                        None,
+                        now,
+                    )?;
+                }
+            }
             Ok(n == 1)
         })
     }
@@ -1056,6 +1535,20 @@ impl crate::db::KanbanDb {
         opts: &CompleteOpts,
         now: i64,
     ) -> KanbanResult<bool> {
+        self.complete_task_with_metadata(task_id, opts, None, now)
+    }
+
+    /// [`Self::complete_task`] with structured handoff `metadata`
+    /// (Python's `metadata` kwarg) stored as JSON text on the closing
+    /// run row and the `completed` event. Kept as a sibling so
+    /// [`CompleteOpts`] literals in other crates stay valid.
+    pub fn complete_task_with_metadata(
+        &self,
+        task_id: &str,
+        opts: &CompleteOpts,
+        metadata: Option<serde_json::Value>,
+        now: i64,
+    ) -> KanbanResult<bool> {
         let Some(task) = self.get_task(task_id)? else {
             return Ok(false);
         };
@@ -1150,6 +1643,7 @@ impl crate::db::KanbanDb {
                 &EndRun {
                     status: Some("done"),
                     summary: handoff_summary.as_deref(),
+                    metadata: metadata.clone(),
                     ..EndRun::new("completed", now)
                 },
             )?;
@@ -1165,7 +1659,7 @@ impl crate::db::KanbanDb {
                             task_id,
                             "completed",
                             handoff_summary.as_deref(),
-                            None,
+                            metadata.clone(),
                             None,
                             now,
                         )?)
@@ -1184,17 +1678,14 @@ impl crate::db::KanbanDb {
             } else {
                 json!(event_summary)
             };
-            append_event(
-                tx,
-                task_id,
-                "completed",
-                Some(json!({
-                    "result_len": result.as_ref().map(|r| r.len()).unwrap_or(0),
-                    "summary": summary_value,
-                })),
-                run_id,
-                now,
-            )?;
+            let mut event_payload = json!({
+                "result_len": result.as_ref().map(|r| r.len()).unwrap_or(0),
+                "summary": summary_value,
+            });
+            if let Some(meta) = metadata.as_ref() {
+                event_payload["metadata"] = meta.clone();
+            }
+            append_event(tx, task_id, "completed", Some(event_payload), run_id, now)?;
             Ok(true)
         })?;
         if done {
@@ -1608,6 +2099,34 @@ impl crate::db::KanbanDb {
         force: bool,
         now: i64,
     ) -> KanbanResult<bool> {
+        self.request_review_with_metadata(
+            task_id,
+            &ReviewHandoff {
+                summary,
+                reviewer,
+                metadata: None,
+                expected_run_id,
+                force,
+            },
+            now,
+        )
+    }
+
+    /// [`Self::request_review`] with structured handoff `metadata`
+    /// stored on the closing run row (Python's `metadata` kwarg).
+    pub fn request_review_with_metadata(
+        &self,
+        task_id: &str,
+        handoff: &ReviewHandoff<'_>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        let ReviewHandoff {
+            summary,
+            reviewer,
+            metadata,
+            expected_run_id,
+            force,
+        } = *handoff;
         let reviewer = reviewer
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty());
@@ -1654,6 +2173,7 @@ impl crate::db::KanbanDb {
                 &EndRun {
                     status: Some("review"),
                     summary,
+                    metadata: metadata.cloned(),
                     ..EndRun::new("review_requested", now)
                 },
                 summary.is_some(),

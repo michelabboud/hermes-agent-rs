@@ -1,0 +1,1447 @@
+//! MCP servers as turn tools: a real stdio JSON-RPC client subset,
+//! ported from Python `tools/mcp/*` in `~/projects/hermes-agent`.
+//!
+//! Wire behaviour mirrors the upstream Python SDK transport exactly:
+//! newline-delimited JSON-RPC 2.0 over the child's stdin/stdout (the
+//! MCP stdio transport — no `Content-Length` framing; that is LSP,
+//! not MCP), an `initialize` handshake at protocol `2025-03-26`
+//! (`tools/mcp/transport.py:55-57`, `tools/mcp/connection.py:1412-1413`),
+//! a `notifications/initialized` notification, cursor-paginated
+//! `tools/list` (page cap from `tools/mcp/models.py:86`), and
+//! `tools/call` with the caller's arguments object passed through.
+//! Result rendering follows `tools/mcp/handlers.py:664-732`: text
+//! blocks joined with newlines under the 2,000,000-char hard cap
+//! (`tools/mcp/schema.py:487`), `structuredContent` forwarded unless
+//! a text block already dual-emits it, `isError` results surfaced as
+//! tool errors, and non-text blocks named inline instead of dropped
+//! (upstream caches image/audio to `MEDIA:` files; this subset names
+//! the block without dumping its data — see [`render_call_result`]).
+//!
+//! Tool names follow upstream `tools/mcp/schema.py:163-193`:
+//! `mcp__<server>__<tool>` with every non-`[A-Za-z0-9_]` character
+//! replaced by `_`, clamped to 64 chars with a `_` + sha256-prefix
+//! suffix. The sibling host implementation in `hermes-extensions`
+//! clamps with a different (FNV) hash; the registry-facing names
+//! here match the Python wire names.
+//!
+//! Child environment is scrubbed the way upstream
+//! `_build_safe_env` (`tools/mcp/transport.py:888-895,943-968`)
+//! scrubs it: an allowlisted baseline (`PATH`, `HOME`, `USER`,
+//! `LANG`, `LC_ALL`, `TERM`, `SHELL`, `TMPDIR`, plus `XDG_*`)
+//! overlaid with the resolved config `env` only. Profile secrets
+//! reach the child exclusively through the integration stage's
+//! resolved [`McpServerConfig::env`]; the parent's full environment
+//! is never inherited wholesale. Handlers take that resolved config
+//! and read no secret-bearing environment themselves.
+//!
+//! Lifecycle: registration connects each enabled stdio server,
+//! performs the handshake, and registers one tool per listed tool.
+//! A call that finds the server dead respawns it once (spawn +
+//! handshake) and proceeds — the pre-call case upstream proves
+//! replay-safe (`_call_tool_racing_stdio_death`,
+//! `tools/mcp/handlers.py:511-560`). Death mid-call, a timeout, or a
+//! failed respawn returns a named error payload for that call;
+//! never a silent retry of a possibly partially executed tool, and
+//! never fake success. Dropping the last handler (e.g. dropping the
+//! registry) kills the spawned server.
+//!
+//! Named unsupported surface: HTTP/SSE transports and OAuth (a
+//! config selecting them fails registration by name), server-
+//! initiated requests such as elicitation/sampling (answered with a
+//! JSON-RPC method-not-found error; capabilities declare none),
+//! resources/prompts utility tools, OSV preflight and managed-
+//! launcher PATH rewriting from upstream `transport.py`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hermes_contracts::{ContractsError, ContractsResult, ToolSpec};
+use serde_json::{Value, json};
+
+use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
+use crate::spill::{sha256_hex, truncate_head_tail};
+
+/// MCP protocol version offered in `initialize` (upstream
+/// `LATEST_PROTOCOL_VERSION`, `tools/mcp/connection.py:1412`).
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+/// Default per-server timeout in seconds (upstream
+/// `_DEFAULT_TOOL_TIMEOUT`, `tools/mcp/models.py:145`).
+pub const DEFAULT_MCP_TOOL_TIMEOUT_SECS: u64 = 300;
+/// Max `tools/list` pages followed (upstream `_MCP_LIST_MAX_PAGES`).
+const MAX_LIST_PAGES: usize = 50;
+/// Hard cap on one rendered MCP text result (upstream
+/// `_MCP_HARD_RESULT_CAP_CHARS`, `tools/mcp/schema.py:487`).
+const HARD_RESULT_CAP_CHARS: usize = 2_000_000;
+/// Provider limit on generated tool names (upstream schema.py:177).
+const NAME_MAX_CHARS: usize = 64;
+/// Hex chars of the clamp hash suffix (upstream schema.py:178).
+const NAME_HASH_CHARS: usize = 8;
+/// Truncation bound for server-supplied error text in payloads.
+const ERROR_TEXT_MAX_CHARS: usize = 500;
+
+/// Resolved stdio configuration for one MCP server, built by the
+/// integration stage from profile config (`mcp_servers` entries:
+/// `command`, `args`, `env`, `timeout` — see upstream
+/// `cli-config.yaml.example`). This crate never reads profile
+/// files or secret stores itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpServerConfig {
+    /// Logical server name; used in `mcp__{server}__{tool}` names.
+    pub name: String,
+    /// Program to spawn (stdio transport). Empty with `url` set
+    /// selects an HTTP server, which this build refuses by name.
+    pub command: String,
+    /// Fixed arguments for `command`.
+    pub args: Vec<String>,
+    /// Environment overlaid on the scrubbed baseline for the child.
+    pub env: BTreeMap<String, String>,
+    /// Connect/handshake/list/call timeout for this server.
+    pub timeout: Duration,
+    /// Disabled servers register nothing (upstream
+    /// `mcp_server_enabled`, `tools/mcp/models.py:245-249`).
+    pub enabled: bool,
+    /// HTTP/SSE endpoint, when the upstream config selected one.
+    /// Always refused by name at registration in this build.
+    pub url: Option<String>,
+    /// Explicit transport selector (`http`/`sse`/...), when set.
+    pub transport: Option<String>,
+}
+
+impl McpServerConfig {
+    /// A minimal enabled stdio config with the upstream default
+    /// 300s timeout and no extra environment.
+    pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS),
+            enabled: true,
+            url: None,
+            transport: None,
+        }
+    }
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self::new("", "")
+    }
+}
+
+/// Replace every char outside `[A-Za-z0-9_]` with `_` (hyphens
+/// included), ported from upstream `sanitize_mcp_name_component`
+/// (`tools/mcp/schema.py:163-166`).
+pub fn sanitize_mcp_name_component(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Registry name for one MCP tool: `mcp__<sanitizedServer>__<sanitizedTool>`,
+/// clamped to 64 chars with a `_` + 8-hex sha256 suffix when longer,
+/// ported from upstream `mcp_prefixed_tool_name`
+/// (`tools/mcp/schema.py:182-193`). Handlers close over the raw wire
+/// tool name, so clamping never affects dispatch.
+pub fn mcp_prefixed_tool_name(server_name: &str, tool_name: &str) -> String {
+    let full = format!(
+        "mcp__{}__{}",
+        sanitize_mcp_name_component(server_name),
+        sanitize_mcp_name_component(tool_name)
+    );
+    if full.chars().count() <= NAME_MAX_CHARS {
+        return full;
+    }
+    let suffix = format!("_{}", &sha256_hex(full.as_bytes())[..NAME_HASH_CHARS]);
+    let keep = NAME_MAX_CHARS - suffix.len();
+    let mut clamped: String = full.chars().take(keep).collect();
+    clamped.push_str(&suffix);
+    clamped
+}
+
+/// Root-level subset of upstream `_normalize_mcp_input_schema`
+/// (`tools/mcp/schema.py:135-160`): guarantee `"type": "object"` and
+/// a `properties` object at the root, prune dangling `required`
+/// names. The full upstream pipeline (nullable-union collapsing,
+/// `definitions`→`$defs` rewrite, annotation stripping) is deferred;
+/// a non-object schema degrades to the empty object schema instead
+/// of failing registration.
+fn normalize_mcp_schema(schema: &Value) -> Value {
+    let Value::Object(map) = schema else {
+        return json!({"type": "object", "properties": {}});
+    };
+    let mut map = map.clone();
+    let has_type = map
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty());
+    if !has_type && (map.contains_key("properties") || map.contains_key("required")) {
+        map.insert("type".to_string(), json!("object"));
+    }
+    if map.get("type").and_then(Value::as_str) == Some("object") {
+        if !map.get("properties").is_some_and(Value::is_object) {
+            map.insert("properties".to_string(), json!({}));
+        }
+        if let (Some(required), Some(properties)) = (
+            map.get("required").and_then(Value::as_array).cloned(),
+            map.get("properties").and_then(Value::as_object).cloned(),
+        ) {
+            let pruned: Vec<Value> = required
+                .into_iter()
+                .filter(|r| r.as_str().is_some_and(|name| properties.contains_key(name)))
+                .collect();
+            map.insert("required".to_string(), Value::Array(pruned));
+        }
+    }
+    Value::Object(map)
+}
+
+/// One tool as listed by a server (`tools/list` entry shape kept
+/// raw; specs are normalized at registration).
+#[derive(Debug, Clone)]
+struct ListedTool {
+    raw_name: String,
+    description: Option<String>,
+    schema: Value,
+    read_only_hint: bool,
+}
+
+/// Baseline keys a stdio child may inherit (upstream
+/// `_SAFE_ENV_KEYS`, `tools/mcp/transport.py:888`), plus `XDG_*`:
+/// everything else from the parent environment — API keys included —
+/// is withheld unless the resolved config lists it.
+const SAFE_ENV_KEYS: [&str; 8] = [
+    "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR",
+];
+
+/// Scrubbed child environment: the allowlisted baseline overlaid
+/// with the resolved config `env` (config wins), mirroring upstream
+/// `_build_safe_env` (`tools/mcp/transport.py:943-968`) minus its
+/// secret-source injection, which belongs to the integration
+/// stage's resolved config in this port.
+fn build_child_env(config_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    for key in SAFE_ENV_KEYS {
+        if let Some(value) = std::env::var_os(key) {
+            env.insert(key.to_string(), value.to_string_lossy().into_owned());
+        }
+    }
+    for (key, value) in std::env::vars_os() {
+        let key = key.to_string_lossy().into_owned();
+        if key.starts_with("XDG_") {
+            env.insert(key, value.to_string_lossy().into_owned());
+        }
+    }
+    for (key, value) in config_env {
+        env.insert(key.clone(), value.clone());
+    }
+    env
+}
+
+/// Expand a leading `~/` (or bare `~`) against the child's `HOME`,
+/// mirroring upstream `os.path.expanduser` in
+/// `_resolve_stdio_command`. Other `~user` forms stay literal.
+fn expand_home(command: &str, home: Option<&str>) -> String {
+    let Some(home) = home else {
+        return command.to_string();
+    };
+    if command == "~" {
+        return home.to_string();
+    }
+    if let Some(rest) = command.strip_prefix("~/") {
+        return format!("{home}/{rest}");
+    }
+    command.to_string()
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve a bare command name against the child env's `PATH` only
+/// (upstream `_resolve_stdio_command`, `tools/mcp/transport.py:1111+`):
+/// a name that resolves nowhere the child could itself resolve it
+/// stays as-written so the spawn failure names it honestly. Managed
+/// launchers (`npx`/`uvx` toolchain dirs) and PATH prepending are
+/// deferred; an absolute or slashed command is the config's choice.
+fn resolve_program(command: &str, env: &BTreeMap<String, String>) -> String {
+    let expanded = expand_home(command, env.get("HOME").map(String::as_str));
+    if expanded.contains('/') || expanded.contains('\\') {
+        return expanded;
+    }
+    if let Some(path) = env.get("PATH") {
+        for dir in std::env::split_paths(path) {
+            let candidate = dir.join(&expanded);
+            if is_executable_file(&candidate) {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    expanded
+}
+
+/// Truncate server-supplied error text for payloads (upstream
+/// `_sanitize_error` redacts credentials before display,
+/// `tools/mcp/models.py:191-194`; this subset bounds the text —
+/// credential redaction stays with the integration stage's
+/// resolved config, which never puts secrets in server replies).
+fn short_error(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= ERROR_TEXT_MAX_CHARS {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(ERROR_TEXT_MAX_CHARS).collect();
+    format!("{head}…")
+}
+
+/// Why one request/response exchange failed. `Message` carries a
+/// fully named failure (JSON-RPC error, protocol violation);
+/// `Died`/`Timeout` are classified at the call site, which knows
+/// the phase (connect vs list vs call) worth naming.
+enum RpcFailure {
+    Message(String),
+    Died(String),
+    Timeout,
+}
+
+/// One live stdio connection: child process, line writer, and the
+/// receiver half of a reader thread that owns the child's stdout.
+/// Calls are serialized by [`McpClient`]'s state lock, so at most
+/// one exchange is outstanding per connection (upstream holds an
+/// RPC lock per server for stdio too).
+struct Conn {
+    server_name: String,
+    child: Option<Child>,
+    writer: Option<BufWriter<ChildStdin>>,
+    rx: Receiver<Result<Value, String>>,
+    next_id: u64,
+}
+
+impl Conn {
+    fn alloc_id(&mut self) -> Value {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        json!(self.next_id)
+    }
+
+    fn write_message(&mut self, value: &Value) -> Result<(), RpcFailure> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| RpcFailure::Died("stdin writer missing".to_string()))?;
+        let line = value.to_string();
+        writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.write_all(b"\n"))
+            .and_then(|()| writer.flush())
+            .map_err(|e| {
+                RpcFailure::Died(format!(
+                    "writing to mcp server '{}' stdin failed: {e}",
+                    self.server_name
+                ))
+            })
+    }
+
+    /// Send one request and await its matching response before
+    /// `deadline`. Server notifications are skipped; server
+    /// requests (elicitation, sampling, pings) are answered with a
+    /// named method-not-found error because this client declares
+    /// no such capabilities; stale responses (ids not matching the
+    /// outstanding request) are skipped.
+    fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, RpcFailure> {
+        let id = self.alloc_id();
+        self.write_message(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RpcFailure::Timeout);
+            }
+            match self.rx.recv_timeout(remaining) {
+                Ok(Ok(message)) => {
+                    if let Some(server_method) = message.get("method").and_then(Value::as_str) {
+                        if let Some(request_id) = message.get("id").cloned() {
+                            let refusal = format!(
+                                "client does not support server-initiated request '{server_method}'"
+                            );
+                            let _ = self.write_message(&json!({
+                                "jsonrpc": "2.0",
+                                "id": request_id,
+                                "error": {"code": -32601, "message": refusal},
+                            }));
+                        }
+                        continue;
+                    }
+                    match message.get("id") {
+                        Some(response_id) if *response_id == id => {
+                            if let Some(error) = message.get("error") {
+                                let code = error.get("code").map(|c| c.to_string());
+                                let detail = error
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown JSON-RPC error");
+                                return Err(RpcFailure::Message(format!(
+                                    "mcp server '{}' {method} failed{}: {}",
+                                    self.server_name,
+                                    code.map(|c| format!(" (error {c})")).unwrap_or_default(),
+                                    short_error(detail),
+                                )));
+                            }
+                            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+                        }
+                        _ => continue,
+                    }
+                }
+                Ok(Err(detail)) => return Err(RpcFailure::Died(detail)),
+                Err(RecvTimeoutError::Timeout) => return Err(RpcFailure::Timeout),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(RpcFailure::Died(format!(
+                        "mcp server '{}' closed stdout (process exited)",
+                        self.server_name
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// Close stdin (the server sees EOF), kill, and reap the child.
+/// After SIGKILL the direct child cannot linger; a grandchild
+/// holding the pipes keeps only the detached reader thread, which
+/// exits at EOF.
+fn shutdown_conn(mut conn: Conn) {
+    drop(conn.writer.take());
+    if let Some(mut child) = conn.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Spawn details for one server, copied out of its resolved config
+/// so respawns reuse the exact same launch.
+#[derive(Debug, Clone)]
+struct SpawnSpec {
+    name: String,
+    command: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    timeout: Duration,
+}
+
+struct ClientState {
+    conn: Option<Conn>,
+    dead_reason: Option<String>,
+}
+
+/// One MCP server's client. The blocking core runs on
+/// `spawn_blocking` threads from the async handlers; registration
+/// runs it inline. `Drop` kills the spawned server, so dropping
+/// the registry (its handlers hold the last `Arc`) leaves no
+/// orphan processes.
+struct McpClient {
+    spec: SpawnSpec,
+    state: Mutex<ClientState>,
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(conn) = state.conn.take()
+        {
+            shutdown_conn(conn);
+        }
+    }
+}
+
+impl McpClient {
+    fn new(spec: SpawnSpec) -> Self {
+        Self {
+            spec,
+            state: Mutex::new(ClientState {
+                conn: None,
+                dead_reason: None,
+            }),
+        }
+    }
+
+    /// Spawn the server and run the `initialize` handshake:
+    /// `initialize` request at protocol [`MCP_PROTOCOL_VERSION`]
+    /// with empty capabilities, then `notifications/initialized`.
+    /// Any failure kills the half-started child and returns a
+    /// named error.
+    fn connect(&self) -> Result<Conn, String> {
+        let name = &self.spec.name;
+        let env = build_child_env(&self.spec.env);
+        let program = resolve_program(&self.spec.command, &env);
+        let mut command = Command::new(&program);
+        command
+            .args(&self.spec.args)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("mcp server '{name}' failed to spawn '{program}': {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("mcp server '{name}' stdin missing after spawn"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("mcp server '{name}' stdout missing after spawn"))?;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Value, String>>();
+        let reader_name = name.clone();
+        std::thread::Builder::new()
+            .name(format!("mcp-reader-{reader_name}"))
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let parsed = serde_json::from_str::<Value>(trimmed).map_err(|e| {
+                                format!("invalid JSON line from mcp server '{reader_name}': {e}")
+                            });
+                            if tx.send(parsed).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("mcp server '{name}' failed to start reader thread: {e}"))?;
+        let mut conn = Conn {
+            server_name: name.clone(),
+            child: Some(child),
+            writer: Some(BufWriter::new(stdin)),
+            rx,
+            next_id: 0,
+        };
+        let deadline = Instant::now() + self.spec.timeout;
+        let handshake = conn
+            .exchange(
+                "initialize",
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "hermes-agent",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+                deadline,
+            )
+            .and_then(|result| {
+                if result.is_object() {
+                    conn.write_message(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/initialized",
+                    }))
+                } else {
+                    Err(RpcFailure::Message(format!(
+                        "mcp server '{name}' initialize returned a non-object result: {}",
+                        short_error(&result.to_string())
+                    )))
+                }
+            });
+        match handshake {
+            Ok(()) => Ok(conn),
+            Err(RpcFailure::Message(detail)) => {
+                shutdown_conn(conn);
+                Err(detail)
+            }
+            Err(RpcFailure::Died(detail)) => {
+                shutdown_conn(conn);
+                Err(format!(
+                    "mcp server '{name}' died during initialize handshake: {detail}"
+                ))
+            }
+            Err(RpcFailure::Timeout) => {
+                shutdown_conn(conn);
+                Err(format!(
+                    "mcp server '{name}' initialize timed out after {:?}",
+                    self.spec.timeout
+                ))
+            }
+        }
+    }
+
+    /// Return the live connection, respawning once when none exists
+    /// (first use, or lazy respawn after a death on an earlier
+    /// call). A failed respawn is a named error carrying the
+    /// previous death reason when one is known; it never loops.
+    fn ensure_conn<'a>(&self, state: &'a mut ClientState) -> Result<&'a mut Conn, String> {
+        if state.conn.is_none() {
+            match self.connect() {
+                Ok(conn) => {
+                    state.conn = Some(conn);
+                    state.dead_reason = None;
+                }
+                Err(detail) => {
+                    let previous = state
+                        .dead_reason
+                        .as_deref()
+                        .map(|reason| format!(" (previous failure: {reason})"))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "mcp server '{}' is unavailable: respawn failed: {detail}{previous}",
+                        self.spec.name
+                    ));
+                }
+            }
+        }
+        Ok(state.conn.as_mut().expect("conn present after ensure"))
+    }
+
+    /// Kill and forget the connection, remembering why for the
+    /// next call's error context.
+    fn forget_conn(state: &mut ClientState, reason: String) {
+        if let Some(conn) = state.conn.take() {
+            shutdown_conn(conn);
+        }
+        state.dead_reason = Some(reason);
+    }
+
+    /// `tools/list` across all pages (cursor pagination, capped at
+    /// [`MAX_LIST_PAGES`]). Connects lazily on first use.
+    fn list_blocking(&self) -> Result<Vec<ListedTool>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| format!("mcp server '{}' lock poisoned", self.spec.name))?;
+        let conn = self.ensure_conn(&mut state)?;
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _page in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(next) => json!({"cursor": next}),
+                None => json!({}),
+            };
+            let deadline = Instant::now() + self.spec.timeout;
+            let result = match conn.exchange("tools/list", params, deadline) {
+                Ok(result) => result,
+                Err(RpcFailure::Message(detail)) => return Err(detail),
+                Err(RpcFailure::Died(detail)) => {
+                    let message = format!(
+                        "mcp server '{}' died during tools/list: {detail}",
+                        self.spec.name
+                    );
+                    Self::forget_conn(&mut state, message.clone());
+                    return Err(message);
+                }
+                Err(RpcFailure::Timeout) => {
+                    let message = format!(
+                        "mcp server '{}' tools/list timed out after {:?}",
+                        self.spec.name, self.spec.timeout
+                    );
+                    Self::forget_conn(&mut state, message.clone());
+                    return Err(message);
+                }
+            };
+            let Some(entries) = result.get("tools").and_then(Value::as_array) else {
+                return Err(format!(
+                    "mcp server '{}' tools/list returned no tools array",
+                    self.spec.name
+                ));
+            };
+            for entry in entries {
+                let Some(raw_name) = entry.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                tools.push(ListedTool {
+                    raw_name: raw_name.to_string(),
+                    description: entry
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    schema: entry.get("inputSchema").cloned().unwrap_or(Value::Null),
+                    read_only_hint: entry
+                        .get("annotations")
+                        .and_then(|a| a.get("readOnlyHint"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|next| !next.is_empty())
+                .map(str::to_string);
+            if cursor.is_none() {
+                return Ok(tools);
+            }
+        }
+        Err(format!(
+            "mcp server '{}' tools/list exceeded {MAX_LIST_PAGES} pages; refusing to follow further cursors",
+            self.spec.name
+        ))
+    }
+
+    /// One `tools/call`. Death mid-call and timeouts kill the
+    /// connection and return named errors (the call is never
+    /// silently replayed); the next call respawns lazily via
+    /// [`Self::ensure_conn`]. Success renders through
+    /// [`render_call_result`]; an `isError` result is a named error
+    /// carrying the server's text.
+    fn call_blocking(&self, raw_tool: &str, arguments: &Value) -> Result<Value, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| format!("mcp server '{}' lock poisoned", self.spec.name))?;
+        let conn = self.ensure_conn(&mut state)?;
+        let deadline = Instant::now() + self.spec.timeout;
+        let outcome = conn.exchange(
+            "tools/call",
+            json!({"name": raw_tool, "arguments": arguments}),
+            deadline,
+        );
+        match outcome {
+            Ok(result) => render_call_result(&result).map_err(|text| {
+                format!(
+                    "mcp server '{}' tool '{raw_tool}' returned an error: {}",
+                    self.spec.name,
+                    short_error(&text)
+                )
+            }),
+            Err(RpcFailure::Message(detail)) => Err(detail),
+            Err(RpcFailure::Died(detail)) => {
+                let message = format!(
+                    "mcp server '{}' died during tool '{raw_tool}' call: {detail}; \
+                     the server will be restarted on the next call",
+                    self.spec.name
+                );
+                Self::forget_conn(&mut state, message.clone());
+                Err(message)
+            }
+            Err(RpcFailure::Timeout) => {
+                let message = format!(
+                    "mcp server '{}' tool '{raw_tool}' timed out after {:?}; \
+                     the server was stopped and will be restarted on the next call",
+                    self.spec.name, self.spec.timeout
+                );
+                Self::forget_conn(&mut state, message.clone());
+                Err(message)
+            }
+        }
+    }
+}
+
+/// Render one `tools/call` result into the tool payload, ported
+/// from `_render_call_tool_result` / `_render_content_blocks`
+/// (`tools/mcp/handlers.py:664-732`):
+///
+/// - `isError` → `Err(joined text)` (an empty text becomes
+///   `"MCP tool returned an error"`);
+/// - text blocks joined with `\n` under the hard cap; resource
+///   blocks contribute their text when present;
+/// - image/audio blocks and other non-text blocks are *named*
+///   inline (`[mcp image content omitted: mimeType=…]`,
+///   `[unsupported mcp content block type: …]`) — never silently
+///   dropped, and binary data is never dumped into the payload.
+///   Upstream caches media to files (`MEDIA:` tags); that file
+///   materialization is deferred in this subset;
+/// - `structuredContent` is forwarded unless a text block already
+///   dual-emits it (verbatim string or JSON-equal), mirroring the
+///   spec's backwards-compat dual-emit rule; with no usable text it
+///   fills `result`.
+fn render_call_result(result: &Value) -> Result<Value, String> {
+    let blocks: Vec<Value> = result
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let block_text = |block: &Value| -> Option<String> {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => block
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            Some("resource") => block
+                .pointer("/resource/text")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            _ => None,
+        }
+    };
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        let text: Vec<String> = blocks.iter().filter_map(block_text).collect();
+        let joined = text.join("\n");
+        return Err(if joined.trim().is_empty() {
+            "MCP tool returned an error".to_string()
+        } else {
+            joined
+        });
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut any_usable = false;
+    for block in &blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        any_usable = true;
+                    }
+                    parts.push(text.to_string());
+                }
+            }
+            Some("resource") => match block.pointer("/resource/text").and_then(Value::as_str) {
+                Some(text) => {
+                    if !text.trim().is_empty() {
+                        any_usable = true;
+                    }
+                    parts.push(text.to_string());
+                }
+                None => {
+                    let uri = block
+                        .pointer("/resource/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<unknown>");
+                    parts.push(format!("[mcp resource content omitted: uri={uri}]"));
+                    any_usable = true;
+                }
+            },
+            Some(kind @ ("image" | "audio")) => {
+                let mime = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                parts.push(format!("[mcp {kind} content omitted: mimeType={mime}]"));
+                any_usable = true;
+            }
+            Some(other) => {
+                parts.push(format!("[unsupported mcp content block type: {other}]"));
+            }
+            None => {
+                parts.push("[unsupported mcp content block type: unknown]".to_string());
+            }
+        }
+    }
+    let text = truncate_head_tail(&parts.join("\n"), HARD_RESULT_CAP_CHARS, "MCP RESULT");
+    let mut structured = result
+        .get("structuredContent")
+        .cloned()
+        .filter(|value| !value.is_null());
+    if let Some(candidate) = &structured {
+        let dual_emitted = blocks.iter().filter_map(block_text).any(|text| {
+            candidate.as_str() == Some(text.as_str())
+                || serde_json::from_str::<Value>(&text).is_ok_and(|parsed| parsed == *candidate)
+        });
+        if dual_emitted {
+            structured = None;
+        }
+    }
+    Ok(match (any_usable, structured) {
+        (true, Some(value)) => json!({"result": text, "structuredContent": value}),
+        (false, Some(value)) if text.is_empty() => json!({"result": value}),
+        (false, Some(value)) => json!({"result": text, "structuredContent": value}),
+        _ => json!({"result": text}),
+    })
+}
+
+/// Build the registry handler for one raw MCP tool. The blocking
+/// core runs on `spawn_blocking`; every failure (death, timeout,
+/// RPC error, respawn failure) is a named `{"error": …}` payload —
+/// the registry envelope marks it `is_error`, never fake success.
+fn mcp_tool_handler(client: Arc<McpClient>, raw_tool: String) -> ToolHandler {
+    handler_fn(move |args: Value| {
+        let client = client.clone();
+        let raw_tool = raw_tool.clone();
+        async move {
+            let label = raw_tool.clone();
+            let outcome =
+                tokio::task::spawn_blocking(move || client.call_blocking(&raw_tool, &args)).await;
+            Ok(match outcome {
+                Ok(Ok(payload)) => payload,
+                Ok(Err(message)) => json!({"error": message}),
+                Err(join_error) => {
+                    json!({"error": format!("mcp tool '{label}' worker failed: {join_error}")})
+                }
+            })
+        }
+    })
+}
+
+impl HermesToolRegistry {
+    /// Connect every enabled stdio server in `servers` (spawn +
+    /// `initialize` handshake + `tools/list`) and register one tool
+    /// per listed tool under `mcp__<server>__<tool>` names. An
+    /// empty or config-less list registers nothing and succeeds.
+    ///
+    /// Failure contract (never silent): empty or duplicate server
+    /// names fail fast with [`ContractsError::InvalidInput`] before
+    /// anything is spawned. A server that selects HTTP/SSE, has no
+    /// command, has a non-positive timeout, fails to spawn, dies
+    /// during the handshake, or fails `tools/list` contributes a
+    /// named failure: healthy servers still register, and the
+    /// returned [`ContractsError::Backend`] names every failed
+    /// server and cause. Each handler closes over its server's
+    /// client, so a later death is a named error payload at
+    /// dispatch with lazy respawn on the next call; dropping this
+    /// registry kills every spawned server.
+    pub fn register_mcp_tools(&self, servers: Vec<McpServerConfig>) -> ContractsResult<()> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for server in &servers {
+            if server.name.trim().is_empty() {
+                return Err(ContractsError::InvalidInput(
+                    "mcp server name must not be empty".to_string(),
+                ));
+            }
+            if !seen.insert(server.name.as_str()) {
+                return Err(ContractsError::InvalidInput(format!(
+                    "duplicate mcp server config: {}",
+                    server.name
+                )));
+            }
+        }
+        let mut failures: Vec<String> = Vec::new();
+        for config in servers {
+            if !config.enabled {
+                continue;
+            }
+            let transport = config.transport.as_deref().map(str::to_ascii_lowercase);
+            let selects_http = config.url.is_some()
+                || transport.as_deref().is_some_and(|t| {
+                    t == "http" || t == "sse" || t == "streamable-http" || t == "streamable_http"
+                });
+            if selects_http {
+                failures.push(format!(
+                    "mcp server '{}': HTTP/SSE transport is not supported by this \
+                     build (url/transport configured); only stdio servers \
+                     (command + args) register",
+                    config.name
+                ));
+                continue;
+            }
+            if config.command.trim().is_empty() {
+                failures.push(format!(
+                    "mcp server '{}' has no 'command' in config; nothing was registered for it",
+                    config.name
+                ));
+                continue;
+            }
+            if config.timeout.is_zero() {
+                failures.push(format!(
+                    "mcp server '{}' timeout must be positive; nothing was registered for it",
+                    config.name
+                ));
+                continue;
+            }
+            let client = Arc::new(McpClient::new(SpawnSpec {
+                name: config.name.clone(),
+                command: config.command.clone(),
+                args: config.args.clone(),
+                env: config.env.clone(),
+                timeout: config.timeout,
+            }));
+            match client.list_blocking() {
+                Ok(listed) => {
+                    for tool in listed {
+                        let spec = ToolSpec {
+                            name: mcp_prefixed_tool_name(&config.name, &tool.raw_name),
+                            description: tool
+                                .description
+                                .clone()
+                                .filter(|d| !d.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    format!("MCP tool {} from {}", tool.raw_name, config.name)
+                                }),
+                            parameters: normalize_mcp_schema(&tool.schema),
+                        };
+                        self.register_with_handler_opts(
+                            spec,
+                            mcp_tool_handler(client.clone(), tool.raw_name.clone()),
+                            RegistrationOptions {
+                                parallel_safe: tool.read_only_hint,
+                            },
+                        )?;
+                    }
+                }
+                Err(detail) => failures.push(detail),
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(ContractsError::Backend(format!(
+                "mcp server(s) failed to start: {}",
+                failures.join("; ")
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_contracts::{ToolCall, ToolRegistry};
+
+    /// Fake MCP stdio server speaking NDJSON framing: initialize,
+    /// tools/list and tools/call for `echo`, `crash`, `dieflag`,
+    /// `slow`, `envprobe`, `weird-name.tool`, `image`, `structured`.
+    /// argv[1] = pidfile (written at startup, overwritten on every
+    /// spawn), argv[2] = flagfile: when present at startup the
+    /// process exits 1 before the handshake; `dieflag` creates it
+    /// and exits without replying.
+    const FAKE_SERVER_SRC: &str = r#"
+import json, os, sys, time
+pidfile = sys.argv[1] if len(sys.argv) > 1 else None
+flagfile = sys.argv[2] if len(sys.argv) > 2 else None
+if pidfile:
+    with open(pidfile, "w") as f:
+        f.write(str(os.getpid()))
+if flagfile and os.path.exists(flagfile):
+    sys.exit(1)
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def text_result(text, structured=None, is_error=False):
+    result = {"content": [{"type": "text", "text": text}], "isError": is_error}
+    if structured is not None:
+        result["structuredContent"] = structured
+    return result
+TOOLS = [
+    {"name": "echo", "description": "Echo the text argument",
+     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "crash", "description": "Exit without replying",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "dieflag", "description": "Create flag file and exit",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "slow", "description": "Sleep then reply",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "envprobe", "description": "Report selected env vars",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "weird-name.tool", "description": "Tool with a name needing sanitization",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "image", "description": "Return an image block",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "structured", "description": "Return structured content",
+     "inputSchema": {"type": "object", "properties": {}}},
+]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fake", "version": "0.1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo":
+            text = args.get("text")
+            shown = text if isinstance(text, str) else json.dumps(args, sort_keys=True)
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result("echo:" + shown)})
+        elif name == "crash":
+            sys.stdout.flush()
+            os._exit(3)
+        elif name == "dieflag":
+            if flagfile:
+                with open(flagfile, "w") as f:
+                    f.write("dead")
+            sys.stdout.flush()
+            os._exit(2)
+        elif name == "slow":
+            time.sleep(5)
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result("slow-done")})
+        elif name == "envprobe":
+            info = {
+                "MCP_PROBE": os.environ.get("MCP_PROBE", "<absent>"),
+                "PARENT_ONLY_SECRET": os.environ.get("PARENT_ONLY_SECRET", "<absent>"),
+                "PATH": os.environ.get("PATH", "<absent>"),
+            }
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result(json.dumps(info, sort_keys=True))})
+        elif name == "image":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [
+                    {"type": "image", "data": "AAEC", "mimeType": "image/png"},
+                    {"type": "text", "text": "after-image"}],
+                "isError": False}})
+        elif name == "structured":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": "done"}],
+                "structuredContent": {"answer": 42},
+                "isError": False}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result("ok:" + str(name))})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {
+            "code": -32601, "message": "method not found: " + str(method)}})
+"#;
+
+    struct FakeEnv {
+        _dir: tempfile::TempDir,
+        script: std::path::PathBuf,
+        pidfile: std::path::PathBuf,
+        flagfile: std::path::PathBuf,
+    }
+
+    fn fake_env() -> FakeEnv {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_mcp_server.py");
+        std::fs::write(&script, FAKE_SERVER_SRC).expect("write fake server");
+        FakeEnv {
+            pidfile: dir.path().join("server.pid"),
+            flagfile: dir.path().join("dead.flag"),
+            script,
+            _dir: dir,
+        }
+    }
+
+    fn fake_config(env: &FakeEnv, name: &str, timeout_secs: u64) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_string(),
+            command: "python3".to_string(),
+            args: vec![
+                env.script.to_string_lossy().into_owned(),
+                env.pidfile.to_string_lossy().into_owned(),
+                env.flagfile.to_string_lossy().into_owned(),
+            ],
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(timeout_secs),
+            enabled: true,
+            url: None,
+            transport: None,
+        }
+    }
+
+    fn read_pid(env: &FakeEnv) -> u32 {
+        std::fs::read_to_string(&env.pidfile)
+            .expect("pidfile written by fake server")
+            .trim()
+            .parse()
+            .expect("pidfile holds a pid")
+    }
+
+    async fn call(registry: &HermesToolRegistry, name: &str, args: Value) -> Value {
+        registry
+            .dispatch(ToolCall {
+                name: name.to_string(),
+                arguments: args,
+            })
+            .await
+            .expect("dispatch returns an envelope")
+    }
+
+    fn assert_error_contains(envelope: &Value, needle: &str) {
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(true)),
+            "expected error envelope, got: {envelope}"
+        );
+        assert!(
+            envelope.to_string().contains(needle),
+            "error envelope must contain {needle:?}, got: {envelope}"
+        );
+    }
+
+    #[test]
+    fn sanitize_and_clamp_match_upstream_rules() {
+        assert_eq!(sanitize_mcp_name_component("a-b.c d/e"), "a_b_c_d_e");
+        assert_eq!(sanitize_mcp_name_component("ok_Name9"), "ok_Name9");
+        assert_eq!(mcp_prefixed_tool_name("srv", "echo"), "mcp__srv__echo");
+        assert_eq!(
+            mcp_prefixed_tool_name("my-server", "weird-name.tool"),
+            "mcp__my_server__weird_name_tool"
+        );
+        // Clamp: 64 chars total, "_" + 8-char sha256-prefix suffix.
+        let server = "s".repeat(40);
+        let tool = "t".repeat(40);
+        let full = format!("mcp__{server}__{tool}");
+        let clamped = mcp_prefixed_tool_name(&server, &tool);
+        assert_eq!(clamped.chars().count(), 64);
+        let expected_suffix = format!("_{}", &sha256_hex(full.as_bytes())[..8]);
+        assert!(clamped.ends_with(&expected_suffix), "{clamped}");
+        assert_eq!(clamped, mcp_prefixed_tool_name(&server, &tool));
+    }
+
+    #[tokio::test]
+    async fn register_and_call_echo_roundtrip() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("fake server registers");
+        let spec = registry
+            .describe("mcp__fake__echo")
+            .expect("echo tool registered under prefixed name");
+        assert_eq!(spec.description, "Echo the text argument");
+        assert_eq!(spec.parameters["required"], json!(["text"]));
+
+        let envelope = call(&registry, "mcp__fake__echo", json!({"text": "hello"})).await;
+        assert_eq!(envelope.get("is_error"), Some(&Value::Bool(false)));
+        assert!(
+            envelope.to_string().contains("echo:hello"),
+            "echo roundtrip failed: {envelope}"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_mid_call_named_error_then_respawn_on_next_call() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("register");
+        let first_pid = read_pid(&env);
+
+        let crashed = call(&registry, "mcp__fake__crash", json!({})).await;
+        assert_error_contains(&crashed, "fake");
+        assert_error_contains(&crashed, "died during tool 'crash' call");
+
+        // Next call lazily respawns (new process) and succeeds.
+        let envelope = call(&registry, "mcp__fake__echo", json!({"text": "back"})).await;
+        assert!(
+            envelope.to_string().contains("echo:back"),
+            "respawned server must answer: {envelope}"
+        );
+        assert_ne!(read_pid(&env), first_pid, "respawn must be a new process");
+    }
+
+    #[tokio::test]
+    async fn permanent_death_respawn_failure_is_named_error() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("register");
+
+        let died = call(&registry, "mcp__fake__dieflag", json!({})).await;
+        assert_error_contains(&died, "died during tool 'dieflag' call");
+
+        // The flag makes every respawn exit before the handshake:
+        // restart once, then a named error — never fake success.
+        let failed = call(&registry, "mcp__fake__echo", json!({"text": "x"})).await;
+        assert_error_contains(&failed, "respawn failed");
+        assert_error_contains(&failed, "fake");
+    }
+
+    #[tokio::test]
+    async fn call_timeout_is_named_error() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 1)])
+            .expect("register");
+        let envelope = call(&registry, "mcp__fake__slow", json!({})).await;
+        assert_error_contains(&envelope, "timed out");
+        assert_error_contains(&envelope, "slow");
+    }
+
+    #[tokio::test]
+    async fn child_env_is_config_only_not_parent_secrets() {
+        let env = fake_env();
+        let mut config = fake_config(&env, "fake", 10);
+        config
+            .env
+            .insert("MCP_PROBE".to_string(), "from-config".to_string());
+        // SAFETY: unique var names; only this test's server reads them,
+        // and the scrubbed baseline never forwards them wholesale.
+        unsafe {
+            std::env::set_var("MCP_PROBE", "from-parent");
+            std::env::set_var("PARENT_ONLY_SECRET", "parent-secret");
+        }
+        let registry = HermesToolRegistry::new();
+        registry.register_mcp_tools(vec![config]).expect("register");
+        let envelope = call(&registry, "mcp__fake__envprobe", json!({})).await;
+        unsafe {
+            std::env::remove_var("MCP_PROBE");
+            std::env::remove_var("PARENT_ONLY_SECRET");
+        }
+        let body = envelope.to_string();
+        assert!(body.contains("from-config"), "config env wins: {body}");
+        assert!(
+            !body.contains("from-parent"),
+            "parent value overridden: {body}"
+        );
+        assert!(
+            !body.contains("parent-secret"),
+            "parent-only secret must not leak: {body}"
+        );
+        assert!(body.contains("<absent>"), "parent-only key absent: {body}");
+    }
+
+    #[tokio::test]
+    async fn weird_tool_names_are_sanitized_at_registration() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("register");
+        assert!(
+            registry.describe("mcp__fake__weird_name_tool").is_some(),
+            "sanitized name must be registered: {:?}",
+            registry
+                .list()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>()
+        );
+        let envelope = call(&registry, "mcp__fake__weird_name_tool", json!({})).await;
+        assert!(
+            envelope.to_string().contains("ok:weird-name.tool"),
+            "handler must call the raw wire name: {envelope}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nontext_blocks_named_and_structured_forwarded() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("register");
+
+        let image = call(&registry, "mcp__fake__image", json!({})).await;
+        let body = image.to_string();
+        assert!(
+            body.contains("mcp image content omitted"),
+            "image named: {body}"
+        );
+        assert!(body.contains("image/png"), "mime named: {body}");
+        assert!(body.contains("after-image"), "text kept: {body}");
+        assert!(
+            !body.contains("AAEC"),
+            "base64 data must not be dumped: {body}"
+        );
+
+        let structured = call(&registry, "mcp__fake__structured", json!({})).await;
+        assert_eq!(structured.get("is_error"), Some(&Value::Bool(false)));
+        let payload = structured.get("content").expect("payload hoisted");
+        assert_eq!(payload["result"], json!("done"));
+        assert_eq!(payload["structuredContent"], json!({"answer": 42}));
+    }
+
+    #[test]
+    fn empty_server_list_registers_nothing() {
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![])
+            .expect("empty list is an honest no-op");
+        assert!(registry.list().is_empty());
+    }
+
+    #[test]
+    fn http_config_is_refused_by_name() {
+        let registry = HermesToolRegistry::new();
+        let mut config = McpServerConfig::new("webby", "");
+        config.url = Some("https://example.invalid/mcp".to_string());
+        let error = registry
+            .register_mcp_tools(vec![config])
+            .expect_err("http server must be refused");
+        let message = error.to_string();
+        assert!(message.contains("webby"), "names the server: {message}");
+        assert!(
+            message.contains("not supported"),
+            "names the refusal: {message}"
+        );
+        assert!(registry.list().is_empty(), "nothing registered");
+    }
+
+    #[test]
+    fn missing_binary_is_named_startup_error() {
+        let registry = HermesToolRegistry::new();
+        let config = McpServerConfig::new("ghost", "/nonexistent/mcp-binary-xyz-123");
+        let error = registry
+            .register_mcp_tools(vec![config])
+            .expect_err("missing binary must fail startup");
+        let message = error.to_string();
+        assert!(message.contains("ghost"), "names the server: {message}");
+        assert!(message.contains("spawn"), "names the cause: {message}");
+        assert!(registry.list().is_empty(), "nothing registered");
+    }
+
+    #[test]
+    fn duplicate_server_names_rejected_before_spawn() {
+        let registry = HermesToolRegistry::new();
+        let error = registry
+            .register_mcp_tools(vec![
+                McpServerConfig::new("dup", "python3"),
+                McpServerConfig::new("dup", "python3"),
+            ])
+            .expect_err("duplicate names must be rejected");
+        assert!(
+            matches!(error, ContractsError::InvalidInput(_)),
+            "expected InvalidInput, got {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_registry_kills_spawned_server() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("register");
+        let _ = call(&registry, "mcp__fake__echo", json!({"text": "hi"})).await;
+        let pid = read_pid(&env);
+        assert!(
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "server alive while registered (pid {pid})"
+        );
+        drop(registry);
+        let mut gone = false;
+        for _ in 0..40 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "server pid {pid} must not outlive the registry");
+    }
+}

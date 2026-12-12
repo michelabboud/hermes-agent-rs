@@ -34,8 +34,11 @@
 //!
 //! Honest seams / subsets (also listed in the package report's
 //! unresolved): the live CDP session surface beyond
-//! [`live::connect`] (navigation, input, dialogs) is not ported —
-//! the supervisor stops at endpoint discovery + lifecycle; the
+//! [`live::connect`] is partially ported — the raw-CDP client
+//! ([`cdp_client`], feature `cdp`) drives navigation/evaluate/text/
+//! screenshot/click/fill over an existing endpoint, but dialogs,
+//! console streaming, cookies and tab management are not; the
+//! supervisor stops at endpoint discovery + lifecycle; the
 //! janitor is in-process only (no cross-process launch-record reap);
 //! the SSRF guard is DNS-free (rebinding/pinning is connect-side
 //! future work) and does not include Python's secret-in-URL check;
@@ -43,6 +46,8 @@
 //! Python computer-use schema; screenshot annotation (SOM grid
 //! overlay) and dedupe live driver-side and are not ported.
 
+#[cfg(feature = "cdp")]
+pub mod cdp_client;
 pub mod cua;
 pub mod error;
 pub mod image_meta;
@@ -53,6 +58,8 @@ pub mod ssrf;
 pub mod supervisor;
 pub mod vault;
 
+#[cfg(feature = "cdp")]
+pub use cdp_client::{CdpClient, CdpClientError};
 pub use cua::{
     ALLOWED_MODIFIERS, ActionResult, CaptureMode, ClickParams, CuaAction, CuaChannel, CuaError,
     CuaErrorBody, CuaRequest, CuaResult, ElementInfo, KeyParams, MAX_LINE_BYTES, MouseButton,
