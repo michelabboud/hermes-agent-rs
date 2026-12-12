@@ -203,5 +203,143 @@ fn settle_own_claims_touches_only_the_named_owner() {
     assert_eq!(row.claim_owner.as_deref(), Some("ticker-2"));
 }
 
+#[test]
+fn conditional_release_restores_slot_when_row_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let job = store
+        .create_job(
+            &NewJob::prompt(Schedule::interval(60).unwrap(), "x"),
+            &at(T0),
+        )
+        .unwrap();
+    let claim = store
+        .claim_due(&job.id, "owner-a", &at(T0 + HOUR), 300, true)
+        .unwrap()
+        .expect("claim wins");
+    let restored = store
+        .release_claim_if_unchanged(
+            &job.id,
+            &claim.token,
+            &claim.attempt_id,
+            "job changed during run setup; released for re-assemble",
+            Some(claim.scheduled_ts),
+            claim.advanced_next_due_ts,
+            hermes_cron::schedule_payload_fingerprint(&claim.job),
+            &at(T0 + HOUR + 5),
+        )
+        .unwrap();
+    assert!(restored, "unchanged row restores the slot");
+    let row = store.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(row.next_due_ts, Some(T0 + HOUR), "slot restored");
+    assert_eq!(row.claim_token, None);
+    assert_eq!(store.list_attempts(&job.id).unwrap()[0].status, "failed");
+}
+
+#[test]
+fn conditional_release_preserves_operator_edit_made_during_claim() {
+    // update_job never clears the claim token, so an operator
+    // schedule edit can land mid-claim. The conditional release
+    // must NOT restore the pre-edit slot over the operator's
+    // recomputed next_due.
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let job = store
+        .create_job(
+            &NewJob::prompt(Schedule::interval(60).unwrap(), "x"),
+            &at(T0),
+        )
+        .unwrap();
+    let claim = store
+        .claim_due(&job.id, "owner-a", &at(T0 + HOUR), 300, true)
+        .unwrap()
+        .expect("claim wins");
+    let advanced = claim.advanced_next_due_ts.expect("recurring advance");
+    // Operator edits the schedule while the claim is held.
+    store
+        .update_job(
+            &job.id,
+            &hermes_cron::JobPatch {
+                schedule: Some(Schedule::interval(120).unwrap()),
+                ..Default::default()
+            },
+            &at(T0 + HOUR + 10),
+        )
+        .unwrap();
+    let edited = store.get_job(&job.id).unwrap().unwrap();
+    let operator_due = edited.next_due_ts.expect("operator slot");
+    assert_ne!(operator_due, advanced, "edit recomputed the slot");
+    assert_eq!(
+        edited.claim_token.as_deref(),
+        Some(claim.token.as_str()),
+        "edit preserves the token"
+    );
+
+    let restored = store
+        .release_claim_if_unchanged(
+            &job.id,
+            &claim.token,
+            &claim.attempt_id,
+            "job changed during run setup; released for re-assemble",
+            Some(claim.scheduled_ts),
+            claim.advanced_next_due_ts,
+            hermes_cron::schedule_payload_fingerprint(&claim.job),
+            &at(T0 + HOUR + 20),
+        )
+        .unwrap();
+    assert!(!restored, "edited row must not restore the old slot");
+    let row = store.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(
+        row.next_due_ts,
+        Some(operator_due),
+        "operator edit stands untouched"
+    );
+    assert_eq!(row.claim_token, None, "claim still released");
+    let attempt = &store.list_attempts(&job.id).unwrap()[0];
+    assert_eq!(attempt.status, "failed", "attempt settles honestly");
+    assert_eq!(row.repeat_completed, 0, "release spends no budget");
+}
+
+#[test]
+fn recovery_fails_every_claimed_row_after_takeover() {
+    // Owner A claims and vanishes; the lease expires and owner B
+    // takes over, leaving A's attempt row claimed beside B's.
+    // Recovery of B's expired claim must fail BOTH rows — the
+    // takeover fences A at settle time via the token mismatch.
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let job = store
+        .create_job(
+            &NewJob::prompt(Schedule::interval(60).unwrap(), "x"),
+            &at(T0),
+        )
+        .unwrap();
+    let first = store
+        .claim_manual(&job.id, "owner-a", &at(T0), 60)
+        .unwrap()
+        .expect("first claim wins");
+    let second = store
+        .claim_manual(&job.id, "owner-b", &at(T0 + 120), 60)
+        .unwrap()
+        .expect("takeover after expiry wins");
+    assert_ne!(first.attempt_id, second.attempt_id);
+    assert_eq!(store.list_attempts(&job.id).unwrap().len(), 2);
+
+    let recovered = store.recover_expired_claims(&at(T0 + 500)).unwrap();
+    assert_eq!(
+        recovered.len(),
+        2,
+        "both claimed rows recovered: {recovered:?}"
+    );
+    assert!(recovered.contains(&(job.id.clone(), first.attempt_id.clone())));
+    assert!(recovered.contains(&(job.id.clone(), second.attempt_id.clone())));
+    let rows = store.list_attempts(&job.id).unwrap();
+    assert!(
+        rows.iter().all(|r| r.status == "failed"),
+        "no claimed row strands: {rows:?}"
+    );
+    assert_eq!(store.get_job(&job.id).unwrap().unwrap().claim_token, None);
+}
+
 // The fd-lifecycle loop test lives in `fd_leak.rs` (its own test
 // binary) so parallel tests cannot churn the fd count mid-measure.

@@ -49,6 +49,9 @@ struct FakePort {
     assemble_calls: Arc<Mutex<usize>>,
     /// Simulate losing the claim mid-turn (operator cancel).
     cancel_claim_on_turn: bool,
+    /// Simulate a publish failure: create a DIRECTORY at the final
+    /// output path during the turn so the rename onto it fails.
+    block_final_path: bool,
 }
 
 impl FakePort {
@@ -64,6 +67,7 @@ impl FakePort {
             edit_every_assemble: false,
             assemble_calls: Arc::new(Mutex::new(0)),
             cancel_claim_on_turn: false,
+            block_final_path: false,
         }
     }
 }
@@ -139,6 +143,21 @@ impl CronTurnPort for FakePort {
             store
                 .cancel_running_claim(job_id, Some("test cancel"), &at(T0 + HOUR + 10))
                 .expect("cancel claim");
+        }
+        if self.block_final_path {
+            let store = CronStore::open(&home.join("cron.db")).expect("block store");
+            let scheduled_ts = store
+                .list_attempts(job_id)
+                .expect("attempts")
+                .iter()
+                .find(|a| a.id == attempt_id)
+                .expect("attempt row")
+                .scheduled_ts;
+            let blocked = home
+                .join("cron/output")
+                .join(job_id)
+                .join(format!("{scheduled_ts}-{attempt_id}.md"));
+            std::fs::create_dir_all(&blocked).expect("create blocking dir");
         }
         if self.watch_claim {
             let store = CronStore::open(&home.join("cron.db")).expect("watch store");
@@ -253,6 +272,42 @@ async fn tick_assembles_scans_claims_then_delivers_local_file() {
         .unwrap();
     assert_eq!(row.next_due_ts, Some(T0 + HOUR + 600 + HOUR));
     assert_eq!(row.last_status.as_deref(), Some("ok"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tick_refuses_output_root_escaping_profile_home_through_symlinked_cron_dir() {
+    let (dir, home, _log, runner) = setup(FakePort::new(TurnScript::Text("report".into())));
+    let job = seed_job(&home, Schedule::interval(60).unwrap(), "summarise");
+    // `home/cron` symlinks outside the profile: the canonical
+    // output root would escape the canonical profile home, so
+    // publish must refuse and settle failed — never write outside.
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("cron")).unwrap();
+
+    let fired = runner
+        .tick_profile(&home, &at(T0 + HOUR + 600))
+        .await
+        .unwrap();
+    assert_eq!(fired[0].outcome, TurnTickOutcome::DeliveryFailed);
+    let error = fired[0].error.clone().expect("honest failure reason");
+    assert!(error.contains("outside the profile home"), "{error}");
+    assert!(fired[0].delivery_file.is_none());
+    let rows = attempts(&home, &job.id);
+    assert_eq!(rows[0].status, "failed");
+    assert!(
+        rows[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("outside the profile home"),
+        "{rows:?}"
+    );
+    assert!(
+        !outside.join("output").join(&job.id).exists(),
+        "nothing may be published under the escaped output root"
+    );
 }
 
 #[tokio::test]
@@ -639,11 +694,15 @@ async fn tick_lost_claim_publishes_no_output_file() {
     port.cancel_claim_on_turn = true;
     let (_dir, home, _log, runner) = setup(port);
     let job = seed_job(&home, Schedule::interval(60).unwrap(), "check");
-    let err = runner
-        .tick_profile(&home, &at(T0 + HOUR))
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("claim lost"), "{err}");
+    // Publish-before-settle: the fresh ownership re-read sees the
+    // lost claim, withdraws the staged temp, and books an honest
+    // not-delivered for this job instead of failing the whole tick.
+    let fired = runner.tick_profile(&home, &at(T0 + HOUR)).await.unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].outcome, TurnTickOutcome::DeliveryFailed);
+    assert!(fired[0].delivery_file.is_none());
+    let error = fired[0].error.clone().expect("lost-claim error detail");
+    assert!(error.contains("claim lost before publish"), "{error}");
     // Publish-after-claim: the temp was deleted, nothing renamed in.
     let job_out = home.join("cron/output").join(&job.id);
     if job_out.exists() {
@@ -689,9 +748,9 @@ async fn tick_heartbeat_loss_cancels_the_running_turn() {
         .cancel_running_claim(&job.id, Some("operator cancel"), &at(T0 + HOUR + 10))
         .unwrap();
     drop(store);
-    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+    let result = tokio::time::timeout(Duration::from_secs(2), handle)
         .await
-        .expect("tick must not wait out the 10s turn after claim loss")
+        .expect("ownership loss must cancel the long turn within 2s")
         .expect("tick task");
     assert!(
         result.is_err(),
@@ -768,4 +827,170 @@ async fn tick_global_catch_up_off_skips_past_grace_on_runner() {
         .unwrap();
     assert_eq!(fired2[0].outcome, TurnTickOutcome::Delivered);
     assert_eq!(attempts(&home2, &job2.id)[0].status, "delivered");
+}
+
+#[tokio::test]
+async fn tick_rename_failure_settles_failed_never_delivered() {
+    // Publish-before-settle: a directory squats on the final path,
+    // so the rename fails. The attempt must settle FAILED with the
+    // publish error and no receipt — never delivered-with-missing-
+    // file (which the dashboard would report as success).
+    let mut port = FakePort::new(TurnScript::Text("report".into()));
+    port.block_final_path = true;
+    let (_dir, home, _log, runner) = setup(port);
+    let job = seed_job(&home, Schedule::interval(60).unwrap(), "check");
+    let fired = runner.tick_profile(&home, &at(T0 + HOUR)).await.unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].outcome, TurnTickOutcome::DeliveryFailed);
+    assert!(
+        fired[0].delivery_file.is_none(),
+        "no receipt to a missing file"
+    );
+    let error = fired[0].error.clone().expect("publish error detail");
+    assert!(error.contains("publishing the output file"), "{error}");
+    let rows = attempts(&home, &job.id);
+    assert_eq!(rows[0].status, "failed");
+    assert_eq!(rows[0].receipt_id, None, "failed settle carries no receipt");
+    assert!(
+        rows[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("publishing the output file"),
+        "{:?}",
+        rows[0].error
+    );
+    let row = CronStore::open(&home.join("cron.db"))
+        .unwrap()
+        .get_job(&job.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_status.as_deref(), Some("delivery_failed"));
+}
+
+#[tokio::test]
+async fn manual_rename_failure_reports_success_false() {
+    // The dashboard derives success:true from the settled outcome;
+    // a rename failure must therefore surface success=false with
+    // the publish error, never delivered.
+    let mut port = FakePort::new(TurnScript::Text("manual out".into()));
+    port.block_final_path = true;
+    let (_dir, home, _log, runner) = setup(port);
+    let job = seed_job(&home, Schedule::interval(60).unwrap(), "hello");
+    let outcome = runner
+        .run_manual(&home, &job, None, &at(T0 + 5))
+        .await
+        .unwrap();
+    assert!(!outcome.success, "rename failure must not report success");
+    assert!(outcome.delivery_file.is_none());
+    let error = outcome.error.clone().expect("publish error detail");
+    assert!(error.contains("publishing the output file"), "{error}");
+    let rows = attempts(&home, &job.id);
+    assert_eq!(rows[0].status, "failed");
+    assert_eq!(rows[0].receipt_id, None);
+}
+
+#[tokio::test]
+async fn orphan_sweep_removes_unpublished_finals_and_stale_temps_only() {
+    let (_dir, home, _log, runner) = setup(FakePort::new(TurnScript::Text("report".into())));
+    let job = seed_job(&home, Schedule::interval(60).unwrap(), "check");
+    // One real delivered output (receipt names it: sweep keeps it).
+    let fired = runner.tick_profile(&home, &at(T0 + HOUR)).await.unwrap();
+    let delivered = fired[0].delivery_file.clone().expect("delivery file");
+    assert!(delivered.exists());
+    let job_out = delivered.parent().unwrap().to_path_buf();
+    // Crash-window orphan: a final file whose rename landed but
+    // whose settle never did (no delivered receipt names it).
+    let orphan = job_out.join(format!("{}-deadbeefcafe.md", T0 + HOUR));
+    std::fs::write(&orphan, "never settled").unwrap();
+    // Stale staged temp for an attempt that no longer exists.
+    let stale_temp = job_out.join(format!(".{}.0123456789abcdef.tmp", T0 + HOUR));
+    std::fs::write(&stale_temp, "stale").unwrap();
+    // A live claimed attempt's temp must survive the sweep.
+    let store = CronStore::open(&home.join("cron.db")).unwrap();
+    let live = store
+        .claim_manual(&job.id, "sweep-test", &at(T0 + HOUR + 10), 300)
+        .unwrap()
+        .expect("live claim");
+    drop(store);
+    let live_temp = job_out.join(format!(".{}.{}.tmp", T0 + HOUR + 10, live.attempt_id));
+    std::fs::write(&live_temp, "live").unwrap();
+
+    let deleted = runner.sweep_orphan_outputs(&home).unwrap();
+    assert_eq!(deleted, 2, "orphan final + stale temp removed");
+    assert!(delivered.exists(), "delivered receipt file kept");
+    assert!(!orphan.exists(), "unpublished final removed");
+    assert!(!stale_temp.exists(), "stale temp removed");
+    assert!(live_temp.exists(), "live claimed temp kept");
+}
+
+#[tokio::test]
+async fn tick_estop_skips_without_attempt_or_schedule_advance() {
+    let (_dir, home, log, runner) = setup(FakePort::new(TurnScript::Text("never".into())));
+    let job = seed_job(&home, Schedule::interval(60).unwrap(), "check");
+    std::fs::write(
+        home.join("ESTOP"),
+        "{\"reason\": \"operator halt\", \"engaged_at\": 1.0}\n",
+    )
+    .unwrap();
+    let fired = runner.tick_profile(&home, &at(T0 + HOUR)).await.unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].outcome, TurnTickOutcome::SkippedEstop);
+    assert_eq!(fired[0].attempt_id, None);
+    let error = fired[0].error.clone().expect("estop notice");
+    assert!(error.contains("operator halt"), "{error}");
+    assert!(
+        !log.lock().unwrap().iter().any(|e| e.starts_with("turn:")),
+        "no turn may run while stopped"
+    );
+    assert!(attempts(&home, &job.id).is_empty(), "no attempt booked");
+    let row = CronStore::open(&home.join("cron.db"))
+        .unwrap()
+        .get_job(&job.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.next_due_ts, Some(T0 + HOUR), "schedule not advanced");
+    assert_eq!(row.claim_token, None);
+}
+
+#[tokio::test]
+async fn manual_estop_refuses_before_claim() {
+    let (_dir, home, log, runner) = setup(FakePort::new(TurnScript::Text("never".into())));
+    let job = seed_job(&home, Schedule::interval(60).unwrap(), "hello");
+    std::fs::write(home.join("ESTOP"), "").unwrap();
+    let err = runner
+        .run_manual(&home, &job, None, &at(T0 + 5))
+        .await
+        .unwrap_err();
+    match err {
+        ManualRunRefusal::Estop(notice) => {
+            assert!(notice.starts_with("Hermes is paused"), "{notice}");
+        }
+        other => panic!("expected Estop refusal, got {other:?}"),
+    }
+    assert!(attempts(&home, &job.id).is_empty(), "no attempt booked");
+    assert!(!log.lock().unwrap().iter().any(|e| e.starts_with("turn:")));
+    let row = CronStore::open(&home.join("cron.db"))
+        .unwrap()
+        .get_job(&job.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.next_due_ts, job.next_due_ts, "schedule untouched");
+}
+
+#[test]
+fn estop_notice_covers_fleet_root_for_named_profiles() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root");
+    let home = root.join("profiles").join("alpha");
+    std::fs::create_dir_all(&home).unwrap();
+    assert!(hermes_cron::estop_notice(&home).is_none());
+    std::fs::write(root.join("ESTOP"), "{\"reason\": \"fleet halt\"}\n").unwrap();
+    let notice = hermes_cron::estop_notice(&home).expect("fleet sentinel engages");
+    assert!(notice.contains("fleet halt"), "{notice}");
+    // A default-profile home (not under profiles/) does not inherit
+    // a sentinel from an unrelated parent.
+    let default_home = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&default_home).unwrap();
+    assert!(hermes_cron::estop_notice(&default_home).is_none());
 }

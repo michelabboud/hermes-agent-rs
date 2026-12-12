@@ -58,25 +58,6 @@ fn config_path_of(home: &Path) -> PathBuf {
     home.join("config.yaml")
 }
 
-/// Atomically replace `path` with `bytes` (temp file + fsync + rename),
-/// mirroring the sibling modules' local copy of this helper.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Response> {
-    use std::io::Write as _;
-    let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))
-}
-
 /// `GET /api/config/raw` — `{yaml, path}` for the profile's own file.
 pub async fn get_config_raw(State(state): State<DashboardState>, uri: Uri) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
@@ -128,8 +109,16 @@ pub async fn put_config_raw(
     if !parsed.is_object() {
         return bad("YAML must be a mapping");
     }
-    // Full-document replacement: write the editor's exact text.
-    if let Err(e) = atomic_write(&config_path_of(&home), yaml_text.as_bytes()) {
+    // Full-document replacement: write the editor's exact text,
+    // under the shared config flock with the config mode rule.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
+    if let Err(e) =
+        hermes_config::atomic_write_config_file(&config_path_of(&home), yaml_text.as_bytes())
+            .map_err(|e| server_err(e.to_string()))
+    {
         return e;
     }
     Json(json!({ "ok": true })).into_response()

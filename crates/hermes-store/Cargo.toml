@@ -12,7 +12,11 @@ hermes-contracts = { path = "../hermes-contracts" }
 # Acyclic: hermes-goals depends only on hermes-session-rules.
 hermes-goals = { path = "../hermes-goals" }
 rusqlite = { version = "=0.43.0", features = ["bundled", "backup"] }
-fd-lock = "4.0.4"
+# Already-locked workspace pin (hermes-daemon/hermes-browser direct;
+# flock(2) for the owned writer lock in src/holder.rs — replaces
+# fd-lock's borrowed guard). Edge-only addition, no new
+# crate/version. See docs/reports/libc-edge-vetting.md.
+libc = "0.2.191"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"

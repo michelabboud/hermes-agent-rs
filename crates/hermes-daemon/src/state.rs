@@ -35,11 +35,21 @@ pub struct RuntimeState {
     pid: u32,
     home: PathBuf,
     started_at_unix_s: u64,
-    /// Per-process dashboard session token. The dashboard listener
-    /// injects it into the SPA bootstrap (`__HERMES_SESSION_TOKEN__`)
-    /// exactly like Python's `_serve_index`, so the SPA's launch-link
-    /// gate (`adoptLaunchSession`) opens on a direct loopback visit.
-    /// Rotates on every daemon start, like Python's `_SESSION_TOKEN`.
+    /// Dashboard session token, persisted profile-scoped at
+    /// `dashboard-token` under the daemon home (mode 0600) so a
+    /// restart keeps authorizing the same browser/CLI clients; the
+    /// dashboard listener injects it into the SPA bootstrap
+    /// (`__HERMES_SESSION_TOKEN__`) exactly like Python's
+    /// `_serve_index`, sets it as an HttpOnly `SameSite=Strict`
+    /// cookie, and the HTTP layer requires it (cookie or bearer
+    /// header) on every mutating `/api/*` route. When the token
+    /// file cannot be read or written (unwritable home in tests),
+    /// construction falls back to a fresh per-process token —
+    /// still random, never empty or constant. Threat model note:
+    /// any local process can fetch the loopback index page and
+    /// read the embedded token, so the token stops cross-origin
+    /// browser requests (DNS-rebinding/CSRF), not local processes;
+    /// the Host-header check is the rebinding defense.
     dashboard_session_token: String,
     gateway_state: Mutex<String>,
     platforms: Mutex<BTreeMap<String, String>>,
@@ -71,11 +81,12 @@ pub struct RuntimeState {
 impl RuntimeState {
     /// New state for `pid` owning profile `home`, in `starting`.
     pub fn new(pid: u32, home: PathBuf) -> Self {
+        let dashboard_session_token = load_or_create_dashboard_token(&home);
         Self {
             pid,
             home,
             started_at_unix_s: now_unix_s(),
-            dashboard_session_token: generate_dashboard_token(),
+            dashboard_session_token,
             gateway_state: Mutex::new(STATE_STARTING.to_owned()),
             platforms: Mutex::new(BTreeMap::new()),
             scheduler_active: AtomicBool::new(false),
@@ -101,10 +112,18 @@ impl RuntimeState {
         &self.home
     }
 
-    /// Per-process dashboard session token injected into the SPA
-    /// bootstrap page served by the dashboard listener.
+    /// Dashboard session token injected into the SPA bootstrap
+    /// page and enforced by the dashboard HTTP layer on mutating
+    /// `/api/*` routes.
     pub fn dashboard_session_token(&self) -> &str {
         &self.dashboard_session_token
+    }
+
+    /// Constant-time equality for token comparison at the HTTP
+    /// boundary (lengths are not secret; bytes are compared
+    /// without early exit).
+    pub fn dashboard_token_matches(&self, candidate: &str) -> bool {
+        token_eq(&self.dashboard_session_token, candidate)
     }
 
     /// Current gateway lifecycle state.
@@ -306,7 +325,68 @@ impl RuntimeState {
     }
 }
 
-/// Per-process dashboard session token: 32 bytes from `/dev/urandom`,
+/// Token file name under the profile home (next to `gateway.pid`).
+pub const DASHBOARD_TOKEN_FILENAME: &str = "dashboard-token";
+
+/// Load the persisted dashboard token from `<home>/dashboard-token`,
+/// or generate and persist a new one there (mode 0600 on Unix).
+/// Any IO failure (missing/unwritable home, racing writers) falls
+/// back to a generated per-process token so construction never
+/// panics and the token is never empty or constant; callers that
+/// need persistence get it whenever the home is writable (the
+/// production daemon home always is, under the PID lock).
+fn load_or_create_dashboard_token(home: &std::path::Path) -> String {
+    let path = home.join(DASHBOARD_TOKEN_FILENAME);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let existing = existing.trim();
+        if !existing.is_empty() && !existing.chars().any(char::is_whitespace) {
+            return existing.to_owned();
+        }
+    }
+    let token = generate_dashboard_token();
+    persist_dashboard_token(&path, &token);
+    token
+}
+
+/// Best-effort 0600 write of the dashboard token. Failures are
+/// silent by design: the caller keeps the generated in-memory
+/// token, which still authorizes this process correctly.
+fn persist_dashboard_token(path: &std::path::Path, token: &str) {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Tighten a pre-existing looser file too (create-mode only
+        // applies on creation).
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = file.write_all(token.as_bytes());
+    let _ = file.write_all(b"\n");
+}
+
+/// Constant-time string equality (no early exit on byte mismatch).
+pub(crate) fn token_eq(expected: &str, candidate: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), candidate.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Per-process fallback dashboard token: 32 bytes from `/dev/urandom`,
 /// hex-encoded. Degenerate fallback (urandom unreadable): mix
 /// time/pid/counter so the token is never empty or constant. Never
 /// panics; mirrors Python's per-boot `_SESSION_TOKEN` rotation.
@@ -506,5 +586,47 @@ mod tests {
         let json = serde_json::to_string(&s.status_payload()).expect("serializes");
         assert!(json.contains("\"gateway_state\":\"running\""));
         assert!(json.contains("\"pid\":4242"));
+    }
+
+    #[test]
+    fn dashboard_token_persists_profile_scoped_and_reloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = RuntimeState::new(1, dir.path().to_path_buf());
+        let token = first.dashboard_session_token().to_owned();
+        assert!(!token.is_empty());
+        let path = dir.path().join(DASHBOARD_TOKEN_FILENAME);
+        let on_disk = std::fs::read_to_string(&path).expect("token persisted");
+        assert_eq!(on_disk.trim(), token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "token file is owner-only");
+        }
+        // A second state over the same home loads the same token.
+        let second = RuntimeState::new(2, dir.path().to_path_buf());
+        assert_eq!(second.dashboard_session_token(), token);
+        assert!(second.dashboard_token_matches(&token));
+        assert!(!second.dashboard_token_matches("wrong-token"));
+        assert!(!second.dashboard_token_matches(""));
+        assert!(token_eq("abc", "abc"));
+        assert!(!token_eq("abc", "abd"));
+        assert!(!token_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn dashboard_token_falls_back_when_home_unwritable() {
+        // Home under a regular file: token persistence fails, the
+        // generated per-process token still works and never panics.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("blocker file");
+        let home = blocker.join("home");
+        let s = RuntimeState::new(1, home);
+        assert_eq!(s.dashboard_session_token().len(), 64);
+        assert!(s.dashboard_token_matches(s.dashboard_session_token()));
     }
 }

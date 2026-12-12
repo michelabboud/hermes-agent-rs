@@ -443,6 +443,38 @@ impl Dispatcher {
     }
 }
 
+impl Dispatcher {
+    /// Book one already-claimed run as `crashed`, fenced on its
+    /// run id, for drivers that must settle a run whose worker
+    /// thread died (panic) or outlived its shutdown grace. The
+    /// fence is [`record_failure`]'s `StaleRun` disposition: if
+    /// the worker (or a reclaim) already settled the run, this
+    /// is a no-op and the winning owner's booking stands — never
+    /// a double-book. Drivers surface the disposition (and any
+    /// error) in their log; a failed booking here is never
+    /// silently dropped by this layer.
+    pub fn book_crashed(
+        &self,
+        db: &KanbanDb,
+        task_id: &str,
+        run_id: i64,
+        error: &str,
+        now: i64,
+    ) -> KanbanResult<FailureDisposition> {
+        db.record_failure(
+            task_id,
+            &RecordFailure {
+                run_id: Some(run_id),
+                error,
+                outcome: "crashed",
+                failure_limit: self.failure_limit,
+                force_trip: false,
+            },
+            now,
+        )
+    }
+}
+
 /// Per-tick accounting (Python `DispatchResult` subset). Buckets for
 /// a tripped failure count in both their outcome bucket and
 /// `blocked`; `terminal_blocked` counts only exit-78 force-trips.

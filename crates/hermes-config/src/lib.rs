@@ -43,12 +43,17 @@ use serde_json::{Map, Value};
 
 pub mod file_backend;
 pub mod migrations;
+pub mod write_lock;
 
 pub use file_backend::FileConfigStore;
 pub use hermes_yaml::YamlError;
 pub use migrations::{
     MigrateFileOutcome, MigrationEffect, MigrationOptions, MigrationReport,
     default_migration_steps, migrate_config_file, run_migrations,
+};
+pub use write_lock::{
+    ConfigWriteLock, atomic_write_config_file, atomic_write_preserving_mode,
+    atomic_write_with_mode, config_mode_for_write, config_write_lock_path,
 };
 
 /// Current config schema stamp (Python `_config_version: 57`).

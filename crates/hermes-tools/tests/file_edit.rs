@@ -481,11 +481,17 @@ async fn terminal_runs_and_reports_exit_code() {
         json!({"command": "echo out; echo err >&2; exit 3"}),
     )
     .await;
-    assert_eq!(out["content"]["exit_code"], json!(3), "{out}");
-    let output = out["content"]["output"].as_str().unwrap();
+    // Error payloads hoist (Wave 1 envelope): exit_code/output are
+    // envelope siblings and content doubles as the error string.
+    assert_eq!(out["exit_code"], json!(3), "{out}");
+    let output = out["output"].as_str().unwrap();
     assert!(output.contains("out") && output.contains("err"), "{output}");
-    // Python finalize is success-shaped on nonzero exits (error: null).
-    assert_eq!(out["is_error"], json!(false), "{out}");
+    // A nonzero exit is a failed tool call: the envelope marks
+    // is_error (aligned with other tools' failures) while the
+    // output stays attached for the model. Success-evidence
+    // counters downstream must never count it as successful work.
+    assert_eq!(out["is_error"], json!(true), "{out}");
+    assert!(out["error"].as_str().unwrap().contains("code 3"), "{out}");
 }
 
 #[tokio::test]

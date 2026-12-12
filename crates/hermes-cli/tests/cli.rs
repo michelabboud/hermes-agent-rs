@@ -24,6 +24,8 @@ fn run_with_env(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Outpu
         .env("HERMES_HOME", home)
         .env_remove("OPENAI_API_KEY")
         .env_remove("HERMES_LLM_API_KEY")
+        .env_remove("HERMES_LLM_BASE_URL")
+        .env_remove("HERMES_LLM_MODEL")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -41,6 +43,8 @@ fn run_with_stdin(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
         .env("HERMES_HOME", home)
         .env_remove("OPENAI_API_KEY")
         .env_remove("HERMES_LLM_API_KEY")
+        .env_remove("HERMES_LLM_BASE_URL")
+        .env_remove("HERMES_LLM_MODEL")
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -284,7 +288,7 @@ fn model_show_set_refresh_and_empty_name() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("Current model:"), "got: {text}");
-    assert!(text.contains("Known models:"), "got: {text}");
+    assert!(text.contains("Models:"), "got: {text}");
     assert!(!home.path().join("config.yaml").exists());
     // A named model saves the profile default.
     let out = run(home.path(), &["model", "gpt-4o", "--provider", "openai"]);
@@ -303,11 +307,12 @@ fn model_show_set_refresh_and_empty_name() {
         "got: {}",
         stdout(&out)
     );
-    // Refresh-only is a no-op success with the honest line.
+    // Refresh-only re-lists for the effective provider and
+    // succeeds (honest live-list line when no key is configured).
     let out = run(home.path(), &["model", "--refresh"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(
-        stdout(&out).contains("Model list is built in; nothing to refresh."),
+        stdout(&out).contains("Refreshing the model list for the effective provider..."),
         "got: {}",
         stdout(&out)
     );
@@ -461,6 +466,132 @@ fn legacy_positional_and_query_require_key_and_conflict_errors() {
     );
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
     assert!(stderr(&out).contains("Unknown toolset: nosuchset"));
+}
+
+/// Loopback fake OpenAI server: records each raw request on the
+/// channel and answers `reply` as assistant text (SSE when the
+/// client streams, JSON otherwise). Bound to `127.0.0.1:0`; the
+/// thread serves until the test process exits.
+fn spawn_fake_openai_server(reply: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .ok();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            Some(pos) => break Some(pos + 4),
+                            None => continue,
+                        }
+                    }
+                }
+            };
+            let Some(header_end) = header_end else {
+                return;
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let content_length: usize = headers
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        value.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() - header_end < content_length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let raw = String::from_utf8_lossy(&buf).into_owned();
+            let streaming = raw.contains("\"stream\":true");
+            if sender.send(raw).is_err() {
+                return;
+            }
+            let (content_type, body) = if streaming {
+                let delta = format!("{{\"choices\":[{{\"delta\":{{\"content\":\"{reply}\"}}}}]}}");
+                let finish = "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}";
+                (
+                    "text/event-stream",
+                    format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n"),
+                )
+            } else {
+                (
+                    "application/json",
+                    format!(
+                        "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{reply}\"}},\"finish_reason\":\"stop\"}}]}}"
+                    ),
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if stream.write_all(response.as_bytes()).is_err() {
+                return;
+            }
+        }
+    });
+    (format!("http://{addr}/v1"), receiver)
+}
+
+#[test]
+fn legacy_query_uses_profile_dotenv_key_and_endpoint_only() {
+    // Regression: the legacy single-query path read process env
+    // directly, so a key/endpoint recorded only in the profile
+    // `.env` looked missing (or silently fell back to the default
+    // OpenAI endpoint). With NO key/base/model in the shell env,
+    // `-q` must resolve all three through the profile snapshot —
+    // the same construction chat uses — and reach this server
+    // with the profile key.
+    let (base_url, requests) = spawn_fake_openai_server("legacy reply ok");
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".env"),
+        format!(
+            "OPENAI_API_KEY=profile-only-key\nHERMES_LLM_BASE_URL={base_url}\nHERMES_LLM_MODEL=legacy-test-model\n"
+        ),
+    )
+    .unwrap();
+    let out = run(home.path(), &["-q", "hello from legacy"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("legacy reply ok"),
+        "got: {}",
+        stdout(&out)
+    );
+    let raw = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("fake server must receive the legacy turn request");
+    assert!(
+        raw.contains("/chat/completions"),
+        "request must target the profile endpoint path: {raw}"
+    );
+    assert!(
+        raw.contains("Bearer profile-only-key"),
+        "request must carry the profile .env key: {raw}"
+    );
+    assert!(
+        raw.contains("legacy-test-model"),
+        "request must use the profile .env model: {raw}"
+    );
 }
 
 #[test]
@@ -1231,6 +1362,134 @@ fn dashboard_launched_daemon_is_visible_to_gateway_status_and_stop() {
         "dashboard child must exit after gateway stop (stop output: {})",
         stdout(&stop)
     );
+    assert!(
+        stdout(&after).contains("not running"),
+        "got: {}",
+        stdout(&after)
+    );
+}
+
+#[test]
+fn tui_prompt_cross_surface_forms_refuse_before_profile_open() {
+    // Global --oneshot + chat --tui, and global prompt flags +
+    // the direct `tui` subcommand, must refuse (exit 2) before
+    // any profile store opens: nothing is created in the home.
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["--oneshot", "hi", "chat", "--tui"][..],
+        &["--oneshot", "hi", "tui"][..],
+        &["--query", "hi", "chat", "--tui"][..],
+        &["--tui", "chat", "--oneshot", "hi"][..],
+    ] {
+        let out = run(home.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args {args:?} stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("cannot be combined"),
+            "args {args:?} got: {}",
+            stderr(&out)
+        );
+    }
+    assert!(
+        !home.path().join("state.db").exists(),
+        "refusal must precede any profile/store open"
+    );
+}
+
+/// Extract the pid from a `gateway: started (pid N, ...)` line.
+fn started_pid(output: &str) -> Option<u32> {
+    let line = output
+        .lines()
+        .find(|l| l.starts_with("gateway: started (pid "))?;
+    let rest = line.strip_prefix("gateway: started (pid ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+#[test]
+fn concurrent_gateway_starts_one_winner_loser_honest_winner_untouched() {
+    // Two `gateway start` invocations race on one home: exactly
+    // one may report "started"; the loser must report "already
+    // running" honestly (never a second started pid, never a
+    // silent success for its own dead spawn) and must leave the
+    // winner's daemon and pid record untouched.
+    let home = tempfile::tempdir().unwrap();
+    let env: &[(&str, &str)] = &[
+        ("PORT_GATEWAY", "127.0.0.1:0"),
+        ("PORT_DASHBOARD", "127.0.0.1:0"),
+        ("PORT_TUI_WS", "127.0.0.1:0"),
+    ];
+    let spawn_start = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-agent"));
+        command
+            .args(["gateway", "start"])
+            .env("HOME", home.path())
+            .env("HERMES_HOME", home.path())
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("HERMES_LLM_API_KEY")
+            .env_remove("HERMES_LLM_BASE_URL")
+            .env_remove("HERMES_LLM_MODEL")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.spawn().expect("spawn racing gateway start")
+    };
+    // Both processes are live at once; waits happen after both
+    // spawns so the starts genuinely overlap.
+    let first = spawn_start();
+    let second = spawn_start();
+    let out1 = first.wait_with_output().expect("first start output");
+    let out2 = second.wait_with_output().expect("second start output");
+    let text1 = format!("{}{}", stdout(&out1), stderr(&out1));
+    let text2 = format!("{}{}", stdout(&out2), stderr(&out2));
+
+    let status = run(home.path(), &["gateway", "status"]);
+    let record_text = std::fs::read_to_string(home.path().join("gateway.pid")).unwrap_or_default();
+    // Always stop whatever won, whatever the asserts below find.
+    let stop = run(home.path(), &["gateway", "stop"]);
+    let after = run(home.path(), &["gateway", "status"]);
+
+    let started: Vec<Option<u32>> = [started_pid(&text1), started_pid(&text2)]
+        .into_iter()
+        .filter(|pid| pid.is_some())
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "exactly one invocation may report started; got: {text1} | {text2}"
+    );
+    let winner_pid = started[0].expect("winner pid");
+    let loser_text = if started_pid(&text1).is_some() {
+        &text2
+    } else {
+        &text1
+    };
+    assert!(
+        loser_text.contains("already running"),
+        "loser must honestly report already running, got: {loser_text}"
+    );
+    assert!(
+        record_text.contains(&format!("\"pid\":{winner_pid}")),
+        "pid record must name the winner {winner_pid}, got: {record_text}"
+    );
+    assert!(
+        status_is_running(&stdout(&status), "gateway"),
+        "winner must still be running after the race, got: {}",
+        stdout(&status)
+    );
+    assert!(
+        stdout(&status).contains(&format!("pid {winner_pid}")),
+        "status must name the untouched winner {winner_pid}, got: {}",
+        stdout(&status)
+    );
+    assert!(stop.status.success(), "stop stderr: {}", stderr(&stop));
     assert!(
         stdout(&after).contains("not running"),
         "got: {}",

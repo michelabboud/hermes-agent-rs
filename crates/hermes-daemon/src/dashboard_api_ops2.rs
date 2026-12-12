@@ -33,7 +33,9 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
-use crate::pid_lock::{PID_FILENAME, PidRecord, read_pid_record, record_pid_is_live};
+use crate::pid_lock::{
+    PID_FILENAME, PidRecord, SERVICE_ARGV1, read_pid_record, record_pid_is_live,
+};
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -80,20 +82,8 @@ fn env_path_of(home: &Path) -> PathBuf {
 
 /// Atomically replace `path` with `bytes` (temp file + fsync + rename).
 fn atomic_write(path: &Path, bytes: &[u8]) -> ApiResult<()> {
-    use std::io::Write as _;
-    let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))
+    hermes_config::atomic_write_preserving_mode(path, bytes, 0o644)
+        .map_err(|e| server_err(e.to_string()))
 }
 
 /// Raw profile config as JSON (missing file = empty object).
@@ -108,9 +98,16 @@ fn read_config_file(home: &Path) -> ApiResult<Value> {
 }
 
 fn write_config_file(home: &Path, value: &Value) -> ApiResult<()> {
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
+    write_config_file_locked(home, value)
+}
+
+fn write_config_file_locked(home: &Path, value: &Value) -> ApiResult<()> {
     let yaml_text =
         hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
-    atomic_write(&config_path_of(home), yaml_text.as_bytes())
+    hermes_config::atomic_write_config_file(&config_path_of(home), yaml_text.as_bytes())
+        .map_err(|e| server_err(e.to_string()))
 }
 
 /// Profile's own `.env` values (last assignment wins, quotes stripped).
@@ -200,26 +197,10 @@ fn load_subscriptions(home: &Path) -> Map<String, Value> {
 fn save_subscriptions(home: &Path, subs: &Map<String, Value>) -> ApiResult<()> {
     let text = serde_json::to_string_pretty(&Value::Object(subs.clone()))
         .map_err(|e| server_err(format!("serialize subscriptions: {e}")))?;
-    let path = subscriptions_path(home);
-    std::fs::create_dir_all(home)
-        .map_err(|e| server_err(format!("create {}: {e}", home.display())))?;
-    let tmp = path.with_extension("tmp");
-    {
-        use std::io::Write as _;
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))?;
-    Ok(())
+    // Owner-only from birth: the temp itself is created 0600
+    // (O_EXCL), never default-mode-then-chmodded.
+    hermes_config::atomic_write_with_mode(&subscriptions_path(home), text.as_bytes(), 0o600)
+        .map_err(|e| server_err(e.to_string()))
 }
 
 /// Whether the webhook platform is enabled for this profile: own config
@@ -800,14 +781,27 @@ fn stop_guard(record: Option<&PidRecord>, live: bool, cmdline: Option<&str>) -> 
         return StopVerdict::Dead(record.pid);
     }
     match cmdline {
-        Some(cmdline)
-            if cmdline.contains("hermes-agent")
-                && cmdline.split_whitespace().any(|token| token == "gateway") =>
-        {
+        Some(cmdline) if cmdline_is_service_flat(cmdline, &SERVICE_ARGV1) => {
             StopVerdict::Verified(record.pid)
         }
         _ => StopVerdict::AliveUnverified(record.pid),
     }
+}
+
+/// Position-exact service test for a flattened cmdline (tokens[0]
+/// is the `hermes-agent` executable basename, tokens[1] is the
+/// service subcommand). A service word anywhere else in argv
+/// (prompt text, later flag values) never verifies a pid; all
+/// three serving subcommands verify, since they run the same
+/// daemon behind the one pid record.
+fn cmdline_is_service_flat(cmdline: &str, services: &[&str]) -> bool {
+    let mut tokens = cmdline.split_whitespace();
+    let arg0_ok = tokens.next().is_some_and(|arg0| {
+        Path::new(arg0)
+            .file_name()
+            .is_some_and(|name| name == "hermes-agent")
+    });
+    arg0_ok && tokens.next().is_some_and(|token| services.contains(&token))
 }
 
 /// Process effects for gateway control. Production uses
@@ -868,6 +862,12 @@ const STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis
 /// Grace after spawn during which an immediately-dead child (PID-lock
 /// refusal) is surfaced instead of claiming success.
 const SPAWN_CONFIRM_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Budget for a spawned gateway to prove readiness (live post-bind
+/// pid record naming the spawned pid) before start/restart reports
+/// success. Immediate death still fails fast inside the poll.
+const SPAWN_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Poll interval while waiting for spawn readiness.
+const SPAWN_READY_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Wait up to `timeout` for `pid` to stop being live under `control`.
 /// Returns true when the pid exited within the bound.
@@ -914,6 +914,18 @@ async fn terminate_and_wait(
     timeout: std::time::Duration,
     poll: std::time::Duration,
 ) -> TermOutcome {
+    // Re-verify immediately before SIGTERM (the caller's verdict
+    // may be stale by the time this runs): only a currently
+    // verified recorded pid is signalled. A pid that already
+    // exited on its own counts as exited; a live-but-unverified
+    // pid (recycled) refuses the signal.
+    if !matches!(current_stop_verdict(home, control), StopVerdict::Verified(p) if p == pid) {
+        return if control.is_live(pid) {
+            TermOutcome::SignalFailed
+        } else {
+            TermOutcome::Exited { escalated: false }
+        };
+    }
     if !control.terminate(pid) {
         return TermOutcome::SignalFailed;
     }
@@ -1174,36 +1186,87 @@ fn last_log_line(path: &Path) -> Option<String> {
     Some(line.trim().chars().take(300).collect())
 }
 
-/// Spawn `plan` and confirm the child survives the grace window; a
-/// child that exits immediately (e.g. PID-lock refusal) is an honest
-/// 409 carrying the log tail, never a faked success.
-async fn spawn_and_confirm(
+/// Spawn `plan` and wait for real readiness within `budget`:
+/// the own post-bind pid record must name THIS spawned pid, live
+/// under its starttime guard, with an exactly-verified service
+/// cmdline. Process survival alone never reports success. A
+/// child that exits immediately (e.g. PID-lock refusal) is an
+/// honest 409 carrying the log tail; a live verified record
+/// naming a DIFFERENT pid is a concurrent winner (409
+/// `already_running`, winner untouched, our child not claimed);
+/// a budget with no ready record is a 409 `gateway_start_failed`.
+async fn spawn_and_wait_ready(
     name: &str,
     plan: &SpawnPlan,
+    home: &Path,
     control: &dyn PidControl,
     spawner: &dyn GatewaySpawner,
-    grace: std::time::Duration,
+    budget: std::time::Duration,
 ) -> CoreResult<u32> {
     let pid = spawner.spawn(plan).map_err(|detail| ActionError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         value: json!({ "detail": detail.clone(), "error": "api_error", "ok": false, "pid": null, "name": name, "message": detail }),
     })?;
-    if grace > std::time::Duration::ZERO {
-        tokio::time::sleep(grace).await;
+    let pid_path = home.join(PID_FILENAME);
+    let started = std::time::Instant::now();
+    loop {
+        if !control.is_live(pid) {
+            let tail =
+                last_log_line(&plan.log_path).unwrap_or_else(|| "no output captured".to_owned());
+            return Err(ActionError {
+                status: StatusCode::CONFLICT,
+                value: conflict_value(
+                    name,
+                    Some(pid),
+                    "gateway_start_failed",
+                    format!(
+                        "spawned gateway pid {pid} exited immediately (PID-lock refusal?): {tail}"
+                    ),
+                ),
+            });
+        }
+        if let Some(record) = read_pid_record(&pid_path)
+            && record_live(&record, control)
+            && control
+                .cmdline(record.pid)
+                .is_some_and(|cmdline| cmdline_is_service_flat(&cmdline, &SERVICE_ARGV1))
+        {
+            if record.pid == pid {
+                return Ok(pid);
+            }
+            let tail =
+                last_log_line(&plan.log_path).unwrap_or_else(|| "no output captured".to_owned());
+            return Err(ActionError {
+                status: StatusCode::CONFLICT,
+                value: conflict_value(
+                    name,
+                    Some(record.pid),
+                    "already_running",
+                    format!(
+                        "gateway already running (pid {}) for this home; spawned pid {pid} did not publish first and was not claimed: {tail}",
+                        record.pid
+                    ),
+                ),
+            });
+        }
+        if started.elapsed() >= budget {
+            let tail =
+                last_log_line(&plan.log_path).unwrap_or_else(|| "no output captured".to_owned());
+            return Err(ActionError {
+                status: StatusCode::CONFLICT,
+                value: conflict_value(
+                    name,
+                    Some(pid),
+                    "gateway_start_failed",
+                    format!(
+                        "spawned gateway pid {pid} did not become ready within {}ms (no live post-bind pid record naming it): {tail}",
+                        budget.as_millis()
+                    ),
+                ),
+            });
+        }
+        tokio::time::sleep(SPAWN_READY_POLL.min(budget - started.elapsed())).await;
     }
-    if !control.is_live(pid) {
-        let tail = last_log_line(&plan.log_path).unwrap_or_else(|| "no output captured".to_owned());
-        return Err(ActionError {
-            status: StatusCode::CONFLICT,
-            value: conflict_value(
-                name,
-                Some(pid),
-                "gateway_start_failed",
-                format!("spawned gateway pid {pid} exited immediately (PID-lock refusal?): {tail}"),
-            ),
-        });
-    }
-    Ok(pid)
 }
 
 /// Start core: refuse honestly when the own PID record is live, else
@@ -1229,7 +1292,7 @@ async fn do_start_gateway(
         });
     }
     let plan = gateway_spawn_plan(exe, home, gateway_env_pairs(home));
-    let pid = spawn_and_confirm("gateway-start", &plan, control, spawner, grace).await?;
+    let pid = spawn_and_wait_ready("gateway-start", &plan, home, control, spawner, grace).await?;
     Ok(json!({ "ok": true, "pid": pid, "name": "gateway-start", "status": "started" }))
 }
 
@@ -1362,7 +1425,7 @@ async fn do_restart_gateway(
         StopVerdict::NoRecord | StopVerdict::Dead(_) => {}
     }
     let plan = gateway_spawn_plan(exe, home, gateway_env_pairs(home));
-    let pid = spawn_and_confirm("gateway-restart", &plan, control, spawner, grace).await?;
+    let pid = spawn_and_wait_ready("gateway-restart", &plan, home, control, spawner, grace).await?;
     Ok(json!({
         "ok": true, "pid": pid, "name": "gateway-restart",
         "previous_pid": previous_pid, "restarted": previous_pid.is_some(),
@@ -1453,7 +1516,7 @@ pub async fn start_gateway(State(state): State<DashboardState>, uri: axum::http:
             &exe,
             &LivePidControl,
             &LiveGatewaySpawner,
-            SPAWN_CONFIRM_GRACE,
+            SPAWN_READY_TIMEOUT,
         )
         .await,
     )
@@ -1495,7 +1558,7 @@ pub async fn restart_gateway(
             &LiveGatewaySpawner,
             STOP_EXIT_TIMEOUT,
             STOP_POLL_INTERVAL,
-            SPAWN_CONFIRM_GRACE,
+            SPAWN_READY_TIMEOUT,
         )
         .await,
     )
@@ -2123,11 +2186,29 @@ fn read_restart_handoff(home: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// True when a NEW daemon (a pid other than the restart target)
+/// holds a live, exactly-verified gateway pid record — the only
+/// evidence that a `dashboard-restart` actually brought a
+/// serving daemon back. Target exit alone never finalizes
+/// success.
+fn new_daemon_ready(home: &Path, control: &dyn PidControl, target_pid: u32) -> bool {
+    let Some(record) = read_pid_record(&home.join(PID_FILENAME)) else {
+        return false;
+    };
+    record.pid != target_pid
+        && record_live(&record, control)
+        && control
+            .cmdline(record.pid)
+            .is_some_and(|cmdline| cmdline_is_service_flat(&cmdline, &SERVICE_ARGV1))
+}
+
 /// Status value for one named action: Python shape
 /// `{name, running, exit_code, pid, lines}` plus `{action_id, status}`
 /// so pollers can follow `{action_id, status}` to a terminal state.
-/// `dashboard-restart` finalizes to `succeeded` once its target pid is
-/// gone (in-process registry first, durable handoff after a re-exec).
+/// `dashboard-restart` finalizes once its target pid is gone
+/// (in-process registry first, durable handoff after a re-exec):
+/// `succeeded` only when a new daemon holds a live verified pid
+/// record, otherwise `failed`.
 fn action_status_value(
     home: &Path,
     name: &str,
@@ -2165,6 +2246,17 @@ fn action_status_value(
                         exit_code = Some(1);
                     }
                 }
+            } else if name == "dashboard-restart" {
+                // Target exit is necessary but not sufficient:
+                // success requires the replacement daemon's live
+                // verified pid record.
+                if new_daemon_ready(home, control, target) {
+                    status = "succeeded".to_owned();
+                    exit_code = Some(0);
+                } else {
+                    status = "failed".to_owned();
+                    exit_code = Some(1);
+                }
             } else {
                 status = "succeeded".to_owned();
                 exit_code = Some(0);
@@ -2201,14 +2293,28 @@ fn action_status_value(
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         let helper = handoff.get("helper_pid").and_then(Value::as_u64);
+        let ready = !target_alive
+            && new_daemon_ready(home, control, target.map(|pid| pid as u32).unwrap_or(0));
         return json!({
             "name": name,
             "running": target_alive,
-            "exit_code": if target_alive { Value::Null } else { json!(0) },
+            "exit_code": if target_alive {
+                Value::Null
+            } else if ready {
+                json!(0)
+            } else {
+                json!(1)
+            },
             "pid": helper,
             "lines": lines,
             "action_id": action_id,
-            "status": if target_alive { "running" } else { "succeeded" },
+            "status": if target_alive {
+                "running"
+            } else if ready {
+                "succeeded"
+            } else {
+                "failed"
+            },
         });
     }
     let mut value = json!({
@@ -2371,7 +2477,7 @@ async fn dispatch_action_with(
             home,
             name,
             &action_id,
-            do_start_gateway(home, exe, control, spawner, SPAWN_CONFIRM_GRACE).await,
+            do_start_gateway(home, exe, control, spawner, SPAWN_READY_TIMEOUT).await,
         ),
         "gateway-stop" => finish_dispatch(
             home,
@@ -2390,7 +2496,7 @@ async fn dispatch_action_with(
                 spawner,
                 STOP_EXIT_TIMEOUT,
                 STOP_POLL_INTERVAL,
-                SPAWN_CONFIRM_GRACE,
+                SPAWN_READY_TIMEOUT,
             )
             .await,
         ),
@@ -2407,6 +2513,34 @@ async fn dispatch_action_with(
                     }),
                 ),
                 Ok(helper_pid) => {
+                    // The helper must survive its spawn grace
+                    // before this process signals itself away:
+                    // terminating the only daemon with a dead
+                    // helper would strand the service with no
+                    // replacement. (Final success still requires
+                    // the new daemon's live pid record — see
+                    // `action_status_value` finalization.)
+                    tokio::time::sleep(SPAWN_CONFIRM_GRACE).await;
+                    if !control.is_live(helper_pid) {
+                        let tail = last_log_line(&plan.log_path)
+                            .unwrap_or_else(|| "no output captured".to_owned());
+                        return finish_dispatch(
+                            home,
+                            name,
+                            &action_id,
+                            Err(ActionError {
+                                status: StatusCode::CONFLICT,
+                                value: conflict_value(
+                                    name,
+                                    Some(helper_pid),
+                                    "dashboard_restart_failed",
+                                    format!(
+                                        "spawned dashboard-restart helper pid {helper_pid} exited immediately; this process was NOT terminated: {tail}"
+                                    ),
+                                ),
+                            }),
+                        );
+                    }
                     if let Err(detail) =
                         write_restart_handoff(home, &action_id, self_pid, helper_pid, version)
                     {
@@ -4027,6 +4161,29 @@ mod tests {
     impl GatewaySpawner for FakeSpawner {
         fn spawn(&self, plan: &SpawnPlan) -> Result<u32, String> {
             self.plans.lock().expect("plans lock").push(plan.clone());
+            // Faithful daemon simulation for gateway plans: the
+            // real child publishes its post-bind pid record naming
+            // the spawned pid, which readiness polling requires.
+            // Helper/update plans publish nothing.
+            if plan
+                .log_path
+                .file_name()
+                .is_some_and(|n| n == "gateway.out")
+                && let Some(home) = plan.log_path.parent().and_then(|logs| logs.parent())
+            {
+                let record = PidRecord {
+                    pid: self.next_pid,
+                    kind: "hermes-agent".to_owned(),
+                    start_time: None,
+                    hermes_home: home.to_string_lossy().into_owned(),
+                    argv: vec!["/fake/hermes-agent".to_owned(), "gateway".to_owned()],
+                };
+                std::fs::write(
+                    home.join(PID_FILENAME),
+                    serde_json::to_string(&record).expect("serialize record"),
+                )
+                .expect("write fake pid record");
+            }
             Ok(self.next_pid)
         }
     }
@@ -4300,6 +4457,9 @@ mod tests {
         assert!(spawner2.plans().is_empty());
 
         // Survives the stop wait: no replacement spawned.
+        // (Scenario 1's fake spawn republished the record as
+        // 888; restore the 31337 record this scenario targets.)
+        write_pid_record(dir.path(), 31337);
         let spawner3 = FakeSpawner::new(888);
         let stubborn = FakeControl::new(Some("hermes-agent gateway"), &[31337, 888], false);
         let err = do_restart_gateway(
@@ -4395,7 +4555,9 @@ mod tests {
     #[tokio::test]
     async fn dispatch_dashboard_restart_fake_handoff_then_terminal() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let fake = FakeControl::new(None, &[424242], false);
+        // Helper pid 999 lives (spawn-grace check); 31337 is the
+        // replacement daemon the finalize step looks for.
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[424242, 999, 31337], false);
         let spawner = FakeSpawner::new(999);
         let (status, body) = body_json(
             dispatch_action_with(
@@ -4437,16 +4599,111 @@ mod tests {
             Some(action_id.as_str())
         );
 
-        // Poll while target lives: running. After exit: succeeded/0.
+        // Poll while target lives: running. After exit, success
+        // requires the replacement daemon's live verified record.
         let polled = action_status_value(dir.path(), "dashboard-restart", 50, &fake);
         assert_eq!(polled["running"], true);
         assert_eq!(polled["status"], "running");
         fake.set_live(424242, false);
+        write_pid_record(dir.path(), 31337);
         let polled = action_status_value(dir.path(), "dashboard-restart", 50, &fake);
         assert_eq!(polled["running"], false);
         assert_eq!(polled["exit_code"], 0);
         assert_eq!(polled["status"], "succeeded");
         assert_eq!(polled["action_id"], action_id.as_str());
+    }
+
+    #[tokio::test]
+    async fn dashboard_restart_finalizes_failed_without_new_daemon_record() {
+        // Target exit alone must never read as restart success:
+        // with no replacement daemon record, finalize is failed/1.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[424242, 999], false);
+        let spawner = FakeSpawner::new(999);
+        let (status, body) = body_json(
+            dispatch_action_with(
+                "dashboard-restart",
+                dir.path(),
+                &fake_exe(),
+                "0.0.0-test",
+                424242,
+                &fake,
+                &spawner,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "running");
+        fake.set_live(424242, false);
+        let polled = action_status_value(dir.path(), "dashboard-restart", 50, &fake);
+        assert_eq!(polled["running"], false);
+        assert_eq!(polled["status"], "failed");
+        assert_eq!(polled["exit_code"], 1);
+    }
+
+    #[tokio::test]
+    async fn spawn_ready_winner_and_timeout_are_honest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Winner: a live verified record naming another pid
+        // appears while our spawned child (888) is still coming
+        // up. Plan log is not gateway.out so the fake spawner
+        // publishes nothing, leaving the winner's record in place.
+        write_pid_record(dir.path(), 31337);
+        let plan = SpawnPlan {
+            program: "setsid".to_owned(),
+            args: vec!["gateway".to_owned()],
+            env: Vec::new(),
+            log_path: dir.path().join("logs").join("spawn.log"),
+        };
+        let fake = FakeControl::new(Some("hermes-agent gateway"), &[888, 31337], false);
+        let spawner = FakeSpawner::new(888);
+        let err = spawn_and_wait_ready(
+            "gateway-start",
+            &plan,
+            dir.path(),
+            &fake,
+            &spawner,
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .expect_err("concurrent winner must refuse our claim");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.value["error"], "already_running");
+        assert_eq!(err.value["pid"], 31337);
+        assert!(fake.terminated().is_empty(), "winner never signalled");
+
+        // Timeout: spawned pid lives but never publishes a record
+        // naming it.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let plan2 = SpawnPlan {
+            program: "setsid".to_owned(),
+            args: vec!["gateway".to_owned()],
+            env: Vec::new(),
+            log_path: dir2.path().join("logs").join("spawn.log"),
+        };
+        let fake2 = FakeControl::new(Some("hermes-agent gateway"), &[888], false);
+        let spawner2 = FakeSpawner::new(888);
+        let err2 = spawn_and_wait_ready(
+            "gateway-start",
+            &plan2,
+            dir2.path(),
+            &fake2,
+            &spawner2,
+            std::time::Duration::from_millis(30),
+        )
+        .await
+        .expect_err("unready spawn must fail honestly");
+        assert_eq!(err2.status, StatusCode::CONFLICT);
+        assert_eq!(err2.value["error"], "gateway_start_failed");
+        assert!(
+            err2.value["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("did not become ready"),
+            "detail names readiness: {}",
+            err2.value["detail"]
+        );
     }
 
     #[tokio::test]

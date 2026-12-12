@@ -16,7 +16,7 @@
 use hermes_session_rules::automation::GoalGate;
 
 use crate::error::{GoalsError, Result};
-use crate::goal_state::{GoalState, GoalStatus};
+use crate::goal_state::{GoalGeneration, GoalState, GoalStatus};
 use crate::judge::{self, JudgeOutcome};
 use crate::probes::SessionProbe;
 use crate::store::{StateMetaStore, goal_key};
@@ -167,12 +167,56 @@ impl<S: StateMetaStore> GoalStore<S> {
         Ok(state)
     }
 
+    /// Generation fence: when `expected` is carried, the write
+    /// lands only while the stored goal is still the incarnation
+    /// the caller captured it from. A replaced goal (cleared +
+    /// re-created mid-turn) fails typed [`GoalsError::Conflict`]
+    /// before any mutation is applied.
+    fn require_generation(
+        state: &GoalState,
+        expected: Option<&GoalGeneration>,
+        session_id: &str,
+    ) -> Result<()> {
+        if let Some(expected) = expected
+            && state.generation() != *expected
+        {
+            return Err(GoalsError::conflict(goal_key(session_id)?));
+        }
+        Ok(())
+    }
+
     // --- transitions --------------------------------------------------
 
     /// Active|Paused → Paused with reason; clears the wait barrier.
     pub fn pause_goal(&self, session_id: &str, reason: &str, _now: f64) -> Result<GoalState> {
+        self.pause_goal_inner(session_id, reason, _now, None)
+    }
+
+    /// Generation-fenced [`Self::pause_goal`]: refuses with
+    /// [`GoalsError::Conflict`] when the stored goal is no longer
+    /// the incarnation the caller captured.
+    pub fn pause_goal_fenced(
+        &self,
+        session_id: &str,
+        reason: &str,
+        now: f64,
+        expected: &GoalGeneration,
+    ) -> Result<GoalState> {
+        self.pause_goal_inner(session_id, reason, now, Some(expected))
+    }
+
+    fn pause_goal_inner(
+        &self,
+        session_id: &str,
+        reason: &str,
+        _now: f64,
+        expected: Option<&GoalGeneration>,
+    ) -> Result<GoalState> {
         let reason = reason.to_owned();
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         self.update_goal(session_id, move |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             s.transition_to(GoalStatus::Paused)?;
             s.paused_reason = Some(reason.clone());
             s.clear_wait();
@@ -204,8 +248,30 @@ impl<S: StateMetaStore> GoalStore<S> {
 
     /// Active|Paused → Done, recording verdict/reason.
     pub fn mark_done(&self, session_id: &str, reason: &str) -> Result<GoalState> {
+        self.mark_done_inner(session_id, reason, None)
+    }
+
+    /// Generation-fenced [`Self::mark_done`].
+    pub fn mark_done_fenced(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected: &GoalGeneration,
+    ) -> Result<GoalState> {
+        self.mark_done_inner(session_id, reason, Some(expected))
+    }
+
+    fn mark_done_inner(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected: Option<&GoalGeneration>,
+    ) -> Result<GoalState> {
         let reason = reason.to_owned();
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         self.update_goal(session_id, move |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             s.transition_to(GoalStatus::Done)?;
             s.last_verdict = Some("done".into());
             s.last_reason = Some(reason.clone());
@@ -215,8 +281,30 @@ impl<S: StateMetaStore> GoalStore<S> {
 
     /// Active|Paused → Failed (terminal), recording the reason.
     pub fn mark_failed(&self, session_id: &str, reason: &str) -> Result<GoalState> {
+        self.mark_failed_inner(session_id, reason, None)
+    }
+
+    /// Generation-fenced [`Self::mark_failed`].
+    pub fn mark_failed_fenced(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected: &GoalGeneration,
+    ) -> Result<GoalState> {
+        self.mark_failed_inner(session_id, reason, Some(expected))
+    }
+
+    fn mark_failed_inner(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected: Option<&GoalGeneration>,
+    ) -> Result<GoalState> {
         let reason = reason.to_owned();
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         self.update_goal(session_id, move |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             s.transition_to(GoalStatus::Failed)?;
             s.last_verdict = Some("failed".into());
             s.last_reason = Some(reason.clone());
@@ -238,7 +326,30 @@ impl<S: StateMetaStore> GoalStore<S> {
     /// checked `turns_used + 1`, stamp `last_turn_at`. Only valid on
     /// an active goal.
     pub fn bump_turn(&self, session_id: &str, now: f64) -> Result<GoalState> {
+        self.bump_turn_inner(session_id, now, None)
+    }
+
+    /// Generation-fenced [`Self::bump_turn`]: the count lands only
+    /// on the incarnation the caller captured before its turn ran.
+    pub fn bump_turn_fenced(
+        &self,
+        session_id: &str,
+        now: f64,
+        expected: &GoalGeneration,
+    ) -> Result<GoalState> {
+        self.bump_turn_inner(session_id, now, Some(expected))
+    }
+
+    fn bump_turn_inner(
+        &self,
+        session_id: &str,
+        now: f64,
+        expected: Option<&GoalGeneration>,
+    ) -> Result<GoalState> {
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         self.update_goal(session_id, move |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             if !s.is_active() {
                 return Err(GoalsError::InvalidTransition {
                     from: s.status.to_string(),
@@ -275,8 +386,40 @@ impl<S: StateMetaStore> GoalStore<S> {
         _now: f64,
         max_attempts: u32,
     ) -> Result<JudgeRecord> {
+        self.record_judge_outcome_inner(session_id, outcome, max_attempts, None)
+    }
+
+    /// Generation-fenced [`Self::record_judge_outcome`]: counters
+    /// (and any cap pause) land only on the captured incarnation;
+    /// a replaced goal refuses with [`GoalsError::Conflict`]
+    /// instead of absorbing the stale verdict.
+    pub fn record_judge_outcome_fenced(
+        &self,
+        session_id: &str,
+        outcome: JudgeOutcome,
+        _now: f64,
+        expected: &GoalGeneration,
+    ) -> Result<JudgeRecord> {
+        self.record_judge_outcome_inner(
+            session_id,
+            outcome,
+            DEFAULT_COUNTER_RETRIES,
+            Some(expected),
+        )
+    }
+
+    fn record_judge_outcome_inner(
+        &self,
+        session_id: &str,
+        outcome: JudgeOutcome,
+        max_attempts: u32,
+        expected: Option<&GoalGeneration>,
+    ) -> Result<JudgeRecord> {
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         let mut paused_by_cap: Option<judge::CapHit> = None;
         let state = self.update_goal_with_retry(session_id, max_attempts, |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             judge::apply_judge_outcome(s, outcome)?;
             paused_by_cap = judge::cap_hit(s);
             if let Some(cap) = paused_by_cap
@@ -401,11 +544,33 @@ impl<S: StateMetaStore> GoalStore<S> {
     /// upstream `_save()` discipline. Bounded CAS retries like
     /// the judge counters; invalid gate rows are refused typed.
     pub fn record_gate_results(&self, session_id: &str, gates: &[GoalGate]) -> Result<GoalState> {
+        self.record_gate_results_inner(session_id, gates, None)
+    }
+
+    /// Generation-fenced [`Self::record_gate_results`].
+    pub fn record_gate_results_fenced(
+        &self,
+        session_id: &str,
+        gates: &[GoalGate],
+        expected: &GoalGeneration,
+    ) -> Result<GoalState> {
+        self.record_gate_results_inner(session_id, gates, Some(expected))
+    }
+
+    fn record_gate_results_inner(
+        &self,
+        session_id: &str,
+        gates: &[GoalGate],
+        expected: Option<&GoalGeneration>,
+    ) -> Result<GoalState> {
         for gate in gates {
             gate.validate().map_err(GoalsError::from)?;
         }
         let gates = gates.to_vec();
+        let expected = expected.cloned();
+        let session = session_id.to_owned();
         self.update_goal_with_retry(session_id, DEFAULT_COUNTER_RETRIES, move |s| {
+            Self::require_generation(s, expected.as_ref(), &session)?;
             s.gates.clone_from(&gates);
             Ok(())
         })

@@ -48,13 +48,15 @@ pub mod runner;
 pub mod store;
 
 pub use error::{GoalsError, Result};
-pub use evaluate::{EvaluateEffect, GoalJudgeCall, evaluate_after_turn};
+pub use evaluate::{
+    EvaluateEffect, GoalJudgeCall, evaluate_after_turn, evaluate_after_turn_fenced,
+};
 pub use gates::{
     CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE, FREEZE_MAX_FILES, FREEZE_SKIP_DIRS,
     GATE_OUTPUT_TAIL_CHARS, GateDecision, GateOutcome, GateRunner, build_gate,
     changed_frozen_paths, check_gates, freeze_digest, render_gates,
 };
-pub use goal_state::{GoalState, GoalStatus, parse_contract};
+pub use goal_state::{GoalGeneration, GoalState, GoalStatus, parse_contract};
 pub use goal_store::{GoalStore, JudgeRecord};
 pub use judge::{
     CapHit, JUDGE_CONTRACT_MAX_CHARS, JUDGE_GOAL_MAX_CHARS, JUDGE_RESPONSE_MAX_CHARS,

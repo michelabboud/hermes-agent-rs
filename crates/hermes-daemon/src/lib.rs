@@ -68,7 +68,8 @@ pub use error::{DaemonError, DaemonResult};
 pub use goals_watcher::{
     GOALS_WATCHER_INTERVAL_SECS, GOALS_WATCHER_MAX_DRIVEN_TICKS_PER_CYCLE, GoalsTurnPort,
     GoalsWatcher, ProductionGateRunner, ProductionGoalJudge, ProductionGoalsTurnPort,
-    WatcherCycleReport, production_gate_factory, production_store_factory,
+    WatcherCycleReport, production_gate_factory, production_gate_factory_with_env_snapshot,
+    production_store_factory,
 };
 pub use http::{
     DASHBOARD_CSS, DASHBOARD_FAVICON_SVG, DASHBOARD_HTML, DASHBOARD_INDEX_HTML, DASHBOARD_JS,
@@ -80,7 +81,7 @@ pub use kanban_driver::{
     build_kanban_worker_prompt, dispatch_lock_path,
 };
 pub use pid_lock::{PidLock, PidRecord};
-pub use serve::{exit_code_for, run_gateway, serve_daemon};
+pub use serve::{exit_code_for, run_gateway, run_gateway_with, serve_daemon, serve_daemon_with};
 pub use state::RuntimeState;
 pub use supervisor::{
     DrainReport, InboundHandler, ShutdownReceiver, ShutdownSender, Supervisor, SupervisorConfig,

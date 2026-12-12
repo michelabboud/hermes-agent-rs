@@ -146,6 +146,135 @@ pub fn record_pid_is_live(record: &PidRecord) -> bool {
     true
 }
 
+/// True when `arg0` names the `hermes-agent` executable (path
+/// basename match; the serving argv0 may be a relative or absolute
+/// invocation path).
+fn argv0_is_hermes(arg0: &str) -> bool {
+    Path::new(arg0)
+        .file_name()
+        .is_some_and(|name| name == "hermes-agent")
+}
+
+/// Exact service-argv predicate: `argv[0]` is the `hermes-agent`
+/// executable and `argv[1]` is one of `services`. Position-exact on
+/// purpose — a `gateway` word anywhere else in argv (a chat prompt,
+/// a path component, a flag value) never proves daemon identity.
+pub fn argv_is_service(argv: &[String], services: &[&str]) -> bool {
+    argv.len() >= 2 && argv0_is_hermes(&argv[0]) && services.contains(&argv[1].as_str())
+}
+
+/// Live `/proc/<pid>/cmdline` split on NUL into argv (the trailing
+/// empty field after the final NUL is dropped). `None` when the
+/// process is gone or cmdline is unreadable/empty.
+pub fn read_proc_argv(pid: u32) -> Option<Vec<String>> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut args: Vec<String> = bytes
+        .split(|b| *b == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    while args.last().is_some_and(String::is_empty) {
+        args.pop();
+    }
+    if args.is_empty() { None } else { Some(args) }
+}
+
+/// Canonical `/proc/<pid>/exe` target (the kernel's authoritative
+/// executable path; a replaced binary reports a ` (deleted)` suffix,
+/// stripped before canonicalising). `None` when unreadable.
+pub fn proc_exe(pid: u32) -> Option<PathBuf> {
+    let target = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let text = target.to_string_lossy();
+    let path = Path::new(text.strip_suffix(" (deleted)").unwrap_or(&text));
+    Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Identity tuple for one process: `(pid, canonical exe, argv[1],
+/// /proc starttime)`, captured at observation time and re-verified
+/// immediately before any signal is sent to that pid. PID reuse
+/// after capture changes at least the starttime (and usually the
+/// exe/argv), so a stale tuple never authorises a signal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcIdentity {
+    pub pid: u32,
+    pub exe: PathBuf,
+    pub argv1: String,
+    pub argv: Vec<String>,
+    pub start_time: Option<u64>,
+}
+
+impl ProcIdentity {
+    /// Capture the identity tuple for `pid` right now; `None` when
+    /// any component is unreadable (process gone, no argv[1]).
+    pub fn capture(pid: u32) -> Option<Self> {
+        let argv = read_proc_argv(pid)?;
+        let argv1 = argv.get(1)?.clone();
+        let exe = proc_exe(pid)?;
+        Some(Self {
+            pid,
+            exe,
+            argv1,
+            argv,
+            start_time: process_start_time(pid),
+        })
+    }
+
+    /// True when the live process at `pid` still carries exactly
+    /// this tuple (canonical exe, full argv, starttime).
+    pub fn still_matches(&self) -> bool {
+        let Some(current) = Self::capture(self.pid) else {
+            return false;
+        };
+        current.exe == self.exe
+            && current.argv == self.argv
+            && current.start_time == self.start_time
+    }
+
+    /// True when this identity is a serving daemon argv
+    /// (`argv[1]` in `services` with a `hermes-agent` argv0).
+    pub fn is_service(&self, services: &[&str]) -> bool {
+        argv_is_service(&self.argv, services)
+    }
+}
+
+/// Serving subcommands whose argv proves the shared daemon
+/// (`gateway`, `dashboard`, and `serve` all run it).
+pub const SERVICE_ARGV1: [&str; 3] = ["gateway", "dashboard", "serve"];
+
+/// True when `existing` is a live winner's record that a new
+/// publisher must not overwrite: a different pid than the
+/// publisher's, live under the starttime guard, and the live
+/// process's argv exactly proves a serving daemon. A live pid
+/// whose argv does not prove service (PID-reuse stranger, legacy
+/// bare record) does NOT block: the publisher holds the flock,
+/// so no real daemon can be displaced by overwriting it.
+fn live_record_wins(existing: &PidRecord, own_pid: u32) -> bool {
+    let argv = read_proc_argv(existing.pid);
+    live_record_wins_with(
+        existing,
+        own_pid,
+        record_pid_is_live(existing),
+        argv.as_deref(),
+    )
+}
+
+/// Pure core of [`live_record_wins`] (live argv supplied by the
+/// caller so tests script the evidence instead of needing a
+/// `hermes-agent gateway` process).
+fn live_record_wins_with(
+    existing: &PidRecord,
+    own_pid: u32,
+    live: bool,
+    live_argv: Option<&[String]>,
+) -> bool {
+    if existing.pid == own_pid || !live {
+        return false;
+    }
+    match live_argv {
+        Some(argv) => argv_is_service(argv, &SERVICE_ARGV1),
+        None => existing.start_time.is_some(),
+    }
+}
+
 /// Reads and parses `gateway.pid` at `pid_path`. Returns `None` for
 /// a missing, unreadable, or malformed file (legacy bare-integer
 /// content is also accepted, mirroring Python's `bare_pid_ok`).
@@ -271,12 +400,65 @@ impl PidLock {
         })
     }
 
-    /// Publish this process's PID record to `gateway.pid`
-    /// (atomic temp-file rename). The daemon start path calls
-    /// this only after both listeners have bound, so the record
-    /// is always a post-bind readiness signal.
+    /// Publish this process's PID record to `gateway.pid`.
+    /// First-wins: when the file already names a different LIVE
+    /// process whose argv exactly proves a serving daemon, publish
+    /// refuses with [`DaemonError::AlreadyRunning`] instead of
+    /// overwriting the winner's record (concurrent starts: the
+    /// loser's daemon loses the flock first, and even a raced
+    /// publish can never steal the record). The common path
+    /// creates the file with `O_EXCL`; a stale (dead/unverified)
+    /// record is replaced via the atomic temp-file rename. The
+    /// daemon start path calls this only after both listeners
+    /// have bound, so the record is always a post-bind readiness
+    /// signal.
     pub fn publish_record(&self) -> DaemonResult<()> {
-        write_pid_record_atomic(&self.pid_path, &self.record)
+        if let Some(existing) = read_pid_record(&self.pid_path)
+            && live_record_wins(&existing, self.record.pid)
+        {
+            return Err(DaemonError::AlreadyRunning {
+                home: self.home.clone(),
+                pid: Some(existing.pid),
+                lock_path: self.lock_path.clone(),
+                stale_suspected: false,
+            });
+        }
+        let json = serde_json::to_string(&self.record).expect("PidRecord always serializes");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.pid_path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(json.as_bytes())
+                    .map_err(|source| DaemonError::Io {
+                        path: self.pid_path.clone(),
+                        source,
+                    })
+            }
+            Err(source) if source.kind() == ErrorKind::AlreadyExists => {
+                // Lost the create race: re-read once. A live
+                // verified winner keeps the record; anything else
+                // (the winner died in between, a stale record) is
+                // replaced atomically.
+                match read_pid_record(&self.pid_path) {
+                    Some(existing) if live_record_wins(&existing, self.record.pid) => {
+                        Err(DaemonError::AlreadyRunning {
+                            home: self.home.clone(),
+                            pid: Some(existing.pid),
+                            lock_path: self.lock_path.clone(),
+                            stale_suspected: false,
+                        })
+                    }
+                    _ => write_pid_record_atomic(&self.pid_path, &self.record),
+                }
+            }
+            Err(source) => Err(DaemonError::Io {
+                path: self.pid_path.clone(),
+                source,
+            }),
+        }
     }
 
     /// Profile home this lock belongs to.
@@ -528,6 +710,133 @@ mod tests {
         // comm may contain parens/spaces; state follows the last ')'.
         assert!(proc_state_is_dead("123 (weird (name)) Z 1 2 3"));
         assert!(!proc_state_is_dead("no parens here"));
+    }
+
+    fn argv_of(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn service_argv_predicate_is_position_exact() {
+        let svc = &SERVICE_ARGV1;
+        assert!(argv_is_service(
+            &argv_of(&["/x/hermes-agent", "gateway"]),
+            svc
+        ));
+        assert!(argv_is_service(
+            &argv_of(&["hermes-agent", "dashboard"]),
+            svc
+        ));
+        assert!(argv_is_service(
+            &argv_of(&["/x/hermes-agent", "serve", "--x"]),
+            svc
+        ));
+        // The word elsewhere in argv proves nothing (prompt text,
+        // later args): argv[1] must be the service itself.
+        assert!(!argv_is_service(
+            &argv_of(&["/x/hermes-agent", "chat", "gateway"]),
+            svc
+        ));
+        assert!(!argv_is_service(
+            &argv_of(&["/x/hermes-agent", "gateway-notes"]),
+            svc
+        ));
+        assert!(!argv_is_service(
+            &argv_of(&["/x/not-hermes", "gateway"]),
+            svc
+        ));
+        assert!(!argv_is_service(&argv_of(&["/x/hermes-agent"]), svc));
+        assert!(!argv_is_service(
+            &argv_of(&["/x/hermes-agent", "tui-gateway"]),
+            svc
+        ));
+        assert!(argv_is_service(
+            &argv_of(&["/x/hermes-agent", "tui-gateway"]),
+            &["tui-gateway"]
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_identity_captures_tuple_and_detects_exit() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let identity = ProcIdentity::capture(pid).expect("live sleeper identity");
+        assert_eq!(identity.pid, pid);
+        assert_eq!(identity.argv1, "30");
+        assert!(identity.start_time.is_some());
+        assert!(identity.still_matches(), "tuple matches while alive");
+        child.kill().expect("kill sleeper");
+        let _ = child.wait();
+        assert!(
+            !identity.still_matches(),
+            "dead pid must not match the captured tuple"
+        );
+    }
+
+    #[test]
+    fn live_record_winner_decision_is_exact() {
+        let winner = PidRecord {
+            pid: 424242,
+            kind: GATEWAY_KIND.to_owned(),
+            start_time: Some(123),
+            hermes_home: "/h".to_owned(),
+            argv: argv_of(&["/x/hermes-agent", "gateway"]),
+        };
+        let svc = argv_of(&["/x/hermes-agent", "gateway"]);
+        // Different live pid + exact service argv: winner blocks.
+        assert!(live_record_wins_with(&winner, 1111, true, Some(&svc)));
+        // Prompt-shaped argv (service word at argv[2]) never blocks.
+        let chatty = argv_of(&["/x/hermes-agent", "chat", "gateway"]);
+        assert!(!live_record_wins_with(&winner, 1111, true, Some(&chatty)));
+        // Dead record never blocks; own pid never blocks.
+        assert!(!live_record_wins_with(&winner, 1111, false, Some(&svc)));
+        assert!(!live_record_wins_with(&winner, 424242, true, Some(&svc)));
+        // Unreadable argv: only a starttime-fingerprinted record
+        // counts as a winner (legacy bare records do not).
+        assert!(live_record_wins_with(&winner, 1111, true, None));
+        let legacy = PidRecord {
+            pid: 424242,
+            kind: GATEWAY_KIND.to_owned(),
+            start_time: None,
+            hermes_home: String::new(),
+            argv: Vec::new(),
+        };
+        assert!(!live_record_wins_with(&legacy, 1111, true, None));
+    }
+
+    #[test]
+    fn publish_overwrites_dead_or_own_record_via_ocxl_path() {
+        // O_EXCL happy path + stale replacement: a dead pid's
+        // record is replaced, and a second publish by the same
+        // owner (it cannot win the flock twice in-process, so
+        // republish on the same lock) still succeeds.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let dead_pid = child.id();
+        let _ = child.wait();
+        write_pid_record_atomic(
+            &dir.path().join(PID_FILENAME),
+            &PidRecord {
+                pid: dead_pid,
+                kind: GATEWAY_KIND.to_owned(),
+                start_time: None,
+                hermes_home: dir.path().to_string_lossy().into_owned(),
+                argv: argv_of(&["/x/hermes-agent", "gateway"]),
+            },
+        )
+        .expect("seed dead record");
+        let lock = PidLock::acquire(dir.path()).expect("stale record replaced");
+        assert_eq!(
+            read_pid_record(lock.pid_path()).expect("record").pid,
+            std::process::id()
+        );
+        lock.publish_record().expect("own republish allowed");
     }
 
     #[test]

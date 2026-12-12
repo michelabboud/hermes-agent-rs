@@ -244,7 +244,7 @@ fn lease_registry() -> &'static Mutex<HashMap<PathBuf, usize>> {
 /// own long write transaction against the holder can take one too.
 ///
 /// The lease is an in-process coordination guard layered over the
-/// holder's own primitives (the `<db>.writer.lock` fd-lock exclusion
+/// holder's own primitives (the `<db>.writer.lock` flock exclusion
 /// across processes and the writer mutex + `BEGIN IMMEDIATE` retry
 /// within one). It is acquired non-blockingly: taking a lease never
 /// waits, and export *refuses* rather than queues behind it.

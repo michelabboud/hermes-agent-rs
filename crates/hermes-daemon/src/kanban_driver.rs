@@ -18,10 +18,12 @@
 //!    recompute → claim → run → book) with the production
 //!    worker: a real deny-prompt-gated agent turn in session
 //!    `kanban-<task-id>`, lease heartbeat thread while the turn
-//!    runs, and the Done gate — `done` books only when the turn
-//!    completed AND dispatched at least one tool (see
-//!    `hermes_kanban::turn_satisfies_done_gate`); a text-only
-//!    reply books `crashed` (protocol violation), never done.
+//!    runs, and the Done gate — `done` books only when the typed
+//!    turn outcome satisfies completion (completed AND at
+//!    least one successful mutating tool; see
+//!    `UnattendedTurnOutcome::satisfies_completion`); a
+//!    text-only reply books `crashed` (protocol violation),
+//!    never done.
 //!
 //! Caps (daemon v1): `kanban.max_in_progress_per_profile` from
 //! the profile's `config.yaml` bounds the board tick; absent,
@@ -44,7 +46,7 @@ use std::time::Duration;
 
 use hermes_kanban::{
     DEFAULT_CLAIM_TTL_SECONDS, DEFAULT_FAILURE_LIMIT, DONE_GATE_REFUSAL, Dispatcher, KanbanDb,
-    TickResult, WorkerContext, WorkerFn, WorkerOutcome, now_unix, turn_satisfies_done_gate,
+    TickResult, WorkerContext, WorkerFn, WorkerOutcome, now_unix,
 };
 
 use crate::ShutdownReceiver;
@@ -62,6 +64,12 @@ pub const KANBAN_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 /// Per-board dispatch lock file suffix (upstream
 /// `<db>.dispatch.lock`, non-blocking flock).
 pub const KANBAN_DISPATCH_LOCK_SUFFIX: &str = ".dispatch.lock";
+/// Grace for a blocking worker cycle to settle cooperatively
+/// after the driver cancels its token at shutdown. On expiry
+/// the driver books the run crashed (run-id fenced) and
+/// detaches with an honest log — it never waits unboundedly
+/// and never abandons the claim silently.
+pub const WORKER_SHUTDOWN_GRACE_SECS: u64 = 10;
 
 /// The board dispatch lock path for one `kanban.db` path
 /// (upstream `db_path.name + ".dispatch.lock"` in the same dir).
@@ -134,6 +142,137 @@ pub fn build_kanban_worker_prompt(ctx: &WorkerContext) -> String {
     )
 }
 
+/// One claimed run currently executing in a worker, tracked
+/// so the driver can settle it honestly when the worker
+/// thread cannot (panic, shutdown-grace expiry): the run's
+/// cancellation token plus everything the fenced crash
+/// booking needs.
+#[derive(Clone)]
+struct InFlightRun {
+    task_id: String,
+    run_id: i64,
+    db_path: PathBuf,
+    failure_limit: i64,
+    cancel: hermes_agent::CancellationToken,
+}
+
+/// Driver↔worker slot: the production worker registers its
+/// in-flight run here at turn start (and clears it when the
+/// turn settles); the heartbeat thread cancels the run's
+/// token on lease loss; the async driver cancels it at
+/// shutdown and books the run crashed from the snapshot when
+/// the blocking cycle panics or outlives the grace.
+struct KanbanWorkerSlot {
+    current: Mutex<Option<InFlightRun>>,
+    /// Failure limit of the board currently ticking (set by
+    /// the driver before each dispatch); stamped into the
+    /// in-flight run at `begin` for driver-side booking.
+    failure_limit: Mutex<i64>,
+}
+
+impl KanbanWorkerSlot {
+    fn new() -> Self {
+        Self {
+            current: Mutex::new(None),
+            failure_limit: Mutex::new(DEFAULT_FAILURE_LIMIT),
+        }
+    }
+
+    fn set_failure_limit(&self, limit: i64) {
+        *self
+            .failure_limit
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = limit;
+    }
+
+    /// Register a starting run and return its fresh
+    /// cancellation token (threaded into the heartbeat thread
+    /// and the worker turn).
+    fn begin(
+        &self,
+        task_id: String,
+        run_id: i64,
+        db_path: PathBuf,
+    ) -> hermes_agent::CancellationToken {
+        let cancel = hermes_agent::CancellationToken::new();
+        let failure_limit = *self
+            .failure_limit
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(InFlightRun {
+            task_id,
+            run_id,
+            db_path,
+            failure_limit,
+            cancel: cancel.clone(),
+        });
+        cancel
+    }
+
+    /// Clear the in-flight run this worker just settled. A
+    /// panicking worker never reaches this — its snapshot
+    /// stays for the driver's fenced crash booking.
+    fn end(&self, run_id: i64) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if current.as_ref().is_some_and(|run| run.run_id == run_id) {
+            *current = None;
+        }
+    }
+
+    /// Cancel the in-flight run's token, if any (cooperative
+    /// stop: the turn settles at its next boundary).
+    fn cancel_current(&self) {
+        if let Some(run) = self.snapshot() {
+            run.cancel.cancel();
+        }
+    }
+
+    fn snapshot(&self) -> Option<InFlightRun> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+}
+
+/// Map one typed turn outcome onto the dispatcher's booking:
+/// `Done` only when the outcome satisfies completion
+/// (completed AND at least one successful mutating tool);
+/// a completed turn without that evidence is `Crashed`
+/// (protocol violation); an incomplete/interrupted turn and
+/// a failed turn (runner `Err`) are `Failed` with the honest
+/// reason. Never Done on a bare reply.
+fn production_worker_outcome(
+    result: Result<hermes_agent::turn_factory::UnattendedTurnOutcome, String>,
+) -> WorkerOutcome {
+    match result {
+        Ok(turn) if turn.satisfies_completion() => WorkerOutcome::Done {
+            result: Some(turn.text),
+            summary: None,
+            observed_pr_head_sha: None,
+        },
+        Ok(turn) if turn.completed => WorkerOutcome::Crashed {
+            error: DONE_GATE_REFUSAL.to_owned(),
+            exit_code: None,
+            signal: None,
+        },
+        Ok(turn) => WorkerOutcome::Failed {
+            error: turn.require_completed_text().unwrap_err(),
+            exit_code: None,
+        },
+        Err(error) => WorkerOutcome::Failed {
+            error,
+            exit_code: None,
+        },
+    }
+}
+
 /// Production worker: one real unattended agent turn per claimed
 /// task, deny-prompt gated, in session `kanban-<task-id>`, with
 /// a heartbeat thread renewing the claim lease while the turn
@@ -144,6 +283,11 @@ pub struct ProductionKanbanWorker {
     /// Process env captured once at daemon startup; this
     /// profile's `.env` layer resolves against it per turn.
     env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    /// Driver-owned in-flight slot (cancellation + fenced
+    /// crash booking); `None` only for workers built outside
+    /// a driver, whose turns still honour lease-loss
+    /// cancellation locally.
+    slot: Option<Arc<KanbanWorkerSlot>>,
 }
 
 /// RAII stop for a worker's lease-heartbeat thread: dropping
@@ -175,12 +319,34 @@ impl Drop for HeartbeatGuard {
     }
 }
 
+/// Future completing when shutdown flips, over an owned
+/// receiver clone: the watch guard `wait_for` yields is
+/// dropped inside this future, never held across a caller's
+/// later await (which would make the driver future non-Send).
+async fn shutdown_waited(mut rx: ShutdownReceiver) {
+    let _ = rx.wait_for(|value| *value).await;
+}
+
+/// Render a panic payload for logs (string payloads verbatim;
+/// anything else named honestly rather than discarded).
+fn panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
 impl ProductionKanbanWorker {
     fn spawn_heartbeat(
         db_path: PathBuf,
         task_id: String,
         claim_lock: String,
         stop: Arc<AtomicBool>,
+        cancel: hermes_agent::CancellationToken,
+        interval_secs: u64,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let Ok(db) = KanbanDb::open(&db_path) else {
@@ -193,8 +359,9 @@ impl ProductionKanbanWorker {
             let mut waited: u64 = 0;
             loop {
                 // Sleep in 1 s slices so shutdown of a short turn
-                // never waits out a whole heartbeat interval.
-                while waited < KANBAN_HEARTBEAT_INTERVAL_SECS && !stop.load(Ordering::SeqCst) {
+                // never waits out a whole heartbeat interval. An
+                // interval of 0 heartbeats immediately (tests).
+                while waited < interval_secs && !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_secs(1));
                     waited += 1;
                 }
@@ -210,15 +377,22 @@ impl ProductionKanbanWorker {
                 ) {
                     Ok(true) => {}
                     Ok(false) => {
+                        // Lease lost: another owner (or expiry)
+                        // owns the claim now. Cancel the turn so
+                        // it stops executing tools nobody owns —
+                        // the run-id fence stops its booking, but
+                        // only cancellation stops the work itself.
                         eprintln!(
-                            "hermes-agent gateway: kanban: task {task_id} heartbeat lost ownership; lease no longer ours"
+                            "hermes-agent gateway: kanban: task {task_id} heartbeat lost ownership; lease no longer ours, cancelling worker turn"
                         );
+                        cancel.cancel();
                         return;
                     }
                     Err(error) => {
                         eprintln!(
-                            "hermes-agent gateway: kanban: task {task_id} heartbeat failed: {error}"
+                            "hermes-agent gateway: kanban: task {task_id} heartbeat failed: {error}; cancelling worker turn"
                         );
+                        cancel.cancel();
                         return;
                     }
                 }
@@ -229,6 +403,15 @@ impl ProductionKanbanWorker {
 
 impl WorkerFn for ProductionKanbanWorker {
     fn run(&self, ctx: &WorkerContext) -> WorkerOutcome {
+        // Register the in-flight run before the turn starts so
+        // the driver can cancel it (shutdown) and settle it
+        // (panic/grace expiry) even if this thread dies. The
+        // token is shared with the heartbeat thread (lease
+        // loss) and the turn itself (cooperative stop).
+        let cancel = match &self.slot {
+            Some(slot) => slot.begin(ctx.task_id.clone(), ctx.run_id, self.db_path.clone()),
+            None => hermes_agent::CancellationToken::new(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         // The guard owns heartbeat cleanup: it stops and joins
         // the heartbeat thread when this scope exits for ANY
@@ -240,6 +423,8 @@ impl WorkerFn for ProductionKanbanWorker {
                 ctx.task_id.clone(),
                 ctx.claim_lock.clone(),
                 stop,
+                cancel.clone(),
+                KANBAN_HEARTBEAT_INTERVAL_SECS,
             ),
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -247,38 +432,31 @@ impl WorkerFn for ProductionKanbanWorker {
             .build();
         let secrets = self.info.secrets(&self.env_snapshot);
         let outcome = match runtime {
-            Ok(runtime) => runtime.block_on(hermes_agent::turn_factory::run_unattended_turn(
-                &self.info.home,
-                &self.info.name,
-                self.info.python_root.as_deref(),
-                &secrets,
-                &self.info.skills_roots(),
-                &format!("kanban-{}", ctx.task_id),
-                &build_kanban_worker_prompt(ctx),
-                "kanban",
-            )),
+            Ok(runtime) => {
+                runtime.block_on(hermes_agent::turn_factory::run_unattended_turn_cancellable(
+                    &self.info.home,
+                    &self.info.name,
+                    self.info.python_root.as_deref(),
+                    &secrets,
+                    &self.info.skills_roots(),
+                    &format!("kanban-{}", ctx.task_id),
+                    &build_kanban_worker_prompt(ctx),
+                    "kanban",
+                    cancel,
+                ))
+            }
             Err(error) => Err(format!("cannot build worker runtime: {error}")),
         };
+        let outcome = production_worker_outcome(outcome);
+        // Settled: clear the slot before the dispatcher books
+        // (a panic above skips this, leaving the snapshot for
+        // the driver's fenced crash booking).
+        if let Some(slot) = &self.slot {
+            slot.end(ctx.run_id);
+        }
         // `_heartbeat_guard` drops at scope exit (stop + join),
         // including on the unwind path if the turn panics.
-        match outcome {
-            Err(error) => WorkerOutcome::Failed {
-                error,
-                exit_code: None,
-            },
-            Ok(turn) if turn_satisfies_done_gate(true, turn.tools_dispatched()) => {
-                WorkerOutcome::Done {
-                    result: Some(turn.text),
-                    summary: None,
-                    observed_pr_head_sha: None,
-                }
-            }
-            Ok(_) => WorkerOutcome::Crashed {
-                error: DONE_GATE_REFUSAL.to_owned(),
-                exit_code: None,
-                signal: None,
-            },
-        }
+        outcome
     }
 }
 
@@ -295,12 +473,26 @@ pub fn production_worker_factory() -> Arc<KanbanWorkerFactory> {
 pub fn production_worker_factory_with_env_snapshot(
     env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
 ) -> Arc<KanbanWorkerFactory> {
+    production_worker_factory_with_slot(env_snapshot, Arc::new(KanbanWorkerSlot::new()))
+}
+
+/// Production worker factory whose workers register their
+/// in-flight runs in the driver's shared slot (cancellation
+/// and fenced crash booking). Drivers must use this variant;
+/// the factory above gives workers a private slot no driver
+/// can settle from, leaving shutdown/panic settlement to
+/// lease expiry.
+fn production_worker_factory_with_slot(
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    slot: Arc<KanbanWorkerSlot>,
+) -> Arc<KanbanWorkerFactory> {
     Arc::new(
         move |info: &ProfileInfo, db_path: &Path| -> Arc<dyn WorkerFn> {
             Arc::new(ProductionKanbanWorker {
                 info: info.clone(),
                 db_path: db_path.to_path_buf(),
                 env_snapshot: env_snapshot.clone(),
+                slot: Some(slot.clone()),
             })
         },
     )
@@ -328,6 +520,13 @@ pub struct KanbanDriver {
     /// Injected-factory drivers (tests) skip the transport
     /// preflight; production always preflights.
     skip_preflight: bool,
+    /// Shared in-flight slot with the production workers
+    /// (cancellation at shutdown, fenced crash booking on
+    /// panic/grace expiry).
+    slot: Arc<KanbanWorkerSlot>,
+    /// How long shutdown waits for a cooperative settle
+    /// before booking crashed and detaching.
+    shutdown_grace: Duration,
     warned: HashSet<PathBuf>,
     dry_run_warned: HashSet<PathBuf>,
     cap_noted: HashSet<PathBuf>,
@@ -351,12 +550,15 @@ impl KanbanDriver {
         python_root: Option<PathBuf>,
         env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
     ) -> Self {
+        let slot = Arc::new(KanbanWorkerSlot::new());
         Self {
             root,
             python_root,
-            factory: production_worker_factory_with_env_snapshot(env_snapshot.clone()),
+            factory: production_worker_factory_with_slot(env_snapshot.clone(), slot.clone()),
             env_snapshot,
             skip_preflight: false,
+            slot,
+            shutdown_grace: Duration::from_secs(WORKER_SHUTDOWN_GRACE_SECS),
             warned: HashSet::new(),
             dry_run_warned: HashSet::new(),
             cap_noted: HashSet::new(),
@@ -375,6 +577,8 @@ impl KanbanDriver {
             env_snapshot: Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
             factory,
             skip_preflight: true,
+            slot: Arc::new(KanbanWorkerSlot::new()),
+            shutdown_grace: Duration::from_secs(WORKER_SHUTDOWN_GRACE_SECS),
             warned: HashSet::new(),
             dry_run_warned: HashSet::new(),
             cap_noted: HashSet::new(),
@@ -482,6 +686,11 @@ impl KanbanDriver {
                 failure_limit: cfg.failure_limit.unwrap_or(DEFAULT_FAILURE_LIMIT),
                 claim_ttl_seconds: DEFAULT_CLAIM_TTL_SECONDS,
             };
+            // Stamp the board's failure limit into the slot so
+            // driver-side crash booking (panic/grace) fences
+            // with the same limit the dispatcher books with.
+            self.slot
+                .set_failure_limit(cfg.failure_limit.unwrap_or(DEFAULT_FAILURE_LIMIT));
             let worker = (self.factory)(&info, &db_path);
             match dispatcher.tick(&db, worker.as_ref(), now) {
                 Ok(result) => {
@@ -510,29 +719,124 @@ impl KanbanDriver {
         outcomes
     }
 
+    /// Book the slot's in-flight run as crashed (run-id
+    /// fenced) and log the disposition. Used when the worker
+    /// thread cannot settle its own run — it panicked, or it
+    /// ignored cancellation past the shutdown grace. The fence
+    /// makes this a no-op if the run was already settled, so
+    /// driver and worker can never double-book. Every failure
+    /// here is logged; nothing is discarded silently.
+    fn book_slot_crashed(slot: &KanbanWorkerSlot, reason: &str) {
+        let Some(run) = slot.snapshot() else {
+            eprintln!(
+                "hermes-agent gateway: kanban: {reason}; no in-flight run tracked, nothing to book"
+            );
+            return;
+        };
+        let db = match KanbanDb::open(&run.db_path) {
+            Ok(db) => db,
+            Err(error) => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: {reason}; cannot open board {} to book crashed run {} for task {}: {error}",
+                    run.db_path.display(),
+                    run.run_id,
+                    run.task_id
+                );
+                return;
+            }
+        };
+        let dispatcher = Dispatcher {
+            max_concurrency: 1,
+            failure_limit: run.failure_limit,
+            claim_ttl_seconds: DEFAULT_CLAIM_TTL_SECONDS,
+        };
+        match dispatcher.book_crashed(&db, &run.task_id, run.run_id, reason, now_unix()) {
+            Ok(disposition) => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: booked crashed run {} for task {} ({reason}): {disposition:?}",
+                    run.run_id, run.task_id
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: {reason}; booking crashed run {} for task {} failed: {error}",
+                    run.run_id, run.task_id
+                );
+            }
+        }
+    }
+
+    /// Surface a blocking cycle's join result: a worker panic
+    /// is logged with its payload and the in-flight run booked
+    /// crashed (same fenced path as grace expiry) — never
+    /// discarded, never left to lease expiry alone.
+    fn handle_cycle_join(slot: &KanbanWorkerSlot, joined: Result<(), tokio::task::JoinError>) {
+        match joined {
+            Ok(()) => {}
+            Err(error) if error.is_panic() => {
+                let payload = panic_payload(error.into_panic());
+                eprintln!("hermes-agent gateway: kanban: worker cycle panicked: {payload}");
+                Self::book_slot_crashed(slot, &format!("worker panicked: {payload}"));
+            }
+            Err(error) => {
+                eprintln!("hermes-agent gateway: kanban: worker cycle join cancelled: {error}");
+            }
+        }
+    }
+
     /// Tick forever on the 60 s cadence until shutdown flips.
     /// Each cycle runs on the blocking pool: the sync cycle's
     /// production worker builds its own runtime and `block_on`s,
     /// which panics if called inline in this async context (after
     /// the claim and heartbeat start, before any booking).
-    /// Aborting this task at shutdown does not cancel an
-    /// in-flight blocking cycle — the worker turn settles through
-    /// the dispatcher on its thread (its heartbeat guard stops
-    /// the lease thread however the turn exits) and process exit
-    /// reaps the thread; a claim never settled that way simply
-    /// expires for a later tick.
-    pub async fn run(self, mut shutdown_rx: ShutdownReceiver) {
+    ///
+    /// Shutdown during a cycle cancels the in-flight worker's
+    /// token (cooperative stop at its next tool boundary) and
+    /// waits up to the grace for the cycle to settle through
+    /// the dispatcher. A worker still running after the grace
+    /// is booked crashed from the driver (run-id fenced) and
+    /// the blocking thread detached with an honest log — the
+    /// fence makes its late booking a no-op. A panicking cycle
+    /// takes the same fenced path immediately. Aborting this
+    /// task outright still detaches the blocking cycle (tokio
+    /// cannot cancel `spawn_blocking`); its heartbeat guard
+    /// stops the lease thread however the turn exits.
+    pub async fn run(self, shutdown_rx: ShutdownReceiver) {
         let driver = Arc::new(Mutex::new(self));
         loop {
+            let (slot, grace) = {
+                let driver = driver.lock().unwrap_or_else(|poison| poison.into_inner());
+                (driver.slot.clone(), driver.shutdown_grace)
+            };
             let shared = driver.clone();
             let now = now_unix();
-            let _ = tokio::task::spawn_blocking(move || {
+            let mut handle = tokio::task::spawn_blocking(move || {
                 let mut driver = shared.lock().unwrap_or_else(|poison| poison.into_inner());
                 driver.tick_cycle_at(now);
-            })
-            .await;
+            });
             tokio::select! {
-                _ = shutdown_rx.wait_for(|v| *v) => break,
+                joined = &mut handle => {
+                    Self::handle_cycle_join(&slot, joined);
+                }
+                _ = shutdown_waited(shutdown_rx.clone()) => {
+                    slot.cancel_current();
+                    match tokio::time::timeout(grace, &mut handle).await {
+                        Ok(joined) => Self::handle_cycle_join(&slot, joined),
+                        Err(_) => {
+                            eprintln!(
+                                "hermes-agent gateway: kanban: shutdown grace ({grace:?}) elapsed with the worker still running; booking its run crashed (run-id fenced) and detaching the blocking thread"
+                            );
+                            Self::book_slot_crashed(
+                                &slot,
+                                "worker did not stop within the shutdown grace after cancellation",
+                            );
+                        }
+                    }
+                    break;
+                }
+            }
+            tokio::select! {
+                _ = shutdown_waited(shutdown_rx.clone()) => break,
                 _ = tokio::time::sleep(Duration::from_secs(KANBAN_DISPATCH_INTERVAL_SECS)) => {}
             }
         }
@@ -921,5 +1225,344 @@ mod tests {
             exited.load(Ordering::SeqCst),
             "guard drop during unwind stopped the heartbeat thread"
         );
+    }
+
+    #[test]
+    fn production_worker_outcome_books_done_only_on_mutating_evidence() {
+        use hermes_agent::turn_factory::{ToolEvidence, UnattendedTurnOutcome};
+        fn outcome(
+            completed: bool,
+            evidence: &[(&str, bool)],
+        ) -> Result<UnattendedTurnOutcome, String> {
+            Ok(UnattendedTurnOutcome {
+                text: "did the work".to_owned(),
+                completed,
+                interrupted: false,
+                turn_exit_reason: "text_response".to_owned(),
+                evidence: evidence
+                    .iter()
+                    .map(|(name, success)| ToolEvidence {
+                        name: (*name).to_owned(),
+                        success: *success,
+                    })
+                    .collect(),
+                tools_attempted: evidence.len(),
+                tools_blocked: 0,
+            })
+        }
+        // Turn failure (runner Err) books Failed.
+        assert!(matches!(
+            production_worker_outcome(Err("transport exploded".to_owned())),
+            WorkerOutcome::Failed { .. }
+        ));
+        // Text-only completion books Crashed, never Done.
+        assert!(matches!(
+            production_worker_outcome(outcome(true, &[])),
+            WorkerOutcome::Crashed { .. }
+        ));
+        // Read-only completion books Crashed.
+        assert!(matches!(
+            production_worker_outcome(outcome(true, &[("read_file", true)])),
+            WorkerOutcome::Crashed { .. }
+        ));
+        // Terminal nonzero exit (failed evidence) books Crashed.
+        assert!(matches!(
+            production_worker_outcome(outcome(true, &[("terminal", false)])),
+            WorkerOutcome::Crashed { .. }
+        ));
+        // Successful mutating work books Done with the reply text.
+        match production_worker_outcome(outcome(true, &[("write_file", true)])) {
+            WorkerOutcome::Done { result, .. } => {
+                assert_eq!(result.as_deref(), Some("did the work"));
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        // Incomplete turn books Failed even with mutating evidence.
+        match production_worker_outcome(outcome(false, &[("write_file", true)])) {
+            WorkerOutcome::Failed { error, .. } => {
+                assert!(error.contains("incomplete turn"), "{error}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_lease_loss_cancels_worker_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let task_id = seed_task(home, "lease work");
+        let db = KanbanDb::open(&home.join("kanban.db")).unwrap();
+        let claimed = db
+            .claim_task(&task_id, Some("worker"), 900, None, T0)
+            .unwrap()
+            .expect("claim lands");
+        assert!(!claimed.claim_lock.is_empty(), "claim carries a lock");
+        let token = hermes_agent::CancellationToken::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        // Wrong claim lock: the first heartbeat reports lost
+        // ownership and must cancel the worker token (interval
+        // 0 = heartbeat immediately).
+        let handle = ProductionKanbanWorker::spawn_heartbeat(
+            home.join("kanban.db"),
+            task_id,
+            "not-the-claim-lock".to_owned(),
+            stop.clone(),
+            token.clone(),
+            0,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !token.is_cancelled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lease loss must cancel the worker token"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("heartbeat thread exits");
+    }
+
+    /// Worker double honouring the slot token: registers its
+    /// run, then parks until cancelled (or `natural` elapses),
+    /// settling as Cancelled when the token fires.
+    struct CooperativeWorker {
+        slot: Arc<KanbanWorkerSlot>,
+        db_path: PathBuf,
+        started: Arc<AtomicBool>,
+    }
+
+    impl WorkerFn for CooperativeWorker {
+        fn run(&self, ctx: &WorkerContext) -> WorkerOutcome {
+            let token = self
+                .slot
+                .begin(ctx.task_id.clone(), ctx.run_id, self.db_path.clone());
+            self.started.store(true, Ordering::SeqCst);
+            let outcome = loop {
+                if token.is_cancelled() {
+                    break WorkerOutcome::Cancelled {
+                        reason: "cancelled via driver token".to_owned(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            self.slot.end(ctx.run_id);
+            outcome
+        }
+    }
+
+    fn cooperative_factory(
+        slot: Arc<KanbanWorkerSlot>,
+        started: Arc<AtomicBool>,
+    ) -> Arc<KanbanWorkerFactory> {
+        Arc::new(
+            move |_info: &ProfileInfo, db_path: &Path| -> Arc<dyn WorkerFn> {
+                Arc::new(CooperativeWorker {
+                    slot: slot.clone(),
+                    db_path: db_path.to_path_buf(),
+                    started: started.clone(),
+                })
+            },
+        )
+    }
+
+    fn task_status(db_path: &Path, task_id: &str) -> Option<TaskStatus> {
+        KanbanDb::open(db_path)
+            .ok()
+            .and_then(|db| db.get_task(task_id).ok().flatten())
+            .map(|task| task.status)
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_cooperative_worker_within_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let task_id = seed_task(&root, "cooperative work");
+        let started = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen);
+        drv.factory = cooperative_factory(drv.slot.clone(), started.clone());
+        drv.shutdown_grace = Duration::from_secs(5);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(drv.run(shutdown_rx));
+        let started_probe = started.clone();
+        wait_until("cooperative worker started", move || {
+            started_probe.load(Ordering::SeqCst)
+        })
+        .await;
+        let began = std::time::Instant::now();
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("driver exits promptly once the worker observes cancellation")
+            .expect("driver task must not panic");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "cooperative cancel settled well inside the grace: {:?}",
+            began.elapsed()
+        );
+        let status = task_status(&root.join("kanban.db"), &task_id);
+        assert_eq!(
+            status,
+            Some(TaskStatus::Ready),
+            "cancelled run requeues, never done: {status:?}"
+        );
+    }
+
+    /// Worker double ignoring the token: runs to completion of
+    /// its natural duration however long that takes.
+    struct StubbornWorker {
+        slot: Arc<KanbanWorkerSlot>,
+        db_path: PathBuf,
+        started: Arc<AtomicBool>,
+        natural: Duration,
+    }
+
+    impl WorkerFn for StubbornWorker {
+        fn run(&self, ctx: &WorkerContext) -> WorkerOutcome {
+            let _token = self
+                .slot
+                .begin(ctx.task_id.clone(), ctx.run_id, self.db_path.clone());
+            self.started.store(true, Ordering::SeqCst);
+            std::thread::sleep(self.natural);
+            self.slot.end(ctx.run_id);
+            WorkerOutcome::Done {
+                result: Some("did the work".to_owned()),
+                summary: None,
+                observed_pr_head_sha: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_grace_expiry_books_crashed_and_detaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let task_id = seed_task(&root, "stubborn work");
+        let started = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen);
+        let slot = drv.slot.clone();
+        let started_worker = started.clone();
+        drv.factory = Arc::new(
+            move |_info: &ProfileInfo, db_path: &Path| -> Arc<dyn WorkerFn> {
+                Arc::new(StubbornWorker {
+                    slot: slot.clone(),
+                    db_path: db_path.to_path_buf(),
+                    started: started_worker.clone(),
+                    natural: Duration::from_secs(3),
+                })
+            },
+        );
+        drv.shutdown_grace = Duration::from_millis(200);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(drv.run(shutdown_rx));
+        let started_probe = started.clone();
+        wait_until("stubborn worker started", move || {
+            started_probe.load(Ordering::SeqCst)
+        })
+        .await;
+        let began = std::time::Instant::now();
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("driver exits after the grace, not after the worker's natural run")
+            .expect("driver task must not panic");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "grace expiry detached promptly: {:?}",
+            began.elapsed()
+        );
+        // The driver booked the run crashed (fenced): the task
+        // left Running and was NOT booked done by the detached
+        // worker's late completion.
+        let db_path = root.join("kanban.db");
+        let probe_id = task_id.clone();
+        wait_until("crashed run booked by driver", move || {
+            task_status(&db_path, &probe_id).is_some_and(|s| s != TaskStatus::Running)
+        })
+        .await;
+        assert_eq!(
+            task_status(&root.join("kanban.db"), &task_id),
+            Some(TaskStatus::Ready),
+            "crashed booking requeues the task"
+        );
+    }
+
+    /// Worker double panicking on its first run only.
+    struct PanickingWorker {
+        slot: Arc<KanbanWorkerSlot>,
+        db_path: PathBuf,
+        started: Arc<AtomicBool>,
+        panicked: Arc<AtomicBool>,
+    }
+
+    impl WorkerFn for PanickingWorker {
+        fn run(&self, ctx: &WorkerContext) -> WorkerOutcome {
+            let _token = self
+                .slot
+                .begin(ctx.task_id.clone(), ctx.run_id, self.db_path.clone());
+            self.started.store(true, Ordering::SeqCst);
+            if !self.panicked.swap(true, Ordering::SeqCst) {
+                panic!("simulated worker panic");
+            }
+            self.slot.end(ctx.run_id);
+            WorkerOutcome::Done {
+                result: Some("did the work".to_owned()),
+                summary: None,
+                observed_pr_head_sha: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_panic_books_crashed_from_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let task_id = seed_task(&root, "panicking work");
+        let started = Arc::new(AtomicBool::new(false));
+        let panicked = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen);
+        let slot = drv.slot.clone();
+        let started_worker = started.clone();
+        let panicked_worker = panicked.clone();
+        drv.factory = Arc::new(
+            move |_info: &ProfileInfo, db_path: &Path| -> Arc<dyn WorkerFn> {
+                Arc::new(PanickingWorker {
+                    slot: slot.clone(),
+                    db_path: db_path.to_path_buf(),
+                    started: started_worker.clone(),
+                    panicked: panicked_worker.clone(),
+                })
+            },
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(drv.run(shutdown_rx));
+        let started_probe = started.clone();
+        wait_until("panicking worker started", move || {
+            started_probe.load(Ordering::SeqCst)
+        })
+        .await;
+        // After the panic the driver books the run crashed
+        // (fenced): status leaves Running without Done. The
+        // claim precedes `started`, so Running holds until the
+        // crash booking lands — no false-positive window.
+        let db_path = root.join("kanban.db");
+        let probe_id = task_id.clone();
+        wait_until("crashed run booked after panic", move || {
+            task_status(&db_path, &probe_id).is_some_and(|s| s != TaskStatus::Running)
+        })
+        .await;
+        assert!(panicked.load(Ordering::SeqCst), "worker actually panicked");
+        assert_eq!(
+            task_status(&root.join("kanban.db"), &task_id),
+            Some(TaskStatus::Ready),
+            "panic crash booking requeues the task, never done"
+        );
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("driver exits on shutdown after panic booking")
+            .expect("driver task must not panic");
     }
 }

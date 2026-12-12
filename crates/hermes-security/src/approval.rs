@@ -11,7 +11,9 @@
 //! 4. Oversized commands the scanner cannot fully read are
 //!    scan-incomplete: they may only be asked, never auto-allowed.
 //! 5. A permanent allowlist entry (exact or glob) allows, but only for
-//!    commands with no shell operators outside quotes.
+//!    commands with no shell operators outside quotes. Unattended
+//!    Dangerous commands never reach this step: the unattended deny
+//!    is checked first, so no allowlist entry authorizes them.
 //! 6. Dangerous commands ask (deny in unattended contexts); yolo/off
 //!    allows anything the floors passed.
 //! 7. Everything else allows. Shell metacharacters alone classify as
@@ -2772,6 +2774,14 @@ pub fn decide(
             return ApprovalDecision::Deny;
         }
     }
+    // Unattended turns: the danger floor denies before the
+    // operator allowlist is consulted, so an allowlist glob can
+    // never authorize a Dangerous command with no human present
+    // (Hardline already denied above, before every shortcut).
+    // Interactive decisions keep the allowlist admission.
+    if policy.unattended && assessment.risk == RiskClass::Dangerous {
+        return ApprovalDecision::Deny;
+    }
     if !trimmed.is_empty() && !has_shell_operator(command) {
         for entry in &policy.allowlist {
             let e = entry.trim();
@@ -3177,6 +3187,56 @@ mod tests {
                 &dangerous,
                 &denied
             ),
+            ApprovalDecision::Deny
+        );
+    }
+
+    #[test]
+    fn shell_allowlist_never_admits_dangerous_unattended_but_does_interactively() {
+        // `rm -rf build/` classifies Dangerous; an exact operator
+        // allowlist entry admits it interactively (existing
+        // behavior) but must never authorize it unattended, where
+        // deny wins over the allowlist.
+        let command = "rm -rf build/";
+        let assessment = classify_command(command);
+        assert_eq!(assessment.risk, RiskClass::Dangerous, "{assessment:?}");
+        let interactive = ApprovalPolicy {
+            allowlist: vec![command.to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(command, &assessment, &interactive),
+            ApprovalDecision::Allow,
+            "interactive allowlist admission unchanged"
+        );
+        let unattended = ApprovalPolicy {
+            unattended: true,
+            allowlist: vec![command.to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(command, &assessment, &unattended),
+            ApprovalDecision::Deny,
+            "unattended deny wins over the allowlist"
+        );
+        // Safe commands still allow unattended (allowlist or not):
+        // the strip is scoped to the Dangerous tier.
+        let safe = classify_command("ls -la");
+        assert_eq!(safe.risk, RiskClass::Safe, "{safe:?}");
+        assert_eq!(
+            decide("ls -la", &safe, &unattended),
+            ApprovalDecision::Allow
+        );
+        // Hardline denies before the allowlist in both modes.
+        let hardline = classify_command("rm -rf /");
+        assert_eq!(hardline.risk, RiskClass::Hardline, "{hardline:?}");
+        let hardline_allow = ApprovalPolicy {
+            unattended: true,
+            allowlist: vec!["rm -rf /".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide("rm -rf /", &hardline, &hardline_allow),
             ApprovalDecision::Deny
         );
     }

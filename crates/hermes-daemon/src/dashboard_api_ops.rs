@@ -97,23 +97,16 @@ fn read_config(home: &Path) -> ApiResult<Value> {
 }
 
 fn write_config(home: &Path, value: &Value) -> ApiResult<()> {
-    use std::io::Write as _;
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
+    write_config_locked(home, value)
+}
+
+fn write_config_locked(home: &Path, value: &Value) -> ApiResult<()> {
     let yaml_text =
         hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
-    let path = config_path_of(home);
-    let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
-        file.write_all(yaml_text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
-    }
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))
+    hermes_config::atomic_write_config_file(&config_path_of(home), yaml_text.as_bytes())
+        .map_err(|e| server_err(e.to_string()))
 }
 
 /// Read a text file from the profile home; missing/unreadable = empty.
@@ -890,8 +883,7 @@ async fn set_curator_paused(
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(text) = serde_json::to_string_pretty(&state_file) {
-        let tmp = state_path.with_extension("tmp");
-        let _ = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &state_path));
+        let _ = hermes_config::atomic_write_preserving_mode(&state_path, text.as_bytes(), 0o644);
     }
     Json(json!({ "ok": true, "paused": paused })).into_response()
 }

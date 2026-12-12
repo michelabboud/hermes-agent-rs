@@ -168,7 +168,12 @@ pub fn run_loop<S: StateMetaStore>(
             });
         }
 
-        let Some(prompt) = loops.fire_tick(session_id, now, &new_claim_token())? else {
+        // Retain the claim token so every settle below is fenced
+        // on it: if the row moved on while the turn ran (pause,
+        // re-fire, another driver), this driver's late settle
+        // refuses instead of completing someone else's tick.
+        let claim = new_claim_token();
+        let Some(prompt) = loops.fire_tick(session_id, now, &claim)? else {
             return Ok(RunReport {
                 ticks_driven,
                 stop: StopReason::ClaimLost,
@@ -178,7 +183,7 @@ pub fn run_loop<S: StateMetaStore>(
         let text = match turn_fn.run_turn(&prompt) {
             Ok(text) => text,
             Err(e) => {
-                let _ = loops.abandon_tick(session_id);
+                let _ = loops.abandon_tick_claimed(session_id, &claim);
                 return Ok(RunReport {
                     ticks_driven,
                     stop: StopReason::TurnError(e),
@@ -206,7 +211,7 @@ pub fn run_loop<S: StateMetaStore>(
                 }
                 result
             };
-            loops.complete_tick(session_id, &text, clock(), Some(&counting))?
+            loops.complete_tick_claimed(session_id, &claim, &text, clock(), Some(&counting))?
         } else if let Some(judge_fn) = judge {
             // No until condition: judge the loop prompt for budget only.
             match judge_fn(&state.prompt.clone(), &text) {
@@ -227,9 +232,9 @@ pub fn run_loop<S: StateMetaStore>(
                     last_response,
                 });
             }
-            loops.complete_tick(session_id, &text, clock(), None)?
+            loops.complete_tick_claimed(session_id, &claim, &text, clock(), None)?
         } else {
-            loops.complete_tick(session_id, &text, clock(), None)?
+            loops.complete_tick_claimed(session_id, &claim, &text, clock(), None)?
         };
 
         if outcome.claim_lost {

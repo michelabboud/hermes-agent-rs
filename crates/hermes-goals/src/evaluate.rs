@@ -23,7 +23,7 @@ use hermes_session_rules::automation::GoalGate;
 
 use crate::error::GoalsError;
 use crate::gates::{GateDecision, GateRunner, check_gates};
-use crate::goal_state::GoalState;
+use crate::goal_state::{GoalGeneration, GoalState};
 use crate::goal_store::GoalStore;
 use crate::judge::{JudgeOutcome, JudgeVerdict, ParsedJudge, WaitDirective};
 use crate::probes::SessionProbe;
@@ -44,6 +44,19 @@ pub struct EvaluateEffect {
 
 /// Continue-or-budget-pause tail shared by the Continue and
 /// downgraded-Wait verdicts.
+fn pause_maybe_fenced<S: StateMetaStore>(
+    store: &GoalStore<S>,
+    session_id: &str,
+    reason: &str,
+    now: f64,
+    expected: Option<&GoalGeneration>,
+) -> Result<GoalState, GoalsError> {
+    match expected {
+        Some(expected) => store.pause_goal_fenced(session_id, reason, now, expected),
+        None => store.pause_goal(session_id, reason, now),
+    }
+}
+
 fn continue_or_pause<S: StateMetaStore>(
     store: &GoalStore<S>,
     session_id: &str,
@@ -51,15 +64,18 @@ fn continue_or_pause<S: StateMetaStore>(
     reason: &str,
     now: f64,
     effect: &mut EvaluateEffect,
+    expected: Option<&GoalGeneration>,
 ) {
     if state.turns_used >= state.max_turns {
-        match store.pause_goal(
+        match pause_maybe_fenced(
+            store,
             session_id,
             &format!(
                 "turn budget exhausted ({}/{})",
                 state.turns_used, state.max_turns
             ),
             now,
+            expected,
         ) {
             Ok(_) => effect.lines.push(format!(
                 "⏸ Goal paused — {}/{} turns used. Use /goal resume to keep going, or /goal clear to stop.",
@@ -98,6 +114,72 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
     probe: &dyn SessionProbe,
     pid_alive: &dyn Fn(i64) -> bool,
 ) -> EvaluateEffect {
+    evaluate_after_turn_inner(
+        store,
+        session_id,
+        reply,
+        now,
+        judge,
+        gate_runner,
+        gate_cwd,
+        gate_refusal,
+        probe,
+        pid_alive,
+        None,
+    )
+}
+
+/// Generation-fenced [`evaluate_after_turn`]: the caller captured
+/// `expected` from the goal BEFORE the turn this evaluation
+/// settles ran. Bump, gate-record, judge-record, and every
+/// terminal transition land only while the stored goal is still
+/// that incarnation; a goal replaced mid-turn refuses at the
+/// first fenced write (the bump) and settles nothing. Wait-barrier
+/// parking (`wait_on_*`) keeps its session-id CAS — it rechecks
+/// `require_active` inside the write and parks nothing terminal.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_after_turn_fenced<S: StateMetaStore>(
+    store: &GoalStore<S>,
+    session_id: &str,
+    reply: &str,
+    now: f64,
+    judge: &GoalJudgeCall<'_>,
+    gate_runner: &dyn GateRunner,
+    gate_cwd: Option<&Path>,
+    gate_refusal: Option<String>,
+    probe: &dyn SessionProbe,
+    pid_alive: &dyn Fn(i64) -> bool,
+    expected: &GoalGeneration,
+) -> EvaluateEffect {
+    evaluate_after_turn_inner(
+        store,
+        session_id,
+        reply,
+        now,
+        judge,
+        gate_runner,
+        gate_cwd,
+        gate_refusal,
+        probe,
+        pid_alive,
+        Some(expected),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_after_turn_inner<S: StateMetaStore>(
+    store: &GoalStore<S>,
+    session_id: &str,
+    reply: &str,
+    now: f64,
+    judge: &GoalJudgeCall<'_>,
+    gate_runner: &dyn GateRunner,
+    gate_cwd: Option<&Path>,
+    gate_refusal: Option<String>,
+    probe: &dyn SessionProbe,
+    pid_alive: &dyn Fn(i64) -> bool,
+    expected: Option<&GoalGeneration>,
+) -> EvaluateEffect {
     let mut effect = EvaluateEffect::default();
     let state = match store.get_goal(session_id) {
         Ok(Some(state)) => state,
@@ -130,7 +212,11 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
             }
         }
     }
-    let bumped = match store.bump_turn(session_id, now) {
+    let bumped_result = match expected {
+        Some(expected_gen) => store.bump_turn_fenced(session_id, now, expected_gen),
+        None => store.bump_turn(session_id, now),
+    };
+    let bumped = match bumped_result {
         Ok(state) => state,
         Err(e) => {
             effect.lines.push(format!(
@@ -143,7 +229,12 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
         // Persist-first helper: results land before any enqueue
         // or pause so a crash cannot lose the attempt count.
         let persist = |effect: &mut EvaluateEffect, gates: &[GoalGate]| -> bool {
-            match store.record_gate_results(session_id, gates) {
+            match match expected {
+                Some(expected_gen) => {
+                    store.record_gate_results_fenced(session_id, gates, expected_gen)
+                }
+                None => store.record_gate_results(session_id, gates),
+            } {
                 Ok(_) => true,
                 Err(e) => {
                     effect.lines.push(format!(
@@ -169,13 +260,15 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
                     return effect;
                 }
                 if bumped.turns_used >= bumped.max_turns {
-                    match store.pause_goal(
+                    match pause_maybe_fenced(
+                        store,
                         session_id,
                         &format!(
                             "turn budget exhausted ({}/{}); a quality gate is still failing",
                             bumped.turns_used, bumped.max_turns
                         ),
                         now,
+                        expected,
                     ) {
                         Ok(_) => effect.lines.push(format!(
                             "⏸ Goal paused — {}/{} turns used (a quality gate is still failing). Use /goal resume to keep going, or /goal clear to stop.",
@@ -200,7 +293,7 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
                 if !persist(&mut effect, &gates) {
                     return effect;
                 }
-                match store.pause_goal(session_id, &paused_reason, now) {
+                match pause_maybe_fenced(store, session_id, &paused_reason, now, expected) {
                     Ok(_) => effect.lines.push(message),
                     Err(e) => effect.lines.push(format!(
                         "Goal driver stopped: cannot pause gated goal ({e})."
@@ -221,7 +314,13 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
         ),
         Err(error) => (JudgeOutcome::TransportFailed, None, Some(error.clone())),
     };
-    let record = match store.record_judge_outcome(session_id, outcome, now) {
+    let record_result = match expected {
+        Some(expected_gen) => {
+            store.record_judge_outcome_fenced(session_id, outcome, now, expected_gen)
+        }
+        None => store.record_judge_outcome(session_id, outcome, now),
+    };
+    let record = match record_result {
         Ok(record) => record,
         Err(e) => {
             effect.lines.push(format!(
@@ -249,18 +348,26 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
     }
     let parsed = parsed.expect("parsed present when there is no transport error");
     match parsed.verdict {
-        JudgeVerdict::Done => match store.mark_done(session_id, &parsed.reason) {
-            Ok(_) => effect
-                .lines
-                .push(format!("✓ Goal achieved: {}", parsed.reason)),
-            Err(e) => effect
-                .lines
-                .push(format!("Goal driver stopped: cannot mark goal done ({e}).")),
-        },
-        JudgeVerdict::Blocked => match store.pause_goal(
+        JudgeVerdict::Done => {
+            let done = match expected {
+                Some(expected_gen) => store.mark_done_fenced(session_id, &parsed.reason, expected_gen),
+                None => store.mark_done(session_id, &parsed.reason),
+            };
+            match done {
+                Ok(_) => effect
+                    .lines
+                    .push(format!("✓ Goal achieved: {}", parsed.reason)),
+                Err(e) => effect
+                    .lines
+                    .push(format!("Goal driver stopped: cannot mark goal done ({e}).")),
+            }
+        }
+        JudgeVerdict::Blocked => match pause_maybe_fenced(
+            store,
             session_id,
             &format!("judged unachievable: {}", parsed.reason),
             now,
+            expected,
         ) {
             Ok(_) => effect.lines.push(format!(
                 "🚫 Goal judged unachievable — paused: {} Re-scope with /goal set, or override with /goal resume.",
@@ -278,7 +385,7 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
                     parsed.reason
                 )),
                 Err(GoalsError::InvalidInput(_)) => {
-                    continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect);
+                    continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect, expected);
                 }
                 Err(e) => effect
                     .lines
@@ -294,7 +401,7 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
                 Err(GoalsError::InvalidInput(_)) => {
                     // Dead/unobservable pid: continuing matches
                     // upstream (the barrier could never lift).
-                    continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect);
+                    continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect, expected);
                 }
                 Err(e) => effect
                     .lines
@@ -313,7 +420,7 @@ pub fn evaluate_after_turn<S: StateMetaStore>(
             }
         }
         JudgeVerdict::Continue => {
-            continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect);
+            continue_or_pause(store, session_id, &record.state, &parsed.reason, now, &mut effect, expected);
         }
     }
     effect
@@ -392,6 +499,71 @@ mod tests {
         let state = goals.get_goal("s1").unwrap().unwrap();
         assert_eq!(state.status, GoalStatus::Done);
         assert_eq!(state.turns_used, 1, "turn bumped before judging");
+    }
+
+    #[test]
+    fn stale_generation_settle_refuses_and_leaves_new_goal_untouched() {
+        // The watcher captured generation G1 before its turn; the
+        // user cleared + re-created the goal mid-turn (G2). The
+        // fenced evaluation must refuse at the bump: no turn
+        // counted, no judge verdict applied, new goal untouched.
+        let (goals, _store) = setup();
+        let captured = goals.get_goal("s1").unwrap().unwrap();
+        let stale = captured.generation();
+        goals.clear_goal("s1").unwrap();
+        goals.create_goal("s1", "different goal", 20, 99.0).unwrap();
+        let runner = FakeRunner {
+            passed: true,
+            calls: AtomicUsize::new(0),
+        };
+        let judge = judge_with(JudgeVerdict::Done);
+        let effect = evaluate_after_turn_fenced(
+            &goals,
+            "s1",
+            "finished old task",
+            100.0,
+            &judge,
+            &runner,
+            None,
+            None,
+            &NeverWaitingProbe,
+            &|_pid| false,
+            &stale,
+        );
+        assert_eq!(effect.enqueue, None, "{effect:?}");
+        assert!(
+            effect
+                .lines
+                .iter()
+                .any(|l| l.contains("cannot count this turn")),
+            "bump refusal surfaced: {:?}",
+            effect.lines
+        );
+        let state = goals.get_goal("s1").unwrap().unwrap();
+        assert_eq!(state.goal, "different goal");
+        assert_eq!(state.status, GoalStatus::Active, "new goal not settled");
+        assert_eq!(state.turns_used, 0, "stale turn never counted");
+
+        // The CURRENT generation settles normally through the
+        // same fenced path.
+        let current = state.generation();
+        let effect = evaluate_after_turn_fenced(
+            &goals,
+            "s1",
+            "finished",
+            101.0,
+            &judge,
+            &runner,
+            None,
+            None,
+            &NeverWaitingProbe,
+            &|_pid| false,
+            &current,
+        );
+        assert_eq!(effect.enqueue, None, "{effect:?}");
+        let state = goals.get_goal("s1").unwrap().unwrap();
+        assert_eq!(state.status, GoalStatus::Done);
+        assert_eq!(state.turns_used, 1);
     }
 
     #[test]

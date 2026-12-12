@@ -107,9 +107,12 @@ pub fn yolo_env_enabled() -> bool {
     }
 }
 
-/// Sudo password configured when `SUDO_PASSWORD` is set non-empty.
-/// The value is never read beyond presence/emptiness here.
-pub fn sudo_password_configured() -> bool {
+/// Sudo password configured when `SUDO_PASSWORD` is set non-empty
+/// in the live process environment. The value is never read
+/// beyond presence/emptiness here. Snapshot-backed callers pass
+/// their resolved presence to [`build_policy_snapshot_with_sudo`]
+/// instead of consulting this.
+pub fn sudo_password_configured_in_env() -> bool {
     std::env::var(SUDO_PASSWORD_ENV)
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false)
@@ -297,6 +300,20 @@ pub fn build_policy_snapshot(
     effective_yolo: bool,
     force_unattended: bool,
 ) -> PolicySnapshot {
+    build_policy_snapshot_with_sudo(home, effective_yolo, force_unattended, None)
+}
+
+/// [`build_policy_snapshot`] with the sudo-password presence
+/// supplied by the caller: `Some(bool)` from a resolved secrets
+/// snapshot (the daemon's per-profile gate), `None` to read the
+/// live process env ([`sudo_password_configured_in_env`]). Only
+/// presence/emptiness crosses this boundary, never the value.
+pub fn build_policy_snapshot_with_sudo(
+    home: &Path,
+    effective_yolo: bool,
+    force_unattended: bool,
+    sudo_password_configured: Option<bool>,
+) -> PolicySnapshot {
     let config = read_profile_config(home);
     let mode_raw = config
         .value
@@ -313,7 +330,8 @@ pub fn build_policy_snapshot(
         unattended: config.malformed || force_unattended,
         deny_globs: config_string_list(&config.value, "approvals", "deny"),
         allowlist: config_string_list_top(&config.value, &["command_allowlist"]),
-        sudo_password_configured: sudo_password_configured(),
+        sudo_password_configured: sudo_password_configured
+            .unwrap_or_else(sudo_password_configured_in_env),
     };
     let protected_enabled = match config
         .value
@@ -801,6 +819,46 @@ fn lock_is_interpreter(verb: &str) -> bool {
             && verb.len() > 6)
 }
 
+/// Effective starting cwd for a `terminal` call: the call's
+/// `workdir` argument resolved lexically against the registry
+/// base dir (absolute stays absolute, relative joins the base,
+/// `..`/`.` normalized, `~`/`$VAR` expanded like a lock word).
+/// Gates judge relative command paths against THIS cwd — the
+/// executor runs there — never against the base alone, so a
+/// `workdir` pointing into a locked skill cannot smuggle a
+/// relative write past the lock guard. Lexical only by design:
+/// the executor independently canonicalizes and confines the
+/// workdir inside the base dir before running anything.
+pub fn effective_terminal_cwd(base_dir: &Path, workdir: Option<&str>) -> PathBuf {
+    let Some(workdir) = workdir.filter(|w| !w.trim().is_empty()) else {
+        return base_dir.to_path_buf();
+    };
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    expand_lock_word(workdir, base_dir, &env)
+}
+
+/// Terminal lock subset at an explicit starting cwd (see
+/// [`locked_terminal_refusal`] for the refusal rules; gates pass
+/// [`effective_terminal_cwd`] so a per-call `workdir` is judged
+/// where the command will actually run).
+pub fn locked_terminal_refusal_at(
+    command: &str,
+    cwd: &Path,
+    snapshot: &PolicySnapshot,
+) -> Option<String> {
+    locked_terminal_refusal_inner(command, cwd, snapshot)
+}
+
+/// Terminal lock refusal judged from the registry base dir (the
+/// no-`workdir` case of [`locked_terminal_refusal_at`]).
+pub fn locked_terminal_refusal(
+    command: &str,
+    base_dir: &Path,
+    snapshot: &PolicySnapshot,
+) -> Option<String> {
+    locked_terminal_refusal_inner(command, base_dir, snapshot)
+}
+
 /// Terminal lock subset (upstream `command_refusal`, honestly
 /// subsetted): refuse when a redirect target, a write-verb
 /// operand, an in-place editor target, a `find -delete/-exec`
@@ -809,7 +867,7 @@ fn lock_is_interpreter(verb: &str) -> bool {
 /// skill or on the lock record; refuse `curator unlock` token
 /// sequences outright. `cd` only retargets later relative paths.
 /// Scripts writing through their own logic are not seen.
-pub fn locked_terminal_refusal(
+fn locked_terminal_refusal_inner(
     command: &str,
     base_dir: &Path,
     snapshot: &PolicySnapshot,
@@ -1378,4 +1436,107 @@ pub fn estop_disengage(profile_home: &Path) -> bool {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_terminal_cwd_resolves_workdir_against_base() {
+        let base = PathBuf::from("/tmp/hermes-test-base");
+        assert_eq!(effective_terminal_cwd(&base, None), base);
+        assert_eq!(effective_terminal_cwd(&base, Some("  ")), base);
+        assert_eq!(
+            effective_terminal_cwd(&base, Some("skills/alpha")),
+            base.join("skills").join("alpha")
+        );
+        assert_eq!(
+            effective_terminal_cwd(&base, Some("skills/alpha/../beta")),
+            base.join("skills").join("beta"),
+            "`..` segments normalize lexically"
+        );
+        assert_eq!(
+            effective_terminal_cwd(&base, Some("/elsewhere/dir")),
+            PathBuf::from("/elsewhere/dir"),
+            "absolute workdir stays absolute"
+        );
+        assert_eq!(
+            effective_terminal_cwd(&base, Some("./skills/./alpha")),
+            base.join("skills").join("alpha")
+        );
+    }
+
+    #[test]
+    fn locked_terminal_refusal_at_judges_relative_writes_from_workdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skill_dir = home.join("skills").join("alpha");
+        std::fs::create_dir_all(&skill_dir).expect("skill dir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: test skill\n---\nbody\n",
+        )
+        .expect("skill file");
+        let ledger_path = home.join("skills").join(".usage.json");
+        let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).expect("ledger");
+        ledger.set_locked("alpha", true).expect("lock");
+        drop(ledger);
+        let snapshot = build_policy_snapshot(home, false, true);
+        // Judged from the base dir, a relative `rm` names a base
+        // path outside the locked skill: no refusal (the escape).
+        assert!(
+            locked_terminal_refusal("rm notes.txt", home, &snapshot).is_none(),
+            "base-cwd judgement misses the locked target"
+        );
+        // Judged from the effective workdir inside the locked
+        // skill, the same relative write refuses.
+        let cwd = effective_terminal_cwd(home, Some("skills/alpha"));
+        let refusal =
+            locked_terminal_refusal_at("rm notes.txt", &cwd, &snapshot).expect("lock refusal");
+        assert!(refusal.contains("locked"), "{refusal}");
+        // A workdir outside the locked skill still passes.
+        let cwd = effective_terminal_cwd(home, Some("notes"));
+        assert!(
+            locked_terminal_refusal_at("rm notes.txt", &cwd, &snapshot).is_none(),
+            "unlocked workdir must not refuse"
+        );
+        // `..` in the workdir that lands back inside the locked
+        // skill refuses too (lexical normalization).
+        let cwd = effective_terminal_cwd(home, Some("notes/../skills/alpha"));
+        assert!(
+            locked_terminal_refusal_at("rm notes.txt", &cwd, &snapshot).is_some(),
+            "normalized workdir into the locked skill must refuse"
+        );
+    }
+
+    #[test]
+    fn snapshot_sudo_presence_override_wins_over_env() {
+        // `Some(_)` is authoritative (snapshot-backed gates);
+        // `None` keeps the live-env read exactly as before.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        assert!(
+            build_policy_snapshot_with_sudo(home, false, true, Some(true))
+                .policy
+                .sudo_password_configured
+        );
+        assert!(
+            !build_policy_snapshot_with_sudo(home, false, true, Some(false))
+                .policy
+                .sudo_password_configured
+        );
+        assert_eq!(
+            build_policy_snapshot_with_sudo(home, false, true, None)
+                .policy
+                .sudo_password_configured,
+            sudo_password_configured_in_env()
+        );
+        assert_eq!(
+            build_policy_snapshot(home, false, true)
+                .policy
+                .sudo_password_configured,
+            sudo_password_configured_in_env()
+        );
+    }
 }

@@ -24,9 +24,10 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Request, State};
 use axum::http::Uri;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Serialize;
@@ -191,15 +192,28 @@ fn dashboard_index_response(state: &RuntimeState) -> Response {
     } else {
         format!("{bootstrap}{html}")
     };
+    // Same-origin SPA fetches carry this cookie automatically, which
+    // is what authorizes mutating `/api/*` calls from the browser
+    // (see `dashboard_guard`); CLI clients send the same token as a
+    // Bearer / `X-Hermes-Token` header instead.
+    let cookie = format!(
+        "{DASHBOARD_TOKEN_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
+        state.dashboard_session_token()
+    );
     (
         [
             (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::SET_COOKIE, cookie.as_str()),
         ],
         body,
     )
         .into_response()
 }
+
+/// Cookie carrying the dashboard token from the index response to
+/// same-origin SPA API calls.
+pub const DASHBOARD_TOKEN_COOKIE: &str = "hermes_dashboard_token";
 
 /// SPA fallback: embedded files by path, the bootstrap-injected
 /// `index.html` for client routes, JSON 404 for unknown API paths.
@@ -233,6 +247,190 @@ async fn dashboard_health() -> impl IntoResponse {
     axum::Json(health_body("hermes-dashboard"))
 }
 
+/// JSON refusal for the dashboard guard (403 Host/Origin, 401 token).
+fn guard_refusal(status: StatusCode, detail: &str) -> Response {
+    let error = if status == StatusCode::UNAUTHORIZED {
+        "unauthorized"
+    } else {
+        "forbidden"
+    };
+    (
+        status,
+        axum::Json(serde_json::json!({ "error": error, "detail": detail })),
+    )
+        .into_response()
+}
+
+/// Host part of an authority (`host`, `host:port`, `[::1]:port`):
+/// brackets/port stripped, lowercased. `None` when unparseable.
+fn authority_host(authority: &str) -> Option<String> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        // Anything after `]` must be empty or `:port`.
+        let after = &rest[end + 1..];
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let host = &rest[..end];
+        return host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|_| host.to_ascii_lowercase());
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => host,
+        _ => authority,
+    };
+    if host.is_empty() || host.contains(':') || host.contains('/') || host.contains('@') {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// Whether a Host-header host names loopback: `localhost` (optional
+/// trailing dot), any `127.0.0.0/8` address, or `::1`.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether an `Origin` header value is same-origin with the request
+/// `Host` authority (scheme ignored; authority compared exactly,
+/// case-insensitively). Opaque (`null`) and unparseable origins are
+/// never same-origin.
+fn origin_matches_host(origin: &str, host_authority: &str) -> bool {
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains('/') {
+        return false;
+    }
+    authority.eq_ignore_ascii_case(host_authority.trim())
+}
+
+/// Dashboard token presented by a mutating request: `Authorization:
+/// Bearer`, `X-Hermes-Token`, or the `hermes_dashboard_token`
+/// cookie set by the index response. Any one match authorizes.
+fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
+    let header_value = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    };
+    if let Some(auth) = header_value("authorization")
+        && let Some(token) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        && state.dashboard_token_matches(token.trim())
+    {
+        return true;
+    }
+    if let Some(token) = header_value("x-hermes-token")
+        && state.dashboard_token_matches(token)
+    {
+        return true;
+    }
+    if let Some(cookie) = header_value("cookie") {
+        for pair in cookie.split(';') {
+            if let Some(value) = pair
+                .trim()
+                .strip_prefix(&format!("{DASHBOARD_TOKEN_COOKIE}="))
+                && state.dashboard_token_matches(value.trim())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Authorization layer for the dashboard listener (router layer
+/// only; handlers are unchanged and direct handler tests never see
+/// it):
+///
+/// 1. Host validation on every request (DNS-rebinding defense):
+///    the `Host` header must be present and name a loopback host
+///    (`localhost`, `127.0.0.0/8`, `::1`) — 403 otherwise.
+/// 2. Browser-write protection on mutating `/api/*` methods
+///    (anything but GET/HEAD/OPTIONS): a present `Origin` must be
+///    same-origin with `Host`, and `Sec-Fetch-Site: cross-site`
+///    refuses outright — 403. The request must then present the
+///    dashboard token (cookie from the index response for the SPA,
+///    or `Authorization: Bearer` / `X-Hermes-Token` for CLI
+///    clients) — 401 without it. Read-only GETs stay open on
+///    loopback, like the Python dashboard's loopback mode.
+async fn dashboard_guard(State(state): State<HttpState>, request: Request, next: Next) -> Response {
+    let headers = request.headers().clone();
+    let Some(host_authority) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "missing Host header; the dashboard only serves loopback Host values",
+        );
+    };
+    let Some(host) = authority_host(&host_authority) else {
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "unparseable Host header; the dashboard only serves loopback Host values",
+        );
+    };
+    if !is_loopback_host(&host) {
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "Host header is not a loopback host; refusing (DNS-rebinding defense)",
+        );
+    }
+
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let mutating_api = path.starts_with("/api/")
+        && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if mutating_api {
+        if let Some(origin) = headers
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            && !origin_matches_host(origin, &host_authority)
+        {
+            return guard_refusal(
+                StatusCode::FORBIDDEN,
+                "cross-origin Origin header; refusing mutating dashboard request",
+            );
+        }
+        if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+            && site.trim().eq_ignore_ascii_case("cross-site")
+        {
+            return guard_refusal(
+                StatusCode::FORBIDDEN,
+                "cross-site Sec-Fetch-Site; refusing mutating dashboard request",
+            );
+        }
+        if !request_token_matches(&state, &headers) {
+            return guard_refusal(
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid dashboard token; \
+                 send the hermes_dashboard_token cookie or an Authorization: Bearer token",
+            );
+        }
+    }
+    next.run(request).await
+}
+
 /// Router for the dashboard listener.
 pub fn dashboard_router(state: HttpState) -> Router {
     Router::new()
@@ -257,7 +455,8 @@ pub fn dashboard_router(state: HttpState) -> Router {
         .merge(crate::dashboard_api_targets::routes())
         .merge(crate::dashboard_api_stubs::routes())
         .fallback(dashboard_spa)
-        .with_state(state)
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, dashboard_guard))
 }
 
 #[cfg(test)]
@@ -569,5 +768,264 @@ mod tests {
         assert_eq!(status["status"], "degraded");
         assert_eq!(status["components"]["platforms"]["status"], "degraded");
         assert_eq!(status["components"]["platforms"]["connected"], 0);
+    }
+
+    #[test]
+    fn host_parsing_accepts_loopback_forms_only() {
+        for (authority, expected_host) in [
+            ("127.0.0.1:9131", Some("127.0.0.1")),
+            ("127.0.0.2:9131", Some("127.0.0.2")),
+            ("localhost:9131", Some("localhost")),
+            ("LOCALHOST", Some("localhost")),
+            ("[::1]:9131", Some("::1")),
+            ("evil.example:9131", Some("evil.example")),
+            ("0.0.0.0:9131", Some("0.0.0.0")),
+            ("", None),
+            ("[::1", None),
+            ("user@127.0.0.1:9131", None),
+        ] {
+            assert_eq!(
+                authority_host(authority),
+                expected_host.map(str::to_owned),
+                "{authority}"
+            );
+        }
+        for (host, expected) in [
+            ("127.0.0.1", true),
+            ("127.0.0.2", true),
+            ("::1", true),
+            ("localhost", true),
+            ("localhost.", true),
+            ("evil.example", false),
+            ("0.0.0.0", false),
+            ("192.0.2.1", false),
+            ("::", false),
+        ] {
+            assert_eq!(is_loopback_host(host), expected, "{host}");
+        }
+        assert!(origin_matches_host(
+            "http://127.0.0.1:9131",
+            "127.0.0.1:9131"
+        ));
+        assert!(origin_matches_host(
+            "http://LOCALHOST:9131",
+            "localhost:9131"
+        ));
+        assert!(!origin_matches_host(
+            "http://evil.example",
+            "127.0.0.1:9131"
+        ));
+        assert!(!origin_matches_host("null", "127.0.0.1:9131"));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:9131",
+            "127.0.0.1:9999"
+        ));
+    }
+
+    /// Minimal cron turn port for HTTP trigger tests: real prompt
+    /// scan, fixed output (mirrors the dashboard_api fake).
+    struct HttpFakePort;
+
+    #[async_trait::async_trait]
+    impl hermes_cron::CronTurnPort for HttpFakePort {
+        async fn preflight(&self, _home: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn assemble(
+            &self,
+            _home: &std::path::Path,
+            job: &hermes_cron::Job,
+            extra_prompt: Option<&str>,
+        ) -> Result<String, String> {
+            let mut assembled = job.payload.clone();
+            if let Some(extra) = extra_prompt
+                && !extra.trim().is_empty()
+            {
+                assembled.push_str(&format!("\n\n## Run Context\n{extra}"));
+            }
+            hermes_cron::scan_assembled_cron_prompt(&assembled, !job.skills.is_empty())
+        }
+
+        async fn run_turn(
+            &self,
+            _home: &std::path::Path,
+            _session_id: &str,
+            _prompt: &str,
+        ) -> Result<String, String> {
+            Ok("manual ran".to_owned())
+        }
+    }
+
+    /// Send one raw HTTP request over TCP and return the status
+    /// line (for Host-header cases reqwest cannot express).
+    async fn raw_status_line(addr: &str, request: &str) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("raw connect");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("raw write");
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        text.lines().next().unwrap_or("").to_owned()
+    }
+
+    #[tokio::test]
+    async fn dashboard_mutating_routes_require_token_and_loopback_host() {
+        let dir = tempfile::tempdir().expect("tempdir home");
+        let state = Arc::new(RuntimeState::new(31337, dir.path().to_path_buf()));
+        state.set_cron_turn_port(Arc::new(HttpFakePort));
+        let job_id = {
+            let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("store");
+            let input = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(30).expect("interval"),
+                "ping",
+            );
+            store
+                .create_job(&input, &jiff::ZonedDateTime::now())
+                .expect("seed job")
+                .id
+        };
+        let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+        let token = state.dashboard_session_token().to_owned();
+        let cookie = format!("{DASHBOARD_TOKEN_COOKIE}={token}");
+        let trigger_url = format!("{base}/api/cron/jobs/{job_id}/trigger");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client");
+
+        // Read-only GET stays open on loopback without a token.
+        let resp = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("GET status transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // The index response issues the HttpOnly SameSite cookie.
+        let resp = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .expect("GET / transport");
+        let set_cookie = resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(
+            set_cookie.contains(&cookie)
+                && set_cookie.contains("HttpOnly")
+                && set_cookie.contains("SameSite=Strict"),
+            "index sets token cookie: {set_cookie}"
+        );
+
+        // Mutating trigger with no token at all: 401 at the guard.
+        let resp = client
+            .post(&trigger_url)
+            .body("{}")
+            .send()
+            .await
+            .expect("trigger without token transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = resp.json().await.expect("401 json");
+        assert_eq!(body["error"], "unauthorized");
+
+        // Wrong token: still 401.
+        let resp = client
+            .post(&trigger_url)
+            .bearer_auth("not-the-token")
+            .body("{}")
+            .send()
+            .await
+            .expect("trigger wrong token transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Cookie + same-origin Origin: reaches the handler and runs.
+        let resp = client
+            .post(&trigger_url)
+            .header("cookie", &cookie)
+            .header("origin", format!("http://{addr}"))
+            .body("{}")
+            .send()
+            .await
+            .expect("trigger with cookie transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.expect("trigger json");
+        assert_eq!(body["executed"], true, "cookie trigger executed: {body}");
+        assert_eq!(body["success"], true);
+
+        // Bearer and X-Hermes-Token headers authorize too.
+        for resp in [
+            client
+                .post(format!("{base}/api/auth/ws-ticket"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("ws-ticket bearer transport"),
+            client
+                .post(format!("{base}/api/auth/ws-ticket"))
+                .header("x-hermes-token", &token)
+                .send()
+                .await
+                .expect("ws-ticket header transport"),
+        ] {
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        }
+
+        // Cross-origin Origin refuses 403 even with a valid cookie.
+        let resp = client
+            .post(&trigger_url)
+            .header("cookie", &cookie)
+            .header("origin", "http://evil.example")
+            .body("{}")
+            .send()
+            .await
+            .expect("cross-origin trigger transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Cross-site fetch metadata refuses 403 likewise.
+        let resp = client
+            .post(&trigger_url)
+            .header("cookie", &cookie)
+            .header("sec-fetch-site", "cross-site")
+            .body("{}")
+            .send()
+            .await
+            .expect("cross-site trigger transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Bad Host (raw request): 403 DNS-rebinding defense.
+        let status_line = raw_status_line(
+            addr,
+            &format!(
+                "POST /api/cron/jobs/{job_id}/trigger HTTP/1.1\r\n\
+                 Host: evil.example\r\nCookie: {cookie}\r\n\
+                 Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            status_line.contains(" 403 "),
+            "bad Host refused: {status_line}"
+        );
+
+        // Missing Host (HTTP/1.0 raw request): 403.
+        let status_line = raw_status_line(
+            addr,
+            "GET /api/status HTTP/1.0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            status_line.contains(" 403 "),
+            "missing Host refused: {status_line}"
+        );
     }
 }

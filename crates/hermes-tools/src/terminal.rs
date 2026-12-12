@@ -289,10 +289,26 @@ async fn terminal_payload(base_dir: &Path, args: &Value) -> Value {
             );
             let truncated = truncate_head_tail(&combined, DEFAULT_MAX_BYTES, "OUTPUT");
             let cleaned = strip_ansi(&truncated).trim().to_string();
-            json!({
-                "output": cleaned,
-                "exit_code": exit_code_of(&output.status),
-            })
+            let exit_code = exit_code_of(&output.status);
+            if exit_code == 0 {
+                json!({
+                    "output": cleaned,
+                    "exit_code": exit_code,
+                })
+            } else {
+                // Nonzero exit is a failed tool call, not a success:
+                // carrying `error` makes the registry envelope mark
+                // `is_error: true` (aligned with every other tool's
+                // failure shape) while `output` stays attached for
+                // the model. Evidence counters downstream rely on
+                // this flag and must never count a failed command
+                // as successful work.
+                json!({
+                    "output": cleaned,
+                    "exit_code": exit_code,
+                    "error": format!("command exited with code {exit_code}"),
+                })
+            }
         }
         Ok(Err(error)) => fg_error(format!("Command execution failed: {error}"), 126),
         Err(_) => fg_error(

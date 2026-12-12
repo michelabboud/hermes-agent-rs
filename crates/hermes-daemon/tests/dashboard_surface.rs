@@ -78,7 +78,8 @@ fn local_asset_paths(html: &str) -> Vec<String> {
 #[tokio::test]
 async fn spa_index_assets_and_api_surface_all_serve() {
     let dir = tempfile::tempdir().expect("tempdir home");
-    let base = serve_on_ephemeral(dashboard_router(test_state(dir.path()))).await;
+    let state = test_state(dir.path());
+    let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
     let client = client();
 
     // --- SPA index -------------------------------------------------
@@ -212,8 +213,21 @@ async fn spa_index_assets_and_api_surface_all_serve() {
     );
 
     // --- WS ticket ---------------------------------------------------
+    // Mutating /api/* routes require the dashboard token at the HTTP
+    // layer: without it the guard refuses 401 before the handler.
     let resp = client
         .post(format!("{base}/api/auth/ws-ticket"))
+        .send()
+        .await
+        .expect("POST ws-ticket without token transport");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "POST /api/auth/ws-ticket without a token must be 401"
+    );
+    let resp = client
+        .post(format!("{base}/api/auth/ws-ticket"))
+        .bearer_auth(state.dashboard_session_token())
         .send()
         .await
         .expect("POST ws-ticket transport");

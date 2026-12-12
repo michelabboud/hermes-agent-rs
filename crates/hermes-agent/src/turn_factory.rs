@@ -126,11 +126,16 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
     matches!(tier, "priority" | "ultrafast").then(|| tier.to_owned())
 }
 
-/// Process-env keys the transport factory resolves. Only these are
-/// captured into a [`ProcessEnvSnapshot`]: the daemon holds other
-/// variables (tokens for unrelated surfaces) in the real process
-/// env only, never copied into per-profile secret snapshots.
-pub const TRANSPORT_ENV_KEYS: [&str; 7] = [
+/// Process-env keys the resolution plumbing reads: the transport
+/// keys, plus `HERMES_NO_TERMINAL_TOOL` (terminal registration) and
+/// `SUDO_PASSWORD` (sudo-stdin presence). Only these are captured
+/// into a [`ProcessEnvSnapshot`]: the daemon holds other variables
+/// (tokens for unrelated surfaces) in the real process env only,
+/// never copied into per-profile secret snapshots. Capturing the
+/// two gating keys is what lets a snapshot-backed caller resolve
+/// them per profile (`.env` layer included) instead of reading
+/// live process env at dispatch time.
+pub const CAPTURED_ENV_KEYS: [&str; 9] = [
     "OPENAI_API_KEY",
     "HERMES_LLM_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -138,7 +143,27 @@ pub const TRANSPORT_ENV_KEYS: [&str; 7] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
     "HERMES_LLM_BASE_URL",
     "HERMES_LLM_MODEL",
+    "HERMES_NO_TERMINAL_TOOL",
+    "SUDO_PASSWORD",
 ];
+
+/// Captured value for one key: `Some(value)` when readable UTF-8,
+/// `Some("")` when the variable is present but not UTF-8, `None`
+/// when unset. The empty sentinel preserves the pre-snapshot
+/// `var_os` presence discipline byte-for-byte: under the old
+/// load-if-absent `.env` layering a non-UTF8 shell value blocked
+/// the `.env` layer for that key, while `std::env::var` based
+/// resolution then read it as missing — so downstream empty
+/// filtering fails loudly instead of silently using the `.env`
+/// value. (Set-but-empty shell values already captured as `""`
+/// behave identically.)
+fn captured_value(key: &str) -> Option<String> {
+    match std::env::var(key) {
+        Ok(value) => Some(value),
+        Err(_) if std::env::var_os(key).is_some() => Some(String::new()),
+        Err(_) => None,
+    }
+}
 
 /// Real process environment, captured once. The daemon captures
 /// this a single time at startup and shares the `Arc` across its
@@ -155,13 +180,13 @@ pub struct ProcessEnvSnapshot {
 }
 
 impl ProcessEnvSnapshot {
-    /// Capture the [`TRANSPORT_ENV_KEYS`] currently set in the
-    /// process environment (UTF-8 values; a non-UTF-8 value reads
-    /// as unset, exactly as `std::env::var` based resolution did).
+    /// Capture the [`CAPTURED_ENV_KEYS`] currently set in the
+    /// process environment. A present-but-non-UTF8 value captures
+    /// as set-but-empty (see `captured_value`), never as unset.
     pub fn capture() -> Self {
-        let vars = TRANSPORT_ENV_KEYS
+        let vars = CAPTURED_ENV_KEYS
             .iter()
-            .filter_map(|key| std::env::var(key).ok().map(|v| ((*key).to_owned(), v)))
+            .filter_map(|key| captured_value(key).map(|v| ((*key).to_owned(), v)))
             .collect();
         Self { vars }
     }
@@ -200,8 +225,13 @@ impl ProcessEnvSnapshot {
 /// in the daemon (many profiles, one process) the first profile's
 /// values would have won forever and could be sent to a later
 /// profile's endpoint. Missing or malformed files contribute
-/// nothing. Resolution reads only this struct (via `get`); nothing
-/// here prints values.
+/// nothing. The file layer parses with [`parse_profile_dotenv`]
+/// (no `$VAR` interpolation from live env). Resolution reads only
+/// this struct (via `get`); nothing here prints values. Snapshot
+/// values are resolution inputs only: arbitrary `.env` variables
+/// beyond the named resolution keys never leak into subprocess
+/// environments (the terminal tool inherits the real process env,
+/// not this snapshot).
 #[derive(Clone, Default)]
 pub struct ProfileSecrets {
     vars: std::collections::HashMap<String, String>,
@@ -216,13 +246,13 @@ impl ProfileSecrets {
     pub fn load(env: &ProcessEnvSnapshot, profile_home: &Path, python_root: Option<&Path>) -> Self {
         let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for home in std::iter::once(profile_home).chain(python_root) {
+            // Non-UTF8 file bytes fail `read_to_string` and the
+            // whole file contributes nothing — the pre-snapshot
+            // behavior, kept byte-faithful (no lossy salvage).
             let Ok(text) = std::fs::read_to_string(home.join(".env")) else {
                 continue;
             };
-            let Ok(parsed) = hermes_config::parse_dotenv_layer(&text) else {
-                continue;
-            };
-            for (key, value) in parsed {
+            for (key, value) in parse_profile_dotenv(&text) {
                 vars.entry(key).or_insert(value);
             }
         }
@@ -241,6 +271,118 @@ impl ProfileSecrets {
     /// Resolved value for `key` under the precedence above.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.get(key).map(String::as_str)
+    }
+}
+
+/// Parse one `.env` file's text for [`ProfileSecrets::load`]:
+/// a leading BOM is stripped, blank and `#` comment lines are
+/// skipped, an `export ` prefix is accepted, keys are trimmed,
+/// and duplicate keys are last-wins within the file. A malformed
+/// line (no `=`, invalid key, unterminated quote, unknown escape,
+/// or trailing junk after an unquoted value) is skipped on its
+/// own — the rest of the file still parses.
+///
+/// This deliberately does NOT use `dotenvy` (the parser behind
+/// `hermes_config::parse_dotenv_layer`): `dotenvy` substitutes
+/// `$VAR`/`${VAR}` references from the live process environment
+/// before falling back to earlier lines in the same file, so in
+/// the multi-profile daemon one profile's `.env` value could be
+/// silently rewritten from another profile's ambient env. Here
+/// `$` is an ordinary character everywhere — single-quoted,
+/// double-quoted, and unquoted values all stay literal. Quote
+/// and escape handling otherwise mirrors `dotenvy`'s value
+/// grammar: single quotes are fully literal, double quotes
+/// process `\\`, `\'`, `\"`, `\$`, `\ ` and `\n` escapes, and an
+/// unquoted value ends at the first whitespace (only a trailing
+/// `#` comment may follow). Values are single-line; a quote left
+/// open at end of line makes that line malformed.
+fn parse_profile_dotenv(text: &str) -> std::collections::HashMap<String, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut rest = line;
+        if let Some(after_export) = rest.strip_prefix("export")
+            && after_export.starts_with(|c: char| c.is_whitespace())
+        {
+            rest = after_export.trim_start();
+        }
+        let Some((key, raw_value)) = rest.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let valid_key = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valid_key {
+            continue;
+        }
+        if let Some(value) = parse_profile_dotenv_value(raw_value.trim_start()) {
+            out.insert(key.to_owned(), value);
+        }
+    }
+    out
+}
+
+/// One `.env` value under the grammar in [`parse_profile_dotenv`]
+/// (`raw` already left-trimmed; leading whitespace before a quote
+/// is not part of the value). `None` marks the line malformed.
+fn parse_profile_dotenv_value(raw: &str) -> Option<String> {
+    let mut strong_quote = false;
+    let mut weak_quote = false;
+    let mut escaped = false;
+    let mut expecting_end = false;
+    let mut output = String::new();
+    for c in raw.chars() {
+        if expecting_end {
+            if c == ' ' || c == '\t' {
+                continue;
+            } else if c == '#' {
+                break;
+            } else {
+                return None;
+            }
+        } else if escaped {
+            match c {
+                '\\' | '\'' | '"' | '$' | ' ' => output.push(c),
+                'n' => output.push('\n'),
+                _ => return None,
+            }
+            escaped = false;
+        } else if strong_quote {
+            if c == '\'' {
+                strong_quote = false;
+            } else {
+                output.push(c);
+            }
+        } else if weak_quote {
+            if c == '"' {
+                weak_quote = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else {
+                output.push(c);
+            }
+        } else if c == '\'' {
+            strong_quote = true;
+        } else if c == '"' {
+            weak_quote = true;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == ' ' || c == '\t' {
+            expecting_end = true;
+        } else {
+            output.push(c);
+        }
+    }
+    if strong_quote || weak_quote || escaped {
+        None
+    } else {
+        Some(output)
     }
 }
 
@@ -400,6 +542,63 @@ pub fn chat_wire_for(configured_provider: Option<&str>, model: &str) -> Result<J
              (supported: openai, anthropic, openai-codex)"
         )),
     }
+}
+
+/// Effective provider slug for model listing: the configured
+/// `model.provider` when set and not `auto`, else the model-name
+/// prefix (`anthropic/...`, `openai-codex/...`, any other
+/// `slug/...`), else bare-`claude*` infers `anthropic`, else
+/// `openai`. Unlike [`chat_wire_for`] an unknown named provider
+/// is passed through as its slug so listing can answer honestly
+/// (no live catalog) instead of erroring.
+pub fn effective_model_provider_at(home: &Path, model: &str) -> String {
+    if let Some(provider) = config_model_provider_at(home) {
+        let slug = provider.trim().to_lowercase();
+        if !slug.is_empty() && slug != "auto" {
+            return slug;
+        }
+    }
+    let lower = model.trim().to_lowercase();
+    if let Some((prefix, _rest)) = lower.split_once('/') {
+        if prefix.is_empty() || prefix == "openai" {
+            return "openai".to_owned();
+        }
+        return prefix.to_owned();
+    }
+    if lower.starts_with("claude") {
+        return "anthropic".to_owned();
+    }
+    "openai".to_owned()
+}
+
+/// Model listing for one home's effective provider: resolves the
+/// slug ([`effective_model_provider_at`]), then the wire's key and
+/// base through the same judge resolution the chat path uses, and
+/// lists via the shared `hermes-llm` listing (live when a key is
+/// configured, fail-soft curated otherwise). Blocking: call from
+/// a blocking thread, never inside a tokio runtime task. Key
+/// values never appear in the returned listing.
+pub fn model_listing_at(
+    home: &Path,
+    secrets: &ProfileSecrets,
+    model: &str,
+) -> hermes_llm::ModelListing {
+    let slug = effective_model_provider_at(home, model);
+    let wire = match slug.as_str() {
+        "anthropic" | "claude" => Some(JudgeWire::Anthropic),
+        "openai-codex" | "codex" => Some(JudgeWire::Codex),
+        "openai" => Some(JudgeWire::OpenAi),
+        _ => None,
+    };
+    let (key, base) = match wire {
+        Some(wire) => (
+            resolve_judge_key(wire, "", home, secrets),
+            resolve_judge_base(wire, "", home, secrets),
+        ),
+        None => (None, String::new()),
+    };
+    let current = model.rsplit('/').next().unwrap_or(model);
+    hermes_llm::list_provider_models_blocking(&slug, &base, key.as_deref(), current)
 }
 
 pub fn judge_env_key(envs: &[&str], secrets: &ProfileSecrets) -> Option<String> {
@@ -1044,6 +1243,20 @@ pub fn terminal_tool_allowed(backend: &str) -> bool {
     backend.trim().eq_ignore_ascii_case("local")
 }
 
+/// Whether `HERMES_NO_TERMINAL_TOOL=1` disables the terminal tool
+/// for a registry. With a [`ProfileSecrets`] snapshot the value
+/// resolves through it — captured process env over the profile
+/// `.env` layering — so a profile `.env` setting counts again
+/// without any process-env injection. `None` (a caller holding no
+/// snapshot) falls back to the live process env, the pre-snapshot
+/// behavior for those paths.
+pub fn terminal_disabled(secrets: Option<&ProfileSecrets>) -> bool {
+    match secrets {
+        Some(secrets) => secrets.get("HERMES_NO_TERMINAL_TOOL") == Some("1"),
+        None => std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() == Ok("1"),
+    }
+}
+
 /// Cap on preloaded skill body characters per skill, mirroring the
 /// `skill_view` tool's cap so a run prompt cannot be flooded.
 pub const MAX_CRON_SKILL_CHARS: usize = 200_000;
@@ -1099,13 +1312,17 @@ static TERMINAL_BACKEND_NOTICE: std::sync::Once = std::sync::Once::new();
 /// ticker: real file tools, search, and skill view, plus the
 /// terminal tool when the profile backend allows it (local only;
 /// `HERMES_NO_TERMINAL_TOOL=1` omits it, mirroring the CLI). The
-/// CLI layers its `memory` and `cronjob_manage` tools on top of
-/// this builder; unattended cron turns deliberately do not get
+/// disable flag resolves through `secrets` when given (see
+/// [`terminal_disabled`]); snapshot values stay resolution-only
+/// and never enter a subprocess environment. The CLI layers its
+/// `memory` and `cronjob_manage` tools on top of this builder;
+/// unattended cron turns deliberately do not get
 /// `cronjob_manage` (a scheduled job must not silently schedule
 /// more unattended work through the daemon gate).
 pub fn build_core_tool_registry(
     skills_roots: &[PathBuf],
     profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
@@ -1127,7 +1344,7 @@ pub fn build_core_tool_registry(
         )
         .map_err(|e| e.to_string())?;
     let backend = config_terminal_backend_at(profile_home);
-    if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() != Ok("1") {
+    if !terminal_disabled(secrets) {
         if terminal_tool_allowed(&backend) {
             registry.register_terminal().map_err(|e| e.to_string())?;
         } else {
@@ -1162,11 +1379,18 @@ fn blocked_envelope(message: String) -> serde_json::Value {
 /// patterns, and the project-`.hermes` rule) deny, and the
 /// approval-required write classes (`~/.ssh/config`, shell rc
 /// files) deny — there is no human to ask. Yolo/mode-off
-/// auto-allow is stripped for unattended turns; an exact
-/// operator allowlist entry still allows via the shared
-/// decision. `execute_code` Python is classified as Python
-/// (never shell) and always denied unattended. Every other
-/// tool delegates untouched.
+/// auto-allow is stripped for unattended turns, and the shared
+/// decision denies Dangerous commands unattended before the
+/// operator allowlist is consulted, so no allowlist glob
+/// authorizes them. `execute_code` Python is classified as
+/// Python (never shell) and always denied unattended. Every
+/// other tool delegates untouched. Terminal relative paths
+/// judge from the call's effective cwd (its `workdir` argument
+/// resolved against the base dir), where the executor runs.
+/// This gate adds no tools: the core registry carries neither
+/// `delegate_task` nor `cronjob_manage`, and callers that layer
+/// those tools under this gate must carry the same gate into
+/// their child turns (the CLI does; see its turn runners).
 pub struct DenyPromptRegistry {
     inner: Arc<dyn ToolRegistry>,
     /// Profile home the policy snapshot is built from.
@@ -1177,6 +1401,25 @@ pub struct DenyPromptRegistry {
     attempted: std::sync::atomic::AtomicUsize,
     /// Calls this gate blocked (policy, locks, protected writes).
     blocked: std::sync::atomic::AtomicUsize,
+    /// `SUDO_PASSWORD` presence resolved at construction:
+    /// `Some(bool)` from a [`ProfileSecrets`] snapshot (see
+    /// [`Self::new_with_secrets`]), `None` to read the live
+    /// process env per snapshot (the pre-snapshot behavior for
+    /// callers holding no snapshot). Only presence/emptiness is
+    /// kept, never the value.
+    sudo_password_configured: Option<bool>,
+    /// Cooperative cancellation: once the token is cancelled,
+    /// dispatch refuses every further call before the inner
+    /// registry runs (recorded as failed evidence) so a worker
+    /// whose lease was lost or whose driver is shutting down
+    /// stops promptly instead of executing tools nobody owns.
+    cancel: Option<crate::CancellationToken>,
+    /// Per-call evidence in dispatch order: every call that
+    /// reached this gate, with `success` true only when the
+    /// inner registry returned a non-error result. Gate-blocked
+    /// calls, unknown-tool/argument-error envelopes, dispatch
+    /// errors, and cancelled calls all record `success: false`.
+    evidence: std::sync::Mutex<Vec<ToolEvidence>>,
 }
 
 impl DenyPromptRegistry {
@@ -1187,12 +1430,80 @@ impl DenyPromptRegistry {
             base_dir,
             attempted: std::sync::atomic::AtomicUsize::new(0),
             blocked: std::sync::atomic::AtomicUsize::new(0),
+            sudo_password_configured: None,
+            cancel: None,
+            evidence: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Gate whose sudo-password presence resolves through the
+    /// caller's [`ProfileSecrets`] snapshot (captured process env
+    /// over the profile `.env` layering) instead of live process
+    /// env — the daemon shape, where one process serves many
+    /// profiles and a profile `.env` `SUDO_PASSWORD` must count
+    /// for that profile only. Absence in the snapshot is
+    /// authoritative (`Some(false)`): the snapshot already folds
+    /// in the captured process env.
+    pub fn new_with_secrets(
+        inner: Arc<dyn ToolRegistry>,
+        profile_home: PathBuf,
+        base_dir: PathBuf,
+        secrets: &ProfileSecrets,
+    ) -> Self {
+        Self {
+            inner,
+            profile_home,
+            base_dir,
+            attempted: std::sync::atomic::AtomicUsize::new(0),
+            blocked: std::sync::atomic::AtomicUsize::new(0),
+            sudo_password_configured: Some(
+                secrets
+                    .get("SUDO_PASSWORD")
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false),
+            ),
+            cancel: None,
+            evidence: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Attach the cooperative cancellation token checked at
+    /// every dispatch (builder, before the gate is shared).
+    pub fn with_cancel_token(mut self, token: crate::CancellationToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// Record one dispatch's evidence (see the `evidence` field).
+    fn record_evidence(&self, name: &str, success: bool) {
+        self.evidence
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(ToolEvidence {
+                name: name.to_owned(),
+                success,
+            });
+    }
+
+    /// Per-call tool evidence recorded this run, in dispatch
+    /// order. Callers gate terminal booking on this (see
+    /// [`UnattendedTurnOutcome::satisfies_completion`]), never
+    /// on attempt counts alone.
+    pub fn evidence(&self) -> Vec<ToolEvidence> {
+        self.evidence
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     /// Fresh unattended snapshot for one dispatch.
     fn snapshot(&self) -> crate::policy::PolicySnapshot {
-        crate::policy::build_policy_snapshot(&self.profile_home, false, true)
+        crate::policy::build_policy_snapshot_with_sudo(
+            &self.profile_home,
+            false,
+            true,
+            self.sudo_password_configured,
+        )
     }
 
     /// Snapshot policy with yolo/mode-off auto-allow stripped:
@@ -1231,13 +1542,15 @@ impl DenyPromptRegistry {
         }
     }
 
-    fn gate_terminal(&self, command: &str) -> Option<serde_json::Value> {
+    fn gate_terminal(&self, command: &str, workdir: Option<&str>) -> Option<serde_json::Value> {
         let snapshot = self.snapshot();
         // Skill-lock hard-deny before classification (same guard
         // order as the CLI gate): no allowlist entry bypasses it.
-        if let Some(text) =
-            crate::policy::locked_terminal_refusal(command, &self.base_dir, &snapshot)
-        {
+        // Relative paths judge from the call's effective cwd
+        // (`workdir` resolved against the base), where the
+        // executor will run — never the base alone.
+        let cwd = crate::policy::effective_terminal_cwd(&self.base_dir, workdir);
+        if let Some(text) = crate::policy::locked_terminal_refusal_at(command, &cwd, &snapshot) {
             return Some(blocked_envelope(format!("BLOCKED: {text}")));
         }
         let policy = Self::unattended_policy(&snapshot);
@@ -1345,16 +1658,35 @@ impl ToolRegistry for DenyPromptRegistry {
     ) -> hermes_contracts::ContractsResult<serde_json::Value> {
         self.attempted
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let name = call.name.clone();
+        // Cooperative cancellation first: a cancelled worker
+        // (lease lost, driver shutting down) runs no further
+        // tools. The refusal envelope lets the agent loop reach
+        // its own token check and settle the turn interrupted.
+        if let Some(token) = &self.cancel
+            && token.is_cancelled()
+        {
+            self.record_evidence(&name, false);
+            return Ok(blocked_envelope(
+                "turn cancelled before tool dispatch; the tool call was not run".to_owned(),
+            ));
+        }
         if call.name == hermes_tools::TERMINAL_NAME
             && let Some(command) = call
                 .arguments
                 .get("command")
                 .and_then(serde_json::Value::as_str)
                 .filter(|c| !c.trim().is_empty())
-            && let Some(blocked) = self.gate_terminal(command)
+            && let Some(blocked) = self.gate_terminal(
+                command,
+                call.arguments
+                    .get("workdir")
+                    .and_then(serde_json::Value::as_str),
+            )
         {
             self.blocked
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.record_evidence(&name, false);
             return Ok(blocked);
         }
         // execute_code is not registered on core daemon turns
@@ -1371,6 +1703,7 @@ impl ToolRegistry for DenyPromptRegistry {
             let blocked = self.gate_python(code);
             self.blocked
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.record_evidence(&name, false);
             return Ok(blocked);
         }
         if matches!(
@@ -1380,9 +1713,22 @@ impl ToolRegistry for DenyPromptRegistry {
         {
             self.blocked
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.record_evidence(&name, false);
             return Ok(blocked);
         }
-        self.inner.dispatch(call).await
+        let result = self.inner.dispatch(call).await;
+        // Success means the tool actually succeeded: an `Ok`
+        // carrying an error envelope (unknown tool, argument
+        // error, nonzero terminal exit, …) is a failed call,
+        // and a dispatch `Err` is a failed call too. Counting
+        // gate-passed calls as evidence would book Done on work
+        // that never happened.
+        let success = match &result {
+            Ok(value) => !hermes_tools::tool_result_is_error(value),
+            Err(_) => false,
+        };
+        self.record_evidence(&name, success);
+        result
     }
 }
 
@@ -1629,15 +1975,68 @@ async fn seed_cron_system_once(
     Ok(())
 }
 
-/// Outcome of one unattended turn: the final text plus the
-/// deny-prompt gate's tool evidence (calls attempted vs blocked
-/// before dispatch). Callers with a completion protocol (the
-/// kanban daemon worker) gate terminal booking on
-/// [`Self::tools_dispatched`] — a bare text reply with no tool
-/// ever dispatched is not evidence any work happened.
+/// One dispatched tool call's recorded outcome: the tool name
+/// and whether it actually succeeded. `success` is false for
+/// gate-blocked calls, error envelopes (unknown tool, argument
+/// errors, nonzero `terminal` exits), dispatch errors, and
+/// calls refused after cancellation — gate passage alone never
+/// counts as success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolEvidence {
+    pub name: String,
+    pub success: bool,
+}
+
+/// Tools whose successful execution changes the world (writes,
+/// patches, shell commands, code execution, skill/memory/job
+/// management). Reads, search, and views are deliberately
+/// absent: observing the workspace is not doing the work, so a
+/// turn that only read files carries no completion evidence.
+/// (`terminal` counts only on success — a nonzero exit records
+/// `success: false`; `memory` and `cronjob_manage` are the
+/// CLI-registered write tools of those names.)
+pub const MUTATING_TOOLS: &[&str] = &[
+    hermes_tools::WRITE_FILE_NAME,
+    hermes_tools::PATCH_NAME,
+    hermes_tools::TERMINAL_NAME,
+    hermes_tools::EXECUTE_CODE_NAME,
+    hermes_tools::SKILL_MANAGE_NAME,
+    "memory",
+    "cronjob_manage",
+];
+
+/// Completion-evidence predicate over recorded tool evidence:
+/// at least one successful mutating tool (see
+/// [`MUTATING_TOOLS`]). Unknown tools and failed calls never
+/// satisfy it, whatever their recorded success flag.
+pub fn completion_evidence_satisfied(evidence: &[ToolEvidence]) -> bool {
+    evidence
+        .iter()
+        .any(|entry| entry.success && MUTATING_TOOLS.contains(&entry.name.as_str()))
+}
+
+/// Outcome of one unattended turn: the final text, whether the
+/// turn completed, and the deny-prompt gate's per-tool evidence.
+/// Callers with a completion protocol (the kanban daemon and
+/// TUI workers) book terminal states from
+/// [`Self::satisfies_completion`] — a bare text reply, however
+/// confident, is not evidence any work happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnattendedTurnOutcome {
     pub text: String,
+    /// The turn completed normally (not failed/interrupted and
+    /// not cut short). `false` outcomes still carry their
+    /// partial text and evidence for honest failure reporting;
+    /// text-delivering callers refuse them via
+    /// [`Self::require_completed_text`].
+    pub completed: bool,
+    /// The turn was interrupted (cancellation, stream break, …).
+    pub interrupted: bool,
+    /// Machine exit reason from the turn (`text_response`,
+    /// `budget_exhausted`, …), named in refusal messages.
+    pub turn_exit_reason: String,
+    /// Per-call tool evidence in dispatch order.
+    pub evidence: Vec<ToolEvidence>,
     /// Tool calls that reached the deny-prompt gate.
     pub tools_attempted: usize,
     /// Calls the gate blocked before dispatch.
@@ -1645,9 +2044,54 @@ pub struct UnattendedTurnOutcome {
 }
 
 impl UnattendedTurnOutcome {
-    /// Calls the gate let through to the real registry (ran).
-    pub fn tools_dispatched(&self) -> usize {
-        self.tools_attempted.saturating_sub(self.tools_blocked)
+    /// Build the outcome from a finished turn result plus the
+    /// gate evidence recorded during it. Shared by the daemon
+    /// turn factory and the CLI unattended runner so both paths
+    /// type completion identically.
+    pub fn from_turn_result(
+        result: &crate::TurnResult,
+        evidence: Vec<ToolEvidence>,
+        tools_attempted: usize,
+        tools_blocked: usize,
+    ) -> Self {
+        Self {
+            text: result.final_response.clone().unwrap_or_default(),
+            // A completed turn with no final response at all did
+            // not deliver; treat it as not completed.
+            completed: result.completed
+                && !result.failed
+                && !result.interrupted
+                && result.final_response.is_some(),
+            interrupted: result.interrupted,
+            turn_exit_reason: result.turn_exit_reason.clone(),
+            evidence,
+            tools_attempted,
+            tools_blocked,
+        }
+    }
+
+    /// The Done predicate: the turn completed AND at least one
+    /// successful mutating tool ran (see
+    /// [`completion_evidence_satisfied`]). Everything else —
+    /// text-only replies, read-only turns, failed-tool turns —
+    /// must book a non-Done terminal state.
+    pub fn satisfies_completion(&self) -> bool {
+        self.completed && completion_evidence_satisfied(&self.evidence)
+    }
+
+    /// Acceptance fence for text-delivering callers (cron,
+    /// goals): only a completed turn delivers its text. A
+    /// failed/interrupted/incomplete turn is refused with an
+    /// honest error naming the exit reason instead of
+    /// delivering partial text as if the work had finished.
+    pub fn require_completed_text(&self) -> Result<String, String> {
+        if self.completed {
+            Ok(self.text.clone())
+        } else if self.interrupted {
+            Err(format!("turn interrupted ({})", self.turn_exit_reason))
+        } else {
+            Err(format!("incomplete turn ({})", self.turn_exit_reason))
+        }
     }
 }
 
@@ -1682,14 +2126,15 @@ pub async fn run_cron_turn(
         "cron",
     )
     .await
-    .map(|outcome| outcome.text)
+    .and_then(|outcome| outcome.require_completed_text())
 }
 
 /// Run one real unattended turn under any session `source`
-/// (`cron`, `kanban`, `goal`, `loop`, …) and return its text
-/// plus tool evidence. Identical pipeline to [`run_cron_turn`];
-/// the source only stamps the seeded session row. Opens the
-/// profile's own `state.db` holder for the turn.
+/// (`cron`, `kanban`, `goal`, `loop`, …) and return its typed
+/// outcome (completion flag plus per-tool evidence). Identical
+/// pipeline to [`run_cron_turn`]; the source only stamps the
+/// seeded session row. Opens the profile's own `state.db`
+/// holder for the turn.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_unattended_turn(
     profile_home: &Path,
@@ -1701,6 +2146,40 @@ pub async fn run_unattended_turn(
     prompt: &str,
     source: &str,
 ) -> Result<UnattendedTurnOutcome, String> {
+    run_unattended_turn_cancellable(
+        profile_home,
+        profile_name,
+        python_root,
+        secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        source,
+        crate::CancellationToken::new(),
+    )
+    .await
+}
+
+/// [`run_unattended_turn`] with a cooperative cancellation
+/// token: the agent loop checks it at every iteration boundary
+/// and the deny-prompt gate checks it at every dispatch, so
+/// cancelling settles the turn interrupted promptly (the
+/// returned outcome reports `completed: false`) instead of
+/// letting tools keep executing for an owner that is gone
+/// (lost lease, shutting-down driver). A never-cancelled token
+/// is indistinguishable from [`run_unattended_turn`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unattended_turn_cancellable(
+    profile_home: &Path,
+    profile_name: &str,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    skills_roots: &[PathBuf],
+    session_id: &str,
+    prompt: &str,
+    source: &str,
+    cancel: crate::CancellationToken,
+) -> Result<UnattendedTurnOutcome, String> {
     run_unattended_turn_inner(
         profile_home,
         profile_name,
@@ -1711,6 +2190,7 @@ pub async fn run_unattended_turn(
         prompt,
         source,
         None,
+        cancel,
     )
     .await
 }
@@ -1746,6 +2226,7 @@ pub async fn run_unattended_turn_with_store(
         prompt,
         source,
         Some(store),
+        crate::CancellationToken::new(),
     )
     .await
 }
@@ -1784,6 +2265,7 @@ async fn run_unattended_turn_inner(
     prompt: &str,
     source: &str,
     shared_store: Option<Arc<hermes_store::StoreHolder>>,
+    cancel: crate::CancellationToken,
 ) -> Result<UnattendedTurnOutcome, String> {
     // Emergency stop first, before transport or any database is
     // touched (shared sentinel semantics with the CLI): an
@@ -1804,13 +2286,17 @@ async fn run_unattended_turn_inner(
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let core = build_core_tool_registry(skills_roots, profile_home)?;
+    let core = build_core_tool_registry(skills_roots, profile_home, Some(secrets))?;
     let tool_names: Vec<String> = core.list().iter().map(|s| s.name.clone()).collect();
-    let gate = Arc::new(DenyPromptRegistry::new(
-        core.clone(),
-        profile_home.to_path_buf(),
-        core.base_dir().to_path_buf(),
-    ));
+    let gate = Arc::new(
+        DenyPromptRegistry::new_with_secrets(
+            core.clone(),
+            profile_home.to_path_buf(),
+            core.base_dir().to_path_buf(),
+            secrets,
+        )
+        .with_cancel_token(cancel.clone()),
+    );
     let registry: Arc<dyn ToolRegistry> = gate.clone();
     seed_cron_system_once(
         &store,
@@ -1830,7 +2316,7 @@ async fn run_unattended_turn_inner(
     }
     config.reasoning_effort = config_reasoning_effort_at(profile_home);
     config.service_tier = config_service_tier_at(profile_home);
-    let agent = crate::Agent::new(transport, store, registry, config);
+    let agent = crate::Agent::new(transport, store, registry, config).with_cancel_token(cancel);
     let result = agent
         .run_conversation(
             &hermes_contracts::SessionId::new(session_id.to_owned()),
@@ -1838,45 +2324,30 @@ async fn run_unattended_turn_inner(
         )
         .await
         .map_err(|e| e.to_string())?;
-    // A failed/interrupted turn carries its error detail in
-    // `final_response` — surface it as Err so the caller settles
-    // the attempt failed instead of delivering error text. When
-    // every tool call was gate-refused, no work was done either
-    // (upstream `refused_turn_error` parity).
+    // A failed turn carries its error detail in `final_response`
+    // — surface it as Err so the caller settles the attempt
+    // failed instead of delivering error text. When every tool
+    // call was gate-refused, no work was done either (upstream
+    // `refused_turn_error` parity). Interrupted/incomplete turns
+    // instead return their typed outcome (`completed: false`)
+    // so completion-protocol callers can book honestly from the
+    // evidence; text-delivering callers refuse them via
+    // `require_completed_text`.
     if let Some(error) = gate.all_refused_error() {
         return Err(error);
     }
-    let text = unattended_turn_text(&result)?;
-    Ok(UnattendedTurnOutcome {
-        text,
-        tools_attempted: gate.attempted(),
-        tools_blocked: gate.blocked(),
-    })
-}
-
-/// Acceptance fence for unattended turns: only a `completed` turn
-/// delivers. A failed turn surfaces its error detail as the error;
-/// an interrupted or merely incomplete turn (budget exhausted,
-/// truncated, … — `completed == false` with partial text present)
-/// is refused with an honest incomplete/interrupted error instead
-/// of delivering the partial text as if the work had finished.
-fn unattended_turn_text(result: &crate::TurnResult) -> Result<String, String> {
     if result.failed {
         return Err(result
             .final_response
             .clone()
             .unwrap_or_else(|| format!("turn failed: {}", result.turn_exit_reason)));
     }
-    if result.interrupted {
-        return Err(format!("turn interrupted ({})", result.turn_exit_reason));
-    }
-    if !result.completed {
-        return Err(format!("incomplete turn ({})", result.turn_exit_reason));
-    }
-    result
-        .final_response
-        .clone()
-        .ok_or_else(|| format!("turn ended: {}", result.turn_exit_reason))
+    Ok(UnattendedTurnOutcome::from_turn_result(
+        &result,
+        gate.evidence(),
+        gate.attempted(),
+        gate.blocked(),
+    ))
 }
 
 #[cfg(test)]
@@ -2151,6 +2622,73 @@ mod tests {
         assert_eq!(out["ran"], "write_file", "{out}");
     }
 
+    #[tokio::test]
+    async fn deny_gate_denies_relative_terminal_write_via_workdir_into_locked_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let skill_dir = home.join("skills").join("alpha");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: test skill\n---\nbody\n",
+        )
+        .unwrap();
+        let victim = skill_dir.join("notes.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let ledger_path = home.join("skills").join(".usage.json");
+        let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).unwrap();
+        ledger.set_locked("alpha", true).unwrap();
+        drop(ledger);
+        let (gate, seen) = gated_at(home);
+        // Relative write judged from the base dir would miss the
+        // lock; the call's workdir lands it inside the locked
+        // skill, where the executor would run it. Deny.
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": "rm notes.txt", "workdir": "skills/alpha"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(out["content"].as_str().unwrap().contains("locked"), "{out}");
+        assert!(seen.lock().unwrap().is_empty(), "workdir escape never ran");
+        assert!(victim.exists(), "locked file untouched");
+        // The same relative write without the workdir (base cwd,
+        // outside the lock) still dispatches to the inner registry.
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": "cp notes.md copy.md"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["ran"], "terminal", "{out}");
+    }
+
+    #[tokio::test]
+    async fn deny_gate_allowlist_never_admits_dangerous_unattended() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "command_allowlist:\n  - 'rm -rf build/'\n",
+        )
+        .unwrap();
+        let (gate, seen) = gated_at(dir.path());
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": "rm -rf build/"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "allowlisted Dangerous must still deny unattended"
+        );
+    }
+
     #[test]
     fn estop_refuses_unattended_turn_before_work() {
         let dir = tempfile::tempdir().unwrap();
@@ -2168,12 +2706,167 @@ mod tests {
     #[test]
     fn core_registry_builds_with_skill_view() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let registry = build_core_tool_registry(&[], dir.path()).expect("registry builds");
+        let registry = build_core_tool_registry(&[], dir.path(), None).expect("registry builds");
         let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
         assert!(names.contains(&"skill_view".to_owned()), "{names:?}");
         assert!(names.contains(&"skills_list".to_owned()), "{names:?}");
         assert!(names.contains(&"skill_manage".to_owned()), "{names:?}");
         assert!(!names.is_empty());
+    }
+
+    #[test]
+    fn profile_dotenv_parsing_is_literal_last_wins_and_quote_aware() {
+        // Pins the manual `.env` parser: no `$VAR` interpolation
+        // from the live process env (HOME is set in the test
+        // process, so a substituting parser would rewrite these),
+        // duplicate keys last-win, quotes unquote, `export` and
+        // trailing comments are accepted.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            "OPENAI_API_KEY=$HOME\n\
+             HERMES_LLM_MODEL=\"${HOME}/model\"\n\
+             ANTHROPIC_API_KEY='$HOME'\n\
+             DUP_KEY=first\n\
+             DUP_KEY=second\n\
+             QUOTED_KEY=\"quoted val\"\n\
+             SINGLE_KEY='single val'\n\
+             ESCAPED_KEY=\"a\\$b\"\n\
+             export EXPORTED_KEY=exported # trailing note\n\
+             # a comment line\n\
+             PLAIN_KEY=plain\n",
+        )
+        .expect("seed .env");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        assert_eq!(secrets.get("OPENAI_API_KEY"), Some("$HOME"));
+        assert_eq!(secrets.get("HERMES_LLM_MODEL"), Some("${HOME}/model"));
+        assert_eq!(secrets.get("ANTHROPIC_API_KEY"), Some("$HOME"));
+        assert_eq!(secrets.get("DUP_KEY"), Some("second"));
+        assert_eq!(secrets.get("QUOTED_KEY"), Some("quoted val"));
+        assert_eq!(secrets.get("SINGLE_KEY"), Some("single val"));
+        assert_eq!(secrets.get("ESCAPED_KEY"), Some("a$b"));
+        assert_eq!(secrets.get("EXPORTED_KEY"), Some("exported"));
+        assert_eq!(secrets.get("PLAIN_KEY"), Some("plain"));
+        // A malformed line is skipped without losing the file.
+        std::fs::write(
+            dir.path().join(".env"),
+            "GOOD_KEY=ok\nBROKEN LINE WITHOUT EQUALS\nALSO_GOOD=still-ok\n",
+        )
+        .expect("seed malformed .env");
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        assert_eq!(secrets.get("GOOD_KEY"), Some("ok"));
+        assert_eq!(secrets.get("ALSO_GOOD"), Some("still-ok"));
+        // Non-UTF8 file bytes: the whole file contributes nothing
+        // (pre-snapshot read_to_string behavior, no lossy salvage).
+        std::fs::write(dir.path().join(".env"), b"OPENAI_API_KEY=x\n\xff\n")
+            .expect("seed non-utf8 .env");
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        assert_eq!(secrets.get("OPENAI_API_KEY"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_env_value_blocks_dotenv_layer() {
+        // Presence discipline restored: a present-but-non-UTF8
+        // shell value captures as set-but-empty, blocks the `.env`
+        // layer for that key, and downstream empty-filtering then
+        // fails loudly instead of silently using the file value.
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".env"), "HERMES_LLM_MODEL=file-model\n")
+            .expect("seed .env");
+        let saved = std::env::var_os("HERMES_LLM_MODEL");
+        // SAFETY: restored below before the test returns; the key
+        // is read only through capture in this test.
+        unsafe { std::env::set_var("HERMES_LLM_MODEL", std::ffi::OsString::from_vec(vec![0xff])) };
+        let captured = ProcessEnvSnapshot::capture();
+        // SAFETY: restore the ambient value (or absence) now.
+        unsafe {
+            match &saved {
+                Some(value) => std::env::set_var("HERMES_LLM_MODEL", value),
+                None => std::env::remove_var("HERMES_LLM_MODEL"),
+            }
+        }
+        assert_eq!(captured.get("HERMES_LLM_MODEL"), Some(""));
+        let secrets = ProfileSecrets::load(&captured, dir.path(), None);
+        assert_eq!(secrets.get("HERMES_LLM_MODEL"), Some(""));
+        assert_eq!(
+            resolve_chat_model(dir.path(), None, &secrets),
+            "gpt-4o-mini",
+            "empty captured model falls through to the built-in default, never the .env file model"
+        );
+    }
+
+    #[test]
+    fn profile_dotenv_terminal_disable_omits_terminal_tool() {
+        // `HERMES_NO_TERMINAL_TOOL=1` in the profile `.env` counts
+        // again through the snapshot (no process-env injection):
+        // the core registry omits the terminal tool for that
+        // profile and keeps it for one without the setting.
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let disabled_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            disabled_dir.path().join(".env"),
+            "HERMES_NO_TERMINAL_TOOL=1\n",
+        )
+        .expect("seed .env");
+        let secrets = ProfileSecrets::load(&env, disabled_dir.path(), None);
+        assert!(terminal_disabled(Some(&secrets)));
+        let registry = build_core_tool_registry(&[], disabled_dir.path(), Some(&secrets))
+            .expect("registry builds");
+        let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
+        assert!(
+            !names.contains(&hermes_tools::TERMINAL_NAME.to_owned()),
+            "terminal tool must be omitted when the profile .env disables it: {names:?}"
+        );
+        let enabled_dir = tempfile::tempdir().expect("tempdir");
+        let secrets = ProfileSecrets::load(&env, enabled_dir.path(), None);
+        assert!(!terminal_disabled(Some(&secrets)));
+        let registry = build_core_tool_registry(&[], enabled_dir.path(), Some(&secrets))
+            .expect("registry builds");
+        let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
+        assert!(
+            names.contains(&hermes_tools::TERMINAL_NAME.to_owned()),
+            "terminal tool registers without the disable setting: {names:?}"
+        );
+    }
+
+    #[test]
+    fn deny_gate_sudo_presence_resolves_through_secrets_snapshot() {
+        // The unattended gate's sudo-password presence comes from
+        // the caller's snapshot (profile `.env` counts), and an
+        // absent snapshot value is authoritative `false` — never
+        // a live process-env read at dispatch time.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".env"), "SUDO_PASSWORD=sentinel-value\n")
+            .expect("seed .env");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let inner: Arc<dyn ToolRegistry> = Arc::new(RecordingRegistry { seen: seen.clone() });
+        let gate = DenyPromptRegistry::new_with_secrets(
+            inner.clone(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            &secrets,
+        );
+        assert!(
+            gate.snapshot().policy.sudo_password_configured,
+            "profile .env SUDO_PASSWORD must configure sudo in the gate snapshot"
+        );
+        let bare_dir = tempfile::tempdir().expect("tempdir");
+        let bare_secrets = ProfileSecrets::load(&env, bare_dir.path(), None);
+        let gate = DenyPromptRegistry::new_with_secrets(
+            inner,
+            bare_dir.path().to_path_buf(),
+            bare_dir.path().to_path_buf(),
+            &bare_secrets,
+        );
+        assert!(
+            !gate.snapshot().policy.sudo_password_configured,
+            "absent snapshot SUDO_PASSWORD is authoritative false"
+        );
     }
 
     #[test]
@@ -2506,53 +3199,280 @@ mod tests {
     #[test]
     fn unattended_fence_requires_a_completed_turn() {
         // Completed with text delivers.
-        assert_eq!(
-            unattended_turn_text(&turn_result(
-                true,
-                false,
-                false,
-                Some("done"),
-                "text_response"
-            ))
-            .unwrap(),
-            "done"
+        let done = UnattendedTurnOutcome::from_turn_result(
+            &turn_result(true, false, false, Some("done"), "text_response"),
+            Vec::new(),
+            0,
+            0,
         );
+        assert!(done.completed);
+        assert_eq!(done.require_completed_text().unwrap(), "done");
         // Budget-exhausted partial text (completed/failed/interrupted
         // all false) is refused as incomplete, never delivered.
-        let err = unattended_turn_text(&turn_result(
-            false,
-            false,
-            false,
-            Some("partial work"),
-            "budget_exhausted",
-        ))
-        .unwrap_err();
+        let partial = UnattendedTurnOutcome::from_turn_result(
+            &turn_result(
+                false,
+                false,
+                false,
+                Some("partial work"),
+                "budget_exhausted",
+            ),
+            Vec::new(),
+            0,
+            0,
+        );
+        assert!(!partial.completed);
+        let err = partial.require_completed_text().unwrap_err();
         assert!(err.contains("incomplete turn"), "{err}");
         assert!(err.contains("budget_exhausted"), "{err}");
         // Interrupted turns are refused as interrupted.
-        let err = unattended_turn_text(&turn_result(
-            false,
-            false,
-            true,
-            Some("half typed"),
-            "interrupted",
-        ))
-        .unwrap_err();
-        assert!(err.contains("interrupted"), "{err}");
-        // Failed turns surface their error detail.
-        let err = unattended_turn_text(&turn_result(
-            false,
-            true,
-            false,
-            Some("transport exploded"),
-            "api_error",
-        ))
-        .unwrap_err();
-        assert_eq!(err, "transport exploded");
+        let interrupted = UnattendedTurnOutcome::from_turn_result(
+            &turn_result(false, false, true, Some("half typed"), "interrupted"),
+            Vec::new(),
+            0,
+            0,
+        );
+        assert!(interrupted.interrupted);
+        let err = interrupted.require_completed_text().unwrap_err();
+        assert!(err.contains("turn interrupted (interrupted)"), "{err}");
+        // Failed turns never report completed (the inner runner
+        // surfaces their error detail as Err before building an
+        // outcome; the typed outcome still refuses delivery).
+        let failed = UnattendedTurnOutcome::from_turn_result(
+            &turn_result(false, true, false, Some("transport exploded"), "api_error"),
+            Vec::new(),
+            0,
+            0,
+        );
+        assert!(!failed.completed);
+        assert!(!failed.satisfies_completion());
         // No text at all is an error naming the exit reason.
-        let err =
-            unattended_turn_text(&turn_result(false, false, false, None, "truncated")).unwrap_err();
+        let silent = UnattendedTurnOutcome::from_turn_result(
+            &turn_result(false, false, false, None, "truncated"),
+            Vec::new(),
+            0,
+            0,
+        );
+        let err = silent.require_completed_text().unwrap_err();
         assert!(err.contains("incomplete turn"), "{err}");
+    }
+
+    fn outcome_with(completed: bool, evidence: &[(&str, bool)]) -> UnattendedTurnOutcome {
+        UnattendedTurnOutcome::from_turn_result(
+            &turn_result(completed, false, false, Some("x"), "text_response"),
+            evidence
+                .iter()
+                .map(|(name, success)| ToolEvidence {
+                    name: (*name).to_owned(),
+                    success: *success,
+                })
+                .collect(),
+            0,
+            0,
+        )
+    }
+
+    #[test]
+    fn completion_predicate_requires_successful_mutating_tool() {
+        // Text-only completion: no evidence, never Done.
+        assert!(!outcome_with(true, &[]).satisfies_completion());
+        // Read-only success is observation, not work.
+        assert!(!outcome_with(true, &[("read_file", true)]).satisfies_completion());
+        assert!(!outcome_with(true, &[("search_files", true)]).satisfies_completion());
+        assert!(!outcome_with(true, &[("skill_view", true)]).satisfies_completion());
+        // Each mutating tool on success satisfies it.
+        for name in [
+            "write_file",
+            "patch",
+            "terminal",
+            "execute_code",
+            "skill_manage",
+            "memory",
+            "cronjob_manage",
+        ] {
+            assert!(
+                outcome_with(true, &[(name, true)]).satisfies_completion(),
+                "{name} success must satisfy completion"
+            );
+        }
+        // Failed mutating calls (incl. nonzero terminal exits)
+        // never count.
+        assert!(!outcome_with(true, &[("terminal", false)]).satisfies_completion());
+        assert!(!outcome_with(true, &[("write_file", false)]).satisfies_completion());
+        // Unknown tools never count, whatever the flag.
+        assert!(!outcome_with(true, &[("nope_tool", true)]).satisfies_completion());
+        // Incomplete turns never satisfy it, evidence notwithstanding.
+        assert!(!outcome_with(false, &[("write_file", true)]).satisfies_completion());
+        // Mixed evidence: one genuine mutating success is enough.
+        assert!(
+            outcome_with(
+                true,
+                &[("read_file", true), ("write_file", false), ("patch", true)]
+            )
+            .satisfies_completion()
+        );
+    }
+
+    /// Inner registry double answering scripted results per call.
+    type ScriptedRespond = Arc<dyn Fn(&str) -> ContractsResult<serde_json::Value> + Send + Sync>;
+
+    struct ScriptedRegistry {
+        seen: Arc<StdMutex<Vec<String>>>,
+        respond: ScriptedRespond,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolRegistry for ScriptedRegistry {
+        fn register(&self, _spec: ToolSpec) -> ContractsResult<()> {
+            Ok(())
+        }
+        fn list(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+        fn describe(&self, _name: &str) -> Option<ToolSpec> {
+            None
+        }
+        async fn dispatch(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+            self.seen.lock().unwrap().push(call.name.clone());
+            (self.respond)(&call.name)
+        }
+    }
+
+    fn gated_scripted(
+        home: &Path,
+        respond: impl Fn(&str) -> ContractsResult<serde_json::Value> + Send + Sync + 'static,
+    ) -> (DenyPromptRegistry, Arc<StdMutex<Vec<String>>>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let inner: Arc<dyn ToolRegistry> = Arc::new(ScriptedRegistry {
+            seen: seen.clone(),
+            respond: Arc::new(respond),
+        });
+        (
+            DenyPromptRegistry::new(inner, home.to_path_buf(), home.to_path_buf()),
+            seen,
+        )
+    }
+
+    #[tokio::test]
+    async fn gate_records_successful_dispatch_as_success_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, seen) = gated_scripted(dir.path(), |_name| {
+            Ok(serde_json::json!({"content": "ok", "is_error": false}))
+        });
+        gate.dispatch(call(
+            "write_file",
+            serde_json::json!({"path": "notes.md", "content": "x"}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "write_file".to_owned(),
+                success: true,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_records_error_envelopes_and_dispatch_errors_as_failed_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unknown-tool style error envelope arriving as Ok.
+        let (gate, _seen) = gated_scripted(dir.path(), |_name| {
+            Ok(serde_json::json!({
+                "error": "unknown tool: nope_tool",
+                "content": "unknown tool: nope_tool",
+                "is_error": true,
+            }))
+        });
+        gate.dispatch(call("nope_tool", serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "nope_tool".to_owned(),
+                success: false,
+            }],
+            "error envelopes must not count as successful work"
+        );
+        // Dispatch-level Err also records failed evidence and propagates.
+        let (gate, _seen) = gated_scripted(dir.path(), |_name| {
+            Err(hermes_contracts::ContractsError::Conflict(
+                "boom".to_owned(),
+            ))
+        });
+        let err = gate
+            .dispatch(call("read_file", serde_json::json!({"path": "a.md"})))
+            .await
+            .expect_err("dispatch error propagates");
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "read_file".to_owned(),
+                success: false,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_records_terminal_nonzero_exit_as_failed_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        // The real terminal envelope on nonzero exit (see
+        // hermes-tools): error-keyed, is_error true, output kept.
+        let (gate, seen) = gated_scripted(dir.path(), |_name| {
+            Ok(serde_json::json!({
+                "output": "boom",
+                "exit_code": 3,
+                "error": "command exited with code 3",
+                "content": "command exited with code 3",
+                "is_error": true,
+            }))
+        });
+        gate.dispatch(call("terminal", serde_json::json!({"command": "ls -la"})))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1, "safe command dispatched");
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "terminal".to_owned(),
+                success: false,
+            }],
+            "nonzero terminal exit is not completion evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_gate_refuses_before_inner_and_records_failed_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gate, seen) = gated_scripted(dir.path(), |_name| {
+            Ok(serde_json::json!({"content": "ok", "is_error": false}))
+        });
+        let token = crate::CancellationToken::new();
+        token.cancel();
+        let gate = gate.with_cancel_token(token);
+        let out = gate
+            .dispatch(call(
+                "write_file",
+                serde_json::json!({"path": "notes.md", "content": "x"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "cancelled call never reaches the inner registry"
+        );
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "write_file".to_owned(),
+                success: false,
+            }]
+        );
     }
 
     #[test]
@@ -2644,6 +3564,91 @@ mod tests {
         )
         .expect_err("unknown skill");
         assert!(err.contains("unknown skill 'ghost'"), "{err}");
+    }
+
+    fn empty_secrets(home: &Path) -> ProfileSecrets {
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        ProfileSecrets::load(&env, home, None)
+    }
+
+    fn write_model_config(home: &Path, provider: Option<&str>, default: &str) {
+        let provider_line = provider.map_or_else(String::new, |p| format!("  provider: {p}\n"));
+        std::fs::write(
+            home.join("config.yaml"),
+            format!("model:\n{provider_line}  default: {default}\n"),
+        )
+        .expect("seed config.yaml");
+    }
+
+    #[test]
+    fn effective_provider_prefers_config_then_prefix_then_openai() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No config at all: prefix inference, then openai.
+        assert_eq!(effective_model_provider_at(dir.path(), "gpt-4o"), "openai");
+        assert_eq!(
+            effective_model_provider_at(dir.path(), "anthropic/claude-sonnet-4-6"),
+            "anthropic"
+        );
+        assert_eq!(
+            effective_model_provider_at(dir.path(), "claude-haiku-4-5"),
+            "anthropic"
+        );
+        assert_eq!(
+            effective_model_provider_at(dir.path(), "openai-codex/gpt-5.6-sol"),
+            "openai-codex"
+        );
+        assert_eq!(
+            effective_model_provider_at(dir.path(), "nous/hermes-4"),
+            "nous"
+        );
+        assert_eq!(
+            effective_model_provider_at(dir.path(), "openai/gpt-4o"),
+            "openai"
+        );
+        // Configured provider beats the model prefix.
+        write_model_config(dir.path(), Some("anthropic"), "gpt-4o");
+        assert_eq!(
+            effective_model_provider_at(dir.path(), "gpt-4o"),
+            "anthropic"
+        );
+        // `auto` defers back to prefix inference.
+        write_model_config(dir.path(), Some("auto"), "claude-sonnet-4-6");
+        assert_eq!(
+            effective_model_provider_at(dir.path(), "claude-sonnet-4-6"),
+            "anthropic"
+        );
+    }
+
+    #[test]
+    fn model_listing_at_is_curated_without_keys_per_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secrets = empty_secrets(dir.path());
+        // Default (openai) curated list offline.
+        let listing = model_listing_at(dir.path(), &secrets, "gpt-4o-mini");
+        assert_eq!(listing.provider, "openai");
+        assert_eq!(listing.source, hermes_llm::ModelSource::Curated);
+        assert_eq!(
+            listing.models.len(),
+            hermes_llm::OPENAI_CURATED_MODELS.len()
+        );
+        assert!(
+            listing
+                .notice
+                .expect("notice")
+                .contains("no API key configured for openai")
+        );
+        // Configured anthropic provider lists Claude names instead.
+        write_model_config(dir.path(), Some("anthropic"), "claude-sonnet-4-6");
+        let secrets = empty_secrets(dir.path());
+        let listing = model_listing_at(dir.path(), &secrets, "anthropic/claude-sonnet-4-6");
+        assert_eq!(listing.provider, "anthropic");
+        let ids: Vec<&str> = listing.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, hermes_llm::ANTHROPIC_CURATED_MODELS);
+        // Codex is built-in labelled, never live-claimed.
+        write_model_config(dir.path(), Some("openai-codex"), "gpt-5.6-sol");
+        let listing = model_listing_at(dir.path(), &secrets, "openai-codex/gpt-5.6-sol");
+        assert_eq!(listing.source, hermes_llm::ModelSource::BuiltIn);
+        assert!(listing.models.iter().any(|m| m.id == "gpt-5.6-sol"));
     }
 
     #[test]

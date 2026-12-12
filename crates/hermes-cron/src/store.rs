@@ -5,7 +5,7 @@
 //! throwaway paths inside `tempfile::TempDir`s. Sibling-owned basenames
 //! (`state.db`, `credentials.db`, `metrics.db`, …) are refused outright —
 //! this crate never cross-opens another component's database. The holder
-//! takes an exclusive `fd-lock` writer lock on a `<db>.writer.lock` sidecar
+//! takes an exclusive owned-flock writer lock on a `<db>.writer.lock` sidecar
 //! for its lifetime, opens WAL + `foreign_keys=ON` + `busy_timeout`, and
 //! initializes the schema under `BEGIN IMMEDIATE`.
 //!
@@ -260,6 +260,69 @@ pub struct ClaimedJob {
     /// `false` when the missed-run policy books the attempt as missed and
     /// skips the fire entirely (claim already settled in the claim txn).
     pub fire: bool,
+    /// `next_due_ts` as the claim transaction left it (recurring jobs
+    /// advance past `now` at claim; manual/once claims keep the stored
+    /// slot). [`CronStore::release_claim_if_unchanged`] compares the
+    /// live row against this so an operator schedule edit made while
+    /// the claim was held is never overwritten by a slot restore.
+    pub advanced_next_due_ts: Option<i64>,
+}
+
+/// Stable FNV-1a fingerprint of everything an operator edit can change
+/// that a run depends on or that owns the stored slot: schedule shape,
+/// zone, payload kind/body, delivery platform/target, enablement,
+/// repeat/grace/catch-up knobs, and skills. Claim-owned fields
+/// (token/owner/lease) and run stamps are deliberately excluded —
+/// the claim transaction itself moves `next_due_ts`, which callers
+/// compare separately. Two snapshots fingerprint equal only when no
+/// operator edit landed between them.
+pub fn schedule_payload_fingerprint(job: &Job) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    fn mix(hash: u64, bytes: &[u8]) -> u64 {
+        bytes
+            .iter()
+            .fold(hash, |h, b| (h ^ u64::from(*b)).wrapping_mul(PRIME))
+    }
+    fn mix_str(hash: u64, value: &str) -> u64 {
+        mix(
+            mix(hash, &(value.len() as u64).to_le_bytes()),
+            value.as_bytes(),
+        )
+    }
+    fn mix_opt(hash: u64, value: Option<i64>) -> u64 {
+        match value {
+            Some(v) => mix(mix(hash, b"s"), &v.to_le_bytes()),
+            None => mix(hash, b"n"),
+        }
+    }
+    let mut hash = OFFSET;
+    hash = match &job.schedule {
+        Schedule::Cron { expr } => mix_str(mix(hash, b"cron"), expr),
+        Schedule::Interval { minutes } => mix_opt(mix(hash, b"interval"), Some(*minutes)),
+        Schedule::Once { run_at_ts } => mix_opt(mix(hash, b"once"), Some(*run_at_ts)),
+    };
+    hash = mix_str(hash, &job.tz);
+    hash = mix_str(hash, &job.payload_kind);
+    hash = mix_str(hash, &job.payload);
+    hash = mix_str(hash, &job.platform);
+    hash = mix_str(hash, &job.target);
+    hash = mix(hash, &[u8::from(job.enabled)]);
+    hash = mix_opt(hash, job.repeat_times);
+    hash = mix_opt(hash, job.grace_minutes);
+    hash = mix(
+        hash,
+        &[match job.catch_up {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        }],
+    );
+    hash = mix(hash, &(job.skills.len() as u64).to_le_bytes());
+    for skill in &job.skills {
+        hash = mix_str(hash, skill);
+    }
+    hash
 }
 
 /// One row of the attempts ledger (the durable audit of every fire).
@@ -279,7 +342,7 @@ pub struct Attempt {
 /// Sole writer holder for one owned `cron.db` file.
 ///
 /// Holds the single writer connection behind a mutex and an exclusive
-/// `fd-lock` writer lock on the `<db>.writer.lock` sidecar for its lifetime,
+/// owned exclusive flock on the `<db>.writer.lock` sidecar for its lifetime,
 /// so a second process cannot open the same file as a writer.
 pub struct CronStore {
     path: PathBuf,
@@ -287,31 +350,160 @@ pub struct CronStore {
     _writer_lock: OwnedWriterLock,
 }
 
-/// Owned writer lock: the `RwLock` lives in a `Box` owned by this
-/// struct and the write guard borrows it, so dropping the store
-/// unlocks and then closes the lock file's fd. (Leaking the
-/// `RwLock` instead would leak one fd per open forever.)
+/// Owned writer lock: owns the lock sidecar `File` itself and
+/// the kernel flock on it — no borrowed guard, no transmute.
+/// `Drop` issues `LOCK_UN`, then the fd closes. Dropping the
+/// store therefore unlocks and closes exactly one fd.
 struct OwnedWriterLock {
-    // Declaration order is drop order: the guard unlocks first,
-    // then the boxed lock (and its file) drops and closes.
-    _guard: fd_lock::RwLockWriteGuard<'static, File>,
-    _lock: Box<fd_lock::RwLock<File>>,
+    file: File,
+}
+
+#[cfg(unix)]
+fn flock_exclusive_nb(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: `flock` on a valid owned fd; the lock state lives
+    // in the kernel keyed by this open file description.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn flock_exclusive_nb(_file: &File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exclusive writer locks require Unix flock; refusing to open the store unlocked",
+    ))
+}
+
+#[cfg(unix)]
+fn flock_unlock(file: &File) {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: valid owned fd (see `flock_exclusive_nb`).
+    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+#[cfg(not(unix))]
+fn flock_unlock(_file: &File) {}
+
+/// Stamp this process's PID into the lock file (best-effort, the
+/// flock is already held) so a contender can name the holder.
+fn record_lock_pid(file: &File) {
+    use std::io::{Seek, SeekFrom, Write as _};
+    let mut view: &File = file;
+    if view.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = view.set_len(0);
+        let _ = write!(view, "{}", std::process::id());
+    }
+}
+
+/// Read the holder PID stamped in a lock file, if parsable.
+fn read_lock_pid(lock_path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = File::open(lock_path).ok()?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).ok()?;
+    let pid = contents.split_whitespace().next()?;
+    pid.parse::<u32>().ok()?;
+    Some(pid.to_owned())
 }
 
 impl OwnedWriterLock {
-    fn new(mut lock: Box<fd_lock::RwLock<File>>) -> CronResult<Self> {
-        let guard = lock.write()?;
-        // SAFETY: the guard borrows the `RwLock` inside the box.
-        // The box allocation never moves for the life of this
-        // struct (moving the struct moves only the box pointer),
-        // and the guard field is declared before `lock`, so the
-        // guard is dropped before the lock it borrows.
-        let guard: fd_lock::RwLockWriteGuard<'static, File> = unsafe { std::mem::transmute(guard) };
-        Ok(Self {
-            _guard: guard,
-            _lock: lock,
-        })
+    /// Blocking acquire (the historical `CronStore::open`
+    /// semantics): poll `LOCK_EX|LOCK_NB` until the flock is
+    /// ours. A live holder finishing later serializes ahead of
+    /// us; the kernel lock releases on holder death.
+    fn acquire_blocking(file: File) -> CronResult<Self> {
+        loop {
+            match flock_exclusive_nb(&file) {
+                Ok(()) => {
+                    record_lock_pid(&file);
+                    return Ok(Self { file });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
+
+    /// Non-blocking acquire: `Ok` guard when the flock is free,
+    /// an `InvalidState` naming the database, lock file, and
+    /// stamped holder PID when another process holds it.
+    fn try_acquire(file: File, db_path: &Path, lock_path: &Path) -> CronResult<Self> {
+        loop {
+            match flock_exclusive_nb(&file) {
+                Ok(()) => {
+                    record_lock_pid(&file);
+                    return Ok(Self { file });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let holder = read_lock_pid(lock_path)
+                        .map(|pid| format!(" (held by pid {pid})"))
+                        .unwrap_or_default();
+                    return Err(CronError::InvalidState(
+                        format!("cron writer lock for {}", db_path.display()),
+                        format!(
+                            "writer lock {} is held by another process{holder}; \
+                             close that Hermes process or wait for it to exit, then retry",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for OwnedWriterLock {
+    fn drop(&mut self) {
+        flock_unlock(&self.file);
+    }
+}
+
+/// Public owned writer-lock guard for coordinating with a live
+/// store holder without opening the database (e.g. the staged
+/// import publish holds this on the live `cron.db` lock while
+/// swapping files, so a ticker either refuses honestly before
+/// the swap or waits in `CronStore::open` until it completes).
+/// Dropping the guard unlocks; the lock file is never unlinked.
+pub struct WriterLockGuard {
+    _inner: OwnedWriterLock,
+}
+
+/// `<db>.writer.lock` sidecar path for `db_path` (the same lock
+/// file [`CronStore::open`] flocks).
+pub fn cron_writer_lock_path(db_path: &Path) -> PathBuf {
+    writer_lock_path(db_path)
+}
+
+/// Try to take the exclusive writer lock for the `cron.db` at
+/// `db_path` without opening any database (no migrations, no
+/// WAL touch). Fails naming the holder when a live store holds
+/// the lock; the database files are untouched on failure.
+pub fn try_acquire_writer_lock(db_path: &Path) -> CronResult<WriterLockGuard> {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = writer_lock_path(db_path);
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    Ok(WriterLockGuard {
+        _inner: OwnedWriterLock::try_acquire(lock_file, db_path, &lock_path)?,
+    })
 }
 
 /// `<db>.writer.lock` sidecar path next to the database file.
@@ -430,6 +622,15 @@ impl CronStore {
                 ),
             ));
         }
+        // Canonical containment guard (mirrors the `hermes-store`
+        // guard): refuse Python-live-shaped, symlinked-out, and
+        // multiply-linked (hardlink-aliased) files before any lock
+        // or database is touched. Residual, documented: the
+        // expected directory derives from the supplied path, so a
+        // direct caller passing a whole aliased home still passes;
+        // the daemon's trusted-root enumeration is the mitigation
+        // at that layer.
+        let resolved = guard_cron_db_path(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -441,9 +642,12 @@ impl CronStore {
             .create(true)
             .truncate(false)
             .open(writer_lock_path(path))?;
-        let writer_lock = OwnedWriterLock::new(Box::new(fd_lock::RwLock::new(lock_file)))?;
+        let writer_lock = OwnedWriterLock::acquire_blocking(lock_file)?;
 
         let mut conn = Connection::open(path)?;
+        // Post-open identity check (TOCTOU): prove SQLite opened
+        // the validated file, not a path swapped in after the guard.
+        verify_opened_cron_db_identity(&conn, &resolved)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;\
              PRAGMA foreign_keys=ON;\
@@ -587,6 +791,26 @@ impl CronStore {
         let conn = self.conn.lock().unwrap();
         let sql = format!(
             "SELECT {JOB_COLUMNS} FROM jobs \
+             ORDER BY next_due_ts IS NULL, next_due_ts, id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let jobs = stmt
+            .query_map([], job_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(jobs)
+    }
+
+    /// Jobs a ticker can actually fire right now: `enabled = 1`
+    /// AND `state = 'scheduled'` (the claim predicate). Terminal
+    /// rows that merely keep `enabled = 1` (completed/error) and
+    /// paused rows are excluded — pausing or counting "enabled"
+    /// jobs for import must use this, never the raw flag, or a
+    /// completed one-shot would fail the pause transition.
+    pub fn list_runnable_jobs(&self) -> CronResult<Vec<Job>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM jobs \
+             WHERE enabled = 1 AND state = 'scheduled' \
              ORDER BY next_due_ts IS NULL, next_due_ts, id"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -1049,6 +1273,14 @@ impl CronStore {
                     params![job_id, now_s],
                 )?;
             }
+            let advanced_next_due_ts = if snapshot.schedule.is_recurring() {
+                snapshot
+                    .schedule
+                    .next_after(now, &tz)?
+                    .map(|z| z.timestamp().as_second())
+            } else {
+                None
+            };
             tx.commit()?;
             return Ok(Some(ClaimedJob {
                 job: snapshot,
@@ -1057,6 +1289,7 @@ impl CronStore {
                 scheduled_ts,
                 missed_count,
                 fire: false,
+                advanced_next_due_ts,
             }));
         }
         // Fire path: attempt row first (ledger-before-send), then advance
@@ -1067,6 +1300,7 @@ impl CronStore {
              VALUES (?1, ?2, ?3, ?4, 'claimed', ?5)",
             params![attempt_id, job_id, scheduled_ts, now_s, missed_count],
         )?;
+        let mut advanced_next_due_ts = snapshot.next_due_ts;
         if snapshot.schedule.is_recurring() {
             let new_next = snapshot
                 .schedule
@@ -1076,6 +1310,7 @@ impl CronStore {
                 Some(ts) => (JobState::Scheduled.as_str(), Some(ts)),
                 None => (JobState::Error.as_str(), None),
             };
+            advanced_next_due_ts = next;
             tx.execute(
                 "UPDATE jobs SET state = ?2, next_due_ts = ?3, updated_ts = ?4 WHERE id = ?1",
                 params![job_id, state, next, now_s],
@@ -1089,6 +1324,7 @@ impl CronStore {
             scheduled_ts,
             missed_count,
             fire: true,
+            advanced_next_due_ts,
         }))
     }
 
@@ -1148,6 +1384,7 @@ impl CronStore {
         )?;
         tx.commit()?;
         Ok(Some(ClaimedJob {
+            advanced_next_due_ts: snapshot.next_due_ts,
             job: snapshot,
             token,
             attempt_id,
@@ -1158,12 +1395,15 @@ impl CronStore {
     }
 
     /// Refresh a live claim's lease (Python `heartbeat_fire_claim`):
-    /// compare-and-refresh on the token, so a stale runner cannot extend a
-    /// claim another owner has since taken. Returns whether we still own it.
+    /// compare-and-refresh on the token AND the attempt id, so a stale
+    /// runner cannot extend a claim another owner has since taken —
+    /// nor keep one alive after its own attempt row was settled or
+    /// superseded by a takeover. Returns whether we still own it.
     pub fn heartbeat_claim(
         &self,
         job_id: &str,
         token: &str,
+        attempt_id: &str,
         now: &Zoned,
         claim_ttl_seconds: i64,
     ) -> CronResult<bool> {
@@ -1171,8 +1411,10 @@ impl CronStore {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
             "UPDATE jobs SET claim_at_ts = ?3, claim_expires_ts = ?4, updated_ts = ?3 \
-             WHERE id = ?1 AND claim_token = ?2",
-            params![job_id, token, now_s, now_s + claim_ttl_seconds],
+             WHERE id = ?1 AND claim_token = ?2 \
+               AND EXISTS (SELECT 1 FROM attempts \
+                           WHERE id = ?5 AND job_id = jobs.id AND status = 'claimed')",
+            params![job_id, token, now_s, now_s + claim_ttl_seconds, attempt_id],
         )?;
         Ok(changed == 1)
     }
@@ -1197,6 +1439,58 @@ impl CronStore {
         restore_due_ts: Option<i64>,
         now: &Zoned,
     ) -> CronResult<()> {
+        self.release_claim_inner(job_id, token, attempt_id, reason, restore_due_ts, None, now)
+            .map(|_| ())
+    }
+
+    /// Release a won claim like [`Self::release_claim`], but restore
+    /// the slot ONLY when the row still matches what the claim found:
+    /// inside the write transaction the live row must still carry
+    /// `expected_next_due_ts` (the value the claim transaction left)
+    /// and fingerprint ([`schedule_payload_fingerprint`]) to
+    /// `expected_fingerprint` (the claimed snapshot). An operator
+    /// edit that landed while the claim was held — schedule, zone,
+    /// payload, platform, knobs — preserves the claim token
+    /// ([`Self::update_job`] never clears it), so an unconditional
+    /// restore would silently clobber the operator's recomputed
+    /// `next_due_ts`; on any mismatch the edit stands untouched and
+    /// only the claim fields clear. The attempt settles `failed`
+    /// with `reason` either way. Returns whether the slot was
+    /// restored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_claim_if_unchanged(
+        &self,
+        job_id: &str,
+        token: &str,
+        attempt_id: &str,
+        reason: &str,
+        restore_due_ts: Option<i64>,
+        expected_next_due_ts: Option<i64>,
+        expected_fingerprint: u64,
+        now: &Zoned,
+    ) -> CronResult<bool> {
+        self.release_claim_inner(
+            job_id,
+            token,
+            attempt_id,
+            reason,
+            restore_due_ts,
+            Some((expected_next_due_ts, expected_fingerprint)),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn release_claim_inner(
+        &self,
+        job_id: &str,
+        token: &str,
+        attempt_id: &str,
+        reason: &str,
+        restore_due_ts: Option<i64>,
+        expected: Option<(Option<i64>, u64)>,
+        now: &Zoned,
+    ) -> CronResult<bool> {
         let now_s = now_ts(now);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1221,7 +1515,14 @@ impl CronStore {
                 "attempt is not in claimed state".into(),
             ));
         }
-        if let Some(ts) = restore_due_ts {
+        let restore = match (restore_due_ts, expected) {
+            (Some(ts), None) => Some(ts),
+            (Some(_), Some((expected_next, expected_fp))) => (job.next_due_ts == expected_next
+                && schedule_payload_fingerprint(&job) == expected_fp)
+                .then_some(restore_due_ts.expect("checked Some")),
+            (None, _) => None,
+        };
+        if let Some(ts) = restore {
             tx.execute(
                 "UPDATE jobs SET claim_token = NULL, claim_owner = NULL, \
                  claim_at_ts = NULL, claim_expires_ts = NULL, next_due_ts = ?2, \
@@ -1239,7 +1540,7 @@ impl CronStore {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(restore.is_some())
     }
 
     /// Startup recovery: settle every expired claim (lease passed,
@@ -1266,7 +1567,11 @@ impl CronStore {
         };
         let mut recovered = Vec::new();
         for job_id in job_ids {
-            let attempt_id = fail_latest_claimed_attempt(
+            // Fail EVERY claimed row for this job: a prior owner's row
+            // may still dangle beside the expired claim being reclaimed
+            // (takeover), and its runner must learn at settle time —
+            // via the token fence — that it no longer owns the job.
+            let attempt_ids = fail_all_claimed_attempts(
                 &tx,
                 &job_id,
                 "claim lease expired; recovered without a result",
@@ -1278,7 +1583,13 @@ impl CronStore {
                  WHERE id = ?1 AND claim_token IS NOT NULL",
                 params![job_id, now_s],
             )?;
-            recovered.push((job_id, attempt_id.unwrap_or_default()));
+            if attempt_ids.is_empty() {
+                recovered.push((job_id, String::new()));
+            } else {
+                for attempt_id in attempt_ids {
+                    recovered.push((job_id.clone(), attempt_id));
+                }
+            }
         }
         tx.commit()?;
         Ok(recovered)
@@ -1307,7 +1618,7 @@ impl CronStore {
                 .collect::<Result<Vec<_>, _>>()?
         };
         for job_id in &job_ids {
-            fail_latest_claimed_attempt(&tx, job_id, reason, now_s)?;
+            fail_all_claimed_attempts(&tx, job_id, reason, now_s)?;
             tx.execute(
                 "UPDATE jobs SET claim_token = NULL, claim_owner = NULL, \
                  claim_at_ts = NULL, claim_expires_ts = NULL, updated_ts = ?2 \
@@ -1686,25 +1997,30 @@ pub struct DelegationRecord {
     pub finished_ts: Option<i64>,
 }
 
-/// Settle one job's latest `claimed` attempt as `failed` with
-/// `error` inside an open transaction. Returns the attempt id, or
-/// `None` when the job has no claimed attempt row (callers still
-/// clear the claim fields so a legacy half-claim cannot wedge).
-fn fail_latest_claimed_attempt(
+/// Settle EVERY `claimed` attempt row of one job as `failed` with
+/// `error` inside an open transaction, returning the settled ids in
+/// claim order. A job holds at most one live claim token, but a
+/// takeover (lease expired, next owner claimed) can leave the prior
+/// owner's attempt row still `claimed` beside the new one — failing
+/// only the latest row would strand the older row `claimed` forever
+/// and let its owner believe it still holds the job. Selection is by
+/// job + claimed state, never latest-row. Callers still clear the
+/// claim fields so a legacy half-claim (no claimed row) cannot wedge.
+fn fail_all_claimed_attempts(
     tx: &rusqlite::Transaction<'_>,
     job_id: &str,
     error: &str,
     now_s: i64,
-) -> CronResult<Option<String>> {
-    let attempt_id: Option<String> = tx
-        .query_row(
+) -> CronResult<Vec<String>> {
+    let attempt_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
             "SELECT id FROM attempts WHERE job_id = ?1 AND status = 'claimed' \
-             ORDER BY claimed_ts DESC, id DESC LIMIT 1",
-            params![job_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(attempt_id) = &attempt_id {
+             ORDER BY claimed_ts ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for attempt_id in &attempt_ids {
         let changed = tx.execute(
             "UPDATE attempts SET status = 'failed', error = ?3, finished_ts = ?4 \
              WHERE id = ?1 AND job_id = ?2 AND status = 'claimed'",
@@ -1717,7 +2033,7 @@ fn fail_latest_claimed_attempt(
             ));
         }
     }
-    Ok(attempt_id)
+    Ok(attempt_ids)
 }
 
 fn delegation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationRecord> {
@@ -1732,4 +2048,237 @@ fn delegation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationRe
         started_ts: row.get(7)?,
         finished_ts: row.get(8)?,
     })
+}
+
+/// Whether `path` has the Python-live cron shape (a `.hermes`
+/// component immediately followed by `cron.db`).
+fn is_python_live_cron_db_path(path: &Path) -> bool {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        if component.as_os_str() == ".hermes"
+            && let Some(next) = components.next()
+            && next.as_os_str() == "cron.db"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cron_guard_refusal(detail: String) -> CronError {
+    CronError::InvalidState("refuse unowned cron database".into(), detail)
+}
+
+/// Canonical parent of `path`: longest existing ancestor
+/// canonicalized with missing trailing components appended
+/// (mirrors `hermes-store`'s helper; creates nothing).
+fn canonical_parent_dir_cron(path: &Path) -> CronResult<PathBuf> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let absolute = if parent.is_absolute() {
+        parent
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor: &Path = &absolute;
+    loop {
+        if ancestor.symlink_metadata().is_ok() {
+            let mut resolved = ancestor.canonicalize()?;
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return Ok(resolved);
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(up), Some(name)) => {
+                missing.push(name.to_os_string());
+                ancestor = up;
+            }
+            _ => {
+                return Err(cron_guard_refusal(format!(
+                    "refusing to open cron database at {}: its directory cannot be resolved",
+                    path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Validate `path` for [`CronStore::open`], returning the resolved
+/// path the post-open identity check compares against. See the
+/// guard comment at the call site for residuals.
+fn guard_cron_db_path(path: &Path) -> CronResult<PathBuf> {
+    if is_python_live_cron_db_path(path) {
+        return Err(cron_guard_refusal(format!(
+            "refusing to open Python live cron database at {}; Rust owns its own cron.db \
+             under its diverted profile home",
+            path.display()
+        )));
+    }
+    let canonical_parent = canonical_parent_dir_cron(path)?;
+    let entry_exists = path.symlink_metadata().is_ok();
+    let resolved = if entry_exists {
+        path.canonicalize().map_err(|source| {
+            cron_guard_refusal(format!(
+                "refusing to open cron database at {}: it cannot be resolved ({source}); \
+                 a symlink alias must not be followed into another home",
+                path.display()
+            ))
+        })?
+    } else {
+        match path.file_name() {
+            Some(name) => canonical_parent.join(name),
+            None => canonical_parent.clone(),
+        }
+    };
+    if is_python_live_cron_db_path(&resolved) {
+        return Err(cron_guard_refusal(format!(
+            "refusing to open Python live cron database at {} (resolving to {}): Rust owns \
+             its own cron.db under its diverted profile home",
+            path.display(),
+            resolved.display()
+        )));
+    }
+    if entry_exists
+        && let Some(resolved_parent) = resolved.parent()
+        && resolved_parent != canonical_parent
+    {
+        return Err(cron_guard_refusal(format!(
+            "refusing to open cron database at {}: it resolves to {}, outside its profile \
+             home directory {}; remove the symlink alias or import into an owned DB instead",
+            path.display(),
+            resolved.display(),
+            canonical_parent.display()
+        )));
+    }
+    // Hardlink policy (mirrors `hermes-store`): a multiply-linked
+    // existing file is reachable under another pathname no
+    // canonical check here can see.
+    #[cfg(unix)]
+    if entry_exists {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(&resolved)?;
+        if meta.is_file() && meta.nlink() != 1 {
+            return Err(cron_guard_refusal(format!(
+                "refusing to open cron database at {}: it resolves to {} with {} hard links; \
+                 replace it with an independent copy that has a single link",
+                path.display(),
+                resolved.display(),
+                meta.nlink()
+            )));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Post-open identity verification (mirrors `hermes-store`): the
+/// `database_list` pragma must name the guard-validated file, and
+/// on Linux an open fd in this process must reference that file's
+/// (device, inode). Best-effort pragma-only elsewhere. Residual:
+/// another fd in this process holding the validated file can
+/// satisfy the scan; the pragma equality binds our connection.
+fn verify_opened_cron_db_identity(conn: &Connection, resolved: &Path) -> CronResult<()> {
+    use rusqlite::OptionalExtension as _;
+    let _: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+    let opened: Option<String> = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(opened) = opened.filter(|f| !f.is_empty()) else {
+        return Err(cron_guard_refusal(format!(
+            "refusing to use opened cron database for {}: SQLite reports no main database \
+             file, which does not match the validated path",
+            resolved.display()
+        )));
+    };
+    let opened_canonical = PathBuf::from(&opened).canonicalize().map_err(|source| {
+        cron_guard_refusal(format!(
+            "refusing to use opened cron database at {opened}: it cannot be resolved \
+             ({source}) to compare against the validated path {}",
+            resolved.display()
+        ))
+    })?;
+    let expected = resolved
+        .canonicalize()
+        .unwrap_or_else(|_| resolved.to_path_buf());
+    if opened_canonical != expected {
+        return Err(cron_guard_refusal(format!(
+            "refusing to use opened cron database: SQLite opened {} but the guard validated \
+             {}; the path changed after validation, so nothing was read or written through \
+             this connection",
+            opened_canonical.display(),
+            expected.display()
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let expected_meta = std::fs::metadata(&expected)?;
+        let (dev, ino) = (expected_meta.dev(), expected_meta.ino());
+        let mut found = false;
+        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+            for entry in entries.flatten() {
+                if let Ok(meta) = std::fs::metadata(entry.path())
+                    && meta.dev() == dev
+                    && meta.ino() == ino
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return Err(cron_guard_refusal(format!(
+                "refusing to use opened cron database for {}: no open file descriptor in \
+                 this process references the validated file, so SQLite did not open it",
+                expected.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_open_identity_matches_opened_file_and_refuses_other_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cron.db");
+        let other = dir.path().join("other.db");
+        std::fs::write(&other, b"").expect("seed other");
+        let conn = Connection::open(&db).expect("open");
+        conn.execute_batch("CREATE TABLE t (x INTEGER);")
+            .expect("force file creation");
+        let resolved = db.canonicalize().expect("canonical");
+        verify_opened_cron_db_identity(&conn, &resolved)
+            .expect("opened file matches validated resolved path");
+        let wrong = other.canonicalize().expect("canonical other");
+        let err = verify_opened_cron_db_identity(&conn, &wrong)
+            .expect_err("a different validated path must refuse");
+        assert!(err.to_string().contains("SQLite opened"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_refuses_hardlinked_cron_db() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cron.db");
+        std::fs::write(&db, b"seed").expect("seed");
+        let alias_dir = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&alias_dir).expect("alias dir");
+        let alias = alias_dir.join("cron.db");
+        std::fs::hard_link(&db, &alias).expect("hardlink");
+        let err = guard_cron_db_path(&alias).expect_err("hardlink alias refused");
+        assert!(err.to_string().contains("hard links"), "{err}");
+        std::fs::remove_file(&alias).expect("remove alias");
+        guard_cron_db_path(&db).expect("single-link opens");
+    }
 }

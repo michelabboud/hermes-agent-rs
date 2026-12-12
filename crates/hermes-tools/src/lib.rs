@@ -78,7 +78,7 @@ pub use file_write::{
 };
 pub use registry::{
     HandlerFuture, HermesToolRegistry, RegistrationOptions, ToolHandler, execute_sequential,
-    handler_fn,
+    handler_fn, tool_result_is_error,
 };
 pub use search::{
     DEFAULT_SEARCH_LIMIT, DEFAULT_SEARCH_OFFSET, MAX_SEARCH_FILE_BYTES, SEARCH_FILES_NAME,
@@ -89,7 +89,8 @@ pub use skills_manage::{
     skill_manage_spec, skills_list_handler, skills_list_payload, skills_list_spec,
 };
 pub use skills_view::{
-    SKILL_VIEW_NAME, resolve_skill_file_for, skill_file_for, skill_view_handler, skill_view_spec,
+    SKILL_VIEW_NAME, resolve_skill_file_for, resolve_skill_pair_for, skill_file_for,
+    skill_view_handler, skill_view_spec,
 };
 pub use spill::{
     BUDGET_TOOL_NAME, BudgetConfig, DEFAULT_MAX_BYTES, DEFAULT_MCP_RESULT_SIZE_CHARS,

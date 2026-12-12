@@ -161,7 +161,26 @@ pub struct GoalState {
     pub extra: Map<String, Value>,
 }
 
+/// Incarnation token for a stored goal: the `(created_at, goal
+/// text)` pair read BEFORE a long-running turn/evaluation. A
+/// goal cleared and re-created mid-turn carries a new generation
+/// (new stamp and/or text), so fenced settles captured against
+/// the old generation refuse instead of landing on the new goal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalGeneration {
+    created_at_bits: u64,
+    goal: String,
+}
+
 impl GoalState {
+    /// This goal's incarnation token (see [`GoalGeneration`]).
+    pub fn generation(&self) -> GoalGeneration {
+        GoalGeneration {
+            created_at_bits: self.created_at.to_bits(),
+            goal: self.goal.clone(),
+        }
+    }
+
     /// A fresh active goal (Python `GoalManager.set` field defaults).
     /// `max_turns` falsy (0) falls back to the default, as in Python.
     pub fn new(goal: impl Into<String>, max_turns: i64, created_at: f64) -> Self {

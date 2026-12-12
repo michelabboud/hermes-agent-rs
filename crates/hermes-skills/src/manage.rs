@@ -421,11 +421,15 @@ pub fn resolve_within_skill_dir(skill_dir: &Path, file_path: &str) -> Result<Pat
 /// is refused. A symlink whose canonical target stays inside the
 /// same root and skill directory is allowed (documented policy:
 /// containment is judged on canonical paths, not on link-ness).
+/// Returns the `(canonical_skill_dir, canonical_file)` pair: the
+/// skill dir is canonical even when `SKILL.md` itself is a link to
+/// a file in a subdirectory, so support-file resolution never
+/// shifts its base to the link target's directory.
 fn contained_skill_file(
     canonical_root: &Path,
     skill_dir: &Path,
     file: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, PathBuf), String> {
     let canonical_skill_dir = std::fs::canonicalize(skill_dir).map_err(|e| {
         format!(
             "cannot resolve skill directory {}: {e}",
@@ -446,7 +450,7 @@ fn contained_skill_file(
             file.display()
         ));
     }
-    Ok(canonical_file)
+    Ok((canonical_skill_dir, canonical_file))
 }
 
 /// True when a discovered entry's canonical dir/file stay inside
@@ -487,6 +491,20 @@ pub fn resolve_skill_file_in_roots(
     roots: &[PathBuf],
     name: &str,
 ) -> Result<Option<PathBuf>, String> {
+    Ok(resolve_skill_entry_in_roots(roots, name)?.map(|(_, file)| file))
+}
+
+/// [`resolve_skill_file_in_roots`] returning the
+/// `(canonical_skill_dir, canonical_file)` pair: callers serving
+/// support files (`skill_view` linked files) must resolve them
+/// against the canonical skill directory, never against the
+/// canonical file's parent — when `SKILL.md` is itself a link to
+/// a file in a subdirectory of the skill dir, the file's parent
+/// is that subdirectory and the support base would silently shift.
+pub fn resolve_skill_entry_in_roots(
+    roots: &[PathBuf],
+    name: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Skill name is required.".to_owned());
@@ -520,7 +538,7 @@ pub fn resolve_skill_file_in_roots(
                 continue;
             };
             match contained_skill_file(&canonical_root, skill_dir, &candidate) {
-                Ok(canonical_file) => return Ok(Some(canonical_file)),
+                Ok(pair) => return Ok(Some(pair)),
                 Err(reason) => {
                     if refused.is_none() {
                         refused = Some(reason);
@@ -939,6 +957,89 @@ fn locate(ctx: &ManageContext, op: &ManageOp, suffix: &str) -> Result<SkillEntry
     find_skill(ctx, &op.name).ok_or_else(|| refusal(skill_not_found_error(&op.name, suffix)))
 }
 
+/// Validate the planned create target directory against the
+/// canonical create root before anything is written (resolver
+/// containment policy: judged on canonical paths, so a category
+/// symlink landing inside the root is allowed, one escaping the
+/// root is refused). Walks the existing component chain from the
+/// create root to the target's parent: every existing prefix must
+/// canonicalize inside the canonical create root and be a
+/// directory. A missing create root has no link components to
+/// escape through, so it validates here and is re-checked after
+/// the directories are created. Residual: a link swapped between
+/// this check and `create_dir` is caught by the caller re-running
+/// this check after `create_dir_all` and by the canonical
+/// skill-dir check before the write; a swap in the final window
+/// is the documented TOCTOU residual.
+fn validate_create_containment(ctx: &ManageContext, op: &ManageOp) -> Result<PathBuf, String> {
+    let skill_dir = resolve_create_dir(ctx, op);
+    let Some(parent) = skill_dir.parent() else {
+        return Err(format!(
+            "refusing to create skill '{}': target {} has no parent directory",
+            op.name,
+            skill_dir.display()
+        ));
+    };
+    let canonical_root = match std::fs::canonicalize(&ctx.create_root) {
+        Ok(root) => root,
+        Err(source) => {
+            if std::fs::symlink_metadata(&ctx.create_root).is_ok() {
+                return Err(format!(
+                    "refusing to create skill '{}': the skills create root {} cannot be \
+                     resolved ({source}); nothing was written",
+                    op.name,
+                    ctx.create_root.display()
+                ));
+            }
+            return Ok(skill_dir);
+        }
+    };
+    let Ok(rel) = parent.strip_prefix(&ctx.create_root) else {
+        return Err(format!(
+            "refusing to create skill '{}': target {} is not inside the skills create \
+             root {}",
+            op.name,
+            skill_dir.display(),
+            ctx.create_root.display()
+        ));
+    };
+    let mut lexical = ctx.create_root.clone();
+    for component in rel.components() {
+        lexical.push(component.as_os_str());
+        if std::fs::symlink_metadata(&lexical).is_err() {
+            break;
+        }
+        let canonical = std::fs::canonicalize(&lexical).map_err(|e| {
+            format!(
+                "refusing to create skill '{}': {} cannot be resolved ({e}); nothing was \
+                 written",
+                op.name,
+                lexical.display()
+            )
+        })?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(format!(
+                "refusing to create skill '{}': {} resolves to {}, outside the skills \
+                 create root {}; remove or replace the link and retry",
+                op.name,
+                lexical.display(),
+                canonical.display(),
+                canonical_root.display()
+            ));
+        }
+        if !canonical.is_dir() {
+            return Err(format!(
+                "refusing to create skill '{}': {} resolves to {}, which is not a \
+                 directory; nothing was written",
+                op.name,
+                lexical.display(),
+                canonical.display()
+            ));
+        }
+    }
+    Ok(skill_dir)
+}
+
 fn create_skill(ctx: &ManageContext, scanner: Option<&dyn SecretScanner>, op: &ManageOp) -> Value {
     let content = op.content.as_deref().unwrap_or("");
     if let Some(err) = validate_name(&op.name)
@@ -964,15 +1065,23 @@ fn create_skill(ctx: &ManageContext, scanner: Option<&dyn SecretScanner>, op: &M
         .as_deref()
         .map(str::trim)
         .filter(|c| !c.is_empty());
-    let skill_dir = match category {
-        Some(category) => ctx.create_root.join(category).join(&op.name),
-        None => ctx.create_root.join(&op.name),
+    // Category-symlink containment BEFORE any write (including
+    // directory creation through a linked category).
+    let skill_dir = match validate_create_containment(ctx, op) {
+        Ok(dir) => dir,
+        Err(e) => return refusal(e),
     };
     if let Some(parent) = skill_dir.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
         return refusal(format!("cannot create {}: {e}", parent.display()));
     }
+    // Re-validate now that the parent chain exists (a chain that
+    // was absent above is canonicalized for the first time here).
+    let skill_dir = match validate_create_containment(ctx, op) {
+        Ok(dir) => dir,
+        Err(e) => return refusal(e),
+    };
     let mut created_dir = false;
     match std::fs::create_dir(&skill_dir) {
         Ok(()) => created_dir = true,
@@ -994,12 +1103,40 @@ fn create_skill(ctx: &ManageContext, scanner: Option<&dyn SecretScanner>, op: &M
             return refusal(format!("cannot create {}: {e}", skill_dir.display()));
         }
     }
+    // Final canonical check on the skill dir itself before the
+    // write: a parent swapped to an outside target after the
+    // re-validation above must not receive the file.
+    if let (Ok(canonical_root), Ok(canonical_skill)) = (
+        std::fs::canonicalize(&ctx.create_root),
+        std::fs::canonicalize(&skill_dir),
+    ) && !canonical_skill.starts_with(&canonical_root)
+    {
+        let mut msg = format!(
+            "refusing to create skill '{}': {} resolves to {}, outside the skills create \
+             root {}; nothing was written",
+            op.name,
+            skill_dir.display(),
+            canonical_skill.display(),
+            canonical_root.display()
+        );
+        if created_dir && let Err(cleanup) = std::fs::remove_dir(&skill_dir) {
+            msg.push_str(&format!(
+                "; cleanup of the created directory {} also failed: {cleanup}",
+                skill_dir.display()
+            ));
+        }
+        return refusal(msg);
+    }
     let skill_md = skill_dir.join("SKILL.md");
     if let Err(e) = write_atomic(&skill_md, content) {
-        if created_dir {
-            let _ = std::fs::remove_dir(&skill_dir);
+        let mut msg = e;
+        if created_dir && let Err(cleanup) = std::fs::remove_dir(&skill_dir) {
+            msg.push_str(&format!(
+                "; cleanup of the created directory {} also failed: {cleanup}",
+                skill_dir.display()
+            ));
         }
-        return refusal(e);
+        return refusal(msg);
     }
     let display = skill_dir
         .strip_prefix(&ctx.create_root)
@@ -1405,6 +1542,37 @@ fn make_link(target: &Path, link: &Path) -> Result<(), String> {
 /// is stored as a link, never descended); regular files are
 /// copied; anything else (fifo, socket, device) is refused
 /// honestly instead of being copied or silently dropped.
+/// Unix mode bits (permission + set-id/sticky) of `path`, when
+/// it can be stated and the platform exposes them.
+fn dir_mode_bits(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).ok().map(|m| m.mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Apply recorded unix mode bits to `path` (no-op without a
+/// recorded mode or off unix).
+fn apply_mode_bits(path: &Path, mode: Option<u32>) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("cannot restore mode of {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
+}
+
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
     let entries =
@@ -1431,66 +1599,193 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
             ));
         }
     }
+    // Directory modes survive the copy (snapshot and restore both
+    // go through here), applied last so a restrictive source mode
+    // cannot block copying its own children.
+    apply_mode_bits(dst, dir_mode_bits(src))?;
     Ok(())
 }
 
+/// Recorded pre-batch identity of one touched skill: the exact
+/// directory path apply will touch, its snapshot (when it
+/// pre-existed), the mode bits of every real directory in it
+/// (relative path, `""` for the skill dir itself), and any parent
+/// directories a create will bring into existence. Rollback
+/// operates on these recorded paths only — never on a fresh
+/// discovery lookup, which skips symlinked/pruned skills and
+/// could report "rolled back" while a created file remains.
 struct Snapshot {
     pre_dir: Option<PathBuf>,
     snap_dir: Option<PathBuf>,
     /// A create target dir existed (empty) before the batch: rollback
     /// recreates it empty instead of removing it outright.
     dir_pre_existed_empty: bool,
+    /// `(relative dir, unix mode bits)` for every real directory
+    /// under `pre_dir` at snapshot time; restored after rollback.
+    dir_modes: Vec<(PathBuf, u32)>,
+    /// Parent dirs of a to-be-created skill dir that did not exist
+    /// before apply, shallow-first; removed (deepest first) on
+    /// rollback when empty.
+    created_parent_dirs: Vec<PathBuf>,
 }
 
+/// Walk `root` recording mode bits for real directories only
+/// (symlinked dirs are recorded by `copy_tree` as links and keep
+/// no mode). Missing/unreadable dirs record nothing.
+fn record_dir_modes(root: &Path) -> Vec<(PathBuf, u32)> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(PathBuf, u32)>) {
+        if let Some(mode) = dir_mode_bits(dir) {
+            let rel = dir.strip_prefix(base).unwrap_or(dir).to_path_buf();
+            out.push((rel, mode));
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                walk(&path, base, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+/// Restore recorded dir modes under `root`, deepest first (a
+/// restrictive parent mode must not block restoring children).
+fn restore_dir_modes(root: &Path, modes: &[(PathBuf, u32)]) -> Result<(), String> {
+    let mut sorted: Vec<&(PathBuf, u32)> = modes.iter().collect();
+    sorted.sort_by_key(|(rel, _)| std::cmp::Reverse(rel.components().count()));
+    for (rel, mode) in sorted {
+        apply_mode_bits(&root.join(rel), Some(*mode))?;
+    }
+    Ok(())
+}
+
+/// Remove the entry at a recorded path: a real dir tree, a plain
+/// file, or a symlink (the link itself, never its target).
+fn remove_recorded_path(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(path)
+            .map_err(|e| format!("cannot remove link {}: {e}", path.display())),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path)
+            .map_err(|e| format!("cannot remove {}: {e}", path.display())),
+        Ok(_) => {
+            std::fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
+    }
+}
+
+/// Roll back every touched skill from its recorded snapshot
+/// identity. Returns `(note, failed, remaining_paths)`: the note
+/// claims "all touched skills rolled back" only when every
+/// recorded path was actually restored/removed; any failure is
+/// collected per skill with the paths that may remain unrestored,
+/// and the caller keeps the snapshots for manual recovery.
 fn rollback_batch(
-    ctx: &ManageContext,
     snapshots: &BTreeMap<String, Snapshot>,
     snap_root: &Path,
-) -> (String, bool) {
+) -> (String, bool, Vec<String>) {
     let mut notes: Vec<String> = Vec::new();
+    let mut remaining: Vec<String> = Vec::new();
+    // Parent dirs created by `create` ops are removed once, after
+    // every skill dir is dealt with: several created skills can
+    // share one new category dir, and removing it after the first
+    // skill would falsely report a partial rollback.
+    let mut created_parent_dirs: Vec<PathBuf> = Vec::new();
     for (name, snapshot) in snapshots {
-        let restore = |snapshot: &Snapshot| -> Result<(), String> {
-            let current = find_skill_in(ctx, name);
-            match &snapshot.snap_dir {
-                None => {
-                    if let Some(current) = &current {
-                        std::fs::remove_dir_all(&current.dir)
-                            .map_err(|e| format!("cannot remove {}: {e}", current.dir.display()))?;
+        created_parent_dirs.extend(snapshot.created_parent_dirs.iter().cloned());
+        let mut errors: Vec<String> = Vec::new();
+        let mut own_remaining: Vec<String> = Vec::new();
+        let mut fail = |error: String, path: &Path| {
+            own_remaining.push(path.display().to_string());
+            errors.push(error);
+        };
+        match (&snapshot.snap_dir, &snapshot.pre_dir) {
+            (None, Some(pre_dir)) => {
+                // Created by this batch (or its target pre-existed
+                // empty): delete the recorded dir itself. No
+                // discovery lookup — a skill created through a
+                // linked category is invisible to discovery, and
+                // rediscovering here previously reported success
+                // while the created tree remained.
+                if let Err(e) = remove_recorded_path(pre_dir) {
+                    fail(e, pre_dir);
+                } else if snapshot.dir_pre_existed_empty {
+                    match std::fs::create_dir_all(pre_dir) {
+                        Ok(()) => {
+                            if let Err(e) = restore_dir_modes(pre_dir, &snapshot.dir_modes) {
+                                fail(e, pre_dir);
+                            }
+                        }
+                        Err(e) => {
+                            fail(
+                                format!("cannot recreate {}: {e}", pre_dir.display()),
+                                pre_dir,
+                            );
+                        }
                     }
-                    if snapshot.dir_pre_existed_empty
-                        && let Some(pre_dir) = &snapshot.pre_dir
-                    {
-                        std::fs::create_dir_all(pre_dir)
-                            .map_err(|e| format!("cannot recreate {}: {e}", pre_dir.display()))?;
-                    }
-                    Ok(())
-                }
-                Some(snap) => {
-                    let pre_dir = snapshot
-                        .pre_dir
-                        .clone()
-                        .ok_or_else(|| "snapshot has no target dir".to_string())?;
-                    if let Some(current) = &current
-                        && current.dir != pre_dir
-                    {
-                        // Skill moved under a different categorized dir
-                        // mid-batch (create+category): remove there too.
-                        let _ = std::fs::remove_dir_all(&current.dir);
-                    }
-                    if pre_dir.exists() {
-                        std::fs::remove_dir_all(&pre_dir)
-                            .map_err(|e| format!("cannot clear {}: {e}", pre_dir.display()))?;
-                    }
-                    copy_tree(snap, &pre_dir)
                 }
             }
-        };
-        if let Err(e) = restore(snapshot) {
+            (Some(snap), Some(pre_dir)) => {
+                // Pre-existing skill: clear the recorded dir and
+                // restore the snapshot there, by recorded identity.
+                if let Err(e) = remove_recorded_path(pre_dir) {
+                    fail(e, pre_dir);
+                } else if let Err(e) = copy_tree(snap, pre_dir) {
+                    fail(e, pre_dir);
+                } else if let Err(e) = restore_dir_modes(pre_dir, &snapshot.dir_modes) {
+                    fail(e, pre_dir);
+                }
+            }
+            (Some(_), None) => {
+                errors.push("snapshot has no recorded target dir".to_owned());
+            }
+            (None, None) => {
+                errors.push("snapshot recorded no target dir".to_owned());
+            }
+        }
+        if !errors.is_empty() {
             notes.push(format!(
-                "ROLLBACK FAILED for '{name}' ({e}); snapshot preserved at '{}'",
+                "ROLLBACK INCOMPLETE for '{name}' ({}); remaining path(s) may not be \
+                 restored: {}; snapshot preserved at '{}'",
+                errors.join("; "),
+                own_remaining.join(", "),
                 snap_root.display()
             ));
+            remaining.extend(own_remaining);
         }
+    }
+    // Created parent dirs go back last, deepest first, each once.
+    created_parent_dirs.sort();
+    created_parent_dirs.dedup();
+    created_parent_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    let mut parent_errors: Vec<String> = Vec::new();
+    let mut parent_remaining: Vec<String> = Vec::new();
+    for dir in &created_parent_dirs {
+        if std::fs::symlink_metadata(dir).is_err() {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir(dir) {
+            parent_errors.push(format!("cannot remove created dir {}: {e}", dir.display()));
+            parent_remaining.push(dir.display().to_string());
+        }
+    }
+    if !parent_errors.is_empty() {
+        notes.push(format!(
+            "ROLLBACK INCOMPLETE for created parent dir(s) ({}); remaining path(s) may not \
+             be restored: {}; snapshot preserved at '{}'",
+            parent_errors.join("; "),
+            parent_remaining.join(", "),
+            snap_root.display()
+        ));
+        remaining.extend(parent_remaining);
     }
     (
         if notes.is_empty() {
@@ -1499,11 +1794,8 @@ fn rollback_batch(
             notes.join("; ")
         },
         !notes.is_empty(),
+        remaining,
     )
-}
-
-fn find_skill_in(ctx: &ManageContext, name: &str) -> Option<SkillEntry> {
-    find_skill(ctx, name)
 }
 
 fn resolve_create_dir(ctx: &ManageContext, op: &ManageOp) -> PathBuf {
@@ -1643,6 +1935,10 @@ fn validate_batch_op(
             if let Some(err) = scan_refusal(scanner, content) {
                 return Err(err);
             }
+            // Same category containment as the single-create path,
+            // enforced during preflight so an escaping create
+            // aborts the batch before any snapshot or effect.
+            validate_create_containment(ctx, op)?;
             overlay.insert(
                 (op.name.clone(), "SKILL.md".to_owned()),
                 Some(content.to_owned()),
@@ -1940,17 +2236,28 @@ pub fn apply_manage_batch(
             continue;
         }
         let existing = entries.get(name).and_then(|e| e.as_ref());
-        let (pre_dir, snap_dir, pre_existed_empty) = match existing {
+        let (pre_dir, snap_dir, pre_existed_empty, dir_modes, created_parent_dirs) = match existing
+        {
             Some(entry) => {
                 let snap = opaque_snapshot_dir(snap_root.path());
                 if let Err(e) = copy_tree(&entry.dir, &snap) {
                     return refusal(format!("Could not snapshot '{name}' for atomic batch: {e}"));
                 }
-                (Some(entry.dir.clone()), Some(snap), false)
+                (
+                    Some(entry.dir.clone()),
+                    Some(snap),
+                    false,
+                    record_dir_modes(&entry.dir),
+                    Vec::new(),
+                )
             }
             None => {
                 // Created by this batch (preflight registered its
                 // dir); the fallback only guards unreachable state.
+                // Record the exact target identity now: rollback
+                // deletes this recorded path directly instead of
+                // rediscovering the skill (discovery skips
+                // symlinked/pruned locations).
                 let target = create_dirs.get(name).cloned().unwrap_or_else(|| {
                     ctx.create_root.join(
                         Path::new(name)
@@ -1964,7 +2271,26 @@ pub fn apply_manage_batch(
                         && m.is_dir()
                         && std::fs::read_dir(&target).is_ok_and(|mut rd| rd.next().is_none())
                 });
-                (Some(target), None, empty)
+                let modes = if empty {
+                    record_dir_modes(&target)
+                } else {
+                    Vec::new()
+                };
+                // Parent dirs (between create root and target,
+                // exclusive) that do not exist yet and will be
+                // created by apply: journal them for rollback.
+                let mut created_parents: Vec<PathBuf> = Vec::new();
+                if let Ok(rel) = target.strip_prefix(&ctx.create_root) {
+                    let parent_rel: Vec<_> = rel.components().collect();
+                    let mut lexical = ctx.create_root.clone();
+                    for component in parent_rel.iter().take(parent_rel.len().saturating_sub(1)) {
+                        lexical.push(component.as_os_str());
+                        if std::fs::symlink_metadata(&lexical).is_err() {
+                            created_parents.push(lexical.clone());
+                        }
+                    }
+                }
+                (Some(target), None, empty, modes, created_parents)
             }
         };
         snapshots.insert(
@@ -1973,6 +2299,8 @@ pub fn apply_manage_batch(
                 pre_dir,
                 snap_dir,
                 dir_pre_existed_empty: pre_existed_empty,
+                dir_modes,
+                created_parent_dirs,
             },
         );
     }
@@ -1987,7 +2315,8 @@ pub fn apply_manage_batch(
         // the reverted ops.
         let payload = apply_manage_op_inner(ctx, scanner, &resolved, false);
         if payload.get("success").and_then(Value::as_bool) != Some(true) {
-            let (note, rollback_failed) = rollback_batch(ctx, &snapshots, snap_root.path());
+            let (note, rollback_failed, remaining_paths) =
+                rollback_batch(&snapshots, snap_root.path());
             let error = payload
                 .get("error")
                 .and_then(Value::as_str)
@@ -2001,6 +2330,10 @@ pub fn apply_manage_batch(
                 ),
                 "failed_index": i,
                 "completed_before_failure": i,
+                // Honest rollback accounting: a partial rollback
+                // never reads as a complete one.
+                "rolled_back": !rollback_failed,
+                "rollback_remaining_paths": remaining_paths,
             });
             if let (Some(map), Some(extra)) = (failure.as_object_mut(), payload.as_object()) {
                 for (k, v) in extra {
@@ -2223,6 +2556,180 @@ mod tests {
         assert_eq!(
             resolve_skill_file_in_roots(&roots, "ghost").expect("resolve"),
             None
+        );
+    }
+
+    fn test_skill_md(name: &str, body: &str) -> String {
+        format!(
+            "---\nname: {name}\ndescription: Use when {name} testing is needed.\n---\n# {name}\n{body}\n"
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_through_escaping_category_symlink_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let create_root = home.join("skills");
+        std::fs::create_dir_all(&create_root).expect("create root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, create_root.join("linkcat")).expect("linkcat");
+        let ctx = ManageContext::new(vec![create_root.clone()], &home);
+        let op = ManageOp {
+            action: "create".to_owned(),
+            name: "demo".to_owned(),
+            content: Some(test_skill_md("demo", "demo body")),
+            category: Some("linkcat".to_owned()),
+            ..ManageOp::default()
+        };
+        let payload = apply_manage_op(&ctx, None, &op);
+        assert_eq!(payload["success"], false, "{payload}");
+        let err = payload["error"].as_str().expect("error");
+        assert!(err.contains("outside the skills create root"), "{err}");
+        assert!(
+            !outside.join("demo").exists(),
+            "nothing may be written outside the create root"
+        );
+
+        // Batch preflight refuses the same create before any effect.
+        let batch = apply_manage_batch(&ctx, None, &[op], None);
+        assert_eq!(batch["success"], false, "{batch}");
+        assert!(
+            !outside.join("demo").exists(),
+            "batch create through the link also writes nothing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_rollback_removes_create_via_link_by_recorded_path_and_restores_dir_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let create_root = home.join("skills");
+        std::fs::create_dir_all(&create_root).expect("create root");
+        // Linked category whose real target is a directory
+        // discovery prunes (`node_modules` is in EXCLUDED_DIRS and
+        // the walker does not follow the category link), so a
+        // discovery-based rollback cannot see the created skill.
+        let pruned = create_root.join("node_modules");
+        std::fs::create_dir_all(&pruned).expect("pruned dir");
+        std::os::unix::fs::symlink(&pruned, create_root.join("linkcat")).expect("linkcat");
+        // Existing skill `other` with a 0o750 subdir and a regular
+        // FILE where a support dir will be requested (apply-time
+        // failure for the last op).
+        let other_dir = create_root.join("other");
+        std::fs::create_dir_all(other_dir.join("assets")).expect("assets");
+        std::fs::write(
+            other_dir.join("SKILL.md"),
+            test_skill_md("other", "other body"),
+        )
+        .expect("other skill");
+        std::fs::write(other_dir.join("assets/file.txt"), "asset").expect("asset file");
+        std::fs::set_permissions(
+            other_dir.join("assets"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .expect("chmod assets");
+        std::fs::write(other_dir.join("references"), "not a dir").expect("references file");
+
+        let ctx = ManageContext::new(vec![create_root.clone()], &home);
+        let ops = vec![
+            ManageOp {
+                action: "create".to_owned(),
+                name: "demo".to_owned(),
+                content: Some(test_skill_md("demo", "demo body")),
+                category: Some("linkcat".to_owned()),
+                ..ManageOp::default()
+            },
+            ManageOp {
+                action: "patch".to_owned(),
+                name: "other".to_owned(),
+                old_string: Some("other body".to_owned()),
+                new_string: Some("changed body".to_owned()),
+                ..ManageOp::default()
+            },
+            ManageOp {
+                action: "write_file".to_owned(),
+                name: "other".to_owned(),
+                file_path: Some("references/api.md".to_owned()),
+                file_content: Some("api notes".to_owned()),
+                ..ManageOp::default()
+            },
+        ];
+        let payload = apply_manage_batch(&ctx, None, &ops, None);
+        assert_eq!(payload["success"], false, "{payload}");
+        assert_eq!(payload["rolled_back"], true, "{payload}");
+        assert_eq!(
+            payload["rollback_remaining_paths"],
+            json!([]),
+            "complete rollback reports no remaining paths: {payload}"
+        );
+        // The create-through-link is gone by its recorded path,
+        // even though discovery cannot see it.
+        assert!(
+            !pruned.join("demo").exists(),
+            "recorded-path rollback removes the created skill tree"
+        );
+        assert!(!create_root.join("linkcat/demo").exists());
+        // The patched skill is restored from snapshot, dir modes
+        // included.
+        let restored = std::fs::read_to_string(other_dir.join("SKILL.md")).expect("restored");
+        assert!(restored.contains("other body"), "{restored}");
+        assert!(!restored.contains("changed body"), "{restored}");
+        use std::os::unix::fs::MetadataExt as _;
+        let mode = std::fs::metadata(other_dir.join("assets"))
+            .expect("assets metadata")
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o750, "snapshot restore restores dir modes");
+        assert_eq!(
+            std::fs::read_to_string(other_dir.join("references")).expect("references file"),
+            "not a dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_failure_is_reported_as_partial_with_remaining_paths() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pre_dir = dir.path().join("skill");
+        let locked = pre_dir.join("locked");
+        std::fs::create_dir_all(&locked).expect("locked dir");
+        std::fs::write(locked.join("file.txt"), "body").expect("locked file");
+        // Removing the file inside a read-only dir fails, so the
+        // recorded-path deletion cannot complete.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod locked");
+        let mut snapshots: BTreeMap<String, Snapshot> = BTreeMap::new();
+        snapshots.insert(
+            "skill".to_owned(),
+            Snapshot {
+                pre_dir: Some(pre_dir.clone()),
+                snap_dir: None,
+                dir_pre_existed_empty: false,
+                dir_modes: Vec::new(),
+                created_parent_dirs: Vec::new(),
+            },
+        );
+        let (note, failed, remaining) = rollback_batch(&snapshots, dir.path());
+        // Restore writability before asserting/cleanup.
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        assert!(failed, "rollback failure must be reported");
+        assert!(
+            note.contains("ROLLBACK INCOMPLETE"),
+            "partial rollback is named honestly: {note}"
+        );
+        assert!(
+            !note.contains("all touched skills rolled back"),
+            "never claim a complete rollback on error: {note}"
+        );
+        assert_eq!(remaining, vec![pre_dir.display().to_string()]);
+        assert!(
+            pre_dir.exists(),
+            "unremovable tree remains for the operator"
         );
     }
 }

@@ -69,11 +69,11 @@ pub(crate) use hermes_agent::turn_factory::{
 /// Turn-factory surface extracted to `hermes-agent` (wave 10):
 /// the CLI calls these exact functions — no forked copies.
 pub(crate) use hermes_agent::turn_factory::{
-    MAX_CRON_SKILL_CHARS, ProfileSecrets, VALID_REASONING_EFFORTS, chat_wire_for,
+    JudgeWire, MAX_CRON_SKILL_CHARS, ProfileSecrets, VALID_REASONING_EFFORTS, chat_wire_for,
     config_max_turns_at, config_model_at, config_model_provider_at, config_reasoning_effort_at,
     config_service_tier_at, config_terminal_backend_at, judge_wire_for, make_judge_transport,
     make_transport, make_transport_with_provider, resolve_chat_model, resolve_judge_base,
-    resolve_judge_key, terminal_tool_allowed,
+    resolve_judge_key, terminal_disabled, terminal_tool_allowed,
 };
 
 use legacy_tools::ToolsetFilters;
@@ -334,6 +334,48 @@ impl RawChatFlags {
         }
         None
     }
+}
+
+/// Prompt intent gathered from BOTH flag surfaces (top-level and
+/// `chat`) before any merge drops provenance: a prompt named on
+/// either surface is a prompt the TUI launch would discard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PromptIntent {
+    oneshot: bool,
+    query: bool,
+    positional: bool,
+}
+
+/// Resolve prompt intent once over the global and chat scopes of
+/// an already-parsed invocation. Bare `--oneshot` (empty value)
+/// still counts: the flag itself declares single-turn intent.
+fn resolve_prompt_intent(cli: &Cli, chat: Option<&ChatArgs>) -> PromptIntent {
+    PromptIntent {
+        oneshot: cli.oneshot.is_some() || chat.is_some_and(|c| c.oneshot.is_some()),
+        query: cli.query.is_some() || chat.is_some_and(|c| c.query.is_some()),
+        positional: !cli.prompt.is_empty() || chat.is_some_and(|c| !c.prompt.is_empty()),
+    }
+}
+
+/// The single TUI/prompt conflict rule: TUI intent (the `tui`
+/// subcommand or `--tui` on either surface) combined with any
+/// prompt intent (oneshot/query/positional on either surface)
+/// refuses by naming the prompt form. Returns the conflicting
+/// label (`--oneshot`, `--query`, or `a positional prompt`).
+fn tui_prompt_conflict(tui_intent: bool, intent: &PromptIntent) -> Option<&'static str> {
+    if !tui_intent {
+        return None;
+    }
+    if intent.oneshot {
+        return Some("--oneshot");
+    }
+    if intent.query {
+        return Some("--query");
+    }
+    if intent.positional {
+        return Some("a positional prompt");
+    }
+    None
 }
 
 /// Canonical provider slug for `--provider` (clap passes the raw
@@ -2557,7 +2599,8 @@ fn build_chat_context(
         resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
     let skills_roots = skills_roots_for_paths(&paths);
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
-    let (gate_registry, gate_workspace) = gate_registry_for_workspace(&paths.profile_home);
+    let (gate_registry, gate_workspace) =
+        gate_registry_for_workspace(&paths.profile_home, Some(&secrets));
     let goal_judge = make_goal_judge(&paths.profile_home, &model, &secrets);
     let curator_judge = make_curator_consolidator(&paths.profile_home, &model, &secrets);
     Ok(ChatContext {
@@ -2595,8 +2638,9 @@ fn build_chat_context(
 /// workspace cannot be resolved or terminal is unavailable.
 fn gate_registry_for_workspace(
     profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
 ) -> (Option<Arc<HermesToolRegistry>>, Option<PathBuf>) {
-    if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() == Ok("1") {
+    if terminal_disabled(secrets) {
         return (None, None);
     }
     if !terminal_tool_allowed(&config_terminal_backend_at(profile_home)) {
@@ -3974,20 +4018,11 @@ async fn refresh_models_dev_cache(profile_home: &Path, url: &str) -> Result<bool
     Ok(true)
 }
 
-const KNOWN_MODELS: &[(&str, usize)] = &[
-    ("gpt-4o-mini", 128_000),
-    ("gpt-4o", 128_000),
-    ("gpt-4-turbo", 128_000),
-    ("gpt-4.1-mini", 128_000),
-    ("gpt-4.1", 128_000),
-    ("gpt-4.1-nano", 1_048_576),
-    ("o1-preview", 128_000),
-    ("o1-mini", 128_000),
-    ("o1", 200_000),
-    ("o3-mini", 200_000),
-    ("o3", 200_000),
-    ("o4-mini", 200_000),
-];
+/// Built-in OpenAI names/windows. The single definition lives in
+/// `hermes-llm` (shared with the TUI picker and dashboard via
+/// `model_listing_at`); this alias keeps the CLI's existing
+/// `KNOWN_MODELS` spelling for context-window lookups.
+const KNOWN_MODELS: &[(&str, usize)] = hermes_llm::OPENAI_CURATED_MODELS;
 
 fn known_context_length(model: &str) -> Option<usize> {
     let base = model.rsplit('/').next().unwrap_or(model);
@@ -4210,8 +4245,17 @@ fn cli_tool_registry(
     profile_home: &Path,
     store: Arc<StoreHolder>,
     session_id: &str,
+    secrets: Option<&ProfileSecrets>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
-    cli_tool_registry_with_runner(skills_roots, profile_home, store, session_id, None, None)
+    cli_tool_registry_with_runner(
+        skills_roots,
+        profile_home,
+        store,
+        session_id,
+        None,
+        None,
+        secrets,
+    )
 }
 
 /// Nested cronjob-run depth bound: a job turn may itself fire
@@ -4230,12 +4274,18 @@ trait CronTurnRunner: Send + Sync {
 }
 
 /// Production runner: a real turn over a cloned chat context in a
-/// dedicated per-job session (`cronjob-<id>`), approvals fail-closed
-/// through the DenyPrompt gate exactly like `run_one_turn`.
+/// dedicated per-job session (`cronjob-<id>`). The `unattended`
+/// flag carries the parent turn's gate posture into the child:
+/// an unattended parent's job turns run under the same
+/// deny-prompt gate (fresh snapshot per dispatch), never the
+/// interactive gate with cloned yolo/smart state. Interactive
+/// parents keep the ordinary DenyPrompt-prompt gate over the
+/// cloned approval state, exactly as before.
 struct ContextCronTurnRunner {
     ctx: ChatContext,
     depth: u8,
     overrides: ChatOverrides,
+    unattended: bool,
 }
 
 #[async_trait::async_trait]
@@ -4243,16 +4293,27 @@ impl CronTurnRunner for ContextCronTurnRunner {
     async fn run_job_turn(&self, prompt: &str, job_id: &str) -> Result<String, String> {
         let mut ctx = tui::clone_context(&self.ctx);
         ctx.session_id = format!("cronjob-{job_id}");
-        run_one_turn_inner(&ctx, prompt, self.depth + 1, &self.overrides).await
+        run_one_turn_inner_ex(
+            &ctx,
+            prompt,
+            self.depth + 1,
+            &self.overrides,
+            &[],
+            self.unattended,
+        )
+        .await
     }
 }
 
 /// Runner for a registry built at `depth`, unless the nesting
 /// bound is reached (then `run` answers with an honest error).
+/// `unattended` must be the parent registry's own posture so
+/// job turns inherit it (see [`ContextCronTurnRunner`]).
 fn cron_turn_runner_for(
     ctx: &ChatContext,
     depth: u8,
     overrides: &ChatOverrides,
+    unattended: bool,
 ) -> Option<Arc<dyn CronTurnRunner>> {
     if depth >= MAX_CRON_RUN_DEPTH {
         None
@@ -4261,6 +4322,7 @@ fn cron_turn_runner_for(
             ctx: tui::clone_context(ctx),
             depth,
             overrides: overrides.clone(),
+            unattended,
         }))
     }
 }
@@ -4273,6 +4335,7 @@ fn cli_tool_registry_with_runner(
     session_id: &str,
     turn_runner: Option<Arc<dyn CronTurnRunner>>,
     delegate_turn: Option<Arc<dyn hermes_cron::TurnFn>>,
+    secrets: Option<&ProfileSecrets>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
     // Wave 10 extraction: the core registry (file tools, search,
     // skill view, terminal) is built by the shared agent-crate
@@ -4283,7 +4346,7 @@ fn cli_tool_registry_with_runner(
     // approval-gated like terminal) on the same builder. Daemon
     // turns use the core builder alone and do not get these tools.
     let registry =
-        hermes_agent::turn_factory::build_core_tool_registry(skills_roots, profile_home)?;
+        hermes_agent::turn_factory::build_core_tool_registry(skills_roots, profile_home, secrets)?;
     register_memory_tool(&registry, profile_home).map_err(|e| e.to_string())?;
     register_cronjob_tool(&registry, profile_home, skills_roots, turn_runner)
         .map_err(|e| e.to_string())?;
@@ -5353,6 +5416,12 @@ struct ContextDelegateTurnFn {
     ctx: ChatContext,
     depth: u8,
     overrides: ChatOverrides,
+    /// Parent gate posture, inherited by the child turn: an
+    /// unattended parent's delegate children run under the same
+    /// deny-prompt gate, never the interactive gate with cloned
+    /// yolo/smart state (which could authorize child terminal
+    /// calls no human ever saw).
+    unattended: bool,
 }
 
 #[async_trait::async_trait]
@@ -5370,6 +5439,7 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             self.depth + 1,
             &self.overrides,
             &DELEGATE_BLOCKED_TOOLS,
+            self.unattended,
         );
         tokio::select! {
             biased;
@@ -5386,6 +5456,7 @@ fn delegate_turn_fn_for(
     ctx: &ChatContext,
     depth: u8,
     overrides: &ChatOverrides,
+    unattended: bool,
 ) -> Option<Arc<dyn hermes_cron::TurnFn>> {
     if depth >= MAX_DELEGATE_DEPTH {
         None
@@ -5394,6 +5465,7 @@ fn delegate_turn_fn_for(
             ctx: tui::clone_context(ctx),
             depth,
             overrides: overrides.clone(),
+            unattended,
         }))
     }
 }
@@ -5844,6 +5916,33 @@ pub(crate) fn finish_cron_run(
         .map_err(|e| e.to_string())
 }
 
+/// Release a manual claim in a short-lived store scope without
+/// running (snapshot recheck): the slot is never restored for a
+/// manual extra-fire, and the conditional release additionally
+/// guarantees an operator edit landed after the claim is never
+/// overwritten. Returns whether a slot was restored (always
+/// `false` for manual claims).
+fn release_cron_claim(
+    home: &Path,
+    claim: &hermes_cron::ClaimedJob,
+    reason: &str,
+) -> Result<bool, String> {
+    let store = hermes_cron::CronStore::open(&home.join("cron.db"))
+        .map_err(|e| format!("Cannot open cron store: {e}"))?;
+    store
+        .release_claim_if_unchanged(
+            &claim.job.id,
+            &claim.token,
+            &claim.attempt_id,
+            reason,
+            None,
+            claim.advanced_next_due_ts,
+            hermes_cron::schedule_payload_fingerprint(&claim.job),
+            &jiff::ZonedDateTime::now(),
+        )
+        .map_err(|e| e.to_string())
+}
+
 /// Fresh snapshot of one job in a short-lived store scope.
 fn cron_job_fresh(home: &Path, job_id: &str) -> Result<hermes_cron::Job, String> {
     let store = hermes_cron::CronStore::open(&home.join("cron.db"))
@@ -5880,6 +5979,15 @@ async fn execute_manual_cron_run(
     owner: &str,
     runner: &dyn CronTurnRunner,
 ) -> Result<CronRunReport, String> {
+    // Emergency-stop fence BEFORE assemble/claim (operator pause,
+    // same fence as the agent runner): refuse honestly, book no
+    // attempt, change nothing.
+    if estop_is_engaged(home) {
+        return Err(format!(
+            "{} Job not run; nothing was changed.",
+            estop_paused_notice(home)
+        ));
+    }
     if job.platform != "local" {
         return Err(format!(
             "delivery to {} is not wired in this build; job not run, nothing changed",
@@ -5918,9 +6026,30 @@ async fn execute_manual_cron_run(
             skip_reason: Some(reason.to_owned()),
         });
     };
+    // Snapshot recheck (agent-runner parity): the claimed row must
+    // still match the job the prompt was assembled from. An edit
+    // between scan and claim releases the claim honestly and runs
+    // nothing — never a turn on a stale prompt.
+    if claim.job.payload != job.payload
+        || claim.job.platform != job.platform
+        || claim.job.target != job.target
+        || claim.job.skills != job.skills
+    {
+        release_cron_claim(
+            home,
+            &claim,
+            "job changed during run setup; released without running",
+        )?;
+        return Err(
+            "job changed during run setup; the claim was released without running \
+             (attempt booked failed). Re-run to use the updated job."
+                .to_owned(),
+        );
+    }
     let heartbeat_home = home.to_path_buf();
     let heartbeat_job = job.id.clone();
     let heartbeat_token = claim.token.clone();
+    let heartbeat_attempt = claim.attempt_id.clone();
     let heartbeat = tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(CRON_RUN_HEARTBEAT_SECONDS)).await;
@@ -5928,6 +6057,7 @@ async fn execute_manual_cron_run(
                 let _ = store.heartbeat_claim(
                     &heartbeat_job,
                     &heartbeat_token,
+                    &heartbeat_attempt,
                     &jiff::ZonedDateTime::now(),
                     hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
                 );
@@ -6621,20 +6751,58 @@ async fn run_one_turn_inner(
     depth: u8,
     overrides: &ChatOverrides,
 ) -> Result<String, String> {
-    run_one_turn_inner_ex(ctx, user_text, depth, overrides, &[]).await
+    run_one_turn_inner_ex(ctx, user_text, depth, overrides, &[], false).await
+}
+
+/// Gate for a child turn (delegate child, cron job turn):
+/// unattended parents hand down THE SAME deny-prompt gate as
+/// their own registry (a fresh `DenyPromptRegistry` over the
+/// child's concrete registry; its policy snapshot rebuilds per
+/// dispatch from the same profile home), never the interactive
+/// gate — so cloned yolo bits, session grants, and a smart
+/// judge can never authorize a child turn no human is watching.
+/// Interactive parents keep the ordinary gate over cloned
+/// approval state with a `DenyPrompt` prompt surface.
+fn child_turn_registry(
+    ctx: &ChatContext,
+    concrete: Arc<HermesToolRegistry>,
+    unattended: bool,
+    cancel: Option<hermes_agent::CancellationToken>,
+) -> Arc<dyn hermes_contracts::ToolRegistry> {
+    if unattended {
+        let base_dir = concrete.base_dir().to_path_buf();
+        let mut gate = hermes_agent::turn_factory::DenyPromptRegistry::new_with_secrets(
+            concrete,
+            ctx.profile_home.clone(),
+            base_dir,
+            &ctx.secrets,
+        );
+        // The child's gate honours the parent turn's token at
+        // every dispatch, exactly like the interactive gate.
+        if let Some(token) = cancel {
+            gate = gate.with_cancel_token(token);
+        }
+        Arc::new(gate)
+    } else {
+        gated_registry(ctx, concrete, Arc::new(hermes_security::DenyPrompt), cancel)
+    }
 }
 
 /// `run_one_turn_inner` with an optional tool-deny list (delegate
 /// child turns withhold `DELEGATE_BLOCKED_TOOLS`; every other
-/// caller passes an empty slice). The deny decorator wraps the
+/// caller passes an empty slice) and the parent gate posture
+/// (`unattended=true` inherits the deny-prompt gate; see
+/// [`child_turn_registry`]). The deny decorator wraps the
 /// gated/filtered registry so denied tools are invisible to the
 /// child model and undispatched if called anyway.
+#[allow(clippy::too_many_arguments)]
 async fn run_one_turn_inner_ex(
     ctx: &ChatContext,
     user_text: &str,
     depth: u8,
     overrides: &ChatOverrides,
     deny_tools: &[&str],
+    unattended: bool,
 ) -> Result<String, String> {
     // REPL/oneshot have no prompt surface: the gate runs with a
     // DenyPrompt (fail closed). Safe commands run; Ask/Dangerous
@@ -6645,17 +6813,21 @@ async fn run_one_turn_inner_ex(
     // once, but an ESCALATE has no card to escalate to and blocks
     // fail-closed like any other Ask here.
     let effective_text = format!("{}{user_text}", preloaded_prefix(ctx, overrides).await);
-    let gated = gated_registry(
+    // The child's own nested runners inherit THIS turn's posture
+    // (`unattended`), so gate inheritance holds at every depth,
+    // not just the first hop.
+    let gated = child_turn_registry(
         ctx,
         cli_tool_registry_with_runner(
             &ctx.skills_roots,
             &ctx.profile_home,
             ctx.store.clone(),
             &ctx.session_id,
-            cron_turn_runner_for(ctx, depth, overrides),
-            delegate_turn_fn_for(ctx, depth, overrides),
+            cron_turn_runner_for(ctx, depth, overrides, unattended),
+            delegate_turn_fn_for(ctx, depth, overrides, unattended),
+            Some(&ctx.secrets),
         )?,
-        Arc::new(hermes_security::DenyPrompt),
+        unattended,
         None,
     );
     let registry: Arc<dyn hermes_contracts::ToolRegistry> = match &overrides.toolsets {
@@ -6868,7 +7040,7 @@ async fn run_one_turn_with_usage(
     cancel: Option<hermes_agent::CancellationToken>,
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
 ) -> Result<(String, Option<usize>), String> {
-    run_one_turn_with_usage_depth(
+    let (result, used, ..) = run_one_turn_with_usage_depth(
         ctx,
         user_text,
         images,
@@ -6879,24 +7051,43 @@ async fn run_one_turn_with_usage(
         None,
         false,
     )
-    .await
+    .await?;
+    Ok((final_reply(&result)?, used))
 }
 
 /// One turn under the fail-closed unattended gate (the shared
-/// daemon `DenyPromptRegistry` over the CLI concrete registry):
-/// background workers the user launched explicitly (TUI kanban
-/// dispatch) must not inherit the raw terminal/`execute_code`
-/// registry or the interactive yolo bit — dangerous and
-/// Ask-tier calls deny, locks and protected writes deny, safe
-/// calls run. The emergency-stop gate in the depth runner
-/// applies first.
-pub(crate) async fn run_one_turn_unattended_gate(
+/// daemon `DenyPromptRegistry` over the CLI concrete registry),
+/// returning the typed unattended-turn outcome (completion
+/// flag plus per-tool evidence from the same gate the daemon
+/// workers use): background workers the user launched
+/// explicitly (TUI kanban dispatch) must not inherit the raw
+/// terminal/`execute_code` registry or the interactive yolo
+/// bit — dangerous and Ask-tier calls deny, locks and
+/// protected writes deny, safe calls run. The emergency-stop
+/// gate in the depth runner applies first. A failed turn
+/// surfaces its error detail as `Err` (mirroring the daemon
+/// factory); interrupted/incomplete turns return their typed
+/// outcome with `completed: false` for honest booking.
+pub(crate) async fn run_one_turn_unattended_gate_outcome(
     ctx: &ChatContext,
     user_text: &str,
     images: &[PathBuf],
-    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
-) -> Result<(String, Option<usize>), String> {
-    run_one_turn_with_usage_depth(ctx, user_text, images, observer, None, None, 0, None, true).await
+    cancel: Option<hermes_agent::CancellationToken>,
+) -> Result<hermes_agent::turn_factory::UnattendedTurnOutcome, String> {
+    let (result, _used, evidence, attempted, blocked) =
+        run_one_turn_with_usage_depth(ctx, user_text, images, None, cancel, None, 0, None, true)
+            .await?;
+    if result.failed {
+        return Err(result
+            .final_response
+            .clone()
+            .unwrap_or_else(|| format!("turn failed: {}", result.turn_exit_reason)));
+    }
+    Ok(
+        hermes_agent::turn_factory::UnattendedTurnOutcome::from_turn_result(
+            &result, evidence, attempted, blocked,
+        ),
+    )
 }
 
 /// `run_one_turn_with_usage` with a compression-notice sink (the
@@ -6912,7 +7103,7 @@ pub(crate) async fn run_one_turn_with_usage_notice(
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
     notice: Option<NoticeSink>,
 ) -> Result<(String, Option<usize>), String> {
-    run_one_turn_with_usage_depth(
+    let (result, used, ..) = run_one_turn_with_usage_depth(
         ctx,
         user_text,
         images,
@@ -6923,9 +7114,15 @@ pub(crate) async fn run_one_turn_with_usage_notice(
         notice,
         false,
     )
-    .await
+    .await?;
+    Ok((final_reply(&result)?, used))
 }
 
+/// Depth runner returning the raw turn result plus, for the
+/// unattended gate, the gate's recorded evidence and counters
+/// (empty/zero on the interactive path). Text-extracting
+/// wrappers sit above it; completion-protocol workers consume
+/// the typed outcome built from these parts.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_turn_with_usage_depth(
     ctx: &ChatContext,
@@ -6937,30 +7134,55 @@ async fn run_one_turn_with_usage_depth(
     depth: u8,
     notice: Option<NoticeSink>,
     unattended_gate: bool,
-) -> Result<(String, Option<usize>), String> {
+) -> Result<
+    (
+        hermes_agent::TurnResult,
+        Option<usize>,
+        Vec<hermes_agent::turn_factory::ToolEvidence>,
+        usize,
+        usize,
+    ),
+    String,
+> {
     if estop_is_engaged(&ctx.profile_home) {
         return Err(estop_paused_notice(&ctx.profile_home));
     }
+    // Nested runners inherit this turn's posture: an unattended
+    // (TUI kanban worker) parent's delegate/cronjob children run
+    // under the same deny-prompt gate, never the interactive
+    // gate with cloned yolo/smart state.
     let concrete = cli_tool_registry_with_runner(
         &ctx.skills_roots,
         &ctx.profile_home,
         ctx.store.clone(),
         &ctx.session_id,
-        cron_turn_runner_for(ctx, depth, &ChatOverrides::default()),
-        delegate_turn_fn_for(ctx, depth, &ChatOverrides::default()),
+        cron_turn_runner_for(ctx, depth, &ChatOverrides::default(), unattended_gate),
+        delegate_turn_fn_for(ctx, depth, &ChatOverrides::default(), unattended_gate),
+        Some(&ctx.secrets),
     )?;
-    let registry: Arc<dyn hermes_contracts::ToolRegistry> = if unattended_gate {
+    let (registry, gate): (
+        Arc<dyn hermes_contracts::ToolRegistry>,
+        Option<Arc<hermes_agent::turn_factory::DenyPromptRegistry>>,
+    ) = if unattended_gate {
         let base_dir = concrete.base_dir().to_path_buf();
-        Arc::new(hermes_agent::turn_factory::DenyPromptRegistry::new(
+        let mut gate = hermes_agent::turn_factory::DenyPromptRegistry::new_with_secrets(
             concrete,
             ctx.profile_home.clone(),
             base_dir,
-        ))
+            &ctx.secrets,
+        );
+        if let Some(token) = &cancel {
+            gate = gate.with_cancel_token(token.clone());
+        }
+        let gate = Arc::new(gate);
+        let registry: Arc<dyn hermes_contracts::ToolRegistry> = gate.clone();
+        (registry, Some(gate))
     } else {
-        match approval_prompt {
+        let registry = match approval_prompt {
             Some(prompt) => gated_registry(ctx, concrete, prompt, cancel.clone()),
             None => concrete,
-        }
+        };
+        (registry, None)
     };
     // One transport serves both the proactive summarizer (when
     // the stored transcript crosses the threshold) and the turn
@@ -6968,7 +7190,7 @@ async fn run_one_turn_with_usage_depth(
     // `maybe_proactive_compress`).
     let transport = make_transport(&ctx.model, &ctx.profile_home, &ctx.secrets)?;
     maybe_proactive_compress(ctx, user_text, transport.as_ref(), notice.as_ref()).await;
-    let reply = run_turn_with(
+    let result = run_turn_with_result(
         ctx,
         user_text,
         images,
@@ -6986,11 +7208,29 @@ async fn run_one_turn_with_usage_depth(
         .await
         .ok()
         .map(|messages| hermes_context::estimate_messages_tokens_rough(&messages));
-    Ok((reply, used))
+    let (evidence, attempted, blocked) = match &gate {
+        Some(gate) => (gate.evidence(), gate.attempted(), gate.blocked()),
+        None => (Vec::new(), 0, 0),
+    };
+    Ok((result, used, evidence, attempted, blocked))
 }
 
-/// One turn with caller-built transport/registry/config (chat path
-/// defaults above; the legacy runner path applies flag overrides).
+/// Final reply text of a finished turn, or the honest
+/// no-response error (the pre-typed-outcome extraction every
+/// text-returning wrapper shares).
+fn final_reply(result: &hermes_agent::TurnResult) -> Result<String, String> {
+    result
+        .final_response
+        .clone()
+        .ok_or_else(|| "turn produced no final response".to_owned())
+}
+
+/// One turn with caller-built transport/registry/config,
+/// returning only the final reply text (chat path defaults
+/// above; the legacy runner path applies flag overrides).
+/// Completion-protocol callers use
+/// [`run_one_turn_unattended_gate_outcome`] instead, which
+/// keeps the turn's completion flags and tool evidence.
 #[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
 async fn run_turn_with(
     ctx: &ChatContext,
@@ -7002,6 +7242,27 @@ async fn run_turn_with(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<String, String> {
+    let result = run_turn_with_result(
+        ctx, user_text, images, transport, registry, agent_cfg, observer, cancel,
+    )
+    .await?;
+    final_reply(&result)
+}
+
+/// [`run_turn_with`] returning the raw turn result (completion
+/// flags intact) for callers that must type completion
+/// themselves instead of receiving extracted text.
+#[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
+async fn run_turn_with_result(
+    ctx: &ChatContext,
+    user_text: &str,
+    images: &[PathBuf],
+    transport: Arc<dyn Transport>,
+    registry: Arc<dyn hermes_contracts::ToolRegistry>,
+    agent_cfg: AgentConfig,
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+    cancel: Option<hermes_agent::CancellationToken>,
+) -> Result<hermes_agent::TurnResult, String> {
     // Emergency stop gate on every runner path (the usage path
     // checks earlier too; the legacy runner reaches here
     // directly). Fail closed with the paused notice.
@@ -7022,9 +7283,7 @@ async fn run_turn_with(
         .run_conversation_with_images(&session_id, user_text, images)
         .await
         .map_err(|e| e.to_string())?;
-    result
-        .final_response
-        .ok_or_else(|| "turn produced no final response".to_owned())
+    Ok(result)
 }
 
 fn is_exit_command(line: &str) -> bool {
@@ -7411,24 +7670,29 @@ fn chat_transport_for_probe(
 /// hardcoded). Without it the daemon binds an ephemeral loopback
 /// port unknown until bind time, so no hint is printed here; the
 /// serve startup line reports the actual bound URL instead.
-/// Point the daemon's own home resolution at the effective Rust
-/// root before serving: when the bare default resolution lands on
-/// the Python-live `~/.hermes`, divert to the sibling `~/.hermes-rs`
-/// (same note as chat) via `HERMES_HOME` for this process. An
-/// explicitly chosen Rust-owned root is left untouched.
-fn apply_rust_home_defaults(profile: &str) {
+/// The diverted Rust root to hand the daemon at launch: when the
+/// bare default resolution lands on the Python-live `~/.hermes`,
+/// divert to the sibling `~/.hermes-rs` (same note as chat) and
+/// return that root for explicit parameter passing to
+/// `hermes_daemon::run_gateway_with`. An explicitly chosen
+/// Rust-owned root needs no override (`None`: the daemon resolves
+/// it from the environment itself). No process env is mutated —
+/// these launch paths run inside the Tokio runtime, where
+/// `set_var` would race every other task reading the environment.
+fn diverted_rust_home(profile: &str) -> Option<PathBuf> {
     let resolver = HomeResolver::<ProcessEnv>::process();
     match effective_profile_paths(&resolver, profile) {
         Ok(paths) if paths.python_root.is_some() => {
             if let Some(python_root) = &paths.python_root {
                 note_python_live_fallback(python_root, &paths.root);
             }
-            // SAFETY: runs once on the dispatch thread before the
-            // gateway spawns any task that reads the environment.
-            unsafe { std::env::set_var("HERMES_HOME", &paths.root) };
+            Some(paths.root)
         }
-        Ok(_) => {}
-        Err(e) => eprintln!("warning: home resolution failed: {e}"),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("warning: home resolution failed: {e}");
+            None
+        }
     }
 }
 
@@ -7440,15 +7704,131 @@ const GATEWAY_STOP_GRACE_SECS: u64 = 5;
 const GATEWAY_START_POLL_MS: u64 = 100;
 const GATEWAY_START_POLL_ATTEMPTS: u32 = 100;
 
-/// Stop the live gateway (SIGTERM, grace wait, then SIGKILL when
-/// still alive; every step verified live). `Ok(true)` when the
-/// pid exited. Identity is re-proven by cmdline before any signal.
-fn stop_live_gateway(pid: u32) -> bool {
-    terminate_service_pid(pid, false);
-    if wait_pid_exit(pid, Duration::from_secs(GATEWAY_STOP_GRACE_SECS)) {
+/// Send `signal` (`-TERM`/`-KILL`) to `pid` via the kill binary.
+fn signal_pid(pid: u32, signal: &str) -> bool {
+    std::process::Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// SIGTERM a captured identity, but only when its tuple
+/// (canonical exe, argv, starttime) still matches the live
+/// process immediately before the signal. Returns false (and
+/// signals nothing) when the tuple no longer matches.
+fn term_verified(identity: &hermes_daemon::pid_lock::ProcIdentity) -> bool {
+    identity.still_matches() && signal_pid(identity.pid, "-TERM")
+}
+
+/// SIGKILL a captured identity under the same immediate
+/// re-verification, then wait up to `timeout` for exit.
+fn sigkill_and_wait_verified(
+    identity: &hermes_daemon::pid_lock::ProcIdentity,
+    timeout: Duration,
+) -> bool {
+    if !identity.still_matches() {
+        return false;
+    }
+    let _ = signal_pid(identity.pid, "-KILL");
+    wait_pid_exit(identity.pid, timeout)
+}
+
+/// Stop a verified gateway identity (SIGTERM, grace wait, then
+/// SIGKILL when still alive). The identity tuple is re-proven
+/// immediately before EVERY signal, so a pid recycled during the
+/// grace window is never signalled. True when the pid exited.
+fn stop_verified_gateway(identity: &hermes_daemon::pid_lock::ProcIdentity) -> bool {
+    if !term_verified(identity) {
+        return false;
+    }
+    if wait_pid_exit(identity.pid, Duration::from_secs(GATEWAY_STOP_GRACE_SECS)) {
         return true;
     }
-    sigkill_and_wait(pid, Duration::from_secs(2))
+    sigkill_and_wait_verified(identity, Duration::from_secs(2))
+}
+
+/// Capture the identity tuple of a just-spawned child once its
+/// argv exactly proves `expected_argv1` (the `setsid sh -c exec`
+/// wrapper transits through `sh` argv first). Polls briefly;
+/// `None` when the child dies or never proves the expected argv
+/// (callers must then refuse to signal it).
+fn capture_spawn_identity(
+    pid: u32,
+    expected_argv1: &str,
+) -> Option<hermes_daemon::pid_lock::ProcIdentity> {
+    for _ in 0..40 {
+        if let Some(identity) = hermes_daemon::pid_lock::ProcIdentity::capture(pid)
+            && identity.is_service(&[expected_argv1])
+        {
+            return Some(identity);
+        }
+        if !hermes_daemon::pid_lock::pid_is_live(pid) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+/// Readiness verdict for a spawned gateway (shared by `gateway
+/// start` and `restart-services`).
+enum GatewayReady {
+    /// The spawned pid published the post-bind record and serves.
+    Ready(u32),
+    /// A concurrent invocation's daemon published first; the
+    /// spawned child in this process lost the flock.
+    Winner(u32),
+    /// Budget exhausted with no ready record.
+    Timeout,
+}
+
+/// Poll for the spawned gateway's readiness: the pid record must
+/// name THIS spawned pid (identity tuple still matching, record
+/// pid live under its starttime guard) and the concrete listener,
+/// when the bind port is known, must accept. A live verified
+/// record naming a DIFFERENT pid is a concurrent winner — the
+/// caller stops only its own child and reports the winner
+/// honestly; the winner is never signalled from here.
+fn wait_gateway_ready(
+    root: &Path,
+    spawned_pid: u32,
+    spawned_identity: Option<&hermes_daemon::pid_lock::ProcIdentity>,
+    listener: Option<std::net::SocketAddr>,
+) -> GatewayReady {
+    let pid_path = root.join(hermes_daemon::pid_lock::PID_FILENAME);
+    for _ in 0..GATEWAY_START_POLL_ATTEMPTS {
+        if let Some(record) = hermes_daemon::pid_lock::read_pid_record(&pid_path) {
+            if record.pid == spawned_pid {
+                let identity_ok = match spawned_identity {
+                    Some(identity) => identity.still_matches(),
+                    None => hermes_daemon::pid_lock::ProcIdentity::capture(spawned_pid)
+                        .is_some_and(|c| c.is_service(&hermes_daemon::pid_lock::SERVICE_ARGV1)),
+                };
+                if identity_ok
+                    && hermes_daemon::pid_lock::record_pid_is_live(&record)
+                    && listener.is_none_or(gateway_listener_accepts)
+                {
+                    return GatewayReady::Ready(spawned_pid);
+                }
+            } else if let Some(winner) = live_gateway_identity(root)
+                && winner.pid == record.pid
+            {
+                return GatewayReady::Winner(record.pid);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(GATEWAY_START_POLL_MS));
+    }
+    GatewayReady::Timeout
+}
+
+/// Outcome of a detached gateway start attempt.
+enum GatewayStartError {
+    /// A concurrent invocation won; its verified pid is named and
+    /// was left untouched.
+    AlreadyRunning(u32),
+    /// Honest failure detail (child cleaned up when provably ours).
+    Failed(String),
 }
 
 /// Concrete gateway listen address for the readiness probe,
@@ -7472,73 +7852,74 @@ fn gateway_listener_accepts(addr: std::net::SocketAddr) -> bool {
 }
 
 /// Best-effort cleanup of a spawned gateway that never proved
-/// readiness: stop the pid-record pid when identity-verified,
-/// else the spawned pid when its live cmdline still proves it
-/// is our daemon. Returns true when nothing spawned remains
-/// alive (already dead counts as stopped).
-fn cleanup_spawned_gateway(root: &Path, spawned_pid: u32) -> bool {
-    let mut stopped = true;
-    if let Some(pid) = live_gateway_pid(root) {
-        stopped = stop_live_gateway(pid);
+/// readiness: stop ONLY this invocation's own spawned child,
+/// and only under its captured identity tuple (re-verified
+/// immediately before every signal). A pid record naming any
+/// other pid — a concurrent winner — is never signalled from
+/// here. Returns true when nothing spawned remains alive
+/// (already dead counts as stopped; an unprovable live child
+/// counts as not stopped, honestly).
+fn cleanup_spawned_gateway(
+    spawned_pid: u32,
+    spawned_identity: Option<&hermes_daemon::pid_lock::ProcIdentity>,
+) -> bool {
+    if !hermes_daemon::pid_lock::pid_is_live(spawned_pid) {
+        return true;
     }
-    if hermes_daemon::pid_lock::pid_is_live(spawned_pid) {
-        let mine =
-            read_cmdline_flat(spawned_pid).is_some_and(|cmdline| cmdline_is_gateway(&cmdline));
-        if mine {
-            stopped = stop_live_gateway(spawned_pid) && stopped;
-        } else {
-            stopped = false;
-        }
+    match spawned_identity {
+        Some(identity) if identity.pid == spawned_pid => stop_verified_gateway(identity),
+        _ => false,
     }
-    stopped
 }
 
-/// Start the gateway detached from this binary (the restarter's
-/// spawn path): returns the daemon pid only once readiness is
-/// proven — the spawned process is alive under the post-bind
-/// pid record (identity-checked cmdline), and the gateway
-/// listener accepts a connection when its port is concrete.
-/// On timeout the spawned child is stopped (identity-checked)
-/// and an honest error names the outcome; success is never
-/// reported for a wrapper pid with no live daemon behind it.
-fn start_gateway_detached(root: &Path) -> Result<u32, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+/// Start the gateway detached from this binary: returns the
+/// daemon pid only once readiness is proven for THIS spawned
+/// pid (post-bind pid record naming it, identity tuple intact,
+/// concrete listener accepting when its port is known). When a
+/// concurrent invocation's daemon wins the flock first, the
+/// outcome is [`GatewayStartError::AlreadyRunning`] naming the
+/// winner (left untouched; only our own child is cleaned up).
+/// On timeout the spawned child is stopped under its captured
+/// identity and an honest error names the outcome; success is
+/// never reported for a wrapper pid with no live daemon behind
+/// it, nor for another invocation's daemon.
+fn start_gateway_detached(root: &Path) -> Result<u32, GatewayStartError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| GatewayStartError::Failed(format!("current exe: {e}")))?;
     let mut env = vec![(
         "HERMES_HOME".to_owned(),
         root.to_string_lossy().into_owned(),
     )];
     env.extend(port_env_snapshot());
     let log_path = root.join("logs").join("gateway.log");
-    let pid = spawn_detached(&exe, &["gateway".to_owned()], &env, &log_path)?;
+    let pid = spawn_detached(&exe, &["gateway".to_owned()], &env, &log_path)
+        .map_err(GatewayStartError::Failed)?;
+    let identity = capture_spawn_identity(pid, "gateway");
     let listener = concrete_gateway_bind();
-    // Poll readiness so the report names the daemon pid, not
-    // the setsid wrapper. The pid record publishes only after
-    // the daemon's binds succeed, so its live, identity-checked
-    // appearance is itself the post-bind signal; a concrete
-    // listener address must additionally accept a connection.
-    for _ in 0..GATEWAY_START_POLL_ATTEMPTS {
-        if let Some(live) = live_gateway_pid(root)
-            && listener.is_none_or(gateway_listener_accepts)
-        {
-            return Ok(live);
+    match wait_gateway_ready(root, pid, identity.as_ref(), listener) {
+        GatewayReady::Ready(ready_pid) => Ok(ready_pid),
+        GatewayReady::Winner(winner_pid) => {
+            let _ = cleanup_spawned_gateway(pid, identity.as_ref());
+            Err(GatewayStartError::AlreadyRunning(winner_pid))
         }
-        std::thread::sleep(Duration::from_millis(GATEWAY_START_POLL_MS));
+        GatewayReady::Timeout => {
+            let cleaned = cleanup_spawned_gateway(pid, identity.as_ref());
+            let budget_secs = GATEWAY_START_POLL_MS * u64::from(GATEWAY_START_POLL_ATTEMPTS) / 1000;
+            Err(GatewayStartError::Failed(format!(
+                "gateway did not become ready within {budget_secs}s (no live post-bind pid record for spawned pid {pid}{}); spawned pid {pid} {}; see {}",
+                match listener {
+                    Some(addr) => format!(" accepting on {addr}"),
+                    None => String::new(),
+                },
+                if cleaned {
+                    "was stopped"
+                } else {
+                    "could NOT be stopped — check and stop it manually"
+                },
+                log_path.display()
+            )))
+        }
     }
-    let cleaned = cleanup_spawned_gateway(root, pid);
-    let budget_secs = GATEWAY_START_POLL_MS * u64::from(GATEWAY_START_POLL_ATTEMPTS) / 1000;
-    Err(format!(
-        "gateway did not become ready within {budget_secs}s (no live post-bind pid record{}); spawned pid {pid} {}; see {}",
-        match listener {
-            Some(addr) => format!(" accepting on {addr}"),
-            None => String::new(),
-        },
-        if cleaned {
-            "was stopped"
-        } else {
-            "could NOT be stopped — check and stop it manually"
-        },
-        log_path.display()
-    ))
 }
 
 /// `hermes gateway [verb]`: bare/`run` keeps the foreground serve;
@@ -7548,8 +7929,8 @@ fn start_gateway_detached(root: &Path) -> Result<u32, String> {
 async fn run_gateway_cmd(profile: &str, args: GatewayArgs) -> ExitCode {
     match &args.verb {
         None | Some(GatewayCommand::Run) => {
-            apply_rust_home_defaults(profile);
-            hermes_daemon::run_gateway().await
+            let home = diverted_rust_home(profile);
+            hermes_daemon::run_gateway_with(home, None).await
         }
         Some(verb) => {
             if let Some((name, reason)) = gateway_refusal_reason(verb) {
@@ -7633,7 +8014,17 @@ fn gateway_start(paths: &EffectivePaths) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err(e) => {
+        Err(GatewayStartError::AlreadyRunning(winner_pid)) => {
+            // Concurrent-start loser: another invocation won the
+            // flock before this spawn published. Report the win
+            // honestly (this invocation started nothing) and
+            // leave the winner untouched.
+            println!(
+                "gateway: already running (pid {winner_pid}; started by a concurrent invocation — this invocation did not start it)"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(GatewayStartError::Failed(e)) => {
             eprintln!("gateway: could not start: {e}");
             ExitCode::FAILURE
         }
@@ -7641,7 +8032,7 @@ fn gateway_start(paths: &EffectivePaths) -> ExitCode {
 }
 
 fn gateway_stop(paths: &EffectivePaths, restarting: bool) -> ExitCode {
-    let Some(pid) = live_gateway_pid(&paths.root) else {
+    let Some(identity) = live_gateway_identity(&paths.root) else {
         if restarting {
             println!("gateway: not running; nothing to stop before restart");
             return ExitCode::SUCCESS;
@@ -7652,7 +8043,8 @@ fn gateway_stop(paths: &EffectivePaths, restarting: bool) -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
-    if stop_live_gateway(pid) {
+    let pid = identity.pid;
+    if stop_verified_gateway(&identity) {
         println!("gateway: stopped (pid {pid})");
         ExitCode::SUCCESS
     } else {
@@ -7747,15 +8139,16 @@ async fn run_dashboard_cmd(profile: &str, args: DashboardArgs, headless: bool) -
             }
         };
         let verb = if headless { "serve" } else { "dashboard" };
-        return match live_gateway_pid(&paths.root) {
-            Some(pid) => {
+        return match live_gateway_identity(&paths.root) {
+            Some(identity) => {
+                let pid = identity.pid;
                 if args.status {
                     println!(
                         "{verb}: running (pid {pid}, home {}; the dashboard shares the gateway daemon process in this build)",
                         paths.root.display()
                     );
                     ExitCode::SUCCESS
-                } else if stop_live_gateway(pid) {
+                } else if stop_verified_gateway(&identity) {
                     println!(
                         "{verb}: stopped (pid {pid}; the shared gateway daemon was stopped too)"
                     );
@@ -7785,9 +8178,6 @@ async fn run_dashboard_cmd(profile: &str, args: DashboardArgs, headless: bool) -
         };
     }
     if let Some(value) = &bind_env {
-        // SAFETY: runs once on the dispatch thread before the
-        // gateway spawns any task that reads the environment.
-        unsafe { std::env::set_var("PORT_DASHBOARD", value) };
         // Port 0 is ephemeral: the daemon's bind line reports the
         // real URL once bound; never print a `:0` URL as if usable.
         if value.rsplit(':').next() != Some("0") {
@@ -7796,8 +8186,21 @@ async fn run_dashboard_cmd(profile: &str, args: DashboardArgs, headless: bool) -
     } else if let Some(url) = dashboard_url_hint() {
         println!("Hermes dashboard: {url}");
     }
-    apply_rust_home_defaults(profile);
-    hermes_daemon::run_gateway().await
+    // The flag bind travels as a parameter, not a `PORT_DASHBOARD`
+    // env mutation (this runs inside the Tokio runtime). The
+    // gateway bind keeps its env/troll resolution from the
+    // daemon's own `from_env`; when that resolution itself fails,
+    // no override is built and the daemon reports the same typed
+    // error from its own resolution.
+    let binds_override = bind_env.as_ref().and_then(|value| {
+        let dashboard: std::net::SocketAddr = value.parse().ok()?;
+        hermes_daemon::BindConfig::from_env().ok().map(|mut binds| {
+            binds.dashboard = dashboard;
+            binds
+        })
+    });
+    let home_override = diverted_rust_home(profile);
+    hermes_daemon::run_gateway_with(home_override, binds_override).await
 }
 
 fn dashboard_url_hint() -> Option<String> {
@@ -7872,28 +8275,33 @@ fn legacy_run_registry(selected: &[String]) -> Result<HermesToolRegistry, String
     Ok(registry)
 }
 
-/// Legacy transport: env config first, then the flag overrides
-/// (`--api-key`/`--base-url`/`--model`). A real OpenAI-chat
-/// transport is used when a key exists after overrides or a base
-/// URL was forced; otherwise the run fails loudly (no fake echo).
+/// Legacy transport: snapshot config first (the chat context's
+/// [`ProfileSecrets`]: captured shell env over the profile/Python
+/// `.env` layering), then the flag overrides
+/// (`--api-key`/`--base-url`/`--model`). Key and base resolve
+/// through the same chat helpers ([`resolve_judge_key`] /
+/// [`resolve_judge_base`]) the chat path uses, so precedence is
+/// byte-identical to chat — a profile-`.env`-only key or endpoint
+/// reaches the wire here exactly as in chat, instead of reading
+/// process env directly and missing (or silently defaulting the
+/// endpoint to OpenAI). A real OpenAI-chat transport is used when
+/// a key exists after overrides or a base URL was forced;
+/// otherwise the run fails loudly (no fake echo).
 fn legacy_transport(
     opts: &LegacyRunOptions,
     providers: &hermes_providers::ProviderRegistry,
     fallback_model: &str,
     profile_home: &Path,
+    secrets: &ProfileSecrets,
 ) -> Result<Arc<dyn Transport>, String> {
-    let env_key = std::env::var("OPENAI_API_KEY")
-        .or_else(|_| std::env::var("HERMES_LLM_API_KEY"))
-        .ok()
-        .filter(|key| !key.trim().is_empty());
-    let env_base = std::env::var("HERMES_LLM_BASE_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
-    let env_model = std::env::var("HERMES_LLM_MODEL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| fallback_model.to_owned());
+    let env_key = resolve_judge_key(JudgeWire::OpenAi, "", profile_home, secrets);
+    let env_base = resolve_judge_base(JudgeWire::OpenAi, "", profile_home, secrets);
+    let env_model = secrets
+        .get("HERMES_LLM_MODEL")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(fallback_model)
+        .to_owned();
     let mut cfg = OpenAiChatConfig::new(
         env_base,
         env_key.map(secrecy::SecretString::from),
@@ -8051,7 +8459,13 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let transport = match legacy_transport(&opts, &providers, &ctx.model, &ctx.profile_home) {
+    let transport = match legacy_transport(
+        &opts,
+        &providers,
+        &ctx.model,
+        &ctx.profile_home,
+        &ctx.secrets,
+    ) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("error: {e}");
@@ -8564,6 +8978,75 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Re
 /// profile instead of overwriting with the backup's copies.
 const KEEP_HOST_FILES: [&str; 3] = ["config.yaml", ".env", "auth.json"];
 
+/// Swap one staged `cron.db` temp into its live target while
+/// the caller holds the live writer lock: the live database and
+/// its WAL/SHM/journal sidecars move aside first, the staged
+/// file renames in, and the aside trio is deleted — so the old
+/// WAL can never replay onto the restored database, and no
+/// ticker can observe a half-swapped trio. When no live file
+/// exists, stray live sidecars are removed after the rename.
+/// Aside-rename failures are honest partial-failure reports
+/// naming the aside paths (never a silent success).
+fn publish_cron_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
+    let mut aside_os = target.to_path_buf().into_os_string();
+    aside_os.push(".import-old");
+    let aside = PathBuf::from(aside_os);
+    let sidecar = |base: &Path, suffix: &str| {
+        let mut os = base.to_path_buf().into_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    };
+    let mut moved_aside = false;
+    if target.exists() {
+        std::fs::rename(target, &aside).map_err(|e| {
+            format!(
+                "cannot move live {} aside for publish ({e}); already-published files were NOT rolled back — restore from the staging directory",
+                target.display()
+            )
+        })?;
+        moved_aside = true;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let live_sidecar = sidecar(target, suffix);
+            if live_sidecar.exists()
+                && let Err(e) = std::fs::rename(&live_sidecar, sidecar(&aside, suffix))
+            {
+                return Err(format!(
+                    "cannot move live sidecar {} aside for publish ({e}); the live database is at {} — restore it manually from there before restarting Hermes processes",
+                    live_sidecar.display(),
+                    aside.display()
+                ));
+            }
+        }
+    }
+    if let Err(e) = std::fs::rename(tmp, target) {
+        // Best effort: put the live database back so the profile
+        // is not left without its cron.db.
+        let restored = moved_aside && std::fs::rename(&aside, target).is_ok();
+        let note = if restored {
+            "the previous live database was restored from its aside copy".to_owned()
+        } else if moved_aside {
+            format!("the previous live database is at {}", aside.display())
+        } else {
+            "no previous live database existed".to_owned()
+        };
+        return Err(format!(
+            "cannot publish {} ({e}); {note}; already-published files were NOT rolled back — restore from the staging directory",
+            target.display()
+        ));
+    }
+    if moved_aside {
+        let _ = std::fs::remove_file(&aside);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(sidecar(&aside, suffix));
+        }
+    } else {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(sidecar(target, suffix));
+        }
+    }
+    Ok(())
+}
+
 fn publish_staged_import(
     profile_home: &Path,
     staging_dir: &Path,
@@ -8653,9 +9136,42 @@ fn publish_staged_import(
         }
         temps.push((tmp, target));
     }
+    // Coordinate with any live cron ticker BEFORE the first
+    // rename: take the live CronStore writer lock (the same
+    // `<db>.writer.lock` flock `CronStore::open` holds) for every
+    // publishable cron.db. A live holder means the publish
+    // refuses here — naming the holder — with every temp cleaned
+    // up and the live profile untouched. Winning the lock means
+    // a ticker starting mid-swap waits in `CronStore::open`
+    // until the swap completes and then opens the new file.
+    let mut cron_locks: Vec<hermes_cron::WriterLockGuard> = Vec::new();
+    for (_tmp, target) in &temps {
+        let is_cron_db = target
+            .file_name()
+            .map(|n| n.to_string_lossy() == "cron.db")
+            .unwrap_or(false);
+        if is_cron_db {
+            match hermes_cron::try_acquire_writer_lock(target) {
+                Ok(guard) => cron_locks.push(guard),
+                Err(e) => {
+                    cleanup(&temps);
+                    return Err(format!(
+                        "cannot lock live cron store {} for publish ({e}); nothing was published",
+                        target.display()
+                    ));
+                }
+            }
+        }
+    }
     let mut published = 0usize;
     for (tmp, target) in &temps {
-        if let Err(e) = std::fs::rename(tmp, target) {
+        let is_cron_db = target
+            .file_name()
+            .map(|n| n.to_string_lossy() == "cron.db")
+            .unwrap_or(false);
+        if is_cron_db {
+            publish_cron_db_locked(tmp, target)?;
+        } else if let Err(e) = std::fs::rename(tmp, target) {
             return Err(format!(
                 "cannot publish {} ({e}); already-published files were NOT rolled back — restore from the staging directory",
                 target.display()
@@ -8669,35 +9185,40 @@ fn publish_staged_import(
             let _ = std::fs::remove_file(sidecar);
         }
     }
+    // All swaps are complete; releasing the cron writer locks
+    // lets a waiting ticker open the freshly published store.
+    drop(cron_locks);
     Ok(published)
 }
 
-/// Pause every enabled job in the cron store at `db` (the
-/// `--routines-paused` staged pause). Returns the count paused;
-/// a missing store file is a legitimate `Ok(0)` (the backup
-/// brought no cron store), but every open/list/pause/checkpoint
-/// failure propagates as `Err` — never a silent zero that reads
-/// as "no enabled jobs". The WAL is checkpointed into the main
-/// file before returning so the byte-copy publish carries the
-/// pauses.
-fn pause_enabled_cron_jobs(db: &Path) -> Result<usize, String> {
+/// Pause every RUNNABLE job in the cron store at `db` (the
+/// `--routines-paused` staged pause). Runnable means enabled AND
+/// `state = 'scheduled'` ([`hermes_cron::CronStore::list_runnable_jobs`]):
+/// a completed one-shot that kept `enabled = 1` is not runnable
+/// and `pause_job` refuses it, so selecting on the raw enabled
+/// flag would fail the whole publish and/or clobber terminal
+/// state. Completed rows stay completed. Returns the count
+/// paused; a missing store file is a legitimate `Ok(0)`, but
+/// every open/list/pause/checkpoint failure propagates as
+/// `Err` — never a silent zero. The WAL is checkpointed into
+/// the main file before returning so the byte-copy publish
+/// carries the pauses.
+fn pause_runnable_cron_jobs(db: &Path) -> Result<usize, String> {
     if !db.is_file() {
         return Ok(0);
     }
     let store = hermes_cron::CronStore::open(db)
         .map_err(|e| format!("cannot open {}: {e}", db.display()))?;
     let jobs = store
-        .list_jobs()
-        .map_err(|e| format!("cannot list jobs in {}: {e}", db.display()))?;
+        .list_runnable_jobs()
+        .map_err(|e| format!("cannot list runnable jobs in {}: {e}", db.display()))?;
     let now = jiff::ZonedDateTime::now();
     let mut paused = 0usize;
     for job in &jobs {
-        if job.enabled {
-            store
-                .pause_job(&job.id, &now)
-                .map_err(|e| format!("cannot pause job {} in {}: {e}", job.id, db.display()))?;
-            paused += 1;
-        }
+        store
+            .pause_job(&job.id, &now)
+            .map_err(|e| format!("cannot pause job {} in {}: {e}", job.id, db.display()))?;
+        paused += 1;
     }
     store
         .wal_checkpoint_truncate()
@@ -8705,19 +9226,37 @@ fn pause_enabled_cron_jobs(db: &Path) -> Result<usize, String> {
     Ok(paused)
 }
 
-/// Count enabled jobs in the cron store at `db` (post-publish
+/// Count runnable jobs in the cron store at `db` (post-publish
 /// verification for `--routines-paused`). Missing file is
 /// `Ok(0)`; open/list failures propagate as `Err`.
-fn count_enabled_cron_jobs(db: &Path) -> Result<usize, String> {
+fn count_runnable_cron_jobs(db: &Path) -> Result<usize, String> {
     if !db.is_file() {
         return Ok(0);
     }
     let store = hermes_cron::CronStore::open(db)
         .map_err(|e| format!("cannot open {}: {e}", db.display()))?;
     let jobs = store
-        .list_jobs()
-        .map_err(|e| format!("cannot list jobs in {}: {e}", db.display()))?;
-    Ok(jobs.iter().filter(|job| job.enabled).count())
+        .list_runnable_jobs()
+        .map_err(|e| format!("cannot list runnable jobs in {}: {e}", db.display()))?;
+    Ok(jobs.len())
+}
+
+/// Every `cron.db` in the staged tree (root plus any
+/// `profiles/<name>/cron.db`), relative to the staging dir and
+/// excluding the never-published `backups/` subtree. Profile
+/// backups ride along in the same archive, so pausing/verifying
+/// only the root store would import runnable profile jobs live.
+fn staged_cron_db_rels(staging_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut members: Vec<PathBuf> = Vec::new();
+    collect_relative_files(staging_dir, staging_dir, &mut members)?;
+    Ok(members
+        .into_iter()
+        .filter(|rel| {
+            rel.file_name().map(|n| n == "cron.db").unwrap_or(false)
+                && rel.components().next().map(|c| c.as_os_str())
+                    != Some(std::ffi::OsStr::new("backups"))
+        })
+        .collect())
 }
 
 /// `hermes import <zip> [--force]`: stage a backup zip into the
@@ -8807,19 +9346,33 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
     // fire) a restored enabled job. A staged-store failure
     // refuses the publish entirely; the live profile is
     // untouched at this point.
-    let staged_paused = if args.routines_paused {
-        match pause_enabled_cron_jobs(&staging.join("cron.db")) {
-            Ok(paused) => paused,
+    let cron_rels: Vec<PathBuf> = if args.routines_paused {
+        match staged_cron_db_rels(&staging) {
+            Ok(rels) => rels,
             Err(e) => {
                 eprintln!(
-                    "Backup publish failed: --routines-paused: cannot pause jobs in the staged backup ({e}); nothing was published."
+                    "Backup publish failed: --routines-paused: cannot list staged cron stores ({e}); nothing was published."
                 );
                 return ExitCode::FAILURE;
             }
         }
     } else {
-        0
+        Vec::new()
     };
+    let mut staged_paused = 0usize;
+    if args.routines_paused {
+        for rel in &cron_rels {
+            match pause_runnable_cron_jobs(&staging.join(rel)) {
+                Ok(paused) => staged_paused += paused,
+                Err(e) => {
+                    eprintln!(
+                        "Backup publish failed: --routines-paused: cannot pause jobs in the staged backup ({e}); nothing was published."
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
     match publish_staged_import(&home, &staging, args.keep_host) {
         Ok(published) => {
             println!(
@@ -8840,36 +9393,47 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
                 }
             }
             if args.routines_paused {
-                // Verify the LIVE store actually arrived paused:
-                // a verification failure is a command failure
-                // (the publish itself is NOT rolled back — say
-                // so honestly), never a swallowed zero.
-                match count_enabled_cron_jobs(&home.join("cron.db")) {
-                    Ok(0) => {
-                        if staged_paused > 0 {
-                            println!(
-                                "note: --routines-paused: paused {staged_paused} scheduled job(s) from the restored backup."
-                            );
-                        } else {
-                            println!(
-                                "note: --routines-paused: the restored profile has no enabled cron jobs to pause."
-                            );
-                        }
+                // Verify EVERY published cron store (root and
+                // profiles/*) actually arrived paused: any
+                // still-runnable count or unverifiable store is
+                // a named command failure (the publish itself is
+                // NOT rolled back — say so honestly), never a
+                // swallowed zero.
+                let mut failures: Vec<String> = Vec::new();
+                if cron_rels.is_empty() {
+                    // No staged cron store at all: the live root
+                    // check mirrors a missing store = zero.
+                    if let Err(e) = count_runnable_cron_jobs(&home.join("cron.db")) {
+                        failures.push(format!("{}: {e}", home.join("cron.db").display()));
                     }
-                    Ok(still_enabled) => {
-                        eprintln!(
-                            "error: --routines-paused: backup published but verification failed: {still_enabled} cron job(s) in {} are still enabled. The published files were NOT rolled back; pause them manually (hermes cron pause <id>) before restarting any Hermes processes.",
-                            home.join("cron.db").display()
+                }
+                for rel in &cron_rels {
+                    match count_runnable_cron_jobs(&home.join(rel)) {
+                        Ok(0) => {}
+                        Ok(still_runnable) => failures.push(format!(
+                            "{}: {still_runnable} runnable job(s) still enabled",
+                            home.join(rel).display()
+                        )),
+                        Err(e) => failures.push(format!("{}: {e}", home.join(rel).display())),
+                    }
+                }
+                if failures.is_empty() {
+                    if staged_paused > 0 {
+                        println!(
+                            "note: --routines-paused: paused {staged_paused} scheduled job(s) from the restored backup."
                         );
-                        return ExitCode::FAILURE;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "error: --routines-paused: backup published but the restored cron store could not be verified ({e}). The published files were NOT rolled back; check {} and pause restored jobs manually before restarting any Hermes processes.",
-                            home.join("cron.db").display()
+                    } else {
+                        println!(
+                            "note: --routines-paused: the restored profile has no runnable cron jobs to pause."
                         );
-                        return ExitCode::FAILURE;
                     }
+                } else {
+                    eprintln!(
+                        "error: --routines-paused: backup published but verification failed for {} cron store(s) ({}). The published files were NOT rolled back; pause them manually (hermes cron pause <id>) before restarting any Hermes processes.",
+                        failures.len(),
+                        failures.join("; ")
+                    );
+                    return ExitCode::FAILURE;
                 }
             }
             ExitCode::SUCCESS
@@ -9173,7 +9737,10 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
             return ExitCode::FAILURE;
         }
     };
-    let runner = cron_turn_runner_for(&ctx, 0, &ChatOverrides::default())
+    // Manual `hermes cron run` from the interactive CLI: the
+    // operator is present, so the job turn keeps the ordinary
+    // interactive-child posture (unattended=false).
+    let runner = cron_turn_runner_for(&ctx, 0, &ChatOverrides::default(), false)
         .expect("depth 0 always has a runner");
     let extra = args.prompt.join(" ");
     let extra = if extra.trim().is_empty() {
@@ -9347,49 +9914,55 @@ fn run_model(profile: &str, args: ModelArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if args.refresh {
-        println!("Model list is built in; nothing to refresh.");
-    }
     let Some(name) = args.name.as_deref() else {
         if args.refresh {
-            return ExitCode::SUCCESS;
+            println!("Refreshing the model list for the effective provider...");
         }
-        let current = resolve_chat_model(
+        let secrets = ProfileSecrets::load_from_process_env(
             &paths.profile_home,
             paths.python_root.as_deref(),
-            &ProfileSecrets::load_from_process_env(
-                &paths.profile_home,
-                paths.python_root.as_deref(),
-            ),
         );
-        let (provider, base) = match current.split_once('/') {
-            Some((provider, rest)) if !provider.is_empty() && !rest.is_empty() => {
-                (provider.to_owned(), rest.to_owned())
-            }
-            _ => ("openai".to_owned(), current.clone()),
-        };
+        let current =
+            resolve_chat_model(&paths.profile_home, paths.python_root.as_deref(), &secrets);
+        // Same shared listing the TUI picker and dashboard use:
+        // effective provider (config, else prefix-inferred, else
+        // openai), live when a key is configured, fail-soft
+        // curated with an honest notice otherwise.
+        let listing =
+            hermes_agent::turn_factory::model_listing_at(&paths.profile_home, &secrets, &current);
+        let base = current.rsplit('/').next().unwrap_or(&current);
         println!("Current model: {current}");
-        println!("Provider: {provider}");
+        println!("Provider: {}", listing.provider);
         println!(
             "Context: {}",
             known_context_length(&current)
                 .map(tui::format_context_length)
                 .unwrap_or_else(|| "unknown".to_owned())
         );
-        println!("Known models:");
-        for (known_name, window) in KNOWN_MODELS {
-            let marker = if *known_name == base {
-                "  <- current"
-            } else {
-                ""
-            };
-            println!(
-                "  {known_name} ({} context){marker}",
-                tui::format_context_length(*window)
-            );
+        println!("Model source: {}", listing.source.label());
+        if let Some(notice) = &listing.notice {
+            println!("{notice}");
+        }
+        println!("Models:");
+        for model in &listing.models {
+            let marker = if model.id == base { "  <- current" } else { "" };
+            let window = model
+                .context_length
+                .or_else(|| known_context_length(&model.id));
+            match window {
+                Some(window) => println!(
+                    "  {} ({} context){marker}",
+                    model.id,
+                    tui::format_context_length(window)
+                ),
+                None => println!("  {}{marker}", model.id),
+            }
         }
         return ExitCode::SUCCESS;
     };
+    if args.refresh {
+        println!("(--refresh applies to the bare `hermes model` listing; switching model now.)");
+    }
     if name.trim().is_empty() {
         eprintln!("error: /model needs a model name. Nothing was changed.");
         return ExitCode::from(2);
@@ -9675,6 +10248,9 @@ async fn main() -> ExitCode {
     // conflict with that take).
     let chat_tui_flag = chat_peek.is_some_and(|c| c.tui);
     let chat_cli_flag = chat_peek.is_some_and(|c| c.cli_flag);
+    // Prompt intent snapshot (pre-fold; `cli.prompt` may still
+    // gain Unknown-folded words below, OR-ed in at the check).
+    let pre_fold_intent = resolve_prompt_intent(&cli, chat_peek);
 
     // Unknown-command catch-all: one honest line + exit 1 for
     // command attempts; bare legacy prompts captured here are
@@ -9721,6 +10297,23 @@ async fn main() -> ExitCode {
     let raw_cli_flag = cli.cli_flag || chat_cli_flag;
     if raw_tui && raw_cli_flag {
         eprintln!("error: --tui and --cli cannot be combined. Nothing was changed.");
+        return ExitCode::from(2);
+    }
+    // TUI/prompt intent, resolved ONCE over the merged
+    // global+chat scopes (the catch-all fold above already landed
+    // bare prompt words in `cli.prompt`). A TUI launch discards
+    // any single-turn prompt, so every cross-surface form
+    // (global --oneshot + chat --tui, global --tui + chat
+    // --query, direct `tui` subcommand with prompt flags, ...)
+    // refuses here — before flag validation, any `chdir`, or
+    // any profile/store open below.
+    let prompt_intent = PromptIntent {
+        positional: pre_fold_intent.positional || !cli.prompt.is_empty(),
+        ..pre_fold_intent
+    };
+    let tui_intent = raw_tui || command_is_tui;
+    if let Some(label) = tui_prompt_conflict(tui_intent, &prompt_intent) {
+        eprintln!("error: --tui cannot be combined with {label}. Nothing was changed.");
         return ExitCode::from(2);
     }
     if cli.cli_flag && command_is_tui {
@@ -9854,27 +10447,11 @@ async fn main() -> ExitCode {
     match command {
         Command::Chat(chat) => {
             if raw_flags.tui {
-                // --tui starts the interactive frontend; a
-                // --oneshot/--query/positional prompt would be
-                // silently discarded there, so refuse honestly
-                // before anything starts (the non-TUI arm below
-                // is where those prompts run).
-                if chat.oneshot.is_some() {
-                    eprintln!(
-                        "error: --tui cannot be combined with --oneshot. Nothing was changed."
-                    );
-                    return ExitCode::from(2);
-                }
-                if chat.query.is_some() {
-                    eprintln!("error: --tui cannot be combined with --query. Nothing was changed.");
-                    return ExitCode::from(2);
-                }
-                if !chat.prompt.is_empty() {
-                    eprintln!(
-                        "error: --tui cannot be combined with a positional prompt. Nothing was changed."
-                    );
-                    return ExitCode::from(2);
-                }
+                // --tui starts the interactive frontend. Any
+                // --oneshot/--query/positional prompt on either
+                // surface was already refused once, pre-chdir, by
+                // the merged intent resolution in `main` — nothing
+                // prompt-shaped can reach this arm.
                 run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await
             } else {
                 // Mode resolution: an explicit --oneshot value wins;
@@ -10051,24 +10628,21 @@ fn read_cmdline_flat(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).replace('\0', " "))
 }
 
-/// Identity predicate (pure): a flattened cmdline naming the
-/// shared daemon under any of its serving subcommands —
-/// `gateway`, `dashboard`, and `serve` all run the same daemon
-/// (`run_gateway`), so status/stop must recognise all three or
-/// a dashboard/serve-launched daemon becomes invisible.
-fn cmdline_is_gateway(cmdline: &str) -> bool {
-    cmdline.contains("hermes-agent")
-        && cmdline
-            .split_whitespace()
-            .any(|token| matches!(token, "gateway" | "dashboard" | "serve"))
-}
-
-/// Identity predicate (pure): a flattened cmdline naming tui-gateway.
+/// Identity predicate (pure, flattened-cmdline form): token 0 is
+/// the `hermes-agent` executable and token 1 is exactly
+/// `tui-gateway`. Position-exact — the word anywhere else in
+/// argv proves nothing. Signal paths use
+/// [`hermes_daemon::pid_lock::argv_is_service`] on the
+/// unflattened argv; this flattened form serves the `/proc`
+/// scan discovery below.
 fn cmdline_is_tui_gateway(cmdline: &str) -> bool {
-    cmdline.contains("hermes-agent")
-        && cmdline
-            .split_whitespace()
-            .any(|token| token == "tui-gateway")
+    let mut tokens = cmdline.split_whitespace();
+    let arg0_ok = tokens.next().is_some_and(|arg0| {
+        std::path::Path::new(arg0)
+            .file_name()
+            .is_some_and(|name| name == "hermes-agent")
+    });
+    arg0_ok && tokens.next().is_some_and(|token| token == "tui-gateway")
 }
 
 /// Live tui-gateway pids by `/proc` scan (the tui-gateway owns no pid
@@ -10102,18 +10676,29 @@ fn find_tui_gateway_pids() -> Vec<u32> {
     }
 }
 
-/// Live gateway pid from the profile's own `gateway.pid` record,
-/// verified live with a matching daemon cmdline (`gateway`,
-/// `dashboard`, or `serve` — PID-reuse guard).
-fn live_gateway_pid(home: &std::path::Path) -> Option<u32> {
+/// Live gateway identity from the profile's own `gateway.pid`
+/// record: the record pid must be live under its starttime guard
+/// AND its live argv must exactly prove a serving daemon
+/// (`gateway`/`dashboard`/`serve` at argv[1] — PID-reuse and
+/// prompt-shaped argv both fail). The returned tuple is the
+/// identity callers re-verify immediately before any signal.
+fn live_gateway_identity(home: &std::path::Path) -> Option<hermes_daemon::pid_lock::ProcIdentity> {
     let record = hermes_daemon::pid_lock::read_pid_record(
         &home.join(hermes_daemon::pid_lock::PID_FILENAME),
     )?;
     if !hermes_daemon::pid_lock::record_pid_is_live(&record) {
         return None;
     }
-    let cmdline = read_cmdline_flat(record.pid)?;
-    cmdline_is_gateway(&cmdline).then_some(record.pid)
+    let identity = hermes_daemon::pid_lock::ProcIdentity::capture(record.pid)?;
+    identity
+        .is_service(&hermes_daemon::pid_lock::SERVICE_ARGV1)
+        .then_some(identity)
+}
+
+/// Live gateway pid from the profile's own `gateway.pid` record
+/// (see [`live_gateway_identity`]).
+fn live_gateway_pid(home: &std::path::Path) -> Option<u32> {
+    live_gateway_identity(home).map(|identity| identity.pid)
 }
 
 fn parse_pid_list(raw: &str) -> Vec<u32> {
@@ -10389,28 +10974,24 @@ fn run_update_apply(profile: &str, force: bool, background: bool) -> ExitCode {
 /// Internal post-update restarter: wait for the old service pids to
 /// exit, then start `gateway` (and `tui-gateway` when it was running)
 /// detached from the NEW binary with the snapshotted `PORT_*` env.
-/// SIGTERM one snapshot pid, but only when its current cmdline still
-/// proves it is our gateway/tui-gateway (pids can be recycled).
-fn terminate_service_pid(pid: u32, tui: bool) {
-    let cmdline = read_cmdline_flat(pid).unwrap_or_default();
-    let mine = if tui {
-        cmdline_is_tui_gateway(&cmdline)
+/// Capture the identity of a snapshot `pid` and SIGTERM it, but
+/// only when its live tuple (canonical exe, exact argv,
+/// starttime) proves our gateway/tui-gateway (snapshot pids can
+/// be recycled between the update snapshot and this restarter).
+/// Returns the captured identity on a verified SIGTERM so the
+/// SIGKILL escalation can re-verify the SAME tuple immediately
+/// before signalling; `None` signals nothing.
+fn terminate_service_pid(pid: u32, tui: bool) -> Option<hermes_daemon::pid_lock::ProcIdentity> {
+    let identity = hermes_daemon::pid_lock::ProcIdentity::capture(pid)?;
+    let services: &[&str] = if tui {
+        &["tui-gateway"]
     } else {
-        cmdline_is_gateway(&cmdline)
+        &hermes_daemon::pid_lock::SERVICE_ARGV1
     };
-    if mine {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+    if !identity.is_service(services) {
+        return None;
     }
-}
-
-/// Escalate to SIGKILL and wait again; true when the pid exited.
-fn sigkill_and_wait(pid: u32, timeout: std::time::Duration) -> bool {
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status();
-    wait_pid_exit(pid, timeout)
+    term_verified(&identity).then_some(identity)
 }
 
 fn run_restart_services(args: &RestartServicesArgs) -> ExitCode {
@@ -10438,54 +11019,138 @@ fn run_restart_services(args: &RestartServicesArgs) -> ExitCode {
     let mut failures = 0;
 
     if let Some(pid) = args.gateway_pid {
-        terminate_service_pid(pid, false);
-        if wait_pid_exit(pid, timeout) || sigkill_and_wait(pid, timeout) {
-            let mut env = vec![(
-                "HERMES_HOME".to_owned(),
-                home.to_string_lossy().into_owned(),
-            )];
-            env.extend(env_snapshot.clone());
-            let log = home.join("logs").join("gateway.out");
-            match spawn_detached(&exe, &["gateway".to_owned()], &env, &log) {
-                Ok(new_pid) => println!("gateway restarted as pid {new_pid}"),
-                Err(e) => {
-                    eprintln!("hermes-agent restart-services: gateway spawn failed: {e}");
+        // Identity is captured at restarter start (the snapshot
+        // pid's tuple right now) and re-verified immediately
+        // before both TERM and KILL; an unverifiable or
+        // recycled pid is never signalled and no replacement
+        // is spawned over it.
+        match terminate_service_pid(pid, false) {
+            None => {
+                eprintln!(
+                    "hermes-agent restart-services: old gateway pid {pid} does not verify as a hermes-agent gateway (recycled or gone); leaving it alone and not spawning a replacement"
+                );
+                failures += 1;
+            }
+            Some(identity) => {
+                let exited =
+                    wait_pid_exit(pid, timeout) || sigkill_and_wait_verified(&identity, timeout);
+                if !exited {
+                    eprintln!(
+                        "hermes-agent restart-services: old gateway pid {pid} still running after TERM/KILL; leaving it alone"
+                    );
                     failures += 1;
+                } else {
+                    let mut env = vec![(
+                        "HERMES_HOME".to_owned(),
+                        home.to_string_lossy().into_owned(),
+                    )];
+                    env.extend(env_snapshot.clone());
+                    let log = home.join("logs").join("gateway.out");
+                    match spawn_detached(&exe, &["gateway".to_owned()], &env, &log) {
+                        Ok(new_pid) => {
+                            let new_identity = capture_spawn_identity(new_pid, "gateway");
+                            let listener = concrete_gateway_bind();
+                            match wait_gateway_ready(
+                                &home,
+                                new_pid,
+                                new_identity.as_ref(),
+                                listener,
+                            ) {
+                                GatewayReady::Ready(ready_pid) => {
+                                    println!("gateway restarted as pid {ready_pid}")
+                                }
+                                GatewayReady::Winner(winner_pid) => {
+                                    let _ = cleanup_spawned_gateway(new_pid, new_identity.as_ref());
+                                    eprintln!(
+                                        "hermes-agent restart-services: gateway pid {winner_pid} is already running (concurrent start won); this restarter did not start it"
+                                    );
+                                    failures += 1;
+                                }
+                                GatewayReady::Timeout => {
+                                    let cleaned =
+                                        cleanup_spawned_gateway(new_pid, new_identity.as_ref());
+                                    eprintln!(
+                                        "hermes-agent restart-services: spawned gateway pid {new_pid} did not become ready (no live post-bind pid record); {}",
+                                        if cleaned {
+                                            "it was stopped"
+                                        } else {
+                                            "it could NOT be stopped — check and stop it manually"
+                                        }
+                                    );
+                                    failures += 1;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("hermes-agent restart-services: gateway spawn failed: {e}");
+                            failures += 1;
+                        }
+                    }
                 }
             }
-        } else {
-            eprintln!(
-                "hermes-agent restart-services: old gateway pid {pid} still running after TERM/KILL; leaving it alone"
-            );
-            failures += 1;
         }
     }
     if !tui_pids.is_empty() {
+        let mut verified: Vec<hermes_daemon::pid_lock::ProcIdentity> = Vec::new();
+        let mut unverified = 0usize;
         for pid in &tui_pids {
-            terminate_service_pid(*pid, true);
-        }
-        let all_exited = tui_pids
-            .iter()
-            .all(|pid| wait_pid_exit(*pid, timeout) || sigkill_and_wait(*pid, timeout));
-        if all_exited {
-            let mut env = vec![(
-                "HERMES_HOME".to_owned(),
-                home.to_string_lossy().into_owned(),
-            )];
-            env.extend(env_snapshot);
-            let log = home.join("logs").join("tui-gateway.out");
-            match spawn_detached(&exe, &["tui-gateway".to_owned()], &env, &log) {
-                Ok(new_pid) => println!("tui-gateway restarted as pid {new_pid}"),
-                Err(e) => {
-                    eprintln!("hermes-agent restart-services: tui-gateway spawn failed: {e}");
-                    failures += 1;
-                }
+            match terminate_service_pid(*pid, true) {
+                Some(identity) => verified.push(identity),
+                None => unverified += 1,
             }
-        } else {
+        }
+        if unverified > 0 {
             eprintln!(
-                "hermes-agent restart-services: an old tui-gateway pid is still running; leaving it alone"
+                "hermes-agent restart-services: {unverified} snapshot tui-gateway pid(s) do not verify as hermes-agent tui-gateway (recycled or gone); leaving them alone and not spawning a replacement"
             );
             failures += 1;
+        } else {
+            let all_exited = verified.iter().all(|identity| {
+                wait_pid_exit(identity.pid, timeout) || sigkill_and_wait_verified(identity, timeout)
+            });
+            if !all_exited {
+                eprintln!(
+                    "hermes-agent restart-services: an old tui-gateway pid is still running; leaving it alone"
+                );
+                failures += 1;
+            } else {
+                let mut env = vec![(
+                    "HERMES_HOME".to_owned(),
+                    home.to_string_lossy().into_owned(),
+                )];
+                env.extend(env_snapshot);
+                let log = home.join("logs").join("tui-gateway.out");
+                match spawn_detached(&exe, &["tui-gateway".to_owned()], &env, &log) {
+                    Ok(new_pid) => {
+                        // tui-gateway owns no pid record/listener
+                        // probe here: readiness is its captured
+                        // identity tuple (exact argv) still
+                        // matching after spawn.
+                        let spawned = capture_spawn_identity(new_pid, "tui-gateway");
+                        if spawned
+                            .as_ref()
+                            .is_some_and(|identity| identity.still_matches())
+                        {
+                            println!("tui-gateway restarted as pid {new_pid}");
+                        } else {
+                            let cleaned = cleanup_spawned_gateway(new_pid, spawned.as_ref());
+                            eprintln!(
+                                "hermes-agent restart-services: spawned tui-gateway pid {new_pid} did not prove its identity after spawn; {}",
+                                if cleaned {
+                                    "it was stopped"
+                                } else {
+                                    "it could NOT be stopped — check and stop it manually"
+                                }
+                            );
+                            failures += 1;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("hermes-agent restart-services: tui-gateway spawn failed: {e}");
+                        failures += 1;
+                    }
+                }
+            }
         }
     }
     if failures == 0 {
@@ -11024,20 +11689,109 @@ mod tests {
 
     #[test]
     fn service_cmdline_predicates_require_hermes_agent_token() {
-        assert!(cmdline_is_gateway("/home/u/hermes-agent gateway"));
-        assert!(cmdline_is_gateway("hermes-agent gateway --flag"));
+        // Gateway identity uses the shared exact-argv predicate
+        // on tokenized argv (the flattened-string form survives
+        // only for the tui-gateway /proc scan below).
+        let is_gateway = |flat: &str| {
+            let argv: Vec<String> = flat.split_whitespace().map(ToOwned::to_owned).collect();
+            hermes_daemon::pid_lock::argv_is_service(&argv, &hermes_daemon::pid_lock::SERVICE_ARGV1)
+        };
+        assert!(is_gateway("/home/u/hermes-agent gateway"));
+        assert!(is_gateway("hermes-agent gateway --flag"));
         // dashboard/serve launches run the same daemon and must
         // be recognised by status/stop identity checks.
-        assert!(cmdline_is_gateway("hermes-agent dashboard"));
-        assert!(cmdline_is_gateway("hermes-agent dashboard --port 0"));
-        assert!(cmdline_is_gateway("hermes-agent serve"));
-        assert!(!cmdline_is_gateway("hermes-agent chat"));
-        assert!(!cmdline_is_gateway("hermes-agent gatewayz"));
-        assert!(!cmdline_is_gateway("hermes-agent tui-gateway"));
-        assert!(!cmdline_is_gateway("/usr/bin/gateway"));
+        assert!(is_gateway("hermes-agent dashboard"));
+        assert!(is_gateway("hermes-agent dashboard --port 0"));
+        assert!(is_gateway("hermes-agent serve"));
+        assert!(!is_gateway("hermes-agent chat"));
+        assert!(!is_gateway("hermes-agent gatewayz"));
+        assert!(!is_gateway("hermes-agent tui-gateway"));
+        assert!(!is_gateway("/usr/bin/gateway"));
         assert!(cmdline_is_tui_gateway("hermes-agent tui-gateway"));
         assert!(!cmdline_is_tui_gateway("hermes-agent gateway"));
         assert!(!cmdline_is_tui_gateway("vim tui-gateway-notes"));
+        // Position-exact: the service word as a later argv word
+        // (prompt text) must not prove daemon identity.
+        assert!(!is_gateway("hermes-agent chat gateway"));
+        assert!(!is_gateway("hermes-agent chat --query gateway"));
+        assert!(!is_gateway("/home/u/hermes-agent chat say gateway"));
+        assert!(!cmdline_is_tui_gateway("hermes-agent chat tui-gateway"));
+    }
+
+    #[test]
+    fn tui_prompt_intent_matrix_resolves_global_and_chat_scopes() {
+        // Every cross-surface form must refuse by naming the
+        // prompt form; prompt-free TUI forms and prompt-only
+        // non-TUI forms must pass. Resolution mirrors `main`:
+        // intent from the parsed Cli (+ chat peek), tui intent
+        // from --tui (either surface) or the tui subcommand.
+        let conflict = |argv: &[&str]| -> Option<&'static str> {
+            let cli = Cli::try_parse_from(argv).expect("parse matrix form");
+            let chat = match &cli.command {
+                Some(Command::Chat(c)) => Some(c),
+                _ => None,
+            };
+            let tui_intent =
+                cli.tui || matches!(cli.command, Some(Command::Tui)) || chat.is_some_and(|c| c.tui);
+            tui_prompt_conflict(tui_intent, &resolve_prompt_intent(&cli, chat))
+        };
+        // Global --tui + global --oneshot (bare).
+        assert_eq!(
+            conflict(&["hermes-agent", "--tui", "--oneshot", "hi"]),
+            Some("--oneshot")
+        );
+        // Global --oneshot + chat --tui (the cross-surface miss).
+        assert_eq!(
+            conflict(&["hermes-agent", "--oneshot", "hi", "chat", "--tui"]),
+            Some("--oneshot")
+        );
+        // Global --tui + chat --oneshot.
+        assert_eq!(
+            conflict(&["hermes-agent", "--tui", "chat", "--oneshot", "hi"]),
+            Some("--oneshot")
+        );
+        // Bare --oneshot (empty value) still declares intent.
+        assert_eq!(
+            conflict(&["hermes-agent", "--oneshot", "chat", "--tui"]),
+            Some("--oneshot")
+        );
+        // Query on either surface + --tui on the other.
+        assert_eq!(
+            conflict(&["hermes-agent", "--query", "hi", "chat", "--tui"]),
+            Some("--query")
+        );
+        assert_eq!(
+            conflict(&["hermes-agent", "--tui", "chat", "--query", "hi"]),
+            Some("--query")
+        );
+        // Direct tui subcommand with global prompt flags.
+        assert_eq!(
+            conflict(&["hermes-agent", "--oneshot", "hi", "tui"]),
+            Some("--oneshot")
+        );
+        assert_eq!(
+            conflict(&["hermes-agent", "--query", "hi", "tui"]),
+            Some("--query")
+        );
+        // Positional prompt words with --tui (either surface).
+        assert_eq!(
+            conflict(&["hermes-agent", "--tui", "hello", "world"]),
+            Some("a positional prompt")
+        );
+        assert_eq!(
+            conflict(&["hermes-agent", "chat", "--tui", "hello"]),
+            Some("a positional prompt")
+        );
+        // Prompt-free TUI forms pass.
+        assert_eq!(conflict(&["hermes-agent", "--tui"]), None);
+        assert_eq!(conflict(&["hermes-agent", "chat", "--tui"]), None);
+        assert_eq!(conflict(&["hermes-agent", "tui"]), None);
+        assert_eq!(conflict(&["hermes-agent", "--tui", "tui"]), None);
+        // Prompt forms without TUI intent pass.
+        assert_eq!(conflict(&["hermes-agent", "--oneshot", "hi"]), None);
+        assert_eq!(conflict(&["hermes-agent", "chat", "--oneshot", "hi"]), None);
+        assert_eq!(conflict(&["hermes-agent", "hello"]), None);
+        assert_eq!(conflict(&["hermes-agent", "chat", "hello"]), None);
     }
 
     #[test]
@@ -11764,6 +12518,58 @@ mod tests {
         assert!(!is_exit_command("/help"));
     }
 
+    #[tokio::test]
+    async fn unattended_child_registry_ignores_cloned_yolo_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ctx = seed_test_context(home);
+        // The cloned approval state says yolo: the interactive
+        // gate would run Dangerous commands without a prompt.
+        // An unattended parent's child registry must ignore it.
+        ctx.approvals.set_yolo(true);
+        assert!(ctx.approvals.effective_yolo());
+        let concrete = cli_tool_registry_with_runner(
+            &ctx.skills_roots,
+            home,
+            ctx.store.clone(),
+            &ctx.session_id,
+            cron_turn_runner_for(&ctx, 0, &ChatOverrides::default(), true),
+            delegate_turn_fn_for(&ctx, 0, &ChatOverrides::default(), true),
+            Some(&ctx.secrets),
+        )
+        .expect("concrete registry");
+        let registry = child_turn_registry(&ctx, concrete, true, None);
+        let call = |name: &str, arguments: serde_json::Value| hermes_contracts::ToolCall {
+            name: name.to_owned(),
+            arguments,
+        };
+        let out = registry
+            .dispatch(call(
+                hermes_tools::TERMINAL_NAME,
+                serde_json::json!({"command": "rm -rf build/"}),
+            ))
+            .await
+            .expect("dispatch");
+        assert_eq!(out["is_error"], true, "dangerous child terminal: {out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("BLOCKED"),
+            "{out}"
+        );
+        // Python never runs in an unattended child either, even
+        // when heuristic-clean.
+        let out = registry
+            .dispatch(call(
+                hermes_tools::EXECUTE_CODE_NAME,
+                serde_json::json!({"code": "print('hello')"}),
+            ))
+            .await
+            .expect("dispatch");
+        assert_eq!(out["is_error"], true, "child python: {out}");
+    }
+
     fn seed_test_context(profile_home: &Path) -> ChatContext {
         let store =
             StoreHolder::open_own_db(&profile_home.join("state.db")).expect("open own temp db");
@@ -12012,7 +12818,7 @@ mod tests {
         assert_eq!(bad["success"], false);
         let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
         let registry =
-            cli_tool_registry(&[], home, store, "memory-test-session").expect("registry");
+            cli_tool_registry(&[], home, store, "memory-test-session", None).expect("registry");
         assert!(
             registry
                 .definitions()
@@ -12657,6 +13463,7 @@ mod tests {
             "cron-test-session",
             Some(runner.clone()),
             None,
+            None,
         )
         .expect("registry");
         // Schema exposes only the supported subset (no unsupported
@@ -12893,6 +13700,7 @@ mod tests {
             "cron-failure-test-session",
             Some(runner),
             None,
+            None,
         )
         .expect("registry");
         let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
@@ -12988,9 +13796,16 @@ mod tests {
                 .expect("append sub");
         }
         let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
-        let registry =
-            cli_tool_registry_with_runner(&[], home, store.clone(), "search-parent", None, None)
-                .expect("registry");
+        let registry = cli_tool_registry_with_runner(
+            &[],
+            home,
+            store.clone(),
+            "search-parent",
+            None,
+            None,
+            None,
+        )
+        .expect("registry");
         let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
             name: "session_search".to_owned(),
             arguments,
@@ -13441,6 +14256,7 @@ mod tests {
             store,
             "cancel-test-session",
             Some(runner),
+            None,
             None,
         )
         .expect("registry");
@@ -14036,12 +14852,12 @@ mod tests {
     }
 
     #[test]
-    fn pause_all_restored_cron_jobs_pauses_only_enabled_jobs() {
+    fn pause_all_restored_cron_jobs_pauses_only_runnable_jobs() {
         let home = tempfile::tempdir().expect("home");
         let db = home.path().join("cron.db");
         // No store file yet: a legitimate zero, not an error.
-        assert_eq!(pause_enabled_cron_jobs(&db).expect("missing db"), 0);
-        assert_eq!(count_enabled_cron_jobs(&db).expect("missing db"), 0);
+        assert_eq!(pause_runnable_cron_jobs(&db).expect("missing db"), 0);
+        assert_eq!(count_runnable_cron_jobs(&db).expect("missing db"), 0);
         let store = hermes_cron::CronStore::open(&db).expect("store");
         let mut job = hermes_cron::NewJob::prompt(
             hermes_cron::Schedule::interval(30).expect("schedule"),
@@ -14052,7 +14868,7 @@ mod tests {
             .create_job(&job, &jiff::ZonedDateTime::now())
             .expect("create");
         drop(store);
-        assert_eq!(pause_enabled_cron_jobs(&db).expect("pause"), 1);
+        assert_eq!(pause_runnable_cron_jobs(&db).expect("pause"), 1);
         {
             let store = hermes_cron::CronStore::open(&db).expect("reopen");
             let job = store.get_job(&created.id).expect("get").expect("job");
@@ -14060,8 +14876,8 @@ mod tests {
             // `store` must drop before the next open: CronStore
             // holds an exclusive writer flock for its lifetime.
         }
-        assert_eq!(pause_enabled_cron_jobs(&db).expect("pause again"), 0);
-        assert_eq!(count_enabled_cron_jobs(&db).expect("count"), 0);
+        assert_eq!(pause_runnable_cron_jobs(&db).expect("pause again"), 0);
+        assert_eq!(count_runnable_cron_jobs(&db).expect("count"), 0);
     }
 
     #[test]
@@ -14071,10 +14887,10 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         let db = home.path().join("cron.db");
         std::fs::write(&db, b"not a sqlite database").expect("seed garbage");
-        let pause_err = pause_enabled_cron_jobs(&db).expect_err("corrupt must error");
+        let pause_err = pause_runnable_cron_jobs(&db).expect_err("corrupt must error");
         assert!(pause_err.contains("cannot open"), "{pause_err}");
         assert!(pause_err.contains("cron.db"), "{pause_err}");
-        let count_err = count_enabled_cron_jobs(&db).expect_err("corrupt must error");
+        let count_err = count_runnable_cron_jobs(&db).expect_err("corrupt must error");
         assert!(count_err.contains("cannot open"), "{count_err}");
     }
 
@@ -14097,15 +14913,166 @@ mod tests {
                 .expect("create staged job");
         }
         assert_eq!(
-            pause_enabled_cron_jobs(&staged_db).expect("staged pause"),
+            pause_runnable_cron_jobs(&staged_db).expect("staged pause"),
             1
         );
         let home = tempfile::tempdir().expect("home");
         publish_staged_import(home.path(), staging.path(), false).expect("publish");
         assert_eq!(
-            count_enabled_cron_jobs(&home.path().join("cron.db")).expect("live count"),
+            count_runnable_cron_jobs(&home.path().join("cron.db")).expect("live count"),
             0,
             "restored job must arrive paused, never enabled"
         );
+    }
+
+    #[test]
+    fn completed_enabled_job_imports_untouched_and_pause_skips_it() {
+        // A completed one-shot keeps enabled=1. The old
+        // enabled-only predicate fed it to pause_job, which
+        // refuses completed rows and failed the whole publish.
+        // The runnable predicate must skip it, leave it
+        // completed+enabled, and still pause a live sibling.
+        let staging = tempfile::tempdir().expect("staging");
+        let staged_db = staging.path().join("cron.db");
+        let at = |unix_s: i64| {
+            jiff::Timestamp::new(unix_s, 0)
+                .expect("timestamp")
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        };
+        let (completed_id, _live_id) = {
+            let store = hermes_cron::CronStore::open(&staged_db).expect("staged store");
+            let mut once = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::once(&at(1_700_000_600)),
+                "one-shot done",
+            );
+            once.enabled = true;
+            let done = store
+                .create_job(&once, &at(1_700_000_000))
+                .expect("create once");
+            let claim = store
+                .claim_due(&done.id, "test-owner", &at(1_700_000_600), 300, true)
+                .expect("claim")
+                .expect("due");
+            store
+                .finish_claim(
+                    &done.id,
+                    &claim.token,
+                    &claim.attempt_id,
+                    true,
+                    None,
+                    None,
+                    &at(1_700_000_605),
+                )
+                .expect("finish");
+            let mut live = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(30).expect("schedule"),
+                "still runnable",
+            );
+            live.enabled = true;
+            let live = store
+                .create_job(&live, &at(1_700_000_000))
+                .expect("create live");
+            (done.id, live.id)
+        };
+        assert_eq!(
+            pause_runnable_cron_jobs(&staged_db).expect("pause runnable only"),
+            1,
+            "only the runnable sibling pauses; the completed row is skipped"
+        );
+        let home = tempfile::tempdir().expect("home");
+        publish_staged_import(home.path(), staging.path(), false).expect("publish");
+        {
+            let store =
+                hermes_cron::CronStore::open(&home.path().join("cron.db")).expect("live store");
+            let completed = store
+                .get_job(&completed_id)
+                .expect("get completed")
+                .expect("completed row present");
+            assert_eq!(completed.state, hermes_cron::JobState::Completed);
+            assert!(completed.enabled, "completed job keeps its enabled flag");
+        }
+        assert_eq!(
+            count_runnable_cron_jobs(&home.path().join("cron.db")).expect("live count"),
+            0
+        );
+    }
+
+    #[test]
+    fn routines_paused_covers_profile_cron_stores_in_staging_tree() {
+        // Profiles ride along in the same archive: their cron.db
+        // files must be paused (and verifiable) too, not just
+        // the root store.
+        let staging = tempfile::tempdir().expect("staging");
+        let seed_runnable = |db: &Path, payload: &str| {
+            let store = hermes_cron::CronStore::open(db).expect("store");
+            let mut job = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(30).expect("schedule"),
+                payload,
+            );
+            job.enabled = true;
+            store
+                .create_job(&job, &jiff::ZonedDateTime::now())
+                .expect("create job");
+        };
+        seed_runnable(&staging.path().join("cron.db"), "root job");
+        let profile_db = staging.path().join("profiles").join("work").join("cron.db");
+        std::fs::create_dir_all(profile_db.parent().expect("parent")).expect("profile dir");
+        seed_runnable(&profile_db, "profile job");
+        let rels = staged_cron_db_rels(staging.path()).expect("rels");
+        assert_eq!(rels.len(), 2, "root + profile cron.db: {rels:?}");
+        let mut total = 0usize;
+        for rel in &rels {
+            total += pause_runnable_cron_jobs(&staging.path().join(rel)).expect("pause rel");
+        }
+        assert_eq!(total, 2);
+        let home = tempfile::tempdir().expect("home");
+        publish_staged_import(home.path(), staging.path(), false).expect("publish");
+        for rel in &rels {
+            assert_eq!(
+                count_runnable_cron_jobs(&home.path().join(rel)).expect("verify rel"),
+                0,
+                "{rel:?} must arrive paused"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_refuses_while_live_cron_writer_holds_lock() {
+        // A live ticker holding the CronStore writer lock: the
+        // publish must refuse BEFORE any rename, name the
+        // holder, and leave the live profile byte-identical.
+        let home = tempfile::tempdir().expect("home");
+        let live_db = home.path().join("cron.db");
+        let _ticker = hermes_cron::CronStore::open(&live_db).expect("ticker store");
+        let live_bytes = std::fs::read(&live_db).expect("live bytes");
+        std::fs::write(home.path().join("config.yaml"), "model: live\n").expect("live config");
+        let staging = tempfile::tempdir().expect("staging");
+        std::fs::write(staging.path().join("config.yaml"), "model: staged\n")
+            .expect("staged config");
+        {
+            let _store =
+                hermes_cron::CronStore::open(&staging.path().join("cron.db")).expect("staged");
+        }
+        let err = publish_staged_import(home.path(), staging.path(), false)
+            .expect_err("held live lock must refuse the publish");
+        assert!(err.contains("cannot lock live cron store"), "{err}");
+        assert!(err.contains("cron.db"), "{err}");
+        assert!(
+            err.contains(&std::process::id().to_string()),
+            "refusal names the holder pid: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&live_db).expect("live bytes after"),
+            live_bytes,
+            "live cron.db untouched on refusal"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).expect("live config after"),
+            "model: live\n",
+            "no file publishes when the cron lock refuses"
+        );
+        drop(_ticker);
+        // After the ticker releases, the same publish lands.
+        publish_staged_import(home.path(), staging.path(), false).expect("publish after release");
     }
 }

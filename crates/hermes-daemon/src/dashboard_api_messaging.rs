@@ -120,33 +120,12 @@ fn read_env_file(home: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// Atomically replace `path` with `bytes` (temp file + fsync + rename).
-fn atomic_write(path: &Path, bytes: &[u8]) -> ApiResult<()> {
-    atomic_write_mode(path, bytes, None)
-}
-
 fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> ApiResult<()> {
-    use std::io::Write as _;
-    let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))
+    let result = match mode {
+        Some(mode) => hermes_config::atomic_write_with_mode(path, bytes, mode),
+        None => hermes_config::atomic_write_preserving_mode(path, bytes, 0o644),
+    };
+    result.map_err(|e| server_err(e.to_string()))
 }
 
 fn write_env_file(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<()> {
@@ -154,7 +133,10 @@ fn write_env_file(home: &Path, values: &BTreeMap<String, String>) -> ApiResult<(
     for (key, value) in values {
         text.push_str(&format!("{key}={value}\n"));
     }
-    atomic_write(&env_path_of(home), text.as_bytes())
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
+    hermes_config::atomic_write_preserving_mode(&env_path_of(home), text.as_bytes(), 0o600)
+        .map_err(|e| server_err(e.to_string()))
 }
 
 /// Raw profile config as a JSON object (missing file = empty object).
@@ -174,14 +156,17 @@ fn read_config_object(home: &Path) -> ApiResult<Map<String, Value>> {
     }
 }
 
-fn write_config_object(home: &Path, map: &Map<String, Value>) -> ApiResult<()> {
+fn write_config_object_locked(home: &Path, map: &Map<String, Value>) -> ApiResult<()> {
     let yaml_text = hermes_yaml::emit_yaml(&Value::Object(map.clone()))
         .map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
-    atomic_write(&config_path_of(home), yaml_text.as_bytes())
+    hermes_config::atomic_write_config_file(&config_path_of(home), yaml_text.as_bytes())
+        .map_err(|e| server_err(e.to_string()))
 }
 
 /// Set `platforms.<id>.enabled` in the profile's own `config.yaml`.
 fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiResult<()> {
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
     let mut config = read_config_object(home)?;
     let platforms = config
         .entry("platforms".to_owned())
@@ -201,7 +186,7 @@ fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiRes
         .as_object_mut()
         .expect("platform entry just ensured object")
         .insert("enabled".to_owned(), json!(enabled));
-    write_config_object(home, &config)
+    write_config_object_locked(home, &config)
 }
 
 fn platform_config(config: &Map<String, Value>, platform_id: &str) -> Map<String, Value> {

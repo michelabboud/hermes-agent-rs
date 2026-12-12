@@ -96,27 +96,17 @@ fn read_config_file(home: &Path) -> ApiResult<Value> {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> ApiResult<()> {
-    use std::io::Write as _;
-    let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| server_err(format!("sync {}: {e}", tmp.display())))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| server_err(format!("rename to {}: {e}", path.display())))
+fn write_config_file(home: &Path, value: &Value) -> ApiResult<()> {
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
+    write_config_file_locked(home, value)
 }
 
-fn write_config_file(home: &Path, value: &Value) -> ApiResult<()> {
+fn write_config_file_locked(home: &Path, value: &Value) -> ApiResult<()> {
     let yaml_text =
         hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
-    atomic_write(&config_path_of(home), yaml_text.as_bytes())
+    hermes_config::atomic_write_config_file(&config_path_of(home), yaml_text.as_bytes())
+        .map_err(|e| server_err(e.to_string()))
 }
 
 // ---- consent state (Python `consent_state` / `set_answer`) -----------

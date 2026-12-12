@@ -76,14 +76,20 @@ impl ProfileInfo {
 /// under `<root>/profiles/`, sorted by name (dashboard parity).
 ///
 /// Symlink discipline: every directory is canonicalized before it
-/// is trusted. A named profile whose canonical dir cannot be
-/// established, or does not land exactly under the canonical
-/// `profiles/` root, is skipped with a warning — a symlinked
-/// profile dir aliasing a home outside the root (including the
-/// Python live home) never reaches a store open. The default
-/// profile is likewise skipped when the canonical root resolves
-/// onto the Python-live shape. Included homes keep their lexical
-/// paths; canonicalization is validation only.
+/// is trusted. The `profiles/` directory itself is a trusted root
+/// only when it canonicalizes to exactly
+/// `<canonical root>/profiles` — a symlinked `profiles/` pointing
+/// elsewhere skips every named profile (with a warning), never
+/// trusting the link target as an enumeration root. A named
+/// profile whose canonical dir cannot be established, or does not
+/// land exactly under that canonical `profiles/` root, is skipped
+/// with a warning — a symlinked profile dir aliasing a home
+/// outside the root (including the Python live home) never reaches
+/// a store open. The default profile is likewise skipped when the
+/// canonical root resolves onto the Python-live shape; otherwise
+/// it stays allowed and its `cron.db` open passes the store
+/// guard's own canonical/nlink checks. Included homes keep their
+/// lexical paths; canonicalization is validation only.
 pub fn enumerate_profiles(root: &Path, python_root: Option<&Path>) -> Vec<ProfileInfo> {
     let mut profiles: Vec<ProfileInfo> = Vec::new();
     let canonical_root = root.canonicalize().ok();
@@ -105,10 +111,36 @@ pub fn enumerate_profiles(root: &Path, python_root: Option<&Path>) -> Vec<Profil
         });
     }
     if let Ok(entries) = std::fs::read_dir(root.join("profiles")) {
-        let canonical_profiles = canonical_root
+        // Trusted-root rule: the canonical profiles root is derived
+        // from the canonical daemon root, never from canonicalizing
+        // the supplied `profiles/` path itself (that would trust a
+        // symlinked `profiles/` as its own enumeration root).
+        let expected_profiles_root = canonical_root.as_deref().map(|cr| cr.join("profiles"));
+        let canonical_profiles = expected_profiles_root
             .as_deref()
-            .map(|cr| cr.join("profiles"))
             .and_then(|p| p.canonicalize().ok());
+        let profiles_root_trusted = matches!(
+            (&expected_profiles_root, &canonical_profiles),
+            (Some(expected), Some(actual)) if expected == actual
+        );
+        if !profiles_root_trusted {
+            eprintln!(
+                "hermes-agent gateway: warning: skipping all named profiles under {}: \
+                 the profiles directory does not canonicalize to the expected trusted \
+                 root {} (it resolves to {}); refusing to enumerate through a \
+                 symlinked profiles root",
+                root.join("profiles").display(),
+                expected_profiles_root
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<unresolvable>".to_owned()),
+                canonical_profiles
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<unresolvable>".to_owned())
+            );
+            return profiles;
+        }
         let mut names: Vec<String> = entries
             .flatten()
             .filter(|e| e.path().is_dir())
@@ -202,8 +234,11 @@ pub fn effective_home(home: &Path) -> Result<(PathBuf, Option<PathBuf>), String>
 /// extracted skill-preload + tiered scan, turns via the shared
 /// extracted one-turn runner (real transport, core registry,
 /// deny-prompt gate). Holds the profile map for the cycle it
-/// was built in; unknown homes fall back to a minimal info
-/// derived from the path itself.
+/// was built in; a home absent from the trusted enumeration
+/// (a rejected alias, or a home outside this daemon root) is
+/// refused in every port method — there is no synthesized
+/// fallback profile, so the dashboard trigger path cannot reach
+/// a rejected alias through this port.
 pub struct DaemonCronTurnPort {
     profiles: HashMap<PathBuf, ProfileInfo>,
     /// Process env captured once at daemon startup; every turn
@@ -227,21 +262,20 @@ impl DaemonCronTurnPort {
         }
     }
 
-    fn info_for(&self, home: &Path) -> ProfileInfo {
-        if let Some(info) = self.profiles.get(home) {
-            return info.clone();
-        }
-        let name = home
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "default".to_owned());
-        ProfileInfo {
-            name,
-            home: home.to_path_buf(),
-            root: home.to_path_buf(),
-            python_root: None,
-        }
+    fn info_for(&self, home: &Path) -> Option<ProfileInfo> {
+        self.profiles.get(home).cloned()
+    }
+
+    /// Refusal for a home outside the trusted enumeration: the
+    /// dashboard trigger (and any other caller) must not reach a
+    /// rejected alias by asking this port about an unlisted home.
+    fn untrusted_refusal(home: &Path) -> String {
+        format!(
+            "refusing cron turn for profile home {}: it is not in the trusted profile \
+             enumeration for this daemon root (rejected alias or unknown home); \
+             no profile config, skills, or database was opened through a fallback",
+            home.display()
+        )
     }
 }
 
@@ -253,7 +287,9 @@ impl CronTurnPort for DaemonCronTurnPort {
         job: &CronJob,
         extra_prompt: Option<&str>,
     ) -> Result<String, String> {
-        let info = self.info_for(home);
+        let Some(info) = self.info_for(home) else {
+            return Err(Self::untrusted_refusal(home));
+        };
         let assembled = hermes_agent::turn_factory::assemble_cron_prompt(
             job,
             &info.skills_roots(),
@@ -268,7 +304,9 @@ impl CronTurnPort for DaemonCronTurnPort {
         session_id: &str,
         prompt: &str,
     ) -> Result<String, String> {
-        let info = self.info_for(home);
+        let Some(info) = self.info_for(home) else {
+            return Err(Self::untrusted_refusal(home));
+        };
         let secrets = info.secrets(&self.env_snapshot);
         hermes_agent::turn_factory::run_cron_turn(
             &info.home,
@@ -283,7 +321,9 @@ impl CronTurnPort for DaemonCronTurnPort {
     }
 
     async fn preflight(&self, home: &Path) -> Result<(), String> {
-        let info = self.info_for(home);
+        let Some(info) = self.info_for(home) else {
+            return Err(Self::untrusted_refusal(home));
+        };
         let secrets = info.secrets(&self.env_snapshot);
         hermes_agent::turn_factory::cron_preflight(
             &info.home,
@@ -314,6 +354,12 @@ pub struct CronTicker {
     /// Injected port (tests); `None` rebuilds the production
     /// port per cycle so new profiles resolve skills roots.
     port_override: Option<Arc<dyn CronTurnPort>>,
+    /// Injected clock (tests); `None` stamps each profile from
+    /// the cycle instant advanced by the real elapsed cycle time,
+    /// so a later profile's leases are never part-expired by the
+    /// profiles ticked before it. Called once per profile at the
+    /// start of its tick.
+    now_fn: Option<Arc<dyn Fn() -> Zoned + Send + Sync>>,
     runner_owner: String,
     /// Homes already warned about in this process (missing key
     /// or corrupt store): one line per home, never per cycle.
@@ -344,6 +390,7 @@ impl CronTicker {
             python_root,
             env_snapshot,
             port_override: None,
+            now_fn: None,
             runner_owner: format!("hermes-cron-ticker-{}", std::process::id()),
             warned: HashSet::new(),
         }
@@ -360,9 +407,35 @@ impl CronTicker {
             python_root,
             env_snapshot: Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
             port_override: Some(port),
+            now_fn: None,
             runner_owner: "hermes-cron-ticker-test".to_owned(),
             warned: HashSet::new(),
         }
+    }
+
+    /// Builder: inject the per-profile clock seam (tests simulate
+    /// a slow earlier profile by advancing the returned instant
+    /// between profiles). Production leaves this unset.
+    pub fn with_now_fn(mut self, now_fn: Arc<dyn Fn() -> Zoned + Send + Sync>) -> Self {
+        self.now_fn = Some(now_fn);
+        self
+    }
+
+    /// Fresh now for one profile tick: the injected clock when
+    /// set, else the cycle instant advanced by the wall time the
+    /// cycle has already spent on earlier profiles — never the
+    /// shared cycle timestamp, which would hand a later profile a
+    /// lease part-expired by the profiles before it.
+    fn profile_now(&self, cycle_now: &Zoned, cycle_started: std::time::Instant) -> Zoned {
+        if let Some(now_fn) = &self.now_fn {
+            return now_fn();
+        }
+        let elapsed = cycle_started.elapsed();
+        let secs = i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX);
+        let nanos = i32::try_from(elapsed.subsec_nanos()).unwrap_or(i32::MAX);
+        cycle_now
+            .checked_add(jiff::SignedDuration::new(secs, nanos))
+            .unwrap_or_else(|_| cycle_now.clone())
     }
 
     fn port(&self) -> Arc<dyn CronTurnPort> {
@@ -393,6 +466,7 @@ impl CronTicker {
     /// failure skips only that profile.
     pub async fn tick_cycle_at(&mut self, now: &Zoned) -> Vec<String> {
         let port = self.port();
+        let cycle_started = std::time::Instant::now();
         let mut ticked = Vec::new();
         for info in enumerate_profiles(&self.root, self.python_root.as_deref()) {
             let db = info.home.join("cron.db");
@@ -411,13 +485,28 @@ impl CronTicker {
                 self.warn_once(&info.home, &error);
                 continue;
             }
-            match runner.tick_profile(&info.home, now).await {
+            // Fresh clock at each profile boundary: serial profile
+            // ticks must not stamp later claims from the shared
+            // cycle timestamp (part-expired leases for profiles
+            // queued behind slow earlier turns).
+            let profile_now = self.profile_now(now, cycle_started);
+            match runner.tick_profile(&info.home, &profile_now).await {
                 Ok(fired) => {
                     for due in &fired {
-                        eprintln!(
-                            "hermes-agent gateway: cron: profile={} job={} outcome={:?}",
-                            info.name, due.job.id, due.outcome
-                        );
+                        match &due.error {
+                            Some(error) => {
+                                eprintln!(
+                                    "hermes-agent gateway: cron: profile={} job={} outcome={:?} error={}",
+                                    info.name, due.job.id, due.outcome, error
+                                );
+                            }
+                            None => {
+                                eprintln!(
+                                    "hermes-agent gateway: cron: profile={} job={} outcome={:?}",
+                                    info.name, due.job.id, due.outcome
+                                );
+                            }
+                        }
                     }
                     ticked.push(info.name);
                 }
@@ -452,6 +541,20 @@ impl CronTicker {
                             "hermes-agent gateway: cron: profile={} recovered expired claim job={} attempt={} (claim lease expired; attempt settled failed)",
                             info.name, job_id, attempt_id
                         );
+                    }
+                    // Crash-window sweep: final output files whose
+                    // rename landed but whose settle never did have
+                    // no delivered receipt — delete them so no file
+                    // masquerades as delivered output.
+                    match runner.sweep_orphan_outputs(&info.home) {
+                        Ok(0) => {}
+                        Ok(count) => {
+                            eprintln!(
+                                "hermes-agent gateway: cron: profile={} swept {} orphaned output file(s) with no delivered attempt",
+                                info.name, count
+                            );
+                        }
+                        Err(error) => self.warn_once(&info.home, &error.to_string()),
                     }
                 }
                 Err(error) => self.warn_once(&info.home, &error.to_string()),
@@ -627,6 +730,83 @@ mod tests {
             profiles.is_empty(),
             "default profile resolving onto the Python live home is skipped: {profiles:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enumerate_skips_all_named_when_profiles_dir_is_symlinked_elsewhere() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).expect("root");
+        // A real profile living under a directory that `profiles/`
+        // symlinks to: trusting the link target as the enumeration
+        // root would include it; the trusted-root rule must not.
+        let outside = dir.path().join("outside-profiles");
+        std::fs::create_dir_all(outside.join("alpha")).expect("outside alpha");
+        std::os::unix::fs::symlink(&outside, root.join("profiles")).expect("profiles link");
+
+        let names: Vec<String> = enumerate_profiles(&root, None)
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["default".to_owned()],
+            "symlinked profiles root: default stays, every named profile is skipped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn production_port_refuses_home_outside_trusted_enumeration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("profiles").join("real")).expect("real profile");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside home");
+        std::os::unix::fs::symlink(&outside, root.join("profiles").join("alias"))
+            .expect("alias link");
+        let alias_home = root.join("profiles").join("alias");
+
+        let port = DaemonCronTurnPort::new(
+            &root,
+            None,
+            Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
+        );
+        // Preflight is the first port call on both tick and manual
+        // trigger paths: a rejected alias must refuse there, and
+        // assemble/run_turn must refuse too — no fallback profile.
+        let err = port
+            .preflight(&alias_home)
+            .await
+            .expect_err("rejected alias preflight refuses");
+        assert!(err.contains("not in the trusted profile"), "{err}");
+        let store = CronStore::open(&root.join("cron.db")).expect("default store");
+        let job = store
+            .create_job(
+                &NewJob::prompt(Schedule::interval(60).unwrap(), "due job"),
+                &at(T0),
+            )
+            .expect("job");
+        drop(store);
+        let err = port
+            .assemble(&alias_home, &job, None)
+            .await
+            .expect_err("rejected alias assemble refuses");
+        assert!(err.contains("not in the trusted profile"), "{err}");
+        let err = port
+            .run_turn(&alias_home, "cron-x-y", "prompt")
+            .await
+            .expect_err("rejected alias run_turn refuses");
+        assert!(err.contains("not in the trusted profile"), "{err}");
+        // A listed home still passes the enumeration gate (it may
+        // then fail later checks, but not this refusal).
+        if let Err(err) = port.preflight(&root).await {
+            assert!(
+                !err.contains("not in the trusted profile"),
+                "default home is enumerated: {err}"
+            );
+        }
     }
 
     #[test]
@@ -805,6 +985,54 @@ mod tests {
         assert_eq!(
             store2.list_attempts(&job_id2).unwrap()[0].status,
             "delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_cycle_gives_each_profile_a_fresh_clock() {
+        // Serial profiles: the first profile's tick "takes" 600 s
+        // (clock seam advances between profiles). The second
+        // profile's claim must be stamped from ITS tick start —
+        // with the shared cycle timestamp its 300 s lease would
+        // already be expired before its turn even runs.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let default_job = seed_due_job(&root);
+        let alpha_home = root.join("profiles").join("alpha");
+        let alpha_job = seed_due_job(&alpha_home);
+        let port: Arc<dyn CronTurnPort> = Arc::new(FakePort {
+            preflight_error: None,
+            turns: Arc::new(Mutex::new(Vec::new())),
+        });
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let profile_counter = counter.clone();
+        let now_fn: Arc<dyn Fn() -> Zoned + Send + Sync> = Arc::new(move || {
+            let n = profile_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                at(T0 + 3600)
+            } else {
+                at(T0 + 3600 + 600)
+            }
+        });
+        let mut ticker = CronTicker::with_port(root.clone(), None, port).with_now_fn(now_fn);
+        let ticked = ticker.tick_cycle_at(&at(T0 + 3600)).await;
+        assert_eq!(ticked, vec!["default".to_owned(), "alpha".to_owned()]);
+        let default_store = CronStore::open(&root.join("cron.db")).unwrap();
+        let default_attempts = default_store.list_attempts(&default_job).unwrap();
+        assert_eq!(default_attempts[0].status, "delivered");
+        assert_eq!(
+            default_attempts[0].claimed_ts,
+            T0 + 3600,
+            "first profile stamped at cycle start"
+        );
+        drop(default_store);
+        let alpha_store = CronStore::open(&alpha_home.join("cron.db")).unwrap();
+        let alpha_attempts = alpha_store.list_attempts(&alpha_job).unwrap();
+        assert_eq!(alpha_attempts[0].status, "delivered");
+        assert_eq!(
+            alpha_attempts[0].claimed_ts,
+            T0 + 3600 + 600,
+            "later profile stamped fresh at its own tick start, not the shared cycle ts"
         );
     }
 }

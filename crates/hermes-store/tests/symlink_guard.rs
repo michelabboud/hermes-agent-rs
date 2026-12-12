@@ -133,6 +133,40 @@ fn read_only_door_refuses_symlink_to_python_live_target() {
     assert!(err.to_string().contains("Python live database"), "{err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn hardlinked_state_db_is_refused_by_both_doors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Owner profile with a real DB file.
+    let home = dir.path().join("profile");
+    std::fs::create_dir_all(&home).expect("profile dir");
+    let db = home.join("state.db");
+    let holder = StoreHolder::open_own_db(&db).expect("seed owned db");
+    drop(holder);
+    // A hardlink alias in another directory: canonical checks see
+    // only the supplied pathname, whose directory is self-consistent,
+    // so only the nlink policy can refuse this.
+    let alias_dir = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&alias_dir).expect("alias dir");
+    let alias = alias_dir.join("state.db");
+    std::fs::hard_link(&db, &alias).expect("hardlink alias");
+
+    let err = match StoreHolder::open_own_db(&alias) {
+        Ok(_) => panic!("hardlinked alias must refuse at the writer door"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("hard links"), "{err}");
+
+    let err = ReadOnlyStore::open_read_only(&alias).expect_err("reader door must refuse");
+    assert!(err.to_string().contains("hard links"), "{err}");
+
+    // The original single-path DB itself now also has nlink 2 (the
+    // alias exists), so it refuses too until the alias is removed;
+    // removing the alias restores normal opens.
+    std::fs::remove_file(&alias).expect("remove alias");
+    let _holder = StoreHolder::open_own_db(&db).expect("single-link db opens again");
+}
+
 #[test]
 fn normal_tempdir_db_still_opens() {
     let dir = tempfile::tempdir().expect("tempdir");

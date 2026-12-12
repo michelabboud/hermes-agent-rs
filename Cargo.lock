@@ -3188,6 +3188,7 @@ version = "0.1.0"
 dependencies = [
  "dotenvy",
  "hermes-yaml",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -3221,9 +3222,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "croner",
- "fd-lock",
  "hermes-contracts",
  "jiff",
+ "libc",
  "regex",
  "rusqlite",
  "serde",
@@ -3603,9 +3604,9 @@ name = "hermes-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "fd-lock",
  "hermes-contracts",
  "hermes-goals",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5968,6 +5969,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",

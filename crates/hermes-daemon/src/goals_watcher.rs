@@ -39,14 +39,14 @@
 //! terminal registry — creation via `/goal gate add` is the
 //! consent point (see `hermes_goals::gates` module docs).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hermes_goals::{
     GOAL_KEY_PREFIX, LOOP_KEY_PREFIX, LoopStore, NeverWaitingProbe, ParsedJudge, StateMetaStore,
-    evaluate_after_turn, next_continuation_prompt, pid_alive_probe, run_loop,
+    evaluate_after_turn_fenced, next_continuation_prompt, pid_alive_probe, run_loop,
 };
 use hermes_store::state_meta::StateMetaHolder;
 
@@ -168,7 +168,9 @@ impl GoalsTurnPort for ProductionGoalsTurnPort {
                 source,
             )),
         };
-        turn.map(|outcome| outcome.text)
+        // Incomplete/interrupted turns refuse delivery here
+        // (typed outcome fence), never judged on partial text.
+        turn.and_then(|outcome| outcome.require_completed_text())
     }
 
     fn preflight(&self, info: &ProfileInfo) -> Result<(), String> {
@@ -351,11 +353,16 @@ pub fn make_goal_judge(
     }))
 }
 
-/// Production judge seams over cached per-profile judge
-/// transports. Sync seams build a current-thread runtime per
-/// call (the watcher cycle runs on the blocking pool).
+/// Production judge seams over per-profile judge transports.
+/// The transport is rebuilt on every call — deliberately not
+/// cached: the watcher runs on a 5 s cadence and construction is
+/// config-file reads only, so a profile that writes (or rotates)
+/// its `.env` key, endpoint, or aux judge config is picked up on
+/// the next cycle instead of being pinned to a stale transport —
+/// or to a cached `None` miss — until daemon restart. Sync seams
+/// build a current-thread runtime per call (the watcher cycle
+/// runs on the blocking pool).
 pub struct ProductionGoalJudge {
-    cache: Mutex<HashMap<PathBuf, Option<Arc<GoalJudgeTransport>>>>,
     /// Process env captured once at daemon startup; each
     /// profile's judge resolves against it (never process env
     /// mutation, so one profile's keys cannot shadow another's).
@@ -372,29 +379,22 @@ impl ProductionGoalJudge {
     pub fn new_with_env_snapshot(
         env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
     ) -> Self {
-        Self {
-            cache: Mutex::new(HashMap::new()),
-            env_snapshot,
-        }
+        Self { env_snapshot }
     }
 
     fn transport_for(&self, info: &ProfileInfo) -> Option<Arc<GoalJudgeTransport>> {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        cache
-            .entry(info.home.clone())
-            .or_insert_with(|| {
-                let secrets = info.secrets(&self.env_snapshot);
-                let chat_model = hermes_agent::turn_factory::resolve_chat_model(
-                    &info.home,
-                    info.python_root.as_deref(),
-                    &secrets,
-                );
-                make_goal_judge(&info.home, &chat_model, &secrets)
-            })
-            .clone()
+        // Rebuilt per call (see the struct docs): secrets are
+        // re-read from the profile `.env` files against the
+        // captured-once process env, so key/endpoint/model
+        // rotation applies on the next watcher cycle and a
+        // previously missing key does not stay a cached miss.
+        let secrets = info.secrets(&self.env_snapshot);
+        let chat_model = hermes_agent::turn_factory::resolve_chat_model(
+            &info.home,
+            info.python_root.as_deref(),
+            &secrets,
+        );
+        make_goal_judge(&info.home, &chat_model, &secrets)
     }
 
     fn complete(
@@ -459,6 +459,10 @@ impl Default for ProductionGoalJudge {
 /// the registry base (the profile home here).
 pub struct ProductionGateRunner {
     info: ProfileInfo,
+    /// Daemon-startup process-env snapshot: the gate registry's
+    /// terminal-disable flag resolves through this profile's
+    /// secrets (profile `.env` included), never live process env.
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
 }
 
 impl hermes_goals::GateRunner for ProductionGateRunner {
@@ -468,9 +472,11 @@ impl hermes_goals::GateRunner for ProductionGateRunner {
             exit_code: -1,
             output_tail: tail,
         };
+        let secrets = self.info.secrets(&self.env_snapshot);
         let registry = match hermes_agent::turn_factory::build_core_tool_registry(
             &self.info.skills_roots(),
             &self.info.home,
+            Some(&secrets),
         ) {
             Ok(registry) => registry,
             Err(e) => return fail(format!("[gate could not run: {e}]")),
@@ -553,11 +559,27 @@ impl hermes_goals::GateRunner for ProductionGateRunner {
     }
 }
 
-/// Production gate factory (one runner per profile context).
+/// Production gate factory (one runner per profile context),
+/// capturing the process env at factory construction.
 pub fn production_gate_factory() -> Arc<GateRunnerFactory> {
-    Arc::new(|info: &ProfileInfo| -> Arc<dyn hermes_goals::GateRunner> {
-        Arc::new(ProductionGateRunner { info: info.clone() })
-    })
+    production_gate_factory_with_env_snapshot(Arc::new(
+        hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+    ))
+}
+
+/// Production gate factory over a caller-captured process-env
+/// snapshot (daemon startup shares one capture across drivers).
+pub fn production_gate_factory_with_env_snapshot(
+    env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+) -> Arc<GateRunnerFactory> {
+    Arc::new(
+        move |info: &ProfileInfo| -> Arc<dyn hermes_goals::GateRunner> {
+            Arc::new(ProductionGateRunner {
+                info: info.clone(),
+                env_snapshot: env_snapshot.clone(),
+            })
+        },
+    )
 }
 
 /// Production store factory: the profile's own `state.db`
@@ -655,14 +677,14 @@ impl GoalsWatcher<StateMetaHolder> {
             // cycle, so a turn opening its own holder would wait
             // out the 20 s lock patience and fail every turn.
             holder_of: Arc::new(|store: &StateMetaHolder| Some(store.holder().clone())),
-            turn_port: Arc::new(ProductionGoalsTurnPort::new(env_snapshot)),
+            turn_port: Arc::new(ProductionGoalsTurnPort::new(env_snapshot.clone())),
             judge: Arc::new(move |info, state, reply, now| {
                 goal_judge.goal_judge(info, state, reply, now)
             }),
             loop_judge: Arc::new(move |info, goal, reply, now| {
                 loop_judge.loop_judge(info, goal, reply, now)
             }),
-            gate_factory: production_gate_factory(),
+            gate_factory: production_gate_factory_with_env_snapshot(env_snapshot),
             warned: HashSet::new(),
             session_warned: HashSet::new(),
         }
@@ -809,6 +831,11 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
             let Some(prompt) = pending.take() else {
                 return turns;
             };
+            // Incarnation captured BEFORE the turn runs: the
+            // fenced evaluation below settles only if the stored
+            // goal is still this one when the reply returns (a
+            // goal replaced mid-turn refuses at the bump).
+            let generation = state.generation();
             // No fake firing: evaluation below only ever sees a
             // reply a real turn seam actually returned. The turn
             // runs on the cycle's shared holder (this cycle holds
@@ -834,7 +861,7 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
             let judge = |state: &hermes_goals::GoalState, reply: &str| {
                 (self.judge)(info, state, reply, now)
             };
-            let effect = evaluate_after_turn(
+            let effect = evaluate_after_turn_fenced(
                 goals,
                 session_id,
                 &reply,
@@ -845,6 +872,7 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
                 None,
                 &NeverWaitingProbe,
                 &|pid: i64| pid_alive_probe(pid),
+                &generation,
             );
             for line in &effect.lines {
                 eprintln!(
@@ -1495,6 +1523,38 @@ mod tests {
         assert!(
             make_goal_judge(dir.path(), "chat-model", &secrets).is_none(),
             "unknown provider builds no judge (never fake)"
+        );
+    }
+
+    #[test]
+    fn goal_judge_miss_is_not_cached_until_restart() {
+        // Regression: the judge cache pinned a `None` miss (no key
+        // yet) per profile until daemon restart, so writing the
+        // profile `.env` key later never enabled judging. The
+        // transport now rebuilds per call (per watcher cycle):
+        // a miss followed by a written key resolves on the next
+        // call.
+        let dir = tempfile::tempdir().unwrap();
+        let info = ProfileInfo {
+            name: "default".to_owned(),
+            home: dir.path().to_path_buf(),
+            root: dir.path().to_path_buf(),
+            python_root: None,
+        };
+        let judge = ProductionGoalJudge::new_with_env_snapshot(Arc::new(
+            hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
+                &str,
+                &str,
+            )>()),
+        ));
+        assert!(
+            judge.transport_for(&info).is_none(),
+            "no key anywhere: no judge (never fake)"
+        );
+        std::fs::write(dir.path().join(".env"), "OPENAI_API_KEY=late-key\n").unwrap();
+        assert!(
+            judge.transport_for(&info).is_some(),
+            "key written after the miss must resolve on the next cycle"
         );
     }
 }

@@ -355,10 +355,27 @@ pub fn gateway_addr_from_env() -> SocketAddr {
 
 /// Bind `addr`, spawn the server, return the concrete local address
 /// (port 0 resolves to the OS-assigned port) and the serve handle.
+///
+/// Loopback-only library boundary: a non-loopback `addr` is refused
+/// with an `InvalidInput` error naming the address, exactly like
+/// [`parse_port_value`] refuses it at parse time. This build has no
+/// remote authentication that would make a public bind safe (use an
+/// SSH tunnel for remote access); callers with an explicit address
+/// can never bypass the rule by skipping the env parser.
+/// [`serve_from_env`] inherits the refusal through this function.
 pub async fn bind(
     state: ApiState,
     addr: SocketAddr,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>)> {
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to bind non-loopback address {addr}: \
+                 this build binds loopback only (use an SSH tunnel for remote access)"
+            ),
+        ));
+    }
     let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     let app = build_router(state);
@@ -454,6 +471,30 @@ mod tests {
         // aborting the recv with a timeout rather than hanging.
         let timed_out = tokio::time::timeout(Duration::from_millis(50), live.recv()).await;
         assert!(timed_out.is_err(), "no unscripted events expected");
+    }
+
+    #[tokio::test]
+    async fn bind_refuses_non_loopback_and_accepts_loopback() {
+        // Explicit-address library bind enforces the same loopback
+        // rule as the env parser, naming the refused address.
+        for raw in ["0.0.0.0:0", "[::]:0", "192.0.2.1:8642"] {
+            let addr: SocketAddr = raw.parse().expect("test addr parses");
+            let err = bind(ApiState::with_in_memory_starter(), addr)
+                .await
+                .expect_err("non-loopback explicit bind must refuse");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{raw}");
+            let message = err.to_string();
+            assert!(message.contains(&addr.to_string()), "{message}");
+            assert!(message.contains("loopback only"), "{message}");
+        }
+        let (local, handle) = bind(
+            ApiState::with_in_memory_starter(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .expect("loopback bind succeeds");
+        assert!(local.ip().is_loopback());
+        handle.abort();
     }
 
     #[test]

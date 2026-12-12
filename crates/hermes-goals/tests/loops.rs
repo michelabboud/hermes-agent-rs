@@ -114,6 +114,60 @@ fn abandon_rolls_back_tick() {
 }
 
 #[test]
+fn stale_claim_token_settle_and_abandon_refuse() {
+    // A driver that loses its tick (abandoned + re-fired under a
+    // new claim) must not settle the newer tick with its stale
+    // token/response: claimed complete reports claim_lost and
+    // writes nothing; claimed abandon returns false.
+    let (loops, _s) = fresh_loops();
+    loops.set_loop("s1", &interval_def("ping"), 0.0).unwrap();
+    let claim_a = new_claim_token();
+    loops.fire_tick("s1", 0.0, &claim_a).unwrap().unwrap();
+    // Tick A abandoned (injection failure), tick B re-fired.
+    assert!(loops.abandon_tick_claimed("s1", &claim_a).unwrap());
+    let claim_b = new_claim_token();
+    loops.fire_tick("s1", 30.0, &claim_b).unwrap().unwrap();
+
+    // Stale A settle: refused, B untouched and still awaiting.
+    let outcome = loops
+        .complete_tick_claimed("s1", &claim_a, "late A reply\nLOOP_COMPLETE", 31.0, None)
+        .unwrap();
+    assert!(outcome.claim_lost, "stale token must lose the claim");
+    assert!(!outcome.stopped);
+    let state = loops.get_loop("s1").unwrap().unwrap();
+    assert!(state.awaiting_response, "B still in flight");
+    assert_eq!(state.queued_turn, claim_b);
+    assert_eq!(
+        state.status,
+        LoopStatus::Active,
+        "stale LOOP_COMPLETE ignored"
+    );
+
+    // Stale A abandon: refused, B untouched.
+    assert!(!loops.abandon_tick_claimed("s1", &claim_a).unwrap());
+    let state = loops.get_loop("s1").unwrap().unwrap();
+    assert!(state.awaiting_response);
+    assert_eq!(state.ticks_fired, 1);
+
+    // The owning token settles normally.
+    let outcome = loops
+        .complete_tick_claimed("s1", &claim_b, "B live", 40.0, None)
+        .unwrap();
+    assert!(!outcome.claim_lost);
+    assert!(!outcome.stopped);
+    let state = loops.get_loop("s1").unwrap().unwrap();
+    assert!(!state.awaiting_response);
+    assert_eq!(state.next_due_at, 70.0);
+
+    // Empty claim never owns a tick.
+    loops.fire_tick("s1", 70.0, &claim_b).unwrap().unwrap();
+    let outcome = loops
+        .complete_tick_claimed("s1", "", "x", 71.0, None)
+        .unwrap();
+    assert!(outcome.claim_lost, "empty token owns nothing");
+}
+
+#[test]
 fn loop_complete_marker_own_line_only() {
     assert!(response_signals_complete("work done\nLOOP_COMPLETE"));
     assert!(response_signals_complete("work done\nLOOP_COMPLETE."));

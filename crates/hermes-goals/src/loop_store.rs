@@ -608,8 +608,21 @@ impl<S: StateMetaStore> LoopStore<S> {
     }
 
     /// Roll back a fired tick whose injection failed (Python
-    /// `abandon_tick`). Returns whether a rollback was attempted.
+    /// `abandon_tick`). Returns whether a rollback landed.
     pub fn abandon_tick(&self, session_id: &str) -> Result<bool> {
+        self.abandon_tick_inner(session_id, None)
+    }
+
+    /// Tick-token-fenced rollback: lands only when the row still
+    /// carries THIS caller's `claim` as `queued_turn`. A stale
+    /// token (tick already settled, abandoned, paused, or
+    /// re-fired under a new claim) refuses without writing, so a
+    /// slow driver can never roll back a newer tick.
+    pub fn abandon_tick_claimed(&self, session_id: &str, claim: &str) -> Result<bool> {
+        self.abandon_tick_inner(session_id, Some(claim))
+    }
+
+    fn abandon_tick_inner(&self, session_id: &str, claim: Option<&str>) -> Result<bool> {
         let key = loop_key(session_id)?;
         let Some((mut s, raw)) = self.get_loop_raw(session_id)? else {
             return Ok(false);
@@ -617,11 +630,15 @@ impl<S: StateMetaStore> LoopStore<S> {
         if !s.awaiting_response {
             return Ok(false);
         }
+        if let Some(claim) = claim
+            && !Self::owns_tick_state(&s, claim)
+        {
+            return Ok(false);
+        }
         s.awaiting_response = false;
         s.queued_turn = String::new();
         s.ticks_fired = (s.ticks_fired - 1).max(0);
-        self.save_claimed(&key, &raw, &s)?;
-        Ok(true)
+        self.save_claimed(&key, &raw, &s)
     }
 
     // Private helper: the eight parameters are the claim context plus
@@ -667,12 +684,46 @@ impl<S: StateMetaStore> LoopStore<S> {
         now: f64,
         judge: Option<&JudgeFn<'_>>,
     ) -> Result<CompleteOutcome> {
+        self.complete_tick_inner(session_id, None, last_response, now, judge)
+    }
+
+    /// Tick-token-fenced settle: complete only when the row
+    /// still carries THIS caller's `claim` as `queued_turn`
+    /// (checked against the freshly reloaded row, inside the
+    /// same CAS-guarded write). A stale token settles nothing
+    /// and reports `claim_lost` — a slow driver's late reply can
+    /// never complete a newer tick (or a paused/resumed loop's
+    /// fresh tick) with its stale response.
+    pub fn complete_tick_claimed(
+        &self,
+        session_id: &str,
+        claim: &str,
+        last_response: &str,
+        now: f64,
+        judge: Option<&JudgeFn<'_>>,
+    ) -> Result<CompleteOutcome> {
+        self.complete_tick_inner(session_id, Some(claim), last_response, now, judge)
+    }
+
+    fn complete_tick_inner(
+        &self,
+        session_id: &str,
+        claim: Option<&str>,
+        last_response: &str,
+        now: f64,
+        judge: Option<&JudgeFn<'_>>,
+    ) -> Result<CompleteOutcome> {
         let key = loop_key(session_id)?;
         let Some((mut s, raw)) = self.get_loop_raw(session_id)? else {
             return Ok(CompleteOutcome::no_tick(None));
         };
         if !s.awaiting_response {
             return Ok(CompleteOutcome::no_tick(Some(s.status)));
+        }
+        if let Some(claim) = claim
+            && !Self::owns_tick_state(&s, claim)
+        {
+            return Ok(CompleteOutcome::claim_lost(Some(s.status)));
         }
         s.awaiting_response = false;
         s.queued_turn = String::new();

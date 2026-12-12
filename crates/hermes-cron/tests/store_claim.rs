@@ -172,12 +172,24 @@ fn heartbeat_and_finish_are_token_fenced() {
 
     assert!(
         !store
-            .heartbeat_claim(&job.id, "wrong-token", &at(T0 + 100), 300)
+            .heartbeat_claim(
+                &job.id,
+                "wrong-token",
+                &claim.attempt_id,
+                &at(T0 + 100),
+                300
+            )
+            .unwrap()
+    );
+    // Right token, wrong attempt id: still fenced out.
+    assert!(
+        !store
+            .heartbeat_claim(&job.id, &claim.token, "wrong-attempt", &at(T0 + 100), 300)
             .unwrap()
     );
     assert!(
         store
-            .heartbeat_claim(&job.id, &claim.token, &at(T0 + 100), 300)
+            .heartbeat_claim(&job.id, &claim.token, &claim.attempt_id, &at(T0 + 100), 300)
             .unwrap()
     );
     let row = store.get_job(&job.id).unwrap().unwrap();

@@ -72,7 +72,7 @@ const WRITE_RETRY_SLOW_MAX_S: f64 = 1.000;
 /// Sole writer holder for one owned `state.db` file.
 ///
 /// Holds the single writer [`Connection`] behind a [`Mutex`] and an
-/// exclusive `fd-lock` writer lock on a `<db>.writer.lock` sidecar for the
+/// exclusive owned-flock writer lock on a `<db>.writer.lock` sidecar for the
 /// holder's lifetime, so a second process cannot open the same file as a
 /// writer. Read pools and the OFD SQLite-fd guard are Wave 1+ work.
 pub struct StoreHolder {
@@ -81,33 +81,44 @@ pub struct StoreHolder {
     _writer_lock: OwnedWriterLock,
 }
 
-/// Owned writer lock: the `RwLock` lives in a `Box` owned by this
-/// struct and the write guard borrows it, so dropping the holder
-/// unlocks and then closes the lock file's fd. (Leaking the
-/// `RwLock` instead would leak one fd per open — and one per
-/// contended lock attempt — forever.)
+/// Owned writer lock: owns the lock sidecar `File` itself and
+/// the kernel flock on it — no borrowed guard, no transmute.
+/// `Drop` issues `LOCK_UN`, then the fd closes (which would
+/// release the flock anyway). Dropping the holder therefore
+/// unlocks and closes exactly one fd, acquired once for the
+/// whole patience loop in [`acquire_writer_lock`].
 struct OwnedWriterLock {
-    // Declaration order is drop order: the guard unlocks first,
-    // then the boxed lock (and its file) drops and closes.
-    _guard: fd_lock::RwLockWriteGuard<'static, File>,
-    _lock: Box<fd_lock::RwLock<File>>,
+    file: File,
 }
 
-impl OwnedWriterLock {
-    fn from_parts(
-        lock: Box<fd_lock::RwLock<File>>,
-        guard: fd_lock::RwLockWriteGuard<'static, File>,
-    ) -> Self {
-        // SAFETY (at the `transmute` call site in
-        // `acquire_writer_lock`): the guard borrows the `RwLock`
-        // inside the box. The box allocation never moves for the
-        // life of this struct (moving the struct moves only the
-        // box pointer), and the guard field is declared before
-        // `lock`, so the guard is dropped before the lock it
-        // borrows.
-        Self {
-            _guard: guard,
-            _lock: lock,
+#[cfg(unix)]
+fn flock_exclusive_nb(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: `flock` on a valid owned fd; the lock state lives
+    // in the kernel keyed by this open file description.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn flock_exclusive_nb(_file: &File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exclusive writer locks require Unix flock; refusing to open the store unlocked",
+    ))
+}
+
+impl Drop for OwnedWriterLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            // SAFETY: valid owned fd (see `flock_exclusive_nb`).
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
         }
     }
 }
@@ -248,7 +259,7 @@ impl StoreHolder {
     /// budget in seconds. The public open uses [`WRITE_PATIENCE_S`]; tests
     /// pass a short budget so contention fails fast instead of waiting.
     fn open_own_db_patience(path: &Path, lock_patience_s: f64) -> StoreResult<Self> {
-        guard_owned_db_path(path)?;
+        let resolved = guard_owned_db_path_resolved(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -265,6 +276,12 @@ impl StoreHolder {
         let writer_lock = acquire_writer_lock(lock_file, &lock_path, path, lock_patience_s)?;
 
         let mut conn = Connection::open(path)?;
+        // Post-open identity check (TOCTOU): the lexical `path` is
+        // reopened here, so a symlink swapped in after the guard ran
+        // could steer SQLite at a different file than the one the
+        // guard validated. Refuse before any pragma or schema write
+        // touches the wrong file.
+        verify_opened_db_identity(&conn, &resolved)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;\
              PRAGMA foreign_keys=ON;\
@@ -929,7 +946,7 @@ fn next_title_in_lineage(conn: &Connection, parent_title: &str) -> StoreResult<S
 
 /// Take the exclusive writer lock without ever blocking silently or
 /// forever: announce the holder once (its PID is recorded in the lock
-/// file), retry `try_write` until the patience budget expires, then fail
+/// file), retry the non-blocking flock until the patience budget expires, then fail
 /// with [`StoreError::WriterLockHeld`] naming the database and holder.
 fn acquire_writer_lock(
     lock_file: File,
@@ -937,28 +954,17 @@ fn acquire_writer_lock(
     db_path: &Path,
     patience_s: f64,
 ) -> StoreResult<OwnedWriterLock> {
-    // One owned `RwLock` for the whole patience loop: retries reuse
-    // it, so a contended open leaks no fd per attempt, and the
-    // winner's lock (with its file) is owned by the holder and
-    // closed on drop.
-    let mut lock = Box::new(fd_lock::RwLock::new(lock_file));
+    // One owned lock file for the whole patience loop: retries
+    // reuse the same fd, so a contended open leaks no fd per
+    // attempt, and the winner's lock is owned by the holder and
+    // unlocked + closed on drop.
     let started = Instant::now();
     let mut announced = false;
     loop {
-        let acquired = match lock.try_write() {
-            Ok(guard) => {
-                record_holder_pid(&guard);
-                // SAFETY: the guard borrows the `RwLock` inside
-                // the box below. The box allocation never moves
-                // for the life of `OwnedWriterLock` (moving the
-                // struct moves only the box pointer), and the
-                // guard field is declared before `lock`, so the
-                // guard is dropped before the lock it borrows.
-                // Extending the lifetime here also ends the borrow
-                // of `lock`, letting the box move into the struct.
-                let guard: fd_lock::RwLockWriteGuard<'static, File> =
-                    unsafe { std::mem::transmute(guard) };
-                Some(guard)
+        match flock_exclusive_nb(&lock_file) {
+            Ok(()) => {
+                record_holder_pid(&lock_file);
+                return Ok(OwnedWriterLock { file: lock_file });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if !announced {
@@ -987,20 +993,17 @@ fn acquire_writer_lock(
                     });
                 }
                 std::thread::sleep(Duration::from_millis(250));
-                None
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
-        };
-        if let Some(guard) = acquired {
-            return Ok(OwnedWriterLock::from_parts(lock, guard));
         }
     }
 }
 
 /// Stamp this process's PID into the lock file so a contender can name
 /// the holder. Best-effort: the lock itself is already held.
-fn record_holder_pid(guard: &fd_lock::RwLockWriteGuard<'_, File>) {
-    let mut file: &File = guard;
+fn record_holder_pid(file: &File) {
+    let mut file: &File = file;
     if file.seek(SeekFrom::Start(0)).is_ok() {
         let _ = file.set_len(0);
         let _ = write!(file, "{}", std::process::id());
@@ -1172,7 +1175,25 @@ pub(crate) fn writer_lock_path(path: &Path) -> PathBuf {
 /// Runs before any lock file or database is touched, and creates
 /// nothing. Shared by the writer holder and the read-only door so
 /// every store caller inherits the same boundary.
+///
+/// Honest residuals (accepted, documented rather than hidden): the
+/// expected directory is derived from the supplied path, so a
+/// direct caller passing a whole aliased home outside `.hermes`
+/// still passes this guard — daemon-side enumeration (trusted
+/// canonical roots) is the mitigation at that layer, not this
+/// guard. Reopening the lexical path after validation leaves a
+/// TOCTOU window between guard and SQLite open; both doors close
+/// most of it with [`verify_opened_db_identity`] after opening.
 pub fn guard_owned_db_path(path: &Path) -> StoreResult<()> {
+    guard_owned_db_path_resolved(path)?;
+    Ok(())
+}
+
+/// [`guard_owned_db_path`] returning the validated resolved path
+/// (canonical existing file, or canonical parent joined with the
+/// file name for an absent file) so both doors can compare the
+/// actually-opened file against it after the SQLite open.
+pub(crate) fn guard_owned_db_path_resolved(path: &Path) -> StoreResult<PathBuf> {
     if is_python_live_db_path(path) {
         return Err(python_live_refusal(path, path));
     }
@@ -1218,6 +1239,115 @@ pub fn guard_owned_db_path(path: &Path) -> StoreResult<()> {
                 canonical_parent.display()
             )),
         ));
+    }
+    // Hardlink policy: an existing database file with a link count
+    // other than 1 is reachable under another pathname that no
+    // canonical-path check in this process can see (the alias sits
+    // in a different directory, possibly the Python live home).
+    // Canonicalization sees only the supplied name, so refuse any
+    // multiply-linked existing file outright. A fresh copy (the
+    // import/publish path) has its own inode with link count 1.
+    #[cfg(unix)]
+    if entry_exists {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(&resolved).map_err(StoreError::from)?;
+        if meta.is_file() && meta.nlink() != 1 {
+            return Err(StoreError::Contracts(
+                hermes_contracts::ContractsError::InvalidInput(format!(
+                    "refusing to open database at {}: it resolves to {} with {} hard links; \
+                     a hardlink alias under another pathname cannot be trusted, so this \
+                     file must not be opened as an owned database (replace it with an \
+                     independent copy that has a single link)",
+                    path.display(),
+                    resolved.display(),
+                    meta.nlink()
+                )),
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Post-open identity verification for both doors: after rusqlite
+/// opens the lexical path, prove SQLite actually opened the file
+/// the guard validated (`resolved`). The `database_list` pragma
+/// names the file SQLite opened; on Linux we additionally require
+/// an open fd in this process whose (device, inode) is the
+/// validated file's, which catches a symlink swapped in between
+/// the guard and the open even when the swapped target is itself
+/// a multiply-linked alias the nlink check could not see at guard
+/// time. On non-Linux platforms the pragma check is best-effort
+/// only (no `/proc/self/fd` to scan). Residual: another fd in this
+/// same process legitimately holding the validated file can satisfy
+/// the scan while our connection points elsewhere; the pragma
+/// equality check is what binds our connection specifically.
+pub(crate) fn verify_opened_db_identity(conn: &Connection, resolved: &Path) -> StoreResult<()> {
+    // Force the main file open so the fd scan below sees SQLite's fd.
+    let _: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+    let opened: Option<String> = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(opened) = opened.filter(|f| !f.is_empty()) else {
+        return Err(StoreError::Contracts(
+            hermes_contracts::ContractsError::InvalidInput(format!(
+                "refusing to use opened database for {}: SQLite reports no main database \
+                 file (in-memory or temporary), which does not match the validated path {}",
+                resolved.display(),
+                resolved.display()
+            )),
+        ));
+    };
+    let opened_canonical = PathBuf::from(&opened).canonicalize().map_err(|source| {
+        StoreError::Contracts(hermes_contracts::ContractsError::InvalidInput(format!(
+            "refusing to use opened database at {opened}: it cannot be resolved \
+                 ({source}) to compare against the validated path {}",
+            resolved.display()
+        )))
+    })?;
+    let expected = resolved
+        .canonicalize()
+        .unwrap_or_else(|_| resolved.to_path_buf());
+    if opened_canonical != expected {
+        return Err(StoreError::Contracts(
+            hermes_contracts::ContractsError::InvalidInput(format!(
+                "refusing to use opened database: SQLite opened {} but the guard validated \
+                 {}; the path changed after validation, so nothing was read or written \
+                 through this connection",
+                opened_canonical.display(),
+                expected.display()
+            )),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let expected_meta = std::fs::metadata(&expected).map_err(StoreError::from)?;
+        let (dev, ino) = (expected_meta.dev(), expected_meta.ino());
+        let mut found = false;
+        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+            for entry in entries.flatten() {
+                if let Ok(meta) = std::fs::metadata(entry.path())
+                    && meta.dev() == dev
+                    && meta.ino() == ino
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return Err(StoreError::Contracts(
+                hermes_contracts::ContractsError::InvalidInput(format!(
+                    "refusing to use opened database for {}: no open file descriptor in \
+                     this process references the validated file, so SQLite did not open it",
+                    expected.display()
+                )),
+            ));
+        }
     }
     Ok(())
 }

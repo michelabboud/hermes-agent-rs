@@ -31,14 +31,24 @@
 //! the claim every [`CRON_HEARTBEAT_INTERVAL_SECS`] seconds from a
 //! reopened scope (ownership loss cancels the turn), then settles:
 //! local output goes to a temp file in the verified output dir,
-//! the claim finishes `delivered` FIRST, and only then is the temp
-//! renamed to `<home>/cron/output/<job>/<ts>-<attempt>.md` with the
-//! path as receipt; `[SILENT]` finishes
+//! claim ownership is re-read fresh, the temp is renamed to
+//! `<home>/cron/output/<job>/<ts>-<attempt>.md`, and only then does
+//! the claim finish `delivered` with the final path as receipt —
+//! publish-before-settle, so a delivered attempt always has its
+//! file and a rename failure settles `failed` with the publish
+//! error (never a delivered receipt naming a missing file); a
+//! crash between rename and settle leaves the attempt `claimed`
+//! for expiry recovery, whose orphan sweep removes the
+//! unpublished final file. `[SILENT]` finishes
 //! delivered with no file; a first-line `[CRON_FAILURE]` finishes
 //! failed with its evidence; turn errors finish failed with the
 //! error text; non-local platforms finish failed naming the
-//! platform (never fake-delivered, and the turn never runs).
+//! platform (never fake-delivered, and the turn never runs). An
+//! engaged emergency-stop sentinel skips the whole tick (and
+//! refuses manual runs) BEFORE any claim: no attempt is booked
+//! and no schedule advances.
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,7 +58,7 @@ use hermes_contracts::{DeliveryPort, OutboundMessage};
 use jiff::ZonedDateTime as Zoned;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{ClaimedJob, CronStore, Job, validate_job_id};
+use crate::store::{ClaimedJob, CronStore, Job, schedule_payload_fingerprint, validate_job_id};
 use crate::{CronError, CronResult};
 
 /// Default fire-claim lease (Python `FIRE_CLAIM_TTL_SECONDS`).
@@ -313,6 +323,9 @@ pub enum TurnTickOutcome {
     SkippedMissed,
     /// Assemble/scan refused before any claim; no attempt exists.
     AssembleFailed,
+    /// Emergency stop engaged: the tick skipped this job before any
+    /// claim — no attempt exists and the schedule did not advance.
+    SkippedEstop,
 }
 
 /// One job an agent-running tick processed.
@@ -343,6 +356,9 @@ pub enum ManualRunRefusal {
     /// Profile preflight failed (e.g. missing API key) before any
     /// claim: nothing ran, no attempt booked.
     Preflight(String),
+    /// Emergency stop engaged before any claim: nothing ran, no
+    /// attempt booked, schedule untouched.
+    Estop(String),
     /// Store failure mid-run (corrupt db, lost claim on settle).
     Store(String),
 }
@@ -395,6 +411,73 @@ fn job_changed(scanned: &Job, claimed: &Job) -> bool {
         || scanned.skills != claimed.skills
 }
 
+/// Emergency-stop sentinel file name (upstream `agent/estop.py`).
+pub const ESTOP_SENTINEL_NAME: &str = "ESTOP";
+
+/// Candidate sentinel paths for one profile home: the home itself
+/// plus the fleet root when the profile sits under
+/// `<root>/profiles/<name>`. Mirrors
+/// `hermes_agent::policy::estop_sentinel_paths` (this crate must
+/// not depend on the agent crate).
+fn estop_sentinel_paths(profile_home: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![profile_home.join(ESTOP_SENTINEL_NAME)];
+    if let Some(profiles_dir) = profile_home.parent()
+        && profiles_dir.file_name().is_some_and(|n| n == "profiles")
+        && let Some(root) = profiles_dir.parent()
+    {
+        let root_path = root.join(ESTOP_SENTINEL_NAME);
+        if !paths.contains(&root_path) {
+            paths.push(root_path);
+        }
+    }
+    paths
+}
+
+/// The paused notice when the emergency stop is engaged for this
+/// profile, else `None`. A stat error on an existing candidate
+/// fails safe to engaged (upstream parity). The notice mirrors
+/// `hermes_agent::policy::estop_paused_notice`.
+pub fn estop_notice(profile_home: &Path) -> Option<String> {
+    let engaged_path = estop_sentinel_paths(profile_home)
+        .into_iter()
+        .find(|path| match std::fs::metadata(path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => path.exists(),
+        })?;
+    let reason = std::fs::read_to_string(&engaged_path)
+        .ok()
+        .and_then(|text| {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|r| !r.is_empty())
+                        .map(str::to_owned)
+                })
+        });
+    Some(match reason {
+        Some(reason) => format!(
+            "Hermes is paused ({reason}). New work is on hold; run /pause off to pick things back up."
+        ),
+        None => "Hermes is paused. New work is on hold; run /pause off to pick things back up."
+            .to_owned(),
+    })
+}
+
+/// Consecutive heartbeat store failures tolerated before the turn
+/// is cancelled: transient store-open errors retry with backoff up
+/// to this bound; a persistent failure cancels instead of retrying
+/// forever against a claim whose lease is expiring anyway.
+const HEARTBEAT_MAX_STORE_FAILURES: u32 = 5;
+
+/// Cap on the exponential heartbeat retry backoff after store
+/// failures (the delay doubles per consecutive failure from the
+/// heartbeat interval up to this ceiling).
+const HEARTBEAT_MAX_BACKOFF: Duration = Duration::from_secs(300);
+
 /// Agent-running cron runner over short-lived store scopes.
 ///
 /// Every store touch opens, uses, and drops its own [`CronStore`]
@@ -408,6 +491,63 @@ pub struct AgentCronRunner {
     claim_ttl_seconds: i64,
     catch_up_missed: bool,
     heartbeat_interval: Duration,
+}
+
+/// Owns one heartbeat task and its cancellation token. [`Self::stop`]
+/// cancels and awaits the task on the normal path; dropping the
+/// guard without stopping (panic unwind, early return) still
+/// cancels the token and aborts the handle, so a heartbeat can
+/// never outlive the turn it guards or detach silently.
+struct HeartbeatGuard {
+    cancel: CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HeartbeatGuard {
+    fn spawn(
+        home: PathBuf,
+        job_id: String,
+        token: String,
+        attempt_id: String,
+        ttl: i64,
+        interval: Duration,
+    ) -> Self {
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(AgentCronRunner::heartbeat_loop(
+            home,
+            job_id,
+            token,
+            attempt_id,
+            ttl,
+            interval,
+            cancel.clone(),
+        ));
+        Self {
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    fn cancelled(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.cancel.cancelled()
+    }
+
+    async fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl AgentCronRunner {
@@ -458,19 +598,39 @@ impl AgentCronRunner {
 
     /// Verified canonical output dir for one job: the job id must
     /// be a single safe path component (store-boundary charset),
-    /// and the job dir — created when absent — must canonicalize
-    /// to a direct child of the canonical output root, so a
-    /// symlinked job dir escaping the root is refused instead of
-    /// followed.
+    /// the canonical output root must stay inside the canonical
+    /// profile home (so a symlinked `cron/` or `output/` escaping
+    /// the profile is refused instead of followed and published
+    /// outside), and the job dir — created when absent — must
+    /// canonicalize to a direct child of the canonical output
+    /// root, so a symlinked job dir escaping the root is refused
+    /// instead of followed. A refusal here settles the attempt
+    /// `failed` with this reason (publish-before-settle): nothing
+    /// is published outside the profile home.
     fn verified_output_dir(home: &Path, job_id: &str) -> Result<PathBuf, String> {
         validate_job_id(job_id)
             .map_err(|e| format!("refusing output for invalid job id {job_id:?}: {e}"))?;
+        let canonical_home = home.canonicalize().map_err(|e| {
+            format!(
+                "cannot resolve profile home {} for output: {e}",
+                home.display()
+            )
+        })?;
         let output_root = home.join("cron").join("output");
         std::fs::create_dir_all(&output_root)
             .map_err(|e| format!("cannot create output dir {}: {e}", output_root.display()))?;
         let canonical_root = output_root
             .canonicalize()
             .map_err(|e| format!("cannot resolve output dir {}: {e}", output_root.display()))?;
+        if !canonical_root.starts_with(&canonical_home) {
+            return Err(format!(
+                "refusing output dir {}: it resolves to {}, outside the profile home {}; \
+                 a symlinked cron/output dir must not publish output outside the profile",
+                output_root.display(),
+                canonical_root.display(),
+                canonical_home.display()
+            ));
+        }
         let job_dir = output_root.join(job_id);
         if job_dir.symlink_metadata().is_ok() {
             let canonical = job_dir
@@ -510,11 +670,12 @@ impl AgentCronRunner {
 
     /// Write turn output to an attempt-specific temp file inside
     /// the verified output dir. Returns `(temp, final_canonical,
-    /// final_lexical)`: the caller finishes the claim FIRST (with
-    /// the lexical final path as receipt) and renames temp into
-    /// place only on success — a lost claim therefore publishes
-    /// nothing. The final name carries the attempt id, so rival
-    /// attempts can never overwrite each other.
+    /// final_lexical)`: the caller re-reads claim ownership, renames
+    /// temp into place FIRST, and only then finishes the claim
+    /// `delivered` with the lexical final path as receipt — a lost
+    /// claim therefore publishes nothing, and a delivered receipt
+    /// always names a file that exists. The final name carries the
+    /// attempt id, so rival attempts can never overwrite each other.
     #[allow(clippy::too_many_arguments)]
     fn prepare_output_temp(
         home: &Path,
@@ -552,37 +713,54 @@ impl AgentCronRunner {
     }
 
     /// Claim heartbeat loop: reopen the store per beat so no writer
-    /// lock is ever held across the turn. A store-open failure is
-    /// transient (retried next beat); ownership loss (`Ok(false)`)
-    /// or a heartbeat store error cancels `cancel`, which drops
-    /// the turn future in [`Self::run_turn_guarded`].
+    /// lock is ever held across the turn. Ownership loss
+    /// (`Ok(false)`) cancels `cancel` immediately, which drops the
+    /// turn future in [`Self::run_turn_guarded`]. Store-open and
+    /// heartbeat errors are transient up to
+    /// [`HEARTBEAT_MAX_STORE_FAILURES`] consecutive failures,
+    /// retried with exponential backoff capped at
+    /// [`HEARTBEAT_MAX_BACKOFF`]; a persistent failure cancels the
+    /// turn instead of retrying forever.
     async fn heartbeat_loop(
         home: PathBuf,
         job_id: String,
         token: String,
+        attempt_id: String,
         ttl: i64,
         interval: Duration,
         cancel: CancellationToken,
     ) {
         let db = home.join("cron.db");
+        let mut failures: u32 = 0;
+        let mut delay = interval;
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(delay).await;
             if cancel.is_cancelled() {
                 return;
             }
-            let store = match CronStore::open(&db) {
-                Ok(store) => store,
-                Err(_) => continue, // transient store-open failure
+            let beat = match CronStore::open(&db) {
+                Ok(store) => {
+                    store.heartbeat_claim(&job_id, &token, &attempt_id, &Zoned::now(), ttl)
+                }
+                Err(error) => Err(error),
             };
-            match store.heartbeat_claim(&job_id, &token, &Zoned::now(), ttl) {
-                Ok(true) => {}
+            match beat {
+                Ok(true) => {
+                    failures = 0;
+                    delay = interval;
+                }
                 Ok(false) => {
                     cancel.cancel();
                     return;
                 }
                 Err(_) => {
-                    cancel.cancel();
-                    return;
+                    failures += 1;
+                    if failures >= HEARTBEAT_MAX_STORE_FAILURES {
+                        cancel.cancel();
+                        return;
+                    }
+                    let factor = 1u32.checked_shl(failures).unwrap_or(u32::MAX);
+                    delay = interval.saturating_mul(factor).min(HEARTBEAT_MAX_BACKOFF);
                 }
             }
         }
@@ -592,32 +770,33 @@ impl AgentCronRunner {
     /// heartbeat reports the claim gone, the token fires and the
     /// turn future is dropped (cancelled) instead of running to
     /// completion against a claim we no longer own. The heartbeat
-    /// task is aborted and awaited — never detached on drop.
+    /// lives in a [`HeartbeatGuard`] so every exit path — normal,
+    /// cancellation, or a panic unwinding through the select —
+    /// stops it instead of detaching it.
     async fn run_turn_guarded(
         &self,
         home: &Path,
         job_id: &str,
         token: &str,
+        attempt_id: &str,
         session_id: &str,
         prompt: &str,
     ) -> Result<String, String> {
-        let cancel = CancellationToken::new();
-        let heartbeat = tokio::spawn(Self::heartbeat_loop(
+        let guard = HeartbeatGuard::spawn(
             home.to_path_buf(),
             job_id.to_owned(),
             token.to_owned(),
+            attempt_id.to_owned(),
             self.claim_ttl_seconds,
             self.heartbeat_interval,
-            cancel.clone(),
-        ));
+        );
         let turn = tokio::select! {
             result = self.port.run_turn(home, session_id, prompt) => result,
-            _ = cancel.cancelled() => {
+            _ = guard.cancelled() => {
                 Err("claim lost during turn; turn cancelled".to_owned())
             }
         };
-        heartbeat.abort();
-        let _ = heartbeat.await;
+        guard.stop().await;
         turn
     }
 
@@ -686,11 +865,18 @@ impl AgentCronRunner {
                         text: Some(text),
                     });
                 }
-                // Publish-after-claim: stage the temp file, finish
-                // the claim FIRST (the receipt names only the
-                // winning attempt's final path), and rename into
-                // place only when the finish succeeded. A lost
-                // claim deletes the temp and publishes nothing.
+                // Publish-before-settle: stage the temp file,
+                // re-read claim ownership fresh (token still ours
+                // AND lease not expired), rename temp into its
+                // final place, and only then finish the claim
+                // `delivered` with the final path as receipt. A
+                // delivered receipt therefore always names an
+                // existing file; every failure path settles (or
+                // best-effort settles) `failed` with the honest
+                // reason and publishes nothing. A crash between the
+                // rename and the finish leaves the attempt
+                // `claimed` for expiry recovery, and the orphan
+                // sweep removes the unpublished final file.
                 match Self::prepare_output_temp(
                     home,
                     &claim.job.id,
@@ -700,31 +886,94 @@ impl AgentCronRunner {
                 ) {
                     Ok((temp, final_canonical, final_lexical)) => {
                         let receipt = final_lexical.display().to_string();
+                        let now_s = now.timestamp().as_second();
+                        // Re-read through this settle scope's own
+                        // store: opening a second store here would
+                        // block on the writer lock this scope holds.
+                        let owned = match store.get_job(&claim.job.id) {
+                            Ok(Some(row)) => {
+                                row.claim_token.as_deref() == Some(claim.token.as_str())
+                                    && row.claim_expires_ts.is_some_and(|expires| expires > now_s)
+                            }
+                            Ok(None) => false,
+                            Err(_) => false,
+                        };
+                        if !owned {
+                            let _ = std::fs::remove_file(&temp);
+                            let error =
+                                "claim lost before publish; output not delivered".to_owned();
+                            // Best-effort honest settle: when the
+                            // token is gone this errors ClaimLost,
+                            // which the error detail records; the
+                            // new owner's row is never touched
+                            // because every finish is token-fenced.
+                            let detail = match finish(false, None, Some(&error)) {
+                                Ok(()) => error,
+                                Err(settle_error) => {
+                                    format!("{error} (settle failed: {settle_error})")
+                                }
+                            };
+                            return Ok(SettledTurn {
+                                outcome: TurnTickOutcome::DeliveryFailed,
+                                delivery_file: None,
+                                error: Some(detail),
+                                text: Some(text),
+                            });
+                        }
+                        if let Err(rename_error) = std::fs::rename(&temp, &final_canonical) {
+                            let _ = std::fs::remove_file(&temp);
+                            let error = format!(
+                                "publishing the output file to {} failed: {rename_error}",
+                                final_lexical.display()
+                            );
+                            let detail = match finish(false, None, Some(&error)) {
+                                Ok(()) => error,
+                                Err(settle_error) => {
+                                    format!("{error} (settle failed: {settle_error})")
+                                }
+                            };
+                            return Ok(SettledTurn {
+                                outcome: TurnTickOutcome::DeliveryFailed,
+                                delivery_file: None,
+                                error: Some(detail),
+                                text: Some(text),
+                            });
+                        }
                         match finish(true, Some(&receipt), None) {
-                            Ok(()) => {
-                                if let Err(rename_error) = std::fs::rename(&temp, &final_canonical)
-                                {
-                                    let _ = std::fs::remove_file(&temp);
-                                    return Ok(SettledTurn {
-                                        outcome: TurnTickOutcome::Delivered,
-                                        delivery_file: Some(final_lexical.clone()),
-                                        error: Some(format!(
-                                            "attempt settled delivered with receipt {} but publishing the output file failed: {rename_error}",
-                                            final_lexical.display()
-                                        )),
-                                        text: Some(text),
-                                    });
+                            Ok(()) => Ok(SettledTurn {
+                                outcome: TurnTickOutcome::Delivered,
+                                delivery_file: Some(final_lexical),
+                                error: None,
+                                text: Some(text),
+                            }),
+                            Err(error) => {
+                                // Lost the race after publishing:
+                                // withdraw the file so no delivered
+                                // receipt can outlive it, and report
+                                // not-delivered honestly.
+                                let _ = std::fs::remove_file(&final_canonical);
+                                let detail = format!(
+                                    "output published to {receipt} but the claim settle failed ({error}); output withdrawn, not delivered"
+                                );
+                                match finish(false, None, Some(&detail)) {
+                                    Ok(()) => {}
+                                    Err(settle_error) => {
+                                        return Ok(SettledTurn {
+                                            outcome: TurnTickOutcome::DeliveryFailed,
+                                            delivery_file: None,
+                                            error: Some(format!(
+                                                "{detail} (failed settle also failed: {settle_error})"
+                                            )),
+                                            text: Some(text),
+                                        });
+                                    }
                                 }
                                 Ok(SettledTurn {
-                                    outcome: TurnTickOutcome::Delivered,
-                                    delivery_file: Some(final_lexical),
-                                    error: None,
+                                    outcome: TurnTickOutcome::DeliveryFailed,
+                                    delivery_file: None,
+                                    error: Some(detail),
                                     text: Some(text),
                                 })
-                            }
-                            Err(error) => {
-                                let _ = std::fs::remove_file(&temp);
-                                Err(error)
                             }
                         }
                     }
@@ -759,10 +1008,6 @@ impl AgentCronRunner {
     /// attempts. Non-local jobs settle `failed` naming the
     /// platform and never run a turn.
     pub async fn tick_profile(&self, home: &Path, now: &Zoned) -> CronResult<Vec<TurnDueJob>> {
-        self.port
-            .preflight(home)
-            .await
-            .map_err(|e| CronError::InvalidState("cron turn preflight".into(), e))?;
         let started = Instant::now();
         let due: Vec<Job> = {
             let store = Self::open_store(home)?;
@@ -774,6 +1019,28 @@ impl AgentCronRunner {
             }
             jobs
         };
+        // Emergency-stop fence BEFORE any claim (operator pause):
+        // skip the whole tick honestly — no attempt booked, no
+        // schedule advanced, the slot fires on a later tick once
+        // the stop disengages.
+        if let Some(notice) = estop_notice(home) {
+            return Ok(due
+                .into_iter()
+                .map(|job| TurnDueJob {
+                    scheduled_ts: job.next_due_ts.unwrap_or_default(),
+                    job,
+                    attempt_id: None,
+                    missed_count: 0,
+                    outcome: TurnTickOutcome::SkippedEstop,
+                    delivery_file: None,
+                    error: Some(notice.clone()),
+                })
+                .collect());
+        }
+        self.port
+            .preflight(home)
+            .await
+            .map_err(|e| CronError::InvalidState("cron turn preflight".into(), e))?;
         let mut fired = Vec::new();
         'jobs: for scanned in due {
             let mut job = scanned;
@@ -822,16 +1089,38 @@ impl AgentCronRunner {
                 if job_changed(&job, &claim.job) {
                     if round == 0 {
                         let released_attempt = claim.attempt_id.clone();
-                        {
+                        let restored = {
                             let store = Self::open_store(home)?;
-                            store.release_claim(
+                            store.release_claim_if_unchanged(
                                 &claim.job.id,
                                 &claim.token,
                                 &claim.attempt_id,
                                 "job changed during run setup; released for re-assemble",
                                 Some(claim.scheduled_ts),
+                                claim.advanced_next_due_ts,
+                                schedule_payload_fingerprint(&claim.job),
                                 &fresh_now(now, started),
-                            )?;
+                            )?
+                        };
+                        if !restored {
+                            // An operator edit landed while the claim
+                            // was held (the token survives edits): the
+                            // edit stands, including its recomputed
+                            // slot. Book the released attempt honestly
+                            // and do not re-claim this tick.
+                            fired.push(TurnDueJob {
+                                job: claim.job.clone(),
+                                attempt_id: Some(released_attempt),
+                                scheduled_ts: claim.scheduled_ts,
+                                missed_count: claim.missed_count,
+                                outcome: TurnTickOutcome::DeliveryFailed,
+                                delivery_file: None,
+                                error: Some(
+                                    "job changed during run setup; operator edit stands, slot not restored"
+                                        .to_owned(),
+                                ),
+                            });
+                            continue 'jobs;
                         }
                         match jobs_fresh(home, &claim.job.id) {
                             Ok(fresh) => job = fresh,
@@ -917,7 +1206,14 @@ impl AgentCronRunner {
                 }
                 let session_id = format!("cron-{}-{}", claim.job.id, claim.attempt_id);
                 let turn = self
-                    .run_turn_guarded(home, &claim.job.id, &claim.token, &session_id, &assembled)
+                    .run_turn_guarded(
+                        home,
+                        &claim.job.id,
+                        &claim.token,
+                        &claim.attempt_id,
+                        &session_id,
+                        &assembled,
+                    )
                     .await;
                 let settled =
                     self.settle_turn(home, &claim, false, turn, &fresh_now(now, started))?;
@@ -956,6 +1252,11 @@ impl AgentCronRunner {
         extra_prompt: Option<&str>,
         now: &Zoned,
     ) -> Result<ManualRunOutcome, ManualRunRefusal> {
+        // Emergency-stop fence BEFORE any claim (operator pause):
+        // refuse honestly, book nothing, advance nothing.
+        if let Some(notice) = estop_notice(home) {
+            return Err(ManualRunRefusal::Estop(notice));
+        }
         if job.platform != "local" {
             return Err(ManualRunRefusal::NotWired(format!(
                 "delivery to {} is not wired in this build; job not run, nothing changed",
@@ -1012,12 +1313,14 @@ impl AgentCronRunner {
                         let store = Self::open_store(home)
                             .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
                         store
-                            .release_claim(
+                            .release_claim_if_unchanged(
                                 &claim.job.id,
                                 &claim.token,
                                 &claim.attempt_id,
                                 "job changed during run setup; released for re-assemble",
                                 None,
+                                claim.advanced_next_due_ts,
+                                schedule_payload_fingerprint(&claim.job),
                                 &fresh_now(now, started),
                             )
                             .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
@@ -1058,7 +1361,14 @@ impl AgentCronRunner {
             }
             let session_id = format!("cron-{}-{}", claim.job.id, claim.attempt_id);
             let turn = self
-                .run_turn_guarded(home, &claim.job.id, &claim.token, &session_id, &assembled)
+                .run_turn_guarded(
+                    home,
+                    &claim.job.id,
+                    &claim.token,
+                    &claim.attempt_id,
+                    &session_id,
+                    &assembled,
+                )
                 .await;
             let settled = self
                 .settle_turn(home, &claim, true, turn, &fresh_now(now, started))
@@ -1096,6 +1406,75 @@ impl AgentCronRunner {
         now: &Zoned,
     ) -> CronResult<Vec<(String, String)>> {
         Self::open_store(home)?.recover_expired_claims(now)
+    }
+
+    /// Sweep orphaned output files for one profile: final
+    /// `<ts>-<attempt>.md` files with no `delivered` attempt receipt
+    /// naming them (the crash window between publish-rename and
+    /// settle, or a deleted job's leftovers), plus staged
+    /// `.{ts}.{attempt}.tmp` files whose attempt is neither
+    /// `claimed` nor `delivered`. Only regular files are removed —
+    /// directories (including a directory squatting on a final
+    /// name) and symlinks are left for an operator. Returns the
+    /// number of files deleted; the caller logs it.
+    pub fn sweep_orphan_outputs(&self, home: &Path) -> CronResult<usize> {
+        let store = Self::open_store(home)?;
+        let output_root = home.join("cron").join("output");
+        let Ok(job_entries) = std::fs::read_dir(&output_root) else {
+            return Ok(0);
+        };
+        let mut deleted = 0usize;
+        for job_entry in job_entries.flatten() {
+            let job_dir = job_entry.path();
+            if !job_dir.is_dir() {
+                continue;
+            }
+            let job_id = job_entry.file_name().to_string_lossy().into_owned();
+            let attempts = store.list_attempts(&job_id).unwrap_or_default();
+            let delivered_files: HashSet<String> = attempts
+                .iter()
+                .filter(|a| a.status == "delivered")
+                .filter_map(|a| a.receipt_id.as_ref())
+                .filter_map(|receipt| {
+                    Path::new(receipt)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .collect();
+            let live_attempts: HashSet<&str> = attempts
+                .iter()
+                .filter(|a| a.status == "claimed" || a.status == "delivered")
+                .map(|a| a.id.as_str())
+                .collect();
+            let Ok(files) = std::fs::read_dir(&job_dir) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let Ok(metadata) = file.path().symlink_metadata() else {
+                    continue;
+                };
+                if !metadata.file_type().is_file() {
+                    continue;
+                }
+                let name = file.file_name().to_string_lossy().into_owned();
+                let orphan = if let Some(rest) =
+                    name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp"))
+                {
+                    match rest.rsplit_once('.') {
+                        Some((_, attempt)) => !live_attempts.contains(attempt),
+                        None => false,
+                    }
+                } else if name.ends_with(".md") {
+                    !delivered_files.contains(&name)
+                } else {
+                    false
+                };
+                if orphan && std::fs::remove_file(file.path()).is_ok() {
+                    deleted += 1;
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     /// Drain-settle this runner's own still-claimed attempts for

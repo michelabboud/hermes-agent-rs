@@ -210,13 +210,20 @@ async fn session_stub_or_real(
 ) -> Response {
     if matches!(method, Method::GET | Method::DELETE) {
         let query = crate::dashboard_api::parse_query(uri.query().unwrap_or(""));
-        if crate::dashboard_api::session_exists_for_stub(&state, id, query.profile.as_deref()) {
-            let path = AxPath(id.to_owned());
-            return if method == Method::GET {
-                crate::dashboard_api::get_session(State(state), uri, path).await
-            } else {
-                crate::dashboard_api::delete_session(State(state), uri, path).await
-            };
+        match crate::dashboard_api::session_stub_probe(&state, id, query.profile.as_deref()) {
+            crate::dashboard_api::SessionStubProbe::Found => {
+                let path = AxPath(id.to_owned());
+                return if method == Method::GET {
+                    crate::dashboard_api::get_session(State(state), uri, path).await
+                } else {
+                    crate::dashboard_api::delete_session(State(state), uri, path).await
+                };
+            }
+            crate::dashboard_api::SessionStubProbe::Absent => {}
+            // Probe failure (e.g. corrupt store): propagate the
+            // ordinary session handler's error shape — never a
+            // misleading 501 for a store that could not be read.
+            crate::dashboard_api::SessionStubProbe::Error(response) => return response,
         }
     }
     not_implemented(detail)
@@ -637,9 +644,13 @@ mod tests {
         // stub handlers must never open, create, or modify it.
         std::fs::write(home.join("state.db"), b"own-profile-store-sentinel")
             .expect("seed store sentinel");
-        let before = snapshot(home);
-
         let state = test_state(home);
+        // Snapshot after state construction (which persists the
+        // dashboard token file under home): stub calls must not
+        // change anything from here on.
+        let before = snapshot(home);
+        let dashboard_token = state.dashboard_session_token().to_owned();
+
         let base = serve_on_ephemeral(crate::http::dashboard_router(state)).await;
         let client = http_client();
 
@@ -663,11 +674,12 @@ mod tests {
             ("PATCH", "/api/ui-preferences".into(), "ui-preferences"),
             ("POST", "/api/webapp/window-ticket".into(), "webapp"),
             ("GET", "/api/webapp-access/status".into(), "webapp-access"),
-            (
-                "GET",
-                "/api/sessions/search?q=needle".into(),
-                "session search",
-            ),
+            // GET /api/sessions/search is deliberately NOT in
+            // this uniform-501 barrage: its id collides with a
+            // real session id, so it probes the store — and the
+            // seeded sentinel store is corrupt, which must
+            // surface the ordinary handler's 500 (see the
+            // dedicated probe assertion after the loop).
             ("GET", "/api/sessions/abc/export".into(), "session export"),
             ("POST", "/api/sessions/prune".into(), "session prune"),
             (
@@ -743,6 +755,13 @@ mod tests {
                 "DELETE" => client.delete(format!("{base}{path}")),
                 other => panic!("unsupported probe method {other}"),
             };
+            // Mutating /api/* probes carry the dashboard token the
+            // HTTP guard requires (handler-direct cases above do not).
+            let req = if matches!(*method, "POST" | "PUT" | "PATCH" | "DELETE") {
+                req.bearer_auth(&dashboard_token)
+            } else {
+                req
+            };
             let resp = req.send().await.expect("stub probe responds");
             assert_eq!(
                 resp.status(),
@@ -757,6 +776,23 @@ mod tests {
                 "{method} {path}"
             );
         }
+
+        // The colliding session-search probe against the
+        // corrupt sentinel store surfaces the ordinary session
+        // handler's real 500 (typed probe Error), never the
+        // stub's 501 — and still mutates nothing.
+        let resp = client
+            .get(format!("{base}/api/sessions/search?q=needle"))
+            .send()
+            .await
+            .expect("GET colliding id, corrupt sentinel store");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "corrupt-store probe must propagate the real error"
+        );
+        let body: Value = resp.json().await.expect("500 json body");
+        assert_eq!(body["error"], "api_error", "ordinary shape: {body}");
 
         // No stub call created or modified anything under home.
         assert_eq!(snapshot(home), before, "stub barrage mutated the home");
@@ -912,5 +948,48 @@ mod tests {
             body["detail"],
             "session import is not available in this build"
         );
+    }
+
+    /// A colliding id against a CORRUPT store must surface the
+    /// ordinary session handler's real error (500 from the probe
+    /// load/open), never the stub's 501: existence is unknown,
+    /// and guessing 501 would hide store corruption. The same
+    /// corruption through the ordinary detail route answers the
+    /// same shape/status (ordinary GET path semantics).
+    #[tokio::test]
+    async fn colliding_id_with_corrupt_store_surfaces_real_error_not_501() {
+        let dir = tempfile::tempdir().expect("tempdir home");
+        let home = dir.path();
+        std::fs::write(home.join("state.db"), b"this is not a sqlite database")
+            .expect("seed corrupt store");
+        let base = serve_on_ephemeral(routes().with_state(test_state(home))).await;
+        let client = http_client();
+
+        let resp = client
+            .get(format!("{base}/api/sessions/search"))
+            .send()
+            .await
+            .expect("GET colliding id, corrupt store");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "probe error must propagate, not 501"
+        );
+        let body: Value = resp.json().await.expect("error json");
+        assert_eq!(body["error"], "api_error", "ordinary shape: {body}");
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(
+            detail.contains("state.db") || detail.contains("load session"),
+            "ordinary handler detail preserved: {detail}"
+        );
+
+        // DELETE takes the same probe-error path (not 501, and
+        // nothing is deleted from an unreadable store).
+        let resp = client
+            .delete(format!("{base}/api/sessions/prune"))
+            .send()
+            .await
+            .expect("DELETE colliding id, corrupt store");
+        assert_eq!(resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

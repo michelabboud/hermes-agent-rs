@@ -338,6 +338,17 @@ fn payload_is_error(payload: &Value) -> bool {
         .is_some_and(|error| !error.is_null() && error != &Value::Bool(false))
 }
 
+/// Whether a dispatched tool result value reports failure: either
+/// the envelope's `is_error: true` flag or a raw payload-level
+/// `error` key (inner registries that do not envelope). Wrapper
+/// registries recording per-tool success evidence use this so an
+/// unknown-tool or argument-error envelope — an `Ok` value the
+/// registry pipeline deliberately returns instead of `Err` —
+/// never counts as successful work.
+pub fn tool_result_is_error(payload: &Value) -> bool {
+    payload.get("is_error").and_then(Value::as_bool) == Some(true) || payload_is_error(payload)
+}
+
 fn envelope_payload(payload: Value, is_error: bool) -> Value {
     let Value::Object(mut map) = payload else {
         return serde_json::json!({"content": payload, "is_error": is_error});

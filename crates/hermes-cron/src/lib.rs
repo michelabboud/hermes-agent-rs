@@ -1,7 +1,7 @@
 //! `hermes-cron`: cron scheduling + delegation core (Wave 2 W2-H).
 //!
 //! Owns exactly one database file — the injected `cron.db` (jobs, attempts
-//! ledger, delegations; `fd-lock` writer sidecar) — and no other store.
+//! ledger, delegations; owned-flock writer sidecar) — and no other store.
 //! Tests use throwaway `TempDir` databases; no ports are bound anywhere.
 //!
 //! Surfaces:
@@ -48,12 +48,13 @@ pub use prompt_scan::{
 };
 pub use schedule::{Schedule, parse_duration_minutes, parse_schedule_str};
 pub use scheduler::{
-    AgentCronRunner, CRON_HEARTBEAT_INTERVAL_SECS, CronTurnPort, DueJob, ManualRunOutcome,
-    ManualRunRefusal, Scheduler, SettledTurn, TICK_INTERVAL_SECS, TickOutcome, TurnDueJob,
-    TurnTickOutcome, cron_failure_evidence, is_silent_response,
+    AgentCronRunner, CRON_HEARTBEAT_INTERVAL_SECS, CronTurnPort, DueJob, ESTOP_SENTINEL_NAME,
+    ManualRunOutcome, ManualRunRefusal, Scheduler, SettledTurn, TICK_INTERVAL_SECS, TickOutcome,
+    TurnDueJob, TurnTickOutcome, cron_failure_evidence, estop_notice, is_silent_response,
 };
 pub use store::{
     Attempt, ClaimedJob, CronStore, DelegationRecord, DelegationState, Job, JobPatch, JobState,
-    NewJob, canonical_skill_names, validate_job_id,
+    NewJob, WriterLockGuard, canonical_skill_names, cron_writer_lock_path,
+    schedule_payload_fingerprint, try_acquire_writer_lock, validate_job_id,
 };
 pub use suggestions::{AcceptOutcome, JobSpec, SUGGESTIONS_FILE_NAME, Suggestion, SuggestionStore};

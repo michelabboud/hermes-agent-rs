@@ -2,9 +2,11 @@
 //! binary's `gateway` subcommand (one binary for the whole product).
 //!
 //! Startup order (mirrors the Python daemon's ownership-first boot):
-//! 1. Resolve the profile home (`HERMES_HOME` via `hermes-home`).
+//! 1. Resolve the profile home (`HERMES_HOME` via `hermes-home`, or
+//!    the caller's override via [`run_gateway_with`]).
 //! 2. Resolve binds from `PORT_GATEWAY` / `PORT_DASHBOARD` env vars
-//!    (unset falls back to `127.0.0.1:0` ephemeral loopback) and
+//!    (or the caller's override; unset falls back to `127.0.0.1:0`
+//!    ephemeral loopback) and
 //!    refuse any non-loopback resolved address — before the PID
 //!    lock, so a refused config starts nothing at all.
 //! 3. Take the per-home PID lock — a second instance fails fast here,
@@ -78,8 +80,23 @@ fn tui_ws_startup_warning(raw: Option<&str>) -> Option<String> {
 
 /// CLI entry for `hermes-agent gateway`: serve until SIGINT/SIGTERM,
 /// printing the drain report like the former standalone binary did.
+/// Home and binds resolve from the process environment
+/// ([`serve_daemon`]).
 pub async fn run_gateway() -> ExitCode {
-    match serve_daemon().await {
+    run_gateway_with(None, None).await
+}
+
+/// [`run_gateway`] with the home and/or binds supplied by the
+/// caller instead of resolved from the process environment. The
+/// CLI dispatch passes its already-resolved diverted home and
+/// `--host`/`--port` dashboard bind this way, so no launch path
+/// mutates process env (`set_var` inside a running Tokio runtime
+/// is unsound). `None` keeps the env resolution for that input.
+pub async fn run_gateway_with(
+    home_override: Option<std::path::PathBuf>,
+    binds_override: Option<BindConfig>,
+) -> ExitCode {
+    match serve_daemon_with(home_override, binds_override).await {
         Ok(report) => {
             eprintln!(
                 "hermes-agent gateway: stopped received={} completed={} failures={} abandoned={} clean_drain={}",
@@ -99,14 +116,29 @@ pub async fn run_gateway() -> ExitCode {
 }
 
 /// Bind both listeners and run the supervisor until shutdown.
+/// Home and binds resolve from the process environment.
 pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
-    let resolved_home =
-        HomeResolver::process()
+    serve_daemon_with(None, None).await
+}
+
+/// [`serve_daemon`] with caller-supplied home/binds overrides
+/// (see [`run_gateway_with`]); `None` resolves that input from
+/// the process environment exactly as [`serve_daemon`] does. The
+/// Python-live diversion below still applies to whichever home
+/// wins, so an env-resolved `~/.hermes` diverts the same way.
+pub async fn serve_daemon_with(
+    home_override: Option<std::path::PathBuf>,
+    binds_override: Option<BindConfig>,
+) -> Result<crate::DrainReport, DaemonError> {
+    let resolved_home = match home_override {
+        Some(home) => home,
+        None => HomeResolver::process()
             .hermes_home()
             .map_err(|source| DaemonError::Io {
                 path: std::path::PathBuf::from("<hermes-home>"),
                 source: std::io::Error::new(std::io::ErrorKind::NotFound, source.to_string()),
-            })?;
+            })?,
+    };
     // Python-live diversion BEFORE anything opens a database
     // (the cron ticker opens cron.db/state.db per profile): a
     // home resolving onto `~/.hermes` diverts to `~/.hermes-rs`;
@@ -141,7 +173,10 @@ pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
     // before anything binds. `from_env` already rejects
     // non-loopback values while parsing; `validate_loopback` is
     // the startup-boundary check for every resolved address.
-    let binds = BindConfig::from_env()?;
+    let binds = match binds_override {
+        Some(binds) => binds,
+        None => BindConfig::from_env()?,
+    };
     binds.validate_loopback()?;
 
     // Ownership: refuse a second instance before binding. The

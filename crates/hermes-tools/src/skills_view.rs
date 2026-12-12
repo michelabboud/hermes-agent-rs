@@ -85,6 +85,18 @@ pub fn resolve_skill_file_for(roots: &[PathBuf], name: &str) -> Result<Option<Pa
     hermes_skills::resolve_skill_file_in_roots(roots, name)
 }
 
+/// Pair form of [`resolve_skill_file_for`]: the canonical skill
+/// directory plus the canonical `SKILL.md` file. Support-file
+/// serving must resolve against the skill directory — when
+/// `SKILL.md` is itself a link into a subdirectory, the file's
+/// parent is not the skill's support base.
+pub fn resolve_skill_pair_for(
+    roots: &[PathBuf],
+    name: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    hermes_skills::resolve_skill_entry_in_roots(roots, name)
+}
+
 /// Serve one linked file inside a skill directory (upstream
 /// `_serve_skill_file` subset): traversal refused, containment
 /// enforced by `hermes_skills::resolve_within_skill_dir` against
@@ -152,8 +164,8 @@ pub(crate) fn skill_view_payload(roots: &[PathBuf], args: &Value) -> Value {
     if name.is_empty() {
         return error_payload("skill_view: missing required field 'name'".to_string());
     }
-    let path = match resolve_skill_file_for(roots, name) {
-        Ok(Some(path)) => path,
+    let (skill_dir, path) = match resolve_skill_pair_for(roots, name) {
+        Ok(Some(pair)) => pair,
         Ok(None) => {
             return error_payload(format!(
                 "skill_view: no skill named '{name}' found in the configured skills directories"
@@ -167,9 +179,11 @@ pub(crate) fn skill_view_payload(roots: &[PathBuf], args: &Value) -> Value {
         .get("file_path")
         .and_then(Value::as_str)
         .filter(|p| !p.trim().is_empty())
-        && let Some(skill_dir) = path.parent()
     {
-        return serve_skill_file(skill_dir, name, file_path);
+        // Support base is the canonical skill directory from the
+        // resolver pair, never the SKILL.md file's parent (the two
+        // differ when SKILL.md itself is a link into a subdir).
+        return serve_skill_file(&skill_dir, name, file_path);
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => {
@@ -363,6 +377,38 @@ mod tests {
         );
         assert_eq!(payload["is_error"], true, "{payload}");
         assert!(payload.get("content").is_none(), "{payload}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn support_files_resolve_against_real_skill_dir_when_skill_md_is_a_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let skill_dir = root.join("demo");
+        // The real body lives in a subdirectory; SKILL.md links to
+        // it. The link target's parent (`demo/real`) is NOT the
+        // support base — `references/api.md` lives under `demo/`.
+        std::fs::create_dir_all(skill_dir.join("real")).expect("mkdir real");
+        std::fs::write(skill_dir.join("real/body.md"), "linked body").expect("write body");
+        std::os::unix::fs::symlink("real/body.md", skill_dir.join("SKILL.md")).expect("link");
+        std::fs::create_dir_all(skill_dir.join("references")).expect("mkdir references");
+        std::fs::write(
+            skill_dir.join("references/api.md"),
+            "api under real skill dir",
+        )
+        .expect("write api");
+
+        let payload = skill_view_payload(std::slice::from_ref(&root), &json!({"name": "demo"}));
+        assert_eq!(payload["content"], "linked body", "{payload}");
+
+        let payload = skill_view_payload(
+            std::slice::from_ref(&root),
+            &json!({"name": "demo", "file_path": "references/api.md"}),
+        );
+        assert_eq!(
+            payload["content"], "api under real skill dir",
+            "support file resolves relative to the real skill dir: {payload}"
+        );
     }
 
     #[test]

@@ -143,10 +143,16 @@ fn claim_manual_wins_not_yet_due_and_finish_preserves_slot_and_budget() {
             .unwrap()
             .is_none()
     );
-    // Heartbeat extends under the token fence.
+    // Heartbeat extends under the token + attempt fence.
     assert!(
         store
-            .heartbeat_claim(&created.id, &claim.token, &at(T0 + 100), 300)
+            .heartbeat_claim(
+                &created.id,
+                &claim.token,
+                &claim.attempt_id,
+                &at(T0 + 100),
+                300
+            )
             .unwrap()
     );
     store

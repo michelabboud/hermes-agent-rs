@@ -35,6 +35,7 @@ mod anthropic;
 mod client;
 mod codex;
 mod fake;
+pub mod models;
 mod sse;
 mod types;
 
@@ -46,6 +47,11 @@ pub use client::{
 };
 pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport};
 pub use fake::{FakeStep, FakeTransport};
+pub use models::{
+    ANTHROPIC_CURATED_MODELS, CODEX_CURATED_MODELS, ListedModel, MODEL_LIST_FETCH_TIMEOUT_SECS,
+    ModelListing, ModelSource, OPENAI_CURATED_MODELS, list_provider_models,
+    list_provider_models_blocking,
+};
 pub use sse::{SseAccumulator, normalize_finish_reason};
 pub use types::{
     EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,

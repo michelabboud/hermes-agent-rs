@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use hermes_contracts::{ContractsError, MessageRecord, SessionId, SessionRecord};
 
-use crate::holder::guard_owned_db_path;
+use crate::holder::{guard_owned_db_path_resolved, verify_opened_db_identity};
 use crate::repo::{
     count_empty_on_conn, decode_content, load_messages_on_conn, load_session_on_conn,
     load_user_turns_on_conn,
@@ -96,7 +96,7 @@ impl ReadOnlyStore {
         // Same symlink-aware Constraint 1 guard as the writer door:
         // a symlinked path resolving onto the Python live DB (or
         // outside its own directory) refuses here too.
-        guard_owned_db_path(path)?;
+        let resolved = guard_owned_db_path_resolved(path)?;
         if !path.exists() {
             return Err(StoreError::Contracts(ContractsError::NotFound {
                 kind: "database",
@@ -109,6 +109,10 @@ impl ReadOnlyStore {
             uri,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
+        // Post-open identity check (TOCTOU), same as the writer
+        // door: the lexical path was reopened above, so prove
+        // SQLite opened the validated file before any read.
+        verify_opened_db_identity(&conn, &resolved)?;
         conn.busy_timeout(std::time::Duration::from_secs_f64(READ_BUSY_TIMEOUT_S))?;
         Ok(Self {
             path: path.to_path_buf(),

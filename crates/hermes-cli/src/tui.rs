@@ -28,7 +28,7 @@ use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -1502,7 +1502,10 @@ impl PendingApproval {
 fn approval_card_lines_for(request: &ApprovalRequest) -> Vec<String> {
     let mut lines = vec!["Approval needed:".to_owned(), request.command.clone()];
     let risk_label = match request.risk {
-        hermes_security::RiskClass::Safe => "Safe",
+        // "Safe" is the classifier's heuristic-clean verdict (no
+        // escape-capable constructs detected), never a proof the
+        // code or command is harmless — say so on the card.
+        hermes_security::RiskClass::Safe => "Safe (heuristic)",
         hermes_security::RiskClass::Suspicious => "Suspicious",
         hermes_security::RiskClass::Dangerous => "Dangerous",
         hermes_security::RiskClass::Hardline => "Hardline (always denied)",
@@ -6351,147 +6354,24 @@ fn config_set_nested(
 /// and rename, so readers never see a partial file. Unix mode
 /// `mode` is applied to the temp file before the rename.
 fn atomic_write_file(path: &std::path::Path, data: &str, mode: u32) -> Result<(), String> {
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("cannot write {}: no file name", path.display()))?;
-    let mut tmp = path.to_path_buf();
-    tmp.set_file_name(format!("{file_name}.tmp-{}", std::process::id()));
-    let write = (|| -> io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(data.as_bytes())?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = mode;
-        }
-        std::fs::rename(&tmp, path)
-    })();
-    match write {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("cannot write {}: {e}", path.display()))
-        }
-    }
+    hermes_config::atomic_write_with_mode(path, data.as_bytes(), mode)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
-
 /// Unix mode for a config.yaml rewrite: the existing file's
 /// mode when present (a rewrite must never widen a `0600`
 /// config to `0644`), `0600` for a brand-new file, `0644` on
 /// non-Unix.
 fn config_mode_for_write(path: &std::path::Path) -> u32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        match std::fs::metadata(path) {
-            Ok(meta) => meta.permissions().mode() & 0o777,
-            Err(_) => 0o600,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        0o644
-    }
+    hermes_config::config_mode_for_write(path)
 }
-
-/// A lock file older than this (by mtime) is stale: its writer
-/// died without dropping the guard, so the next writer breaks
-/// it instead of refusing forever.
-const CONFIG_WRITE_LOCK_STALE_SECS: u64 = 30;
-/// How long a config writer waits for a live lock holder before
-/// refusing honestly (concurrent writers serialize; a holder
-/// that never finishes surfaces as an error, not a deadlock).
-const CONFIG_WRITE_LOCK_WAIT_MS: u64 = 50;
-const CONFIG_WRITE_LOCK_ATTEMPTS: u32 = 40;
-
-static CONFIG_WRITE_LOCK_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// O_EXCL lockfile guard serializing profile-config
-/// read-modify-write (`<home>/config.yaml.lock`, token-owned so
-/// a stale-break race can never remove a successor's lock).
-/// Writers re-read the config AFTER acquiring, so concurrent
-/// edits by other lock-respecting writers merge instead of
-/// clobbering each other.
-struct ConfigWriteLock {
-    path: PathBuf,
-    token: String,
-}
-
-impl ConfigWriteLock {
-    fn acquire(home: &std::path::Path) -> Result<Self, String> {
-        let path = home.join("config.yaml.lock");
-        std::fs::create_dir_all(home)
-            .map_err(|e| format!("cannot create {}: {e}", home.display()))?;
-        let token = format!(
-            "{}-{}-{}",
-            std::process::id(),
-            CONFIG_WRITE_LOCK_COUNTER.fetch_add(1, Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        for attempt in 0..CONFIG_WRITE_LOCK_ATTEMPTS {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    file.write_all(token.as_bytes())
-                        .and_then(|()| file.sync_all())
-                        .map_err(|e| format!("cannot write config lock {}: {e}", path.display()))?;
-                    return Ok(Self { path, token });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|meta| meta.modified())
-                        .is_ok_and(|modified| {
-                            modified
-                                .elapsed()
-                                .is_ok_and(|age| age.as_secs() >= CONFIG_WRITE_LOCK_STALE_SECS)
-                        });
-                    if stale {
-                        // Break the dead holder's lock and retry
-                        // at once; a racing successor simply wins
-                        // the create_new and we poll as usual.
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    if attempt + 1 >= CONFIG_WRITE_LOCK_ATTEMPTS {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(CONFIG_WRITE_LOCK_WAIT_MS));
-                }
-                Err(e) => {
-                    return Err(format!("cannot lock {}: {e}", path.display()));
-                }
-            }
-        }
-        Err(format!(
-            "config.yaml is locked by another writer ({}); retry shortly. Nothing was changed.",
-            path.display()
-        ))
-    }
-}
-
-impl Drop for ConfigWriteLock {
-    fn drop(&mut self) {
-        // Remove only when the lock is still ours (a stale-break
-        // successor may already own the path).
-        if let Ok(current) = std::fs::read_to_string(&self.path)
-            && current.trim() == self.token
-        {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
+/// Acquire the shared owned-flock config write lock
+/// (`<home>/config.yaml.lock`, kernel-released on holder death —
+/// no stale breaking, no unlink race; see
+/// `hermes_config::write_lock`). Writers re-read the config
+/// AFTER acquiring, so concurrent edits by other lock-respecting
+/// writers merge instead of clobbering each other.
+fn config_write_lock(home: &std::path::Path) -> Result<hermes_config::ConfigWriteLock, String> {
+    hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string())
 }
 
 /// Apply `section.key = value` to the profile config (read,
@@ -6504,7 +6384,7 @@ fn write_config_patch(
 ) -> Result<(), String> {
     // Serialize the read-modify-write and re-read under the
     // lock, so a concurrent writer's edits survive ours.
-    let _lock = ConfigWriteLock::acquire(home)?;
+    let _lock = config_write_lock(home)?;
     let mut root = read_profile_config_value(home)?;
     config_set_nested(&mut root, section, key, value);
     let emitted = hermes_yaml::emit_yaml(&root)
@@ -6607,7 +6487,7 @@ pub(crate) fn write_model_config(
     default: Option<&str>,
     provider: Option<&str>,
 ) -> Result<(), String> {
-    let _lock = ConfigWriteLock::acquire(home)?;
+    let _lock = config_write_lock(home)?;
     let mut root = read_profile_config_value(home)?;
     if let Some(model) = default {
         config_set_nested(&mut root, "model", "default", serde_json::json!(model));
@@ -6631,7 +6511,7 @@ fn write_config_patch3(
     key: &str,
     value: serde_json::Value,
 ) -> Result<(), String> {
-    let _lock = ConfigWriteLock::acquire(home)?;
+    let _lock = config_write_lock(home)?;
     let mut root = read_profile_config_value(home)?;
     if !root.is_object() {
         root = serde_json::json!({});
@@ -7369,6 +7249,11 @@ pub(crate) fn apply_setup_draft(
     let home = home.to_path_buf();
     let config_path = home.join("config.yaml");
     let env_path = home.join(".env");
+    // Serialize the whole setup read-modify-write (existing reads,
+    // backups, .env + config writes, failure restores) under the
+    // shared config flock, re-reading under the lock.
+    let _write_lock = config_write_lock(&home)
+        .map_err(|e| format!("Setup failed: {e} Nothing was written; re-run /setup."))?;
 
     let restore = |backups: &[(PathBuf, PathBuf)], created: &[&PathBuf]| -> Vec<String> {
         let mut failed = Vec::new();
@@ -10381,7 +10266,7 @@ fn loop_after_turn(
         return effect;
     }
     let Some(reply) = reply else {
-        if let Err(e) = loops.abandon_tick(session_id) {
+        if let Err(e) = loops.abandon_tick_claimed(session_id, claim) {
             effect
                 .lines
                 .push(format!("Loop driver stopped: cannot abandon tick ({e})."));
@@ -10401,11 +10286,11 @@ fn loop_after_turn(
             }
             result
         };
-        let outcome = loops.complete_tick(session_id, reply, now, Some(&counting));
+        let outcome = loops.complete_tick_claimed(session_id, claim, reply, now, Some(&counting));
         *fail_streak = streak.get();
         outcome
     } else {
-        loops.complete_tick(session_id, reply, now, None)
+        loops.complete_tick_claimed(session_id, claim, reply, now, None)
     };
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -13165,22 +13050,46 @@ fn handle_tui_command(
                     && !parsed.global
                     && !parsed.session_flag =>
             {
+                // Effective-provider listing (shared with the CLI
+                // `model` command and the dashboard): live models
+                // when a key is configured, fail-soft curated with
+                // an honest notice otherwise. Blocking (sync HTTP
+                // with a timeout); this handler runs on the
+                // blocking TUI thread.
+                let listing = hermes_agent::turn_factory::model_listing_at(
+                    &ctx.profile_home,
+                    &ctx.secrets,
+                    &effective_model,
+                );
+                if let Some(notice) = &listing.notice {
+                    app.push_system(&[format!(
+                        "Model list for {} ({}): {notice}",
+                        listing.provider,
+                        listing.source.label()
+                    )]);
+                }
                 let current_base = model_basename(&effective_model);
-                let items: Vec<(String, String)> = super::KNOWN_MODELS
+                let items: Vec<(String, String)> = listing
+                    .models
                     .iter()
-                    .map(|(name, window)| {
-                        let marker = if *name == current_base {
+                    .map(|model| {
+                        let marker = if model.id == current_base {
                             "  <- current"
                         } else {
                             ""
                         };
-                        (
-                            (*name).to_owned(),
-                            format!(
-                                "{name} ({} context){marker}",
-                                format_context_length(*window)
+                        let window = model
+                            .context_length
+                            .or_else(|| super::known_context_length(&model.id));
+                        let label = match window {
+                            Some(window) => format!(
+                                "{} ({} context){marker}",
+                                model.id,
+                                format_context_length(window)
                             ),
-                        )
+                            None => format!("{}{marker}", model.id),
+                        };
+                        (model.id.clone(), label)
                     })
                     .collect();
                 let selected = items
@@ -13189,7 +13098,11 @@ fn handle_tui_command(
                     .unwrap_or(0);
                 app.overlay = Some(Overlay {
                     kind: OverlayKind::Model,
-                    title: format!("Select model (current: {effective_model})"),
+                    title: format!(
+                        "Select model ({}, {}, current: {effective_model})",
+                        listing.provider,
+                        listing.source.label()
+                    ),
                     items,
                     selected,
                     filter: String::new(),
@@ -13438,14 +13351,14 @@ fn handle_tui_command(
         "config" => {
             let key_names: Vec<&str> = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"]
                 .into_iter()
-                .filter(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+                .filter(|name| ctx.secrets.get(name).is_some_and(|v| !v.trim().is_empty()))
                 .collect();
             let key_state = if key_names.is_empty() {
                 "not configured".to_owned()
             } else {
                 format!("configured ({})", key_names.join(", "))
             };
-            let terminal_state = if std::env::var("HERMES_NO_TERMINAL_TOOL").as_deref() == Ok("1") {
+            let terminal_state = if super::terminal_disabled(Some(&ctx.secrets)) {
                 "off (HERMES_NO_TERMINAL_TOOL=1)"
             } else {
                 "on"
@@ -14585,6 +14498,7 @@ fn handle_tui_command(
                 &ctx.profile_home,
                 ctx.store.clone(),
                 &ctx.session_id,
+                Some(&ctx.secrets),
             )
             .map(|registry| super::cli_tool_groups(&registry.definitions()))
             .unwrap_or_default();
@@ -17778,23 +17692,39 @@ fn atomic_write_text(path: &std::path::Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Tool-evidence observer for kanban worker turns: counts
-/// successful tool results this turn. The Done gate
-/// (`hermes_kanban::turn_satisfies_done_gate`) requires at
-/// least one — a bare text reply never books done.
-struct KanbanToolEvidence {
-    successful_results: std::sync::atomic::AtomicUsize,
-}
-
-impl hermes_agent::TurnObserver for KanbanToolEvidence {
-    fn on_text_delta(&self, _fragment: &str) {}
-    fn on_tool_call_start(&self, _name: &str) {}
-    fn on_tool_call_args(&self, _name: &str, _fragment: &str) {}
-    fn on_tool_result(&self, _name: &str, is_error: bool, _preview: &str) {
-        if !is_error {
-            self.successful_results
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+/// Map one typed unattended-turn outcome onto the
+/// dispatcher's booking — the same predicate the daemon
+/// worker uses (`UnattendedTurnOutcome::satisfies_completion`
+/// over the shared deny-prompt gate's recorded evidence):
+/// `Done` only for a completed turn with at least one
+/// successful mutating tool; a completed turn without that
+/// evidence is `Crashed` (protocol violation); an
+/// incomplete/interrupted turn and a failed turn (runner
+/// `Err`) are `Failed` with the honest reason. Never done
+/// on a bare reply, and never on a literal completion flag —
+/// the outcome carries the turn's real completion state.
+fn kanban_worker_outcome(
+    result: Result<hermes_agent::turn_factory::UnattendedTurnOutcome, String>,
+) -> hermes_kanban::WorkerOutcome {
+    match result {
+        Ok(turn) if turn.satisfies_completion() => hermes_kanban::WorkerOutcome::Done {
+            result: Some(turn.text),
+            summary: None,
+            observed_pr_head_sha: None,
+        },
+        Ok(turn) if turn.completed => hermes_kanban::WorkerOutcome::Crashed {
+            error: hermes_kanban::DONE_GATE_REFUSAL.to_owned(),
+            exit_code: None,
+            signal: None,
+        },
+        Ok(turn) => hermes_kanban::WorkerOutcome::Failed {
+            error: turn.require_completed_text().unwrap_err(),
+            exit_code: None,
+        },
+        Err(error) => hermes_kanban::WorkerOutcome::Failed {
+            error,
+            exit_code: None,
+        },
     }
 }
 
@@ -17806,9 +17736,11 @@ impl hermes_agent::TurnObserver for KanbanToolEvidence {
 /// dispatcher's, applied for real. Runs on the blocking pool;
 /// the worker builds a current-thread runtime per task because
 /// `WorkerFn` is synchronous. Done gate: terminal booking
-/// requires successful tool evidence from the turn (never done
-/// on a bare reply; a no-tool completion books `crashed` as a
-/// protocol violation). This tick stays manual/concurrency 1;
+/// requires the typed outcome to satisfy completion — a
+/// completed turn with at least one successful mutating tool
+/// (never done on a bare reply; a completion without that
+/// evidence books `crashed` as a protocol violation). This
+/// tick stays manual/concurrency 1;
 /// the daemon owns the unattended 60 s loop.
 fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
     let db_path = ctx.profile_home.join("kanban.db");
@@ -17826,9 +17758,6 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
         let prompt = format!(
             "{prompt}\n\nCompletion protocol: do the work with your tools;              your final reply alone does not complete the task. The dispatcher              books done only when your turn actually ran tools — a text-only              reply is booked as a protocol violation. When finished, summarize              what was done and show the evidence in your final reply; if blocked,              say so clearly and do not claim work you did not do."
         );
-        let evidence = std::sync::Arc::new(KanbanToolEvidence {
-            successful_results: std::sync::atomic::AtomicUsize::new(0),
-        });
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -17846,36 +17775,14 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
         // registry and NOT the interactive prompt/yolo state.
         // The user launched dispatch explicitly; the worker must
         // not inherit raw terminal/execute_code access.
-        match runtime.block_on(super::run_one_turn_unattended_gate(
-            &task_ctx,
-            &prompt,
-            &[],
-            Some(evidence.clone() as std::sync::Arc<dyn hermes_agent::TurnObserver>),
-        )) {
-            Ok((reply, _))
-                if hermes_kanban::turn_satisfies_done_gate(
-                    true,
-                    evidence
-                        .successful_results
-                        .load(std::sync::atomic::Ordering::SeqCst),
-                ) =>
-            {
-                hermes_kanban::WorkerOutcome::Done {
-                    result: Some(reply),
-                    summary: None,
-                    observed_pr_head_sha: None,
-                }
-            }
-            Ok(_) => hermes_kanban::WorkerOutcome::Crashed {
-                error: hermes_kanban::DONE_GATE_REFUSAL.to_owned(),
-                exit_code: None,
-                signal: None,
-            },
-            Err(e) => hermes_kanban::WorkerOutcome::Failed {
-                error: e,
-                exit_code: None,
-            },
-        }
+        kanban_worker_outcome(
+            runtime.block_on(super::run_one_turn_unattended_gate_outcome(
+                &task_ctx,
+                &prompt,
+                &[],
+                None,
+            )),
+        )
     };
     let dispatcher = hermes_kanban::Dispatcher {
         max_concurrency: 1,
@@ -19001,6 +18908,7 @@ async fn run_loop<W: Write>(
         &ctx.profile_home,
         ctx.store.clone(),
         &ctx.session_id,
+        Some(&ctx.secrets),
     )
     .map(|registry| super::cli_tool_groups(&registry.definitions()))
     .unwrap_or_default();
@@ -21008,6 +20916,150 @@ mod tests {
         handle_tui_command(app, ctx, text, &mut session_override, &mut model_override)
     }
 
+    /// Test context whose secrets come only from the TempDir
+    /// home's `.env` (empty process-env snapshot), so provider
+    /// listing tests never depend on ambient keys.
+    fn offline_ctx(home: &std::path::Path, model: &str) -> ChatContext {
+        let mut ctx = test_ctx(home);
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
+            &str,
+            &str,
+        )>());
+        ctx.secrets = Arc::new(crate::ProfileSecrets::load(&env, home, None));
+        ctx.model = model.to_owned();
+        ctx
+    }
+
+    #[test]
+    fn bare_model_picker_lists_configured_provider_models_offline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+        )
+        .expect("seed config");
+        let ctx = offline_ctx(dir.path(), "anthropic/claude-sonnet-4-6");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/model");
+        let overlay = app.overlay.as_ref().expect("picker opens");
+        assert_eq!(overlay.kind, OverlayKind::Model);
+        let values: Vec<&str> = overlay.items.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(
+            values,
+            hermes_llm::ANTHROPIC_CURATED_MODELS,
+            "effective-provider (anthropic) models, not the static OpenAI list"
+        );
+        assert!(overlay.title.contains("anthropic"), "{}", overlay.title);
+        assert!(overlay.title.contains("curated"), "{}", overlay.title);
+        assert_eq!(overlay.selected, 1, "current model pre-selected");
+        // Honest offline notice lands in the transcript.
+        assert!(
+            joined(&app).contains("(live list unavailable: no API key configured for anthropic)"),
+            "{}",
+            joined(&app)
+        );
+        // Enter on the pre-selected row confirms the current model.
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::OverlaySelect(OverlayKind::Model, "claude-sonnet-4-6".to_owned())
+        );
+    }
+
+    #[test]
+    fn bare_model_picker_select_applies_model_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+        )
+        .expect("seed config");
+        let ctx = offline_ctx(dir.path(), "anthropic/claude-sonnet-4-6");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/model");
+        let mut session_override = None;
+        let mut model_override = None;
+        let (tx, _rx) = mpsc::channel(1);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &tx,
+            OverlayKind::Model,
+            "claude-opus-4-8".to_owned(),
+        );
+        assert_eq!(model_override.as_deref(), Some("claude-opus-4-8"));
+        assert!(
+            joined(&app).contains("Model switched to claude-opus-4-8"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn typed_model_name_accepts_any_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = offline_ctx(dir.path(), "gpt-4o-mini");
+        let mut app = App::new("default");
+        let mut session_override = None;
+        let mut model_override = None;
+        handle_tui_command(
+            &mut app,
+            &ctx,
+            "/model totally-custom-model-xyz",
+            &mut session_override,
+            &mut model_override,
+        );
+        assert_eq!(model_override.as_deref(), Some("totally-custom-model-xyz"));
+        assert_eq!(app.model_name, "totally-custom-model-xyz");
+        assert!(app.overlay.is_none(), "typed switch opens no picker");
+    }
+
+    #[test]
+    fn bare_model_picker_shows_live_openai_models_from_endpoint() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake models server");
+        let port = listener.local_addr().expect("local addr").port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = "{\"data\":[{\"id\":\"gpt-live-a\"},{\"id\":\"gpt-live-b\"}]}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            format!(
+                "OPENAI_API_KEY=test-key-value\nHERMES_LLM_BASE_URL=http://127.0.0.1:{port}/v1\n"
+            ),
+        )
+        .expect("seed .env");
+        let ctx = offline_ctx(dir.path(), "gpt-live-a");
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/model");
+        let overlay = app.overlay.as_ref().expect("picker opens");
+        let values: Vec<&str> = overlay.items.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(values, ["gpt-live-a", "gpt-live-b"]);
+        assert!(overlay.title.contains("live"), "{}", overlay.title);
+        assert!(
+            !joined(&app).contains("live list unavailable"),
+            "{}",
+            joined(&app)
+        );
+        assert!(
+            !joined(&app).contains("test-key-value"),
+            "key never printed"
+        );
+    }
+
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {
             kind,
@@ -22071,6 +22123,17 @@ mod tests {
     }
 
     #[test]
+    fn safe_risk_card_line_labels_heuristic_verdict() {
+        let mut request = approval_request();
+        request.risk = hermes_security::RiskClass::Safe;
+        let lines = approval_card_lines_for(&request);
+        assert!(
+            lines.iter().any(|l| l == "Risk: Safe (heuristic)"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn smart_denied_card_line_renders() {
         let mut request = approval_request();
         request.smart_denied = true;
@@ -22450,24 +22513,39 @@ mod tests {
     }
 
     #[test]
-    fn config_patch_refuses_fresh_foreign_lock_and_breaks_stale_lock() {
+    fn config_patch_refuses_while_flock_held_and_proceeds_after_release() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, "custom: keep\n").expect("seed config");
         let lock_path = dir.path().join("config.yaml.lock");
-        // Fresh foreign lock: honest refusal, config untouched.
-        std::fs::write(&lock_path, "99999-foreign").expect("seed fresh lock");
+        // A live holder (shared flock helper, separate open file
+        // description): the patch refuses honestly after the
+        // patience budget and changes nothing.
+        let _held = hermes_config::ConfigWriteLock::acquire(dir.path()).expect("hold lock");
         let err = write_config_patch(dir.path(), "approvals", "mode", serde_json::json!("smart"))
-            .expect_err("fresh foreign lock must refuse");
+            .expect_err("held flock must refuse");
         assert!(err.contains("locked by another writer"), "{err}");
         assert!(err.contains("Nothing was changed."), "{err}");
         assert_eq!(
             std::fs::read_to_string(&config).expect("config"),
-            "custom: keep\n"
+            "custom: keep\n",
+            "refused patch must not touch the config"
         );
-        // Stale lock (dead holder): backdated past the stale
-        // horizon, the next writer breaks it and proceeds.
-        let stale_time = std::time::SystemTime::now() - Duration::from_secs(120);
+        drop(_held);
+        // After release the same patch lands; the lock file
+        // itself is never unlinked (flock state only).
+        write_config_patch(dir.path(), "approvals", "mode", serde_json::json!("smart"))
+            .expect("patch after release");
+        let saved = std::fs::read_to_string(&config).expect("config after patch");
+        assert!(saved.contains("mode: smart"), "{saved}");
+        assert!(saved.contains("keep"), "{saved}");
+        assert!(
+            lock_path.exists(),
+            "lock file stays on disk, unlocked (never unlinked)"
+        );
+        // A stale lock FILE left by a dead holder (no flock held,
+        // ancient mtime) never blocks: the kernel lock is free.
+        let stale_time = std::time::SystemTime::now() - Duration::from_secs(3600);
         let lock_file = std::fs::OpenOptions::new()
             .write(true)
             .open(&lock_path)
@@ -22476,12 +22554,8 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(stale_time))
             .expect("backdate lock");
         drop(lock_file);
-        write_config_patch(dir.path(), "approvals", "mode", serde_json::json!("smart"))
-            .expect("stale lock must be broken");
-        let saved = std::fs::read_to_string(&config).expect("config after stale break");
-        assert!(saved.contains("mode: smart"), "{saved}");
-        assert!(saved.contains("keep"), "{saved}");
-        assert!(!lock_path.exists(), "lock released after write");
+        write_config_patch(dir.path(), "approvals", "mode", serde_json::json!("off"))
+            .expect("stale lock file must not block");
     }
 
     #[test]
@@ -26490,5 +26564,64 @@ mod tests {
         assert!(parse_cron_schedule_arg("every 45s too fast").is_err());
         assert!(parse_cron_schedule_arg("0 9 * * *").is_err());
         assert!(parse_cron_schedule_arg("").is_err());
+    }
+
+    #[test]
+    fn kanban_worker_outcome_books_done_only_on_mutating_evidence() {
+        use hermes_agent::turn_factory::{ToolEvidence, UnattendedTurnOutcome};
+        fn outcome(
+            completed: bool,
+            evidence: &[(&str, bool)],
+        ) -> Result<UnattendedTurnOutcome, String> {
+            Ok(UnattendedTurnOutcome {
+                text: "did the work".to_owned(),
+                completed,
+                interrupted: false,
+                turn_exit_reason: "text_response".to_owned(),
+                evidence: evidence
+                    .iter()
+                    .map(|(name, success)| ToolEvidence {
+                        name: (*name).to_owned(),
+                        success: *success,
+                    })
+                    .collect(),
+                tools_attempted: evidence.len(),
+                tools_blocked: 0,
+            })
+        }
+        // Runner failure books Failed.
+        assert!(matches!(
+            kanban_worker_outcome(Err("transport exploded".to_owned())),
+            hermes_kanban::WorkerOutcome::Failed { .. }
+        ));
+        // Text-only completion books Crashed, never Done.
+        assert!(matches!(
+            kanban_worker_outcome(outcome(true, &[])),
+            hermes_kanban::WorkerOutcome::Crashed { .. }
+        ));
+        // Read-only completion books Crashed.
+        assert!(matches!(
+            kanban_worker_outcome(outcome(true, &[("read_file", true)])),
+            hermes_kanban::WorkerOutcome::Crashed { .. }
+        ));
+        // Terminal nonzero exit (failed evidence) books Crashed.
+        assert!(matches!(
+            kanban_worker_outcome(outcome(true, &[("terminal", false)])),
+            hermes_kanban::WorkerOutcome::Crashed { .. }
+        ));
+        // Successful mutating work books Done with the reply text.
+        match kanban_worker_outcome(outcome(true, &[("patch", true)])) {
+            hermes_kanban::WorkerOutcome::Done { result, .. } => {
+                assert_eq!(result.as_deref(), Some("did the work"));
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        // Incomplete turn books Failed even with mutating evidence.
+        match kanban_worker_outcome(outcome(false, &[("write_file", true)])) {
+            hermes_kanban::WorkerOutcome::Failed { error, .. } => {
+                assert!(error.contains("incomplete turn"), "{error}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

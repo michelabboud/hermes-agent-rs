@@ -20,7 +20,7 @@
 //! A missing `git` binary is a structured 503, never a panic.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, Write as IoWrite};
+use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
@@ -118,6 +118,10 @@ const SENSITIVE_BASENAMES: &[&str] = &[
     "webhook_subscriptions.json",
     "vault.key",
     "vault.json.enc",
+    // The dashboard HTTP layer's own bearer token (0600 under the
+    // profile home): credential material, never listed/read/written
+    // through the file browser.
+    crate::state::DASHBOARD_TOKEN_FILENAME,
     ".netrc",
     ".npmrc",
     ".git-credentials",
@@ -518,40 +522,12 @@ fn entry_json(root: &Path, path: &Path) -> Option<Value> {
 /// Atomically replace `path` with `bytes` (sibling temp + fsync + rename).
 /// Preserves an existing file's permissions when `preserve_mode` is set.
 fn atomic_write(path: &Path, bytes: &[u8], preserve_mode: bool) -> ApiResult<()> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| server_err(format!("create {}: {e}", parent.display())))?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("hermes-file"),
-        std::process::id()
-    ));
-    {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| server_err(format!("write {}: {e}", tmp.display())))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                server_err(format!("sync {}: {e}", tmp.display()))
-            })?;
-        if preserve_mode && let Ok(meta) = std::fs::metadata(path) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = file
-                    .set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()));
-            }
-            #[cfg(not(unix))]
-            let _ = &meta;
-        }
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        server_err(format!("rename to {}: {e}", path.display()))
-    })
+    let result = if preserve_mode {
+        hermes_config::atomic_write_preserving_mode(path, bytes, 0o644)
+    } else {
+        hermes_config::atomic_write_with_mode(path, bytes, 0o644)
+    };
+    result.map_err(|e| server_err(e.to_string()))
 }
 
 fn write_result(root: &Path, target: &Path) -> Response {

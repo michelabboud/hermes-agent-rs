@@ -90,9 +90,9 @@ use hermes_agent::policy::{
     DEFAULT_DENIAL_BREAKER_THRESHOLD, config_breaker_threshold, fnmatch_basename,
 };
 use hermes_agent::policy::{
-    PolicySnapshot, config_string_list_top, locked_python_refusal, locked_terminal_refusal,
-    locked_write_refusal, protected_instruction_label, read_profile_config, user_home,
-    write_approval_class, write_candidates, yolo_env_enabled,
+    PolicySnapshot, config_string_list_top, effective_terminal_cwd, locked_python_refusal,
+    locked_terminal_refusal_at, locked_write_refusal, protected_instruction_label,
+    read_profile_config, user_home, write_approval_class, write_candidates, yolo_env_enabled,
 };
 
 /// BLOCKED envelope text when the user answers Deny on the card.
@@ -308,41 +308,18 @@ pub fn approval_status_snapshot(
     }
 }
 
-/// Same-directory temp file + fsync + rename, so config readers
-/// never see a partial file (mirrors the TUI's atomic config writes).
-fn atomic_write_file(path: &Path, data: &str) -> Result<(), String> {
-    use std::io::Write;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("cannot write {}: no file name", path.display()))?;
-    let mut tmp = path.to_path_buf();
-    tmp.set_file_name(format!("{file_name}.tmp-{}", std::process::id()));
-    let write = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(data.as_bytes())?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-        }
-        std::fs::rename(&tmp, path)
-    })();
-    match write {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("cannot write {}: {e}", path.display()))
-        }
-    }
-}
-
 /// Persist `keys` into the top-level `command_allowlist` of the
 /// profile's `config.yaml`: existing entries are kept (only-add),
 /// the union is deduplicated and sorted. A malformed existing
 /// config is refused rather than clobbered.
+///
+/// Routed through the shared config write path: the owned-flock
+/// `<home>/config.yaml.lock` is held across the re-read, merge,
+/// and atomic write (temp created `O_EXCL` with the preserved
+/// mode — `0600` for a new config — from birth, never `0644`),
+/// so a concurrent TUI/dashboard writer's edits survive ours.
 pub fn persist_allowlist_keys(home: &Path, keys: &[String]) -> Result<(), String> {
+    let _lock = hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string())?;
     let config = read_profile_config(home);
     if config.malformed {
         return Err(format!(
@@ -370,7 +347,8 @@ pub fn persist_allowlist_keys(home: &Path, keys: &[String]) -> Result<(), String
     );
     let emitted = hermes_yaml::emit_yaml(&root)
         .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
-    atomic_write_file(&home.join("config.yaml"), &emitted)
+    hermes_config::atomic_write_config_file(&home.join("config.yaml"), emitted.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", home.join("config.yaml").display()))
 }
 
 /// One approval ask handed from a turn task to the TUI runner:
@@ -1214,10 +1192,22 @@ impl GatedRegistry {
         let snapshot = build_policy_snapshot(&self.profile_home, &self.state);
         // Lock hard-deny before classification: a locked-skill
         // write refuses even under yolo/allowlist/grants.
+        // Terminal relative paths judge from the call's effective
+        // cwd (its `workdir` argument resolved against the base),
+        // where the executor will run — never the base alone, so
+        // a workdir into a locked skill cannot smuggle a relative
+        // write past the lock. execute_code has no workdir and
+        // always runs from the base in this build.
         let lock_refusal = if python {
             locked_python_refusal(&command, &self.base_dir, &snapshot)
         } else {
-            locked_terminal_refusal(&command, &self.base_dir, &snapshot)
+            let cwd = effective_terminal_cwd(
+                &self.base_dir,
+                call.arguments
+                    .get("workdir")
+                    .and_then(serde_json::Value::as_str),
+            );
+            locked_terminal_refusal_at(&command, &cwd, &snapshot)
         };
         if let Some(text) = lock_refusal {
             return Ok(blocked_envelope(format!("BLOCKED: {text}")));
@@ -3206,5 +3196,66 @@ mod tests {
             assert_eq!(out["content"], "ran", "read {cmd:?} got {out}");
         }
         assert_eq!(spy.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn locked_skill_terminal_write_via_workdir_blocked_even_under_yolo() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let alpha_dir = home.join("skills").join("alpha");
+        let _skill = lock_test_skill(home, "alpha", "alpha");
+        set_lock(home, "alpha", true);
+        let spy = SpyRegistry::new();
+        let state = Arc::new(ApprovalState::default());
+        state.set_yolo(true);
+        let reg = gated(
+            home,
+            &spy,
+            ChoicePrompt::new(ApprovalChoice::Deny(None)),
+            state,
+        );
+        // Relative write judged from the base dir misses the
+        // lock; the call's workdir lands it inside the locked
+        // skill where the executor runs. The lock refuses even
+        // under yolo (lock guard precedes every allow path).
+        let workdir_call = ToolCall {
+            name: hermes_tools::TERMINAL_NAME.to_owned(),
+            arguments: serde_json::json!({
+                "command": "rm notes.txt",
+                "workdir": "skills/alpha",
+            }),
+        };
+        let out = reg.dispatch(workdir_call).await.unwrap();
+        assert!(
+            blocked_text(&out).contains("is locked"),
+            "workdir escape must refuse: {out}"
+        );
+        assert_eq!(spy.count(), 0, "inner must never run the locked write");
+        // Absolute workdir into the locked skill refuses too.
+        let abs_call = ToolCall {
+            name: hermes_tools::TERMINAL_NAME.to_owned(),
+            arguments: serde_json::json!({
+                "command": "echo x > new.txt",
+                "workdir": alpha_dir.display().to_string(),
+            }),
+        };
+        let out = reg.dispatch(abs_call).await.unwrap();
+        assert!(
+            blocked_text(&out).contains("is locked"),
+            "absolute workdir escape must refuse: {out}"
+        );
+        assert_eq!(spy.count(), 0);
+        // A read-only command via the same workdir still runs
+        // (the lock refuses writes, not reads).
+        let ok_call = ToolCall {
+            name: hermes_tools::TERMINAL_NAME.to_owned(),
+            arguments: serde_json::json!({
+                "command": "ls -la",
+                "workdir": "skills/alpha",
+            }),
+        };
+        let out = reg.dispatch(ok_call).await.unwrap();
+        assert_eq!(out["content"], "ran", "read via workdir passes: {out}");
+        assert_eq!(spy.count(), 1);
     }
 }
