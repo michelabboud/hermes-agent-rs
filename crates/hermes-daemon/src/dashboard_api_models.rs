@@ -2584,6 +2584,66 @@ pub async fn list_credentials_pool(
     Json(credentials_pool_value(&rows)).into_response()
 }
 
+/// `DELETE /api/credentials/pool/{provider}/{index}` — upstream
+/// `remove_credential_pool_entry`: remove exactly one entry by
+/// its 1-based list index (same ordering as
+/// [`list_credentials_pool`]: keys sorted, grouped by provider).
+/// Out-of-range indexes are a 404 and change nothing. The
+/// upstream sticky source-suppression registry has no Rust
+/// counterpart: entries here live only in the profile's own
+/// `credentials.db`, so deleting the row is the whole removal.
+pub async fn delete_credentials_pool_entry(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath((provider, index)): AxPath<(String, String)>,
+) -> Response {
+    let provider = provider.trim().to_lowercase();
+    let index: i64 = match index.trim().parse() {
+        Ok(v) => v,
+        Err(_) => return not_found("No pool entry at that index"),
+    };
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let rows = match credential_rows(&home) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let group: Vec<&(String, String)> = rows
+        .iter()
+        .filter(|row| credential_provider_for(&row.0) == provider)
+        .collect();
+    if index < 1 || index as usize > group.len() {
+        return not_found("No pool entry at that index");
+    }
+    let key = group[(index - 1) as usize].0.clone();
+    let db = home.join("credentials.db");
+    let store = match hermes_secrets::CredentialsStore::open(&db) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open own credentials.db: {e}")),
+    };
+    match store.delete(&key) {
+        Ok(true) => {}
+        Ok(false) => return not_found("No pool entry at that index"),
+        Err(e) => return server_err(format!("delete credential pool entry: {e}")),
+    }
+    drop(store);
+    let remaining = match credential_rows(&home) {
+        Ok(rows) => rows
+            .iter()
+            .filter(|row| credential_provider_for(&row.0) == provider)
+            .count(),
+        Err(e) => return e,
+    };
+    Json(json!({
+        "ok": true, "provider": provider, "count": remaining,
+        "cleaned": [], "hints": [],
+    }))
+    .into_response()
+}
+
 // ---- route registration ---------------------------------------------------------
 
 pub fn routes() -> axum::Router<crate::dashboard_api::DashboardState> {
@@ -2618,6 +2678,10 @@ pub fn routes() -> axum::Router<crate::dashboard_api::DashboardState> {
         .route("/api/providers/validate", post(validate_provider))
         .route("/api/credentials", get(list_credentials))
         .route("/api/credentials/pool", get(list_credentials_pool))
+        .route(
+            "/api/credentials/pool/{provider}/{index}",
+            delete(delete_credentials_pool_entry),
+        )
 }
 
 #[cfg(test)]
@@ -3241,6 +3305,71 @@ mod tests {
         assert_eq!(providers[0]["provider"], "anthropic");
         assert_eq!(providers[0]["entries"][0]["index"], 1);
         assert_eq!(providers[1]["provider"], "openai");
+    }
+
+    #[tokio::test]
+    async fn credentials_pool_delete_by_index_real() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let store = hermes_secrets::CredentialsStore::open(dir.path().join("credentials.db"))
+            .expect("open store");
+        for (key, value) in [
+            ("OPENAI_API_KEY", "openai-key-one-value"),
+            ("OPENAI_EXTRA_KEY", "openai-key-two-value"),
+            ("ANTHROPIC_API_KEY", "anthropic-key-value"),
+        ] {
+            store
+                .put(
+                    key,
+                    &secrecy::SecretString::new(value.to_string().into_boxed_str()),
+                )
+                .expect("put");
+        }
+        drop(store);
+        // Out-of-range index: 404 and nothing changes.
+        let resp = delete_credentials_pool_entry(
+            State(state.clone()),
+            uri("/api/credentials/pool/openai/5"),
+            AxPath(("openai".to_owned(), "5".to_owned())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_json(resp).await;
+        assert_eq!(body["detail"], "No pool entry at that index");
+        // Index 2 of provider openai removes exactly OPENAI_EXTRA_KEY
+        // (list order: OPENAI_API_KEY, OPENAI_EXTRA_KEY).
+        let resp = delete_credentials_pool_entry(
+            State(state.clone()),
+            uri("/api/credentials/pool/openai/2"),
+            AxPath(("OPENAI".to_owned(), "2".to_owned())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["provider"], "openai");
+        assert_eq!(body["count"], 1);
+        assert!(
+            !body.to_string().contains("openai-key-two"),
+            "response must never echo secrets: {body}"
+        );
+        let pool = body_json(
+            list_credentials_pool(State(state.clone()), uri("/api/credentials/pool")).await,
+        )
+        .await;
+        let rendered = pool.to_string();
+        assert!(!rendered.contains("OPENAI_EXTRA_KEY"), "{rendered}");
+        assert!(rendered.contains("OPENAI_API_KEY"), "{rendered}");
+        assert!(rendered.contains("ANTHROPIC_API_KEY"), "{rendered}");
+        // Deleting the anthropic entry leaves count 0 for it.
+        let resp = delete_credentials_pool_entry(
+            State(state.clone()),
+            uri("/api/credentials/pool/anthropic/1"),
+            AxPath(("anthropic".to_owned(), "1".to_owned())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["count"], 0);
     }
 
     #[tokio::test]

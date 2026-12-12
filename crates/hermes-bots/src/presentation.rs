@@ -39,6 +39,10 @@ fn failure_text(error: &AdapterFailure) -> String {
         AdapterFailure::Platform { message } => message.clone(),
         AdapterFailure::Unavailable(message) => message.clone(),
         AdapterFailure::Malformed { detail } => detail.clone(),
+        AdapterFailure::Unsupported {
+            platform,
+            operation,
+        } => format!("NOT sent: unsupported operation {operation} on platform {platform}"),
     }
 }
 

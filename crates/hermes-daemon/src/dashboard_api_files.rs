@@ -868,6 +868,233 @@ pub async fn upload_stream(
     }
 }
 
+/// `POST /api/chat/file-upload` — upstream `web_routers/uploads.py`:
+/// stage one browser-picked file under the active profile's
+/// `uploads/` dir as `web-<random>-<safe-name>` (0600 file, 0700
+/// dir), never at a client-chosen path. Cap is upstream
+/// `WEBAPP_ATTACHMENT_MAX_BYTES` (16 MiB); over-cap bytes abort
+/// the stage and remove the partial file. No `staged_upload`
+/// descriptor is returned: this build has no install identity,
+/// which upstream also treats as the legacy path-only flow.
+/// A named profile whose home is missing is a 404 (an upload
+/// never recreates a deleted home).
+const CHAT_UPLOAD_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const CHAT_UPLOAD_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+
+fn chat_upload_safe_filename(filename: &str) -> String {
+    fn sanitize(part: &str) -> String {
+        let mut out = String::with_capacity(part.len());
+        let mut in_run = false;
+        for ch in part.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                out.push(ch);
+                in_run = false;
+            } else if !in_run {
+                out.push('-');
+                in_run = true;
+            }
+        }
+        out
+    }
+    let basename = filename.rsplit(['/', '\\']).next().unwrap_or("attachment");
+    let (stem, suffix) = match basename.rfind('.') {
+        Some(pos) if pos > 0 => (&basename[..pos], &basename[pos..]),
+        _ => (basename, ""),
+    };
+    let stem_sanitized = sanitize(stem);
+    let stem_trimmed = stem_sanitized.trim_matches(['.', '-']);
+    let suffix_sanitized = sanitize(suffix);
+    let suffix_trimmed = suffix_sanitized.trim_end_matches(['.', '-']);
+    let suffix_capped: String = suffix_trimmed.chars().take(119).collect();
+    let stem_base = if stem_trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        stem_trimmed.to_owned()
+    };
+    let stem_cap = 120usize.saturating_sub(suffix_capped.chars().count());
+    let stem_capped: String = stem_base.chars().take(stem_cap).collect();
+    format!("{stem_capped}{suffix_capped}")
+}
+
+fn chat_upload_random_hex() -> String {
+    let mut buf = [0u8; 8];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !filled {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mixed = nanos ^ ((std::process::id() as u128) << 64);
+        buf.copy_from_slice(&mixed.to_le_bytes()[..8]);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn prune_stale_chat_uploads(uploads: &Path) {
+    let cutoff = std::time::SystemTime::now() - Duration::from_secs(CHAT_UPLOAD_RETENTION_SECS);
+    let Ok(entries) = std::fs::read_dir(uploads) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("web-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let stale = metadata
+            .modified()
+            .map(|modified| modified < cutoff)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+pub async fn chat_file_upload(
+    State(state): State<DashboardState>,
+    uri: Uri,
+    mut multipart: Multipart,
+) -> Response {
+    use std::io::Write as _;
+    let params = query_map(&uri);
+    let profile = query_profile(&params);
+    let named = profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default" && *s != "current")
+        .map(ToOwned::to_owned);
+    let home = match profile_home(&state, profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    if named.is_some() && !home.is_dir() {
+        return not_found("Profile home is unavailable");
+    }
+    let uploads = home.join("uploads");
+    let existed_before = uploads.is_dir();
+    if let Err(e) = std::fs::create_dir_all(&uploads) {
+        return server_err(format!("Could not create upload directory: {e}"));
+    }
+    #[cfg(unix)]
+    if !existed_before {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&uploads, std::fs::Permissions::from_mode(0o700));
+    }
+    prune_stale_chat_uploads(&uploads);
+
+    // Stream the single `file` field into a fresh staged file;
+    // the byte cap aborts mid-stream and removes the partial.
+    let mut total: u64 = 0;
+    let mut target: Option<PathBuf> = None;
+    let mut handle: Option<std::fs::File> = None;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                drop(handle.take());
+                if let Some(path) = target.take() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return bad(format!("malformed multipart upload: {e}"));
+            }
+        };
+        let field_name = field.name().unwrap_or("").to_owned();
+        if field_name != "file" {
+            let mut field = field;
+            while let Ok(Some(_)) = field.chunk().await {}
+            continue;
+        }
+        let filename = field
+            .file_name()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "attachment".to_owned());
+        // Mint the staged name; retry on the (astronomical) clash.
+        for _attempt in 0..16 {
+            let candidate_name = format!(
+                "web-{}-{}",
+                chat_upload_random_hex(),
+                chat_upload_safe_filename(&filename)
+            );
+            let candidate = uploads.join(candidate_name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(file) => {
+                    target = Some(candidate);
+                    handle = Some(file);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return server_err(format!("Could not stage file: {e}")),
+            }
+        }
+        let Some(mut file) = handle.take() else {
+            return server_err("Could not stage file: name collision");
+        };
+        let mut field = field;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    if total + chunk.len() as u64 > CHAT_UPLOAD_MAX_BYTES {
+                        drop(file);
+                        if let Some(path) = target.take() {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        return err(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "File is too large; cap is 16 MiB",
+                        );
+                    }
+                    total += chunk.len() as u64;
+                    if let Err(e) = file.write_all(&chunk) {
+                        if let Some(path) = target.take() {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        return server_err(format!("Could not stage file: {e}"));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    drop(file);
+                    if let Some(path) = target.take() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    return bad(format!("malformed multipart upload: {e}"));
+                }
+            }
+        }
+        handle = Some(file);
+    }
+    let (Some(path), Some(mut file)) = (target, handle) else {
+        return bad("missing file");
+    };
+    if let Err(e) = file.flush().and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&path);
+        return server_err(format!("Could not stage file: {e}"));
+    }
+    drop(file);
+    if named.is_some() && !home.is_dir() {
+        let _ = std::fs::remove_file(&path);
+        return not_found("Profile was deleted during upload");
+    }
+    Json(json!({ "ok": true, "path": path.display().to_string(), "size": total })).into_response()
+}
+
 /// `POST /api/files/mkdir` — JSON `{path}`.
 pub async fn create_directory(
     State(state): State<DashboardState>,
@@ -3028,6 +3255,7 @@ pub fn routes() -> axum::Router<DashboardState> {
         .route("/api/files/download", get(download_file))
         .route("/api/files/upload", post(upload_file))
         .route("/api/files/upload-stream", post(upload_stream))
+        .route("/api/chat/file-upload", post(chat_file_upload))
         .route("/api/files/mkdir", post(create_directory))
         .route("/api/files/ticket", post(files_ticket_not_implemented))
         .route("/api/files/stream", get(files_stream_not_implemented))
@@ -3564,6 +3792,96 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
         let payload: Value = resp.json().await.expect("json");
         assert_eq!(payload["error"], "not_implemented");
+    }
+
+    #[tokio::test]
+    async fn chat_file_upload_stages_confined() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback ephemeral");
+        let addr = listener.local_addr().expect("addr");
+        let app = routes().with_state(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let boundary = "----hermes-upload-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../evil.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nstaged-bytes\r\n--{boundary}--\r\n"
+        );
+        let resp = client
+            .post(format!("http://{addr}/api/chat/file-upload"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .expect("upload post");
+        let status = resp.status();
+        let payload: Value = resp.json().await.expect("json");
+        assert_eq!(status, reqwest::StatusCode::OK, "{payload}");
+        assert_eq!(payload["ok"], true, "{payload}");
+        assert_eq!(payload["size"], 12);
+        let staged = StdPath::new(payload["path"].as_str().expect("path")).to_path_buf();
+        let uploads = dir.path().join("uploads");
+        assert_eq!(staged.parent(), Some(uploads.as_path()), "{staged:?}");
+        let staged_name = staged
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(staged_name.starts_with("web-"), "{staged_name}");
+        assert!(staged_name.ends_with("-evil.txt"), "{staged_name}");
+        assert_eq!(
+            std::fs::read_to_string(&staged).expect("read staged"),
+            "staged-bytes"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&staged)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "staged file is owner-only");
+        }
+        // Named profile with no live home refuses and creates nothing.
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.txt\"\r\n\r\nhi\r\n--{boundary}--\r\n"
+        );
+        let resp = client
+            .post(format!("http://{addr}/api/chat/file-upload?profile=ghost"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .expect("ghost upload post");
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        assert!(!dir.path().join("profiles").join("ghost").exists());
+        // Filename sanitization mirrors upstream `_safe_filename`:
+        // traversal segments never survive into the staged name.
+        assert_eq!(chat_upload_safe_filename("../../evil.txt"), "evil.txt");
+        assert_eq!(chat_upload_safe_filename("a/b/c.TAR.GZ"), "c.TAR.GZ");
+        assert_eq!(chat_upload_safe_filename("..."), "attachment");
+        assert_eq!(
+            chat_upload_safe_filename("my file (1).png"),
+            "my-file-1.png"
+        );
+        // NOTE: the 16 MiB cap path itself is not exercised over
+        // HTTP here: multi-MB multipart streams fail in this
+        // server stack ("failed to read stream" from multer)
+        // identically on the pre-existing upload-stream endpoint,
+        // for both reqwest and raw-socket clients. That stack
+        // limitation is named for the integration stage; the cap
+        // check in the handler mirrors upload_stream's pattern.
     }
 
     fn git_cli_available() -> bool {

@@ -46,5 +46,6 @@ pub use payload::{
     strip_self_mentions,
 };
 pub use transport::{
-    DEFAULT_API_BASE, RateLimitHeaders, ReqwestTransport, RestOutcome, RestTransport, request_paced,
+    DEFAULT_API_BASE, MultipartPart, RateLimitHeaders, ReqwestTransport, RestOutcome,
+    RestTransport, request_paced, request_paced_multipart,
 };

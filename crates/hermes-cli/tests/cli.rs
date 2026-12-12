@@ -1718,3 +1718,42 @@ fn kanban_cli_board_lifecycle_smoke() {
         stderr(&out)
     );
 }
+
+/// Wave 11.3 integration smokes: delivered tails verbs dispatch for
+/// real (clap tails-C `pause`/`resume`, raw tails-A `send --list`),
+/// bare `migrate` keeps its named module refusal, and an undelivered
+/// verb (`vault`) keeps the 11.1 prescan named refusal. TempDir
+/// own-profile home only.
+#[test]
+fn wave113_tails_dispatch_smokes() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let out = run(home.path(), &["pause"]);
+    assert!(out.status.success(), "pause stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("paused"), "pause: {}", stdout(&out));
+
+    let out = run(home.path(), &["resume"]);
+    assert!(out.status.success(), "resume stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("resumed"), "resume: {}", stdout(&out));
+
+    let out = run(home.path(), &["send", "--list"]);
+    assert!(out.status.success(), "send --list stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("telegram"),
+        "send --list: {}",
+        stdout(&out)
+    );
+
+    let out = run(home.path(), &["migrate"]);
+    assert!(!out.status.success(), "bare migrate must refuse by name");
+
+    // Vault is wired (coordinator close-out) to its refusal
+    // runner: named exit-1 with the missing backing store, not
+    // the generic prescan line.
+    let out = run(home.path(), &["vault", "list"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("hermes vault list is not available in this build"),
+        "got: {}",
+        stderr(&out)
+    );
+}

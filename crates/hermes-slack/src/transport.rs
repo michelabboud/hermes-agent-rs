@@ -65,6 +65,20 @@ pub trait SocketStream: Send + Sync {
 pub trait SlackTransport: Send + Sync {
     /// `chat.postMessage`; returns the sent message `ts`.
     async fn post_message(&self, payload: &Value) -> Result<String, TransportError>;
+    /// Generic Web API call (`chat.update`, `conversations.info`,
+    /// `files.getUploadURLExternal`, …); returns the decoded body on
+    /// `ok: true`. Default: named refusal so minimal transports keep
+    /// compiling.
+    async fn api_call(&self, method: &str, _payload: &Value) -> Result<Value, TransportError> {
+        Err(TransportError::Api(format!(
+            "api_call unsupported: {method}"
+        )))
+    }
+    /// PUT raw bytes at a pre-signed upload URL (Slack external
+    /// upload flow). Default: named refusal.
+    async fn put_bytes(&self, _url: &str, _bytes: &[u8]) -> Result<(), TransportError> {
+        Err(TransportError::Api("put_bytes unsupported".to_owned()))
+    }
     /// `apps.connections.open`; returns the Socket Mode websocket URL.
     async fn open_socket_url(&self) -> Result<String, TransportError>;
     /// Dial a Socket Mode websocket URL.
@@ -97,8 +111,50 @@ impl HttpTransport {
     }
 }
 
+const API_BASE: &str = "https://slack.com/api";
+
 #[async_trait]
 impl SlackTransport for HttpTransport {
+    async fn api_call(&self, method: &str, payload: &Value) -> Result<Value, TransportError> {
+        let url = format!("{API_BASE}/{method}");
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.bot_token)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| TransportError::Malformed(e.to_string()))?;
+        if body.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(body)
+        } else {
+            Err(TransportError::Api(slack_error_code(&body)))
+        }
+    }
+
+    async fn put_bytes(&self, url: &str, bytes: &[u8]) -> Result<(), TransportError> {
+        // Pre-signed Slack upload URL: no Authorization header (the
+        // URL itself is the capability); never log the URL.
+        let resp = self
+            .client
+            .put(url)
+            .header("Content-Type", "application/octet-stream")
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(TransportError::Api(format!("upload http status {status}")))
+        }
+    }
+
     async fn post_message(&self, payload: &Value) -> Result<String, TransportError> {
         let resp = self
             .client
@@ -306,9 +362,15 @@ type FakeChannelPair = (mpsc::Sender<String>, mpsc::Receiver<String>);
 
 /// Scriptable in-memory [`SlackTransport`]. Records every post, socket
 /// frame, and fetch so tests can assert on behaviour without any network.
+type ApiCallLog = Vec<(String, Value)>;
+type PutCallLog = Vec<(String, Vec<u8>)>;
+
 pub struct FakeTransport {
     posted: Arc<Mutex<Vec<Value>>>,
     post_script: Arc<Mutex<VecDeque<Result<String, TransportError>>>>,
+    api_calls: Arc<Mutex<ApiCallLog>>,
+    api_script: Arc<Mutex<VecDeque<Result<Value, TransportError>>>>,
+    put_calls: Arc<Mutex<PutCallLog>>,
     post_counter: Arc<AtomicUsize>,
     sent_frames: Arc<Mutex<Vec<String>>>,
     socket_closed: Arc<AtomicBool>,
@@ -333,6 +395,9 @@ impl FakeTransport {
         Self {
             posted: Arc::new(Mutex::new(Vec::new())),
             post_script: Arc::new(Mutex::new(VecDeque::new())),
+            api_calls: Arc::new(Mutex::new(Vec::new())),
+            api_script: Arc::new(Mutex::new(VecDeque::new())),
+            put_calls: Arc::new(Mutex::new(Vec::new())),
             post_counter: Arc::new(AtomicUsize::new(0)),
             sent_frames: Arc::new(Mutex::new(Vec::new())),
             socket_closed: Arc::new(AtomicBool::new(false)),
@@ -378,6 +443,23 @@ impl FakeTransport {
         self.posted.lock().expect("posted lock").clone()
     }
 
+    /// Queue the result of the next `api_call` (FIFO). Unscripted
+    /// calls succeed with `{"ok":true}`.
+    pub fn queue_api_result(&self, result: Result<Value, TransportError>) {
+        self.api_script
+            .lock()
+            .expect("api script lock")
+            .push_back(result);
+    }
+
+    pub fn api_calls(&self) -> ApiCallLog {
+        self.api_calls.lock().expect("api calls lock").clone()
+    }
+
+    pub fn put_calls(&self) -> PutCallLog {
+        self.put_calls.lock().expect("put calls lock").clone()
+    }
+
     pub fn sent_frames(&self) -> Vec<String> {
         self.sent_frames.lock().expect("sent lock").clone()
     }
@@ -393,6 +475,25 @@ impl FakeTransport {
 
 #[async_trait]
 impl SlackTransport for FakeTransport {
+    async fn api_call(&self, method: &str, payload: &Value) -> Result<Value, TransportError> {
+        self.api_calls
+            .lock()
+            .expect("api calls lock")
+            .push((method.to_owned(), payload.clone()));
+        if let Some(result) = self.api_script.lock().expect("api script lock").pop_front() {
+            return result;
+        }
+        Ok(serde_json::json!({"ok": true}))
+    }
+
+    async fn put_bytes(&self, url: &str, bytes: &[u8]) -> Result<(), TransportError> {
+        self.put_calls
+            .lock()
+            .expect("put calls lock")
+            .push((url.to_owned(), bytes.to_vec()));
+        Ok(())
+    }
+
     async fn post_message(&self, payload: &Value) -> Result<String, TransportError> {
         self.posted
             .lock()

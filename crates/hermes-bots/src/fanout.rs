@@ -91,6 +91,14 @@ pub enum AdapterFailure {
         /// What was malformed.
         detail: String,
     },
+    /// The adapter does not support this operation (wave 11.3
+    /// rich-verb trait extension; nothing was attempted).
+    Unsupported {
+        /// Adapter platform id.
+        platform: String,
+        /// The operation the adapter refused.
+        operation: String,
+    },
 }
 
 impl AdapterFailure {
@@ -103,6 +111,13 @@ impl AdapterFailure {
             AdapterError::Malformed { detail, .. } => Self::Malformed {
                 detail: detail.clone(),
             },
+            AdapterError::Unsupported {
+                platform,
+                operation,
+            } => Self::Unsupported {
+                platform: platform.clone(),
+                operation: operation.clone(),
+            },
         }
     }
 }
@@ -113,6 +128,13 @@ impl std::fmt::Display for AdapterFailure {
             Self::Platform { message } => write!(f, "{message}"),
             Self::Unavailable(message) => write!(f, "adapter unavailable: {message}"),
             Self::Malformed { detail } => write!(f, "malformed payload: {detail}"),
+            Self::Unsupported {
+                platform,
+                operation,
+            } => write!(
+                f,
+                "unsupported operation {operation} on platform {platform}"
+            ),
         }
     }
 }

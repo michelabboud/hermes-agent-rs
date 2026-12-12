@@ -1,0 +1,2546 @@
+//! Wave 11.3 CLI verb tails A: `send`, `fallback`, `worktree`,
+//! `config migrate` (the config-migration ladder wiring), and `lsp`.
+//!
+//! Integration contract (the dispatch stage in `main.rs` calls this
+//! before the 11.1 prescan refusal for these heads):
+//!
+//! ```ignore
+//! if let Some(code) = cli_tails_a::run_tails_a_verb(
+//!     head, &rest_args, &paths.profile_home, &secrets,
+//! ).await {
+//!     return code;
+//! }
+//! ```
+//!
+//! `head` is the lowercase top-level verb; `args` is the raw argv
+//! after `head` (for `head == "config"`, `args[0]` is the config
+//! sub-verb and only `migrate` is claimed here). `secrets` is the
+//! caller's [`ProfileSecrets`] snapshot (the same one chat turns
+//! use); handlers here never read the process environment or print
+//! secret values. Returns `None` when the head is not owned by this
+//! module so the caller falls through to its existing handling
+//! (including the named prescan refusal for undelivered verbs).
+//! Exit codes: 0 ok, 1 operational failure, 2 usage (send only,
+//! matching upstream `send_cmd.py`).
+#![allow(dead_code)] // entrypoints are wired by the integration stage
+
+use std::collections::BTreeMap;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use hermes_agent::turn_factory::ProfileSecrets;
+use serde_json::{Value, json};
+
+fn ok() -> ExitCode {
+    ExitCode::SUCCESS
+}
+fn fail() -> ExitCode {
+    ExitCode::FAILURE
+}
+fn usage() -> ExitCode {
+    ExitCode::from(2)
+}
+
+/// Dispatch one Wave 11.3 tail verb. See the module docs for the
+/// integration contract.
+pub async fn run_tails_a_verb(
+    head: &str,
+    args: &[String],
+    home: &Path,
+    secrets: &ProfileSecrets,
+) -> Option<ExitCode> {
+    match head.to_ascii_lowercase().as_str() {
+        "send" => Some(run_send(args, home, secrets).await),
+        "fallback" => Some(run_fallback(args, home)),
+        "worktree" => Some(run_worktree(args, home)),
+        "migrate" => Some(run_bare_migrate(args)),
+        "lsp" => Some(run_lsp(args, home)),
+        "config" => match args.first().map(|s| s.to_ascii_lowercase()) {
+            Some(sub) if sub == "migrate" => Some(run_config_migrate(&args[1..], home)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Shared config helpers (profile config.yaml via the TUI locked
+// atomic writer, so unknown keys survive writes untouched).
+// ---------------------------------------------------------------------
+
+fn read_config(home: &Path) -> Result<Value, String> {
+    crate::tui::read_profile_config(home)
+}
+
+fn write_config(home: &Path, patch: impl FnOnce(&mut Value)) -> Result<(), String> {
+    crate::tui::update_profile_config(home, patch)
+}
+
+fn cfg_str<'a>(doc: &'a Value, path: &[&str]) -> Option<&'a str> {
+    let mut cur = doc;
+    for seg in path {
+        cur = cur.get(*seg)?;
+    }
+    cur.as_str().filter(|s| !s.trim().is_empty())
+}
+
+/// `platforms.<id>.home_channel` (string id or `{chat_id}` map).
+fn config_home_chat(doc: &Value, platform: &str) -> Option<String> {
+    let hc = doc.get("platforms")?.get(platform)?.get("home_channel")?;
+    match hc {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Object(_) => hc
+            .get("chat_id")
+            .or_else(|| hc.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned()),
+        _ => None,
+    }
+}
+
+fn platform_enabled(doc: &Value, platform: &str) -> bool {
+    // Absent section means "not explicitly disabled": token presence
+    // decides configuration (upstream env-configured platforms).
+    match doc
+        .get("platforms")
+        .and_then(|p| p.get(platform))
+        .and_then(|p| p.get("enabled"))
+    {
+        Some(Value::Bool(b)) => *b,
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------
+// `hermes fallback` — the fallback provider chain.
+//
+// Upstream shape (fallback_config.py `get_fallback_chain`,
+// fallback_cmd.py `_write_chain`): effective chain = usable
+// `fallback_providers` entries in order, then usable legacy
+// `fallback_model` entries not duplicating an earlier route;
+// entries are `{provider, model, base_url?, api_mode?}` maps.
+// Writing the chain sets `fallback_providers` and drops the legacy
+// key, so there is one source of truth. Upstream `add`/`remove`
+// are TTY pickers; this build takes the selection as argv
+// (`add <provider> <model>`, `remove <index|provider>`) and refuses
+// picker-less forms by name instead of inventing a prompt.
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+struct FallbackEntry {
+    provider: String,
+    model: String,
+    base_url: Option<String>,
+    api_mode: Option<String>,
+}
+
+impl FallbackEntry {
+    fn identity(&self) -> (String, String, String) {
+        (
+            normalize_provider_id(&self.provider),
+            self.model.trim().to_lowercase(),
+            self.base_url
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('/')
+                .to_lowercase(),
+        )
+    }
+    fn describe(&self) -> String {
+        match &self.base_url {
+            Some(base) => format!("{}  (via {})  [{base}]", self.model, self.provider),
+            None => format!("{}  (via {})", self.model, self.provider),
+        }
+    }
+    fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("provider".into(), json!(self.provider));
+        map.insert("model".into(), json!(self.model));
+        if let Some(base) = &self.base_url {
+            map.insert("base_url".into(), json!(base));
+        }
+        if let Some(mode) = &self.api_mode {
+            map.insert("api_mode".into(), json!(mode));
+        }
+        Value::Object(map)
+    }
+}
+
+fn normalize_provider_id(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        // Legacy pre-rename ids (upstream fallback_config.py:22-42).
+        "opencode-zen" | "zen" => "opencode".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn entry_from_value(raw: &Value) -> Result<FallbackEntry, String> {
+    let Value::Object(map) = raw else {
+        return Err("not a {provider, model} mapping".to_owned());
+    };
+    let text = |key: &str| {
+        map.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let (Some(provider), Some(model)) = (text("provider"), text("model")) else {
+        let missing: Vec<&str> = ["provider", "model"]
+            .into_iter()
+            .filter(|k| text(k).is_none())
+            .collect();
+        return Err(format!("missing {}", missing.join(" and ")));
+    };
+    // base_url is normalized (trimmed, trailing slashes stripped);
+    // api_key/key_env are never carried into the chain we write.
+    let base_url = text("base_url").map(|b| b.trim_end_matches('/').to_owned());
+    Ok(FallbackEntry {
+        provider,
+        model,
+        base_url,
+        api_mode: text("api_mode"),
+    })
+}
+
+/// Effective chain plus dropped-entry diagnostics (location and
+/// reason only, never entry values — upstream
+/// `describe_dropped_fallback_entries`).
+fn read_fallback_chain(doc: &Value) -> (Vec<FallbackEntry>, Vec<String>) {
+    let mut chain: Vec<FallbackEntry> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for key in ["fallback_providers", "fallback_model"] {
+        let Some(raw) = doc.get(key) else { continue };
+        let declared: Vec<(String, &Value)> = match raw {
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| !is_blank_entry(v))
+                .map(|(i, v)| (format!("{key}[{i}]"), v))
+                .collect(),
+            _ if !is_blank_entry(raw) => vec![(key.to_owned(), raw)],
+            _ => Vec::new(),
+        };
+        for (where_, entry) in declared {
+            match entry_from_value(entry) {
+                Ok(parsed) => {
+                    if seen.insert(parsed.identity()) {
+                        chain.push(parsed);
+                    }
+                }
+                Err(reason) => dropped.push(format!("{where_}: {reason}")),
+            }
+        }
+    }
+    (chain, dropped)
+}
+
+fn is_blank_entry(v: &Value) -> bool {
+    matches!(v, Value::Null)
+        || (v.is_object() && v.as_object().is_some_and(|m| m.is_empty()))
+        || v.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
+fn primary_entry(doc: &Value) -> Option<FallbackEntry> {
+    let model_cfg = doc.get("model")?;
+    match model_cfg {
+        Value::Object(_) => {
+            let provider = cfg_str(doc, &["model", "provider"])?;
+            let model = cfg_str(doc, &["model", "default"])
+                .or_else(|| cfg_str(doc, &["model", "model"]))?;
+            Some(FallbackEntry {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                base_url: cfg_str(doc, &["model", "base_url"]).map(ToOwned::to_owned),
+                api_mode: cfg_str(doc, &["model", "api_mode"]).map(ToOwned::to_owned),
+            })
+        }
+        Value::String(s) if !s.trim().is_empty() => Some(FallbackEntry {
+            provider: String::new(),
+            model: s.trim().to_owned(),
+            base_url: None,
+            api_mode: None,
+        }),
+        _ => None,
+    }
+}
+
+fn fb_unavailable(verb: &str, reason: &str) -> ExitCode {
+    eprintln!(
+        "hermes fallback {verb}: not available in this build: {reason}. Nothing was changed."
+    );
+    fail()
+}
+
+fn run_fallback(args: &[String], home: &Path) -> ExitCode {
+    let (sub, rest): (String, &[String]) = match args.first() {
+        None => ("list".to_owned(), &[]),
+        Some(s) => (s.to_ascii_lowercase(), &args[1..]),
+    };
+    match sub.as_str() {
+        "" | "list" | "ls" | "show" => fallback_list(home),
+        "add" => fallback_add(home, rest),
+        "remove" | "rm" => fallback_remove(home, rest),
+        "clear" => fallback_clear(home, rest),
+        "check" => fallback_check(home, rest),
+        other => {
+            eprintln!(
+                "Unknown fallback subcommand: {other}\nUse one of: list, add, remove, clear, check"
+            );
+            fail()
+        }
+    }
+}
+
+fn load_chain_or_report(
+    home: &Path,
+    empty_message: &str,
+) -> Result<(Value, Vec<FallbackEntry>, Vec<String>), ExitCode> {
+    let doc = match read_config(home) {
+        Ok(doc) => doc,
+        Err(e) => {
+            eprintln!("Cannot read configuration: {e}. Nothing was changed.");
+            return Err(fail());
+        }
+    };
+    let (chain, dropped) = read_fallback_chain(&doc);
+    if chain.is_empty() {
+        if dropped.is_empty() {
+            println!("\n{empty_message}\n");
+        } else {
+            for line in &dropped {
+                println!("  ! {line}");
+            }
+            println!(
+                "\n  Declared fallback entries above are unusable (see hermes fallback check).\n"
+            );
+        }
+    }
+    Ok((doc, chain, dropped))
+}
+
+fn fallback_list(home: &Path) -> ExitCode {
+    let (doc, chain, dropped) =
+        match load_chain_or_report(home, "  No fallback providers configured.") {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+    if chain.is_empty() {
+        if dropped.is_empty() {
+            println!("  Add one with:  hermes fallback add <provider> <model>\n");
+        }
+        return ok();
+    }
+    println!();
+    if let Some(primary) = primary_entry(&doc) {
+        let prov = if primary.provider.is_empty() {
+            "?"
+        } else {
+            primary.provider.as_str()
+        };
+        println!("  Primary:   {}  (via {prov})\n", primary.model);
+    }
+    let noun = if chain.len() == 1 { "entry" } else { "entries" };
+    println!("  Fallback chain ({} {}):", chain.len(), noun);
+    for (i, entry) in chain.iter().enumerate() {
+        println!("    {}. {}", i + 1, entry.describe());
+    }
+    for line in &dropped {
+        println!("  ! dropped unusable entry: {line}");
+    }
+    println!("\n  Tried in order when the primary fails (rate-limit, 5xx, connection errors).");
+    ok()
+}
+
+fn fallback_add(home: &Path, rest: &[String]) -> ExitCode {
+    // Parse `add <provider> <model>` (or one `provider/model` token)
+    // plus `--base-url`/`--api-mode`. Upstream's picker form needs a
+    // TTY; without argv selection we refuse by name.
+    let mut positional: Vec<String> = Vec::new();
+    let mut base_url: Option<String> = None;
+    let mut api_mode: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--base-url" => {
+                let Some(v) = rest.get(i + 1) else {
+                    eprintln!(
+                        "hermes fallback add: --base-url needs a value. Nothing was changed."
+                    );
+                    return fail();
+                };
+                base_url = Some(v.clone());
+                i += 2;
+            }
+            "--api-mode" => {
+                let Some(v) = rest.get(i + 1) else {
+                    eprintln!(
+                        "hermes fallback add: --api-mode needs a value. Nothing was changed."
+                    );
+                    return fail();
+                };
+                api_mode = Some(v.clone());
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("hermes fallback add: unknown flag {other}. Nothing was changed.");
+                return fail();
+            }
+            other => {
+                positional.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+    let (provider, model) = match positional.as_slice() {
+        [p, m] => (p.clone(), m.clone()),
+        [single] => match single.split_once('/') {
+            Some((p, m)) if !p.is_empty() && !m.is_empty() => (p.to_owned(), m.to_owned()),
+            _ => {
+                return fb_unavailable(
+                    "add",
+                    "the interactive provider/model picker is not available in this build; \
+                     pass the selection as argv: `hermes fallback add <provider> <model>`",
+                );
+            }
+        },
+        _ => {
+            return fb_unavailable(
+                "add",
+                "the interactive provider/model picker is not available in this build; \
+                 pass the selection as argv: `hermes fallback add <provider> <model>`",
+            );
+        }
+    };
+    if provider.trim().is_empty() || model.trim().is_empty() {
+        eprintln!(
+            "hermes fallback add: provider and model must be non-empty. Nothing was changed."
+        );
+        return fail();
+    }
+    let new_entry = FallbackEntry {
+        provider: provider.trim().to_owned(),
+        model: model.trim().to_owned(),
+        base_url: base_url.map(|b| b.trim().trim_end_matches('/').to_owned()),
+        api_mode,
+    };
+    let doc = match read_config(home) {
+        Ok(doc) => doc,
+        Err(e) => {
+            eprintln!("Cannot read configuration: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    if let Some(primary) = primary_entry(&doc)
+        && !primary.provider.is_empty()
+        && primary.identity() == new_entry.identity()
+    {
+        println!(
+            "\n  Selected model matches the current primary ({}).",
+            new_entry.describe()
+        );
+        println!("  A provider cannot be a fallback for itself — no change.");
+        return ok();
+    }
+    let (mut chain, _dropped) = read_fallback_chain(&doc);
+    if chain.iter().any(|e| e.identity() == new_entry.identity()) {
+        println!(
+            "\n  {} is already in the fallback chain — skipped.",
+            new_entry.describe()
+        );
+        return ok();
+    }
+    chain.push(new_entry.clone());
+    let chain_json: Vec<Value> = chain.iter().map(FallbackEntry::to_json).collect();
+    let n = chain.len();
+    match write_config(home, move |root| {
+        let Value::Object(map) = root else { return };
+        map.insert("fallback_providers".into(), Value::Array(chain_json));
+        map.remove("fallback_model");
+    }) {
+        Ok(()) => {
+            println!("\n  Added fallback: {}", new_entry.describe());
+            println!("  Chain is now {n} long.\n");
+            ok()
+        }
+        Err(e) => {
+            eprintln!("Cannot write configuration: {e}. Nothing was changed.");
+            fail()
+        }
+    }
+}
+
+fn fallback_remove(home: &Path, rest: &[String]) -> ExitCode {
+    let mut selector: Vec<String> = rest.to_vec();
+    selector.retain(|a| !a.starts_with("--"));
+    if selector.len() > 2 || rest.iter().any(|a| a.starts_with("--")) {
+        eprintln!(
+            "Usage: hermes fallback remove [<index> | <provider> [model]]. Nothing was changed."
+        );
+        return fail();
+    }
+    let (doc, mut chain, _dropped) = match load_chain_or_report(
+        home,
+        "  No fallback providers configured — nothing to remove.",
+    ) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let _ = doc;
+    if chain.is_empty() {
+        return ok();
+    }
+    let idx = match selector.as_slice() {
+        [] => {
+            return fb_unavailable(
+                "remove",
+                "the interactive entry picker is not available in this build; \
+                 pass a 1-based index or provider: `hermes fallback remove <index|provider>`",
+            );
+        }
+        [one] => {
+            if let Ok(n) = one.parse::<usize>() {
+                if n == 0 || n > chain.len() {
+                    eprintln!(
+                        "hermes fallback remove: index {n} out of range (chain has {} entries). Nothing was changed.",
+                        chain.len()
+                    );
+                    return fail();
+                }
+                n - 1
+            } else {
+                match chain
+                    .iter()
+                    .position(|e| normalize_provider_id(&e.provider) == normalize_provider_id(one))
+                {
+                    Some(pos) => pos,
+                    None => {
+                        eprintln!(
+                            "hermes fallback remove: no fallback entry for provider '{one}'. Nothing was changed."
+                        );
+                        return fail();
+                    }
+                }
+            }
+        }
+        [provider, model] => {
+            match chain.iter().position(|e| {
+                normalize_provider_id(&e.provider) == normalize_provider_id(provider)
+                    && e.model.eq_ignore_ascii_case(model)
+            }) {
+                Some(pos) => pos,
+                None => {
+                    eprintln!(
+                        "hermes fallback remove: no fallback entry {provider} {model}. Nothing was changed."
+                    );
+                    return fail();
+                }
+            }
+        }
+        _ => unreachable!("selector length checked above"),
+    };
+    let removed = chain.remove(idx);
+    let chain_json: Vec<Value> = chain.iter().map(FallbackEntry::to_json).collect();
+    let remaining = chain.len();
+    match write_config(home, move |root| {
+        let Value::Object(map) = root else { return };
+        map.insert("fallback_providers".into(), Value::Array(chain_json));
+        map.remove("fallback_model");
+    }) {
+        Ok(()) => {
+            println!("\n  Removed fallback: {}", removed.describe());
+            if remaining > 0 {
+                println!("  Chain is now {remaining} entries long.\n");
+            } else {
+                println!("  Fallback chain is now empty.\n");
+            }
+            ok()
+        }
+        Err(e) => {
+            eprintln!("Cannot write configuration: {e}. Nothing was changed.");
+            fail()
+        }
+    }
+}
+
+fn fallback_clear(home: &Path, rest: &[String]) -> ExitCode {
+    if !rest.iter().any(|a| a == "--yes" || a == "-y") {
+        let (_doc, chain, _d) = match load_chain_or_report(
+            home,
+            "  No fallback providers configured — nothing to clear.",
+        ) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if chain.is_empty() {
+            return ok();
+        }
+        eprintln!(
+            "hermes fallback clear: refusing without --yes (upstream prompts [y/N]; \
+             this non-interactive build never prompts). Chain has {} entries. Nothing was changed.",
+            chain.len()
+        );
+        return fail();
+    }
+    let (_doc, chain, _d) = match load_chain_or_report(
+        home,
+        "  No fallback providers configured — nothing to clear.",
+    ) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if chain.is_empty() {
+        return ok();
+    }
+    match write_config(home, move |root| {
+        let Value::Object(map) = root else { return };
+        map.insert("fallback_providers".into(), Value::Array(Vec::new()));
+        map.remove("fallback_model");
+    }) {
+        Ok(()) => {
+            println!("\n  Fallback chain cleared.\n");
+            ok()
+        }
+        Err(e) => {
+            eprintln!("Cannot write configuration: {e}. Nothing was changed.");
+            fail()
+        }
+    }
+}
+
+fn fallback_check(home: &Path, rest: &[String]) -> ExitCode {
+    if rest.iter().any(|a| a == "--live") {
+        return fb_unavailable(
+            "check --live",
+            "live inference probing per fallback entry is not wired in this build (static check only)",
+        );
+    }
+    let as_json = rest.iter().any(|a| a == "--json");
+    let doc = match read_config(home) {
+        Ok(doc) => doc,
+        Err(e) => {
+            eprintln!("Cannot read configuration: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    let (chain, dropped) = read_fallback_chain(&doc);
+    if as_json {
+        println!(
+            "{}",
+            json!({
+                "entries": chain.iter().map(|e| json!({
+                    "provider": e.provider,
+                    "model": e.model,
+                    "base_url": e.base_url,
+                    "configured": true,
+                    "status": "ready (static)",
+                })).collect::<Vec<_>>(),
+                "dropped": dropped,
+            })
+        );
+    } else {
+        for entry in &chain {
+            println!("  ready (static)  {}", entry.describe());
+        }
+        for line in &dropped {
+            println!("  unusable  {line}");
+        }
+        if chain.is_empty() && dropped.is_empty() {
+            println!("  No fallback providers configured.");
+        }
+    }
+    if dropped.is_empty() { ok() } else { fail() }
+}
+
+// ---------------------------------------------------------------------
+// `hermes send` — pipe text to a configured messaging platform.
+//
+// Upstream (send_cmd.py) resolves credentials from the profile
+// `.env` + config and routes through the gateway's send tool
+// (bot-token path for built-in platforms). This build delivers
+// directly over each platform's bot HTTP API (the same calls the
+// telegram/discord/slack adapters make): Telegram `sendMessage`,
+// Discord `POST /channels/{id}/messages`, Slack `chat.postMessage`.
+// Tokens come only from the injected [`ProfileSecrets`] snapshot;
+// values are never printed. Optional `<PLATFORM>_API_BASE` secrets
+// override the API base (enterprise/self-hosted endpoints and the
+// loopback test stubs). `MEDIA:<path>` attachments: no rich-media
+// send exists for these adapters in this build, so the caption text
+// is sent and the skipped attachment is named on stderr; a message
+// that is only a MEDIA token is refused by name.
+// ---------------------------------------------------------------------
+
+struct SendPlatform {
+    id: &'static str,
+    token_env: &'static str,
+    home_env: &'static str,
+    base_env: &'static str,
+    default_base: &'static str,
+}
+
+const SEND_PLATFORMS: &[SendPlatform] = &[
+    SendPlatform {
+        id: "telegram",
+        token_env: "TELEGRAM_BOT_TOKEN",
+        home_env: "TELEGRAM_HOME_CHANNEL",
+        base_env: "TELEGRAM_API_BASE",
+        default_base: "https://api.telegram.org",
+    },
+    SendPlatform {
+        id: "discord",
+        token_env: "DISCORD_BOT_TOKEN",
+        home_env: "DISCORD_HOME_CHANNEL",
+        base_env: "DISCORD_API_BASE",
+        default_base: "https://discord.com/api/v10",
+    },
+    SendPlatform {
+        id: "slack",
+        token_env: "SLACK_BOT_TOKEN",
+        home_env: "SLACK_HOME_CHANNEL",
+        base_env: "SLACK_API_BASE",
+        default_base: "https://slack.com/api",
+    },
+];
+
+fn send_platform(id: &str) -> Option<&'static SendPlatform> {
+    SEND_PLATFORMS.iter().find(|p| p.id == id)
+}
+
+struct SendPlan {
+    platform: &'static SendPlatform,
+    chat: String,
+    thread: Option<String>,
+    text: String,
+    skipped_media: Vec<String>,
+    token: String,
+}
+
+/// Split `platform[:chat[:thread]]` (upstream send_cmd.py:254-259).
+fn parse_send_target(target: &str) -> Result<(String, Option<String>, Option<String>), String> {
+    let parts: Vec<&str> = target.split(':').collect();
+    let platform = parts
+        .first()
+        .copied()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if platform.is_empty() {
+        return Err("empty platform in target".to_owned());
+    }
+    if parts.len() > 3 {
+        return Err(format!(
+            "target '{target}' has too many ':' segments (expected platform[:chat[:thread]])"
+        ));
+    }
+    let seg = |i: usize| {
+        parts
+            .get(i)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    Ok((platform, seg(1), seg(2)))
+}
+
+/// Extract `MEDIA:<path>` tokens and `[[as_document]]` markers from
+/// the message text. Returns (caption, skipped_media_paths).
+fn extract_media(message: &str) -> (String, Vec<String>) {
+    let mut skipped = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    for token in message.split_whitespace() {
+        if let Some(path) = token.strip_prefix("MEDIA:") {
+            skipped.push(path.to_owned());
+        } else if token == "[[as_document]]" {
+            // Document-mode marker for a MEDIA attachment; with no
+            // rich send it changes nothing and is dropped with its
+            // attachment (named in the notice).
+        } else {
+            kept.push(token.to_owned());
+        }
+    }
+    (kept.join(" "), skipped)
+}
+
+fn resolve_send_plan(
+    target: &str,
+    message: &str,
+    home: &Path,
+    secrets: &ProfileSecrets,
+) -> Result<SendPlan, (String, bool)> {
+    // Err((message, is_usage))
+    let (platform_id, chat_seg, thread) = parse_send_target(target).map_err(|e| (e, true))?;
+    let Some(platform) = send_platform(&platform_id) else {
+        let known: Vec<&str> = SEND_PLATFORMS.iter().map(|p| p.id).collect();
+        return Err((
+            format!(
+                "unknown platform '{platform_id}' for hermes send: known platforms: {}",
+                known.join(", ")
+            ),
+            true,
+        ));
+    };
+    let doc = read_config(home).unwrap_or_else(|_| json!({}));
+    if !platform_enabled(&doc, platform.id) {
+        return Err((
+            format!(
+                "platform '{}' is disabled in {} (platforms.{}.enabled is false)",
+                platform.id,
+                home.join("config.yaml").display(),
+                platform.id
+            ),
+            false,
+        ));
+    }
+    let token = secrets
+        .get(platform.token_env)
+        .filter(|t| !t.trim().is_empty())
+        .map(ToOwned::to_owned);
+    let Some(token) = token else {
+        return Err((
+            format!(
+                "no {} configured for platform '{}' (set it in {} or the environment)",
+                platform.token_env,
+                platform.id,
+                home.join(".env").display()
+            ),
+            false,
+        ));
+    };
+    let chat = match chat_seg {
+        Some(c) if c.starts_with('#') => {
+            return Err((
+                format!(
+                    "unknown chat '{c}' for {}: channel names need channel-directory resolution, \
+                     which is not available in this build; use the numeric channel id",
+                    platform.id
+                ),
+                true,
+            ));
+        }
+        Some(c) => c,
+        None => secrets
+            .get(platform.home_env)
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_owned())
+            .or_else(|| config_home_chat(&doc, platform.id))
+            .ok_or_else(|| {
+                (
+                    format!(
+                        "unknown chat for {}: no chat in target and no home channel configured \
+                         (set {} or platforms.{}.home_channel in {})",
+                        platform.id,
+                        platform.home_env,
+                        platform.id,
+                        home.join("config.yaml").display()
+                    ),
+                    true,
+                )
+            })?,
+    };
+    let (text, skipped_media) = extract_media(message);
+    if text.trim().is_empty() && !skipped_media.is_empty() {
+        return Err((
+            format!(
+                "message contains only MEDIA attachment(s) ({}), and rich media send is not \
+                 available for {} in this build; no message was sent",
+                skipped_media.join(", "),
+                platform.id
+            ),
+            false,
+        ));
+    }
+    Ok(SendPlan {
+        platform,
+        chat,
+        thread,
+        text,
+        skipped_media,
+        token,
+    })
+}
+
+async fn deliver_send(plan: &SendPlan, secrets: &ProfileSecrets) -> Result<String, String> {
+    let base = secrets
+        .get(plan.platform.base_env)
+        .filter(|b| !b.trim().is_empty())
+        .map(|b| b.trim().trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| plan.platform.default_base.to_owned());
+    let client = reqwest::Client::new();
+    match plan.platform.id {
+        "telegram" => {
+            let mut body = json!({"chat_id": plan.chat, "text": plan.text});
+            if let Some(thread) = &plan.thread
+                && let Ok(n) = thread.parse::<i64>()
+            {
+                body["message_thread_id"] = json!(n);
+            }
+            let url = format!("{base}/bot{}/sendMessage", plan.token);
+            let resp = client
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("telegram send request failed: {e}"))?;
+            let status = resp.status();
+            let value: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("telegram send response unreadable: {e}"))?;
+            if !status.is_success() || value.get("ok").and_then(Value::as_bool) != Some(true) {
+                let desc = value
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown telegram error");
+                return Err(format!("telegram send failed ({status}): {desc}"));
+            }
+            Ok(value
+                .get("result")
+                .and_then(|r| r.get("message_id"))
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()))
+        }
+        "discord" => {
+            let url = format!("{base}/channels/{}/messages", plan.chat);
+            let resp = client
+                .post(&url)
+                .header("Authorization", format!("Bot {}", plan.token))
+                .header("Content-Type", "application/json")
+                .json(&json!({"content": plan.text}))
+                .send()
+                .await
+                .map_err(|e| format!("discord send request failed: {e}"))?;
+            let status = resp.status();
+            let value: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("discord send response unreadable: {e}"))?;
+            if !status.is_success() {
+                let msg = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown discord error");
+                return Err(format!("discord send failed ({status}): {msg}"));
+            }
+            Ok(value
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned())
+        }
+        "slack" => {
+            let mut body = json!({"channel": plan.chat, "text": plan.text});
+            if let Some(thread) = &plan.thread {
+                body["thread_ts"] = json!(thread);
+            }
+            let url = format!("{base}/chat.postMessage");
+            let resp = client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", plan.token))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("slack send request failed: {e}"))?;
+            let status = resp.status();
+            let value: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("slack send response unreadable: {e}"))?;
+            if !status.is_success() || value.get("ok").and_then(Value::as_bool) != Some(true) {
+                let err = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown slack error");
+                return Err(format!("slack send failed ({status}): {err}"));
+            }
+            Ok(value
+                .get("ts")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned())
+        }
+        other => Err(format!("unknown platform '{other}'")),
+    }
+}
+
+fn send_list(
+    home: &Path,
+    secrets: &ProfileSecrets,
+    filter: Option<&str>,
+    as_json: bool,
+) -> ExitCode {
+    let doc = read_config(home).unwrap_or_else(|_| json!({}));
+    let mut platforms = BTreeMap::new();
+    for p in SEND_PLATFORMS {
+        if let Some(f) = filter
+            && !p.id.eq_ignore_ascii_case(f.trim())
+        {
+            continue;
+        }
+        let configured = secrets
+            .get(p.token_env)
+            .is_some_and(|t| !t.trim().is_empty());
+        let home_set = secrets
+            .get(p.home_env)
+            .is_some_and(|v| !v.trim().is_empty())
+            || config_home_chat(&doc, p.id).is_some();
+        platforms.insert(
+            p.id.to_owned(),
+            json!({
+                "configured": configured,
+                "home_channel_set": home_set,
+                "enabled": platform_enabled(&doc, p.id),
+                "credential_env": p.token_env,
+                "home_env": p.home_env,
+            }),
+        );
+    }
+    if let Some(f) = filter
+        && platforms.is_empty()
+    {
+        let known: Vec<&str> = SEND_PLATFORMS.iter().map(|p| p.id).collect();
+        eprintln!(
+            "hermes send: no targets found for platform '{f}'. Known: {}",
+            known.join(", ")
+        );
+        return fail();
+    }
+    if as_json {
+        println!("{}", json!({"platforms": platforms}));
+        return ok();
+    }
+    if platforms.is_empty() {
+        println!("No messaging platforms configured (telegram/discord/slack bot tokens).");
+        return ok();
+    }
+    for (id, info) in &platforms {
+        let configured = info
+            .get("configured")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let home_set = info
+            .get("home_channel_set")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        println!(
+            "{id}: {} (credential {}, home channel {})",
+            if info
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            if configured { "set" } else { "missing" },
+            if home_set { "set" } else { "unset" },
+        );
+    }
+    ok()
+}
+
+async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> ExitCode {
+    let mut to: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut subject: Option<String> = None;
+    let mut mentions: Vec<String> = Vec::new();
+    let mut list_targets = false;
+    let mut quiet = false;
+    let mut as_json = false;
+    let mut dry_run = false;
+    let mut message_words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let take_value = |i: &mut usize, flag: &str| -> Option<String> {
+            let v = args.get(*i + 1).cloned();
+            if v.is_some() {
+                *i += 1;
+            } else {
+                eprintln!("hermes send: {flag} needs a value");
+            }
+            v
+        };
+        match arg {
+            "-t" | "--to" => match take_value(&mut i, arg) {
+                Some(v) => to = Some(v),
+                None => return usage(),
+            },
+            "-f" | "--file" => match take_value(&mut i, arg) {
+                Some(v) => file = Some(v),
+                None => return usage(),
+            },
+            "-s" | "--subject" => match take_value(&mut i, arg) {
+                Some(v) => subject = Some(v),
+                None => return usage(),
+            },
+            "--mention" => match take_value(&mut i, arg) {
+                Some(v) => mentions.push(v),
+                None => return usage(),
+            },
+            "-l" | "--list" => list_targets = true,
+            "-q" | "--quiet" => quiet = true,
+            "--json" => as_json = true,
+            "--dry-run" => dry_run = true,
+            other if other.starts_with("--to=") => to = Some(other[5..].to_owned()),
+            other if other.starts_with("--file=") => file = Some(other[7..].to_owned()),
+            other if other.starts_with("--subject=") => subject = Some(other[10..].to_owned()),
+            other if other.starts_with("--") => {
+                eprintln!("hermes send: unknown flag {other}");
+                return usage();
+            }
+            other => message_words.push(other.to_owned()),
+        }
+        i += 1;
+    }
+
+    if list_targets {
+        // `hermes send --list telegram`: the platform rides the
+        // message positional (upstream send_cmd.py:203-206).
+        let filter = message_words.first().map(String::as_str);
+        return send_list(home, secrets, filter, as_json);
+    }
+    let Some(target) = to.filter(|t| !t.trim().is_empty()) else {
+        eprintln!(
+            "hermes send: --to PLATFORM[:chat[:thread]] is required\n\
+             Examples:\n  hermes send --to telegram \"hello\"\n  \
+             hermes send --to discord:123456789 --file report.md\n  \
+             hermes send --list      # list available targets"
+        );
+        return usage();
+    };
+    if !mentions.is_empty() {
+        eprintln!(
+            "hermes send: --mention is only supported for WhatsApp targets, and WhatsApp \
+             send is not available in this build."
+        );
+        return usage();
+    }
+    // Message body: positional words, then --file, then piped stdin.
+    let positional = if message_words.is_empty() {
+        None
+    } else {
+        Some(message_words.join(" "))
+    };
+    let body: Option<String> = match (positional, &file) {
+        (Some(text), _) => Some(text),
+        (None, Some(path)) if path == "-" => {
+            use std::io::Read;
+            let mut buf = String::new();
+            match std::io::stdin().read_to_string(&mut buf) {
+                Ok(_) => Some(buf),
+                Err(e) => {
+                    eprintln!("hermes send: cannot read stdin: {e}");
+                    return usage();
+                }
+            }
+        }
+        (None, Some(path)) => match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                eprintln!("hermes send: cannot read {path}: {e}");
+                return usage();
+            }
+        },
+        (None, None) => {
+            if !std::io::stdin().is_terminal() {
+                use std::io::Read;
+                let mut buf = String::new();
+                match std::io::stdin().read_to_string(&mut buf) {
+                    Ok(_) => Some(buf),
+                    Err(e) => {
+                        eprintln!("hermes send: cannot read stdin: {e}");
+                        return usage();
+                    }
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let Some(mut message) = body.filter(|b| !b.trim().is_empty()) else {
+        eprintln!(
+            "hermes send: no message provided. Pass text as a positional argument, \
+             use --file PATH, or pipe data via stdin."
+        );
+        return usage();
+    };
+    if let Some(subject) = &subject {
+        message = format!("{subject}\n\n{}", message.trim_start());
+    }
+
+    let plan = match resolve_send_plan(&target, &message, home, secrets) {
+        Ok(plan) => plan,
+        Err((msg, is_usage)) => {
+            eprintln!("hermes send: {msg}");
+            return if is_usage { usage() } else { fail() };
+        }
+    };
+    if !plan.skipped_media.is_empty() {
+        eprintln!(
+            "hermes send: warning: MEDIA attachment(s) {} not sent: rich media send is not \
+             available for {} in this build (caption text only).",
+            plan.skipped_media.join(", "),
+            plan.platform.id
+        );
+    }
+    if dry_run {
+        let payload = json!({
+            "dry_run": true,
+            "platform": plan.platform.id,
+            "chat_id": plan.chat,
+            "thread_id": plan.thread,
+            "text": plan.text,
+            "skipped_media": plan.skipped_media,
+        });
+        if as_json {
+            println!("{payload}");
+        } else if !quiet {
+            println!(
+                "would send to {}:{}: {}",
+                plan.platform.id,
+                plan.chat,
+                plan.text.chars().take(120).collect::<String>()
+            );
+        }
+        return ok();
+    }
+    match deliver_send(&plan, secrets).await {
+        Ok(receipt) => {
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "success": true,
+                        "platform": plan.platform.id,
+                        "chat_id": plan.chat,
+                        "receipt": receipt,
+                    })
+                );
+            } else if !quiet {
+                println!(
+                    "sent {}:{} (receipt {receipt})",
+                    plan.platform.id, plan.chat
+                );
+            }
+            ok()
+        }
+        Err(e) => {
+            if as_json {
+                println!("{}", json!({"error": e}));
+            } else {
+                eprintln!("hermes send: {e}");
+            }
+            fail()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// `hermes worktree` — git worktree audit/create/remove/prune.
+//
+// Upstream (subcommands/worktree.py, worktree_cmd.py) exposes
+// list/prune/restore over the repo's `.worktrees/` trees with an
+// archive sweep. This build implements the git-native core those
+// verbs rest on: `list` (`git worktree list --porcelain`),
+// `create`/`remove` (real `git worktree add/remove`) for trees
+// under the profile's `worktrees/` dir, and `prune` (`git worktree
+// prune` stale registrations). The upstream archive/restore sweep
+// and merged-branch reclaim are not ported and refuse by name.
+// All git calls use argument vectors; names are validated so no
+// tree path can escape the profile worktrees root.
+// ---------------------------------------------------------------------
+
+fn git_run(repo: &Path, argv: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", &repo.to_string_lossy()])
+        .args(argv)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if err.is_empty() {
+            format!("git {} failed ({})", argv.join(" "), out.status)
+        } else {
+            err
+        })
+    }
+}
+
+fn git_toplevel(start: &Path) -> Result<PathBuf, String> {
+    let text = git_run(start, &["rev-parse", "--show-toplevel"])?;
+    let root = text.trim();
+    if root.is_empty() {
+        return Err(format!(
+            "{} is not inside a git repository",
+            start.display()
+        ));
+    }
+    Ok(PathBuf::from(root))
+}
+
+fn validate_worktree_name(name: &str) -> Result<(), String> {
+    let ok_first = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let ok_chars = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !ok_first || !ok_chars || name.contains("..") || name.len() > 64 {
+        return Err(format!(
+            "invalid worktree name '{name}': use 1-64 chars of [A-Za-z0-9._-], \
+             starting alphanumeric, with no '..' (paths cannot escape the worktrees directory)"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct WorktreeInfo {
+    path: String,
+    head: Option<String>,
+    branch: Option<String>,
+    detached: bool,
+    bare: bool,
+    locked: bool,
+    prunable: bool,
+}
+
+fn git_worktree_list(repo_root: &Path) -> Result<Vec<WorktreeInfo>, String> {
+    let text = git_run(repo_root, &["worktree", "list", "--porcelain"])?;
+    let mut out = Vec::new();
+    let mut cur: Option<WorktreeInfo> = None;
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(done) = cur.take() {
+                out.push(done);
+            }
+            cur = Some(WorktreeInfo {
+                path: path.trim().to_owned(),
+                head: None,
+                branch: None,
+                detached: false,
+                bare: false,
+                locked: false,
+                prunable: false,
+            });
+        } else if let Some(info) = cur.as_mut() {
+            if let Some(h) = line.strip_prefix("HEAD ") {
+                info.head = Some(h.trim().to_owned());
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                info.branch = Some(b.trim().to_owned());
+            } else if line == "detached" {
+                info.detached = true;
+            } else if line == "bare" {
+                info.bare = true;
+            } else if line.starts_with("locked") {
+                info.locked = true;
+            } else if line.starts_with("prunable") {
+                info.prunable = true;
+            }
+        }
+    }
+    if let Some(done) = cur.take() {
+        out.push(done);
+    }
+    Ok(out)
+}
+
+struct RepoFlag {
+    repo: Option<PathBuf>,
+    json: bool,
+    dry_run: bool,
+    force: bool,
+    older_than: Option<String>,
+    trees_only: bool,
+    branches_only: bool,
+    branch: Option<String>,
+    base: Option<String>,
+    path_override: Option<PathBuf>,
+    positional: Vec<String>,
+}
+
+fn parse_worktree_flags(rest: &[String]) -> Result<RepoFlag, String> {
+    let mut f = RepoFlag {
+        repo: None,
+        json: false,
+        dry_run: false,
+        force: false,
+        older_than: None,
+        trees_only: false,
+        branches_only: false,
+        branch: None,
+        base: None,
+        path_override: None,
+        positional: Vec::new(),
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        let take = |i: &mut usize, flag: &str| -> Result<String, String> {
+            let v = rest
+                .get(*i + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))?;
+            *i += 1;
+            Ok(v)
+        };
+        match arg {
+            "--json" => f.json = true,
+            "--dry-run" | "-n" => f.dry_run = true,
+            "--force" => f.force = true,
+            "--trees-only" => f.trees_only = true,
+            "--branches-only" => f.branches_only = true,
+            "--repo" => f.repo = Some(PathBuf::from(take(&mut i, arg)?)),
+            "--older-than" => f.older_than = Some(take(&mut i, arg)?),
+            "--branch" => f.branch = Some(take(&mut i, arg)?),
+            "--base" => f.base = Some(take(&mut i, arg)?),
+            "--path" => f.path_override = Some(PathBuf::from(take(&mut i, arg)?)),
+            other if other.starts_with("--repo=") => f.repo = Some(PathBuf::from(&other[7..])),
+            other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
+            other => f.positional.push(other.to_owned()),
+        }
+        i += 1;
+    }
+    Ok(f)
+}
+
+fn resolve_repo(flags: &RepoFlag) -> Result<PathBuf, String> {
+    let start = match &flags.repo {
+        Some(p) => p.clone(),
+        None => {
+            std::env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?
+        }
+    };
+    git_toplevel(&start)
+}
+
+fn run_worktree(args: &[String], home: &Path) -> ExitCode {
+    let (sub, rest): (String, &[String]) = match args.first() {
+        None => ("list".to_owned(), &[]),
+        Some(s) => (s.to_ascii_lowercase(), &args[1..]),
+    };
+    let flags = match parse_worktree_flags(rest) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("hermes worktree {sub}: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    match sub.as_str() {
+        "" | "list" | "ls" | "audit" => worktree_list(&flags),
+        "create" | "add" => worktree_create(&flags, home),
+        "remove" | "rm" => worktree_remove(&flags, home),
+        "prune" => worktree_prune(&flags),
+        "restore" => {
+            eprintln!(
+                "hermes worktree restore: not available in this build: the archive/restore \
+                 sweep is not wired in this build. Nothing was changed."
+            );
+            fail()
+        }
+        other => {
+            eprintln!("Unknown worktree action: {other}");
+            fail()
+        }
+    }
+}
+
+fn worktree_list(flags: &RepoFlag) -> ExitCode {
+    if let Some(days) = &flags.older_than
+        && days.parse::<f64>().map(|d| d < 0.0).unwrap_or(true)
+    {
+        eprintln!("hermes worktree list: --older-than must be a non-negative number of days.");
+        return fail();
+    }
+    let root = match resolve_repo(flags) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e} (or pass --repo <path>).");
+            return fail();
+        }
+    };
+    let trees = match git_worktree_list(&root) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("hermes worktree list: {e}");
+            return fail();
+        }
+    };
+    if flags.json {
+        println!(
+            "{}",
+            json!({
+                "repo": root.display().to_string(),
+                "trees": trees.iter().map(|t| json!({
+                    "path": t.path,
+                    "head": t.head,
+                    "branch": t.branch,
+                    "detached": t.detached,
+                    "bare": t.bare,
+                    "locked": t.locked,
+                    "prunable": t.prunable,
+                })).collect::<Vec<_>>(),
+            })
+        );
+        return ok();
+    }
+    if trees.is_empty() {
+        println!("No worktrees registered for {}.", root.display());
+        return ok();
+    }
+    for t in &trees {
+        let state = if t.prunable {
+            "prunable (stale registration)"
+        } else if t.locked {
+            "locked"
+        } else if t.bare {
+            "bare"
+        } else if t.detached {
+            "detached"
+        } else {
+            "ok"
+        };
+        let branch = t.branch.as_deref().unwrap_or("-");
+        let head = t
+            .head
+            .as_deref()
+            .map(|h| &h[..h.len().min(12)])
+            .unwrap_or("-");
+        println!("{}  [{}]  {}  {}", t.path, branch, head, state);
+    }
+    ok()
+}
+
+fn worktrees_root(home: &Path) -> PathBuf {
+    home.join("worktrees")
+}
+
+fn worktree_create(flags: &RepoFlag, home: &Path) -> ExitCode {
+    let Some(name) = flags.positional.first() else {
+        eprintln!(
+            "Usage: hermes worktree create <name> [--branch <branch>] [--base <ref>] [--repo <path>]"
+        );
+        return fail();
+    };
+    if let Err(e) = validate_worktree_name(name) {
+        eprintln!("hermes worktree create: {e}. Nothing was changed.");
+        return fail();
+    }
+    let root = match resolve_repo(flags) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e} (or pass --repo <path>). Nothing was changed.");
+            return fail();
+        }
+    };
+    let target = worktrees_root(home).join(name);
+    if target.exists() {
+        eprintln!(
+            "hermes worktree create: {} already exists. Nothing was changed.",
+            target.display()
+        );
+        return fail();
+    }
+    if let Some(parent) = target.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "hermes worktree create: cannot create {}: {e}",
+            parent.display()
+        );
+        return fail();
+    }
+    let branch = flags.branch.clone().unwrap_or_else(|| name.clone());
+    // Reuse the branch when it already exists; otherwise create it
+    // (optionally at --base). `git worktree add` decides nothing —
+    // the argv is explicit either way.
+    let branch_exists = git_run(
+        &root,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .is_ok();
+    let target_s = target.to_string_lossy().into_owned();
+    let mut argv: Vec<String> = vec!["worktree".into(), "add".into()];
+    if !branch_exists {
+        argv.push("-b".into());
+        argv.push(branch.clone());
+    }
+    argv.push(target_s);
+    if branch_exists {
+        argv.push(branch.clone());
+    } else if let Some(base) = &flags.base {
+        argv.push(base.clone());
+    }
+    let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match git_run(&root, &argv_ref) {
+        Ok(_) => {
+            println!(
+                "Created worktree {name} at {} (branch {branch})",
+                target.display()
+            );
+            ok()
+        }
+        Err(e) => {
+            eprintln!("hermes worktree create: {e}");
+            fail()
+        }
+    }
+}
+
+fn worktree_remove(flags: &RepoFlag, home: &Path) -> ExitCode {
+    let Some(name) = flags.positional.first() else {
+        eprintln!("Usage: hermes worktree remove <name> [--force] [--repo <path>]");
+        return fail();
+    };
+    if let Err(e) = validate_worktree_name(name) {
+        eprintln!("hermes worktree remove: {e}. Nothing was changed.");
+        return fail();
+    }
+    let root = match resolve_repo(flags) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e} (or pass --repo <path>). Nothing was changed.");
+            return fail();
+        }
+    };
+    let target = worktrees_root(home).join(name);
+    let registered = git_worktree_list(&root)
+        .map(|trees| {
+            trees.iter().any(|t| {
+                Path::new(&t.path) == target.as_path() || t.path == target.to_string_lossy()
+            })
+        })
+        .unwrap_or(false);
+    if !registered {
+        eprintln!(
+            "hermes worktree remove: no registered worktree at {} for {} (trees outside the \
+             profile worktrees directory are never removed by name). Nothing was changed.",
+            target.display(),
+            root.display()
+        );
+        return fail();
+    }
+    let target_s = target.to_string_lossy().into_owned();
+    let mut argv: Vec<&str> = vec!["worktree", "remove"];
+    if flags.force {
+        argv.push("--force");
+    }
+    argv.push(&target_s);
+    match git_run(&root, &argv) {
+        Ok(_) => {
+            println!("Removed worktree {name} at {}", target.display());
+            ok()
+        }
+        Err(e) => {
+            eprintln!(
+                "hermes worktree remove: {e} (retry with --force only if the tree is disposable)."
+            );
+            fail()
+        }
+    }
+}
+
+fn worktree_prune(flags: &RepoFlag) -> ExitCode {
+    if flags.branches_only {
+        eprintln!(
+            "hermes worktree prune: not available as --branches-only in this build: merged-branch \
+             reclaim (with the archive sweep) is not wired in this build. Nothing was changed."
+        );
+        return fail();
+    }
+    let root = match resolve_repo(flags) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e} (or pass --repo <path>). Nothing was changed.");
+            return fail();
+        }
+    };
+    let mut argv: Vec<&str> = vec!["worktree", "prune"];
+    if flags.dry_run {
+        argv.push("--dry-run");
+    }
+    let planned = match git_run(&root, &argv) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("hermes worktree prune: {e}");
+            return fail();
+        }
+    };
+    if flags.json {
+        println!(
+            "{}",
+            json!({
+                "repo": root.display().to_string(),
+                "dry_run": flags.dry_run,
+                "output": planned.trim(),
+            })
+        );
+        return ok();
+    }
+    if planned.trim().is_empty() {
+        println!(
+            "Nothing to reclaim — no stale worktree registrations{} in {}.",
+            if flags.dry_run { " (dry run)" } else { "" },
+            root.display()
+        );
+    } else {
+        print!("{planned}");
+        if !planned.ends_with('\n') {
+            println!();
+        }
+    }
+    eprintln!(
+        "note: merged-branch reclaim and the archive sweep are not wired in this build; \
+         only stale worktree registrations were {} (`hermes worktree prune`).",
+        if flags.dry_run { "planned" } else { "pruned" }
+    );
+    ok()
+}
+
+// ---------------------------------------------------------------------
+// `hermes config migrate` — the hermes-config migration ladder.
+//
+// Upstream `_cmd_config_migrate` (hermes_cli/config.py) runs
+// `migrate_config`: due ladder steps, backup-before-write, named
+// report. The Rust ladder already lives in `hermes-config`
+// (`migrate_config_file` writes `<config>.bak-v<from>` and only
+// rewrites on success); this verb wires it to the profile config.
+// `--dry-run` runs the pure ladder over a clone and writes nothing.
+// Bare `hermes migrate` upstream is the agent-import plugin (and
+// `migrate xai` the xAI retirement rewrite); neither is ported, so
+// both refuse by name here — the config ladder is `config migrate`.
+// ---------------------------------------------------------------------
+
+fn run_config_migrate(args: &[String], home: &Path) -> ExitCode {
+    let mut dry_run = false;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            other => {
+                eprintln!("hermes config migrate: unknown flag {other}. Nothing was changed.");
+                return fail();
+            }
+        }
+    }
+    let config_path = home.join("config.yaml");
+    if dry_run {
+        let text = match std::fs::read_to_string(&config_path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!(
+                    "Configuration is up to date (no config at {} reads as current version {}).",
+                    config_path.display(),
+                    hermes_config::CURRENT_CONFIG_VERSION
+                );
+                return ok();
+            }
+            Err(e) => {
+                eprintln!(
+                    "hermes config migrate: cannot read {}: {e}",
+                    config_path.display()
+                );
+                return fail();
+            }
+        };
+        let document = match hermes_yaml::parse_yaml_to_value(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "hermes config migrate: {} does not parse: {e}",
+                    config_path.display()
+                );
+                return fail();
+            }
+        };
+        let options = hermes_config::migrations::MigrationOptions::default();
+        let steps = hermes_config::default_migration_steps(&options);
+        match hermes_config::run_migrations(&document, &steps, &options) {
+            Ok(report) => {
+                if report.applied_steps.is_empty() && report.from_version == report.to_version {
+                    println!(
+                        "✓ Configuration is up to date (version {}). Dry run: nothing written.",
+                        report.to_version
+                    );
+                } else {
+                    println!(
+                        "Dry run: config version {} → {} ({} step(s) would run: {}). Nothing written.",
+                        report.from_version,
+                        report.to_version,
+                        report.applied_steps.len(),
+                        report
+                            .applied_steps
+                            .iter()
+                            .map(|v| format!("v{v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                ok()
+            }
+            Err(e) => {
+                eprintln!("hermes config migrate: {e}. Nothing was changed.");
+                fail()
+            }
+        }
+    } else {
+        match hermes_config::migrate_config_file(&config_path) {
+            Ok(outcome) => {
+                if outcome.wrote {
+                    println!(
+                        "✓ Configuration updated: version {} → {} ({} step(s): {}).",
+                        outcome.from_version,
+                        outcome.to_version,
+                        outcome.applied_steps.len(),
+                        outcome
+                            .applied_steps
+                            .iter()
+                            .map(|v| format!("v{v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    if let Some(backup) = &outcome.backup_path {
+                        println!("  Backup: {}", backup.display());
+                    }
+                } else {
+                    println!(
+                        "✓ Configuration is up to date (version {}).",
+                        outcome.to_version
+                    );
+                }
+                for warning in &outcome.warnings {
+                    eprintln!("  warning: {warning}");
+                }
+                ok()
+            }
+            Err(e) => {
+                eprintln!(
+                    "hermes config migrate: {e}. Nothing was changed (the file is untouched on failure)."
+                );
+                fail()
+            }
+        }
+    }
+}
+
+fn run_bare_migrate(args: &[String]) -> ExitCode {
+    let sub = args.first().map(|s| s.to_ascii_lowercase());
+    match sub.as_deref() {
+        Some("xai") => {
+            eprintln!(
+                "hermes migrate xai: not available in this build: the retired-xAI-model rewrite \
+                 is not wired in this build. Nothing was changed (use `hermes config migrate` \
+                 for the configuration migration ladder)."
+            );
+            fail()
+        }
+        Some(other) if !other.starts_with('-') => {
+            eprintln!(
+                "hermes migrate {other}: not available in this build: agent-to-agent import \
+                 (the agent-importers plugin) is not wired in this build. Nothing was changed \
+                 (use `hermes config migrate` for the configuration migration ladder)."
+            );
+            fail()
+        }
+        _ => {
+            eprintln!(
+                "hermes migrate: not available in this build: importing from another agent \
+                 runs through the agent-importers plugin, which is not wired in this build. \
+                 Nothing was changed (use `hermes config migrate` for the configuration \
+                 migration ladder)."
+            );
+            fail()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// `hermes lsp` — status/list/which over the `lsp:` config section,
+// plus enable/disable writes to `lsp.servers.<id>.disabled`
+// (upstream config_defaults.py `lsp.servers` shape). Upstream also
+// has install/install-all/restart over its python service; the Rust
+// `hermes-lsp` crate has no installer or long-lived service here, so
+// those refuse by name. Binary resolution scans PATH directly (no
+// shell) using the configured command or the server id.
+// ---------------------------------------------------------------------
+
+fn lsp_servers(doc: &Value) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    if let Some(servers) = doc
+        .get("lsp")
+        .and_then(|l| l.get("servers"))
+        .and_then(Value::as_object)
+    {
+        for (id, cfg) in servers {
+            out.insert(id.clone(), cfg.clone());
+        }
+    }
+    out
+}
+
+fn lsp_enabled(doc: &Value) -> bool {
+    doc.get("lsp")
+        .and_then(|l| l.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn lsp_server_disabled(cfg: &Value) -> bool {
+    cfg.get("disabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn path_lookup(binary: &str) -> Option<PathBuf> {
+    if binary.contains('/') {
+        let p = PathBuf::from(binary);
+        return p.is_file().then_some(p);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if std::fs::metadata(&candidate)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+                {
+                    return Some(candidate);
+                }
+                continue;
+            }
+            #[cfg(not(unix))]
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn lsp_resolve(server_id: &str, cfg: &Value) -> Option<PathBuf> {
+    let configured = cfg
+        .get("command")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    path_lookup(configured.unwrap_or(server_id))
+}
+
+fn lsp_unavailable(verb: &str, reason: &str) -> ExitCode {
+    eprintln!("hermes lsp {verb}: not available in this build: {reason}. Nothing was changed.");
+    fail()
+}
+
+fn run_lsp(args: &[String], home: &Path) -> ExitCode {
+    let (sub, rest): (String, &[String]) = match args.first() {
+        None => ("status".to_owned(), &[]),
+        Some(s) => (s.to_ascii_lowercase(), &args[1..]),
+    };
+    match sub.as_str() {
+        "status" => lsp_status(home, rest.iter().any(|a| a == "--json")),
+        "list" | "ls" => lsp_list(home, rest.iter().any(|a| a == "--installed-only")),
+        "which" => {
+            let Some(server_id) = rest.iter().find(|a| !a.starts_with('-')) else {
+                eprintln!("Usage: hermes lsp which <server>");
+                return fail();
+            };
+            let doc = match read_config(home) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Cannot read configuration: {e}");
+                    return fail();
+                }
+            };
+            let servers = lsp_servers(&doc);
+            let empty = Value::Object(serde_json::Map::new());
+            let cfg = servers.get(server_id).unwrap_or(&empty);
+            match lsp_resolve(server_id, cfg) {
+                Some(path) => {
+                    println!("{}", path.display());
+                    ok()
+                }
+                None => {
+                    eprintln!("{server_id}: not installed");
+                    fail()
+                }
+            }
+        }
+        "enable" | "disable" => {
+            let Some(server_id) = rest.iter().find(|a| !a.starts_with('-')) else {
+                eprintln!("Usage: hermes lsp {sub} <server>");
+                return fail();
+            };
+            let disabled = sub == "disable";
+            let id = server_id.clone();
+            match write_config(home, move |root| {
+                let Value::Object(map) = root else { return };
+                let lsp = map
+                    .entry("lsp".to_owned())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !lsp.is_object() {
+                    *lsp = Value::Object(serde_json::Map::new());
+                }
+                let servers = lsp
+                    .as_object_mut()
+                    .expect("lsp ensured object")
+                    .entry("servers".to_owned())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !servers.is_object() {
+                    *servers = Value::Object(serde_json::Map::new());
+                }
+                let entry = servers
+                    .as_object_mut()
+                    .expect("servers ensured object")
+                    .entry(id)
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !entry.is_object() {
+                    *entry = Value::Object(serde_json::Map::new());
+                }
+                entry
+                    .as_object_mut()
+                    .expect("server entry ensured object")
+                    .insert("disabled".to_owned(), json!(disabled));
+            }) {
+                Ok(()) => {
+                    println!(
+                        "LSP server {} {} in {} (lsp.servers.{}.disabled = {}).",
+                        server_id,
+                        if disabled { "disabled" } else { "enabled" },
+                        home.join("config.yaml").display(),
+                        server_id,
+                        disabled
+                    );
+                    ok()
+                }
+                Err(e) => {
+                    eprintln!("Cannot write configuration: {e}. Nothing was changed.");
+                    fail()
+                }
+            }
+        }
+        "install" => lsp_unavailable(
+            "install",
+            "server-binary installation (npm/pip/go recipes into <profile>/lsp/bin) is not \
+             wired in this build; configure `lsp.servers.<id>.command` or put the binary on PATH",
+        ),
+        "install-all" => lsp_unavailable(
+            "install-all",
+            "server-binary installation is not wired in this build; configure \
+             `lsp.servers.<id>.command` or put the binaries on PATH",
+        ),
+        "restart" => lsp_unavailable(
+            "restart",
+            "there is no long-lived LSP service process to restart in this build \
+             (diagnostics spawn per edit)",
+        ),
+        other => {
+            eprintln!("unknown lsp subcommand: {other}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn lsp_status(home: &Path, as_json: bool) -> ExitCode {
+    let doc = match read_config(home) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Cannot read configuration: {e}");
+            return fail();
+        }
+    };
+    let enabled = lsp_enabled(&doc);
+    let servers = lsp_servers(&doc);
+    let rows: Vec<Value> = servers
+        .iter()
+        .map(|(id, cfg)| {
+            let resolved = lsp_resolve(id, cfg);
+            json!({
+                "server_id": id,
+                "disabled": lsp_server_disabled(cfg),
+                "binary": resolved.as_ref().map(|p| p.display().to_string()),
+                "status": if lsp_server_disabled(cfg) {
+                    "disabled"
+                } else if resolved.is_some() {
+                    "installed"
+                } else {
+                    "missing"
+                },
+            })
+        })
+        .collect();
+    if as_json {
+        println!(
+            "{}",
+            json!({"service": {"enabled": enabled}, "servers": rows})
+        );
+        return ok();
+    }
+    println!("LSP Service");
+    println!("===========");
+    println!("  enabled:         {enabled}");
+    if servers.is_empty() {
+        println!(
+            "  servers:         none configured in lsp.servers (built-in registry resolution is not wired in this build)"
+        );
+    } else {
+        println!("  configured servers:");
+        for row in &rows {
+            let id = row.get("server_id").and_then(Value::as_str).unwrap_or("?");
+            let status = row.get("status").and_then(Value::as_str).unwrap_or("?");
+            let binary = row.get("binary").and_then(Value::as_str).unwrap_or("-");
+            println!("    - {id:<24} [{status:<9}] {binary}");
+        }
+    }
+    ok()
+}
+
+fn lsp_list(home: &Path, installed_only: bool) -> ExitCode {
+    let doc = match read_config(home) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Cannot read configuration: {e}");
+            return fail();
+        }
+    };
+    let servers = lsp_servers(&doc);
+    if servers.is_empty() {
+        println!("No LSP servers configured in lsp.servers.");
+        return ok();
+    }
+    for (id, cfg) in &servers {
+        let status = if lsp_server_disabled(cfg) {
+            "disabled"
+        } else if lsp_resolve(id, cfg).is_some() {
+            "installed"
+        } else {
+            "missing"
+        };
+        if installed_only && status != "installed" {
+            continue;
+        }
+        println!("{id:<24} [{status:<9}]");
+    }
+    ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_agent::turn_factory::ProcessEnvSnapshot;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn words(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn secrets_for(home: &Path, extra: &[(&str, &str)]) -> ProfileSecrets {
+        ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(extra.iter().copied()),
+            home,
+            None,
+        )
+    }
+
+    fn seeded_home() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=123456:test-token-do-not-print\nTELEGRAM_HOME_CHANNEL=-100999\n",
+        )
+        .expect("env");
+        dir
+    }
+
+    #[test]
+    fn send_target_parsing_and_unknown_platform() {
+        let (_p, chat, thread) = parse_send_target("telegram:-1001:42").expect("parse");
+        assert_eq!(chat.as_deref(), Some("-1001"));
+        assert_eq!(thread.as_deref(), Some("42"));
+        assert!(parse_send_target("telegram:a:b:c").is_err());
+        let home = seeded_home();
+        let secrets = secrets_for(home.path(), &[]);
+        let err = match resolve_send_plan("carrier-pigeon:1", "hi", home.path(), &secrets) {
+            Ok(_) => panic!("unknown platform must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.0.contains("unknown platform 'carrier-pigeon'"),
+            "{err:?}"
+        );
+        assert!(err.1, "usage error");
+    }
+
+    #[tokio::test]
+    async fn send_dry_run_resolves_home_channel_without_sending() {
+        let home = seeded_home();
+        let secrets = secrets_for(home.path(), &[]);
+        let code = run_send(
+            &words(&["--to", "telegram", "--dry-run", "hello", "there"]),
+            home.path(),
+            &secrets,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        // Unknown chat with no home channel is a named usage error.
+        let bare = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(bare.path().join(".env"), "DISCORD_BOT_TOKEN=x\n").expect("env");
+        let bare_secrets = secrets_for(bare.path(), &[]);
+        let code = run_send(
+            &words(&["--to", "discord", "--dry-run", "hi"]),
+            bare.path(),
+            &bare_secrets,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(2));
+    }
+
+    #[tokio::test]
+    async fn send_delivers_text_to_loopback_telegram_stub() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(false).ok();
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let mut got = String::new();
+            // Read until headers + body (Content-Length) are complete.
+            loop {
+                let n = stream.read(&mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if got.contains("\r\n\r\n") {
+                    let head_end = got.find("\r\n\r\n").expect("head") + 4;
+                    let len: usize = got[..head_end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    if got.len() >= head_end + len {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"ok":true,"result":{"message_id":777}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write");
+            got
+        });
+        let home = seeded_home();
+        let api_base = format!("http://{addr}");
+        let secrets = secrets_for(home.path(), &[("TELEGRAM_API_BASE", &api_base)]);
+        let code = run_send(
+            &words(&["--to", "telegram:-100123", "deploy", "ok"]),
+            home.path(),
+            &secrets,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let request = server.join().expect("server thread");
+        assert!(
+            request.contains("/bot123456:test-token-do-not-print/sendMessage"),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"chat_id\": \"-100123\"")
+                || request.contains("\"chat_id\":\"-100123\""),
+            "{request}"
+        );
+        assert!(request.contains("deploy ok"), "{request}");
+    }
+
+    #[test]
+    fn fallback_add_list_remove_clear_persistence() {
+        let home = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-main\nfallback_model:\n  - provider: anthropic\n    model: claude-legacy\n",
+        )
+        .expect("seed config");
+        // Legacy entry is visible before any write (merged chain).
+        let doc = read_config(home.path()).expect("read");
+        let (chain, dropped) = read_fallback_chain(&doc);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].model, "claude-legacy");
+        assert!(dropped.is_empty());
+
+        assert_eq!(
+            run_fallback(&words(&["add", "google", "gemini-2.5"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        let doc = read_config(home.path()).expect("read after add");
+        assert!(
+            doc.get("fallback_model").is_none(),
+            "legacy key dropped on write"
+        );
+        let (chain, _) = read_fallback_chain(&doc);
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[1].provider, "google");
+
+        // Duplicate add is a named skip, still success, no growth.
+        assert_eq!(
+            run_fallback(&words(&["add", "google", "gemini-2.5"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        let doc = read_config(home.path()).expect("read after dup");
+        assert_eq!(read_fallback_chain(&doc).0.len(), 2);
+
+        // Primary itself cannot be added as its own fallback.
+        assert_eq!(
+            run_fallback(&words(&["add", "openai", "gpt-main"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        let doc = read_config(home.path()).expect("read after primary");
+        assert_eq!(read_fallback_chain(&doc).0.len(), 2);
+
+        assert_eq!(
+            run_fallback(&words(&["remove", "1"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        let doc = read_config(home.path()).expect("read after remove");
+        let (chain, _) = read_fallback_chain(&doc);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].provider, "google");
+
+        // Clear without --yes refuses and changes nothing.
+        assert_eq!(
+            run_fallback(&words(&["clear"]), home.path()),
+            ExitCode::FAILURE
+        );
+        let doc = read_config(home.path()).expect("read after refused clear");
+        assert_eq!(read_fallback_chain(&doc).0.len(), 1);
+        assert_eq!(
+            run_fallback(&words(&["clear", "--yes"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        let doc = read_config(home.path()).expect("read after clear");
+        assert!(read_fallback_chain(&doc).0.is_empty());
+        assert_eq!(
+            run_fallback(&words(&["list"]), home.path()),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn fallback_check_flags_dropped_entries() {
+        let home = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "fallback_providers:\n  - provider: openai\n  - model: orphan\n",
+        )
+        .expect("seed");
+        assert_eq!(
+            run_fallback(&words(&["check"]), home.path()),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_fallback(&words(&["check", "--live"]), home.path()),
+            ExitCode::FAILURE
+        );
+    }
+
+    fn git_ok(dir: &Path, argv: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(argv)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn worktree_create_list_remove_in_temp_repo() {
+        let repo = tempfile::TempDir::new().expect("repo");
+        let home = tempfile::TempDir::new().expect("home");
+        git_ok(repo.path(), &["init", "-q"]);
+        git_ok(repo.path(), &["config", "user.email", "t@example.test"]);
+        git_ok(repo.path(), &["config", "user.name", "Tester"]);
+        std::fs::write(repo.path().join("f.txt"), "hi\n").expect("file");
+        git_ok(repo.path(), &["add", "."]);
+        git_ok(repo.path(), &["commit", "-qm", "init"]);
+
+        let repo_arg = repo.path().to_string_lossy().into_owned();
+        assert_eq!(
+            run_worktree(
+                &words(&["create", "feat-x", "--repo", &repo_arg]),
+                home.path()
+            ),
+            ExitCode::SUCCESS
+        );
+        let tree = home.path().join("worktrees").join("feat-x");
+        assert!(tree.join("f.txt").is_file(), "worktree checked out");
+
+        assert_eq!(
+            run_worktree(
+                &words(&["list", "--repo", &repo_arg, "--json"]),
+                home.path()
+            ),
+            ExitCode::SUCCESS
+        );
+        let trees = git_worktree_list(repo.path()).expect("list");
+        assert!(
+            trees.iter().any(|t| t.path == tree.to_string_lossy()),
+            "{trees:?}"
+        );
+        assert!(
+            trees
+                .iter()
+                .any(|t| t.branch.as_deref() == Some("refs/heads/feat-x"))
+        );
+
+        // Traversal names are refused before any git call.
+        assert_eq!(
+            run_worktree(
+                &words(&["create", "../evil", "--repo", &repo_arg]),
+                home.path()
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(!home.path().join("evil").exists());
+
+        assert_eq!(
+            run_worktree(
+                &words(&["remove", "feat-x", "--repo", &repo_arg]),
+                home.path()
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(!tree.exists(), "worktree removed");
+        assert_eq!(
+            run_worktree(
+                &words(&["prune", "--repo", &repo_arg, "--dry-run"]),
+                home.path()
+            ),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn config_migrate_applies_ladder_with_backup_and_dry_run_writes_nothing() {
+        let home = tempfile::TempDir::new().expect("home");
+        let config = home.path().join("config.yaml");
+        let seed = "_config_version: 12\nstt:\n  provider: deepgram\n  model: nova-2\n";
+        std::fs::write(&config, seed).expect("seed");
+
+        // Dry run: file byte-identical, no backup.
+        assert_eq!(
+            run_config_migrate(&words(&["--dry-run"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(std::fs::read_to_string(&config).expect("read"), seed);
+        assert!(!home.path().join("config.yaml.bak-v12").exists());
+
+        // Apply: ladder runs (v14 moves stt.model to stt.provider
+        // section), stamp reaches current, backup exists.
+        assert_eq!(run_config_migrate(&[], home.path()), ExitCode::SUCCESS);
+        let doc = read_config(home.path()).expect("read migrated");
+        assert_eq!(
+            doc.get("_config_version").and_then(Value::as_u64),
+            Some(hermes_config::CURRENT_CONFIG_VERSION as u64)
+        );
+        assert!(
+            doc.get("stt").and_then(|s| s.get("model")).is_none(),
+            "v14 legacy stt.model removed: {doc}"
+        );
+        assert!(
+            home.path().join("config.yaml.bak-v12").is_file(),
+            "backup written"
+        );
+
+        // Up-to-date config is a clean no-op.
+        assert_eq!(run_config_migrate(&[], home.path()), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn lsp_disable_persists_and_status_reads_it_back() {
+        let home = tempfile::TempDir::new().expect("home");
+        assert_eq!(
+            run_lsp(&words(&["disable", "pyright"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        let doc = read_config(home.path()).expect("read");
+        assert_eq!(
+            doc.pointer("/lsp/servers/pyright/disabled")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            run_lsp(&words(&["status", "--json"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_lsp(&words(&["enable", "pyright"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        let doc = read_config(home.path()).expect("read2");
+        assert_eq!(
+            doc.pointer("/lsp/servers/pyright/disabled")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        // Install/restart are named refusals in this build.
+        assert_eq!(
+            run_lsp(&words(&["install", "pyright"]), home.path()),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_lsp(&words(&["restart"]), home.path()),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_claims_only_owned_heads() {
+        let home = seeded_home();
+        let secrets = secrets_for(home.path(), &[]);
+        assert!(
+            run_tails_a_verb("bogus", &[], home.path(), &secrets)
+                .await
+                .is_none()
+        );
+        assert!(
+            run_tails_a_verb("config", &words(&["show"]), home.path(), &secrets)
+                .await
+                .is_none(),
+            "config non-migrate verbs fall through to main.rs"
+        );
+        assert_eq!(
+            run_tails_a_verb("migrate", &[], home.path(), &secrets).await,
+            Some(ExitCode::FAILURE),
+            "bare migrate is a named refusal, not a fall-through"
+        );
+        assert_eq!(
+            run_tails_a_verb(
+                "config",
+                &words(&["migrate", "--dry-run"]),
+                home.path(),
+                &secrets
+            )
+            .await,
+            Some(ExitCode::SUCCESS)
+        );
+    }
+}

@@ -1,9 +1,11 @@
 //! Hermes Wave 3 remaining platform adapters (W3-E2).
 //!
-//! Fourteen adapters implementing the frozen F3a
+//! Seventeen adapters implementing the frozen F3a
 //! [`hermes_gateway::PlatformAdapter`] contract exactly — Signal,
 //! email, SMS (Twilio), Teams, LINE, Mattermost, IRC, Buzz,
-//! BlueBubbles ("blue"), Photon, SimpleX, ntfy, Raft, and A2A. Every
+//! BlueBubbles ("blue"), Photon, SimpleX, ntfy, Raft, A2A,
+//! WhatsApp Cloud (Meta Graph API), Google Chat, and the WhatsApp
+//! Baileys bridge client. Every
 //! adapter works over an injected transport seam (HTTP via
 //! [`transport::HttpTransport`], SMTP via [`email::SmtpTransport`],
 //! IRC lines via [`irc::IrcLineTransport`], the buzz CLI via
@@ -23,14 +25,15 @@
 //!
 //! External processes stay external with their HTTP/CLI contracts
 //! unchanged: signal-cli REST, the spectrum-ts Photon sidecar, the
-//! SimpleX daemon, and the `buzz` CLI binary. WhatsApp's Baileys JS
-//! sidecar belongs to the messaging wave, not this crate.
+//! SimpleX daemon, the `buzz` CLI binary, and WhatsApp's Baileys JS
+//! bridge (operator-run; [`whatsapp`] is its HTTP client only).
 
 pub mod a2a;
 pub mod bluebubbles;
 pub mod buzz;
 pub mod common;
 pub mod email;
+pub mod google_chat;
 pub mod irc;
 pub mod line;
 pub mod mattermost;
@@ -42,6 +45,52 @@ pub mod simplex;
 pub mod sms;
 pub mod teams;
 pub mod transport;
+pub mod whatsapp;
+pub mod whatsapp_cloud;
+
+/// Registration descriptor for one Wave 11.3 platform. The daemon
+/// boot wiring is owned by the integration stage: it constructs the
+/// adapter from the named constructor with a production
+/// [`transport::ReqwestTransport`] and a config resolved from profile
+/// secrets, then registers it in the gateway `AdapterRegistry`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlatformRegistration {
+    /// Stable platform id accepted by the gateway registry.
+    pub platform: &'static str,
+    /// Config fields the integration stage must supply (secrets
+    /// included) before the adapter can operate.
+    pub required_config_fields: &'static [&'static str],
+    /// Named refusal still in force for part of the upstream surface,
+    /// if any. `None` means fully real once configured.
+    pub named_refusal: Option<&'static str>,
+}
+
+/// The three Wave 11.3 (B6-5) platforms, for integration-stage wiring:
+/// `WhatsAppCloudAdapter::new(transport, WhatsAppCloudConfig{…})`,
+/// `GoogleChatAdapter::new(transport, GoogleChatConfig{…})`, and
+/// `WhatsAppAdapter::new(transport, WhatsAppConfig{…})`.
+pub fn pending_platform_registrations() -> [PlatformRegistration; 3] {
+    [
+        PlatformRegistration {
+            platform: whatsapp_cloud::PLATFORM,
+            required_config_fields: &["phone_number_id", "access_token"],
+            named_refusal: Some(
+                "interactive button taps surface as text (no F3a resolver seam); \
+                 inbound media binaries are not downloaded to cache",
+            ),
+        },
+        PlatformRegistration {
+            platform: google_chat::PLATFORM,
+            required_config_fields: &["access_token"],
+            named_refusal: Some(google_chat::SA_TOKEN_REFUSAL),
+        },
+        PlatformRegistration {
+            platform: whatsapp::PLATFORM,
+            required_config_fields: &["bridge_url or bridge_port", "bridge_token"],
+            named_refusal: Some(whatsapp::BRIDGE_PROVISIONING_REFUSAL),
+        },
+    ]
+}
 
 pub use hermes_gateway::{
     AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId,
@@ -150,6 +199,34 @@ mod tests {
             )),
             Box::new(raft::RaftAdapter::new(raft::RaftConfig::default())),
             Box::new(a2a::A2aAdapter::new(a2a::A2aConfig::default())),
+            Box::new(whatsapp_cloud::WhatsAppCloudAdapter::new(
+                http.clone(),
+                whatsapp_cloud::WhatsAppCloudConfig {
+                    phone_number_id: Some("1234567890".to_owned()),
+                    access_token: Some("tok".to_owned()),
+                    app_id: None,
+                    app_secret: Some("secret".to_owned()),
+                    waba_id: None,
+                    verify_token: None,
+                    api_base: None,
+                    api_version: None,
+                },
+            )),
+            Box::new(google_chat::GoogleChatAdapter::new(
+                http.clone(),
+                google_chat::GoogleChatConfig {
+                    access_token: Some("tok".to_owned()),
+                    ..Default::default()
+                },
+            )),
+            Box::new(whatsapp::WhatsAppAdapter::new(
+                http.clone(),
+                whatsapp::WhatsAppConfig {
+                    bridge_url: Some("http://127.0.0.1:3000".to_owned()),
+                    bridge_port: None,
+                    bridge_token: Some("tok".to_owned()),
+                },
+            )),
         ];
         let ids: Vec<&str> = adapters.iter().map(|a| a.platform()).collect();
         assert_eq!(
@@ -168,7 +245,10 @@ mod tests {
                 "buzz",
                 "simplex",
                 "raft",
-                "a2a"
+                "a2a",
+                "whatsapp_cloud",
+                "google_chat",
+                "whatsapp"
             ]
         );
         let mut sorted = ids.clone();

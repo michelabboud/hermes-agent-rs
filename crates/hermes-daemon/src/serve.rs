@@ -17,10 +17,15 @@
 //!    accepting, the supervisor stops polling, in-flight handlers
 //!    drain to their deadline, adapters close, PID lock releases.
 //!
-//! Seam (honest): the adapter registry is empty in this process and
-//! [`LoggingHandler`] logs/drops inbound messages; no database is
-//! opened here (constraint 1 — sessions flow through the gateway
-//! core's `SessionPort` trait, not this supervisor loop).
+//! Seam (honest): [`LoggingHandler`] logs/drops inbound messages;
+//! no database is opened here (constraint 1 — sessions flow through
+//! the gateway core's `SessionPort` trait, not this supervisor loop).
+//! Wave 11.3 registers the configured WhatsApp / WhatsApp Cloud /
+//! Google Chat adapters with the supervisor (see
+//! [`register_wave113_platforms`]) and mounts the OpenAI-compatible
+//! api_server surface on the gateway listener behind the upstream
+//! config gate (see [`api_server_router`]); both are absent-by-name
+//! in the boot log when unconfigured.
 
 use std::future::IntoFuture;
 use std::process::ExitCode;
@@ -32,7 +37,7 @@ use hermes_home::HomeResolver;
 
 use crate::{
     BindConfig, DaemonError, InboundHandler, PidLock, RuntimeState, Supervisor, SupervisorConfig,
-    dashboard_router, gateway_router,
+    dashboard_router,
 };
 
 /// Logging inbound handler: counts/ids only, never message bodies
@@ -76,6 +81,790 @@ fn tui_ws_startup_warning(raw: Option<&str>) -> Option<String> {
         "hermes-agent gateway: warning: {} is unset or invalid; dashboard chat socket (/api/ws) will return 503 until the tui-gateway upstream is configured",
         crate::dashboard_api_chat::PORT_TUI_WS_ENV
     ))
+}
+
+// ---- Wave 11.3: api_server gate + real turn starter ------------------
+
+/// Read `<home>/config.yaml` as a JSON value (missing/empty/unparseable
+/// reads as null: config-gate helpers then report "not configured" by
+/// name instead of failing boot).
+fn read_profile_doc(home: &std::path::Path) -> serde_json::Value {
+    match std::fs::read_to_string(home.join("config.yaml")) {
+        Ok(text) if !text.trim().is_empty() => {
+            hermes_yaml::parse_yaml_to_value(&text).unwrap_or(serde_json::Value::Null)
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn cfg_str(doc: &serde_json::Value, path: &[&str]) -> Option<String> {
+    let mut cur = doc;
+    for seg in path {
+        cur = cur.get(*seg)?;
+    }
+    cur.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn cfg_bool(doc: &serde_json::Value, path: &[&str]) -> Option<bool> {
+    let mut cur = doc;
+    for seg in path {
+        cur = cur.get(*seg)?;
+    }
+    cur.as_bool()
+}
+
+/// Upstream `has_usable_secret(key, min_length=16)` startup guard
+/// (`gateway/platforms/api_server.py` `_api_key_passes_startup_guard`,
+/// placeholder set in `hermes_cli/auth.py`): length at least 16, not a
+/// known placeholder value or shape. Mirrored so a guessable key never
+/// mounts a terminal-capable endpoint.
+fn api_key_is_usable(key: &str) -> bool {
+    let cleaned = key.trim();
+    if cleaned.len() < 16 {
+        return false;
+    }
+    let lower = cleaned.to_lowercase();
+    const PLACEHOLDERS: &[&str] = &[
+        "*",
+        "**",
+        "***",
+        "changeme",
+        "your_api_key",
+        "your_api_key_here",
+        "your-api-key",
+        "placeholder",
+        "example",
+        "dummy",
+        "null",
+        "none",
+    ];
+    if PLACEHOLDERS.contains(&lower.as_str()) {
+        return false;
+    }
+    if lower.starts_with("your_") && lower.ends_with("_here") {
+        return false;
+    }
+    !lower.starts_with("sk-") && !lower.starts_with("ghp_") && !lower.starts_with("hf_")
+}
+
+/// Resolved api_server mount inputs (key never logged).
+struct ApiServerGate {
+    api_key: String,
+    model_name: String,
+}
+
+/// The upstream config gate for the api_server platform: mounted only
+/// when `platforms.api_server` is not explicitly disabled and a usable
+/// key resolves from `platforms.api_server.extra.key` /
+/// `platforms.api_server.key` in config.yaml, else `API_SERVER_KEY`
+/// in the profile secrets snapshot (upstream
+/// `gateway/config.py` env-configured + `api_server.py:1055`).
+/// `Err(reason)` names why the platform stays absent; the reason
+/// never contains key material.
+fn api_server_gate(
+    doc: &serde_json::Value,
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
+) -> Result<ApiServerGate, String> {
+    if cfg_bool(doc, &["platforms", "api_server", "enabled"]) == Some(false) {
+        return Err("platforms.api_server.enabled is false in config.yaml".to_owned());
+    }
+    let key = cfg_str(doc, &["platforms", "api_server", "extra", "key"])
+        .or_else(|| cfg_str(doc, &["platforms", "api_server", "key"]))
+        .or_else(|| {
+            secrets
+                .get("API_SERVER_KEY")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    let Some(key) = key else {
+        return Err(
+            "no API key configured (set platforms.api_server.extra.key in config.yaml or \
+             API_SERVER_KEY in the profile .env)"
+                .to_owned(),
+        );
+    };
+    if !api_key_is_usable(&key) {
+        return Err(
+            "configured API key is a placeholder or too short (<16 chars); refusing to mount \
+             a terminal-capable endpoint with a guessable key"
+                .to_owned(),
+        );
+    }
+    let model_name = cfg_str(doc, &["platforms", "api_server", "extra", "model_name"])
+        .or_else(|| {
+            secrets
+                .get("API_SERVER_MODEL_NAME")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| cfg_str(doc, &["model", "default"]))
+        .unwrap_or_else(|| "hermes-agent".to_owned());
+    Ok(ApiServerGate {
+        api_key: key,
+        model_name,
+    })
+}
+
+/// Real [`hermes_gateway::api_server::RunStarter`] over the turn
+/// factory's unattended runner: one real deny-prompt-gated agent turn
+/// per HTTP turn, in the default profile, under source `api_server`.
+/// Named limitations (boot-logged by [`api_server_router`]): the
+/// unattended runner takes a single flattened prompt and exposes no
+/// streaming callbacks or token counts, so chat turns complete
+/// whole-on-finish with zero usage — never synthesized deltas. When
+/// the client addressed a session explicitly
+/// (`history_from_session`), body history is dropped and the
+/// persisted session row for `session_id` carries continuity
+/// (upstream `api_server_openai_routes.py:919-932`); image URLs ride
+/// as explicit `[image: …]` prompt markers, never silently dropped.
+struct TurnFactoryApiStarter {
+    home: std::path::PathBuf,
+    python_root: Option<std::path::PathBuf>,
+    env: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+}
+
+#[async_trait]
+impl hermes_gateway::api_server::RunStarter for TurnFactoryApiStarter {
+    async fn execute_turn(
+        &self,
+        request: hermes_gateway::api_server::TurnRequest,
+        _events: tokio::sync::mpsc::UnboundedSender<hermes_gateway::api_server::TurnEvent>,
+        cancel: hermes_gateway::api_server::CancelFlag,
+    ) -> Result<hermes_gateway::api_server::TurnOutcome, String> {
+        use hermes_gateway::api_server::{TurnOutcome, TurnUsage};
+        // Per-turn secrets reload (profile `.env` rotation applies on
+        // the next turn, same rule as the cron ticker).
+        let secrets = hermes_agent::turn_factory::ProfileSecrets::load(
+            &self.env,
+            &self.home,
+            self.python_root.as_deref(),
+        );
+        let prompt = if request.history_from_session {
+            let mut flat = request.clone();
+            flat.history.clear();
+            flat.prompt_text()
+        } else {
+            request.prompt_text()
+        };
+        let mut roots = vec![self.home.join("skills"), self.home.join("skills")];
+        if let Some(root) = &self.python_root {
+            roots.push(root.join("skills"));
+        }
+        roots.dedup();
+        // Bridge the router's cooperative flag onto the agent loop's
+        // cancellation token so stop/disconnect settles promptly.
+        let token = hermes_agent::CancellationToken::new();
+        let watcher = {
+            let token = token.clone();
+            tokio::spawn(async move {
+                while !cancel.is_cancelled() {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                token.cancel();
+            })
+        };
+        let result = hermes_agent::turn_factory::run_unattended_turn_cancellable(
+            &self.home,
+            "default",
+            self.python_root.as_deref(),
+            &secrets,
+            &roots,
+            &request.session_id,
+            &prompt,
+            "api_server",
+            token,
+        )
+        .await;
+        watcher.abort();
+        match result {
+            Ok(outcome) => {
+                let completed = outcome.completed;
+                let interrupted = outcome.interrupted;
+                let partial = !completed && !interrupted && !outcome.text.is_empty();
+                let failed = !completed && !interrupted && !partial;
+                let reason = outcome.turn_exit_reason.trim().to_owned();
+                Ok(TurnOutcome {
+                    text: outcome.text,
+                    usage: TurnUsage::default(),
+                    completed,
+                    partial,
+                    failed,
+                    interrupted,
+                    turn_exit_reason: (!reason.is_empty()).then_some(reason.clone()),
+                    session_id: Some(request.session_id.clone()),
+                    error_message: if completed {
+                        None
+                    } else if interrupted {
+                        Some("turn interrupted".to_owned())
+                    } else {
+                        Some(format!(
+                            "turn did not complete ({})",
+                            if reason.is_empty() {
+                                "incomplete"
+                            } else {
+                                reason.as_str()
+                            }
+                        ))
+                    },
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Build the api_server router when the upstream gate passes, else
+/// log the named absence and return `None` (the `/v1/*` routes then
+/// 404 on the gateway listener via [`crate::http::gateway_router`]).
+/// Default-off when unconfigured; never logs key material.
+fn api_server_router(
+    home: &std::path::Path,
+    python_root: Option<&std::path::Path>,
+    env: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    ticker_refused: bool,
+) -> Option<axum::Router> {
+    if ticker_refused {
+        eprintln!(
+            "hermes-agent gateway: api_server platform absent: unattended drivers are \
+             disabled (Python-live home diversion refused), so no real turn starter can \
+             be wired; /v1/* routes not mounted"
+        );
+        return None;
+    }
+    let secrets = hermes_agent::turn_factory::ProfileSecrets::load(env.as_ref(), home, python_root);
+    let doc = read_profile_doc(home);
+    let gate = match api_server_gate(&doc, &secrets) {
+        Ok(gate) => gate,
+        Err(reason) => {
+            eprintln!(
+                "hermes-agent gateway: api_server platform absent: {reason}; /v1/* routes \
+                 not mounted (gateway + dashboard unaffected)"
+            );
+            return None;
+        }
+    };
+    let starter = Arc::new(TurnFactoryApiStarter {
+        home: home.to_path_buf(),
+        python_root: python_root.map(ToOwned::to_owned),
+        env,
+    });
+    let state =
+        hermes_gateway::api_server::ApiServerState::new(starter, &gate.api_key, &gate.model_name)
+            .with_version(env!("CARGO_PKG_VERSION"));
+    eprintln!(
+        "hermes-agent gateway: api_server platform registered: OpenAI-compatible routes \
+         (/v1/models, /v1/chat/completions, /v1/runs) mounted on the gateway listener \
+         (model {}); named limitation: the unattended turn runner streams no incremental \
+         deltas and reports no token usage, so responses complete whole-on-finish with \
+         zero usage",
+        gate.model_name
+    );
+    Some(hermes_gateway::api_server::build_router(state))
+}
+
+// ---- Wave 11.3: platform boot registration ----------------------------
+
+/// Supervisor poll shim for push-inbox adapters: the Wave 11.3
+/// adapters queue inbound messages in an inbox whose `pop` returns
+/// `None` whenever empty, which the supervisor reads as "closed".
+/// This shim waits (bounded by the supervisor's poll timeout) until
+/// a message is queued or the shim is shut down, so a registered
+/// webhook adapter stays honestly `running` instead of flipping to
+/// `closed` on the first tick. All rich verbs delegate unchanged.
+struct InboxPollAdapter {
+    inner: Box<dyn hermes_gateway::PlatformAdapter>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl hermes_gateway::PlatformAdapter for InboxPollAdapter {
+    fn platform(&self) -> &str {
+        self.inner.platform()
+    }
+    async fn send(
+        &self,
+        msg: &hermes_gateway::OutboundMessage,
+    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+        self.inner.send(msg).await
+    }
+    async fn next_inbound(&self) -> Option<hermes_gateway::InboundMessage> {
+        loop {
+            if let Some(msg) = self.inner.next_inbound().await {
+                return Some(msg);
+            }
+            if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    async fn shutdown(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.inner.shutdown().await;
+    }
+    fn capabilities(&self) -> hermes_gateway::AdapterCapabilities {
+        self.inner.capabilities()
+    }
+    async fn send_media(
+        &self,
+        msg: &hermes_gateway::MediaMessage,
+    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+        self.inner.send_media(msg).await
+    }
+    async fn send_voice(
+        &self,
+        msg: &hermes_gateway::MediaMessage,
+    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+        self.inner.send_voice(msg).await
+    }
+    async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+        self.inner.edit_message(chat_id, message_id, content).await
+    }
+    async fn delete_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<(), hermes_gateway::AdapterError> {
+        self.inner.delete_message(chat_id, message_id).await
+    }
+    async fn send_typing(&self, chat_id: &str) -> Result<(), hermes_gateway::AdapterError> {
+        self.inner.send_typing(chat_id).await
+    }
+    async fn add_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), hermes_gateway::AdapterError> {
+        self.inner.add_reaction(chat_id, message_id, emoji).await
+    }
+    async fn remove_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), hermes_gateway::AdapterError> {
+        self.inner.remove_reaction(chat_id, message_id, emoji).await
+    }
+    async fn get_chat_info(
+        &self,
+        chat_id: &str,
+    ) -> Result<hermes_gateway::ChatInfo, hermes_gateway::AdapterError> {
+        self.inner.get_chat_info(chat_id).await
+    }
+}
+
+/// WhatsApp bridge shim: drains the operator-run Baileys bridge via
+/// `poll_once` (the adapter's real inbound path) before checking the
+/// inbox, so inbound bridge messages reach the supervisor without a
+/// webhook receiver. Poll failures log once per distinct error.
+struct WhatsAppBridgeAdapter {
+    inner: hermes_platforms::whatsapp::WhatsAppAdapter,
+    closed: std::sync::atomic::AtomicBool,
+    last_poll_error: std::sync::Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl hermes_gateway::PlatformAdapter for WhatsAppBridgeAdapter {
+    fn platform(&self) -> &str {
+        hermes_platforms::whatsapp::PLATFORM
+    }
+    async fn send(
+        &self,
+        msg: &hermes_gateway::OutboundMessage,
+    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::send(&self.inner, msg).await
+    }
+    async fn next_inbound(&self) -> Option<hermes_gateway::InboundMessage> {
+        loop {
+            match self.inner.poll_once().await {
+                Ok(_) => {}
+                Err(e) => {
+                    let text = e.to_string();
+                    let mut last = self
+                        .last_poll_error
+                        .lock()
+                        .expect("whatsapp poll error lock");
+                    if last.as_deref() != Some(text.as_str()) {
+                        eprintln!("hermes-agent gateway: whatsapp bridge poll error: {text}");
+                        *last = Some(text);
+                    }
+                }
+            }
+            if let Some(msg) = self.inner.next_inbound().await {
+                return Some(msg);
+            }
+            if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+    async fn shutdown(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        hermes_gateway::PlatformAdapter::shutdown(&self.inner).await;
+    }
+    fn capabilities(&self) -> hermes_gateway::AdapterCapabilities {
+        hermes_gateway::PlatformAdapter::capabilities(&self.inner)
+    }
+    async fn send_media(
+        &self,
+        msg: &hermes_gateway::MediaMessage,
+    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::send_media(&self.inner, msg).await
+    }
+    async fn send_voice(
+        &self,
+        msg: &hermes_gateway::MediaMessage,
+    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::send_voice(&self.inner, msg).await
+    }
+    async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::edit_message(&self.inner, chat_id, message_id, content)
+            .await
+    }
+    async fn delete_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<(), hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::delete_message(&self.inner, chat_id, message_id).await
+    }
+    async fn send_typing(&self, chat_id: &str) -> Result<(), hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::send_typing(&self.inner, chat_id).await
+    }
+    async fn add_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::add_reaction(&self.inner, chat_id, message_id, emoji).await
+    }
+    async fn remove_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::remove_reaction(&self.inner, chat_id, message_id, emoji)
+            .await
+    }
+    async fn get_chat_info(
+        &self,
+        chat_id: &str,
+    ) -> Result<hermes_gateway::ChatInfo, hermes_gateway::AdapterError> {
+        hermes_gateway::PlatformAdapter::get_chat_info(&self.inner, chat_id).await
+    }
+}
+
+/// One production transport for platform boot, or `None` (named in
+/// the caller's absent line) when the HTTP client cannot build.
+fn platform_transport(
+    platform: &str,
+) -> Option<Arc<dyn hermes_platforms::transport::HttpTransport>> {
+    match hermes_platforms::transport::ReqwestTransport::new() {
+        Ok(t) => Some(Arc::new(t)),
+        Err(e) => {
+            eprintln!(
+                "hermes-agent gateway: {platform} platform absent: cannot build HTTP \
+                 transport: {e}"
+            );
+            None
+        }
+    }
+}
+
+fn secret_or_cfg(
+    doc: &serde_json::Value,
+    cfg_path: &[&str],
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
+    env_key: &str,
+) -> Option<String> {
+    cfg_str(doc, cfg_path).or_else(|| {
+        secrets
+            .get(env_key)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn platform_enabled(doc: &serde_json::Value, platform: &str) -> bool {
+    cfg_bool(doc, &["platforms", platform, "enabled"]) != Some(false)
+}
+
+fn named_refusal_for(platform: &str) -> Option<&'static str> {
+    hermes_platforms::pending_platform_registrations()
+        .into_iter()
+        .find(|r| r.platform == platform)
+        .and_then(|r| r.named_refusal)
+}
+
+/// Construct the Wave 11.3 platform adapters whose configuration is
+/// present in the default profile's `config.yaml`
+/// (`platforms.<id>.*`, upstream YAML shape) or profile secrets
+/// (upstream env names), for `Supervisor::new`. Missing config =
+/// platform absent, named on exactly one boot line per platform —
+/// never an error, never silent. Named ingestion limits stay on the
+/// registered lines: WhatsApp Cloud and Google Chat inbound arrive
+/// by webhook/HTTP callback, which this daemon does not mount in
+/// this wave (their inboxes stay empty until a receiver pushes);
+/// WhatsApp inbound is real via bridge polling
+/// ([`WhatsAppBridgeAdapter`]).
+fn register_wave113_platforms(
+    home: &std::path::Path,
+    python_root: Option<&std::path::Path>,
+    env: &hermes_agent::turn_factory::ProcessEnvSnapshot,
+) -> Vec<Box<dyn hermes_gateway::PlatformAdapter>> {
+    use hermes_platforms::{google_chat, whatsapp, whatsapp_cloud};
+    let doc = read_profile_doc(home);
+    let secrets = hermes_agent::turn_factory::ProfileSecrets::load(env, home, python_root);
+    let mut adapters: Vec<Box<dyn hermes_gateway::PlatformAdapter>> = Vec::new();
+
+    // whatsapp_cloud (Meta Graph API; webhook inbound not mounted here).
+    if !platform_enabled(&doc, whatsapp_cloud::PLATFORM) {
+        eprintln!(
+            "hermes-agent gateway: whatsapp_cloud platform absent: \
+             platforms.whatsapp_cloud.enabled is false in config.yaml"
+        );
+    } else {
+        let cfg = whatsapp_cloud::WhatsAppCloudConfig {
+            phone_number_id: secret_or_cfg(
+                &doc,
+                &["platforms", "whatsapp_cloud", "extra", "phone_number_id"],
+                &secrets,
+                "WHATSAPP_CLOUD_PHONE_NUMBER_ID",
+            ),
+            access_token: secret_or_cfg(
+                &doc,
+                &["platforms", "whatsapp_cloud", "extra", "access_token"],
+                &secrets,
+                "WHATSAPP_CLOUD_ACCESS_TOKEN",
+            ),
+            app_id: secret_or_cfg(
+                &doc,
+                &["platforms", "whatsapp_cloud", "extra", "app_id"],
+                &secrets,
+                "WHATSAPP_CLOUD_APP_ID",
+            ),
+            app_secret: secret_or_cfg(
+                &doc,
+                &["platforms", "whatsapp_cloud", "extra", "app_secret"],
+                &secrets,
+                "WHATSAPP_CLOUD_APP_SECRET",
+            ),
+            waba_id: secret_or_cfg(
+                &doc,
+                &["platforms", "whatsapp_cloud", "extra", "waba_id"],
+                &secrets,
+                "WHATSAPP_CLOUD_WABA_ID",
+            ),
+            verify_token: secret_or_cfg(
+                &doc,
+                &["platforms", "whatsapp_cloud", "extra", "verify_token"],
+                &secrets,
+                "WHATSAPP_CLOUD_VERIFY_TOKEN",
+            ),
+            api_base: cfg_str(&doc, &["platforms", "whatsapp_cloud", "extra", "api_base"]),
+            api_version: cfg_str(
+                &doc,
+                &["platforms", "whatsapp_cloud", "extra", "api_version"],
+            ),
+        };
+        if cfg.phone_number_id.is_some() && cfg.access_token.is_some() {
+            if let Some(transport) = platform_transport(whatsapp_cloud::PLATFORM) {
+                adapters.push(Box::new(InboxPollAdapter {
+                    inner: Box::new(whatsapp_cloud::WhatsAppCloudAdapter::new(transport, cfg)),
+                    closed: std::sync::atomic::AtomicBool::new(false),
+                }));
+                eprintln!(
+                    "hermes-agent gateway: whatsapp_cloud platform registered (Meta Graph \
+                     API sender); named limit: inbound Meta webhooks are not mounted on \
+                     this listener in this wave, so inbound messages are not received \
+                     here{}",
+                    named_refusal_for(whatsapp_cloud::PLATFORM)
+                        .map(|r| format!("; also: {r}"))
+                        .unwrap_or_default()
+                );
+            }
+        } else {
+            eprintln!(
+                "hermes-agent gateway: whatsapp_cloud platform absent: configure \
+                 phone_number_id + access_token (platforms.whatsapp_cloud.extra.* in \
+                 config.yaml or WHATSAPP_CLOUD_PHONE_NUMBER_ID / \
+                 WHATSAPP_CLOUD_ACCESS_TOKEN in the profile .env)"
+            );
+        }
+    }
+
+    // google_chat (HTTP-callback inbound not mounted here; Pub/Sub
+    // pull is the adapter's named refusal).
+    if !platform_enabled(&doc, google_chat::PLATFORM) {
+        eprintln!(
+            "hermes-agent gateway: google_chat platform absent: \
+             platforms.google_chat.enabled is false in config.yaml"
+        );
+    } else {
+        let cfg = google_chat::GoogleChatConfig {
+            api_base: cfg_str(&doc, &["platforms", "google_chat", "extra", "api_base"]),
+            access_token: secret_or_cfg(
+                &doc,
+                &["platforms", "google_chat", "extra", "access_token"],
+                &secrets,
+                "GOOGLE_CHAT_ACCESS_TOKEN",
+            ),
+            project_id: secret_or_cfg(
+                &doc,
+                &["platforms", "google_chat", "extra", "project_id"],
+                &secrets,
+                "GOOGLE_CHAT_PROJECT_ID",
+            ),
+            subscription_name: secret_or_cfg(
+                &doc,
+                &["platforms", "google_chat", "extra", "subscription_name"],
+                &secrets,
+                "GOOGLE_CHAT_SUBSCRIPTION_NAME",
+            ),
+            http_events_url: secret_or_cfg(
+                &doc,
+                &["platforms", "google_chat", "extra", "http_events_url"],
+                &secrets,
+                "GOOGLE_CHAT_HTTP_EVENTS_URL",
+            ),
+            http_events_audience: secret_or_cfg(
+                &doc,
+                &["platforms", "google_chat", "extra", "http_events_audience"],
+                &secrets,
+                "GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE",
+            ),
+            http_events_service_account_email: secret_or_cfg(
+                &doc,
+                &[
+                    "platforms",
+                    "google_chat",
+                    "extra",
+                    "http_events_service_account_email",
+                ],
+                &secrets,
+                "GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL",
+            ),
+        };
+        match cfg.validate_config() {
+            Ok(_) if cfg.access_token.is_some() => {
+                if let Some(transport) = platform_transport(google_chat::PLATFORM) {
+                    adapters.push(Box::new(InboxPollAdapter {
+                        inner: Box::new(google_chat::GoogleChatAdapter::new(transport, cfg)),
+                        closed: std::sync::atomic::AtomicBool::new(false),
+                    }));
+                    eprintln!(
+                        "hermes-agent gateway: google_chat platform registered (Chat API \
+                         sender); named limit: HTTP/Pub/Sub inbound callbacks are not \
+                         mounted on this listener in this wave, so inbound messages are \
+                         not received here{}",
+                        named_refusal_for(google_chat::PLATFORM)
+                            .map(|r| format!("; also: {r}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+            Ok(_) => {
+                eprintln!(
+                    "hermes-agent gateway: google_chat platform absent: no access token \
+                     configured (platforms.google_chat.extra.access_token or \
+                     GOOGLE_CHAT_ACCESS_TOKEN in the profile .env)"
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "hermes-agent gateway: google_chat platform absent: {e} (configure \
+                     GOOGLE_CHAT_PROJECT_ID plus a subscription or HTTP events URL in the \
+                     profile .env)"
+                );
+            }
+        }
+    }
+
+    // whatsapp (Baileys bridge; inbound real via bridge polling).
+    if !platform_enabled(&doc, whatsapp::PLATFORM) {
+        eprintln!(
+            "hermes-agent gateway: whatsapp platform absent: \
+             platforms.whatsapp.enabled is false in config.yaml"
+        );
+    } else {
+        let bridge_port = secret_or_cfg(
+            &doc,
+            &["platforms", "whatsapp", "extra", "bridge_port"],
+            &secrets,
+            "WHATSAPP_BRIDGE_PORT",
+        )
+        .and_then(|v| v.trim().parse::<u16>().ok());
+        let bridge_token = secret_or_cfg(
+            &doc,
+            &["platforms", "whatsapp", "extra", "bridge_token"],
+            &secrets,
+            "WHATSAPP_BRIDGE_TOKEN",
+        )
+        .or_else(|| {
+            std::fs::read_to_string(home.join(".bridge-token"))
+                .ok()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+        });
+        let cfg = whatsapp::WhatsAppConfig {
+            bridge_url: secret_or_cfg(
+                &doc,
+                &["platforms", "whatsapp", "extra", "bridge_url"],
+                &secrets,
+                "WHATSAPP_BRIDGE_URL",
+            ),
+            bridge_port,
+            bridge_token,
+        };
+        if (cfg.bridge_url.is_some() || cfg.bridge_port.is_some()) && cfg.bridge_token.is_some() {
+            if let Some(transport) = platform_transport(whatsapp::PLATFORM) {
+                adapters.push(Box::new(WhatsAppBridgeAdapter {
+                    inner: whatsapp::WhatsAppAdapter::new(transport, cfg),
+                    closed: std::sync::atomic::AtomicBool::new(false),
+                    last_poll_error: std::sync::Mutex::new(None),
+                }));
+                eprintln!(
+                    "hermes-agent gateway: whatsapp platform registered (Baileys bridge \
+                     polling every 500ms for inbound){}",
+                    named_refusal_for(whatsapp::PLATFORM)
+                        .map(|r| format!("; named refusal: {r}"))
+                        .unwrap_or_default()
+                );
+            }
+        } else {
+            eprintln!(
+                "hermes-agent gateway: whatsapp platform absent: configure a bridge \
+                 address + token (platforms.whatsapp.extra.bridge_url/bridge_port + \
+                 bridge_token, WHATSAPP_BRIDGE_URL/WHATSAPP_BRIDGE_PORT/\
+                 WHATSAPP_BRIDGE_TOKEN in the profile .env, or a `.bridge-token` file \
+                 beside the profile)"
+            );
+        }
+    }
+
+    adapters
 }
 
 /// CLI entry for `hermes-agent gateway`: serve until SIGINT/SIGTERM,
@@ -273,20 +1062,36 @@ pub async fn serve_daemon_with(
 
     // HTTP servers stop accepting on the same flag the supervisor
     // drains on, so one signal drives the whole shutdown ordering.
+    // Wave 11.3: the api_server surface mounts on the gateway
+    // listener only behind the upstream config gate (named absence
+    // otherwise); db-touching turns additionally require the
+    // unattended drivers to be enabled (ticker_refused gate).
+    let api_router = api_server_router(
+        &home,
+        python_root.as_deref(),
+        env_snapshot.clone(),
+        ticker_refused,
+    );
     let mut gw_rx = shutdown_tx.subscribe();
-    let gateway_server = axum::serve(gateway_listener, gateway_router(Arc::clone(&state)))
-        .with_graceful_shutdown(async move {
-            let _ = gw_rx.wait_for(|v| *v).await;
-        });
+    let gateway_server = axum::serve(
+        gateway_listener,
+        crate::http::gateway_router_with_api_server(Arc::clone(&state), api_router),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = gw_rx.wait_for(|v| *v).await;
+    });
     let mut dash_rx = shutdown_tx.subscribe();
     let dashboard_server = axum::serve(dashboard_listener, dashboard_router(Arc::clone(&state)))
         .with_graceful_shutdown(async move {
             let _ = dash_rx.wait_for(|v| *v).await;
         });
 
-    // Seam: real adapters register here at merge.
+    // Wave 11.3: configured platform adapters register here (one
+    // named boot line per platform; absent when unconfigured).
+    let platform_adapters =
+        register_wave113_platforms(&home, python_root.as_deref(), &env_snapshot);
     let supervisor = Supervisor::new(
-        Vec::new(),
+        platform_adapters,
         Arc::new(LoggingHandler),
         SupervisorConfig::default(),
     );
@@ -428,5 +1233,135 @@ mod tests {
         for raw in [Some("10002"), Some("127.0.0.1:10002"), Some("[::1]:0")] {
             assert_eq!(tui_ws_startup_warning(raw), None, "{raw:?}");
         }
+    }
+
+    fn empty_env() -> Arc<hermes_agent::turn_factory::ProcessEnvSnapshot> {
+        Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(
+            Vec::<(String, String)>::new(),
+        ))
+    }
+
+    #[test]
+    fn api_key_usable_mirrors_upstream_startup_guard() {
+        assert!(!api_key_is_usable("short"));
+        assert!(!api_key_is_usable("your_0123456789_here"));
+        assert!(!api_key_is_usable("sk-0123456789abcdef"));
+        assert!(!api_key_is_usable("  "));
+        assert!(api_key_is_usable("0123456789abcdef0123"));
+    }
+
+    #[test]
+    fn api_server_gate_off_without_key_and_on_with_usable_key() {
+        let home = tempfile::TempDir::new().expect("temp home");
+        let env = empty_env();
+        let secrets =
+            hermes_agent::turn_factory::ProfileSecrets::load(env.as_ref(), home.path(), None);
+        let doc = serde_json::json!({});
+        let err = api_server_gate(&doc, &secrets).err().expect("gate off");
+        assert!(err.contains("no API key configured"), "{err}");
+        // Explicit disable wins even with a usable key.
+        std::fs::write(
+            home.path().join(".env"),
+            "API_SERVER_KEY=0123456789abcdef0123\n",
+        )
+        .expect("write .env");
+        let secrets =
+            hermes_agent::turn_factory::ProfileSecrets::load(env.as_ref(), home.path(), None);
+        let disabled = serde_json::json!({"platforms": {"api_server": {"enabled": false}}});
+        let err = api_server_gate(&disabled, &secrets)
+            .err()
+            .expect("disabled");
+        assert!(err.contains("enabled is false"), "{err}");
+        let gate = api_server_gate(&doc, &secrets).expect("gate on");
+        assert_eq!(gate.model_name, "hermes-agent");
+    }
+
+    #[test]
+    fn api_server_router_absent_by_default_and_refused_when_ticker_refused() {
+        let home = tempfile::TempDir::new().expect("temp home");
+        assert!(
+            api_server_router(home.path(), None, empty_env(), false).is_none(),
+            "no key configured: router absent"
+        );
+        std::fs::write(
+            home.path().join(".env"),
+            "API_SERVER_KEY=0123456789abcdef0123\n",
+        )
+        .expect("write .env");
+        assert!(
+            api_server_router(home.path(), None, empty_env(), true).is_none(),
+            "ticker refused: router absent even with a key"
+        );
+        assert!(
+            api_server_router(home.path(), None, empty_env(), false).is_some(),
+            "usable key: router mounted"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_server_models_endpoint_mounted_and_gated() {
+        let home = tempfile::TempDir::new().expect("temp home");
+        std::fs::write(
+            home.path().join(".env"),
+            "API_SERVER_KEY=0123456789abcdef0123\n",
+        )
+        .expect("write .env");
+        let api = api_server_router(home.path(), None, empty_env(), false)
+            .expect("router mounted behind gate");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ephemeral bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, api).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+        // No bearer token: named 401, never data.
+        let denied = client
+            .get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .expect("models without auth");
+        assert_eq!(denied.status(), 401);
+        // With the configured key: real advertised model list.
+        let ok = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth("0123456789abcdef0123")
+            .send()
+            .await
+            .expect("models with auth");
+        assert_eq!(ok.status(), 200);
+        let body: serde_json::Value = ok.json().await.expect("models json");
+        assert_eq!(body["data"][0]["id"], "hermes-agent");
+        server.abort();
+    }
+
+    #[test]
+    fn platform_registration_empty_config_boots_clean() {
+        let home = tempfile::TempDir::new().expect("temp home");
+        let env = empty_env();
+        let adapters = register_wave113_platforms(home.path(), None, env.as_ref());
+        assert!(adapters.is_empty(), "nothing configured: no adapters");
+    }
+
+    #[test]
+    fn platform_registration_constructs_configured_adapters() {
+        let home = tempfile::TempDir::new().expect("temp home");
+        std::fs::write(
+            home.path().join(".env"),
+            "WHATSAPP_CLOUD_PHONE_NUMBER_ID=1234567890\n\
+             WHATSAPP_CLOUD_ACCESS_TOKEN=test-token\n\
+             WHATSAPP_BRIDGE_URL=http://127.0.0.1:3000\n\
+             WHATSAPP_BRIDGE_TOKEN=bridge-token-test\n",
+        )
+        .expect("write .env");
+        let env = empty_env();
+        let adapters = register_wave113_platforms(home.path(), None, env.as_ref());
+        let ids: Vec<&str> = adapters
+            .iter()
+            .map(|a| hermes_gateway::PlatformAdapter::platform(a.as_ref()))
+            .collect();
+        assert_eq!(ids, ["whatsapp_cloud", "whatsapp"], "{ids:?}");
     }
 }

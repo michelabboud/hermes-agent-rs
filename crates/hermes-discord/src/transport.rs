@@ -59,6 +59,19 @@ pub struct RestOutcome {
     pub body: Vec<u8>,
 }
 
+/// One part of a multipart/form-data request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultipartPart {
+    /// Form field name (e.g. `"payload_json"`, `"files[0]"`).
+    pub name: String,
+    /// File name when this part is a file upload.
+    pub file_name: Option<String>,
+    /// MIME type for file parts.
+    pub content_type: Option<String>,
+    /// Raw part bytes (UTF-8 JSON for text parts).
+    pub data: Vec<u8>,
+}
+
 /// Synchronous-shape REST seam: one JSON request in, one outcome out.
 /// Implementors must never panic on server responses; transport-level
 /// failures become [`AdapterError::Platform`].
@@ -72,6 +85,20 @@ pub trait RestTransport: Send + Sync {
         path: &str,
         body: &Value,
     ) -> Result<RestOutcome, AdapterError>;
+
+    /// Perform `method path` as multipart/form-data (file uploads).
+    /// Default: named platform refusal — JSON-only transports cannot
+    /// upload attachments.
+    async fn request_multipart(
+        &self,
+        method: &str,
+        path: &str,
+        _parts: &[MultipartPart],
+    ) -> Result<RestOutcome, AdapterError> {
+        Err(platform_error(format!(
+            "multipart transport unsupported for {method} {path}"
+        )))
+    }
 }
 
 /// Production transport: reqwest with `Bot <token>` authorization.
@@ -152,6 +179,73 @@ impl RestTransport for ReqwestTransport {
             body: bytes.to_vec(),
         })
     }
+
+    async fn request_multipart(
+        &self,
+        method: &str,
+        path: &str,
+        parts: &[MultipartPart],
+    ) -> Result<RestOutcome, AdapterError> {
+        let url = format!("{}/{path}", self.base_url);
+        let mut form = reqwest::multipart::Form::new();
+        for part in parts {
+            match &part.file_name {
+                Some(file_name) => {
+                    let file_part = reqwest::multipart::Part::bytes(part.data.clone())
+                        .file_name(file_name.clone());
+                    let file_part = match &part.content_type {
+                        Some(content_type) => {
+                            file_part.mime_str(content_type).unwrap_or_else(|_| {
+                                reqwest::multipart::Part::bytes(part.data.clone())
+                                    .file_name(file_name.clone())
+                            })
+                        }
+                        None => file_part,
+                    };
+                    form = form.part(part.name.clone(), file_part);
+                }
+                None => {
+                    form = form.text(
+                        part.name.clone(),
+                        String::from_utf8_lossy(&part.data).into_owned(),
+                    );
+                }
+            }
+        }
+        let builder = match method {
+            "POST" => self.client.post(&url),
+            "PUT" => self.client.put(&url),
+            "PATCH" => self.client.patch(&url),
+            "DELETE" => self.client.delete(&url),
+            "GET" => self.client.get(&url),
+            other => {
+                return Err(platform_error(format!("unsupported REST method {other}")));
+            }
+        };
+        let response = builder
+            .header("Authorization", format!("Bot {}", self.token))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| {
+                platform_error(self.redact(&format!("REST {method} {path} failed: {e}")))
+            })?;
+        let headers = RateLimitHeaders {
+            remaining: header_value(response.headers(), "x-ratelimit-remaining"),
+            reset_after: header_value(response.headers(), "x-ratelimit-reset-after"),
+            retry_after: header_value(response.headers(), "retry-after"),
+        };
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| platform_error(self.redact(&format!("reading REST body failed: {e}"))))?;
+        Ok(RestOutcome {
+            status,
+            headers,
+            body: bytes.to_vec(),
+        })
+    }
 }
 
 fn header_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
@@ -183,6 +277,58 @@ pub async fn request_paced<T: RestTransport + ?Sized>(
             tokio::time::sleep(Duration::from_secs_f64(wait)).await;
         }
         let outcome = transport.request(method, path, body).await?;
+        {
+            let mut guard = pacer.lock().expect("pacer lock");
+            guard.observe_headers(
+                path,
+                now_seconds(),
+                outcome.headers.remaining.as_deref(),
+                outcome.headers.reset_after.as_deref(),
+            );
+            guard.prune(now_seconds());
+        }
+        if outcome.status != 429 {
+            return Ok(outcome);
+        }
+        match retry_decision(
+            attempt,
+            &outcome.body,
+            outcome.headers.retry_after.as_deref(),
+        ) {
+            RetryDecision::Retry(delay) => {
+                {
+                    let mut guard = pacer.lock().expect("pacer lock");
+                    guard.close_until(path, now_seconds(), delay.as_secs_f64());
+                }
+                if delay > Duration::ZERO {
+                    tokio::time::sleep(delay).await;
+                }
+                attempt += 1;
+            }
+            RetryDecision::Exhausted => return Ok(outcome),
+        }
+    }
+}
+
+/// Multipart twin of [`request_paced`]: same bucket pacing and 429
+/// budget, file-upload body instead of JSON.
+pub async fn request_paced_multipart<T: RestTransport + ?Sized>(
+    transport: &T,
+    pacer: &Mutex<BucketPacer>,
+    method: &str,
+    path: &str,
+    parts: &[MultipartPart],
+) -> Result<RestOutcome, AdapterError> {
+    let mut attempt: u32 = 0;
+    loop {
+        let wait = {
+            let guard = pacer.lock().expect("pacer lock");
+            guard.wait_seconds(path, now_seconds())
+        };
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+        let outcome = transport.request_multipart(method, path, parts).await?;
         {
             let mut guard = pacer.lock().expect("pacer lock");
             guard.observe_headers(

@@ -3263,6 +3263,7 @@ dependencies = [
  "hermes-kanban",
  "hermes-llm",
  "hermes-observe",
+ "hermes-platforms",
  "hermes-providers",
  "hermes-secrets",
  "hermes-security",

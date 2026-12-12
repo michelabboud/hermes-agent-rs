@@ -13,8 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
-use serde_json::Value;
+use hermes_gateway::{
+    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, MediaMessage, MediaSource,
+    OutboundMessage, PlatformAdapter, ReceiptId,
+};
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -336,6 +339,107 @@ impl SlackAdapter {
             .map_err(to_adapter_error)
     }
 
+    /// Slack external-upload flow (`files.getUploadURLExternal` →
+    /// PUT bytes → `files.completeUploadExternal`), mirroring
+    /// upstream `files_upload_v2`. Returns the uploaded file id.
+    async fn upload_media_inner(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        let (bytes, file_name) = match &msg.source {
+            MediaSource::Url(url) => {
+                let bytes = self.fetch_media(url).await?;
+                let file_name = msg.file_name.clone().unwrap_or_else(|| {
+                    let tail = url
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or(url)
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("");
+                    if tail.is_empty() {
+                        "file.bin".to_owned()
+                    } else {
+                        tail.to_owned()
+                    }
+                });
+                (bytes, file_name)
+            }
+            MediaSource::FilePath(path) => {
+                let file_name = msg.file_name.clone().unwrap_or_else(|| {
+                    let tail = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                    if tail.is_empty() {
+                        "file.bin".to_owned()
+                    } else {
+                        tail.to_owned()
+                    }
+                });
+                let bytes = tokio::fs::read(path)
+                    .await
+                    .map_err(|e| AdapterError::Platform {
+                        platform: PLATFORM.to_owned(),
+                        message: format!("cannot read media file {}: {}", file_name, e.kind()),
+                    })?;
+                (bytes, file_name)
+            }
+            MediaSource::Bytes(bytes) => (
+                bytes.clone(),
+                msg.file_name
+                    .clone()
+                    .unwrap_or_else(|| "file.bin".to_owned()),
+            ),
+        };
+        let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let opened = self
+            .inner
+            .transport
+            .api_call(
+                "files.getUploadURLExternal",
+                &json!({ "filename": file_name, "length": length }),
+            )
+            .await
+            .map_err(to_adapter_error)?;
+        let str_field = |body: &Value, key: &str| {
+            body.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let upload_url =
+            str_field(&opened, "upload_url").ok_or_else(|| AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "files.getUploadURLExternal response lacks upload_url".to_owned(),
+            })?;
+        let file_id = str_field(&opened, "file_id").ok_or_else(|| AdapterError::Malformed {
+            platform: PLATFORM.to_owned(),
+            detail: "files.getUploadURLExternal response lacks file_id".to_owned(),
+        })?;
+        self.inner
+            .transport
+            .put_bytes(&upload_url, &bytes)
+            .await
+            .map_err(to_adapter_error)?;
+        let mut payload = json!({
+            "files": [{ "id": file_id, "title": file_name }],
+            "channel_id": msg.chat_id,
+            "initial_comment": msg.caption.clone().unwrap_or_default(),
+        });
+        if let Some(reply_to) = &msg.reply_to {
+            payload["thread_ts"] = json!(reply_to);
+        }
+        let done = self
+            .inner
+            .transport
+            .api_call("files.completeUploadExternal", &payload)
+            .await
+            .map_err(to_adapter_error)?;
+        done.pointer("/files/0/id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "files.completeUploadExternal response lacks files[0].id".to_owned(),
+            })
+    }
+
     fn ensure_open(&self) -> Result<(), AdapterError> {
         if self.inner.closed.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
@@ -457,6 +561,169 @@ impl PlatformAdapter for SlackAdapter {
         let mut guard = self.inner.inbound_rx.lock().await;
         let rx = guard.as_mut()?;
         rx.recv().await
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            text_send: true,
+            media_send: true,
+            voice_send: true,
+            edit_message: true,
+            delete_message: true,
+            // Slack typing is `assistant.threads.setStatus`, which
+            // needs a thread_ts the chat_id-only trait verb lacks.
+            typing: false,
+            reactions: true,
+            chat_info: true,
+        }
+    }
+
+    async fn send_media(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        self.upload_media_inner(msg).await
+    }
+
+    async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        self.upload_media_inner(msg).await
+    }
+
+    /// Edit via `chat.update`. Over-limit text is a named error
+    /// (upstream truncates to the first chunk; this adapter does
+    /// not truncate silently).
+    async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        if content.chars().count() > MAX_MESSAGE_LENGTH {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: format!(
+                    "text exceeds {MAX_MESSAGE_LENGTH} characters; chunk it before editing"
+                ),
+            });
+        }
+        let payload = json!({
+            "channel": chat_id,
+            "ts": message_id,
+            "text": content,
+        });
+        self.inner
+            .transport
+            .api_call("chat.update", &payload)
+            .await
+            .map_err(to_adapter_error)?;
+        Ok(message_id.to_owned())
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        let payload = json!({ "channel": chat_id, "ts": message_id });
+        self.inner
+            .transport
+            .api_call("chat.delete", &payload)
+            .await
+            .map_err(to_adapter_error)?;
+        Ok(())
+    }
+
+    /// Slack typing (`assistant.threads.setStatus`) is per-thread;
+    /// the trait verb carries only a chat id, so this is a named
+    /// refusal, not a silent no-op.
+    async fn send_typing(&self, _chat_id: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::unsupported(
+            PLATFORM,
+            "send_typing (needs thread_ts for assistant.threads.setStatus)",
+        ))
+    }
+
+    /// `emoji` is passed as the Slack reaction `name` with
+    /// surrounding colons stripped (e.g. `"thumbsup"` or
+    /// `":thumbsup:"`); raw unicode emoji are not valid Slack
+    /// reaction names and surface as a Slack API error.
+    async fn add_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        let name = emoji.trim().trim_matches(':');
+        if name.is_empty() {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "empty reaction name".to_owned(),
+            });
+        }
+        let payload = json!({
+            "channel": chat_id,
+            "timestamp": message_id,
+            "name": name,
+        });
+        self.inner
+            .transport
+            .api_call("reactions.add", &payload)
+            .await
+            .map_err(to_adapter_error)?;
+        Ok(())
+    }
+
+    async fn remove_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        let name = emoji.trim().trim_matches(':');
+        if name.is_empty() {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "empty reaction name".to_owned(),
+            });
+        }
+        let payload = json!({
+            "channel": chat_id,
+            "timestamp": message_id,
+            "name": name,
+        });
+        self.inner
+            .transport
+            .api_call("reactions.remove", &payload)
+            .await
+            .map_err(to_adapter_error)?;
+        Ok(())
+    }
+
+    async fn get_chat_info(&self, chat_id: &str) -> Result<ChatInfo, AdapterError> {
+        self.ensure_open()?;
+        let payload = json!({ "channel": chat_id });
+        let body = self
+            .inner
+            .transport
+            .api_call("conversations.info", &payload)
+            .await
+            .map_err(to_adapter_error)?;
+        let channel = body.get("channel").cloned().unwrap_or(Value::Null);
+        let name = channel
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| chat_id.to_owned());
+        let chat_type = if channel.get("is_im").and_then(Value::as_bool) == Some(true) {
+            "dm"
+        } else {
+            "group"
+        };
+        Ok(ChatInfo {
+            name,
+            chat_type: chat_type.to_owned(),
+            username: None,
+        })
     }
 
     /// Cancel-before-close: signal the ack loop, await it under the

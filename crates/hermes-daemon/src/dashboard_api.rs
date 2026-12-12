@@ -419,6 +419,30 @@ pub async fn get_status(State(state): State<DashboardState>) -> Response {
     Json(status_json(&state)).into_response()
 }
 
+/// `GET /api/health/idle` — upstream diagnostic snapshot
+/// (`idle_proof()`): `{idle: true|false|null, reason}` where
+/// `null` means idle cannot be proven and callers must treat it
+/// as busy. This daemon's counters cover gateway inbound turns
+/// only (the supervisor's note_received/note_completed); cron
+/// ticker and dashboard chat turns are not counted, and there
+/// is no human-input pending probe — so idle can never be
+/// proven here and the honest answer is always the upstream
+/// indeterminate shape. This snapshot is never a retirement
+/// permit (retirement stays a named 501 in the stubs).
+pub async fn get_health_idle(State(state): State<DashboardState>) -> Response {
+    if state.inflight() > 0 {
+        return Json(json!({
+            "ok": true, "idle": false, "reason": "turn_in_flight",
+            "detail": "gateway_inflight",
+        }))
+        .into_response();
+    }
+    Json(json!({
+        "ok": true, "idle": Value::Null, "reason": "turn_probe_unavailable",
+    }))
+    .into_response()
+}
+
 // ---- profiles --------------------------------------------------------------
 
 fn profile_row(root: &Path, name: &str) -> Value {
@@ -1786,6 +1810,11 @@ pub async fn delete_session(
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
     let result = holder.with_connection(|conn| {
+        // Orphan children first (FK on parent_session_id), then delete.
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
+            [&id],
+        )?;
         conn.execute("DELETE FROM messages WHERE session_id = ?1", [&id])?;
         let removed = conn.execute("DELETE FROM sessions WHERE id = ?1", [&id])?;
         Ok(removed)
@@ -1795,6 +1824,1028 @@ pub async fn delete_session(
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(e) => server_err(format!("delete session: {e}")),
     }
+}
+
+/// Generic query-param reader (the shared [`parse_query`] only
+/// understands profile/limit/offset).
+fn query_param(uri: &axum::http::Uri, name: &str) -> Option<String> {
+    let raw = uri.query().unwrap_or("");
+    raw.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| url_decode(value))
+}
+
+fn query_i64(uri: &axum::http::Uri, name: &str) -> Option<i64> {
+    query_param(uri, name).and_then(|v| v.trim().parse().ok())
+}
+
+/// Empty-sweep DELETE predicate, identical to the count predicate in
+/// `hermes-store` (`COUNT_EMPTY_SQL`, shared with
+/// `ReadOnlyStore::count_empty`): message_count 0, no `messages` rows
+/// at all, ended, unarchived, unpinned, and outside the pinned
+/// compression-continuation tail. Keep the two in step.
+const EMPTY_DELETE_SQL: &str = r#"WITH RECURSIVE tail(id) AS (
+    SELECT c.id FROM sessions c JOIN sessions p ON p.id = c.parent_session_id
+     WHERE COALESCE(p.pinned, 0) = 1 AND p.end_reason = 'compression'
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._branched_from'), '') != p.id
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._delegate_from'), '') != p.id
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._reset_from'), '') != p.id
+       AND COALESCE(c.source, '') != 'tool'
+    UNION
+    SELECT c.id FROM tail t JOIN sessions p ON p.id = t.id JOIN sessions c ON c.parent_session_id = p.id
+     WHERE p.end_reason = 'compression'
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._branched_from'), '') != p.id
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._delegate_from'), '') != p.id
+       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._reset_from'), '') != p.id
+       AND COALESCE(c.source, '') != 'tool'
+) SELECT id FROM sessions WHERE
+    message_count = 0 AND ended_at IS NOT NULL AND archived = 0
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.session_id = sessions.id)
+    AND COALESCE(sessions.pinned, 0) = 0
+    AND sessions.id NOT IN (SELECT id FROM tail)"#;
+
+/// Delete sessions and their messages by id (run inside the
+/// caller's holder closure/transaction); children of deleted
+/// sessions are orphaned (their `parent_session_id` is nulled),
+/// never cascade-deleted. Returns how many of `ids` actually
+/// existed and were deleted.
+macro_rules! delete_sessions_loop {
+    ($conn:expr, $ids:expr) => {{
+        // Orphan children first: sessions.parent_session_id is a
+        // foreign key, so deleting a parent with children still
+        // pointing at it fails the constraint.
+        for id in $ids {
+            $conn.execute(
+                "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
+                [id],
+            )?;
+        }
+        let mut deleted = 0usize;
+        for id in $ids {
+            $conn.execute("DELETE FROM messages WHERE session_id = ?1", [id])?;
+            let removed = $conn.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+            if removed > 0 {
+                deleted += 1;
+            }
+        }
+        deleted
+    }};
+}
+
+/// `POST /api/sessions/bulk-delete` — upstream
+/// `web_routers/sessions.py` `bulk_delete_sessions_endpoint`:
+/// delete every requested session in one transaction; unknown ids
+/// are skipped and `deleted` reports rows actually removed. The
+/// Rust session list does not collapse compression chains (every
+/// row is listed), so exactly the requested ids are deleted —
+/// no chain expansion. There is no live-turn guard ledger in
+/// this build's store door (the single-session delete above has
+/// none either), so `skipped_active` is always empty.
+pub async fn bulk_delete_sessions(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ids_value = match body.get("ids") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => return bad("ids must be an array of session id strings"),
+    };
+    if ids_value.len() > 500 {
+        return bad("ids must contain at most 500 entries");
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for item in &ids_value {
+        match item.as_str() {
+            Some(s) if !s.is_empty() => {
+                if !ids.iter().any(|existing| existing == s) {
+                    ids.push(s.to_owned());
+                }
+            }
+            Some(_) => {}
+            None => return bad("ids must be an array of session id strings"),
+        }
+    }
+    let profile = body.get("profile").and_then(Value::as_str);
+    let home = match profile_home(&state, profile) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let db = state_db_of(&home);
+    if !db.exists() || ids.is_empty() {
+        return Json(json!({ "ok": true, "deleted": 0, "skipped_active": [] })).into_response();
+    }
+    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+        Ok(h) => h,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let result = holder.with_connection(|conn| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let work = (|| -> Result<usize, hermes_store::StoreError> {
+            Ok(delete_sessions_loop!(conn, &ids))
+        })();
+        match work {
+            Ok(deleted) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(deleted)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    });
+    match result {
+        Ok(deleted) => {
+            Json(json!({ "ok": true, "deleted": deleted, "skipped_active": [] })).into_response()
+        }
+        Err(e) => server_err(format!("bulk-delete sessions: {e}")),
+    }
+}
+
+/// `DELETE /api/sessions/empty` — upstream
+/// `delete_empty_sessions_endpoint`: delete every empty, ended,
+/// non-archived, unpinned session (the [`EMPTY_DELETE_SQL`]
+/// predicate the count endpoint already reports) in one
+/// transaction, orphaning children.
+pub async fn delete_empty_sessions(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return Json(json!({ "ok": true, "deleted": 0 })).into_response();
+    }
+    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+        Ok(h) => h,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let result = holder.with_connection(|conn| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let work = (|| -> Result<usize, hermes_store::StoreError> {
+            let mut stmt = conn.prepare(EMPTY_DELETE_SQL)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids: Vec<String> = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            drop(stmt);
+            Ok(delete_sessions_loop!(conn, &ids))
+        })();
+        match work {
+            Ok(deleted) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(deleted)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    });
+    match result {
+        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+        Err(e) => server_err(format!("delete empty sessions: {e}")),
+    }
+}
+
+/// `POST /api/sessions/owner-backfill` — upstream
+/// `backfill_session_owner_profiles`: stamp legacy
+/// `profile_name IS NULL`/blank rows with the serving profile's
+/// own name (the store's single-match identity; callers cannot
+/// inject an arbitrary owner). Idempotent: non-NULL owners are
+/// never overwritten.
+pub async fn owner_backfill_sessions(
+    State(state): State<DashboardState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let requested = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("profile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let home = match profile_home(&state, requested) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let stamp = match requested {
+        None | Some("default" | "current") => "default".to_owned(),
+        Some(name) => name.to_owned(),
+    };
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return Json(json!({ "ok": true, "stamped": 0, "profile": stamp })).into_response();
+    }
+    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+        Ok(h) => h,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let result = holder.with_connection(|conn| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let work = conn.execute(
+            "UPDATE sessions SET profile_name = ?1 \
+             WHERE profile_name IS NULL OR TRIM(profile_name) = ''",
+            [&stamp],
+        );
+        match work {
+            Ok(stamped) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(stamped)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(hermes_store::StoreError::from(e))
+            }
+        }
+    });
+    match result {
+        Ok(stamped) => {
+            Json(json!({ "ok": true, "stamped": stamped, "profile": stamp })).into_response()
+        }
+        Err(e) => server_err(format!("owner-backfill sessions: {e}")),
+    }
+}
+
+/// `GET /api/sessions/{id}/mutation-snapshot` — upstream
+/// `get_session_mutation_snapshot`: {session_id, exists,
+/// runtime_revision, runtime_generation, project_id}; an absent
+/// session reads revision 0 / generation null / project null.
+pub async fn get_mutation_snapshot(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let db = state_db_of(&home);
+    let absent = json!({
+        "session_id": id, "exists": false, "runtime_revision": 0,
+        "runtime_generation": Value::Null, "project_id": Value::Null,
+    });
+    if !db.exists() {
+        return Json(absent).into_response();
+    }
+    let store = match hermes_store::ReadOnlyStore::open_read_only(&db) {
+        Ok(s) => s,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    let result = store.with_connection(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(runtime_revision, 0), COALESCE(runtime_generation, 0), project_id \
+             FROM sessions WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query([&id])?;
+        let row: Option<(i64, i64, Option<String>)> = match rows.next()? {
+            Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?)),
+            None => None,
+        };
+        Ok(row)
+    });
+    match result {
+        Ok(Some((revision, generation, project_id))) => Json(json!({
+            "session_id": id, "exists": true, "runtime_revision": revision,
+            "runtime_generation": generation, "project_id": project_id,
+        }))
+        .into_response(),
+        Ok(None) => Json(absent).into_response(),
+        Err(e) => server_err(format!("load mutation snapshot: {e}")),
+    }
+}
+
+/// Parse one strict-bool PATCH field: present-but-not-bool is a
+/// 400, mirroring the upstream `StrictBool` DTO.
+fn patch_bool(body: &Value, field: &str) -> Result<Option<bool>, Response> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(bad(format!("{field} must be a boolean"))),
+    }
+}
+
+/// `PATCH /api/sessions/{id}` — upstream `rename_session_endpoint`
+/// (operation `sidebar`): title and sidebar flags under the
+/// mutation identity fence. Absolute-value updates only, so a
+/// replayed request_id re-applies the same values idempotently;
+/// `expected_revision`/`expected_generation` mismatches refuse
+/// with 409 `revision_conflict`/`stale_generation`, and a request
+/// carrying no identity at all refuses 409
+/// `mutation_identity_required` (upstream parity — the SPA reads
+/// the mutation snapshot first). Every applied update bumps
+/// `runtime_revision` by one. `project_membership` has no
+/// projects backend in this build and refuses by name (501)
+/// without touching the row.
+pub async fn patch_session(
+    State(state): State<DashboardState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !body.is_object() {
+        return bad("session patch body must be a JSON object");
+    }
+    // Identity fence (mirrors `_mutate_session_request`).
+    let request_id = body.get("request_id");
+    if let Some(value) = request_id
+        && !matches!(value, Value::Null | Value::String(_))
+    {
+        return bad("request_id must be a string");
+    }
+    let expected_revision = match body.get("expected_revision") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(v) if v >= 0 => Some(v),
+            _ => return bad("expected_revision must be a non-negative integer"),
+        },
+        Some(_) => return bad("expected_revision must be a non-negative integer"),
+    };
+    let expected_generation = match body.get("expected_generation") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(v) if v >= 0 => Some(v),
+            _ => return bad("expected_generation must be a non-negative integer"),
+        },
+        Some(_) => return bad("expected_generation must be a non-negative integer"),
+    };
+    if request_id.is_none() && expected_revision.is_none() && expected_generation.is_none() {
+        return err(StatusCode::CONFLICT, "mutation_identity_required");
+    }
+    if body.get("project_membership").is_some() {
+        if body["project_membership"].is_null() {
+            return bad("invalid_params");
+        }
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "detail": "session project membership mutation is not available in this build: \
+                           no projects backend in this build",
+                "error": "not_implemented",
+            })),
+        )
+            .into_response();
+    }
+    let title = match body.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return bad("title must be a string"),
+    };
+    let archived = match patch_bool(&body, "archived") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let hidden = match patch_bool(&body, "hidden") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let pinned = match patch_bool(&body, "pinned") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let unread = match patch_bool(&body, "unread") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let profile = body.get("profile").and_then(Value::as_str);
+    let home = match profile_home(&state, profile) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return not_found("no such session");
+    }
+    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+        Ok(h) => h,
+        Err(e) => return server_err(format!("open own state.db: {e}")),
+    };
+    enum PatchOutcome {
+        Done(Option<String>, i64),
+        Conflict(&'static str),
+        Missing,
+    }
+    let outcome = holder.with_connection(|conn| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let work = (|| -> Result<PatchOutcome, hermes_store::StoreError> {
+            let current: Option<(i64, i64)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT COALESCE(runtime_revision, 0), COALESCE(runtime_generation, 0) \
+                     FROM sessions WHERE id = ?1",
+                )?;
+                let mut rows = stmt.query([&id])?;
+                match rows.next()? {
+                    Some(row) => Some((row.get(0)?, row.get(1)?)),
+                    None => None,
+                }
+            };
+            let Some((revision, generation)) = current else {
+                return Ok(PatchOutcome::Missing);
+            };
+            if let Some(want) = expected_revision
+                && want != revision
+            {
+                return Ok(PatchOutcome::Conflict("revision_conflict"));
+            }
+            if let Some(want) = expected_generation
+                && want != generation
+            {
+                return Ok(PatchOutcome::Conflict("stale_generation"));
+            }
+            // `unread` is a read-state watermark: unread = 0.0,
+            // read = now (upstream `_set_lineage_column` posture,
+            // session-local here). One UPDATE per present field,
+            // then the revision bump, all in this transaction.
+            if let Some(title) = &title {
+                conn.execute("UPDATE sessions SET title = ?1 WHERE id = ?2", [title, &id])?;
+            }
+            if let Some(flag) = archived {
+                conn.execute(
+                    "UPDATE sessions SET archived = ?1 WHERE id = ?2",
+                    (i64::from(flag), id.as_str()),
+                )?;
+            }
+            if let Some(flag) = hidden {
+                conn.execute(
+                    "UPDATE sessions SET hidden = ?1 WHERE id = ?2",
+                    (i64::from(flag), id.as_str()),
+                )?;
+            }
+            if let Some(flag) = pinned {
+                conn.execute(
+                    "UPDATE sessions SET pinned = ?1 WHERE id = ?2",
+                    (i64::from(flag), id.as_str()),
+                )?;
+            }
+            if let Some(flag) = unread {
+                let watermark = if flag { 0.0f64 } else { now_unix_s() as f64 };
+                conn.execute(
+                    "UPDATE sessions SET last_read_at = ?1 WHERE id = ?2",
+                    (watermark, id.as_str()),
+                )?;
+            }
+            conn.execute(
+                "UPDATE sessions SET runtime_revision = runtime_revision + 1 WHERE id = ?1",
+                [&id],
+            )?;
+            let new_title: Option<String> =
+                conn.query_row("SELECT title FROM sessions WHERE id = ?1", [&id], |row| {
+                    row.get(0)
+                })?;
+            Ok(PatchOutcome::Done(new_title, revision + 1))
+        })();
+        match work {
+            Ok(outcome) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(outcome)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    });
+    match outcome {
+        Ok(PatchOutcome::Done(title, revision)) => Json(json!({
+            "ok": true, "id": id, "title": title, "runtime_revision": revision,
+        }))
+        .into_response(),
+        Ok(PatchOutcome::Conflict(reason)) => err(StatusCode::CONFLICT, reason),
+        Ok(PatchOutcome::Missing) => not_found("no such session"),
+        Err(e) => server_err(format!("patch session: {e}")),
+    }
+}
+
+/// One transcript wire row for the around/by-id reads (the fields
+/// `hermes-store`'s transcript door carries).
+fn transcript_wire_row(row: &hermes_store::TranscriptRow, session_id: &str) -> Value {
+    json!({
+        "id": row.id,
+        "session_id": session_id,
+        "role": row.role,
+        "content": row.content,
+        "tool_name": row.tool_name,
+        "timestamp": row.timestamp,
+        "active": 1,
+        "compacted": 0,
+    })
+}
+
+fn open_session_reader(
+    state: &DashboardState,
+    profile: Option<&str>,
+) -> ApiResult<Option<hermes_store::ReadOnlyStore>> {
+    let home = profile_home(state, profile)?;
+    let db = state_db_of(&home);
+    if !db.exists() {
+        return Ok(None);
+    }
+    hermes_store::ReadOnlyStore::open_read_only(&db)
+        .map(Some)
+        .map_err(|e| server_err(format!("open own state.db: {e}")))
+}
+
+fn serving_profile_name(profile: Option<&str>) -> String {
+    match profile.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("default" | "current") => "default".to_owned(),
+        Some(name) => name.to_owned(),
+    }
+}
+
+/// `GET /api/sessions/{id}/messages/around?row_id=&limit=` —
+/// upstream `get_session_messages_around`: the bounded display
+/// page starting at the human prompt `row_id`. Session-local
+/// subset: the anchor must be an active user row with non-empty
+/// text in this session (upstream also walks resume lineage and
+/// applies display-scaffold filters); the page is the active
+/// rows from the anchor forward in id order.
+pub async fn get_session_messages_around(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let Some(row_id) = query_i64(&uri, "row_id") else {
+        return bad("row_id query parameter is required");
+    };
+    if row_id < 1 {
+        return bad("row_id must be >= 1");
+    }
+    let limit = query_i64(&uri, "limit").unwrap_or(120).clamp(1, 120);
+    let tool_preview_chars = query_i64(&uri, "tool_preview_chars").filter(|v| *v >= 1);
+    let query = parse_query(uri.query().unwrap_or(""));
+    let store = match open_session_reader(&state, query.profile.as_deref()) {
+        Ok(Some(store)) => store,
+        Ok(None) => return not_found("Prompt not found"),
+        Err(e) => return e,
+    };
+    let session_id = hermes_contracts::SessionId::new(id.clone());
+    let rows = match store.load_transcript_rows(&session_id) {
+        Ok(rows) => rows,
+        Err(e) => return server_err(format!("load transcript rows: {e}")),
+    };
+    let Some(anchor_pos) = rows
+        .iter()
+        .position(|row| row.id == row_id && row.role == "user")
+    else {
+        return not_found("Prompt not found");
+    };
+    let anchor_text = rows[anchor_pos].content.as_deref().unwrap_or("").trim();
+    if anchor_text.is_empty() {
+        return not_found("Prompt not found");
+    }
+    let total = rows.len() as i64;
+    let offset = anchor_pos as i64;
+    let page: Vec<Value> = rows
+        .iter()
+        .skip(anchor_pos)
+        .take(limit as usize)
+        .map(|row| {
+            let mut wire = transcript_wire_row(row, &id);
+            if let Some(cap_chars) = tool_preview_chars
+                && row.role == "tool"
+                && let Some(content) = wire.get("content").and_then(Value::as_str)
+                && content.chars().count() > cap_chars as usize
+            {
+                let truncated: String = content.chars().take(cap_chars as usize).collect();
+                wire["content"] = json!(truncated);
+            }
+            wire
+        })
+        .collect();
+    let returned = page.len() as i64;
+    Json(json!({
+        "session_id": id,
+        "profile": serving_profile_name(query.profile.as_deref()),
+        "messages": page,
+        "pagination": {
+            "row_id": row_id, "limit": limit, "returned": returned,
+            "order": "oldest", "offset": offset, "total": total,
+            "has_older": offset > 0, "has_newer": offset + returned < total,
+        },
+    }))
+    .into_response()
+}
+
+/// `GET /api/sessions/{id}/messages/{message_id}` — upstream
+/// `get_session_message`: one display-visible row with full
+/// content ("Show all"). Session-local subset (see
+/// [`get_session_messages_around`]); `inline_images` projection
+/// is not applied in this build.
+pub async fn get_session_message_by_id(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath((id, message_id)): AxPath<(String, String)>,
+) -> Response {
+    let message_id: i64 = match message_id.trim().parse() {
+        Ok(v) => v,
+        Err(_) => return not_found("Message not found"),
+    };
+    if message_id < 1 {
+        return not_found("Message not found");
+    }
+    let query = parse_query(uri.query().unwrap_or(""));
+    let store = match open_session_reader(&state, query.profile.as_deref()) {
+        Ok(Some(store)) => store,
+        Ok(None) => return not_found("Message not found"),
+        Err(e) => return e,
+    };
+    let session_id = hermes_contracts::SessionId::new(id.clone());
+    let rows = match store.load_transcript_rows(&session_id) {
+        Ok(rows) => rows,
+        Err(e) => return server_err(format!("load transcript rows: {e}")),
+    };
+    match rows.iter().find(|row| row.id == message_id) {
+        Some(row) => Json(json!({
+            "session_id": id,
+            "profile": serving_profile_name(query.profile.as_deref()),
+            "message": transcript_wire_row(row, &id),
+        }))
+        .into_response(),
+        None => not_found("Message not found"),
+    }
+}
+
+// ---- profiles session views (sidebar / pull-requests) -----------------------
+
+/// One sidebar session row read from a profile's own store.
+struct SidebarRow {
+    id: String,
+    source: Option<String>,
+    model: Option<String>,
+    started_at: Option<f64>,
+    ended_at: Option<f64>,
+    message_count: i64,
+    tool_call_count: i64,
+    title: Option<String>,
+    cwd: Option<String>,
+    parent_session_id: Option<String>,
+    archived: bool,
+    pinned: bool,
+    last_active: Option<f64>,
+}
+
+fn sidebar_row_json(row: &SidebarRow, profile: &str, now: f64) -> Value {
+    let last_active = row.last_active.or(row.started_at);
+    let is_active = row.ended_at.is_none() && last_active.is_some_and(|ts| now - ts < 300.0);
+    json!({
+        "id": row.id,
+        "source": row.source,
+        "model": row.model,
+        "started_at": row.started_at,
+        "ended_at": row.ended_at,
+        "last_active": last_active,
+        "message_count": row.message_count,
+        "tool_call_count": row.tool_call_count,
+        "title": row.title,
+        "cwd": row.cwd,
+        "parent_session_id": row.parent_session_id,
+        "archived": row.archived,
+        "pinned": row.pinned,
+        "is_active": is_active,
+        "profile": profile,
+        "is_default_profile": profile == "default",
+    })
+}
+
+/// Read one profile's sidebar rows (message_count>=1, unarchived,
+/// recency order) plus usage totals. `exclude_sources` applies to
+/// the row slices and the sessions count; the tokens/cost totals
+/// follow upstream `usage_totals` (root rows, no source exclude).
+fn sidebar_profile_read(
+    db: &Path,
+    exclude_sources: &[String],
+) -> Result<(Vec<SidebarRow>, i64, f64, i64), String> {
+    let store = hermes_store::ReadOnlyStore::open_read_only(db)
+        .map_err(|e| format!("open own state.db: {e}"))?;
+    store
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source, model, started_at, ended_at, \
+                        COALESCE(message_count, 0), COALESCE(tool_call_count, 0), \
+                        title, cwd, parent_session_id, \
+                        COALESCE(archived, 0), COALESCE(pinned, 0), \
+                        COALESCE((SELECT MAX(timestamp) FROM messages \
+                                  WHERE messages.session_id = sessions.id AND active = 1), \
+                                 ended_at, started_at) \
+                 FROM sessions \
+                 WHERE COALESCE(message_count, 0) >= 1 AND COALESCE(archived, 0) = 0 \
+                 ORDER BY 13 DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(SidebarRow {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    model: row.get(2)?,
+                    started_at: row.get(3)?,
+                    ended_at: row.get(4)?,
+                    message_count: row.get(5)?,
+                    tool_call_count: row.get(6)?,
+                    title: row.get(7)?,
+                    cwd: row.get(8)?,
+                    parent_session_id: row.get(9)?,
+                    archived: row.get::<_, i64>(10)? != 0,
+                    pinned: row.get::<_, i64>(11)? != 0,
+                    last_active: row.get(12)?,
+                })
+            })?;
+            let mut all: Vec<SidebarRow> = Vec::new();
+            for row in rows {
+                all.push(row?);
+            }
+            let total: (i64, f64) = conn.query_row(
+                "SELECT COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0), \
+                        COALESCE(SUM(COALESCE(actual_cost_usd, estimated_cost_usd, 0)), 0) \
+                 FROM sessions \
+                 WHERE parent_session_id IS NULL AND COALESCE(message_count, 0) >= 1 \
+                   AND COALESCE(archived, 0) = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let sessions_count: i64 = all
+                .iter()
+                .filter(|row| {
+                    row.parent_session_id.is_none()
+                        && !exclude_sources.iter().any(|src| {
+                            !src.is_empty() && row.source.as_deref() == Some(src.as_str())
+                        })
+                })
+                .count() as i64;
+            Ok((all, total.0, total.1, sessions_count))
+        })
+        .map_err(|e| format!("read sidebar sessions: {e}"))
+}
+
+/// `GET /api/profiles/sessions/sidebar` — upstream
+/// `_sidebar_sessions_payload` (subset): batched recents/cron/
+/// messaging slices across every profile's own store, one
+/// read-only open per profile. Rows carry the Rust list
+/// projection plus `last_active` and real archived/pinned flags;
+/// per-profile read failures land in `errors`/`storage` instead
+/// of failing the whole payload. Upstream ETag conditional-GET
+/// and the `profiles_failed` retry stamps are not ported.
+pub async fn get_profiles_sessions_sidebar(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let root = root_of(&state);
+    let recents_profile = serving_profile_name(query_param(&uri, "recents_profile").as_deref());
+    let recents_limit = query_i64(&uri, "recents_limit").unwrap_or(20).clamp(1, 500);
+    let cron_limit = query_i64(&uri, "cron_limit").unwrap_or(50).clamp(1, 500);
+    let messaging_limit = query_i64(&uri, "messaging_limit")
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let csv = |name: &str| -> Vec<String> {
+        query_param(&uri, name)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let recents_exclude = csv("recents_exclude");
+    let messaging_exclude = csv("messaging_exclude");
+    let now = now_unix_s() as f64;
+
+    let mut errors: Vec<Value> = Vec::new();
+    let mut storage: Vec<String> = Vec::new();
+    let mut recents: Vec<Value> = Vec::new();
+    let mut cron_rows: Vec<Value> = Vec::new();
+    let mut messaging: Vec<Value> = Vec::new();
+    let mut profiles_truncated: Map<String, Value> = Map::new();
+    let mut profiles_usage: Map<String, Value> = Map::new();
+
+    for name in profile_names(&root) {
+        if recents_profile != "all" && name != recents_profile {
+            continue;
+        }
+        let home = root.join("profiles").join(&name);
+        let home = if name == "default" {
+            root.clone()
+        } else {
+            home
+        };
+        let db = state_db_of(&home);
+        if !db.exists() {
+            continue;
+        }
+        match sidebar_profile_read(&db, &recents_exclude) {
+            Ok((rows, tokens, cost_usd, sessions_count)) => {
+                profiles_truncated.insert(
+                    name.clone(),
+                    json!(
+                        rows.iter()
+                            .filter(|row| {
+                                row.source.as_deref() != Some("cron")
+                                    && !recents_exclude
+                                        .iter()
+                                        .any(|src| row.source.as_deref() == Some(src.as_str()))
+                            })
+                            .count()
+                            >= recents_limit as usize
+                    ),
+                );
+                profiles_usage.insert(
+                    name.clone(),
+                    json!({ "tokens": tokens, "cost_usd": cost_usd, "sessions": sessions_count }),
+                );
+                for row in &rows {
+                    let tagged = sidebar_row_json(row, &name, now);
+                    let source = row.source.as_deref().unwrap_or("");
+                    if source == "cron" {
+                        cron_rows.push(tagged.clone());
+                    } else if !recents_exclude.iter().any(|src| source == src.as_str()) {
+                        recents.push(tagged.clone());
+                    }
+                    if !messaging_exclude.iter().any(|src| source == src.as_str()) {
+                        messaging.push(tagged);
+                    }
+                }
+            }
+            Err(detail) => {
+                errors.push(json!({ "profile": name, "error": detail }));
+                storage.push(name);
+            }
+        }
+    }
+
+    fn recency_key(row: &Value) -> f64 {
+        row.get("last_active")
+            .and_then(Value::as_f64)
+            .or_else(|| row.get("started_at").and_then(Value::as_f64))
+            .unwrap_or(0.0)
+    }
+    fn pinned_window(rows: Vec<Value>, cap: i64) -> Vec<Value> {
+        let mut iter = rows.into_iter();
+        let mut window: Vec<Value> = iter.by_ref().take(cap.max(0) as usize).collect();
+        window.extend(iter.filter(|row| row["pinned"] == json!(true)));
+        window
+    }
+    for slice in [&mut recents, &mut cron_rows, &mut messaging] {
+        slice.sort_by(|a, b| {
+            recency_key(b)
+                .partial_cmp(&recency_key(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    // `messaging_total` counts merged rows before windowing (the
+    // upstream `total`); recompute honestly from the slices.
+    let messaging_total = messaging.len();
+    Json(json!({
+        "recents": {
+            "sessions": pinned_window(recents, recents_limit),
+            "profiles_truncated": Value::Object(profiles_truncated),
+            "profiles_usage": Value::Object(profiles_usage),
+        },
+        "cron": { "sessions": pinned_window(cron_rows, cron_limit) },
+        "messaging": {
+            "sessions": pinned_window(messaging, messaging_limit),
+            "total": messaging_total,
+        },
+        "errors": errors,
+        "storage": storage,
+    }))
+    .into_response()
+}
+
+/// Parse an upstream PR URL (`https://github.com/<owner>/<repo>/pull/<n>`)
+/// without a regex engine: returns (number, url) on an exact
+/// whole-string match after trimming.
+fn parse_pr_url(text: &str) -> Option<(i64, String)> {
+    let url = text.trim();
+    let rest = url.strip_prefix("https://github.com/")?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 4 || parts[2] != "pull" {
+        return None;
+    }
+    let segment_ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !segment_ok(parts[0]) || !segment_ok(parts[1]) {
+        return None;
+    }
+    if parts[3].is_empty() || !parts[3].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number: i64 = parts[3].parse().ok()?;
+    Some((number, url.to_owned()))
+}
+
+/// Tool-result text carrying a PR url: the stored content may be
+/// the raw url, a JSON string, or a JSON object with an `output`
+/// field (upstream `_pr_url_from_tool_output`).
+fn pr_url_from_tool_content(content: &str) -> Option<(i64, String)> {
+    let trimmed = content.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        match &value {
+            Value::String(s) => return parse_pr_url(s),
+            Value::Object(map) => {
+                if let Some(output) = map.get("output").and_then(Value::as_str) {
+                    return parse_pr_url(output);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    parse_pr_url(trimmed)
+}
+
+/// `POST /api/profiles/sessions/pull-requests` — upstream
+/// `post_profiles_sessions_pull_requests`: recover the PR each
+/// session opened from its own transcript (the tool result whose
+/// whole output is a `gh pr create` URL), read-only across the
+/// scoped profiles. Oldest-first scan so a later `gh pr create`
+/// (the replacement PR) wins. Body `{ids, profile?}` (profile may
+/// also ride `?profile=`); at most 2000 ids are scanned.
+pub async fn post_profiles_sessions_pull_requests(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut wanted: Vec<String> = Vec::new();
+    if let Some(items) = body.get("ids").and_then(Value::as_array) {
+        for item in items {
+            if let Some(s) = item.as_str()
+                && !s.is_empty()
+                && !wanted.iter().any(|existing| existing == s)
+            {
+                wanted.push(s.to_owned());
+            }
+        }
+    }
+    wanted.truncate(2000);
+    if wanted.is_empty() {
+        return Json(json!({ "pull_requests": {}, "scanned": [] })).into_response();
+    }
+    let scoped = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| query_param(&uri, "profile"));
+    let root = root_of(&state);
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    match scoped.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("all") => {
+            for name in profile_names(&root) {
+                let home = if name == "default" {
+                    root.clone()
+                } else {
+                    root.join("profiles").join(&name)
+                };
+                targets.push((name, home));
+            }
+        }
+        Some(name) => match profile_home(&state, Some(name)) {
+            Ok(home) => targets.push((serving_profile_name(Some(name)), home)),
+            Err(e) => return e,
+        },
+    }
+    let mut found: Map<String, Value> = Map::new();
+    for (_name, home) in &targets {
+        let db = state_db_of(home);
+        if !db.exists() {
+            continue;
+        }
+        let Ok(store) = hermes_store::ReadOnlyStore::open_read_only(&db) else {
+            continue;
+        };
+        // One bounded scan: tool rows mentioning github.com,
+        // oldest first; wanted-id filtering happens in Rust.
+        let hits = store.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, content FROM messages \
+                 WHERE role = 'tool' AND content LIKE '%github.com%' \
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        });
+        if let Ok(hits) = hits {
+            for (session_id, content) in hits {
+                if !wanted.iter().any(|w| w == &session_id) {
+                    continue;
+                }
+                let Some(text) = content else { continue };
+                if let Some((number, url)) = pr_url_from_tool_content(&text) {
+                    found.insert(session_id, json!({ "number": number, "url": url }));
+                }
+            }
+        }
+    }
+    Json(json!({ "pull_requests": Value::Object(found), "scanned": wanted })).into_response()
 }
 
 // ---- cron (each profile's own cron.db) -------------------------------------
@@ -2527,6 +3578,366 @@ pub async fn get_skill_content(
     }
 }
 
+/// Manage context over the profile's skill roots (first root is
+/// the profile dir, where creates land).
+fn skill_manage_context(state: &DashboardState, home: &Path) -> hermes_skills::ManageContext {
+    let roots: Vec<PathBuf> = skill_roots(state, home)
+        .iter()
+        .map(|r| r.path.clone())
+        .collect();
+    hermes_skills::ManageContext::new(roots, home)
+}
+
+fn skill_scanner() -> std::sync::Arc<dyn hermes_skills::SecretScanner> {
+    std::sync::Arc::new(hermes_security::RegexSecretScanner::new())
+}
+
+/// Resolve the profile for a skills write: body `profile` wins,
+/// then the `?profile=` query (upstream row: `body.profile or
+/// profile`).
+fn skill_write_profile(body: &Value, uri: &axum::http::Uri) -> Option<String> {
+    body.get("profile")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| query_param(uri, "profile"))
+}
+
+/// `POST /api/skills` — upstream `create_skill`: create through
+/// the same `skill_manage` write path the agent tool uses
+/// (`hermes-tools` payload over `hermes-skills` manage ops,
+/// regex secret scan included), minus the write-approval gate —
+/// a dashboard write authenticated by the dashboard guard IS
+/// the user. The shared config flock is held across the write
+/// (upstream `config_write_scope`).
+pub async fn create_skill(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let (Some(name), Some(content)) = (
+        body.get("name").and_then(Value::as_str),
+        body.get("content").and_then(Value::as_str),
+    ) else {
+        return bad("name and content are required");
+    };
+    let name = name.to_owned();
+    let content = content.to_owned();
+    let category = body
+        .get("category")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let profile = skill_write_profile(&body, &uri);
+    let home = match profile_home(&state, profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
+    let ctx = skill_manage_context(&state, &home);
+    let scanner = skill_scanner();
+    let mut args = json!({ "action": "create", "name": name, "content": content });
+    if let Some(category) = category {
+        args["category"] = json!(category);
+    }
+    let result = hermes_tools::skill_manage_payload(&ctx, Some(&scanner), &args);
+    if result.get("success").and_then(Value::as_bool) != Some(true) {
+        let detail = result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Failed to create skill.")
+            .to_owned();
+        return bad(detail);
+    }
+    Json(result).into_response()
+}
+
+/// `PUT /api/skills/content` — upstream `update_skill_content`:
+/// full SKILL.md rewrite through the `skill_manage` edit op.
+/// Not-found errors answer 404, everything else 400 (upstream).
+pub async fn update_skill_content(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let (Some(name), Some(content)) = (
+        body.get("name").and_then(Value::as_str),
+        body.get("content").and_then(Value::as_str),
+    ) else {
+        return bad("name and content are required");
+    };
+    let name = name.to_owned();
+    let content = content.to_owned();
+    let profile = skill_write_profile(&body, &uri);
+    let home = match profile_home(&state, profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
+    let ctx = skill_manage_context(&state, &home);
+    let scanner = skill_scanner();
+    let result = hermes_tools::skill_manage_payload(
+        &ctx,
+        Some(&scanner),
+        &json!({ "action": "edit", "name": name, "content": content }),
+    );
+    if result.get("success").and_then(Value::as_bool) != Some(true) {
+        let detail = result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Failed to update skill.")
+            .to_owned();
+        let status = if detail.to_lowercase().contains("not found") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return err(status, detail);
+    }
+    Json(result).into_response()
+}
+
+/// `PUT /api/skills/lock` — upstream `lock_skill`: lock/unlock a
+/// skill against agent edits in the usage ledger sidecar
+/// (`skills/.usage.json`), keyed by the skill's directory name.
+/// The user's own dashboard edits stay allowed (the manage ops'
+/// locked refusal covers agent writes through this same ledger).
+pub async fn lock_skill(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let (Some(name), Some(locked)) = (
+        body.get("name").and_then(Value::as_str),
+        body.get("locked").and_then(Value::as_bool),
+    ) else {
+        return bad("name and locked (boolean) are required");
+    };
+    let name = name.to_owned();
+    let profile = skill_write_profile(&body, &uri);
+    let home = match profile_home(&state, profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
+    let ctx = skill_manage_context(&state, &home);
+    let Some(entry) = hermes_skills::find_skill(&ctx, &name) else {
+        return not_found(format!("Skill '{name}' not found."));
+    };
+    let key = entry
+        .dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.clone());
+    let mut ledger = match hermes_skills::UsageLedger::load(&ctx.ledger_path) {
+        Ok(ledger) => ledger,
+        Err(_) => {
+            return server_err(format!(
+                "Could not {} '{key}': skills/.usage.json is damaged or not writable.",
+                if locked { "lock" } else { "unlock" }
+            ));
+        }
+    };
+    if ledger.set_locked(&key, locked).is_err() {
+        return server_err(format!(
+            "Could not {} '{key}': skills/.usage.json is damaged or not writable.",
+            if locked { "lock" } else { "unlock" }
+        ));
+    }
+    Json(json!({ "ok": true, "name": name, "locked": locked })).into_response()
+}
+
+/// `PUT /api/skills/toggle` — upstream `toggle_skill`: add or
+/// remove the skill name in `skills.disabled` in the profile's
+/// own `config.yaml`, under the config flock (lock before read).
+pub async fn toggle_skill(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let (Some(name), Some(enabled)) = (
+        body.get("name").and_then(Value::as_str),
+        body.get("enabled").and_then(Value::as_bool),
+    ) else {
+        return bad("name and enabled (boolean) are required");
+    };
+    let name = name.to_owned();
+    let profile = skill_write_profile(&body, &uri);
+    let home = match profile_home(&state, profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
+    let mut config = match read_config_file(&home) {
+        Ok(config) => config,
+        Err(e) => return e,
+    };
+    if !config.is_object() {
+        config = json!({});
+    }
+    let skills = config
+        .as_object_mut()
+        .expect("config object")
+        .entry("skills".to_owned())
+        .or_insert_with(|| json!({}));
+    if !skills.is_object() {
+        *skills = json!({});
+    }
+    let disabled = skills
+        .as_object_mut()
+        .expect("skills object")
+        .entry("disabled".to_owned())
+        .or_insert_with(|| json!([]));
+    if !disabled.is_array() {
+        *disabled = json!([]);
+    }
+    let items = disabled.as_array_mut().expect("disabled array");
+    if enabled {
+        items.retain(|item| item.as_str() != Some(name.as_str()));
+    } else if !items
+        .iter()
+        .any(|item| item.as_str() == Some(name.as_str()))
+    {
+        items.push(json!(name));
+    }
+    if let Err(e) = write_config_file_locked(&home, &config) {
+        return e;
+    }
+    Json(json!({ "ok": true, "name": name, "enabled": enabled })).into_response()
+}
+
+/// Hub source labels (upstream `_SKILL_HUB_SOURCE_LABELS` in
+/// `web_routers/skills.py`) — configuration knowledge, no network.
+const SKILL_HUB_SOURCE_LABELS: &[(&str, &str)] = &[
+    ("official", "Official catalog"),
+    ("hermes-index", "Hermes Index"),
+    ("skills-sh", "skills.sh"),
+    ("well-known", "Well-Known"),
+    ("url", "Direct URL"),
+    ("github", "GitHub"),
+    ("clawhub", "ClawHub"),
+    ("lobehub", "LobeHub"),
+    ("browse-sh", "browse.sh"),
+];
+
+/// `GET /api/skills/hub/sources` — local subset: the configured
+/// source catalog labels with no remote availability claims (no
+/// hub client in this build, so every source reports
+/// `searchable: false` here; local search is the `local` pseudo
+/// source on the search route). Remote hub operations (install,
+/// preview, scan, update checks) stay named 501s in
+/// `dashboard_api_stubs`.
+pub async fn list_skills_hub_sources(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    // Validate the profile scope like every other skills read.
+    let query = parse_query(uri.query().unwrap_or(""));
+    if let Err(e) = profile_home(&state, query.profile.as_deref()) {
+        return e;
+    }
+    let sources: Vec<Value> = SKILL_HUB_SOURCE_LABELS
+        .iter()
+        .map(|(id, label)| json!({ "id": id, "label": label, "searchable": false }))
+        .collect();
+    Json(json!({
+        "sources": sources, "index_available": false, "featured": [], "installed": [],
+    }))
+    .into_response()
+}
+
+/// `GET /api/skills/hub/search?q=&source=&limit=` — local subset:
+/// searches this profile's LOCAL skill roots (profile + bundled
+/// discovery) and labels hits `source: "local"`. A named remote
+/// source (`github`, `skills-sh`, …) refuses 501 by name: no hub
+/// client exists in this build. Empty query answers the upstream
+/// empty shape.
+pub async fn search_skills_hub(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let q = query_param(&uri, "q").unwrap_or_default();
+    let source = query_param(&uri, "source").unwrap_or_else(|| "all".to_owned());
+    let limit = query_i64(&uri, "limit").unwrap_or(20).clamp(1, 50);
+    let needle = q.trim().to_lowercase();
+    if needle.is_empty() {
+        return Json(json!({
+            "results": [], "source_counts": {}, "timed_out": [], "installed": {},
+        }))
+        .into_response();
+    }
+    if source != "all" && source != "local" {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "detail": format!(
+                    "skills hub search for source '{source}' is not available in this build: \
+                     no skills hub client in this build (local search only)"
+                ),
+                "error": "not_implemented",
+            })),
+        )
+            .into_response();
+    }
+    let report = match hermes_skills::discover_skills(&skill_roots(&state, &home)) {
+        Ok(report) => report,
+        Err(e) => return server_err(format!("discover skills: {e}")),
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut results: Vec<Value> = Vec::new();
+    for entry in &report.entries {
+        if seen.contains(&entry.name) {
+            continue;
+        }
+        let haystack = format!(
+            "{} {} {}",
+            entry.name.to_lowercase(),
+            entry.description.to_lowercase(),
+            entry.category.to_lowercase()
+        );
+        if !haystack.contains(&needle) {
+            continue;
+        }
+        seen.push(entry.name.clone());
+        results.push(json!({
+            "name": entry.name,
+            "description": entry.description,
+            "source": "local",
+            "identifier": entry.name,
+            "trust_level": "local",
+            "repo": Value::Null,
+            "tags": [],
+            "category": entry.category,
+        }));
+        if results.len() >= limit as usize {
+            break;
+        }
+    }
+    let count = results.len();
+    Json(json!({
+        "results": results,
+        "source_counts": { "local": count },
+        "timed_out": [],
+        "installed": {},
+    }))
+    .into_response()
+}
+
 // ---- system stats ------------------------------------------------------------
 
 fn read_trim(path: &str) -> String {
@@ -2643,7 +4054,7 @@ async fn resume_job_handler(
 /// All dashboard JSON APIs (merged into the dashboard router; the
 /// SPA fallback handles everything else on that listener).
 pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
-    use axum::routing::{get, post};
+    use axum::routing::{delete, get, post, put};
     axum::Router::new()
         .route("/api/status", get(get_status))
         .route("/api/auth/me", get(auth_me))
@@ -2663,16 +4074,29 @@ pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
         .route("/api/env/reveal", post(reveal_env))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/stats", get(get_session_stats))
+        .route("/api/sessions/bulk-delete", post(bulk_delete_sessions))
+        .route("/api/sessions/empty", delete(delete_empty_sessions))
+        .route(
+            "/api/sessions/owner-backfill",
+            post(owner_backfill_sessions),
+        )
         .route(
             "/api/sessions/{id}",
-            get(get_session)
-                .delete(delete_session)
-                // Upstream PATCH renames/mutates a session; not
-                // wired here, so it answers the named 501 stub
-                // instead of a bare 405.
-                .patch(crate::dashboard_api_stubs::session_patch_unavailable),
+            get(get_session).delete(delete_session).patch(patch_session),
+        )
+        .route(
+            "/api/sessions/{id}/mutation-snapshot",
+            get(get_mutation_snapshot),
         )
         .route("/api/sessions/{id}/messages", get(get_session_messages))
+        .route(
+            "/api/sessions/{id}/messages/around",
+            get(get_session_messages_around),
+        )
+        .route(
+            "/api/sessions/{id}/messages/{message_id}",
+            get(get_session_message_by_id),
+        )
         .route("/api/cron/jobs", get(list_cron_jobs).post(create_cron_job))
         .route(
             "/api/cron/jobs/{id}",
@@ -2687,18 +4111,25 @@ pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
         .route("/api/cron/jobs/{id}/run", post(trigger_cron_job))
         .route("/api/cron/jobs/{id}/pause", post(pause_job_handler))
         .route("/api/cron/jobs/{id}/resume", post(resume_job_handler))
-        .route(
-            "/api/skills",
-            get(list_skills)
-                // POST creates a skill upstream; not wired here.
-                .post(crate::dashboard_api_stubs::skill_create_unavailable),
-        )
+        .route("/api/skills", get(list_skills).post(create_skill))
         .route(
             "/api/skills/content",
-            get(get_skill_content)
-                .put(crate::dashboard_api_stubs::skill_content_update_unavailable),
+            get(get_skill_content).put(update_skill_content),
         )
+        .route("/api/skills/lock", put(lock_skill))
+        .route("/api/skills/toggle", put(toggle_skill))
+        .route("/api/skills/hub/sources", get(list_skills_hub_sources))
+        .route("/api/skills/hub/search", get(search_skills_hub))
         .route("/api/system/stats", get(get_system_stats))
+        .route("/api/health/idle", get(get_health_idle))
+        .route(
+            "/api/profiles/sessions/sidebar",
+            get(get_profiles_sessions_sidebar),
+        )
+        .route(
+            "/api/profiles/sessions/pull-requests",
+            post(post_profiles_sessions_pull_requests),
+        )
 }
 
 #[cfg(test)]
@@ -3571,6 +5002,622 @@ mod tests {
         for p in providers.iter().filter(|p| p["slug"] != "anthropic") {
             assert_eq!(p["authenticated"], true, "{p}");
         }
+    }
+
+    /// Seed sessions/messages into a TempDir home's own state.db.
+    fn seed_store(home: &Path, sessions: &[(&str, &str)], messages: &[(&str, &str, &str)]) {
+        let holder =
+            hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+        holder
+            .with_connection(|conn| {
+                for (id, source) in sessions {
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at) VALUES (?1, ?2, 1000.0)",
+                        [*id, *source],
+                    )?;
+                }
+                for (session_id, role, content) in messages {
+                    conn.execute(
+                        "INSERT INTO messages (session_id, role, content, timestamp, active) \
+                         VALUES (?1, ?2, ?3, 1001.0, 1)",
+                        [*session_id, *role, *content],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed store");
+    }
+
+    fn store_session_ids(home: &Path) -> Vec<String> {
+        let store =
+            hermes_store::ReadOnlyStore::open_read_only(&home.join("state.db")).expect("reader");
+        store
+            .list_sessions()
+            .expect("list")
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_patch_snapshot_and_fence_real() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(dir.path(), &[("s1", "tui")], &[]);
+        // Absent snapshot shape.
+        let absent = body_json(
+            get_mutation_snapshot(
+                State(state.clone()),
+                uri("/api/sessions/ghost/mutation-snapshot"),
+                AxPath("ghost".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(absent["exists"], false);
+        assert_eq!(absent["runtime_revision"], 0);
+        assert_eq!(absent["runtime_generation"], Value::Null);
+        // Present snapshot.
+        let snap = body_json(
+            get_mutation_snapshot(
+                State(state.clone()),
+                uri("/api/sessions/s1/mutation-snapshot"),
+                AxPath("s1".to_owned()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(snap["exists"], true, "{snap}");
+        assert_eq!(snap["runtime_revision"], 0);
+        assert_eq!(snap["runtime_generation"], 0);
+        // No identity -> 409 mutation_identity_required.
+        let resp = patch_session(
+            State(state.clone()),
+            AxPath("s1".to_owned()),
+            Json(json!({ "title": "Nope" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(resp).await["detail"],
+            "mutation_identity_required"
+        );
+        // Wrong revision -> 409 revision_conflict, row untouched.
+        let resp = patch_session(
+            State(state.clone()),
+            AxPath("s1".to_owned()),
+            Json(json!({ "title": "Nope", "expected_revision": 9, "request_id": "r1" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(resp).await["detail"], "revision_conflict");
+        // Correct identity applies title+pinned and bumps revision.
+        let resp = patch_session(
+            State(state.clone()),
+            AxPath("s1".to_owned()),
+            Json(json!({
+                "title": "Renamed", "pinned": true,
+                "expected_revision": 0, "expected_generation": 0, "request_id": "r2",
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let applied = body_json(resp).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["title"], "Renamed");
+        assert_eq!(applied["runtime_revision"], 1);
+        // Replay with the now-stale revision conflicts.
+        let resp = patch_session(
+            State(state.clone()),
+            AxPath("s1".to_owned()),
+            Json(json!({ "title": "Again", "expected_revision": 0, "request_id": "r3" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        // Project membership refuses by name, row untouched.
+        let resp = patch_session(
+            State(state.clone()),
+            AxPath("s1".to_owned()),
+            Json(json!({
+                "project_membership": { "state": "detached" },
+                "expected_revision": 1, "request_id": "r4",
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(
+            body_json(resp).await["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("projects backend")),
+        );
+        // Missing session -> 404.
+        let resp = patch_session(
+            State(state.clone()),
+            AxPath("ghost".to_owned()),
+            Json(json!({ "title": "x", "expected_revision": 0, "request_id": "r5" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = body_json(resp).await;
+        // Stored state reflects the one applied patch.
+        let store = hermes_store::ReadOnlyStore::open_read_only(&dir.path().join("state.db"))
+            .expect("reader");
+        assert_eq!(
+            store.session_title("s1").expect("title"),
+            Some("Renamed".to_owned())
+        );
+        let pinned: i64 = store
+            .with_connection(|conn| {
+                conn.query_row("SELECT pinned FROM sessions WHERE id = 's1'", [], |row| {
+                    row.get(0)
+                })
+                .map_err(hermes_store::StoreError::from)
+            })
+            .expect("pinned");
+        assert_eq!(pinned, 1);
+    }
+
+    #[tokio::test]
+    async fn session_bulk_delete_and_empty_sweep_real() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[
+                ("a", "tui"),
+                ("b", "tui"),
+                ("child", "tui"),
+                ("keep", "tui"),
+            ],
+            &[("a", "user", "hello a"), ("child", "user", "hello child")],
+        );
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
+                .expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE sessions SET parent_session_id = 'a' WHERE id = 'child'",
+                        [],
+                    )?;
+                    // Empty candidates: ended+unarchived+unpinned, no messages.
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at, ended_at, message_count) \
+                         VALUES ('e1', 'tui', 1.0, 2.0, 0)",
+                        [],
+                    )?;
+                    // Active empty (never ended) must survive the sweep.
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at, message_count) \
+                         VALUES ('live', 'tui', 1.0, 0)",
+                        [],
+                    )?;
+                    // Archived empty must survive the sweep.
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at, ended_at, archived, message_count) \
+                         VALUES ('arch', 'tui', 1.0, 2.0, 1, 0)",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed edges");
+        }
+        // Over-cap bulk delete refuses before touching the store.
+        let many: Vec<Value> = (0..501).map(|i| json!(format!("id-{i}"))).collect();
+        let resp = bulk_delete_sessions(State(state.clone()), Json(json!({ "ids": many }))).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = body_json(resp).await;
+        assert!(store_session_ids(dir.path()).contains(&"a".to_owned()));
+        // Bulk delete: deduped, unknown skipped, child orphaned.
+        let resp = bulk_delete_sessions(
+            State(state.clone()),
+            Json(json!({ "ids": ["a", "ghost", "a", "b"] })),
+        )
+        .await;
+        let status = resp.status();
+        let body = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], 2, "{body}");
+        assert_eq!(body["skipped_active"], json!([]));
+        let store = hermes_store::ReadOnlyStore::open_read_only(&dir.path().join("state.db"))
+            .expect("reader");
+        let parent: Vec<Option<String>> = store
+            .with_connection(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT parent_session_id FROM sessions WHERE id = 'child'")?;
+                let rows = stmt.query_map([], |row| row.get::<_, Option<String>>(0))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .expect("child parent");
+        assert_eq!(parent, vec![None], "child orphaned, not cascaded");
+        drop(store);
+        // Empty sweep deletes only e1.
+        let resp = delete_empty_sessions(State(state.clone()), uri("/api/sessions/empty")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["deleted"], 1);
+        let remaining = store_session_ids(dir.path());
+        assert!(remaining.contains(&"live".to_owned()), "{remaining:?}");
+        assert!(remaining.contains(&"arch".to_owned()), "{remaining:?}");
+        assert!(remaining.contains(&"keep".to_owned()), "{remaining:?}");
+        assert!(!remaining.iter().any(|id| id == "e1"), "{remaining:?}");
+    }
+
+    #[tokio::test]
+    async fn session_owner_backfill_real() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("s1", "tui"), ("s2", "tui"), ("s3", "tui")],
+            &[],
+        );
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
+                .expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute("UPDATE sessions SET profile_name = '' WHERE id = 's2'", [])?;
+                    conn.execute(
+                        "UPDATE sessions SET profile_name = 'other' WHERE id = 's3'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed owners");
+        }
+        let resp = owner_backfill_sessions(State(state.clone()), None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["stamped"], 2, "{body}");
+        assert_eq!(body["profile"], "default");
+        // Idempotent: nothing left to stamp; 'other' never rewritten.
+        let resp = owner_backfill_sessions(State(state.clone()), None).await;
+        assert_eq!(body_json(resp).await["stamped"], 0);
+        let store = hermes_store::ReadOnlyStore::open_read_only(&dir.path().join("state.db"))
+            .expect("reader");
+        let owners: Vec<Option<String>> = store
+            .with_connection(|conn| {
+                let mut stmt = conn.prepare("SELECT profile_name FROM sessions ORDER BY id")?;
+                let rows = stmt.query_map([], |row| row.get::<_, Option<String>>(0))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .expect("owners");
+        assert_eq!(
+            owners,
+            vec![
+                Some("default".to_owned()),
+                Some("default".to_owned()),
+                Some("other".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_messages_around_and_by_id_real() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("m1", "tui"), ("other", "tui")],
+            &[
+                ("m1", "user", "first prompt"),
+                ("m1", "assistant", "first reply"),
+                ("m1", "tool", "tool output body"),
+                ("m1", "user", "second prompt"),
+                ("other", "user", "foreign prompt"),
+            ],
+        );
+        let store = hermes_store::ReadOnlyStore::open_read_only(&dir.path().join("state.db"))
+            .expect("reader");
+        let rows = store
+            .load_transcript_rows(&hermes_contracts::SessionId::new("m1"))
+            .expect("rows");
+        let first_user = rows[0].id;
+        let assistant_row = rows[1].id;
+        drop(store);
+        // Page from the first prompt, limit 2.
+        let resp = get_session_messages_around(
+            State(state.clone()),
+            uri(&format!(
+                "/api/sessions/m1/messages/around?row_id={first_user}&limit=2"
+            )),
+            AxPath("m1".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 2, "{body}");
+        assert_eq!(messages[0]["content"], "first prompt");
+        assert_eq!(body["pagination"]["row_id"], first_user);
+        assert_eq!(body["pagination"]["total"], 4);
+        assert_eq!(body["pagination"]["has_older"], false);
+        assert_eq!(body["pagination"]["has_newer"], true);
+        // Non-prompt anchor refuses.
+        let resp = get_session_messages_around(
+            State(state.clone()),
+            uri(&format!(
+                "/api/sessions/m1/messages/around?row_id={assistant_row}"
+            )),
+            AxPath("m1".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = body_json(resp).await;
+        // By-id hit and misses.
+        let resp = get_session_message_by_id(
+            State(state.clone()),
+            uri("/api/sessions/m1/messages/2"),
+            AxPath(("m1".to_owned(), "2".to_owned())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["message"]["role"], "assistant");
+        let resp = get_session_message_by_id(
+            State(state.clone()),
+            uri("/api/sessions/m1/messages/999"),
+            AxPath(("m1".to_owned(), "999".to_owned())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = body_json(resp).await;
+        // A row owned by another session is not served here.
+        let resp = get_session_message_by_id(
+            State(state.clone()),
+            uri("/api/sessions/other/messages/1"),
+            AxPath(("other".to_owned(), first_user.to_string())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = body_json(resp).await;
+    }
+
+    #[tokio::test]
+    async fn skills_write_lock_toggle_and_hub_local_real() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let content =
+            "---\nname: demo-skill\ndescription: Does demo things.\n---\n# Demo\nbody v1\n";
+        let resp = create_skill(
+            State(state.clone()),
+            uri("/api/skills"),
+            Json(json!({ "name": "demo-skill", "content": content })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let created = body_json(resp).await;
+        assert_eq!(created["success"], true, "{created}");
+        let skill_md = dir
+            .path()
+            .join("skills")
+            .join("demo-skill")
+            .join("SKILL.md");
+        assert!(skill_md.exists(), "created SKILL.md at {skill_md:?}");
+        // Duplicate create refuses through the same manage path.
+        let resp = create_skill(
+            State(state.clone()),
+            uri("/api/skills"),
+            Json(json!({ "name": "demo-skill", "content": content })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = body_json(resp).await;
+        // Content edit (unlocked) lands.
+        let edited =
+            "---\nname: demo-skill\ndescription: Does demo things.\n---\n# Demo\nbody v2\n";
+        let resp = update_skill_content(
+            State(state.clone()),
+            uri("/api/skills/content"),
+            Json(json!({ "name": "demo-skill", "content": edited })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_json(resp).await;
+        assert_eq!(
+            std::fs::read_to_string(&skill_md).expect("read edited"),
+            edited
+        );
+        // Edit of a missing skill is a 404.
+        let resp = update_skill_content(
+            State(state.clone()),
+            uri("/api/skills/content"),
+            Json(json!({ "name": "ghost-skill", "content": edited })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = body_json(resp).await;
+        // Lock persists in the usage ledger sidecar.
+        let resp = lock_skill(
+            State(state.clone()),
+            uri("/api/skills/lock"),
+            Json(json!({ "name": "demo-skill", "locked": true })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["locked"], true);
+        let ledger =
+            hermes_skills::UsageLedger::load(&dir.path().join("skills").join(".usage.json"))
+                .expect("ledger");
+        assert!(
+            ledger
+                .locked_skill_names()
+                .contains(&"demo-skill".to_owned())
+        );
+        // Known divergence (named for integration): the shared
+        // manage-op path refuses locked edits for every caller,
+        // while upstream's dashboard editor bypasses the agent
+        // lock guard. Unlocking re-enables the edit.
+        let resp = update_skill_content(
+            State(state.clone()),
+            uri("/api/skills/content"),
+            Json(json!({ "name": "demo-skill", "content": edited })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            body_json(resp).await["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("locked")),
+        );
+        let resp = lock_skill(
+            State(state.clone()),
+            uri("/api/skills/lock"),
+            Json(json!({ "name": "demo-skill", "locked": false })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_json(resp).await;
+        // Toggle writes skills.disabled in the profile config.
+        let resp = toggle_skill(
+            State(state.clone()),
+            uri("/api/skills/toggle"),
+            Json(json!({ "name": "demo-skill", "enabled": false })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_json(resp).await;
+        let config_text = std::fs::read_to_string(dir.path().join("config.yaml")).expect("config");
+        assert!(config_text.contains("demo-skill"), "{config_text}");
+        let resp = toggle_skill(
+            State(state.clone()),
+            uri("/api/skills/toggle"),
+            Json(json!({ "name": "demo-skill", "enabled": true })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_json(resp).await;
+        let config_text = std::fs::read_to_string(dir.path().join("config.yaml")).expect("config");
+        assert!(!config_text.contains("demo-skill"), "{config_text}");
+        // Hub local subset.
+        let sources = body_json(
+            list_skills_hub_sources(State(state.clone()), uri("/api/skills/hub/sources")).await,
+        )
+        .await;
+        assert_eq!(sources["index_available"], false);
+        assert_eq!(sources["sources"].as_array().expect("sources").len(), 9);
+        let found = body_json(
+            search_skills_hub(State(state.clone()), uri("/api/skills/hub/search?q=demo")).await,
+        )
+        .await;
+        let results = found["results"].as_array().expect("results");
+        assert_eq!(results.len(), 1, "{found}");
+        assert_eq!(results[0]["source"], "local");
+        assert_eq!(results[0]["identifier"], "demo-skill");
+        let resp = search_skills_hub(
+            State(state.clone()),
+            uri("/api/skills/hub/search?q=demo&source=github"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        let _ = body_json(resp).await;
+    }
+
+    #[tokio::test]
+    async fn profiles_sidebar_and_pull_requests_real() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("s-rec", "tui"), ("s-cron", "cron"), ("s-empty", "tui")],
+            &[
+                ("s-rec", "user", "build the thing"),
+                ("s-rec", "assistant", "done"),
+                (
+                    "s-rec",
+                    "tool",
+                    "{\"output\": \"https://github.com/octo-org/octo-repo/pull/42\"}",
+                ),
+                ("s-cron", "user", "nightly job"),
+            ],
+        );
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
+                .expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE sessions SET message_count = 3, \
+                         title = 'thing', input_tokens = 200, output_tokens = 100, \
+                         estimated_cost_usd = 0.5 WHERE id = 's-rec'",
+                        [],
+                    )?;
+                    conn.execute(
+                        "UPDATE sessions SET message_count = 1 WHERE id = 's-cron'",
+                        [],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at, ended_at, archived, message_count) \
+                         VALUES ('s-arch', 'tui', 1.0, 2.0, 1, 5)",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed sidebar edges");
+        }
+        let body = body_json(
+            get_profiles_sessions_sidebar(
+                State(state.clone()),
+                uri("/api/profiles/sessions/sidebar"),
+            )
+            .await,
+        )
+        .await;
+        let recents: Vec<&str> = body["recents"]["sessions"]
+            .as_array()
+            .expect("recents")
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert_eq!(recents, vec!["s-rec"], "{body}");
+        let cron: Vec<&str> = body["cron"]["sessions"]
+            .as_array()
+            .expect("cron")
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert_eq!(cron, vec!["s-cron"], "{body}");
+        assert_eq!(body["messaging"]["total"], 2, "{body}");
+        assert_eq!(body["recents"]["profiles_usage"]["default"]["tokens"], 300);
+        assert_eq!(body["recents"]["profiles_usage"]["default"]["sessions"], 2);
+        assert_eq!(body["errors"], json!([]));
+        // Pull-requests scan recovers the PR from the transcript.
+        let resp = post_profiles_sessions_pull_requests(
+            State(state.clone()),
+            uri("/api/profiles/sessions/pull-requests"),
+            Json(json!({ "ids": ["s-rec", "s-cron"] })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["pull_requests"]["s-rec"]["number"], 42, "{body}");
+        assert_eq!(
+            body["pull_requests"]["s-rec"]["url"],
+            "https://github.com/octo-org/octo-repo/pull/42"
+        );
+        assert!(body["pull_requests"].get("s-cron").is_none(), "{body}");
+        assert_eq!(body["scanned"], json!(["s-rec", "s-cron"]));
+    }
+
+    #[tokio::test]
+    async fn health_idle_is_honest_indeterminate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let body = body_json(get_health_idle(State(state.clone())).await).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["idle"], Value::Null, "{body}");
+        assert_eq!(body["reason"], "turn_probe_unavailable");
+        state.note_received();
+        let body = body_json(get_health_idle(State(state)).await).await;
+        assert_eq!(body["idle"], false, "{body}");
+        assert_eq!(body["reason"], "turn_in_flight");
     }
 
     #[tokio::test]

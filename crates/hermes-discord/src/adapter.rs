@@ -15,8 +15,11 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
-use serde_json::Value;
+use hermes_gateway::{
+    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, MediaMessage, MediaSource,
+    OutboundMessage, PlatformAdapter, ReceiptId,
+};
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use twilight_model::channel::message::Message as TwilightMessage;
 
@@ -26,7 +29,9 @@ use crate::payload::{
     MAX_MESSAGE_LENGTH, SlashCommandSpec, application_command_payload, create_message_payload,
     create_thread_payload, parse_snowflake, split_message_text, strip_self_mentions,
 };
-use crate::transport::{ReqwestTransport, RestTransport, request_paced};
+use crate::transport::{
+    MultipartPart, ReqwestTransport, RestTransport, request_paced, request_paced_multipart,
+};
 
 /// Maximum application commands accepted in one bulk registration.
 pub const MAX_APPLICATION_COMMANDS: usize = 100;
@@ -237,6 +242,97 @@ impl DiscordAdapter {
             Err(outcome_error(&outcome, "command registration"))
         }
     }
+
+    fn ensure_open(&self) -> Result<(), AdapterError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AdapterError::Unavailable(
+                "discord adapter is shut down".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Shared media/voice send. URL sources post as a normal message
+    /// whose content is the caption plus the URL (Discord renders
+    /// image URLs inline; this matches the upstream base-adapter
+    /// link semantics). `FilePath`/`Bytes` upload as a real
+    /// multipart attachment (`payload_json` + `files[0]`).
+    async fn send_media_inner(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        let channel_id = resolve_channel_id(&msg.chat_id)?;
+        let path = format!("channels/{channel_id}/messages");
+        if let MediaSource::Url(url) = &msg.source {
+            if url.trim().is_empty() {
+                return Err(malformed("media url must not be empty"));
+            }
+            let mut parts: Vec<&str> = Vec::new();
+            if let Some(caption) = msg.caption.as_deref()
+                && !caption.is_empty()
+            {
+                parts.push(caption);
+            }
+            parts.push(url);
+            let payload = create_message_payload(&parts.join("\n"), msg.reply_to.as_deref())?;
+            let outcome = request_paced(
+                self.transport.as_ref(),
+                &self.pacer,
+                "POST",
+                &path,
+                &payload,
+            )
+            .await?;
+            return outcome_id(&outcome, "media send");
+        }
+        let (bytes, file_name) = match &msg.source {
+            MediaSource::FilePath(file_path) => {
+                let file_name = msg
+                    .file_name
+                    .clone()
+                    .unwrap_or_else(|| base_name(file_path));
+                let bytes = tokio::fs::read(file_path).await.map_err(|e| {
+                    platform_err(format!(
+                        "cannot read media file {}: {}",
+                        base_name(file_path),
+                        e.kind()
+                    ))
+                })?;
+                (bytes, file_name)
+            }
+            MediaSource::Bytes(bytes) => (
+                bytes.clone(),
+                msg.file_name
+                    .clone()
+                    .unwrap_or_else(|| "file.bin".to_owned()),
+            ),
+            MediaSource::Url(_) => unreachable!("url handled above"),
+        };
+        let mut payload_json = json!({
+            "content": msg.caption.clone().unwrap_or_default(),
+            "attachments": [{"id": "0", "filename": file_name}],
+            "allowed_mentions": {"parse": ["users"], "replied_user": true},
+        });
+        if let Some(reply_to) = &msg.reply_to {
+            let reply_id = parse_snowflake(reply_to, "reply_to")?;
+            payload_json["message_reference"] = json!({ "message_id": reply_id.to_string() });
+        }
+        let parts = vec![
+            MultipartPart {
+                name: "payload_json".to_owned(),
+                file_name: None,
+                content_type: None,
+                data: payload_json.to_string().into_bytes(),
+            },
+            MultipartPart {
+                name: "files[0]".to_owned(),
+                file_name: Some(file_name.clone()),
+                content_type: Some(mime_for(&ext_lower(&file_name)).to_owned()),
+                data: bytes,
+            },
+        ];
+        let outcome =
+            request_paced_multipart(self.transport.as_ref(), &self.pacer, "POST", &path, &parts)
+                .await?;
+        outcome_id(&outcome, "media send")
+    }
 }
 
 #[async_trait]
@@ -311,12 +407,276 @@ impl PlatformAdapter for DiscordAdapter {
         }
     }
 
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            text_send: true,
+            media_send: true,
+            voice_send: true,
+            edit_message: true,
+            delete_message: true,
+            typing: true,
+            reactions: true,
+            chat_info: true,
+        }
+    }
+
+    async fn send_media(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        self.send_media_inner(msg).await
+    }
+
+    /// Voice rides the same attachment upload as media (Discord
+    /// renders audio attachments with an inline player). The native
+    /// voice-message form (`flags=8192` + waveform, Ogg/Opus only)
+    /// is not produced here.
+    async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        self.send_media_inner(msg).await
+    }
+
+    /// Edit via `PATCH /channels/{id}/messages/{id}`. Over-limit
+    /// content is a named error (no silent truncation, no splitting).
+    async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        if content.chars().count() > MAX_MESSAGE_LENGTH {
+            return Err(malformed(format!(
+                "message text exceeds {MAX_MESSAGE_LENGTH} characters; split it first"
+            )));
+        }
+        let channel_id = resolve_channel_id(chat_id)?;
+        let message_id = parse_snowflake(message_id, "message_id")?;
+        let path = format!("channels/{channel_id}/messages/{message_id}");
+        let payload = json!({
+            "content": content,
+            "allowed_mentions": {"parse": ["users"], "replied_user": true},
+        });
+        let outcome = request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "PATCH",
+            &path,
+            &payload,
+        )
+        .await?;
+        outcome_id(&outcome, "message edit")
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        let channel_id = resolve_channel_id(chat_id)?;
+        let message_id = parse_snowflake(message_id, "message_id")?;
+        let path = format!("channels/{channel_id}/messages/{message_id}");
+        let outcome = request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "DELETE",
+            &path,
+            &json!({}),
+        )
+        .await?;
+        if (200..300).contains(&outcome.status) {
+            Ok(())
+        } else {
+            Err(outcome_error(&outcome, "message deletion"))
+        }
+    }
+
+    /// One-shot `POST /channels/{id}/typing` (the indicator lasts
+    /// ~10s; upstream refreshes on a 12s loop, this adapter has no
+    /// persistent typing task — callers refresh).
+    async fn send_typing(&self, chat_id: &str) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        let channel_id = resolve_channel_id(chat_id)?;
+        let path = format!("channels/{channel_id}/typing");
+        let outcome = request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "POST",
+            &path,
+            &json!({}),
+        )
+        .await?;
+        if (200..300).contains(&outcome.status) {
+            Ok(())
+        } else {
+            Err(outcome_error(&outcome, "typing indicator"))
+        }
+    }
+
+    async fn add_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        if emoji.trim().is_empty() {
+            return Err(malformed("reaction emoji must not be empty"));
+        }
+        let channel_id = resolve_channel_id(chat_id)?;
+        let message_id = parse_snowflake(message_id, "message_id")?;
+        let path = format!(
+            "channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+            percent_encode_segment(emoji)
+        );
+        let outcome = request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "PUT",
+            &path,
+            &json!({}),
+        )
+        .await?;
+        if (200..300).contains(&outcome.status) {
+            Ok(())
+        } else {
+            Err(outcome_error(&outcome, "reaction add"))
+        }
+    }
+
+    async fn remove_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        if emoji.trim().is_empty() {
+            return Err(malformed("reaction emoji must not be empty"));
+        }
+        let channel_id = resolve_channel_id(chat_id)?;
+        let message_id = parse_snowflake(message_id, "message_id")?;
+        let path = format!(
+            "channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+            percent_encode_segment(emoji)
+        );
+        let outcome = request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "DELETE",
+            &path,
+            &json!({}),
+        )
+        .await?;
+        if (200..300).contains(&outcome.status) {
+            Ok(())
+        } else {
+            Err(outcome_error(&outcome, "reaction removal"))
+        }
+    }
+
+    async fn get_chat_info(&self, chat_id: &str) -> Result<ChatInfo, AdapterError> {
+        self.ensure_open()?;
+        let channel_id = resolve_channel_id(chat_id)?;
+        let path = format!("channels/{channel_id}");
+        let outcome = request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "GET",
+            &path,
+            &json!({}),
+        )
+        .await?;
+        if !(200..300).contains(&outcome.status) {
+            return Err(outcome_error(&outcome, "channel info"));
+        }
+        let value: Value = serde_json::from_slice(&outcome.body)
+            .map_err(|e| platform_err(format!("channel info: unreadable success body: {e}")))?;
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                value
+                    .get("recipients")
+                    .and_then(Value::as_array)
+                    .and_then(|recipients| recipients.first())
+                    .and_then(|user| {
+                        user.get("global_name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| user.get("username").and_then(Value::as_str))
+                            .map(ToOwned::to_owned)
+                    })
+            })
+            .unwrap_or_else(|| chat_id.to_owned());
+        let chat_type = match value.get("type").and_then(Value::as_i64) {
+            Some(1) => "dm",
+            Some(11 | 12) => "thread",
+            _ => "channel",
+        };
+        Ok(ChatInfo {
+            name,
+            chat_type: chat_type.to_owned(),
+            username: None,
+        })
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         // Dropping the stored sender lets next_inbound drain queued
         // messages and then observe channel closure as None.
         let mut guard = self.inbox_tx.lock().await;
         *guard = None;
+    }
+}
+
+/// Percent-encode one URL path segment (RFC 3986 unreserved bytes
+/// pass through; everything else becomes `%XX` over UTF-8). Used for
+/// the emoji segment of reaction routes, which Discord requires
+/// URL-encoded.
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Lowercased file extension without the dot (empty when none).
+fn ext_lower(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, ext)) => ext.to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// Final path component of `path`, for upload filenames.
+fn base_name(path: &str) -> String {
+    let tail = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if tail.is_empty() {
+        "file.bin".to_owned()
+    } else {
+        tail.to_owned()
+    }
+}
+
+fn mime_for(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "ogg" | "opus" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
     }
 }
 
@@ -535,7 +895,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{RateLimitHeaders, RestOutcome};
+    use crate::transport::{MultipartPart, RateLimitHeaders, RestOutcome};
     use serde_json::json;
     use std::collections::VecDeque;
     use std::sync::Mutex as StdMutex;
@@ -543,6 +903,7 @@ mod tests {
     struct FakeTransport {
         scripted: StdMutex<VecDeque<RestOutcome>>,
         calls: StdMutex<Vec<(String, String, Value)>>,
+        multipart_calls: StdMutex<Vec<(String, String, Vec<MultipartPart>)>>,
     }
 
     impl FakeTransport {
@@ -550,10 +911,14 @@ mod tests {
             Self {
                 scripted: StdMutex::new(outcomes.into()),
                 calls: StdMutex::new(Vec::new()),
+                multipart_calls: StdMutex::new(Vec::new()),
             }
         }
         fn calls(&self) -> Vec<(String, String, Value)> {
             self.calls.lock().expect("lock").clone()
+        }
+        fn multipart_calls(&self) -> Vec<(String, String, Vec<MultipartPart>)> {
+            self.multipart_calls.lock().expect("lock").clone()
         }
     }
 
@@ -569,6 +934,24 @@ mod tests {
                 method.to_owned(),
                 path.to_owned(),
                 body.clone(),
+            ));
+            self.scripted
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .ok_or_else(|| AdapterError::Unavailable("script exhausted".to_owned()))
+        }
+
+        async fn request_multipart(
+            &self,
+            method: &str,
+            path: &str,
+            parts: &[MultipartPart],
+        ) -> Result<RestOutcome, AdapterError> {
+            self.multipart_calls.lock().expect("lock").push((
+                method.to_owned(),
+                path.to_owned(),
+                parts.to_vec(),
             ));
             self.scripted
                 .lock()
@@ -899,5 +1282,149 @@ mod tests {
         assert_eq!(resolve_channel_id("111:222").expect("ok"), "222");
         assert!(resolve_channel_id("111:").is_err());
         assert!(resolve_channel_id("").is_err());
+    }
+
+    fn media_msg(source: MediaSource) -> MediaMessage {
+        MediaMessage {
+            chat_id: "111".to_owned(),
+            source,
+            caption: Some("cap".to_owned()),
+            file_name: None,
+            reply_to: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_patches_message_and_returns_id() {
+        let (adapter, fake) = adapter_with(vec![outcome(200, r#"{"id":"222"}"#)]);
+        let receipt = adapter
+            .edit_message("111", "222", "edited")
+            .await
+            .expect("edit ok");
+        assert_eq!(receipt, "222");
+        let calls = fake.calls();
+        assert_eq!(calls[0].0, "PATCH");
+        assert_eq!(calls[0].1, "channels/111/messages/222");
+        assert_eq!(calls[0].2["content"], "edited");
+    }
+
+    #[tokio::test]
+    async fn edit_over_limit_is_malformed_without_request() {
+        let (adapter, fake) = adapter_with(vec![]);
+        let long = "x".repeat(MAX_MESSAGE_LENGTH + 1);
+        let err = adapter
+            .edit_message("111", "222", &long)
+            .await
+            .expect_err("over-limit edit rejected");
+        assert!(matches!(err, AdapterError::Malformed { .. }), "{err:?}");
+        assert!(fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_and_typing_use_expected_routes() {
+        let (adapter, fake) = adapter_with(vec![outcome(204, ""), outcome(204, "")]);
+        adapter
+            .delete_message("111", "222")
+            .await
+            .expect("delete ok");
+        adapter.send_typing("111").await.expect("typing ok");
+        let calls = fake.calls();
+        assert_eq!(calls[0].0, "DELETE");
+        assert_eq!(calls[0].1, "channels/111/messages/222");
+        assert_eq!(calls[1].0, "POST");
+        assert_eq!(calls[1].1, "channels/111/typing");
+    }
+
+    #[tokio::test]
+    async fn reactions_put_and_delete_with_encoded_emoji() {
+        let (adapter, fake) = adapter_with(vec![outcome(204, ""), outcome(204, "")]);
+        adapter
+            .add_reaction("111", "222", "👍")
+            .await
+            .expect("add ok");
+        adapter
+            .remove_reaction("111", "222", "👍")
+            .await
+            .expect("remove ok");
+        let calls = fake.calls();
+        assert_eq!(calls[0].0, "PUT");
+        assert_eq!(
+            calls[0].1,
+            "channels/111/messages/222/reactions/%F0%9F%91%8D/@me"
+        );
+        assert_eq!(calls[1].0, "DELETE");
+        assert_eq!(calls[1].1, calls[0].1);
+    }
+
+    #[tokio::test]
+    async fn get_chat_info_parses_channel_and_dm() {
+        let (adapter, fake) = adapter_with(vec![
+            outcome(200, r#"{"id":"111","name":"general","type":0}"#),
+            outcome(
+                200,
+                r#"{"id":"111","type":1,"recipients":[{"username":"peer"}]}"#,
+            ),
+        ]);
+        let info = adapter.get_chat_info("111").await.expect("channel info");
+        assert_eq!(info.name, "general");
+        assert_eq!(info.chat_type, "channel");
+        let dm = adapter.get_chat_info("111").await.expect("dm info");
+        assert_eq!(dm.name, "peer");
+        assert_eq!(dm.chat_type, "dm");
+        assert_eq!(fake.calls()[0].0, "GET");
+        assert_eq!(fake.calls()[0].1, "channels/111");
+    }
+
+    #[tokio::test]
+    async fn send_media_bytes_uploads_multipart_attachment() {
+        let (adapter, fake) = adapter_with(vec![outcome(200, r#"{"id":"555"}"#)]);
+        let mut msg = media_msg(MediaSource::Bytes(b"PNGDATA".to_vec()));
+        msg.file_name = Some("pic.png".to_owned());
+        let receipt = adapter.send_media(&msg).await.expect("media ok");
+        assert_eq!(receipt, "555");
+        let calls = fake.multipart_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "channels/111/messages");
+        let parts = &calls[0].2;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].name, "payload_json");
+        let payload: Value = serde_json::from_slice(&parts[0].data).expect("payload_json parses");
+        assert_eq!(payload["content"], "cap");
+        assert_eq!(payload["attachments"][0]["filename"], "pic.png");
+        assert_eq!(parts[1].name, "files[0]");
+        assert_eq!(parts[1].file_name.as_deref(), Some("pic.png"));
+        assert_eq!(parts[1].content_type.as_deref(), Some("image/png"));
+        assert_eq!(parts[1].data, b"PNGDATA");
+    }
+
+    #[tokio::test]
+    async fn send_media_url_posts_caption_plus_url_message() {
+        let (adapter, fake) = adapter_with(vec![outcome(200, r#"{"id":"556"}"#)]);
+        let receipt = adapter
+            .send_media(&media_msg(MediaSource::Url(
+                "https://example.invalid/a.png".to_owned(),
+            )))
+            .await
+            .expect("media ok");
+        assert_eq!(receipt, "556");
+        let calls = fake.calls();
+        assert_eq!(calls[0].1, "channels/111/messages");
+        assert_eq!(calls[0].2["content"], "cap\nhttps://example.invalid/a.png");
+        assert!(fake.multipart_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rich_verbs_refuse_after_shutdown_and_capabilities_report() {
+        let (adapter, _fake) = adapter_with(vec![]);
+        let caps = adapter.capabilities();
+        assert!(caps.media_send && caps.voice_send && caps.edit_message);
+        assert!(caps.delete_message && caps.typing && caps.reactions && caps.chat_info);
+        adapter.shutdown().await;
+        let err = adapter
+            .delete_message("111", "222")
+            .await
+            .expect_err("shut down refuses");
+        assert!(matches!(err, AdapterError::Unavailable(_)));
     }
 }

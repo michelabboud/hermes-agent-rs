@@ -356,3 +356,159 @@ fn config_requires_both_tokens() {
     assert_eq!(cfg.bot_token, "xoxb-dummy");
     assert_eq!(cfg.app_token, "xapp-dummy");
 }
+
+fn media_msg(source: hermes_gateway::MediaSource) -> hermes_gateway::MediaMessage {
+    hermes_gateway::MediaMessage {
+        chat_id: "C1".to_owned(),
+        source,
+        caption: Some("look".to_owned()),
+        file_name: Some("pic.png".to_owned()),
+        reply_to: None,
+    }
+}
+
+#[tokio::test]
+async fn edit_and_delete_call_chat_update_and_delete() {
+    let (adapter, fake) = fake_adapter();
+    let receipt = adapter
+        .edit_message("C1", "1700000000.000100", "edited")
+        .await
+        .expect("edit ok");
+    assert_eq!(receipt, "1700000000.000100");
+    adapter
+        .delete_message("C1", "1700000000.000100")
+        .await
+        .expect("delete ok");
+    let calls = fake.api_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "chat.update");
+    assert_eq!(calls[0].1["channel"], "C1");
+    assert_eq!(calls[0].1["ts"], "1700000000.000100");
+    assert_eq!(calls[0].1["text"], "edited");
+    assert_eq!(calls[1].0, "chat.delete");
+    assert_eq!(calls[1].1["ts"], "1700000000.000100");
+}
+
+#[tokio::test]
+async fn edit_over_limit_is_named_error_without_call() {
+    let (adapter, fake) = fake_adapter();
+    let long = "a".repeat(39_001);
+    let err = adapter
+        .edit_message("C1", "1700000000.000100", &long)
+        .await
+        .expect_err("over-limit edit rejected");
+    assert!(
+        matches!(err, hermes_gateway::AdapterError::Platform { .. }),
+        "{err:?}"
+    );
+    assert!(fake.api_calls().is_empty());
+}
+
+#[tokio::test]
+async fn reactions_strip_colons_and_call_add_remove() {
+    let (adapter, fake) = fake_adapter();
+    adapter
+        .add_reaction("C1", "1700000000.000100", ":thumbsup:")
+        .await
+        .expect("add ok");
+    adapter
+        .remove_reaction("C1", "1700000000.000100", "thumbsup")
+        .await
+        .expect("remove ok");
+    let calls = fake.api_calls();
+    assert_eq!(calls[0].0, "reactions.add");
+    assert_eq!(calls[0].1["name"], "thumbsup");
+    assert_eq!(calls[0].1["timestamp"], "1700000000.000100");
+    assert_eq!(calls[1].0, "reactions.remove");
+}
+
+#[tokio::test]
+async fn get_chat_info_maps_conversations_info() {
+    let (adapter, fake) = fake_adapter();
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "channel": {"name": "general", "is_im": false}
+    })));
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "channel": {"is_im": true}
+    })));
+    let info = adapter.get_chat_info("C1").await.expect("chat info ok");
+    assert_eq!(info.name, "general");
+    assert_eq!(info.chat_type, "group");
+    let dm = adapter.get_chat_info("D1").await.expect("dm info ok");
+    assert_eq!(dm.name, "D1");
+    assert_eq!(dm.chat_type, "dm");
+    assert_eq!(fake.api_calls()[0].0, "conversations.info");
+}
+
+#[tokio::test]
+async fn send_media_runs_external_upload_flow() {
+    let (adapter, fake) = fake_adapter();
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "upload_url": "https://upload.slack.test/abc",
+        "file_id": "F123"
+    })));
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "files": [{"id": "F123"}]
+    })));
+    let receipt = adapter
+        .send_media(&media_msg(hermes_gateway::MediaSource::Bytes(
+            b"PNGDATA".to_vec(),
+        )))
+        .await
+        .expect("upload ok");
+    assert_eq!(receipt, "F123");
+    let calls = fake.api_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "files.getUploadURLExternal");
+    assert_eq!(calls[0].1["filename"], "pic.png");
+    assert_eq!(calls[0].1["length"], 7);
+    let puts = fake.put_calls();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].0, "https://upload.slack.test/abc");
+    assert_eq!(puts[0].1, b"PNGDATA");
+    assert_eq!(calls[1].0, "files.completeUploadExternal");
+    assert_eq!(calls[1].1["files"][0]["id"], "F123");
+    assert_eq!(calls[1].1["channel_id"], "C1");
+    assert_eq!(calls[1].1["initial_comment"], "look");
+}
+
+#[tokio::test]
+async fn send_voice_uploads_like_media_and_typing_is_named_refusal() {
+    let (adapter, fake) = fake_adapter();
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "upload_url": "https://upload.slack.test/xyz",
+        "file_id": "F999"
+    })));
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "files": [{"id": "F999"}]
+    })));
+    let mut voice = media_msg(hermes_gateway::MediaSource::Bytes(b"OGG".to_vec()));
+    voice.file_name = Some("note.ogg".to_owned());
+    let receipt = adapter.send_voice(&voice).await.expect("voice ok");
+    assert_eq!(receipt, "F999");
+
+    let caps = adapter.capabilities();
+    assert!(caps.media_send && caps.voice_send && caps.edit_message);
+    assert!(caps.delete_message && caps.reactions && caps.chat_info);
+    assert!(!caps.typing, "slack typing needs a thread_ts");
+    let err = adapter
+        .send_typing("C1")
+        .await
+        .expect_err("typing refused by name");
+    match err {
+        hermes_gateway::AdapterError::Unsupported {
+            platform,
+            operation,
+        } => {
+            assert_eq!(platform, "slack");
+            assert!(operation.contains("send_typing"), "{operation}");
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}

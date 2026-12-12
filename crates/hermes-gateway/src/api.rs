@@ -13,6 +13,13 @@
 //! default: it echoes input as completed deltas and must stay out of
 //! serve wiring.
 //!
+//! Wave 11.3 (B6-6) adds [`crate::api_server`] beside this module:
+//! the full OpenAI-compatible surface (`/v1/chat/completions`,
+//! `/v1/models`, `/v1/runs` status/events/stop) over its own
+//! [`crate::api_server::RunStarter`] seam with the same honest
+//! unwired-503 default. This legacy router is unchanged; the
+//! integration stage chooses which router a listener mounts.
+//!
 //! Binding: [`gateway_addr_from_env`] reads `PORT_GATEWAY` (a bare port
 //! number or a full socket address) and falls back to `127.0.0.1:0`.
 //! Permanent port numbers are never hardcoded (hard constraint 2);

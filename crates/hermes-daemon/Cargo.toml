@@ -36,6 +36,10 @@ hermes-kanban = { path = "../hermes-kanban" }
 hermes-llm = { path = "../hermes-llm" }
 hermes-goals = { path = "../hermes-goals" }
 hermes-gateway = { path = "../hermes-gateway" }
+# Wave 11.3 platform boot registration (whatsapp / whatsapp_cloud /
+# google_chat adapters constructed in serve.rs when configured).
+# Acyclic: platforms -> gateway only.
+hermes-platforms = { path = "../hermes-platforms" }
 hermes-home = { path = "../hermes-home" }
 base64 = "0.23.1"
 futures = "0.3.34"

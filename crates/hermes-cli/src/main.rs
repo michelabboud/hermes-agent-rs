@@ -53,6 +53,11 @@ use reedline::{DefaultPrompt, Reedline, Signal};
 use tokio::sync::mpsc;
 
 mod approval;
+mod cli_tails_a;
+#[allow(dead_code)]
+mod cli_tails_b;
+#[allow(dead_code)]
+mod cli_tails_c;
 #[allow(dead_code)]
 mod legacy_query;
 #[allow(dead_code)]
@@ -1199,6 +1204,50 @@ enum Command {
     /// `update` after a successful binary replace; not a user command)
     #[command(hide = true)]
     RestartServices(RestartServicesArgs),
+    /// Shell hooks (`hooks list/test/revoke/enable/doctor`), wave 11.3
+    Hooks(cli_tails_b::HooksArgs),
+    /// Verify a workspace (tests/lint/typecheck), wave 11.3
+    Verify(cli_tails_b::VerifyArgs),
+    /// Terminal skins (`skin list/use/set`), wave 11.3
+    Skin(cli_tails_b::SkinArgs),
+    /// Curated agent console REPL, wave 11.3
+    Console(cli_tails_b::ConsoleArgs),
+    /// System clipboard (`clipboard image/read/write`), wave 11.3
+    Clipboard(cli_tails_b::ClipboardArgs),
+    /// Learning journey graph (`journey list`), wave 11.3;
+    /// `learning`/`memory-graph` are upstream aliases
+    #[command(visible_aliases = ["learning", "memory-graph"])]
+    Journey(cli_tails_b::JourneyArgs),
+    /// Prompt-size breakdown, wave 11.3
+    PromptSize(cli_tails_b::PromptSizeArgs),
+    /// Pause all dispatch (global emergency stop), wave 11.3
+    Pause(cli_tails_c::PauseArgs),
+    /// Lift the emergency stop, wave 11.3
+    Resume,
+    /// Monitoring posture (`monitoring status`), wave 11.3
+    Monitoring(cli_tails_c::MonitoringArgs),
+    /// Mixture-of-agents presets (`moa list/configure/delete`), wave 11.3
+    Moa(cli_tails_c::MoaArgs),
+    /// Nous Portal info (`portal info/status/open/tools`), wave 11.3
+    Portal(cli_tails_c::PortalArgs),
+    /// Proxy providers/status (`proxy start/status/providers`), wave 11.3
+    Proxy(cli_tails_c::ProxyArgs),
+    /// Vault refusal surface (`vault add/list/rm/...`), wave 11.3
+    Vault(cli_tails_c::VaultArgs),
+    /// Secrets backends (`secrets bitwarden/onepassword ...`), wave 11.3
+    Secrets(cli_tails_c::SecretsArgs),
+    /// Egress proxy refusal surface, wave 11.3
+    Egress(cli_tails_c::EgressArgs),
+    /// Browser profile subverbs (`browser close-profile/export-signins`), wave 11.3
+    Browser(cli_tails_c::BrowserArgs),
+    /// Portal connectors (`connectors list/accounts/...`), wave 11.3
+    Connectors(cli_tails_c::ConnectorsArgs),
+    /// Computer-use driver control, wave 11.3
+    ComputerUse(cli_tails_c::ComputerUseArgs),
+    /// TUI pets, wave 11.3
+    Pets(cli_tails_c::PetsArgs),
+    /// Plugin management (refusal surface), wave 11.3
+    Plugins(cli_tails_c::PluginsArgs),
     /// Catch-all for unknown top-level commands (including plugin
     /// dynamic commands this build does not load): `main` answers
     /// with one honest line and exit 1 instead of clap usage spam.
@@ -1232,7 +1281,6 @@ const UNIMPLEMENTED_TOP_LEVEL_COMMANDS: &[&str] = &[
     "logs",
     "pairing",
     "peer",
-    "plugins",
     "security",
     "status",
     "uninstall",
@@ -1377,6 +1425,38 @@ const KNOWN_TOP_LEVEL_COMMANDS: &[&str] = &[
     "kanban",
     "update",
     "restart-services",
+    // Wave 11.3 tails B/C clap verbs.
+    "hooks",
+    "verify",
+    "skin",
+    "console",
+    "clipboard",
+    "journey",
+    "learning",
+    "memory-graph",
+    "prompt-size",
+    "pause",
+    "resume",
+    "monitoring",
+    "moa",
+    "portal",
+    "proxy",
+    "vault",
+    "secrets",
+    "egress",
+    "browser",
+    "connectors",
+    "computer-use",
+    "pets",
+    "plugins",
+    // Wave 11.3 tails A raw-argv verbs (intercepted before clap in
+    // `main` via `tails_a_invocation`; listed here so the prescan
+    // never refuses a delivered head as unknown).
+    "send",
+    "fallback",
+    "worktree",
+    "migrate",
+    "lsp",
 ];
 
 /// Top-level value flags whose presence means legacy prompt
@@ -1764,6 +1844,25 @@ const KNOWN_SUBVERBS: &[(&str, &[&str])] = &[
             "repair",
         ],
     ),
+    // Wave 11.3 tails B/C sub-verbs (clap spellings + aliases).
+    (
+        "hooks",
+        &[
+            "list", "ls", "test", "revoke", "remove", "rm", "disable", "enable", "doctor",
+        ],
+    ),
+    ("skin", &["list", "use", "set"]),
+    ("clipboard", &["image", "read", "write"]),
+    ("journey", &["list", "delete", "edit"]),
+    ("learning", &["list", "delete", "edit"]),
+    ("memory-graph", &["list", "delete", "edit"]),
+    ("monitoring", &["status"]),
+    (
+        "moa",
+        &["list", "ls", "configure", "config", "delete", "rm"],
+    ),
+    ("portal", &["login", "info", "status", "open", "tools"]),
+    ("proxy", &["start", "status", "providers", "list"]),
 ];
 
 /// The one honest line for an unknown sub-verb of a known
@@ -1782,6 +1881,70 @@ fn unknown_subverb_notice(phrase: &str) -> String {
 /// untouched; `-p`/`--profile` and legacy value flags consume
 /// their values so the first two positional words are the
 /// command and verb slots.
+/// Wave 11.3 tails-A raw invocation: locate the head word (skipping
+/// `-p`/`--profile` selections) and return it with the remaining argv
+/// (profile selections stripped) when the head is one of the
+/// delivered raw-argv verbs (`send`, `fallback`, `worktree`, bare
+/// `migrate`, `lsp`, or `config migrate`). `--help`/`--` before the
+/// head, other leading flags, and non-owned heads (including other
+/// `config` sub-verbs) return `None` so the existing clap/prescan
+/// flow owns them unchanged.
+fn tails_a_invocation(raw: &[String]) -> Option<(String, Vec<String>)> {
+    let mut i = 0;
+    let head_idx = loop {
+        let token = raw.get(i)?;
+        if token == "--" || token == "-h" || token == "--help" {
+            return None;
+        }
+        if token == "-p" || token == "--profile" {
+            i += 2;
+            continue;
+        }
+        if token.starts_with("--profile=")
+            || (!token.starts_with("--") && token.strip_prefix("-p").is_some_and(|v| !v.is_empty()))
+        {
+            i += 1;
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            return None;
+        }
+        break i;
+    };
+    let head = raw[head_idx].to_ascii_lowercase();
+    if !matches!(
+        head.as_str(),
+        "send" | "fallback" | "worktree" | "migrate" | "lsp" | "config"
+    ) {
+        return None;
+    }
+    let mut rest: Vec<String> = Vec::new();
+    let mut j = head_idx + 1;
+    while j < raw.len() {
+        let token = &raw[j];
+        if token == "-p" || token == "--profile" {
+            j += 2;
+            continue;
+        }
+        if token.starts_with("--profile=")
+            || (!token.starts_with("--") && token.strip_prefix("-p").is_some_and(|v| !v.is_empty()))
+        {
+            j += 1;
+            continue;
+        }
+        rest.push(token.clone());
+        j += 1;
+    }
+    if head == "config"
+        && !rest
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("migrate"))
+    {
+        return None;
+    }
+    Some((head, rest))
+}
+
 fn prescan_unknown_subverb(raw: &[String]) -> Option<String> {
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0;
@@ -17248,6 +17411,34 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // 2a. Wave 11.3 tails-A raw dispatch: delivered raw-argv verbs
+    // (`send`, `fallback`, `worktree`, bare `migrate`, `lsp`,
+    // `config migrate`) run before the unknown-command prescan would
+    // refuse their heads. The module claims only its heads; anything
+    // else falls through to the prescan/clap flow unchanged.
+    if let Some((head, rest)) = tails_a_invocation(raw) {
+        let profile = prescanned
+            .clone()
+            .unwrap_or_else(|| hermes_home::DEFAULT_PROFILE.to_owned());
+        match cli_command_paths(&profile) {
+            Ok(paths) => {
+                let secrets = ProfileSecrets::load_from_process_env(
+                    &paths.profile_home,
+                    paths.python_root.as_deref(),
+                );
+                if let Some(code) =
+                    cli_tails_a::run_tails_a_verb(&head, &rest, &paths.profile_home, &secrets).await
+                {
+                    return code;
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     // 2b. Unknown-command prescan (see `prescan_unknown_command`):
     // one honest line + exit 1, before clap or any home work.
     if let Some(head) = prescan_unknown_command(raw) {
@@ -17394,6 +17585,27 @@ async fn main() -> ExitCode {
                 Some(Command::Kanban(_)) => "kanban",
                 Some(Command::Update(_)) => "update",
                 Some(Command::RestartServices(_)) => "restart-services",
+                Some(Command::Hooks(_)) => "hooks",
+                Some(Command::Verify(_)) => "verify",
+                Some(Command::Skin(_)) => "skin",
+                Some(Command::Console(_)) => "console",
+                Some(Command::Clipboard(_)) => "clipboard",
+                Some(Command::Journey(_)) => "journey",
+                Some(Command::PromptSize(_)) => "prompt-size",
+                Some(Command::Pause(_)) => "pause",
+                Some(Command::Resume) => "resume",
+                Some(Command::Monitoring(_)) => "monitoring",
+                Some(Command::Moa(_)) => "moa",
+                Some(Command::Portal(_)) => "portal",
+                Some(Command::Proxy(_)) => "proxy",
+                Some(Command::Vault(_)) => "vault",
+                Some(Command::Secrets(_)) => "secrets",
+                Some(Command::Egress(_)) => "egress",
+                Some(Command::Browser(_)) => "browser",
+                Some(Command::Connectors(_)) => "connectors",
+                Some(Command::ComputerUse(_)) => "computer-use",
+                Some(Command::Pets(_)) => "pets",
+                Some(Command::Plugins(_)) => "plugins",
                 Some(Command::Unknown(_)) | None => "chat",
                 Some(Command::Chat(_)) | Some(Command::Tui) => "chat",
             })
@@ -17647,6 +17859,27 @@ async fn main() -> ExitCode {
         Command::Memory(args) => run_memory(&profile, args),
         Command::Mcp(args) => run_mcp(&profile, args),
         Command::Kanban(args) => run_kanban(&profile, args),
+        Command::Hooks(args) => cli_tails_b::run_hooks(&profile, args),
+        Command::Verify(args) => cli_tails_b::run_verify(args),
+        Command::Skin(args) => cli_tails_b::run_skin(&profile, args),
+        Command::Console(args) => cli_tails_b::run_console(&profile, args),
+        Command::Clipboard(args) => cli_tails_b::run_clipboard(args),
+        Command::Journey(args) => cli_tails_b::run_journey(&profile, args),
+        Command::PromptSize(args) => cli_tails_b::run_prompt_size(&profile, args),
+        Command::Pause(args) => cli_tails_c::run_pause(&profile, args),
+        Command::Resume => cli_tails_c::run_resume(&profile),
+        Command::Monitoring(args) => cli_tails_c::run_monitoring(&profile, args),
+        Command::Moa(args) => cli_tails_c::run_moa(&profile, args),
+        Command::Portal(args) => cli_tails_c::run_portal(&profile, args),
+        Command::Proxy(args) => cli_tails_c::run_proxy(&profile, args),
+        Command::Vault(args) => cli_tails_c::run_vault(&profile, args),
+        Command::Secrets(args) => cli_tails_c::run_secrets(&profile, args),
+        Command::Egress(args) => cli_tails_c::run_egress(&profile, args),
+        Command::Browser(args) => cli_tails_c::run_browser(&profile, args),
+        Command::Connectors(args) => cli_tails_c::run_connectors(&profile, args),
+        Command::ComputerUse(args) => cli_tails_c::run_computer_use(&profile, args),
+        Command::Pets(args) => cli_tails_c::run_pets(&profile, args),
+        Command::Plugins(args) => cli_tails_c::run_plugins(&profile, args),
         // Unreachable: the catch-all is resolved before this match
         // (refused or folded back into the legacy prompt). Stay
         // honest if that invariant ever breaks.
@@ -18866,20 +19099,31 @@ mod tests {
             prescan_unknown_command(&words(&["hello", "wide", "world"])).as_deref(),
             Some("hello")
         );
+        // Wave 11.3: `send`/`migrate` (raw tails-A) and the
+        // clap tails-C heads (`proxy`, `vault`, `secrets`, ...)
+        // are delivered, so their heads defer to clap/dispatch.
         for argv in [
             words(&["send", "--to", "x"]),
             words(&["migrate", "x"]),
             words(&["proxy", "start"]),
             words(&["vault", "list"]),
+            words(&["secrets", "bitwarden", "status"]),
+            words(&["egress", "status"]),
+            words(&["browser", "close-profile"]),
+            words(&["connectors", "list"]),
+            words(&["computer-use", "status"]),
+            words(&["pets", "list"]),
+            words(&["plugins", "list"]),
         ] {
             assert_eq!(
-                prescan_unknown_command(&argv).as_deref(),
-                Some(argv[0].as_str()),
-                "{argv:?} must refuse by name before any prompt path"
+                prescan_unknown_command(&argv),
+                None,
+                "{argv:?} is a delivered wave 11.3 head and must defer"
             );
         }
         assert!(
-            unknown_command_notice("send").contains("unknown command hermes send: nothing was run"),
+            unknown_command_notice("vault")
+                .contains("unknown command hermes vault: nothing was run"),
             "notice names the refused head"
         );
         assert_eq!(prescan_unknown_command(&words(&["-q", "hello"])), None);
@@ -22903,6 +23147,41 @@ mod tests {
         drop(_ticker);
         // After the ticker releases, the same publish lands.
         publish_staged_import(home.path(), staging.path(), false).expect("publish after release");
+    }
+
+    #[test]
+    fn tails_a_invocation_claims_only_delivered_raw_heads() {
+        assert_eq!(
+            tails_a_invocation(&argv(&["send", "--to", "telegram", "hi"])),
+            Some(("send".to_owned(), argv(&["--to", "telegram", "hi"])))
+        );
+        assert_eq!(
+            tails_a_invocation(&argv(&["-p", "coder", "fallback", "list"])),
+            Some(("fallback".to_owned(), argv(&["list"])))
+        );
+        assert_eq!(
+            tails_a_invocation(&argv(&["config", "migrate", "--dry-run"])),
+            Some(("config".to_owned(), argv(&["migrate", "--dry-run"])))
+        );
+        // Non-migrate config verbs fall through to the config clap arm.
+        assert_eq!(tails_a_invocation(&argv(&["config", "show"])), None);
+        // Clap-owned wave 11.3 verbs are not raw-dispatched here.
+        assert_eq!(tails_a_invocation(&argv(&["hooks", "list"])), None);
+        assert_eq!(tails_a_invocation(&argv(&["pause"])), None);
+        // Help and unknown heads defer to the existing flow.
+        assert_eq!(tails_a_invocation(&argv(&["--help", "send"])), None);
+        assert_eq!(tails_a_invocation(&argv(&["vault", "list"])), None);
+        // Prescan agrees: delivered heads defer, undelivered refuse.
+        assert_eq!(prescan_unknown_command(&argv(&["send", "--to", "x"])), None);
+        assert_eq!(prescan_unknown_command(&argv(&["hooks", "list"])), None);
+        // Vault is a delivered clap tails-C head (wired in the
+        // coordinator close-out), so it defers like hooks.
+        assert_eq!(prescan_unknown_command(&argv(&["vault", "list"])), None);
+        assert_eq!(
+            prescan_unknown_subverb(&argv(&["hooks", "bogus"])).as_deref(),
+            Some("hooks bogus")
+        );
+        assert_eq!(prescan_unknown_subverb(&argv(&["hooks", "doctor"])), None);
     }
 
     #[test]

@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
+use hermes_gateway::{
+    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, MediaMessage, MediaSource,
+    OutboundMessage, PlatformAdapter, ReceiptId,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc};
 
@@ -59,6 +62,77 @@ pub(crate) fn flood_wait(
         });
     }
     Ok(retry_after)
+}
+
+/// Lowercased file extension without the dot (empty when none).
+fn ext_lower(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, ext)) => ext.to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// Final path component of `path` (both separators), for display names
+/// and upload filenames — host paths are never echoed in full.
+fn base_name(path: &str) -> String {
+    let tail = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if tail.is_empty() {
+        "file.bin".to_owned()
+    } else {
+        tail.to_owned()
+    }
+}
+
+fn mime_for(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "ogg" | "opus" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Bot API method + upload parameter for a media extension. Voice
+/// routing mirrors upstream: Ogg/Opus → `sendVoice`, MP3/M4A →
+/// `sendAudio`, everything else → `sendDocument`.
+fn route_media(voice: bool, ext: &str) -> (&'static str, &'static str) {
+    if voice {
+        return match ext {
+            "ogg" | "opus" => ("sendVoice", "voice"),
+            "mp3" | "m4a" => ("sendAudio", "audio"),
+            _ => ("sendDocument", "document"),
+        };
+    }
+    match ext {
+        "gif" => ("sendAnimation", "animation"),
+        "jpg" | "jpeg" | "png" | "webp" => ("sendPhoto", "photo"),
+        "mp4" | "mov" | "webm" => ("sendVideo", "video"),
+        "ogg" | "opus" => ("sendVoice", "voice"),
+        "mp3" | "m4a" => ("sendAudio", "audio"),
+        _ => ("sendDocument", "document"),
+    }
+}
+
+/// Telegram media captions are capped at 1024 chars (upstream
+/// `_caption_1024` clamps the same way).
+fn caption_clamped(caption: Option<&str>) -> Option<String> {
+    caption.map(|c| c.chars().take(1024).collect())
+}
+
+/// `chat_id` as the Bot API expects it: integer when numeric.
+fn chat_id_json(chat_id: &str) -> Value {
+    match chat_id.parse::<i64>() {
+        Ok(n) => json!(n),
+        Err(_) => json!(chat_id),
+    }
 }
 
 /// Shared state cloned into the polling task.
@@ -256,6 +330,241 @@ impl TelegramAdapter {
         parse_envelope_value(&value)
     }
 
+    fn ensure_open(&self) -> Result<(), AdapterError> {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(AdapterError::Unavailable(
+                "telegram adapter is shut down".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// JSON Bot API call with the same 429 flood budget as `send`.
+    /// Returns the envelope `result` value (`true` for boolean APIs).
+    async fn call_with_flood(&self, method: &str, payload: Value) -> Result<Value, AdapterError> {
+        let mut waited = Duration::ZERO;
+        let mut flood_retries: u32 = 0;
+        loop {
+            let envelope = self.post_once(method, payload.clone()).await?;
+            match envelope.result {
+                Some(result) => return Ok(result),
+                None => {
+                    let retry_after = envelope.retry_after.map(Duration::from_secs);
+                    let is_flood = envelope.error_code == Some(429) || retry_after.is_some();
+                    if is_flood {
+                        let wait = retry_after.unwrap_or(Duration::from_secs(1));
+                        let nap = flood_wait(
+                            waited,
+                            wait,
+                            flood_retries,
+                            self.shared.config.flood_budget,
+                            self.shared.config.max_flood_retries,
+                        )?;
+                        flood_retries += 1;
+                        waited = waited.saturating_add(nap);
+                        tokio::time::sleep(nap).await;
+                        continue;
+                    }
+                    return Err(envelope_error(&envelope));
+                }
+            }
+        }
+    }
+
+    /// One multipart upload attempt (no flood retry). The request URL
+    /// embeds the bot token, so transport errors are reduced to a
+    /// kind string like in `post_once`.
+    async fn post_multipart_once(
+        &self,
+        method: &str,
+        form: reqwest::multipart::Form,
+    ) -> Result<crate::parse::Envelope, AdapterError> {
+        let url = self.shared.method_url(method);
+        let resp = self
+            .shared
+            .client
+            .post(&url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| {
+                let kind = if e.is_timeout() {
+                    "timeout"
+                } else if e.is_connect() {
+                    "connect failure"
+                } else if e.is_request() {
+                    "request failure"
+                } else {
+                    "transport failure"
+                };
+                AdapterError::Platform {
+                    platform: PLATFORM.to_owned(),
+                    message: format!("transport error calling {method}: {kind}"),
+                }
+            })?;
+        let body = resp.text().await.map_err(|_| AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message: format!("reading {method} response failed"),
+        })?;
+        let value: Value = serde_json::from_str(&body).map_err(|e| AdapterError::Malformed {
+            platform: PLATFORM.to_owned(),
+            detail: format!("{method} response is not valid JSON: {e}"),
+        })?;
+        parse_envelope_value(&value)
+    }
+
+    /// Multipart media upload with flood retry; the form is rebuilt
+    /// from the owned bytes on every attempt.
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_media(
+        &self,
+        method: &str,
+        param: &str,
+        chat_id: &str,
+        file_name: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+    ) -> Result<Value, AdapterError> {
+        let ext = ext_lower(file_name);
+        let mut waited = Duration::ZERO;
+        let mut flood_retries: u32 = 0;
+        loop {
+            let file_part = reqwest::multipart::Part::bytes(bytes.to_vec())
+                .file_name(file_name.to_owned())
+                .mime_str(mime_for(&ext))
+                .unwrap_or_else(|_| {
+                    reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(file_name.to_owned())
+                });
+            let mut form = reqwest::multipart::Form::new()
+                .text("chat_id", chat_id.to_owned())
+                .part(param.to_owned(), file_part);
+            if let Some(caption) = caption {
+                form = form.text("caption", caption.to_owned());
+            }
+            if let Some(reply_to) = reply_to
+                && let Ok(n) = reply_to.parse::<i64>()
+            {
+                form = form.text("reply_to_message_id", n.to_string());
+            }
+            let envelope = self.post_multipart_once(method, form).await?;
+            match envelope.result {
+                Some(result) => return Ok(result),
+                None => {
+                    let retry_after = envelope.retry_after.map(Duration::from_secs);
+                    let is_flood = envelope.error_code == Some(429) || retry_after.is_some();
+                    if is_flood {
+                        let wait = retry_after.unwrap_or(Duration::from_secs(1));
+                        let nap = flood_wait(
+                            waited,
+                            wait,
+                            flood_retries,
+                            self.shared.config.flood_budget,
+                            self.shared.config.max_flood_retries,
+                        )?;
+                        flood_retries += 1;
+                        waited = waited.saturating_add(nap);
+                        tokio::time::sleep(nap).await;
+                        continue;
+                    }
+                    return Err(envelope_error(&envelope));
+                }
+            }
+        }
+    }
+
+    /// Resolve `FilePath`/`Bytes` sources to owned bytes + file name.
+    async fn media_bytes(&self, msg: &MediaMessage) -> Result<(Vec<u8>, String), AdapterError> {
+        match &msg.source {
+            MediaSource::FilePath(path) => {
+                let file_name = msg.file_name.clone().unwrap_or_else(|| base_name(path));
+                let bytes = tokio::fs::read(path)
+                    .await
+                    .map_err(|e| AdapterError::Platform {
+                        platform: PLATFORM.to_owned(),
+                        message: format!(
+                            "cannot read media file {}: {}",
+                            base_name(path),
+                            e.kind()
+                        ),
+                    })?;
+                Ok((bytes, file_name))
+            }
+            MediaSource::Bytes(bytes) => Ok((
+                bytes.clone(),
+                msg.file_name
+                    .clone()
+                    .unwrap_or_else(|| "file.bin".to_owned()),
+            )),
+            MediaSource::Url(_) => Err(AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "media_bytes called on a Url source".to_owned(),
+            }),
+        }
+    }
+
+    /// Shared body of `send_media`/`send_voice`: URL sources ride the
+    /// JSON Bot API (Telegram fetches them); local/in-memory sources
+    /// upload as multipart. Extension routing mirrors upstream.
+    async fn send_media_inner(
+        &self,
+        msg: &MediaMessage,
+        voice: bool,
+    ) -> Result<ReceiptId, AdapterError> {
+        let caption = caption_clamped(msg.caption.as_deref());
+        if let MediaSource::Url(url) = &msg.source {
+            if url.trim().is_empty() {
+                return Err(AdapterError::Platform {
+                    platform: PLATFORM.to_owned(),
+                    message: "empty media url".to_owned(),
+                });
+            }
+            let name = msg
+                .file_name
+                .clone()
+                .unwrap_or_else(|| base_name(url.split(['?', '#']).next().unwrap_or(url)));
+            let (method, param) = route_media(voice, &ext_lower(&name));
+            let mut payload = json!({
+                "chat_id": chat_id_json(&msg.chat_id),
+                param: url,
+            });
+            if let Some(caption) = &caption {
+                payload["caption"] = json!(caption);
+            }
+            if let Some(reply_to) = &msg.reply_to
+                && let Ok(n) = reply_to.parse::<i64>()
+            {
+                payload["reply_to_message_id"] = json!(n);
+            }
+            let result = self.call_with_flood(method, payload).await?;
+            return receipt_from_send_result(&result);
+        }
+        let (bytes, file_name) = self.media_bytes(msg).await?;
+        let (method, param) = route_media(voice, &ext_lower(&file_name));
+        let result = self
+            .upload_media(
+                method,
+                param,
+                &msg.chat_id,
+                &file_name,
+                &bytes,
+                caption.as_deref(),
+                msg.reply_to.as_deref(),
+            )
+            .await?;
+        receipt_from_send_result(&result)
+    }
+
+    fn message_id_json(message_id: &str) -> Result<Value, AdapterError> {
+        message_id
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: format!("message_id is not an integer: {message_id:?}"),
+            })
+    }
+
     async fn send_inner(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
         if msg.text.is_empty() {
             return Err(AdapterError::Platform {
@@ -350,6 +659,169 @@ impl PlatformAdapter for TelegramAdapter {
                 item = rx.recv() => return item,
             }
         }
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            text_send: true,
+            media_send: true,
+            voice_send: true,
+            edit_message: true,
+            delete_message: true,
+            typing: true,
+            reactions: true,
+            chat_info: true,
+        }
+    }
+
+    async fn send_media(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        let lock = self.chat_lock(&msg.chat_id).await;
+        let _guard = lock.lock().await;
+        self.send_media_inner(msg, false).await
+    }
+
+    async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        let lock = self.chat_lock(&msg.chat_id).await;
+        let _guard = lock.lock().await;
+        self.send_media_inner(msg, true).await
+    }
+
+    /// Edit via `editMessageText` (plain text, no parse mode — this
+    /// adapter's `send` is plain too). Over-limit text is a named
+    /// platform error; chunking/splitting continuations is not done
+    /// here. A Telegram "message is not modified" rejection counts
+    /// as success with the same id, mirroring upstream.
+    async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        if content.chars().count() > MAX_TEXT_CHARS {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: format!(
+                    "text exceeds {MAX_TEXT_CHARS} characters; chunk it before editing"
+                ),
+            });
+        }
+        let message_id_value = Self::message_id_json(message_id)?;
+        let lock = self.chat_lock(chat_id).await;
+        let _guard = lock.lock().await;
+        let payload = json!({
+            "chat_id": chat_id_json(chat_id),
+            "message_id": message_id_value,
+            "text": content,
+        });
+        match self.call_with_flood("editMessageText", payload).await {
+            Ok(result) => {
+                Ok(receipt_from_send_result(&result).unwrap_or_else(|_| message_id.to_owned()))
+            }
+            Err(AdapterError::Platform { message, .. }) if message.contains("not modified") => {
+                Ok(message_id.to_owned())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        let payload = json!({
+            "chat_id": chat_id_json(chat_id),
+            "message_id": Self::message_id_json(message_id)?,
+        });
+        self.call_with_flood("deleteMessage", payload).await?;
+        Ok(())
+    }
+
+    /// One-shot `sendChatAction` typing poke (the indicator lasts a
+    /// few seconds; callers refresh). Unlike upstream's fire-and-
+    /// forget version, failures surface as typed errors here.
+    async fn send_typing(&self, chat_id: &str) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        let payload = json!({
+            "chat_id": chat_id_json(chat_id),
+            "action": "typing",
+        });
+        self.call_with_flood("sendChatAction", payload).await?;
+        Ok(())
+    }
+
+    async fn add_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        if emoji.trim().is_empty() {
+            return Err(AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "reaction emoji must not be empty".to_owned(),
+            });
+        }
+        let payload = json!({
+            "chat_id": chat_id_json(chat_id),
+            "message_id": Self::message_id_json(message_id)?,
+            "reaction": [{"type": "emoji", "emoji": emoji}],
+        });
+        self.call_with_flood("setMessageReaction", payload).await?;
+        Ok(())
+    }
+
+    /// Telegram `setMessageReaction` replaces the bot's whole
+    /// reaction set, so removal sends an empty reaction list
+    /// (clearing the bot's reactions, upstream `_clear_reactions`);
+    /// `emoji` is accepted for trait symmetry and not singled out.
+    async fn remove_reaction(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        _emoji: &str,
+    ) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        let payload = json!({
+            "chat_id": chat_id_json(chat_id),
+            "message_id": Self::message_id_json(message_id)?,
+            "reaction": [],
+        });
+        self.call_with_flood("setMessageReaction", payload).await?;
+        Ok(())
+    }
+
+    async fn get_chat_info(&self, chat_id: &str) -> Result<ChatInfo, AdapterError> {
+        self.ensure_open()?;
+        let payload = json!({ "chat_id": chat_id_json(chat_id) });
+        let chat = self.call_with_flood("getChat", payload).await?;
+        let str_field = |key: &str| {
+            chat.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let name = str_field("title")
+            .or_else(|| {
+                let first = str_field("first_name").unwrap_or_default();
+                let last = str_field("last_name").unwrap_or_default();
+                let full = format!("{first} {last}").trim().to_owned();
+                (!full.is_empty()).then_some(full)
+            })
+            .unwrap_or_else(|| chat_id.to_owned());
+        let is_forum = chat.get("is_forum").and_then(Value::as_bool) == Some(true);
+        let chat_type = match chat.get("type").and_then(Value::as_str) {
+            Some("supergroup") if is_forum => "forum",
+            Some("supergroup") | Some("group") => "group",
+            Some("channel") => "channel",
+            _ => "dm",
+        };
+        Ok(ChatInfo {
+            name,
+            chat_type: chat_type.to_owned(),
+            username: str_field("username"),
+        })
     }
 
     async fn shutdown(&self) {

@@ -21,22 +21,38 @@
 //! - [`api`]: axum server — `GET /health`, `POST /runs`,
 //!   `GET /runs/{id}/events` (SSE), bound from `PORT_GATEWAY` or
 //!   `127.0.0.1:0` (hard constraint 2).
+//! - [`api_server`]: OpenAI-compatible API (wave 11.3, B6-6) —
+//!   `POST /v1/chat/completions` (streaming + non-streaming),
+//!   `GET /v1/models`, `POST /v1/runs` + status/events/stop,
+//!   `GET /health`, bearer auth, and `X-Hermes-Session-*`
+//!   continuity, over the [`api_server::RunStarter`] seam (the
+//!   production default refuses every turn by name with 503;
+//!   the integration stage wires a real starter in the daemon).
 
 pub mod adapter;
 pub mod admission;
 pub mod api;
+pub mod api_server;
 pub mod ledger;
 pub mod registry;
 pub mod router;
 pub mod webhook;
 
-pub use adapter::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
+pub use adapter::{
+    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, MediaMessage, MediaSource,
+    OutboundMessage, PlatformAdapter, ReceiptId,
+};
 pub use admission::{
     AdmissionConfig, AdmissionDecision, DenyReason, PlatformAdmission, admit, parse_allowlist,
 };
 pub use api::{
     ApiState, InMemoryRunStarter, RunEvent, RunStarted, RunStarter, StartRunRequest, bind,
     build_router, gateway_addr_from_env, parse_port_value, serve_from_env,
+};
+pub use api_server::RunStarter as ApiServerRunStarter;
+pub use api_server::{
+    ApiServerState, CancelFlag, ChatMessageInput, ModelAlias, TurnEvent, TurnOutcome, TurnRequest,
+    TurnUsage, UnwiredTurnStarter, derive_chat_session_id,
 };
 pub use ledger::{
     InMemoryLedger, LedgerEntry, LedgerStatus, SendLedger, SendLedgerError, send_ledgered,

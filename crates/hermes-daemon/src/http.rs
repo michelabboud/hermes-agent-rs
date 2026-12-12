@@ -94,6 +94,26 @@ pub fn gateway_router(state: HttpState) -> Router {
         .with_state(state)
 }
 
+/// Router for the gateway listener with the OpenAI-compatible
+/// api_server surface mounted (wave 11.3 integration). `api` is
+/// `Some` only when the upstream config gate passed at boot
+/// (`serve::api_server_router`); `None` is exactly
+/// [`gateway_router`]. When mounted, the api_server router owns
+/// `/health` (its body carries the same `status: "ok"` liveness
+/// shape) and the fallback (its named `route_not_found` 404), so
+/// the gateway's own `/health` and fallback are not registered
+/// here — merging two fallbacks would panic in axum.
+pub fn gateway_router_with_api_server(state: HttpState, api: Option<Router>) -> Router {
+    match api {
+        None => gateway_router(state),
+        Some(api) => Router::new()
+            .route("/health/detailed", get(gateway_health_detailed))
+            .route("/api/status", get(gateway_status))
+            .with_state(state)
+            .merge(api),
+    }
+}
+
 // ---- Dashboard listener ----------------------------------------------
 
 /// Dashboard operations console document, embedded at build time so
