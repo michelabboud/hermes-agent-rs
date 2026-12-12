@@ -45,30 +45,37 @@
 //!   dispatch lock / `skipped_locked` bucket (the daemon driver
 //!   layers the flock + `skipped_locked` skip on top; this crate's
 //!   `tick` itself takes no lock).
-//! - Dispatcher caps are NOT enforced inside this crate: Python's
-//!   `max_spawn`, host `max_in_progress`,
-//!   `max_in_progress_per_profile`, and memory-derived caps have no
-//!   counterpart; only [`Dispatcher::max_concurrency`] bounds a
-//!   tick (the TUI caller uses 1; the daemon driver maps
-//!   `kanban.max_in_progress_per_profile` onto it per board).
-//!   `dry_run` is likewise unsupported — a tick always claims and
-//!   books for real; callers that parse a dry-run request refuse
-//!   it before ticking.
+//! - Dispatcher caps ARE enforced from caller-resolved values:
+//!   `kanban.max_spawn` maps onto [`Dispatcher::max_concurrency`];
+//!   host `kanban.max_in_progress` and per-assignee
+//!   `kanban.max_in_progress_per_profile` travel as [`TickCaps`]
+//!   (the kernel never reads config; the host count from other
+//!   boards is caller-supplied). The memory-derived default cap
+//!   and memory-pressure guard remain caller policy. Dry-run
+//!   ticks preview would-promote/reclaim/spawn with zero writes;
+//!   kernel dry-run previews also exist for create/complete/
+//!   block/promote.
 //! - In-process workers book `done` through [`WorkerOutcome::Done`]
 //!   instead of calling an upstream-style `kanban_complete` tool
 //!   (none is registered in this build). The equivalent terminal
 //!   gate is [`turn_satisfies_done_gate`]: never `Done` on a bare
 //!   reply — the turn must have run tools.
 //! - Comments, assign/edit/archive/delete/unlink/reclaim, triage
-//!   specify, atomic decompose, attachment metadata rows
+//!   specify, atomic decompose, swarm graph creation with its
+//!   blackboard (`create_swarm` / `post_swarm_blackboard_update` /
+//!   `latest_swarm_blackboard`), attachment metadata rows
 //!   (`store_attachment`/`list_attachments` — blob storage stays the
-//!   caller's), and `build_worker_context` are kernel-backed (see
-//!   [`kernel`]); notify subscriptions, swarm graph builders beyond
-//!   decompose, dashboard/CLI adapters, respawn guard, worker log
-//!   trailers, and the `gh` PR-acceptance collector remain deferred.
+//!   caller's), project-link resolution from a profile
+//!   `projects.db` ([`resolve_project_link`], read-only; the
+//!   kernel takes the resolved row, never reads config), and
+//!   `build_worker_context` are kernel-backed (see [`kernel`]);
+//!   notify subscriptions, dashboard/CLI adapters, respawn guard,
+//!   worker log trailers, and the `gh` PR-acceptance collector
+//!   remain deferred.
 //! - The tool-level [`kernel::KanbanDb::heartbeat_task`] keys on
-//!   `running` status alone (no claim-lock proof): the `kanban_*`
-//!   tool layer carries no worker claim identity in this build.
+//!   `running` status alone (no claim-lock proof); the claim-lock
+//!   proof path is [`kernel::KanbanDb::heartbeat_claim`], which
+//!   worker-identity tool wiring uses when a grant is present.
 
 pub mod db;
 pub mod dispatch;
@@ -80,17 +87,19 @@ pub mod types;
 pub use db::{KanbanDb, now_unix};
 pub use dispatch::{
     DONE_GATE_REFUSAL, Dispatcher, ExitClassification, RATE_LIMIT_EXIT_CODE, RawExit,
-    TERMINAL_PROVIDER_EXIT_CODE, TickResult, WorkerContext, WorkerFn, WorkerOutcome,
+    TERMINAL_PROVIDER_EXIT_CODE, TickCaps, TickResult, WorkerContext, WorkerFn, WorkerOutcome,
     booked_exit_for_raw, classify_exit_code, classify_outcome, classify_worker_exit,
     turn_satisfies_done_gate,
 };
 pub use error::{KanbanError, KanbanResult};
 pub use kernel::{
     BLOCK_RECURRENCE_LIMIT, CLAIM_HEARTBEAT_MAX_STALE_SECONDS, DEFAULT_CLAIM_TTL_SECONDS,
-    DEFAULT_FAILURE_LIMIT, FAILURE_ERROR_CAP_CHARS, validate_completion_contract,
+    DEFAULT_FAILURE_LIMIT, FAILURE_ERROR_CAP_CHARS, SWARM_BLACKBOARD_PREFIX, resolve_project_link,
+    validate_completion_contract,
 };
 pub use types::{
-    BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, EditTask, FailureDisposition,
-    RecordFailure, ReviewHandoff, StoreAttachment, Task, TaskAttachment, TaskComment, TaskEvent,
-    TaskRun, TaskStatus,
+    BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, DryBlockReport, DryCompleteReport,
+    DryCreateReport, EditTask, FailureDisposition, KanbanWorkerIdentity, RecordFailure,
+    ResolvedProject, ReviewHandoff, StoreAttachment, SwarmCreated, SwarmSpec, SwarmWorkerSpec,
+    Task, TaskAttachment, TaskComment, TaskEvent, TaskRun, TaskStatus,
 };

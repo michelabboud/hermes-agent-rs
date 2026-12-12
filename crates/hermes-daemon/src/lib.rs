@@ -33,6 +33,7 @@
 
 pub mod config;
 pub mod cron_ticker;
+pub mod curator_driver;
 pub mod dashboard_api;
 pub mod dashboard_api_chat;
 pub mod dashboard_api_config_raw;
@@ -63,6 +64,10 @@ pub use config::{BindConfig, PORT_DASHBOARD_ENV, PORT_GATEWAY_ENV};
 pub use cron_ticker::{
     CronTicker, DaemonCronTurnPort, ProfileInfo, effective_home, enumerate_profiles,
     production_port,
+};
+pub use curator_driver::{
+    CURATOR_DRIVER_INTERVAL_SECS, CuratorConfig, CuratorCycleReport, CuratorDriver, CuratorIdleFn,
+    CuratorProfileOutcome, curator_claim_path, curator_state_path,
 };
 pub use error::{DaemonError, DaemonResult};
 pub use goals_watcher::{

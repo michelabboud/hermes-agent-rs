@@ -895,8 +895,17 @@ pub(crate) struct SetupDraft {
     pub(crate) tool_progress: String,
 }
 
+/// Result of the off-thread model listing behind the wizard's
+/// Model step: picker values (listing ids + custom/keep
+/// sentinels) plus the listing's honest notice, when any.
+#[derive(Debug)]
+struct SetupModelListing {
+    values: Vec<String>,
+    notice: Option<String>,
+}
+
 /// Interactive `/setup` wizard state (see `handle_setup_key`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SetupWizard {
     step: SetupStep,
     draft: SetupDraft,
@@ -904,14 +913,45 @@ struct SetupWizard {
     home: PathBuf,
     /// Current text-step buffer (masked when the step is `ApiKey`).
     text: String,
-    /// Model-step picker values captured when the wizard opened
-    /// (shared listing ids + custom/keep sentinels).
+    /// Model-step picker values. Opens with only the
+    /// custom/keep sentinels; the async listing replaces this
+    /// list when it lands (see `poll_setup_model_listing`).
     model_values: Vec<String>,
     model_selected: usize,
+    /// The user moved the Model-step selection themselves;
+    /// the async fill then preserves their row instead of
+    /// re-selecting the draft's current model.
+    model_touched: bool,
+    /// Async listing channel while the fill is in flight.
+    model_rx: Option<std::sync::mpsc::Receiver<SetupModelListing>>,
+    model_loading: bool,
+    /// Honest listing notice (fail-soft source, timeout, or
+    /// dropped worker), rendered under the Model-step rows.
+    model_notice: Option<String>,
+    /// Listing deadline; past it the picker falls back to the
+    /// sentinel rows with a timeout notice.
+    model_deadline: Option<Instant>,
     terminal_selected: usize,
     /// Last validation error, rendered in the wizard footer.
     error: Option<String>,
 }
+
+impl SetupWizard {
+    /// Attach the async listing channel and start its deadline
+    /// clock (the wizard already rendered by now).
+    fn attach_model_listing(&mut self, rx: std::sync::mpsc::Receiver<SetupModelListing>) {
+        self.model_rx = Some(rx);
+        self.model_loading = true;
+        self.model_deadline = Some(Instant::now() + SETUP_MODEL_LISTING_TIMEOUT);
+    }
+}
+
+/// How long the Model-step picker waits for the async listing
+/// before falling back to the sentinel rows. The listing's own
+/// per-request HTTP timeout is 10s (`MODEL_LIST_FETCH_TIMEOUT_SECS`
+/// in hermes-llm); paging can outlast one request, so the picker
+/// waits a little longer before giving up honestly.
+const SETUP_MODEL_LISTING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Sentinel picker values for the model step's non-list rows.
 const SETUP_MODEL_CUSTOM: &str = "__custom__";
@@ -1426,6 +1466,15 @@ pub struct App {
     /// Detail-row geometry recorded by the last draw, for mouse
     /// hit-testing (same `RefCell` contract as `overlay_hits`).
     detail_hits: RefCell<Vec<DetailHit>>,
+    /// Keyboard-focused detail row (Alt+Up/Alt+Down focus,
+    /// Alt+Enter toggles — the keyboard parity path for the
+    /// mouse-click toggle); rendered bold. Cleared on Esc,
+    /// on typing, and whenever the transcript resets.
+    detail_focus: Option<DetailRowId>,
+    /// `/reasoning full` recap state (`display.reasoning_full`):
+    /// when false, live reasoning rows clamp to the first 10
+    /// lines like upstream thought rows.
+    reasoning_full: bool,
     /// Open terminal-approval card while a turn waits on the user.
     pending_approval: Option<PendingApproval>,
     /// Open clarify card while a turn waits on the user's answer.
@@ -1756,16 +1805,18 @@ fn mouse_default_enabled() -> bool {
     mouse_enabled_from(&|name| std::env::var(name).ok())
 }
 
-/// Model-step picker values: the shared listing's model ids for
-/// the effective provider (live when a key is configured,
-/// fail-soft curated otherwise — the same listing behind `/model`
-/// and `hermes model`), then the custom and keep-current sentinel
-/// rows.
-fn setup_model_values_at(
+/// Model-step picker listing: the shared listing's model ids
+/// for the effective provider (live when a key is configured,
+/// fail-soft curated otherwise — the same listing behind
+/// `/model` and `hermes model`) plus the listing's notice, then
+/// the custom and keep-current sentinel rows. Blocking (sync
+/// HTTP with a timeout): call only from the worker spawned by
+/// [`spawn_setup_model_listing`], never on the TUI thread.
+fn setup_model_listing_at(
     home: &std::path::Path,
     secrets: &hermes_agent::turn_factory::ProfileSecrets,
     effective_model: &str,
-) -> Vec<String> {
+) -> SetupModelListing {
     let listing = hermes_agent::turn_factory::model_listing_at(home, secrets, effective_model);
     // Carry the listing provider with each pick: a bare id under
     // a non-OpenAI listing provider would be written into the
@@ -1773,6 +1824,13 @@ fn setup_model_values_at(
     // (`setup_split_model` treats bare ids as OpenAI). OpenAI
     // listings stay bare (OpenAI is the unqualified default).
     let provider = listing.provider.clone();
+    let notice = listing.notice.as_ref().map(|text| {
+        format!(
+            "Model list for {} ({}): {text}",
+            listing.provider,
+            listing.source.label()
+        )
+    });
     let mut values: Vec<String> = listing
         .models
         .into_iter()
@@ -1786,7 +1844,34 @@ fn setup_model_values_at(
         .collect();
     values.push(SETUP_MODEL_CUSTOM.to_owned());
     values.push(SETUP_MODEL_KEEP.to_owned());
-    values
+    SetupModelListing { values, notice }
+}
+
+/// Spawn the blocking model listing off the TUI thread and
+/// return its result channel. The wizard opens immediately with
+/// the sentinel rows; `poll_setup_model_listing` fills the list
+/// in when the worker lands. Inside the async runner the fetch
+/// runs on `spawn_blocking`; without a runtime (unit tests) a
+/// plain thread carries it — same blocking work, same channel.
+fn spawn_setup_model_listing(
+    home: PathBuf,
+    secrets: Arc<hermes_agent::turn_factory::ProfileSecrets>,
+    effective_model: String,
+) -> std::sync::mpsc::Receiver<SetupModelListing> {
+    let (tx, rx) = std::sync::mpsc::channel::<SetupModelListing>();
+    let fetch = move || {
+        let listing = setup_model_listing_at(&home, &secrets, &effective_model);
+        let _ = tx.send(listing);
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(fetch);
+        }
+        Err(_) => {
+            std::thread::spawn(fetch);
+        }
+    }
+    rx
 }
 
 /// Terminal-step rows: the known backends, with the draft's
@@ -1863,6 +1948,8 @@ impl App {
             overlay_hits: RefCell::new(Vec::new()),
             detail_overrides: std::collections::HashMap::new(),
             detail_hits: RefCell::new(Vec::new()),
+            detail_focus: None,
+            reasoning_full: false,
             pending_approval: None,
             pending_clarify: None,
             yolo: false,
@@ -2120,6 +2207,7 @@ impl App {
         if let Some(pos) = pos {
             self.transcript.truncate(pos);
             self.detail_overrides.clear();
+            self.detail_focus = None;
         }
         self.live_rows.clear();
         self.clamp_scroll();
@@ -2305,11 +2393,48 @@ impl App {
         self.detail_overrides.insert(id, next);
     }
 
+    /// Move the keyboard detail focus (Alt+Up/Alt+Down) through
+    /// the detail rows visible in the last draw, wrapping at
+    /// both ends. With no focus yet, Down lands on the first
+    /// visible row and Up on the last.
+    fn move_detail_focus(&mut self, delta: i64) {
+        let mut ids: Vec<DetailRowId> = Vec::new();
+        for hit in self.detail_hits.borrow().iter() {
+            if !ids.contains(&hit.3) {
+                ids.push(hit.3);
+            }
+        }
+        if ids.is_empty() {
+            self.detail_focus = None;
+            return;
+        }
+        let next = match self
+            .detail_focus
+            .and_then(|focus| ids.iter().position(|id| *id == focus))
+        {
+            Some(index) => (index as i64 + delta).rem_euclid(ids.len() as i64) as usize,
+            None if delta < 0 => ids.len() - 1,
+            None => 0,
+        };
+        self.detail_focus = Some(ids[next]);
+    }
+
+    /// Toggle the keyboard-focused detail row (Alt+Enter);
+    /// no-op without a focus.
+    fn toggle_focused_detail(&mut self) {
+        if let Some(id) = self.detail_focus {
+            self.toggle_detail_row(id);
+        }
+    }
+
     /// Drop every Live override (live rows die at turn end; their
     /// indices would otherwise alias the next turn's rows).
     fn clear_live_detail_overrides(&mut self) {
         self.detail_overrides
             .retain(|id, _| matches!(id, DetailRowId::Stored(_)));
+        if matches!(self.detail_focus, Some(DetailRowId::Live(_))) {
+            self.detail_focus = None;
+        }
     }
 
     /// Whether a queued draft is loaded into the composer for
@@ -2466,6 +2591,7 @@ impl App {
         let pos = you_rows[you_rows.len() - trimmed];
         self.transcript.truncate(pos);
         self.detail_overrides.clear();
+        self.detail_focus = None;
         self.live_rows.clear();
         self.clamp_scroll();
         trimmed
@@ -2705,6 +2831,7 @@ impl App {
                 let count = wizard.model_values.len();
                 let next = (wizard.model_selected as i64 + delta).clamp(0, count as i64 - 1);
                 wizard.model_selected = next as usize;
+                wizard.model_touched = true;
             }
             SetupStep::Terminal => {
                 let count = setup_terminal_items(&wizard.draft.terminal).len();
@@ -2974,7 +3101,10 @@ impl App {
                     }
                     if let Some(wizard) = &mut self.setup {
                         match step {
-                            SetupStep::Model => wizard.model_selected = index,
+                            SetupStep::Model => {
+                                wizard.model_selected = index;
+                                wizard.model_touched = true;
+                            }
                             SetupStep::Terminal => wizard.terminal_selected = index,
                             _ => {}
                         }
@@ -2982,13 +3112,15 @@ impl App {
                     return Action::None;
                 }
                 // Per-turn detail rows (no picker/wizard open): a
-                // click toggles that row's detail expansion.
+                // click toggles that row's detail expansion and
+                // focuses the row for the keyboard path.
                 if self.overlay.is_none() {
                     let hits = self.detail_hits.borrow().clone();
                     if let Some(&(_, _, _, row_id)) = hits.iter().find(|(y, x0, x1, _)| {
                         event.row == *y && event.column >= *x0 && event.column < *x1
                     }) {
                         self.toggle_detail_row(row_id);
+                        self.detail_focus = Some(row_id);
                     }
                     return Action::None;
                 }
@@ -3415,6 +3547,34 @@ impl App {
         if self.overlay.is_some() {
             return self.handle_overlay_key(key);
         }
+        // Detail-row keyboard parity (the mouse click toggle's
+        // keyboard twin): Alt+Up/Alt+Down focus the prev/next
+        // visible detail row, Alt+Enter toggles it. Plain Esc
+        // while idle first clears the focus (busy Esc still
+        // interrupts). Typing clears the focus below.
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            match key.code {
+                KeyCode::Up => {
+                    self.move_detail_focus(-1);
+                    return Action::None;
+                }
+                KeyCode::Down => {
+                    self.move_detail_focus(1);
+                    return Action::None;
+                }
+                KeyCode::Enter => {
+                    self.toggle_focused_detail();
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
+        if key.code == KeyCode::Esc && !self.busy && self.detail_focus.is_some() {
+            self.detail_focus = None;
+            return Action::None;
+        }
         // Ctrl-K force-sends the front queued draft immediately
         // (busy: interrupt-and-resubmit in the runner; idle:
         // dispatch now). With an empty queue it is swallowed.
@@ -3490,6 +3650,14 @@ impl App {
                 _ => {}
             }
         }
+        // Typing returns to the composer: drop the detail focus
+        // (the character itself still inserts below).
+        if matches!(key.code, KeyCode::Char(_))
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            self.detail_focus = None;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => {
@@ -3507,6 +3675,7 @@ impl App {
             KeyCode::Char('l' | 'L') if ctrl => {
                 self.transcript.clear();
                 self.detail_overrides.clear();
+                self.detail_focus = None;
                 self.scroll_offset = 0;
                 Action::None
             }
@@ -5127,8 +5296,17 @@ fn transcript_lines_detailed(
                         // Forced-collapsed: first line only, with
                         // an ellipsis affordance (click expands).
                         let collapsed = forced == Some(false);
+                        // `/reasoning` clamp (upstream thought
+                        // rows): unless full or force-expanded,
+                        // live reasoning shows its first 10 lines.
+                        const REASONING_CLAMP_LINES: usize = 10;
+                        let clamped = !collapsed && forced != Some(true) && !app.reasoning_full;
+                        let total_lines = text.lines().count();
                         for (index, line) in text.lines().enumerate() {
                             if collapsed && index > 0 {
+                                break;
+                            }
+                            if clamped && index >= REASONING_CLAMP_LINES {
                                 break;
                             }
                             let mut body: StyledChars =
@@ -5152,6 +5330,28 @@ fn transcript_lines_detailed(
                             };
                             let before = lines.len();
                             push_wrapped(&mut lines, prefix, style, "   ", body, width, false);
+                            mark_detail_rows(lines.len(), &mut hits, row_id, before);
+                        }
+                        if clamped && total_lines > REASONING_CLAMP_LINES {
+                            let body = styled_text(
+                                &format!(
+                                    "… and {} more lines (/reasoning full shows all)",
+                                    total_lines - REASONING_CLAMP_LINES
+                                ),
+                                Style::default()
+                                    .fg(palette.banner_dim)
+                                    .add_modifier(Modifier::ITALIC),
+                            );
+                            let before = lines.len();
+                            push_wrapped(
+                                &mut lines,
+                                "   ",
+                                Style::default().fg(palette.response_border),
+                                "   ",
+                                body,
+                                width,
+                                false,
+                            );
                             mark_detail_rows(lines.len(), &mut hits, row_id, before);
                         }
                     }
@@ -5259,6 +5459,17 @@ fn transcript_lines_detailed(
         }
     }
     hits.resize(lines.len(), None);
+    // Keyboard detail focus (Alt+arrows): bold the focused
+    // row's lines so the toggle target is visible.
+    if let Some(focus) = app.detail_focus {
+        for (line, hit) in lines.iter_mut().zip(hits.iter()) {
+            if *hit == Some(focus) {
+                for span in &mut line.spans {
+                    span.style = span.style.add_modifier(Modifier::BOLD);
+                }
+            }
+        }
+    }
     (lines, hits)
 }
 
@@ -5562,10 +5773,21 @@ fn draw_setup(
         SetupStep::Model => {
             let values = wizard.model_values.clone();
             let base = model_basename(&wizard.draft.model);
+            // The async listing lands on a later tick; until
+            // then the picker shows its loading row above the
+            // always-available sentinel rows (hit geometry
+            // shifts down by the loading rows).
+            let loading_rows = usize::from(wizard.model_loading);
+            if wizard.model_loading {
+                lines.push(Line::from(Span::styled(
+                    "  Loading model list…".to_owned(),
+                    Style::default().fg(palette.banner_dim),
+                )));
+            }
             for (index, value) in values.iter().enumerate() {
-                if index < inner_height {
+                if loading_rows + index < inner_height {
                     hits_now.push((
-                        rect.y + 1 + index as u16,
+                        rect.y + 1 + (loading_rows + index) as u16,
                         rect.x,
                         rect.x + rect.width,
                         index,
@@ -5590,6 +5812,12 @@ fn draw_setup(
                     style = style.add_modifier(Modifier::REVERSED);
                 }
                 lines.push(Line::from(Span::styled(format!("{marker}{label}"), style)));
+            }
+            if let Some(notice) = &wizard.model_notice {
+                lines.push(Line::from(Span::styled(
+                    notice.clone(),
+                    Style::default().fg(palette.banner_dim),
+                )));
             }
             lines.push(Line::from(Span::styled(
                 "Sign in for other providers any time with /connect.".to_owned(),
@@ -6461,6 +6689,68 @@ fn apply_details_section(app: &mut App, section: &str, mode: DetailsMode) -> Opt
     None
 }
 
+/// Shared `/details` grammar for the `/details` arm and the
+/// `/verbose details ...` forwarding arm (ui-tui retired-pointer
+/// parity): bare shows status; a mode word applies overall; a
+/// section word takes its own mode or `reset`.
+fn apply_details_words(app: &mut App, words: &[String]) {
+    match words.first().map(|s| s.as_str()) {
+        None => app.push_system(&details_status_lines(app)),
+        Some("cycle") => {
+            let next = app.details_mode.next();
+            match apply_details_overall(app, next) {
+                Some(notice) => app.push_system(&[notice]),
+                None => app.push_system(&details_status_lines(app)),
+            }
+        }
+        Some("reset") => {
+            app.details_mode = DetailsMode::Expanded;
+            app.details_thinking = None;
+            app.details_tools = None;
+            app.show_tool_args = true;
+            app.push_system(&details_status_lines(app));
+        }
+        Some(section @ ("thinking" | "tools")) => {
+            match words.get(1).map(|s| s.as_str()) {
+                None | Some("status") => app.push_system(&details_status_lines(app)),
+                Some("reset") => {
+                    if section == "thinking" {
+                        app.details_thinking = None;
+                    } else {
+                        app.show_tool_args = true;
+                    }
+                    app.push_system(&details_status_lines(app));
+                }
+                Some(word) => match DetailsMode::parse(word) {
+                    Some(mode) => match apply_details_section(app, section, mode) {
+                        Some(notice) => app.push_system(&[notice]),
+                        None => app.push_system(&details_status_lines(app)),
+                    },
+                    None => app.push_system(&[
+                        "Usage: /details [hidden|collapsed|expanded|cycle] [thinking|tools <mode|reset>]"
+                            .to_owned(),
+                    ]),
+                },
+            }
+        }
+        Some(section @ ("subagents" | "activity")) => {
+            app.push_system(&[format!(
+                "/details {section} is not available in this build: this terminal UI has no such live rows. Nothing was changed."
+            )]);
+        }
+        Some(word) => match DetailsMode::parse(word) {
+            Some(mode) => match apply_details_overall(app, mode) {
+                Some(notice) => app.push_system(&[notice]),
+                None => app.push_system(&details_status_lines(app)),
+            },
+            None => app.push_system(&[
+                "Usage: /details [hidden|collapsed|expanded|cycle] [thinking|tools <mode|reset>]"
+                    .to_owned(),
+            ]),
+        },
+    }
+}
+
 /// Apply a `/statusbar` placement and persist it (applied
 /// even when the save fails, with the failure stated —
 /// mirroring the `/verbose` arm).
@@ -6516,6 +6806,10 @@ fn busy_passthrough_name(name: &str) -> bool {
             | "footer"
             | "verbose"
             | "debug"
+            | "mem"
+            | "theme-info"
+            | "heapdump"
+            | "widgets-reload"
             | "help"
             | "status"
             | "context"
@@ -6887,6 +7181,7 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
     app.session_id = arg.to_owned();
     app.transcript.clear();
     app.detail_overrides.clear();
+    app.detail_focus = None;
     app.scroll_offset = 0;
     app.last_user_text.clear();
     app.pending_rewind = None;
@@ -7311,6 +7606,42 @@ fn attached_badge_line(images: &[std::path::PathBuf], width: usize) -> String {
 
 /// Local `/debug` report lines: version, config key names only,
 /// per-log error counts. Never uploads, never log text.
+/// `/mem` rows: this process's resident/high-water/virtual
+/// memory from `/proc/self/status` where the OS exposes it;
+/// an honest unavailable line elsewhere (never invented
+/// numbers).
+fn process_memory_lines() -> Vec<String> {
+    match std::fs::read_to_string("/proc/self/status") {
+        Ok(text) => {
+            let pick = |key: &str| -> Option<String> {
+                text.lines()
+                    .find(|line| line.starts_with(key))
+                    .map(|line| line.trim().to_owned())
+            };
+            let mut rows: Vec<String> = Vec::new();
+            for key in ["VmRSS:", "VmHWM:", "VmSize:"] {
+                if let Some(row) = pick(key) {
+                    rows.push(row);
+                }
+            }
+            if rows.is_empty() {
+                vec![
+                    "Process memory is not available on this platform (no Vm* rows in /proc/self/status)."
+                        .to_owned(),
+                ]
+            } else {
+                let mut lines = vec!["Process memory (/proc/self/status):".to_owned()];
+                lines.extend(rows);
+                lines
+            }
+        }
+        Err(_) => vec![
+            "Process memory is not available on this platform (no /proc/self/status); nothing was read."
+                .to_owned(),
+        ],
+    }
+}
+
 fn debug_report_lines(home: &std::path::Path, version: &str) -> Vec<String> {
     let mut lines = vec![
         "Hermes debug report (local only)".to_owned(),
@@ -7832,27 +8163,19 @@ pub(crate) fn current_setup_draft(
 
 /// Build the wizard draft pre-filled from disk. Errors when the
 /// config exists but does not parse (the caller refuses to open
-/// the wizard then, writing nothing).
+/// the wizard then, writing nothing). The model picker opens
+/// with only the custom/keep sentinel rows (always available);
+/// the caller attaches the async listing channel, and
+/// `poll_setup_model_listing` fills the list in on a later tick
+/// — opening the wizard never blocks on the listing fetch.
 fn build_setup_wizard(
     home: &std::path::Path,
-    secrets: &hermes_agent::turn_factory::ProfileSecrets,
     effective_model: &str,
     section: Option<&str>,
 ) -> Result<SetupWizard, String> {
     let draft = current_setup_draft(home, effective_model)?;
-    let base = model_basename(&draft.model).to_owned();
-    let model_values = setup_model_values_at(home, secrets, effective_model);
-    let model_selected = if draft.custom_model {
-        model_values
-            .iter()
-            .position(|value| *value == SETUP_MODEL_CUSTOM)
-            .unwrap_or(0)
-    } else {
-        model_values
-            .iter()
-            .position(|value| *value == base || model_basename(value) == base)
-            .unwrap_or(0)
-    };
+    let model_values = vec![SETUP_MODEL_CUSTOM.to_owned(), SETUP_MODEL_KEEP.to_owned()];
+    let model_selected = if draft.custom_model { 0 } else { 1 };
     let terminal_items = setup_terminal_items(&draft.terminal);
     let terminal_selected = terminal_items
         .iter()
@@ -7871,9 +8194,88 @@ fn build_setup_wizard(
         text,
         model_values,
         model_selected,
+        model_touched: false,
+        model_rx: None,
+        model_loading: true,
+        model_notice: None,
+        model_deadline: None,
         terminal_selected,
         error: None,
     })
+}
+
+impl App {
+    /// Poll the wizard's async model listing (called on every
+    /// run-loop tick): fill the picker when the worker lands,
+    /// or fall back to the sentinel rows with an honest notice
+    /// on timeout/disconnect. No-ops without an open wizard or
+    /// once the fill has landed.
+    pub(crate) fn poll_setup_model_listing(&mut self) {
+        let Some(wizard) = self.setup.as_mut() else {
+            return;
+        };
+        if !wizard.model_loading {
+            return;
+        }
+        let received = wizard.model_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(listing)) => {
+                let previous = wizard.model_values.get(wizard.model_selected).cloned();
+                wizard.model_values = listing.values;
+                wizard.model_notice = listing.notice;
+                wizard.model_loading = false;
+                wizard.model_rx = None;
+                wizard.model_deadline = None;
+                let base = model_basename(&wizard.draft.model).to_owned();
+                let picked = if wizard.model_touched {
+                    previous.and_then(|prev| {
+                        wizard.model_values.iter().position(|value| *value == prev)
+                    })
+                } else if wizard.draft.custom_model {
+                    wizard
+                        .model_values
+                        .iter()
+                        .position(|value| *value == SETUP_MODEL_CUSTOM)
+                } else {
+                    wizard
+                        .model_values
+                        .iter()
+                        .position(|value| *value == base || model_basename(value) == base)
+                        .or_else(|| {
+                            wizard
+                                .model_values
+                                .iter()
+                                .position(|value| *value == SETUP_MODEL_KEEP)
+                        })
+                };
+                let last = wizard.model_values.len().saturating_sub(1);
+                wizard.model_selected = picked.unwrap_or(0).min(last);
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                wizard.model_rx = None;
+                wizard.model_loading = false;
+                wizard.model_deadline = None;
+                wizard.model_notice = Some(
+                    "Model list unavailable (listing worker stopped); Custom and Keep current still work."
+                        .to_owned(),
+                );
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {
+                if wizard
+                    .model_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    wizard.model_rx = None;
+                    wizard.model_loading = false;
+                    wizard.model_deadline = None;
+                    wizard.model_notice = Some(
+                        "Model list timed out; showing Custom and Keep current. Use Custom to enter any model id."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Successful setup transaction result (shared core): the
@@ -10113,6 +10515,364 @@ fn bundles_lines(profile_home: &std::path::Path) -> Vec<String> {
 
 /// `git worktree list` lines for one directory, with the git
 /// failure modes spelled out (missing git, not a repository).
+/// `/diff` selection (upstream `_DIFF_MODES`): working tree,
+/// staged, or against HEAD; `session` needs a checkpoint
+/// baseline this build does not record (named refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffMode {
+    Working,
+    Staged,
+    All,
+    Session,
+}
+
+impl DiffMode {
+    fn label(self) -> &'static str {
+        match self {
+            DiffMode::Working => "Working changes",
+            DiffMode::Staged => "Staged changes",
+            DiffMode::All => "All changes (vs HEAD)",
+            DiffMode::Session => "Session changes",
+        }
+    }
+    fn empty_label(self) -> &'static str {
+        match self {
+            DiffMode::Working => "No working changes.",
+            DiffMode::Staged => "No staged changes.",
+            DiffMode::All => "No changes vs HEAD.",
+            DiffMode::Session => "No session changes.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffArgs {
+    mode: DiffMode,
+    stat_only: bool,
+    paths: Vec<String>,
+}
+
+/// Parse `/diff [working|staged|all|session] [--stat] [path...]`
+/// (upstream `_handle_diff_command` grammar, shlex-split so
+/// quoted paths survive).
+fn parse_diff_args(arg: &str) -> DiffArgs {
+    let mut parsed = DiffArgs {
+        mode: DiffMode::Working,
+        stat_only: false,
+        paths: Vec::new(),
+    };
+    for token in split_command_tokens(arg) {
+        match token.to_lowercase().as_str() {
+            "--stat" | "stat" => parsed.stat_only = true,
+            "staged" | "--staged" | "cached" | "--cached" => parsed.mode = DiffMode::Staged,
+            "all" | "--all" | "head" => parsed.mode = DiffMode::All,
+            "session" => parsed.mode = DiffMode::Session,
+            "working" => parsed.mode = DiffMode::Working,
+            _ => parsed.paths.push(token),
+        }
+    }
+    parsed
+}
+
+/// Run one git command in `cwd`, returning stdout on success
+/// and an honest one-line error otherwise.
+fn git_stdout_at(cwd: &std::path::Path, args: &[std::ffi::OsString]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    match output {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err("git not found on PATH.".to_owned())
+        }
+        Err(e) => Err(format!("Cannot run git: {e}")),
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let err = err.trim();
+            if err.is_empty() {
+                let code = out
+                    .status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                Err(format!("git exited {code}."))
+            } else {
+                Err(clip_chars(err, 200))
+            }
+        }
+    }
+}
+
+/// Rendered `/diff` lines for one mode (upstream
+/// `collect_working_diff` shape: stat block, untracked names
+/// for working/all, then the body capped at 400 lines with a
+/// `--stat` pointer). `Err` carries the user-facing line.
+fn diff_lines_at(cwd: &std::path::Path, args: &DiffArgs) -> Result<Vec<String>, String> {
+    // Repo gate first so a non-repo says so plainly (upstream).
+    let inside = git_stdout_at(
+        cwd,
+        &[
+            std::ffi::OsString::from("rev-parse"),
+            "--is-inside-work-tree".into(),
+        ],
+    );
+    match inside {
+        Ok(_) => {}
+        Err(e) if e.contains("not found on PATH") => return Err(e),
+        Err(_) => return Err(format!("Not a git repository (cwd {}).", cwd.display())),
+    }
+    let mut base: Vec<std::ffi::OsString> = vec!["diff".into(), "--no-ext-diff".into()];
+    match args.mode {
+        DiffMode::Working | DiffMode::Session => {}
+        DiffMode::Staged => base.push("--cached".into()),
+        DiffMode::All => base.push("HEAD".into()),
+    }
+    let mut pathspec: Vec<std::ffi::OsString> = Vec::new();
+    if !args.paths.is_empty() {
+        pathspec.push("--".into());
+        pathspec.extend(args.paths.iter().map(std::ffi::OsString::from));
+    }
+    let run = |extra: &[&str]| -> Result<String, String> {
+        let mut argv = base.clone();
+        argv.extend(extra.iter().map(std::ffi::OsString::from));
+        argv.extend(pathspec.iter().cloned());
+        git_stdout_at(cwd, &argv)
+    };
+    let stat = run(&["--stat"])?;
+    let untracked: Vec<String> =
+        if matches!(args.mode, DiffMode::Working | DiffMode::All) && args.paths.is_empty() {
+            git_stdout_at(
+                cwd,
+                &[
+                    "ls-files".into(),
+                    "--others".into(),
+                    "--exclude-standard".into(),
+                ],
+            )
+            .map(|text| {
+                text.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    let body = if args.stat_only {
+        String::new()
+    } else {
+        run(&[])?
+    };
+    if stat.trim().is_empty() && body.trim().is_empty() && untracked.is_empty() {
+        return Ok(vec![args.mode.empty_label().to_owned()]);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if !stat.trim().is_empty() {
+        lines.push(format!("{}:", args.mode.label()));
+        lines.extend(
+            stat.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_owned),
+        );
+    }
+    if !untracked.is_empty() {
+        lines.push("Untracked files:".to_owned());
+        lines.extend(untracked.iter().take(20).map(|p| format!("  + {p}")));
+        if untracked.len() > 20 {
+            lines.push(format!("  … (+{} more)", untracked.len() - 20));
+        }
+    }
+    if !body.trim().is_empty() {
+        let body_lines: Vec<&str> = body.lines().collect();
+        let shown = body_lines.len().min(400);
+        lines.extend(body_lines[..shown].iter().map(|l| (*l).to_owned()));
+        if body_lines.len() > shown {
+            lines.push(format!(
+                "… (+{} more lines; /diff --stat shows calls only)",
+                body_lines.len() - shown
+            ));
+        }
+    }
+    Ok(lines)
+}
+
+/// Repo root for `cwd` (`git rev-parse --show-toplevel`), with
+/// the honest not-a-repo line the `/worktree` verbs print.
+fn worktree_repo_root(cwd: &std::path::Path) -> Result<PathBuf, String> {
+    let text =
+        git_stdout_at(cwd, &["rev-parse".into(), "--show-toplevel".into()]).map_err(|e| {
+            if e.contains("not found on PATH") {
+                e
+            } else {
+                format!("Not inside a git repository ({}).", cwd.display())
+            }
+        })?;
+    let root = text.trim();
+    if root.is_empty() {
+        return Err(format!("Not inside a git repository ({}).", cwd.display()));
+    }
+    Ok(PathBuf::from(root))
+}
+
+/// Create `.worktrees/<name>` on branch `hermes/<name>` from
+/// local HEAD (upstream `_setup_worktree` naming; this build
+/// does not fetch a synced remote base). Returns
+/// `(path, branch)`. The `.worktrees/` dir is gitignored.
+fn worktree_new_at(
+    repo_root: &std::path::Path,
+    raw_name: &str,
+) -> Result<(PathBuf, String), String> {
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches(|c| matches!(c, '-' | '.' | '_'));
+    let name: String = if trimmed.is_empty() {
+        let seed = fresh_session_id();
+        format!("hermes-{}", &seed[..8.min(seed.len())])
+    } else {
+        trimmed.chars().take(40).collect()
+    };
+    let branch = format!("hermes/{name}");
+    let wt_path = repo_root.join(".worktrees").join(&name);
+    if wt_path.exists() {
+        return Err(format!(
+            "Worktree already exists: {}. Pick a different name, or remove it with: git worktree remove {}",
+            wt_path.display(),
+            wt_path.display()
+        ));
+    }
+    // Keep .worktrees/ out of the parent tree's status.
+    let gitignore = repo_root.join(".gitignore");
+    let ignored = std::fs::read_to_string(&gitignore)
+        .map(|text| text.lines().any(|line| line.trim() == ".worktrees/"))
+        .unwrap_or(false);
+    if !ignored {
+        use std::io::Write as _;
+        let append = if gitignore.exists() {
+            "\n.worktrees/\n"
+        } else {
+            ".worktrees/\n"
+        };
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&gitignore)
+            .and_then(|mut f| f.write_all(append.as_bytes()))
+        {
+            Ok(()) => {}
+            Err(e) => {
+                return Err(format!(
+                    "Cannot update {} ({e}). Nothing was created.",
+                    gitignore.display()
+                ));
+            }
+        }
+    }
+    std::fs::create_dir_all(repo_root.join(".worktrees")).map_err(|e| {
+        format!(
+            "Cannot create {} ({e}). Nothing was created.",
+            repo_root.join(".worktrees").display()
+        )
+    })?;
+    git_stdout_at(
+        repo_root,
+        &[
+            "worktree".into(),
+            "add".into(),
+            wt_path.clone().into_os_string(),
+            "-b".into(),
+            branch.clone().into(),
+            "HEAD".into(),
+        ],
+    )?;
+    Ok((wt_path, branch))
+}
+
+/// Clean worktrees merged into the trunk, never the main tree,
+/// never this session's tree, never locked/bare/detached ones.
+/// Returns `(trunk_branch, candidates)`; trunk is the main
+/// worktree's branch, else `HEAD`.
+fn worktree_prune_candidates(
+    repo_root: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<(String, Vec<(PathBuf, String)>), String> {
+    let text = git_stdout_at(
+        repo_root,
+        &["worktree".into(), "list".into(), "--porcelain".into()],
+    )?;
+    let cwd_canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut trunk = "HEAD".to_owned();
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    for (index, block) in text.split("\n\n").enumerate() {
+        let mut path: Option<PathBuf> = None;
+        let mut branch: Option<String> = None;
+        let mut locked = false;
+        let mut bare = false;
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p.trim()));
+            } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+                branch = Some(b.trim().to_owned());
+            } else if line == "locked" || line.starts_with("locked ") {
+                locked = true;
+            } else if line == "bare" {
+                bare = true;
+            }
+        }
+        let Some(path) = path else { continue };
+        if index == 0 {
+            if let Some(b) = &branch {
+                trunk = b.clone();
+            }
+            continue;
+        }
+        if locked || bare {
+            continue;
+        }
+        let Some(branch) = branch else { continue };
+        let path_canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if path_canon == cwd_canon {
+            continue;
+        }
+        if !path.exists() {
+            continue;
+        }
+        // Clean: no staged/unstaged/untracked entries.
+        let clean = git_stdout_at(&path, &["status".into(), "--porcelain".into()])
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false);
+        if !clean {
+            continue;
+        }
+        // Merged: branch tip is an ancestor of the trunk.
+        let merged = std::process::Command::new("git")
+            .args(["merge-base", "--is-ancestor", &branch, &trunk])
+            .current_dir(repo_root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if merged {
+            candidates.push((path, branch));
+        }
+    }
+    Ok((trunk, candidates))
+}
+
 fn worktree_list_lines(cwd: &std::path::Path) -> Vec<String> {
     let output = std::process::Command::new("git")
         .args(["worktree", "list"])
@@ -13618,9 +14378,9 @@ fn help_catalog_lines() -> Vec<String> {
         "/status — profile, model, session, working directory",
         "/whoami — profile identity summary",
         "/profile — profile paths and skills roots",
-        "/context — stored messages and context estimate",
+        "/context [all] — stored messages and context estimate (all adds a per-role breakdown)",
         "/version — build version",
-        "/usage — session messages and context estimate",
+        "/usage [reset] — session messages and context estimate (reset redemption not available in this build)",
         "/logs [n] — recent log lines",
         "/save [json|md|html] [file] [redact] — export conversation",
         "/backup [zip [dest] | import <backup.zip>] — snapshot this profile under backups/snapshot-<timestamp>/ (zip = stored-format archive; import stages a stored backup)",
@@ -13647,23 +14407,23 @@ fn help_catalog_lines() -> Vec<String> {
         "/init [notes] — generate or update AGENTS.md (sent as a prompt turn)",
         "/plan [task] — plan-mode prompt, no execution (sent as a prompt turn)",
         "Display:",
-        "/verbose [all|tools|off|focus] — reasoning/tool row visibility",
-        "/reasoning [level|show|hide] [--global] — reasoning effort; /fast [fast|normal|ultrafast] [--global] — service tier",
+        "/verbose [all|details|focus] — reasoning/tool row visibility (/verbose details forwards to /details)",
+        "/reasoning [level|show|hide|full|clamp] [--global] — reasoning effort and recap; /fast [fast|normal|auto|cold|ultrafast] [--global] — service tier",
         "/footer [on|off|status] — runtime metadata footer on replies",
-        "/details [hidden|collapsed|expanded|cycle] — live row visibility (thinking/tools sections are global; click a tool or reasoning row to collapse/expand just that row)",
+        "/details [hidden|collapsed|expanded|cycle] — live row visibility (thinking/tools sections are global; click a tool or reasoning row, or Alt+Up/Alt+Down focus + Alt+Enter, to collapse/expand just that row)",
         "/statusbar [on|off|top|bottom|battery|indicator] — status bar placement and segments",
         "/timestamps [on|off|status] — [HH:MM] row prefixes",
         "/skin [name] — TUI skin (banner, gutters, status bar, pickers)",
         "/theme [name] — dashboard theme (does not repaint this TUI)",
         "/mouse [on|off|wheel|buttons|all|status] — mouse tracking mode",
         "/palette — fuzzy command palette (also Ctrl+P)",
-        "/debug [local] — local diagnostics report (nothing uploaded)",
+        "/debug [local] — local diagnostics report (nothing uploaded); /mem, /theme-info — local process/theme diagnostics; /heapdump, /widgets-reload — not available in this build (notice only)",
         "/terminal-setup [auto|vscode|cursor|windsurf] — IDE terminal keybindings for multiline input",
         "/copy [n] — copy a reply to the clipboard (bare = last, n = nth)",
         "/compress [focus|here [N]|--preview] — summarize older stored messages",
         "/git — git branch and dirty count",
-        "/diff — git diffstat for the working directory",
-        "/worktree [list] — git worktrees (creation not wired)",
+        "/diff [working|staged|all] [--stat] [path...] — git changes (session baseline not available in this build)",
+        "/worktree [new [name]|list|prune [--dry-run]] — git worktrees (new moves this session into the tree; prune removes clean merged trees only)",
         "/platforms — gateway running state (read-only)",
         "/billing — Nous portal sign-in state (balances not available)",
         "/fortune [random|daily] — a fortune (daily is stable per session and day)",
@@ -13676,7 +14436,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/pet, /bg, /voice, /browser — not available in this build (notice only)",
         "Exit:",
         "/exit, /quit — leave the TUI",
-        "Keys: Ctrl+C copy-line/interrupt/quit · Esc interrupt/close · Ctrl+U clear draft · Ctrl+L redraw · Ctrl+P palette · Shift+Tab YOLO · Ctrl+K force-send queued prompt · Ctrl+X queue-edit mode (Up/Down moves) · PgUp/PgDn scroll",
+        "Keys: Ctrl+C copy-line/interrupt/quit · Esc interrupt/close · Ctrl+U clear draft · Ctrl+L redraw · Ctrl+P palette · Shift+Tab YOLO · Ctrl+K force-send queued prompt · Ctrl+X queue-edit mode (Up/Down moves) · Alt+Up/Down focus detail row · Alt+Enter toggle it · PgUp/PgDn scroll",
         "Unknown /commands are rejected here (try /help); anything else is sent to the model.",
     ]
     .into_iter()
@@ -14733,13 +15493,20 @@ fn handle_tui_command(
                     } else {
                         Some(section_word)
                     };
-                    match build_setup_wizard(
-                        &ctx.profile_home,
-                        &ctx.secrets,
-                        &effective_model,
-                        section,
-                    ) {
-                        Ok(wizard) => app.setup = Some(wizard),
+                    match build_setup_wizard(&ctx.profile_home, &effective_model, section) {
+                        Ok(mut wizard) => {
+                            // Async fill: the wizard opens now
+                            // (sentinel rows + loading row); the
+                            // blocking listing runs off-thread
+                            // and lands via the tick poll.
+                            let rx = spawn_setup_model_listing(
+                                ctx.profile_home.clone(),
+                                ctx.secrets.clone(),
+                                effective_model.clone(),
+                            );
+                            wizard.attach_model_listing(rx);
+                            app.setup = Some(wizard);
+                        }
                         Err(e) => app
                             .push_system(&[format!("Cannot open setup: {e} Nothing was changed.")]),
                     }
@@ -14822,61 +15589,7 @@ fn handle_tui_command(
         }
         "details" => {
             let words: Vec<String> = arg.split_whitespace().map(|w| w.to_lowercase()).collect();
-            match words.first().map(|s| s.as_str()) {
-                None => app.push_system(&details_status_lines(app)),
-                Some("cycle") => {
-                    let next = app.details_mode.next();
-                    match apply_details_overall(app, next) {
-                        Some(notice) => app.push_system(&[notice]),
-                        None => app.push_system(&details_status_lines(app)),
-                    }
-                }
-                Some("reset") => {
-                    app.details_mode = DetailsMode::Expanded;
-                    app.details_thinking = None;
-                    app.details_tools = None;
-                    app.show_tool_args = true;
-                    app.push_system(&details_status_lines(app));
-                }
-                Some(section @ ("thinking" | "tools")) => {
-                    match words.get(1).map(|s| s.as_str()) {
-                        None | Some("status") => app.push_system(&details_status_lines(app)),
-                        Some("reset") => {
-                            if section == "thinking" {
-                                app.details_thinking = None;
-                            } else {
-                                app.show_tool_args = true;
-                            }
-                            app.push_system(&details_status_lines(app));
-                        }
-                        Some(word) => match DetailsMode::parse(word) {
-                            Some(mode) => match apply_details_section(app, section, mode) {
-                                Some(notice) => app.push_system(&[notice]),
-                                None => app.push_system(&details_status_lines(app)),
-                            },
-                            None => app.push_system(&[
-                                "Usage: /details [hidden|collapsed|expanded|cycle] [thinking|tools <mode|reset>]"
-                                    .to_owned(),
-                            ]),
-                        },
-                    }
-                }
-                Some(section @ ("subagents" | "activity")) => {
-                    app.push_system(&[format!(
-                        "/details {section} is not available in this build: this terminal UI has no such live rows. Nothing was changed."
-                    )]);
-                }
-                Some(word) => match DetailsMode::parse(word) {
-                    Some(mode) => match apply_details_overall(app, mode) {
-                        Some(notice) => app.push_system(&[notice]),
-                        None => app.push_system(&details_status_lines(app)),
-                    },
-                    None => app.push_system(&[
-                        "Usage: /details [hidden|collapsed|expanded|cycle] [thinking|tools <mode|reset>]"
-                            .to_owned(),
-                    ]),
-                },
-            }
+            apply_details_words(app, &words);
         }
         "statusbar" => {
             let words: Vec<String> = arg.split_whitespace().map(|w| w.to_lowercase()).collect();
@@ -15011,10 +15724,21 @@ fn handle_tui_command(
             if app.is_busy() {
                 app.push_system(&["Wait for the turn to finish first.".to_owned()]);
             } else {
-                let title = if arg.trim().is_empty() {
+                // Upstream parse_branch_args: a leading
+                // `--here` is a flag, never the title (the CLI
+                // stays in place either way, so no stay switch).
+                let trimmed = arg.trim();
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let title_text = match parts.next() {
+                    Some(head) if head.eq_ignore_ascii_case("--here") => {
+                        parts.next().map(str::trim).unwrap_or("")
+                    }
+                    _ => trimmed,
+                };
+                let title = if title_text.is_empty() {
                     None
                 } else {
-                    Some(arg.trim())
+                    Some(title_text)
                 };
                 fork_and_switch(app, ctx, session_override, &effective_session, title, None);
             }
@@ -15248,7 +15972,10 @@ fn handle_tui_command(
                     return SlashOutcome::Handled;
                 }
                 Some("details") => {
-                    app.push_system(&details_status_lines(app));
+                    // ui-tui retired-pointer parity: forward
+                    // the rest of the line to the /details
+                    // grammar instead of only printing status.
+                    apply_details_words(app, &sub_words[1..]);
                     return SlashOutcome::Handled;
                 }
                 Some("focus") => {
@@ -15371,40 +16098,63 @@ fn handle_tui_command(
             }
         }
         "usage" => {
-            let count =
-                hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+            // Upstream _handle_usage_command grammar: bare
+            // shows usage; `reset` redeems a banked Codex limit
+            // reset (account API not wired here — named refusal,
+            // never a silent stats dump); anything else is usage.
+            let first_word = arg.split_whitespace().next().map(str::to_lowercase);
+            match first_word.as_deref() {
+                Some("reset") => {
+                    app.push_system(&[
+                        "/usage reset is not available in this build: Codex reset-credit redemption is not wired into this terminal UI. Nothing was redeemed."
+                            .to_owned(),
+                    ]);
+                }
+                Some(_) => {
+                    app.push_system(&["Usage: /usage [reset [--force]]".to_owned()]);
+                }
+                None => {
+                    let count = hermes_store::ReadOnlyStore::open_read_only(
+                        &ctx.profile_home.join("state.db"),
+                    )
                     .and_then(|store| {
                         store.load_messages(&hermes_contracts::SessionId::new(
                             effective_session.clone(),
                         ))
                     })
                     .map(|messages| messages.len());
-            let ctx_seg = match (app.ctx_used, app.context_length) {
-                (Some(used), Some(max)) if max > 0 => format!(
-                    "~{}/{} tok ({}%)",
-                    compact_number(used),
-                    compact_number(max),
-                    used * 100 / max
-                ),
-                (Some(used), Some(_)) => format!("~{} tok (window unknown)", compact_number(used)),
-                (Some(used), None) => format!("~{} tok (window unknown)", compact_number(used)),
-                (None, Some(max)) => format!("-- (window {})", compact_number(max)),
-                (None, None) => "-- (no completed turn yet)".to_owned(),
-            };
-            let mut lines = vec![format!("Session: {effective_session}")];
-            match count {
-                Ok(n) => lines.push(format!("Messages: {n}")),
-                Err(e) => lines.push(format!("Messages: cannot load ({e})")),
+                    let ctx_seg = match (app.ctx_used, app.context_length) {
+                        (Some(used), Some(max)) if max > 0 => format!(
+                            "~{}/{} tok ({}%)",
+                            compact_number(used),
+                            compact_number(max),
+                            used * 100 / max
+                        ),
+                        (Some(used), Some(_)) => {
+                            format!("~{} tok (window unknown)", compact_number(used))
+                        }
+                        (Some(used), None) => {
+                            format!("~{} tok (window unknown)", compact_number(used))
+                        }
+                        (None, Some(max)) => format!("-- (window {})", compact_number(max)),
+                        (None, None) => "-- (no completed turn yet)".to_owned(),
+                    };
+                    let mut lines = vec![format!("Session: {effective_session}")];
+                    match count {
+                        Ok(n) => lines.push(format!("Messages: {n}")),
+                        Err(e) => lines.push(format!("Messages: cannot load ({e})")),
+                    }
+                    lines.push(format!("Context: {ctx_seg}"));
+                    lines.push(format!(
+                        "Tools: {} registered",
+                        app.tools_by_toolset
+                            .iter()
+                            .map(|(_, tools)| tools.len())
+                            .sum::<usize>()
+                    ));
+                    app.push_system(&lines);
+                }
             }
-            lines.push(format!("Context: {ctx_seg}"));
-            lines.push(format!(
-                "Tools: {} registered",
-                app.tools_by_toolset
-                    .iter()
-                    .map(|(_, tools)| tools.len())
-                    .sum::<usize>()
-            ));
-            app.push_system(&lines);
         }
         "undo" => {
             if app.is_busy() {
@@ -15530,64 +16280,88 @@ fn handle_tui_command(
             ]);
         }
         "context" => {
-            let count =
-                hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
-                    .and_then(|store| {
-                        store.load_messages(&hermes_contracts::SessionId::new(
-                            effective_session.clone(),
-                        ))
-                    })
-                    .map(|messages| messages.len());
-            let ctx_seg = match (app.ctx_used, app.context_length) {
-                (Some(used), Some(max)) if max > 0 => format!(
-                    "~{}/{} tok ({}%)",
-                    compact_number(used),
-                    compact_number(max),
-                    used * 100 / max
-                ),
-                (Some(used), _) => format!("~{} tok (window unknown)", compact_number(used)),
-                (None, Some(max)) => format!("-- (window {})", compact_number(max)),
-                (None, None) => "-- (no completed turn yet)".to_owned(),
-            };
-            let mut lines = vec![format!("Session: {effective_session}")];
-            match count {
-                Ok(n) => lines.push(format!("Messages: {n}")),
-                Err(e) => lines.push(format!("Messages: cannot load ({e})")),
+            let word = arg.trim().to_lowercase();
+            let expanded = matches!(word.as_str(), "all" | "full" | "details");
+            if !word.is_empty() && !expanded {
+                app.push_system(&["Usage: /context [all]".to_owned()]);
+            } else {
+                let loaded =
+                    hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+                        .and_then(|store| {
+                            store.load_messages(&hermes_contracts::SessionId::new(
+                                effective_session.clone(),
+                            ))
+                        });
+                let ctx_seg = match (app.ctx_used, app.context_length) {
+                    (Some(used), Some(max)) if max > 0 => format!(
+                        "~{}/{} tok ({}%)",
+                        compact_number(used),
+                        compact_number(max),
+                        used * 100 / max
+                    ),
+                    (Some(used), _) => format!("~{} tok (window unknown)", compact_number(used)),
+                    (None, Some(max)) => format!("-- (window {})", compact_number(max)),
+                    (None, None) => "-- (no completed turn yet)".to_owned(),
+                };
+                let mut lines = vec![format!("Session: {effective_session}")];
+                match &loaded {
+                    Ok(messages) => {
+                        lines.push(format!("Messages: {}", messages.len()));
+                        if expanded {
+                            // Per-role stored-message breakdown
+                            // (chars/4 estimate, labeled as such;
+                            // no provider calls).
+                            lines.push("Breakdown (stored messages, chars/4 estimate):".to_owned());
+                            for role in ["system", "user", "assistant", "tool"] {
+                                let mut n = 0usize;
+                                let mut chars = 0usize;
+                                for message in messages.iter() {
+                                    if message.role == role {
+                                        n += 1;
+                                        chars += message
+                                            .content
+                                            .as_deref()
+                                            .unwrap_or("")
+                                            .chars()
+                                            .count();
+                                    }
+                                }
+                                if n > 0 {
+                                    lines.push(format!(
+                                        "{role}: {n} msgs, ~{} tok",
+                                        compact_number(chars.div_ceil(4))
+                                    ));
+                                }
+                            }
+                            let tools_total: usize = app
+                                .tools_by_toolset
+                                .iter()
+                                .map(|(_, tools)| tools.len())
+                                .sum();
+                            lines.push(format!(
+                                "Tools: {tools_total} registered in {} toolsets (see /tools)",
+                                app.tools_by_toolset.len()
+                            ));
+                        }
+                    }
+                    Err(e) => lines.push(format!("Messages: cannot load ({e})")),
+                }
+                lines.push(format!("Context: {ctx_seg}"));
+                app.push_system(&lines);
             }
-            lines.push(format!("Context: {ctx_seg}"));
-            app.push_system(&lines);
         }
         "diff" => {
-            let output = std::process::Command::new("git")
-                .args(["diff", "--stat"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .output();
-            match output {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    app.push_system(&["git not found on PATH.".to_owned()]);
-                }
-                Err(e) => {
-                    app.push_system(&[format!("Cannot run git: {e}")]);
-                }
-                Ok(out) if !out.status.success() => {
-                    app.push_system(&[format!("Not a git repository (cwd {}).", cwd_label())]);
-                }
-                Ok(out) => {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    let stat_lines: Vec<String> = text
-                        .lines()
-                        .filter(|line| !line.trim().is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                    if stat_lines.is_empty() {
-                        app.push_system(&["No unstaged changes.".to_owned()]);
-                    } else {
-                        let mut lines = vec!["Unstaged changes (git diff --stat):".to_owned()];
-                        lines.extend(stat_lines.into_iter().take(20));
-                        app.push_system(&lines);
-                    }
+            let parsed = parse_diff_args(arg);
+            if parsed.mode == DiffMode::Session {
+                app.push_system(&[
+                    "/diff session is not available in this build: no checkpoint baseline is recorded for this session. Nothing was changed."
+                        .to_owned(),
+                ]);
+            } else {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                match diff_lines_at(&cwd, &parsed) {
+                    Ok(lines) => app.push_system(&lines),
+                    Err(e) => app.push_system(&[e]),
                 }
             }
         }
@@ -16077,32 +16851,114 @@ fn handle_tui_command(
             app.push_system(&bundles_lines(&ctx.profile_home));
         }
         "worktree" => {
-            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            // Upstream _handle_worktree_command grammar:
+            // bare/status shows the active tree, list/ls runs
+            // `git worktree list`, new creates `.worktrees/<name>`
+            // on branch `hermes/<name>` and moves this session
+            // into it, prune reclaims clean merged trees only.
+            let mut words = arg.split_whitespace();
+            let verb = words.next().unwrap_or("").to_lowercase();
+            let rest: Vec<&str> = words.collect();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             match verb.as_str() {
-                "" | "status" => {
-                    app.push_system(&["No active worktree in this session.".to_owned()]);
-                }
+                "" | "status" | "show" => match worktree_repo_root(&cwd) {
+                    Ok(root) => {
+                        let in_worktrees = cwd.starts_with(root.join(".worktrees"));
+                        if in_worktrees {
+                            app.push_system(&[
+                                format!("Active worktree: {}", cwd.display()),
+                                format!(
+                                    "Repository root: {} (use /worktree list for all trees)",
+                                    root.display()
+                                ),
+                            ]);
+                        } else {
+                            app.push_system(&[
+                                "No active worktree in this session.".to_owned(),
+                                format!(
+                                    "Repository: {} (try /worktree new [name] or /worktree list)",
+                                    root.display()
+                                ),
+                            ]);
+                        }
+                    }
+                    Err(e) => app.push_system(&[e]),
+                },
                 "list" | "ls" => {
-                    let cwd =
-                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                     app.push_system(&worktree_list_lines(&cwd));
                 }
-                "new" => {
-                    app.push_system(&[
-                        "/worktree new is not available in this build: creating a session worktree is not wired into this terminal UI. Nothing was changed."
-                            .to_owned(),
-                    ]);
+                "new" | "add" | "create" => {
+                    let name = rest.join(" ");
+                    match worktree_repo_root(&cwd).and_then(|root| {
+                        worktree_new_at(&root, &name).map(|created| (root, created))
+                    }) {
+                        Ok((_root, (path, branch))) => {
+                            match std::env::set_current_dir(&path) {
+                                Ok(()) => app.push_system(&[
+                                    format!("Worktree ready: {}", path.display()),
+                                    format!("Branch: {branch}"),
+                                    "This session now runs from the worktree (branched from local HEAD; no remote sync fetch in this build).".to_owned(),
+                                ]),
+                                Err(e) => app.push_system(&[
+                                    format!("Worktree created: {}", path.display()),
+                                    format!("Branch: {branch}"),
+                                    format!(
+                                        "Cannot switch this session into it ({e}); cd there and relaunch to work in the tree."
+                                    ),
+                                ]),
+                            }
+                        }
+                        Err(e) => app.push_system(&[e]),
+                    }
                 }
-                "prune" => {
-                    app.push_system(&[
-                        "/worktree prune is not available in this build: reclaiming stale worktrees is not wired into this terminal UI. Nothing was changed."
-                            .to_owned(),
-                    ]);
+                "prune" | "gc" | "clean" => {
+                    let dry_run = rest.iter().any(|w| {
+                        w.eq_ignore_ascii_case("--dry-run") || w.eq_ignore_ascii_case("-n")
+                    });
+                    match worktree_repo_root(&cwd)
+                        .and_then(|root| worktree_prune_candidates(&root, &cwd))
+                    {
+                        Ok((trunk, candidates)) => {
+                            if candidates.is_empty() {
+                                app.push_system(&[format!(
+                                    "Nothing to prune: no clean worktrees merged into {trunk}."
+                                )]);
+                            } else if dry_run {
+                                let mut lines = vec![format!(
+                                    "Would prune (dry run; branches kept, trunk {trunk}):"
+                                )];
+                                for (path, branch) in &candidates {
+                                    lines.push(format!("  {} (branch {branch})", path.display()));
+                                }
+                                app.push_system(&lines);
+                            } else {
+                                let mut lines: Vec<String> = Vec::new();
+                                for (path, _branch) in &candidates {
+                                    match git_stdout_at(
+                                        &cwd,
+                                        &[
+                                            "worktree".into(),
+                                            "remove".into(),
+                                            path.clone().into_os_string(),
+                                        ],
+                                    ) {
+                                        Ok(_) => lines.push(format!("Pruned {}", path.display())),
+                                        Err(e) => lines
+                                            .push(format!("Cannot prune {}: {e}", path.display())),
+                                    }
+                                }
+                                lines.push(format!(
+                                    "Only clean worktrees merged into {trunk} were pruned; branches are kept."
+                                ));
+                                app.push_system(&lines);
+                            }
+                        }
+                        Err(e) => app.push_system(&[e]),
+                    }
                 }
                 _ => {
                     app.push_system(&[
-                        "Usage: /worktree [list] — worktree creation and pruning are not wired in this build."
-                            .to_owned(),
+                        "Usage: /worktree [new [name]|list|prune [--dry-run]]".to_owned()
                     ]);
                 }
             }
@@ -16117,9 +16973,14 @@ fn handle_tui_command(
             match word.as_str() {
                 "" | "status" => {
                     app.push_system(&[format!(
-                        "Reasoning effort: {} (display {}).",
+                        "Reasoning effort: {} (display {}, recap {}).",
                         current.as_deref().unwrap_or("(unset)"),
-                        if app.verbose { "on" } else { "off" }
+                        if app.verbose { "on" } else { "off" },
+                        if app.reasoning_full {
+                            "full"
+                        } else {
+                            "clamped"
+                        }
                     )]);
                 }
                 "show" | "on" => {
@@ -16131,7 +16992,27 @@ fn handle_tui_command(
                     app.push_system(&["Reasoning display off.".to_owned()]);
                 }
                 "full" | "all" | "clamp" | "collapse" | "short" => {
-                    app.push_system(&["/reasoning full/clamp recap is not wired in this build yet. Nothing was changed.".to_owned()]);
+                    // Upstream reasoning_full toggle: clamped
+                    // live rows show 10 lines; full shows all.
+                    // Always saved (display toggles are global).
+                    let full = matches!(word.as_str(), "full" | "all");
+                    app.reasoning_full = full;
+                    let label = if full {
+                        "full"
+                    } else {
+                        "clamped (first 10 lines)"
+                    };
+                    match write_config_patch(
+                        &ctx.profile_home,
+                        "display",
+                        "reasoning_full",
+                        serde_json::json!(full),
+                    ) {
+                        Ok(()) => app.push_system(&[format!("Reasoning recap {label} (saved).")]),
+                        Err(e) => app.push_system(&[format!(
+                            "Reasoning recap {label}, but the setting was not saved to config: {e}"
+                        )]),
+                    }
                 }
                 "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
                     let value = if word == "none" {
@@ -16257,11 +17138,32 @@ fn handle_tui_command(
                     }
                 }
                 "auto" | "cold" => {
-                    app.push_system(&["/fast auto/cold time windows are not wired in this build yet. Nothing was changed.".to_owned()]);
+                    // Upstream tier words (pass through verbatim
+                    // to the provider request, like /fast fast).
+                    if global {
+                        match write_config_patch(
+                            &ctx.profile_home,
+                            "agent",
+                            "service_tier",
+                            serde_json::json!(word),
+                        ) {
+                            Ok(()) => {
+                                app.service_tier_override = Some(Some(word.clone()));
+                                app.push_system(&[format!("Fast tier set to {word} (saved).")]);
+                            }
+                            Err(e) => app.push_system(&[format!(
+                                "Cannot save fast tier: {e}. Nothing was changed."
+                            )]),
+                        }
+                    } else {
+                        app.service_tier_override = Some(Some(word.clone()));
+                        app.push_system(&[format!("Fast tier set to {word} for this session.")]);
+                    }
                 }
                 _ => {
                     app.push_system(&[
-                        "Usage: /fast [fast|normal|ultrafast] [--global|--session]".to_owned()
+                        "Usage: /fast [fast|normal|auto|cold|ultrafast] [--global|--session]"
+                            .to_owned(),
                     ]);
                 }
             }
@@ -16365,6 +17267,45 @@ fn handle_tui_command(
         }
         "palette" => {
             app.overlay = Some(palette_overlay(arg.trim()));
+        }
+        // ui-tui debug quartet (debug.ts): /mem and /theme-info
+        // read real local state; /heapdump and /widgets-reload
+        // name their missing backing honestly.
+        "mem" => {
+            app.push_system(&process_memory_lines());
+        }
+        "theme-info" => {
+            let env_or = |name: &str| std::env::var(name).unwrap_or_else(|_| "(unset)".to_owned());
+            app.push_system(&[
+                format!("Theme diagnostics (skin {}):", app.skin_name),
+                format!(
+                    "  HERMES_TUI_BACKGROUND: {}",
+                    env_or("HERMES_TUI_BACKGROUND")
+                ),
+                format!("  HERMES_TUI_THEME: {}", env_or("HERMES_TUI_THEME")),
+                format!("  COLORFGBG: {}", env_or("COLORFGBG")),
+                format!("  TERM_PROGRAM: {}", env_or("TERM_PROGRAM")),
+                format!(
+                    "  banner_text: {:?}, selection_bg: {:?}",
+                    app.skin.banner_text, app.skin.selection_bg
+                ),
+                format!(
+                    "  status_bar_bg: {:?}, completion_menu_bg: {:?}",
+                    app.skin.status_bar_bg, app.skin.completion_menu_bg
+                ),
+            ]);
+        }
+        "heapdump" => {
+            app.push_system(&[
+                "/heapdump is not available in this build: heap snapshots are a Node/V8 diagnostic and this terminal UI has no heap snapshotter. Nothing was written."
+                    .to_owned(),
+            ]);
+        }
+        "widgets-reload" => {
+            app.push_system(&[
+                "/widgets-reload is not available in this build: this terminal UI has no widget registry to rescan (no tui-widgets are loaded). Nothing was changed."
+                    .to_owned(),
+            ]);
         }
         "debug" => {
             let word = arg.trim().to_lowercase();
@@ -17891,7 +18832,7 @@ fn parse_compress_args(arg: &str) -> CompressArgs {
         let token = tokens[i];
         let lower = token.to_lowercase();
         match lower.as_str() {
-            "--preview" => parsed.preview = true,
+            "--preview" | "--dry-run" => parsed.preview = true,
             "--aggressive" => parsed.aggressive = true,
             "here" | "up-to-here" => {
                 let next = tokens.get(i + 1).and_then(|w| w.parse::<usize>().ok());
@@ -19902,6 +20843,17 @@ async fn run_loop<W: Write>(
     app.mouse_mode = boot_mouse;
     app.mouse_enabled = boot_mouse != MouseTrackingMode::Off;
     app.runtime_footer_enabled = ctx.runtime_footer_enabled;
+    // Boot reasoning recap: saved `display.reasoning_full`
+    // (upstream default false = clamped to 10 lines).
+    if let Ok(config) = read_profile_config_value(&ctx.profile_home)
+        && config
+            .get("display")
+            .and_then(|display| display.get("reasoning_full"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        app.reasoning_full = true;
+    }
     if let Ok(config) = read_profile_config_value(&ctx.profile_home)
         && let Some(saved) = config_get_str(&config, "display", "tool_progress")
         && let Some(mode) = ToolProgress::parse(&saved)
@@ -20542,6 +21494,9 @@ async fn run_loop<W: Write>(
                 }
             }
             _ = tick_interval.tick() => {
+                // Async wizard listing fill (no-op without an
+                // open wizard or once landed).
+                app.poll_setup_model_listing();
                 if app.is_busy() {
                     app.tick();
                 } else {
@@ -22115,23 +23070,41 @@ mod tests {
         )
         .expect("seed config");
         let ctx = offline_ctx(dir.path(), "anthropic/claude-sonnet-4-6");
-        let wizard = build_setup_wizard(
-            dir.path(),
-            &ctx.secrets,
-            "anthropic/claude-sonnet-4-6",
-            None,
-        )
-        .expect("wizard");
+        let _ = ctx;
+        let mut wizard =
+            build_setup_wizard(dir.path(), "anthropic/claude-sonnet-4-6", None).expect("wizard");
+        // Async fill seam: the worker lands the provider-
+        // prefixed listing on the channel; the tick poll
+        // installs it (the wizard opened before any value).
+        let (tx, rx) = std::sync::mpsc::channel::<SetupModelListing>();
+        tx.send(SetupModelListing {
+            values: vec![
+                "anthropic/claude-sonnet-4-6".to_owned(),
+                "anthropic/claude-opus-4-8".to_owned(),
+                SETUP_MODEL_CUSTOM.to_owned(),
+                SETUP_MODEL_KEEP.to_owned(),
+            ],
+            notice: None,
+        })
+        .expect("send listing");
+        wizard.attach_model_listing(rx);
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        app.poll_setup_model_listing();
         assert!(
-            wizard
+            app.setup
+                .as_ref()
+                .expect("wizard")
                 .model_values
                 .iter()
                 .any(|v| v == "anthropic/claude-opus-4-8"),
             "listing values carry provider: {:?}",
-            wizard.model_values
+            app.setup.as_ref().expect("wizard").model_values
         );
-        let mut app = App::new("default");
-        app.setup = Some(wizard);
+        assert!(
+            !app.setup.as_ref().expect("wizard").model_loading,
+            "fill landed"
+        );
         let index = app
             .setup
             .as_ref()
@@ -22150,6 +23123,116 @@ mod tests {
         assert_eq!(
             config["model"]["default"],
             serde_json::json!("claude-opus-4-8")
+        );
+    }
+
+    #[test]
+    fn wizard_async_listing_fill_timeout_and_disconnect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Channel fill: an untouched picker lands on the
+        // draft's current model row once values arrive.
+        let mut wizard = build_setup_wizard(dir.path(), "gpt-4o", None).expect("wizard");
+        assert!(wizard.model_loading, "opens loading");
+        assert_eq!(
+            wizard.model_values,
+            vec![SETUP_MODEL_CUSTOM.to_owned(), SETUP_MODEL_KEEP.to_owned()],
+            "sentinels available immediately"
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<SetupModelListing>();
+        tx.send(SetupModelListing {
+            values: vec![
+                "gpt-4o".to_owned(),
+                "gpt-4o-mini".to_owned(),
+                SETUP_MODEL_CUSTOM.to_owned(),
+                SETUP_MODEL_KEEP.to_owned(),
+            ],
+            notice: Some("Model list for openai (curated): no key".to_owned()),
+        })
+        .expect("send");
+        wizard.attach_model_listing(rx);
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        app.poll_setup_model_listing();
+        let wizard = app.setup.as_ref().expect("wizard");
+        assert!(!wizard.model_loading, "fill landed");
+        assert_eq!(wizard.model_values[0], "gpt-4o");
+        assert_eq!(
+            wizard.model_values[wizard.model_selected], "gpt-4o",
+            "untouched picker selects the draft model"
+        );
+        assert!(
+            wizard
+                .model_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("curated")),
+            "notice kept: {:?}",
+            wizard.model_notice
+        );
+        // Touched picker: a selection made while loading is
+        // preserved across the fill.
+        let mut wizard = build_setup_wizard(dir.path(), "gpt-4o", None).expect("wizard");
+        let (tx, rx) = std::sync::mpsc::channel::<SetupModelListing>();
+        wizard.attach_model_listing(rx);
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(
+            app.setup.as_ref().expect("wizard").model_touched,
+            "move marks touched"
+        );
+        tx.send(SetupModelListing {
+            values: vec![
+                "gpt-4o".to_owned(),
+                "gpt-4o-mini".to_owned(),
+                SETUP_MODEL_CUSTOM.to_owned(),
+                SETUP_MODEL_KEEP.to_owned(),
+            ],
+            notice: None,
+        })
+        .expect("send");
+        app.poll_setup_model_listing();
+        let wizard = app.setup.as_ref().expect("wizard");
+        assert_eq!(
+            wizard.model_values[wizard.model_selected], SETUP_MODEL_KEEP,
+            "touched selection (Keep) preserved"
+        );
+        // Timeout: deadline in the past with a silent channel
+        // falls back to the sentinels with an honest notice.
+        let mut wizard = build_setup_wizard(dir.path(), "gpt-4o", None).expect("wizard");
+        let (_tx, rx) = std::sync::mpsc::channel::<SetupModelListing>();
+        wizard.attach_model_listing(rx);
+        wizard.model_deadline = Some(Instant::now() - Duration::from_secs(1));
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        app.poll_setup_model_listing();
+        let wizard = app.setup.as_ref().expect("wizard");
+        assert!(!wizard.model_loading, "timeout stops loading");
+        assert_eq!(wizard.model_values.len(), 2, "sentinels only");
+        assert!(
+            wizard
+                .model_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("timed out")),
+            "timeout notice: {:?}",
+            wizard.model_notice
+        );
+        // Disconnect: the worker sender drops without sending.
+        let mut wizard = build_setup_wizard(dir.path(), "gpt-4o", None).expect("wizard");
+        let (tx, rx) = std::sync::mpsc::channel::<SetupModelListing>();
+        wizard.attach_model_listing(rx);
+        drop(tx);
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        app.poll_setup_model_listing();
+        let wizard = app.setup.as_ref().expect("wizard");
+        assert!(!wizard.model_loading, "disconnect stops loading");
+        assert!(
+            wizard
+                .model_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("unavailable")),
+            "disconnect notice: {:?}",
+            wizard.model_notice
         );
     }
 
@@ -22588,8 +23671,7 @@ mod tests {
         std::fs::write(home.join(".env"), "# comment\nFOO=bar\n").expect("seed env");
         let ctx = test_ctx(home);
         let mut app = App::new("default");
-        let mut wizard =
-            build_setup_wizard(home, &ctx.secrets, "gpt-4o-mini", None).expect("wizard");
+        let mut wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("wizard");
         wizard.draft.model = "gpt-4o".to_owned();
         wizard.draft.api_key = Some("sk-test-secret-123".to_owned());
         wizard.draft.terminal = "docker".to_owned();
@@ -22637,12 +23719,7 @@ mod tests {
         std::fs::write(home.join(".env"), "FOO=bar\n").expect("seed env");
         let env_before = std::fs::read(home.join(".env")).expect("read env");
         let mut app = App::new("default");
-        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
-            &str,
-            &str,
-        )>());
-        let secrets = hermes_agent::turn_factory::ProfileSecrets::load(&env, home, None);
-        let mut wizard = build_setup_wizard(home, &secrets, "gpt-4o-mini", None).expect("wizard");
+        let mut wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("wizard");
         wizard.draft.api_key = Some("sk-should-not-land".to_owned());
         app.setup = Some(wizard);
         // Corrupt the config after the wizard opened: the confirm
@@ -22679,6 +23756,11 @@ mod tests {
             text: "sk-secret999".to_owned(),
             model_values: vec!["gpt-4o".to_owned()],
             model_selected: 0,
+            model_touched: false,
+            model_rx: None,
+            model_loading: false,
+            model_notice: None,
+            model_deadline: None,
             terminal_selected: 0,
             error: None,
         });
@@ -22868,6 +23950,78 @@ mod tests {
                 .all(|id| matches!(id, DetailRowId::Stored(_))),
             "live overrides cleared: {:?}",
             app.detail_overrides
+        );
+    }
+
+    #[test]
+    fn detail_keyboard_focus_toggles_like_mouse_click() {
+        // Keyboard parity for the mouse-click detail toggle:
+        // Alt+Down/Alt+Up focus a visible detail row,
+        // Alt+Enter toggles only that row, Esc clears focus
+        // (idle), typing clears focus, busy Esc still interrupts.
+        let alt = KeyModifiers::ALT;
+        let mut app = App::new("default");
+        app.transcript.push("You: hi".to_owned());
+        app.transcript
+            .push("Tool: ✓ read_file — first preview".to_owned());
+        app.transcript
+            .push("Tool: ✓ write_file — second preview".to_owned());
+        app.transcript.push("Assistant: done".to_owned());
+        let _ = render_terminal(&app, 80, 24);
+        assert_eq!(app.detail_hits.borrow().len(), 2, "two detail rows drawn");
+        // No focus yet: Alt+Down lands on the first row.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Down, alt)),
+            Action::None
+        );
+        assert_eq!(app.detail_focus, Some(DetailRowId::Stored(1)));
+        // Alt+Enter collapses only row 1 (global mode untouched).
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, alt)),
+            Action::None
+        );
+        assert_eq!(
+            app.detail_overrides.get(&DetailRowId::Stored(1)),
+            Some(&false)
+        );
+        assert!(!app.detail_overrides.contains_key(&DetailRowId::Stored(2)));
+        assert_eq!(app.details_mode, DetailsMode::Expanded);
+        let text = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(!text.contains("first preview"), "{text}");
+        assert!(text.contains("second preview"), "{text}");
+        // Alt+Down moves to row 2; Alt+Up wraps/moves back at ends.
+        app.handle_key(KeyEvent::new(KeyCode::Down, alt));
+        assert_eq!(app.detail_focus, Some(DetailRowId::Stored(2)));
+        app.handle_key(KeyEvent::new(KeyCode::Down, alt));
+        assert_eq!(
+            app.detail_focus,
+            Some(DetailRowId::Stored(1)),
+            "focus wraps past the last row"
+        );
+        // Toggle row 1 back open via keyboard.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, alt));
+        assert_eq!(
+            app.detail_overrides.get(&DetailRowId::Stored(1)),
+            Some(&true)
+        );
+        // Esc while idle clears focus instead of quitting.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Action::None
+        );
+        assert_eq!(app.detail_focus, None);
+        // Typing clears focus and inserts normally.
+        app.handle_key(KeyEvent::new(KeyCode::Down, alt));
+        assert!(app.detail_focus.is_some());
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.detail_focus, None, "typing drops focus");
+        assert_eq!(app.input, "x");
+        // Busy Esc still interrupts even with a focus set.
+        app.begin_turn("busy now");
+        app.detail_focus = Some(DetailRowId::Stored(1));
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Action::Interrupt
         );
     }
 
@@ -23353,6 +24507,11 @@ mod tests {
             text: String::new(),
             model_values: vec!["gpt-4o".to_owned()],
             model_selected: 0,
+            model_touched: false,
+            model_rx: None,
+            model_loading: false,
+            model_notice: None,
+            model_deadline: None,
             terminal_selected: 0,
             error: None,
         });
@@ -24732,9 +25891,12 @@ mod tests {
             "{}",
             joined(&app)
         );
-        run_cmd(&mut app, &ctx, "/worktree new");
+        // Unknown verbs print usage (real new/prune are covered
+        // against a temp repo below; invoking them here would
+        // mutate this process's cwd inside the workspace repo).
+        run_cmd(&mut app, &ctx, "/worktree bogus");
         assert!(
-            joined(&app).contains("/worktree new is not available in this build"),
+            joined(&app).contains("Usage: /worktree [new [name]|list|prune [--dry-run]]"),
             "{}",
             joined(&app)
         );
@@ -24843,16 +26005,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx(dir.path());
         let mut app = App::new("default");
-        for command in [
-            "/mem",
-            "/heapdump",
-            "/theme-info",
-            "/widgets-reload",
-            "/grid-test",
-            "/dialog-test",
-            "/ticker",
-            "/weather",
-        ] {
+        // The ui-tui debug quartet is handled now (/mem and
+        // /theme-info read local state; /heapdump and
+        // /widgets-reload refuse by name) — covered in
+        // slash_depth_verbose_details_reasoning_fast_usage_context.
+        // Widget-app test surfaces stay unknown.
+        for command in ["/grid-test", "/dialog-test", "/ticker", "/weather"] {
             run_cmd(&mut app, &ctx, command);
             assert!(
                 joined(&app).contains(&format!("Unknown command: {command}")),
@@ -24887,13 +26045,8 @@ mod tests {
     #[test]
     fn setup_review_labels_unwired_values_honestly() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
-            &str,
-            &str,
-        )>());
-        let secrets = hermes_agent::turn_factory::ProfileSecrets::load(&env, dir.path(), None);
-        let wizard = build_setup_wizard(dir.path(), &secrets, "gpt-4o-mini", None)
-            .expect("wizard from empty home");
+        let wizard =
+            build_setup_wizard(dir.path(), "gpt-4o-mini", None).expect("wizard from empty home");
         let lines = setup_review_lines(&wizard).join("\n");
         assert!(
             lines.contains(
@@ -24908,6 +26061,228 @@ mod tests {
         assert!(
             lines.contains("tool-progress display preferences are not wired in this build"),
             "{lines}"
+        );
+    }
+
+    #[test]
+    fn slash_depth_verbose_details_reasoning_fast_usage_context() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        seed_exchanges(&ctx, "test-session", &[("hello there", "hi")]);
+        let mut app = App::new("default");
+        // /verbose details forwards to the /details grammar.
+        run_cmd(&mut app, &ctx, "/verbose details tools hidden");
+        assert_eq!(app.details_tools, Some(DetailsMode::Hidden));
+        assert!(!app.show_tool_args);
+        run_cmd(&mut app, &ctx, "/verbose details expanded");
+        assert_eq!(app.details_mode, DetailsMode::Expanded);
+        // /reasoning full/clamp toggles + persists recap state.
+        run_cmd(&mut app, &ctx, "/reasoning full");
+        assert!(app.reasoning_full);
+        assert!(
+            joined(&app).contains("Reasoning recap full (saved)."),
+            "{}",
+            joined(&app)
+        );
+        let config = read_profile_config_value(dir.path()).expect("config parses");
+        assert_eq!(config["display"]["reasoning_full"], serde_json::json!(true));
+        run_cmd(&mut app, &ctx, "/reasoning clamp");
+        assert!(!app.reasoning_full);
+        run_cmd(&mut app, &ctx, "/reasoning");
+        assert!(joined(&app).contains("recap clamped"), "{}", joined(&app));
+        // Clamped recap: >10 live reasoning lines show 10 + pointer.
+        let mut live = App::new("default");
+        live.verbose = true;
+        live.begin_turn("hi");
+        let body: Vec<String> = (0..15).map(|i| format!("reason line {i}")).collect();
+        live.on_live(LiveEvent::Reasoning(body.join("\n")));
+        let text = buffer_text(&render_terminal(&live, 80, 24));
+        assert!(text.contains("reason line 9"), "{text}");
+        assert!(
+            !text.contains("reason line 14"),
+            "clamped hides tail: {text}"
+        );
+        assert!(text.contains("more lines"), "{text}");
+        live.reasoning_full = true;
+        let text = buffer_text(&render_terminal(&live, 80, 24));
+        assert!(text.contains("reason line 14"), "full shows all: {text}");
+        // /fast auto/cold are real tier words (session + saved).
+        run_cmd(&mut app, &ctx, "/fast auto");
+        assert_eq!(app.service_tier_override, Some(Some("auto".to_owned())));
+        assert!(
+            joined(&app).contains("Fast tier set to auto for this session."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/fast cold --global");
+        assert_eq!(app.service_tier_override, Some(Some("cold".to_owned())));
+        let config = read_profile_config_value(dir.path()).expect("config parses");
+        assert_eq!(config["agent"]["service_tier"], serde_json::json!("cold"));
+        // /usage reset refuses by name; unknown args print usage.
+        run_cmd(&mut app, &ctx, "/usage reset");
+        assert!(
+            joined(&app).contains("Nothing was redeemed."),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/usage bogus");
+        assert!(
+            joined(&app).contains("Usage: /usage [reset [--force]]"),
+            "{}",
+            joined(&app)
+        );
+        // /context all breaks down stored roles; bogus prints usage.
+        run_cmd(&mut app, &ctx, "/context bogus");
+        assert!(
+            joined(&app).contains("Usage: /context [all]"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/context all");
+        let text = joined(&app);
+        assert!(text.contains("Breakdown (stored messages"), "{text}");
+        assert!(text.contains("user: 1 msgs"), "{text}");
+        assert!(text.contains("assistant: 1 msgs"), "{text}");
+        assert!(text.contains("Tools:"), "{text}");
+        // ui-tui debug quartet: real local reads + named refusals.
+        run_cmd(&mut app, &ctx, "/mem");
+        assert!(joined(&app).contains("Process memory"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/theme-info");
+        assert!(
+            joined(&app).contains("Theme diagnostics"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/heapdump");
+        assert!(
+            joined(&app).contains("/heapdump is not available in this build"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/widgets-reload");
+        assert!(
+            joined(&app).contains("/widgets-reload is not available in this build"),
+            "{}",
+            joined(&app)
+        );
+    }
+
+    #[test]
+    fn slash_depth_branch_here_and_compress_dry_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        seed_exchanges(&ctx, "test-session", &[("first prompt", "first reply")]);
+        // Leading --here is a flag, never the title (upstream
+        // parse_branch_args; CLI still switches in place).
+        let mut app = App::new("default");
+        let mut session_override: Option<String> = None;
+        run_cmd_with_override(
+            &mut app,
+            &ctx,
+            "/branch --here my branch",
+            &mut session_override,
+        );
+        let child = session_override.expect("branch overrides session");
+        let store =
+            hermes_store::ReadOnlyStore::open_read_only(&dir.path().join("state.db")).expect("ro");
+        assert_eq!(
+            store.session_title(&child).expect("title lookup"),
+            Some("my branch".to_owned()),
+            "--here stripped from the title"
+        );
+        // --dry-run is the preview alias, never a focus topic.
+        let parsed = parse_compress_args("--dry-run");
+        assert!(parsed.preview);
+        assert_eq!(parsed.focus, None);
+        let mut app2 = App::new("default");
+        run_cmd(&mut app2, &ctx, "/compress --dry-run");
+        assert!(
+            joined(&app2).contains("Preview — no changes made."),
+            "{}",
+            joined(&app2)
+        );
+    }
+
+    #[test]
+    fn diff_and_worktree_run_against_temp_repo() {
+        // Arg grammar (shlex-split paths survive).
+        let parsed = parse_diff_args("staged --stat \"src/my file.rs\"");
+        assert_eq!(parsed.mode, DiffMode::Staged);
+        assert!(parsed.stat_only);
+        assert_eq!(parsed.paths, vec!["src/my file.rs".to_owned()]);
+        assert_eq!(parse_diff_args("session").mode, DiffMode::Session);
+        assert_eq!(parse_diff_args("").mode, DiffMode::Working);
+        // Temp repo: commit, modify, add untracked.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "Tester"]);
+        std::fs::write(root.join("a.txt"), "one\n").expect("seed a");
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").expect("modify a");
+        std::fs::write(root.join("b.txt"), "new\n").expect("untracked b");
+        let working = diff_lines_at(root, &parse_diff_args("")).expect("working diff");
+        let working_text = working.join("\n");
+        assert!(working_text.contains("Working changes:"), "{working_text}");
+        assert!(working_text.contains("+two"), "{working_text}");
+        assert!(
+            working_text.contains("b.txt"),
+            "untracked listed: {working_text}"
+        );
+        let staged = diff_lines_at(root, &parse_diff_args("staged")).expect("staged diff");
+        assert_eq!(staged, vec!["No staged changes.".to_owned()]);
+        let all = diff_lines_at(root, &parse_diff_args("all --stat")).expect("all diff");
+        let all_text = all.join("\n");
+        assert!(all_text.contains("All changes (vs HEAD):"), "{all_text}");
+        assert!(all_text.contains("a.txt"), "{all_text}");
+        assert!(
+            !all_text.contains("+two"),
+            "stat-only has no body: {all_text}"
+        );
+        // Worktree create + prune candidates on the same repo.
+        let (wt_path, branch) = worktree_new_at(root, "feat one").expect("worktree created");
+        assert_eq!(branch, "hermes/feat-one");
+        assert!(wt_path.exists(), "tree on disk");
+        assert_eq!(wt_path, root.join(".worktrees").join("feat-one"));
+        let gitignore =
+            std::fs::read_to_string(root.join(".gitignore")).expect("gitignore written");
+        assert!(gitignore.contains(".worktrees/"), "{gitignore}");
+        let dup = worktree_new_at(root, "feat one");
+        assert!(
+            dup.unwrap_err().contains("already exists"),
+            "duplicate name refused by name"
+        );
+        let (trunk, candidates) = worktree_prune_candidates(root, root).expect("candidates");
+        assert!(!trunk.is_empty(), "trunk resolved: {trunk}");
+        assert_eq!(
+            candidates.len(),
+            1,
+            "clean merged tree is a candidate: {candidates:?}"
+        );
+        assert_eq!(candidates[0].0, wt_path);
+        // A dirty tree is preserved (never a candidate).
+        std::fs::write(wt_path.join("dirty.txt"), "x\n").expect("dirty the tree");
+        let (_trunk, candidates) = worktree_prune_candidates(root, root).expect("candidates");
+        assert!(
+            candidates.is_empty(),
+            "dirty tree preserved: {candidates:?}"
         );
     }
 
@@ -24930,14 +26305,14 @@ mod tests {
             "/prompt [text] — compose a prompt in $EDITOR (alias /compose); /system — show the stored system prompt",
             "/insights [days]",
             "/bundles",
-            "/worktree [list]",
+            "/worktree [new [name]|list|prune [--dry-run]]",
             "/btw <question> — side question from a conversation snapshot",
             "/image <path> — attach an image for the next turn; /paste — attach a clipboard image",
-            "/reasoning [level|show|hide] [--global] — reasoning effort; /fast [fast|normal|ultrafast] [--global] — service tier",
+            "/reasoning [level|show|hide|full|clamp] [--global] — reasoning effort and recap; /fast [fast|normal|auto|cold|ultrafast] [--global] — service tier",
             "/footer [on|off|status] — runtime metadata footer on replies",
             "/pause [reason] — emergency stop; /pause off resumes",
             "/palette — fuzzy command palette (also Ctrl+P)",
-            "/debug [local] — local diagnostics report (nothing uploaded)",
+            "/debug [local] — local diagnostics report (nothing uploaded); /mem, /theme-info — local process/theme diagnostics; /heapdump, /widgets-reload — not available in this build (notice only)",
             "/wake [on|off|status] — Hey Hermes wake-word listener (needs the `wake` build feature plus sherpa/whisper models under the profile; honest notice otherwise)",
             "/suggestions [accept|dismiss <n>|catalog|clear]",
             "/blueprint [name [slot=value …]]",
@@ -25852,10 +27227,8 @@ mod tests {
     #[test]
     fn wizard_picker_rows_accept_mouse_clicks() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ctx = test_ctx(dir.path());
         let mut app = App::new("default");
-        let wizard =
-            build_setup_wizard(dir.path(), &ctx.secrets, "gpt-4o-mini", None).expect("wizard");
+        let wizard = build_setup_wizard(dir.path(), "gpt-4o-mini", None).expect("wizard");
         app.setup = Some(wizard);
         let _ = render_terminal(&app, 80, 24);
         let hits = app.setup_hits.borrow().clone();

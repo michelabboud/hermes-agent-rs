@@ -19,6 +19,7 @@ hermes-providers = { path = "../hermes-providers" }
 # hermes-daemon -> hermes-agent -> these is the production direction).
 hermes-config = { path = "../hermes-config" }
 hermes-context = { path = "../hermes-context" }
+hermes-kanban = { path = "../hermes-kanban" }
 hermes-cron = { path = "../hermes-cron" }
 hermes-security = { path = "../hermes-security" }
 hermes-skills = { path = "../hermes-skills" }

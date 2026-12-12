@@ -49,17 +49,78 @@ impl RpcError {
 pub type RpcResult<T> = Result<T, RpcError>;
 
 /// Injected prompt responder so tests need no LLM. Implementations must
-/// not panic on any prompt text.
+/// not panic on any prompt text. `Err` refuses the turn honestly: the
+/// caller stamps an error completion and answers the submit with an
+/// error — no assistant text is ever fabricated.
 pub trait Responder: Send + Sync {
-    fn respond(&self, session_id: &str, prompt: &str) -> String;
+    fn respond(&self, session_id: &str, prompt: &str) -> Result<String, String>;
+    /// Cancel the in-flight turn for `session_id`, if any. Default:
+    /// nothing in flight to cancel (synchronous test responders).
+    fn cancel(&self, _session_id: &str) {}
+    /// Durable transcript for a session this process did not create
+    /// (the own-profile store), used by `session.resume` across
+    /// restarts. `None` means the session is unknown to the store.
+    fn load_history(&self, _session_id: &str) -> Option<Vec<Value>> {
+        None
+    }
 }
 
-/// Test/default responder: echoes the prompt back.
+/// Test-only responder: echoes the prompt back. Production binaries
+/// inject a real agent responder ([`ClosureResponder`] over the real
+/// turn runner); this type exists so protocol tests need no model.
 pub struct EchoResponder;
 
 impl Responder for EchoResponder {
-    fn respond(&self, _session_id: &str, prompt: &str) -> String {
-        format!("echo: {prompt}")
+    fn respond(&self, _session_id: &str, prompt: &str) -> Result<String, String> {
+        Ok(format!("echo: {prompt}"))
+    }
+}
+
+/// Responder assembled from closures, so a binary can wire the real
+/// agent turn runner (and its cancel/history doors) without this
+/// crate depending on the agent engine.
+type RunHook = dyn Fn(&str, &str) -> Result<String, String> + Send + Sync;
+type CancelHook = dyn Fn(&str) + Send + Sync;
+type HistoryHook = dyn Fn(&str) -> Option<Vec<Value>> + Send + Sync;
+
+pub struct ClosureResponder {
+    run: Arc<RunHook>,
+    cancel: Arc<CancelHook>,
+    history: Arc<HistoryHook>,
+}
+
+impl ClosureResponder {
+    pub fn new(run: impl Fn(&str, &str) -> Result<String, String> + Send + Sync + 'static) -> Self {
+        Self {
+            run: Arc::new(run),
+            cancel: Arc::new(|_| {}),
+            history: Arc::new(|_| None),
+        }
+    }
+
+    pub fn with_cancel(mut self, cancel: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.cancel = Arc::new(cancel);
+        self
+    }
+
+    pub fn with_history(
+        mut self,
+        history: impl Fn(&str) -> Option<Vec<Value>> + Send + Sync + 'static,
+    ) -> Self {
+        self.history = Arc::new(history);
+        self
+    }
+}
+
+impl Responder for ClosureResponder {
+    fn respond(&self, session_id: &str, prompt: &str) -> Result<String, String> {
+        (self.run)(session_id, prompt)
+    }
+    fn cancel(&self, session_id: &str) {
+        (self.cancel)(session_id);
+    }
+    fn load_history(&self, session_id: &str) -> Option<Vec<Value>> {
+        (self.history)(session_id)
     }
 }
 
@@ -366,13 +427,57 @@ impl AppState {
             .ok_or_else(RpcError::session_not_found)
     }
 
-    /// Run one prompt turn through the injected responder: appends the
-    /// user and assistant rows and stamps start/delta/complete events.
-    pub fn submit_prompt(&self, session_id: &str, text: &str) -> RpcResult<SubmitOutcome> {
-        let assistant_text = self.responder.respond(session_id, text);
-        let admission_id = format!("adm-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    /// In-memory session, or one materialized from the responder's
+    /// durable history (`load_history`) when this process never
+    /// created it — the cross-restart `session.resume` path.
+    pub fn get_or_resume_session(&self, session_id: &str) -> Option<SessionState> {
+        if let Some(session) = self.get_session(session_id) {
+            return Some(session);
+        }
+        let messages = self.responder.load_history(session_id)?;
         let mut inner = self.lock();
+        if let Some(existing) = inner.sessions.get(session_id) {
+            return Some(existing.clone());
+        }
+        let now = now_epoch_seconds();
+        let session = SessionState {
+            stored_session_id: session_id.to_owned(),
+            session_id: session_id.to_owned(),
+            title: None,
+            cwd: None,
+            model: None,
+            source: None,
+            messages,
+            running: false,
+            turn_count: 0,
+            cancelled_turns: 0,
+            last_admission_id: None,
+            started_at: now,
+            last_active_at: now,
+        };
+        inner
+            .sessions
+            .insert(session_id.to_owned(), session.clone());
+        inner.order.push(session_id.to_owned());
+        Some(session)
+    }
+
+    /// Run one prompt turn through the injected responder: appends the
+    /// user row, stamps `message.start`, runs the responder, then
+    /// stamps one whole-text `message.delta` carrying the final text
+    /// followed by the terminal `message.complete`. The responder
+    /// seam delivers final text only (no token callbacks), so the
+    /// delta is a single whole-text event — protocol consumers
+    /// (dashboard chat, Ink TUI) render deltas incrementally and
+    /// must see the text there; token-level streaming is not
+    /// claimed. A responder error stamps an error completion
+    /// (upstream `status: "error"` shape) and propagates as the
+    /// submit's RPC error; the user row stays, no assistant row is
+    /// written.
+    pub fn submit_prompt(&self, session_id: &str, text: &str) -> RpcResult<SubmitOutcome> {
+        let admission_id = format!("adm-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         {
+            let mut inner = self.lock();
             let session = Self::session_mut(&mut inner, session_id)?;
             session.running = true;
             session.turn_count += 1;
@@ -381,14 +486,34 @@ impl AppState {
             session
                 .messages
                 .push(json!({"role": "user", "content": text}));
+            Self::stamp_event(
+                &mut inner,
+                &self.config,
+                session_id,
+                json!({"type": "message.start", "session_id": session_id,
+                       "payload": {"admission_id": admission_id}}),
+            );
         }
-        Self::stamp_event(
-            &mut inner,
-            &self.config,
-            session_id,
-            json!({"type": "message.start", "session_id": session_id,
-                   "payload": {"admission_id": admission_id}}),
-        );
+        let assistant_text = match self.responder.respond(session_id, text) {
+            Ok(text) => text,
+            Err(error) => {
+                let mut inner = self.lock();
+                if let Ok(session) = Self::session_mut(&mut inner, session_id) {
+                    session.running = false;
+                }
+                Self::stamp_event(
+                    &mut inner,
+                    &self.config,
+                    session_id,
+                    json!({"type": "message.complete", "session_id": session_id,
+                           "payload": {"admission_id": admission_id,
+                                       "text": format!("Error: {error}"),
+                                       "status": "error"}}),
+                );
+                return Err(RpcError::new(-32603, error));
+            }
+        };
+        let mut inner = self.lock();
         Self::stamp_event(
             &mut inner,
             &self.config,
@@ -401,7 +526,8 @@ impl AppState {
             &self.config,
             session_id,
             json!({"type": "message.complete", "session_id": session_id,
-                   "payload": {"admission_id": admission_id, "text": assistant_text}}),
+                   "payload": {"admission_id": admission_id, "text": assistant_text,
+                               "status": "ok"}}),
         );
         let session = Self::session_mut(&mut inner, session_id)?;
         session
@@ -414,10 +540,12 @@ impl AppState {
         })
     }
 
-    /// Cancel/interrupt the session's current (or last) turn.
+    /// Cancel/interrupt the session's current (or last) turn. The
+    /// cancellation also reaches the responder (its in-flight turn
+    /// token), not just this process's bookkeeping.
     pub fn cancel_prompt(&self, session_id: &str, admission_id: Option<&str>) -> RpcResult<String> {
-        let mut inner = self.lock();
         let resolved = {
+            let mut inner = self.lock();
             let session = Self::session_mut(&mut inner, session_id)?;
             session.running = false;
             session.cancelled_turns += 1;
@@ -426,6 +554,8 @@ impl AppState {
                 .or_else(|| session.last_admission_id.clone())
                 .unwrap_or_default()
         };
+        self.responder.cancel(session_id);
+        let mut inner = self.lock();
         Self::stamp_event(
             &mut inner,
             &self.config,

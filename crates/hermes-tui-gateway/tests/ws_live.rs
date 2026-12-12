@@ -92,8 +92,10 @@ async fn live_initialize_session_prompt_replay() {
     assert_eq!(events.len(), 3);
     assert_eq!(events[0]["type"], "message.start");
     assert_eq!(events[1]["type"], "message.delta");
+    assert_eq!(events[1]["payload"]["text"], "echo: ping over ws");
     assert_eq!(events[2]["type"], "message.complete");
     assert_eq!(events[2]["payload"]["text"], "echo: ping over ws");
+    assert_eq!(events[2]["payload"]["status"], "ok");
     assert_eq!(replay["result"]["epoch"].as_str().unwrap(), epoch);
 
     // Malformed text answers a parse error instead of dropping the socket.

@@ -28,16 +28,25 @@
 //! ticks with a per-board lock whose loser reports `skipped_locked`;
 //! here the CAS makes concurrent ticks safe without it.)
 //!
-//! Honest limits vs Python `dispatch_once` (flagged, not silent):
-//! - Caps are NOT enforced: Python's `max_spawn` / host
-//!   `max_in_progress` / `max_in_progress_per_profile` caps and the
-//!   memory-derived default cap have no counterpart here. The only
-//!   bound is [`Dispatcher::max_concurrency`] (`running` + this
-//!   tick's claims); callers needing a cap must bound
-//!   `max_concurrency` themselves (the TUI caller uses 1).
-//! - `dry_run` is NOT supported: there is no dry-run parameter and
-//!   a tick always claims and books for real. Callers must not
-//!   offer a dry-run flag they cannot honor.
+//! Caps and dry-run (Python `dispatch_once` parity):
+//! - `kanban.max_spawn` maps onto [`Dispatcher::max_concurrency`]
+//!   (a live per-board bound: already-`running` tasks count, it is
+//!   not a per-tick spawn budget — upstream `_tick_spawn_budget`).
+//! - `kanban.max_in_progress` (host-wide) and
+//!   `kanban.max_in_progress_per_profile` (per-assignee) are
+//!   [`TickCaps`] inputs the caller resolves from config — the
+//!   kernel never reads config. The host cap needs the running
+//!   count from OTHER boards, supplied as
+//!   [`TickCaps::host_running_other_boards`]; per-profile overflow
+//!   is reported in `skipped_per_profile_capped` (upstream name),
+//!   never claimed. The memory-derived default cap and memory-
+//!   pressure guard have no counterpart here (no host sampling in
+//!   this crate; callers needing them pass tighter caps).
+//! - `dry_run` ticks ([`Dispatcher::tick_with_caps`] with
+//!   `dry_run = true`) preview would-promote / would-reclaim /
+//!   would-spawn with no writes at all and never invoke the
+//!   worker. Stricter than upstream, whose dry dispatch still
+//!   reclaims and promotes for real.
 
 use crate::db::KanbanDb;
 use crate::error::KanbanResult;
@@ -229,17 +238,28 @@ pub fn booked_exit_for_raw(raw: RawExit) -> ExitClassification {
     }
 }
 
+/// Host/per-profile caps for one tick (upstream
+/// `kanban.max_in_progress` / `kanban.max_in_progress_per_profile`).
+/// The caller resolves these from config; the kernel never reads
+/// config itself. `kanban.max_spawn` is [`Dispatcher::max_concurrency`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickCaps {
+    /// Host-wide running bound across ALL boards (this board's
+    /// running rows plus `host_running_other_boards`).
+    pub max_in_progress: Option<usize>,
+    /// Running rows on other boards, counted by the caller (the
+    /// kernel owns one board database only).
+    pub host_running_other_boards: i64,
+    /// Per-assignee running bound on this board.
+    pub max_in_progress_per_profile: Option<usize>,
+}
+
 /// Dispatcher configuration for one board database.
-///
-/// Caps/dry-run honesty (see module docs): Python's spawn/host/
-/// per-profile caps are not enforced — `max_concurrency` is the
-/// only bound — and there is no `dry_run`; [`Dispatcher::tick`]
-/// always books real claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dispatcher {
-    /// Max simultaneously `running` tasks this tick may spawn toward.
-    /// This is the ONLY concurrency bound: per-profile/host caps
-    /// from Python are not enforced.
+    /// Max simultaneously `running` tasks this tick may spawn toward
+    /// (upstream `kanban.max_spawn`: a live per-board bound —
+    /// already-running tasks count against it).
     pub max_concurrency: usize,
     /// Consecutive-failure breaker limit (per-task `max_retries` wins).
     pub failure_limit: i64,
@@ -263,6 +283,25 @@ impl Dispatcher {
     /// data (outcomes), never panics; a booking failure (e.g. a
     /// racing reclaim) leaves the task to a later tick.
     pub fn tick(&self, db: &KanbanDb, worker: &dyn WorkerFn, now: i64) -> KanbanResult<TickResult> {
+        self.tick_with_caps(db, worker, now, &TickCaps::default(), false)
+    }
+
+    /// One tick with host/per-profile caps and optional dry-run.
+    /// With `dry_run = true` nothing is written and `worker` is
+    /// never invoked: the result previews would-promote,
+    /// would-reclaim, and would-spawn under the same budgets
+    /// (see module docs for the preview semantics).
+    pub fn tick_with_caps(
+        &self,
+        db: &KanbanDb,
+        worker: &dyn WorkerFn,
+        now: i64,
+        caps: &TickCaps,
+        dry_run: bool,
+    ) -> KanbanResult<TickResult> {
+        if dry_run {
+            return self.dry_tick(db, now, caps);
+        }
         let mut result = TickResult::default();
         result.promoted += db.recompute_ready(self.failure_limit, now)?;
         let reclaimed = db.release_expired_leases(self.failure_limit, now)?;
@@ -270,16 +309,35 @@ impl Dispatcher {
         result.promoted += db.recompute_ready(self.failure_limit, now)?;
 
         let running = db.count_status(TaskStatus::Running)?;
-        let budget = (self.max_concurrency as i64).saturating_sub(running);
+        let mut budget = (self.max_concurrency as i64).saturating_sub(running);
+        if let Some(host_cap) = caps.max_in_progress {
+            let accounted = running + caps.host_running_other_boards.max(0);
+            let remaining = (host_cap as i64).saturating_sub(accounted);
+            budget = budget.min(remaining);
+        }
         if budget <= 0 {
             result.running_after = running;
             return Ok(result);
         }
+        let mut per_profile_running = running_by_assignee(db)?;
         let ready = db.list_tasks(Some(TaskStatus::Ready), None)?;
         let mut spawned: i64 = 0;
         for task in ready {
             if spawned >= budget {
                 break;
+            }
+            if let Some(cap) = caps.max_in_progress_per_profile
+                && let Some(assignee) = task.assignee.as_deref()
+            {
+                let current = per_profile_running.get(assignee).copied().unwrap_or(0);
+                if current >= cap as i64 {
+                    result.skipped_per_profile_capped.push((
+                        task.id.clone(),
+                        assignee.to_string(),
+                        current,
+                    ));
+                    continue;
+                }
             }
             let claimer = format!("dispatch:{}:{}", std::process::id(), task.id);
             let Some(claim) = db.claim_task(
@@ -295,6 +353,9 @@ impl Dispatcher {
             spawned += 1;
             result.claimed += 1;
             result.spawned += 1;
+            if let Some(assignee) = task.assignee.as_deref() {
+                *per_profile_running.entry(assignee.to_string()).or_insert(0) += 1;
+            }
             let ctx = WorkerContext {
                 task_id: task.id.clone(),
                 run_id: claim.run_id,
@@ -443,6 +504,128 @@ impl Dispatcher {
     }
 }
 
+/// Running counts per assignee on this board (upstream
+/// per-profile cap bookkeeping query).
+fn running_by_assignee(db: &KanbanDb) -> KanbanResult<std::collections::HashMap<String, i64>> {
+    db.with_connection(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT assignee, COUNT(*) FROM tasks \
+             WHERE status = 'running' AND assignee IS NOT NULL GROUP BY assignee",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let assignee: String = row.get(0)?;
+            let n: i64 = row.get(1)?;
+            out.insert(assignee, n);
+        }
+        Ok(out)
+    })
+}
+
+impl Dispatcher {
+    /// Read-only dry-run preview: would-promote counts
+    /// `todo`/`blocked` rows whose parents are all satisfied
+    /// (sticky blocks and breaker-held rows excluded, mirroring
+    /// `recompute_ready` gates); would-reclaim counts `running`
+    /// rows with an expired lease; would-spawn lists the
+    /// currently-`ready` rows the budgets and caps above would
+    /// claim, in dispatch order. Tasks a real tick would first
+    /// promote are not previewed as spawns — the preview is a
+    /// snapshot of the board as read, with zero writes.
+    fn dry_tick(&self, db: &KanbanDb, now: i64, caps: &TickCaps) -> KanbanResult<TickResult> {
+        let mut result = TickResult {
+            dry_run: true,
+            ..TickResult::default()
+        };
+        let running = db.count_status(TaskStatus::Running)?;
+        result.running_after = running;
+        // Would-reclaim preview (expired leases only; the real
+        // pass may extend a live-heartbeat lease instead).
+        result.lease_expired = db.with_connection(|conn| {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'running' \
+                 AND claim_expires IS NOT NULL AND claim_expires <= ?1",
+                [now],
+                |row| row.get(0),
+            )?;
+            Ok(n)
+        })?;
+        // Would-promote preview.
+        result.promoted = db.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, status, consecutive_failures, max_retries FROM tasks \
+                 WHERE status IN ('todo', 'blocked') ORDER BY id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut candidates: Vec<(String, TaskStatus, i64, Option<i64>)> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let status_raw: String = row.get(1)?;
+                let status = TaskStatus::from_db_str(&status_raw)
+                    .ok_or_else(|| crate::error::KanbanError::InvalidStatus(status_raw.clone()))?;
+                candidates.push((id, status, row.get(2)?, row.get(3)?));
+            }
+            drop(rows);
+            drop(stmt);
+            let mut promoted: i64 = 0;
+            for (task_id, cur_status, failures, max_retries) in &candidates {
+                if *cur_status == TaskStatus::Blocked && crate::db::has_sticky_block(conn, task_id)?
+                {
+                    continue;
+                }
+                if !crate::db::parents_satisfied(conn, task_id)? {
+                    continue;
+                }
+                if *cur_status == TaskStatus::Blocked {
+                    let effective = max_retries.unwrap_or(self.failure_limit);
+                    if *failures >= effective {
+                        continue;
+                    }
+                }
+                promoted += 1;
+            }
+            Ok(promoted)
+        })?;
+        // Would-spawn preview under the same budgets/caps.
+        let mut budget = (self.max_concurrency as i64).saturating_sub(running);
+        if let Some(host_cap) = caps.max_in_progress {
+            let accounted = running + caps.host_running_other_boards.max(0);
+            budget = budget.min((host_cap as i64).saturating_sub(accounted));
+        }
+        if budget > 0 {
+            let mut per_profile_running = running_by_assignee(db)?;
+            let ready = db.list_tasks(Some(TaskStatus::Ready), None)?;
+            for task in &ready {
+                if budget <= 0 {
+                    break;
+                }
+                if let Some(cap) = caps.max_in_progress_per_profile
+                    && let Some(assignee) = task.assignee.as_deref()
+                {
+                    let current = per_profile_running.get(assignee).copied().unwrap_or(0);
+                    if current >= cap as i64 {
+                        result.skipped_per_profile_capped.push((
+                            task.id.clone(),
+                            assignee.to_string(),
+                            current,
+                        ));
+                        continue;
+                    }
+                }
+                result
+                    .would_spawn
+                    .push((task.id.clone(), task.assignee.clone().unwrap_or_default()));
+                budget -= 1;
+                if let Some(assignee) = task.assignee.as_deref() {
+                    *per_profile_running.entry(assignee.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
 impl Dispatcher {
     /// Book one already-claimed run as `crashed`, fenced on its
     /// run id, for drivers that must settle a run whose worker
@@ -501,4 +684,13 @@ pub struct TickResult {
     pub pr_mismatch: i64,
     /// `running` count after the tick.
     pub running_after: i64,
+    /// True when this result is a dry-run preview (no writes,
+    /// worker never invoked; `claimed`/`spawned` stay zero).
+    pub dry_run: bool,
+    /// Dry-run only: `(task_id, assignee)` rows a real tick would
+    /// claim under the same budgets/caps, in dispatch order.
+    pub would_spawn: Vec<(String, String)>,
+    /// Rows deferred by `kanban.max_in_progress_per_profile`:
+    /// `(task_id, assignee, current_running_for_assignee)`.
+    pub skipped_per_profile_capped: Vec<(String, String, i64)>,
 }

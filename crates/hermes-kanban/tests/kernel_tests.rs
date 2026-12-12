@@ -3,7 +3,7 @@
 
 use hermes_kanban::{
     BlockKind, CompleteOpts, CreateTask, DecomposedChild, EditTask, KanbanDb, KanbanError,
-    TaskStatus,
+    ResolvedProject, SwarmSpec, SwarmWorkerSpec, TaskStatus,
 };
 use std::path::PathBuf;
 
@@ -1538,4 +1538,260 @@ fn link_demotes_ready_child_gated_by_open_parent() {
         .map(|e| e.kind)
         .collect();
     assert!(kinds.iter().any(|k| k == "dependency_wait"), "{kinds:?}");
+}
+
+#[test]
+fn dry_run_create_complete_block_promote_persist_nothing() {
+    let (_dir, db, _path) = open_temp();
+    let mut create_spec = spec("Dry parent");
+    create_spec.idempotency_key = Some("dry-key".into());
+    let report = db
+        .dry_run_create_task(&create_spec, None)
+        .expect("dry create");
+    assert_eq!(report.existing_task_id, None);
+    assert_eq!(report.initial_status, TaskStatus::Ready);
+    assert_eq!(report.workspace_kind, "scratch");
+    assert!(db.list_tasks(None, None).expect("list").is_empty());
+
+    let parent = db.create_task(&create_spec, T0).expect("parent");
+    let replay = db
+        .dry_run_create_task(&create_spec, None)
+        .expect("dry replay");
+    assert_eq!(replay.existing_task_id.as_deref(), Some(parent.id.as_str()));
+    assert_eq!(db.list_tasks(None, None).expect("list").len(), 1);
+
+    // Unknown parent refuses the dry create by name, still no writes.
+    let mut orphan = spec("Orphan");
+    orphan.parents = vec!["t_missing00".into()];
+    let err = db
+        .dry_run_create_task(&orphan, None)
+        .expect_err("unknown parent");
+    assert!(matches!(err, KanbanError::UnknownParent { .. }), "{err:?}");
+    assert_eq!(db.list_tasks(None, None).expect("list").len(), 1);
+
+    // Dry complete previews gates without events or state change.
+    let claim = db
+        .claim_task(&parent.id, Some("w1"), 900, None, T0 + 1)
+        .expect("claim")
+        .expect("claimed");
+    // The live-claim fence keys on a recorded PID under the lease.
+    assert!(
+        db.record_worker_pid(&parent.id, Some(claim.run_id), Some("w1"), 4242)
+            .expect("record pid")
+    );
+    let events_before = db.list_events(&parent.id).expect("events").len();
+    let empty = db
+        .dry_run_complete_task(&parent.id, &CompleteOpts::default(), T0 + 2)
+        .expect("dry complete empty");
+    assert!(!empty.would_complete);
+    let live = db
+        .dry_run_complete_task(
+            &parent.id,
+            &CompleteOpts {
+                summary: Some("done".into()),
+                ..Default::default()
+            },
+            T0 + 2,
+        )
+        .expect("dry complete live");
+    assert!(!live.would_complete, "{live:?}");
+    assert!(live.reason.expect("reason").contains("live claim"));
+    let owned = db
+        .dry_run_complete_task(&parent.id, &done_opts(claim.run_id, "evidence"), T0 + 2)
+        .expect("dry complete owned");
+    assert!(owned.would_complete, "{owned:?}");
+    assert_eq!(
+        db.list_events(&parent.id).expect("events").len(),
+        events_before
+    );
+    assert_eq!(
+        db.get_task(&parent.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Running
+    );
+
+    // Dry block previews the dependency re-kind; task stays running.
+    let blocked = db
+        .dry_run_block_task(&parent.id, Some(BlockKind::Dependency), Some(claim.run_id))
+        .expect("dry block");
+    assert!(blocked.would_block, "{blocked:?}");
+    assert_eq!(blocked.effective_kind, Some(BlockKind::NeedsInput));
+    assert_eq!(blocked.landed_status, Some(TaskStatus::Blocked));
+    assert_eq!(
+        db.get_task(&parent.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Running
+    );
+
+    // Dry promote: wrong status refuses with a named reason.
+    let (ok, reason) = db.promote_task_dry_run(&parent.id).expect("dry promote");
+    assert!(!ok);
+    assert!(reason.expect("reason").contains("promote only applies"));
+}
+
+#[test]
+fn project_link_create_and_projects_db_resolution() {
+    let (_dir, db, _path) = open_temp();
+    let repo = _dir.path().join("repo");
+    let project = ResolvedProject {
+        id: "proj-1".into(),
+        slug: "demo".into(),
+        primary_path: Some(repo.to_string_lossy().into_owned()),
+    };
+    let task = db
+        .create_task_with_project(&spec("Build the thing"), Some(&project), T0)
+        .expect("project task");
+    assert_eq!(task.project_id.as_deref(), Some("proj-1"));
+    assert_eq!(task.workspace_kind, "worktree");
+    assert_eq!(
+        task.workspace_path.as_deref(),
+        Some(
+            repo.join(".worktrees")
+                .join(&task.id)
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    let branch = task.branch_name.expect("branch");
+    assert!(
+        branch.starts_with(&format!("demo/{}-", task.id)),
+        "{branch}"
+    );
+    assert!(branch.ends_with("build-the-thing"), "{branch}");
+
+    // Relative primary_path refuses by name.
+    let bad = ResolvedProject {
+        id: "proj-2".into(),
+        slug: "bad".into(),
+        primary_path: Some("relative/repo".into()),
+    };
+    let err = db
+        .create_task_with_project(&spec("Nope"), Some(&bad), T0)
+        .expect_err("relative repo refused");
+    assert!(err.to_string().contains("absolute path"), "{err}");
+
+    // projects.db resolution: by id, then by slug (case-insensitive).
+    let pdb_path = _dir.path().join("projects.db");
+    {
+        let conn = rusqlite::Connection::open(&pdb_path).expect("projects conn");
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT NOT NULL, \
+             primary_path TEXT); \
+             INSERT INTO projects VALUES ('proj-9', 'demo2', '/srv/repo');",
+        )
+        .expect("seed projects");
+    }
+    let by_slug = hermes_kanban::resolve_project_link(&pdb_path, "DEMO2")
+        .expect("resolve slug")
+        .expect("found");
+    assert_eq!(by_slug.id, "proj-9");
+    assert_eq!(by_slug.primary_path.as_deref(), Some("/srv/repo"));
+    let by_id = hermes_kanban::resolve_project_link(&pdb_path, "proj-9")
+        .expect("resolve id")
+        .expect("found");
+    assert_eq!(by_id.slug, "demo2");
+    assert!(
+        hermes_kanban::resolve_project_link(&pdb_path, "ghost")
+            .expect("resolve ghost")
+            .is_none()
+    );
+    let missing = _dir.path().join("nope.db");
+    assert!(
+        hermes_kanban::resolve_project_link(&missing, "demo2")
+            .expect("resolve missing")
+            .is_none()
+    );
+    assert!(!missing.exists(), "resolution must not create the file");
+}
+
+#[test]
+fn swarm_graph_blackboard_and_idempotent_replay() {
+    let (_dir, db, _path) = open_temp();
+    let make_spec = || SwarmSpec {
+        goal: "Ship the widget".into(),
+        workers: vec![
+            SwarmWorkerSpec {
+                profile: "worker-a".into(),
+                title: "Research".into(),
+                ..Default::default()
+            },
+            SwarmWorkerSpec {
+                profile: "worker-b".into(),
+                title: "Prototype".into(),
+                skills: vec!["rust".into()],
+                ..Default::default()
+            },
+        ],
+        verifier_assignee: "reviewer".into(),
+        synthesizer_assignee: "writer".into(),
+        idempotency_key: Some("swarm-1".into()),
+        ..Default::default()
+    };
+    let created = db.create_swarm(&make_spec(), T0).expect("swarm");
+    let root = db
+        .get_task(&created.root_id)
+        .expect("root")
+        .expect("present");
+    assert_eq!(root.status, TaskStatus::Done);
+    for wid in &created.worker_ids {
+        let worker = db.get_task(wid).expect("worker").expect("present");
+        assert_eq!(worker.status, TaskStatus::Ready, "{wid}");
+        assert_eq!(
+            db.parent_ids(wid).expect("parents"),
+            vec![created.root_id.clone()]
+        );
+    }
+    let verifier = db
+        .get_task(&created.verifier_id)
+        .expect("verifier")
+        .expect("present");
+    assert_eq!(verifier.status, TaskStatus::Todo);
+    let mut expected_parents = created.worker_ids.clone();
+    expected_parents.sort();
+    assert_eq!(
+        db.parent_ids(&created.verifier_id).expect("parents"),
+        expected_parents
+    );
+    let synthesizer = db
+        .get_task(&created.synthesizer_id)
+        .expect("synth")
+        .expect("present");
+    assert_eq!(synthesizer.status, TaskStatus::Todo);
+    assert_eq!(
+        db.parent_ids(&created.synthesizer_id).expect("parents"),
+        vec![created.verifier_id.clone()]
+    );
+
+    let board = db
+        .latest_swarm_blackboard(&created.root_id)
+        .expect("blackboard");
+    assert_eq!(
+        board["topology"]["verifier_id"],
+        serde_json::json!(created.verifier_id)
+    );
+    assert_eq!(
+        board["topology"]["goal"],
+        serde_json::json!("Ship the widget")
+    );
+    db.post_swarm_blackboard_update(
+        &created.root_id,
+        "worker-a",
+        "finding",
+        &serde_json::json!({"tests": 3}),
+        T0 + 1,
+    )
+    .expect("post update");
+    let board = db
+        .latest_swarm_blackboard(&created.root_id)
+        .expect("blackboard");
+    assert_eq!(board["finding"]["tests"], serde_json::json!(3));
+    assert_eq!(board["_authors"]["finding"], serde_json::json!("worker-a"));
+
+    let replay = db.create_swarm(&make_spec(), T0 + 2).expect("replay");
+    assert_eq!(replay, created);
+    assert_eq!(db.list_tasks(None, None).expect("list").len(), 5);
 }

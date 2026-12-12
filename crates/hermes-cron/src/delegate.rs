@@ -32,16 +32,32 @@ pub struct DelegateRequest {
     pub prompt: String,
     /// Parent session this delegation was spawned from, when known.
     pub parent_session: Option<String>,
+    /// Session id the child turn will run in, when the caller mints
+    /// it up front. Persisted on the delegation row at spawn so a
+    /// later `continue` can rebuild the child in the same session
+    /// (upstream `registry.py` `_resume_spec` carries the session id;
+    /// route/toolsets/model are rebuilt from the caller's context —
+    /// see [`DelegateRunner::resume_spec`]). `None` = not persisted;
+    /// a later stamp is still possible via
+    /// [`DelegateRunner::record_child_session`].
+    pub child_session_id: Option<String>,
 }
 
 impl DelegateRequest {
-    /// Bare prompt request (no id, no parent).
+    /// Bare prompt request (no id, no parent, no child session).
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             id: None,
             prompt: prompt.into(),
             parent_session: None,
+            child_session_id: None,
         }
+    }
+
+    /// Builder: stamp the child session id persisted at spawn.
+    pub fn with_child_session(mut self, child_session_id: impl Into<String>) -> Self {
+        self.child_session_id = Some(child_session_id.into());
+        self
     }
 }
 
@@ -52,6 +68,9 @@ pub struct DelegateResult {
     pub state: DelegationState,
     pub text: Option<String>,
     pub error: Option<String>,
+    /// Persisted child session id, when stamped (see
+    /// [`DelegateRequest::child_session_id`]).
+    pub child_session_id: Option<String>,
 }
 
 impl From<&DelegationRecord> for DelegateResult {
@@ -61,8 +80,36 @@ impl From<&DelegationRecord> for DelegateResult {
             state: record.state,
             text: record.result_text.clone(),
             error: record.error.clone(),
+            child_session_id: record.child_session_id.clone(),
         }
     }
+}
+
+/// What a `continue` needs to rebuild a finished child in its own
+/// session: the persisted child session id plus the original prompt
+/// and parentage. Upstream `_resume_spec` also carries route,
+/// toolsets, and model from the child's build stamps; this store
+/// persists none of those (the child ran over a clone of the
+/// parent's context), so the continue caller rebuilds route/toolsets/
+/// model from its current profile context and reuses only the
+/// session id + transcript held by the store. `None` from
+/// [`DelegateRunner::resume_spec`] (known delegation, no child
+/// session ever stamped) means the child cannot be resumed — the
+/// caller refuses `continue` by name instead of minting a fresh
+/// session and pretending it is the same child.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DelegateResumeSpec {
+    /// Delegation id this spec was read from.
+    pub delegation_id: String,
+    /// Persisted child session id (holds the child's transcript).
+    pub child_session_id: String,
+    /// Parent session the delegation was spawned from, when known.
+    pub parent_session: Option<String>,
+    /// The child's original prompt.
+    pub prompt: String,
+    /// Lifecycle state at read time (continue applies to finished
+    /// children; a live child is steered/stopped, not continued).
+    pub state: DelegationState,
 }
 
 /// The injected child-turn seam. Wave 3 implements this over the agent
@@ -105,6 +152,26 @@ impl DelegateRunner {
             request.parent_session.as_deref(),
             &now,
         )?;
+        if let Some(child_session_id) = &request.child_session_id {
+            // Stamp before the task spawns: a `continue` after this
+            // child finishes reads the session from the row, never
+            // from memory. Failure refuses the spawn by name and
+            // settles the row cancelled so no orphan `pending` remains.
+            if let Err(err) = self
+                .store
+                .set_delegation_child_session(&id, child_session_id)
+            {
+                let _ = self.store.transition_delegation(
+                    &id,
+                    DelegationState::Pending,
+                    DelegationState::Cancelled,
+                    None,
+                    Some(&format!("child session stamp failed at spawn: {err}")),
+                    &Zoned::now(),
+                );
+                return Err(err);
+            }
+        }
         let token = CancellationToken::new();
         self.tokens
             .lock()
@@ -117,6 +184,46 @@ impl DelegateRunner {
             run_delegation(store, task_id, prompt, turn, token).await;
         });
         Ok(id)
+    }
+
+    /// Stamp the child session id on a persisted delegation (for
+    /// spawns whose session is minted inside the child turn rather
+    /// than by the caller). `false` when the delegation id is
+    /// unknown. The stamp is what [`Self::resume_spec`] reads.
+    pub fn record_child_session(&self, id: &str, child_session_id: &str) -> CronResult<bool> {
+        self.store
+            .set_delegation_child_session(id, child_session_id)
+    }
+
+    /// Resume spec for a `continue` of this delegation: `Ok(None)`
+    /// when the delegation is known but no child session was ever
+    /// stamped (cannot honestly resume), `Err(NotFound)` for an
+    /// unknown id. See [`DelegateResumeSpec`] for what is and is not
+    /// persisted.
+    pub fn resume_spec(&self, id: &str) -> CronResult<Option<DelegateResumeSpec>> {
+        let record = self
+            .store
+            .get_delegation(id)?
+            .ok_or_else(|| CronError::NotFound(format!("delegation {id}")))?;
+        Ok(record
+            .child_session_id
+            .map(|child_session_id| DelegateResumeSpec {
+                delegation_id: record.id.clone(),
+                child_session_id,
+                parent_session: record.parent_session.clone(),
+                prompt: record.prompt.clone(),
+                state: record.state,
+            }))
+    }
+
+    /// Request that one delegation stop at its next iteration
+    /// boundary (upstream `interrupt_subagent` parity): CAS to
+    /// `cancelled`, then fire the child's token so a cooperative
+    /// turn exits `interrupted`. `true` iff a pending/running
+    /// delegation was transitioned. Prefer [`Self::cancel`] at
+    /// call sites that mean the CAS row semantics by name.
+    pub fn interrupt(&self, id: &str) -> CronResult<bool> {
+        self.cancel(id)
     }
 
     /// Cancel a pending/running delegation: CAS to `cancelled` first (the
@@ -234,5 +341,141 @@ async fn run_delegation(
                 &now,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use tempfile::TempDir;
+
+    struct EchoTurn;
+
+    #[async_trait::async_trait]
+    impl TurnFn for EchoTurn {
+        async fn run_turn(
+            &self,
+            prompt: &str,
+            _cancel: CancellationToken,
+        ) -> Result<String, String> {
+            Ok(format!("echo:{prompt}"))
+        }
+    }
+
+    /// Blocks until the cancellation token fires (cooperative child).
+    struct BlockingTurn;
+
+    #[async_trait::async_trait]
+    impl TurnFn for BlockingTurn {
+        async fn run_turn(
+            &self,
+            _prompt: &str,
+            cancel: CancellationToken,
+        ) -> Result<String, String> {
+            tokio::select! {
+                _ = cancel.cancelled() => Err("stopped".into()),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => Ok("never".into()),
+            }
+        }
+    }
+
+    fn setup() -> (TempDir, Arc<CronStore>, DelegateRunner) {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(CronStore::open(&dir.path().join("cron.db")).unwrap());
+        let runner = DelegateRunner::new(store.clone());
+        (dir, store, runner)
+    }
+
+    #[tokio::test]
+    async fn child_session_id_persists_and_resume_spec_roundtrips() {
+        let (dir, store, runner) = setup();
+        let mut request =
+            DelegateRequest::new("do the thing").with_child_session("delegate-abc123");
+        request.parent_session = Some("parent-1".to_owned());
+        let id = runner.spawn(request, Arc::new(EchoTurn)).unwrap();
+        let result = runner.wait(&id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(result.state, DelegationState::Done);
+        assert_eq!(result.child_session_id.as_deref(), Some("delegate-abc123"));
+
+        let record = store.get_delegation(&id).unwrap().unwrap();
+        assert_eq!(record.child_session_id.as_deref(), Some("delegate-abc123"));
+
+        let spec = runner.resume_spec(&id).unwrap().expect("resume spec");
+        assert_eq!(spec.delegation_id, id);
+        assert_eq!(spec.child_session_id, "delegate-abc123");
+        assert_eq!(spec.parent_session.as_deref(), Some("parent-1"));
+        assert_eq!(spec.prompt, "do the thing");
+        assert_eq!(spec.state, DelegationState::Done);
+
+        // True durability: close the store (releases the writer
+        // flock), reopen the same file, and read the spec back.
+        drop(runner);
+        drop(store);
+        let reopened = DelegateRunner::new(Arc::new(
+            CronStore::open(&dir.path().join("cron.db")).unwrap(),
+        ));
+        let spec = reopened
+            .resume_spec(&id)
+            .unwrap()
+            .expect("resume spec after reopen");
+        assert_eq!(spec.child_session_id, "delegate-abc123");
+    }
+
+    #[tokio::test]
+    async fn resume_spec_unknown_is_not_found_and_unstamped_is_none() {
+        let (_dir, _store, runner) = setup();
+        let err = runner.resume_spec("nope").unwrap_err();
+        assert!(
+            matches!(err, CronError::NotFound(_)),
+            "unknown id is a named NotFound, got {err:?}"
+        );
+        // Known delegation without a stamped child session: honestly
+        // unresumable (None), never a fabricated spec.
+        let id = runner
+            .spawn(DelegateRequest::new("no child stamp"), Arc::new(EchoTurn))
+            .unwrap();
+        let spec = runner.resume_spec(&id).unwrap();
+        assert_eq!(spec, None);
+    }
+
+    #[tokio::test]
+    async fn record_child_session_stamps_late_and_unknown_is_false() {
+        let (_dir, _store, runner) = setup();
+        assert!(!runner.record_child_session("nope", "delegate-x").unwrap());
+        let id = runner
+            .spawn(DelegateRequest::new("late stamp"), Arc::new(EchoTurn))
+            .unwrap();
+        assert!(runner.record_child_session(&id, "delegate-late").unwrap());
+        let spec = runner.resume_spec(&id).unwrap().expect("resume spec");
+        assert_eq!(spec.child_session_id, "delegate-late");
+    }
+
+    #[tokio::test]
+    async fn interrupt_stops_running_child_and_reports_once() {
+        let (_dir, _store, runner) = setup();
+        let id = runner
+            .spawn(DelegateRequest::new("long task"), Arc::new(BlockingTurn))
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if runner.result(&id).unwrap().state == DelegationState::Running {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never reached running"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            runner.interrupt(&id).unwrap(),
+            "interrupt observed the child"
+        );
+        let result = runner.wait(&id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(result.state, DelegationState::Cancelled);
+        assert!(!runner.interrupt(&id).unwrap(), "already terminal");
+        assert!(!runner.interrupt("nope").unwrap(), "unknown id");
     }
 }

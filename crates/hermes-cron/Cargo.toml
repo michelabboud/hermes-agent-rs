@@ -25,8 +25,12 @@ regex = "=1.13.2"
 thiserror = "2.0.21"
 async-trait = "0.1.92"
 uuid = { version = "1.29.3", features = ["v4"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
 tokio-util = "0.7.20"
+# Already-locked workspace pin (hermes-daemon/hermes-media direct);
+# edge-only addition for the REAL webhook delivery POST in
+# src/delivery.rs. No new crate/version enters the tree.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -634,7 +634,7 @@ mod tests {
                 "Bad",
                 "d",
                 "catalog",
-                spec("p", "every monday 9am"),
+                spec("p", "every monday 25am"),
                 "kbad",
                 &now,
             )

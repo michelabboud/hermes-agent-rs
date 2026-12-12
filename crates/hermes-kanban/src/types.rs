@@ -367,6 +367,124 @@ pub struct DecomposedChild {
     pub parents: Vec<usize>,
 }
 
+/// Dispatcher-granted worker identity for one claimed task
+/// (upstream `HERMES_KANBAN_TASK` / `HERMES_KANBAN_RUN_ID` /
+/// `HERMES_KANBAN_CLAIM_LOCK`). The daemon driver owns this
+/// grant; tool registration carries it as an explicit resolver
+/// value, never as a process-environment read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanWorkerIdentity {
+    pub task_id: String,
+    pub run_id: Option<i64>,
+    pub claim_lock: Option<String>,
+}
+
+/// A project row resolved by the caller from the profile's
+/// `projects.db` (upstream `_resolve_project_link`): canonical id,
+/// slug, and primary repo path when the project has one. The
+/// kernel never reads `projects.db` itself; callers resolve via
+/// [`crate::resolve_project_link`] and pass the result in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProject {
+    pub id: String,
+    pub slug: String,
+    pub primary_path: Option<String>,
+}
+
+/// Preview returned by a dry-run create (nothing persisted): the
+/// idempotency winner when one already exists, plus the status and
+/// workspace kind the real create would land.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryCreateReport {
+    pub existing_task_id: Option<String>,
+    pub initial_status: TaskStatus,
+    pub workspace_kind: String,
+    pub project_id: Option<String>,
+}
+
+/// Preview returned by a dry-run complete (nothing persisted, no
+/// audit events written — the real gate writes them, dry-run does
+/// not). `reason` names the first refusing gate when
+/// `would_complete` is false.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryCompleteReport {
+    pub would_complete: bool,
+    pub reason: Option<String>,
+    pub status: Option<TaskStatus>,
+}
+
+/// Preview returned by a dry-run block (nothing persisted):
+/// whether the transition applies, the status it would land in,
+/// and the effective kind after the `dependency` re-kind rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryBlockReport {
+    pub would_block: bool,
+    pub reason: Option<String>,
+    pub landed_status: Option<TaskStatus>,
+    pub requested_kind: Option<BlockKind>,
+    pub effective_kind: Option<BlockKind>,
+}
+
+/// One parallel worker in a swarm (upstream `SwarmWorkerSpec`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SwarmWorkerSpec {
+    pub profile: String,
+    pub title: String,
+    pub body: String,
+    pub skills: Vec<String>,
+    pub priority: i64,
+    pub max_runtime_seconds: Option<i64>,
+}
+
+/// Creation spec for `KanbanDb::create_swarm` (upstream
+/// `create_swarm` kwargs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmSpec {
+    pub goal: String,
+    pub workers: Vec<SwarmWorkerSpec>,
+    pub verifier_assignee: String,
+    pub synthesizer_assignee: String,
+    pub root_title: Option<String>,
+    pub verifier_title: String,
+    pub synthesizer_title: String,
+    pub tenant: Option<String>,
+    pub created_by: String,
+    pub workspace_kind: Option<String>,
+    pub workspace_path: Option<String>,
+    pub priority: i64,
+    pub idempotency_key: Option<String>,
+}
+
+impl Default for SwarmSpec {
+    fn default() -> Self {
+        Self {
+            goal: String::new(),
+            workers: Vec::new(),
+            verifier_assignee: String::new(),
+            synthesizer_assignee: String::new(),
+            root_title: None,
+            verifier_title: "Verify swarm outputs".to_string(),
+            synthesizer_title: "Synthesize swarm outputs".to_string(),
+            tenant: None,
+            created_by: "swarm-orchestrator".to_string(),
+            workspace_kind: None,
+            workspace_path: None,
+            priority: 0,
+            idempotency_key: None,
+        }
+    }
+}
+
+/// Ids produced by `KanbanDb::create_swarm` (upstream
+/// `SwarmCreated`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmCreated {
+    pub root_id: String,
+    pub worker_ids: Vec<String>,
+    pub verifier_id: String,
+    pub synthesizer_id: String,
+}
+
 /// Whether a recorded failure requeued the task or tripped the breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureDisposition {

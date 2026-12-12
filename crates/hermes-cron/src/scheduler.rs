@@ -42,8 +42,17 @@
 //! unpublished final file. `[SILENT]` finishes
 //! delivered with no file; a first-line `[CRON_FAILURE]` finishes
 //! failed with its evidence; turn errors finish failed with the
-//! error text; non-local platforms finish failed naming the
-//! platform (never fake-delivered, and the turn never runs). An
+//! error text. Script jobs run their pre-run script (confined to
+//! `<home>/scripts/`, see [`crate::script_exec`]): agent jobs get
+//! the stdout injected as a Script Output context block (empty
+//! stdout skips the turn silently; failure injects a vetted
+//! Script Error block and the agent still reports it), and
+//! `no_agent` jobs deliver stdout verbatim with no turn at all.
+//! Non-local platforms deliver through the registered
+//! [`crate::delivery::CronDeliveryRegistry`] adapter when one is
+//! wired (webhook by default in production); without an adapter
+//! they finish failed naming the platform BEFORE any turn runs
+//! (never fake-delivered). An
 //! engaged emergency-stop sentinel skips the whole tick (and
 //! refuses manual runs) BEFORE any claim: no attempt is booked
 //! and no schedule advances. The sentinel is also rechecked at
@@ -60,8 +69,11 @@ use hermes_contracts::{DeliveryPort, OutboundMessage};
 use jiff::ZonedDateTime as Zoned;
 use tokio_util::sync::CancellationToken;
 
+use crate::delivery::CronDeliveryRegistry;
+use crate::script_exec::{ScriptOutcome, parse_wake_gate, run_job_script, script_failure_summary};
 use crate::store::{
-    Attempt, ClaimedJob, CronStore, Job, schedule_payload_fingerprint, validate_job_id,
+    Attempt, ClaimedJob, CronStore, CronTurnOverrides, Job, schedule_payload_fingerprint,
+    validate_job_id,
 };
 use crate::{CronError, CronResult};
 
@@ -110,6 +122,8 @@ pub struct Scheduler {
     owner: String,
     claim_ttl_seconds: i64,
     catch_up_missed: bool,
+    delivery_registry: Option<Arc<CronDeliveryRegistry>>,
+    script_timeout: Option<Duration>,
 }
 
 impl Scheduler {
@@ -125,6 +139,8 @@ impl Scheduler {
             owner: owner.into(),
             claim_ttl_seconds: DEFAULT_CLAIM_TTL_SECONDS,
             catch_up_missed: true,
+            delivery_registry: None,
+            script_timeout: None,
         }
     }
 
@@ -138,6 +154,26 @@ impl Scheduler {
     pub fn with_catch_up_missed(mut self, value: bool) -> Self {
         self.catch_up_missed = value;
         self
+    }
+
+    /// Builder: register delivery-lane adapters (webhook/platform).
+    /// A registered adapter for a job's platform takes precedence
+    /// over the contracts delivery port for that job.
+    pub fn with_delivery_registry(mut self, registry: Arc<CronDeliveryRegistry>) -> Self {
+        self.delivery_registry = Some(registry);
+        self
+    }
+
+    /// Builder: override the pre-run script timeout (default: the
+    /// `HERMES_CRON_SCRIPT_TIMEOUT` env / 3600 s upstream default).
+    pub fn with_script_timeout(mut self, timeout: Duration) -> Self {
+        self.script_timeout = Some(timeout);
+        self
+    }
+
+    fn resolve_script_timeout(&self) -> Duration {
+        self.script_timeout
+            .unwrap_or_else(crate::script_exec::script_timeout_from_env)
     }
 
     /// The owned store this ticker drives.
@@ -172,6 +208,102 @@ impl Scheduler {
                 fired.push(due);
                 continue;
             }
+            // Script jobs: the delivery-only ticker runs `no_agent`
+            // scripts itself (stdout IS the payload, upstream
+            // `_run_no_agent_job`). Agent script jobs need a model
+            // turn to consume the script context — refuse honestly
+            // here instead of sending the prompt text as if it were
+            // the script's output.
+            if claim.job.script.is_some() && !claim.job.no_agent {
+                let error = "script job requires the agent cron runner \
+                             (AgentCronRunner); the delivery-only scheduler does not run model turns"
+                    .to_owned();
+                self.store.finish_claim(
+                    &claim.job.id,
+                    &claim.token,
+                    &claim.attempt_id,
+                    false,
+                    None,
+                    Some(&error),
+                    &fresh_now(now, started),
+                )?;
+                due.outcome = TickOutcome::DeliveryFailed;
+                fired.push(due);
+                continue;
+            }
+            let mut text = claim.job.payload.clone();
+            if claim.job.no_agent {
+                let Some(script) = claim.job.script.clone().filter(|s| !s.trim().is_empty()) else {
+                    let error = "no_agent=True requires a script — with no agent and no script \
+                                 there is nothing for the job to run."
+                        .to_owned();
+                    self.store.finish_claim(
+                        &claim.job.id,
+                        &claim.token,
+                        &claim.attempt_id,
+                        false,
+                        None,
+                        Some(&error),
+                        &fresh_now(now, started),
+                    )?;
+                    due.outcome = TickOutcome::DeliveryFailed;
+                    fired.push(due);
+                    continue;
+                };
+                let home = self
+                    .store
+                    .path()
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let workdir = claim.job.workdir.clone();
+                let interpreter = claim.job.interpreter.clone();
+                let timeout = self.resolve_script_timeout();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    run_job_script(
+                        &home,
+                        &script,
+                        workdir.as_deref(),
+                        interpreter.as_deref(),
+                        timeout,
+                        &CancellationToken::new(),
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| ScriptOutcome {
+                    success: false,
+                    output: format!("Script execution failed: {e}"),
+                });
+                if !outcome.success {
+                    self.store.finish_claim(
+                        &claim.job.id,
+                        &claim.token,
+                        &claim.attempt_id,
+                        false,
+                        None,
+                        Some(&outcome.output),
+                        &fresh_now(now, started),
+                    )?;
+                    due.outcome = TickOutcome::DeliveryFailed;
+                    fired.push(due);
+                    continue;
+                }
+                if outcome.output.trim().is_empty() || !parse_wake_gate(&outcome.output) {
+                    self.store.finish_claim(
+                        &claim.job.id,
+                        &claim.token,
+                        &claim.attempt_id,
+                        true,
+                        None,
+                        None,
+                        &fresh_now(now, started),
+                    )?;
+                    due.outcome = TickOutcome::Delivered;
+                    fired.push(due);
+                    continue;
+                }
+                text = outcome.output;
+            }
             if claim.job.platform == "local" {
                 self.store.finish_claim(
                     &claim.job.id,
@@ -186,11 +318,47 @@ impl Scheduler {
                 fired.push(due);
                 continue;
             }
+            // Registered delivery-lane adapter (webhook/platform)
+            // takes precedence over the contracts delivery port.
+            if let Some(adapter) = self
+                .delivery_registry
+                .as_ref()
+                .and_then(|registry| registry.adapter_for(&claim.job.platform))
+            {
+                match adapter.deliver(&claim.job, &text, &claim.attempt_id).await {
+                    Ok(receipt) => {
+                        self.store.finish_claim(
+                            &claim.job.id,
+                            &claim.token,
+                            &claim.attempt_id,
+                            true,
+                            Some(&receipt),
+                            None,
+                            &fresh_now(now, started),
+                        )?;
+                        due.outcome = TickOutcome::Delivered;
+                    }
+                    Err(error) => {
+                        self.store.finish_claim(
+                            &claim.job.id,
+                            &claim.token,
+                            &claim.attempt_id,
+                            false,
+                            None,
+                            Some(&error),
+                            &fresh_now(now, started),
+                        )?;
+                        due.outcome = TickOutcome::DeliveryFailed;
+                    }
+                }
+                fired.push(due);
+                continue;
+            }
             let message = OutboundMessage {
                 session_id: None,
                 platform: claim.job.platform.clone(),
                 target: claim.job.target.clone(),
-                text: claim.job.payload.clone(),
+                text,
                 idempotency_key: Some(format!("cron:{}:{}", claim.job.id, claim.attempt_id)),
             };
             // Ledger-before-send: the 'claimed' attempt row was committed
@@ -305,9 +473,35 @@ pub trait CronTurnPort: Send + Sync {
     ) -> Result<String, String>;
     async fn run_turn(&self, home: &Path, session_id: &str, prompt: &str)
     -> Result<String, String>;
+    /// Run one turn honoring the job's model/provider/base-url pins.
+    /// Default: pins are ignored and the plain [`Self::run_turn`]
+    /// resolution (profile config) runs — existing ports keep their
+    /// exact behavior. Production ports override this to apply the
+    /// pins when constructing the turn transport.
+    async fn run_turn_with_overrides(
+        &self,
+        home: &Path,
+        session_id: &str,
+        prompt: &str,
+        overrides: &CronTurnOverrides,
+    ) -> Result<String, String> {
+        let _ = overrides;
+        self.run_turn(home, session_id, prompt).await
+    }
     async fn preflight(&self, home: &Path) -> Result<(), String> {
         let _ = home;
         Ok(())
+    }
+    /// Preflight honoring the job's pins (a pinned provider with no
+    /// key must refuse before any claim, like the plain preflight).
+    /// Default delegates to [`Self::preflight`].
+    async fn preflight_with_overrides(
+        &self,
+        home: &Path,
+        overrides: &CronTurnOverrides,
+    ) -> Result<(), String> {
+        let _ = overrides;
+        self.preflight(home).await
     }
 }
 
@@ -413,6 +607,13 @@ fn job_changed(scanned: &Job, claimed: &Job) -> bool {
         || scanned.platform != claimed.platform
         || scanned.target != claimed.target
         || scanned.skills != claimed.skills
+        || scanned.script != claimed.script
+        || scanned.workdir != claimed.workdir
+        || scanned.interpreter != claimed.interpreter
+        || scanned.no_agent != claimed.no_agent
+        || scanned.model != claimed.model
+        || scanned.provider != claimed.provider
+        || scanned.base_url != claimed.base_url
 }
 
 /// Emergency-stop sentinel file name (upstream `agent/estop.py`).
@@ -495,6 +696,8 @@ pub struct AgentCronRunner {
     claim_ttl_seconds: i64,
     catch_up_missed: bool,
     heartbeat_interval: Duration,
+    delivery_registry: Option<Arc<CronDeliveryRegistry>>,
+    script_timeout: Option<Duration>,
 }
 
 /// Owns one heartbeat task and its cancellation token. [`Self::stop`]
@@ -569,6 +772,8 @@ impl AgentCronRunner {
             claim_ttl_seconds: DEFAULT_CLAIM_TTL_SECONDS,
             catch_up_missed: true,
             heartbeat_interval: Duration::from_secs(CRON_HEARTBEAT_INTERVAL_SECS),
+            delivery_registry: None,
+            script_timeout: None,
         }
     }
 
@@ -594,6 +799,35 @@ impl AgentCronRunner {
     pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
         self.heartbeat_interval = interval;
         self
+    }
+
+    /// Builder: register delivery-lane adapters (webhook/platform).
+    /// Without a registry (or without an adapter for a job's
+    /// platform) non-local jobs settle `failed` naming the platform
+    /// before any turn runs — never fake-delivered.
+    pub fn with_delivery_registry(mut self, registry: Arc<CronDeliveryRegistry>) -> Self {
+        self.delivery_registry = Some(registry);
+        self
+    }
+
+    /// Builder: override the pre-run script timeout (default: the
+    /// `HERMES_CRON_SCRIPT_TIMEOUT` env / 3600 s upstream default).
+    pub fn with_script_timeout(mut self, timeout: Duration) -> Self {
+        self.script_timeout = Some(timeout);
+        self
+    }
+
+    fn resolve_script_timeout(&self) -> Duration {
+        self.script_timeout
+            .unwrap_or_else(crate::script_exec::script_timeout_from_env)
+    }
+
+    /// The adapter serving `platform`, when a registry is wired and
+    /// holds one (`local` is save-only and never consults this).
+    fn delivery_adapter(&self, platform: &str) -> Option<Arc<dyn crate::delivery::CronDelivery>> {
+        self.delivery_registry
+            .as_ref()
+            .and_then(|registry| registry.adapter_for(platform))
     }
 
     /// The turn port this runner drives.
@@ -856,6 +1090,7 @@ impl AgentCronRunner {
         attempt_id: &str,
         session_id: &str,
         prompt: &str,
+        overrides: &CronTurnOverrides,
         tick_now: &Zoned,
         started: Instant,
     ) -> Result<String, String> {
@@ -870,13 +1105,104 @@ impl AgentCronRunner {
             started,
         );
         let turn = tokio::select! {
-            result = self.port.run_turn(home, session_id, prompt) => result,
+            result = self.port.run_turn_with_overrides(home, session_id, prompt, overrides) => result,
             _ = guard.cancelled() => {
                 Err("claim lost during turn; turn cancelled".to_owned())
             }
         };
         guard.stop().await;
         turn
+    }
+
+    /// Run a claimed job's script under the claim heartbeat (the
+    /// `no_agent` execution path): ownership loss cancels the token,
+    /// which terminates the script's process group promptly.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_script_guarded(
+        &self,
+        home: &Path,
+        claim: &ClaimedJob,
+        tick_now: &Zoned,
+        started: Instant,
+    ) -> Result<ScriptOutcome, String> {
+        let Some(script) = claim.job.script.clone().filter(|s| !s.trim().is_empty()) else {
+            return Ok(ScriptOutcome {
+                success: false,
+                output: "no_agent=True requires a script — with no agent and no script \
+                         there is nothing for the job to run."
+                    .to_owned(),
+            });
+        };
+        let guard = HeartbeatGuard::spawn(
+            home.to_path_buf(),
+            claim.job.id.clone(),
+            claim.token.clone(),
+            claim.attempt_id.clone(),
+            self.claim_ttl_seconds,
+            self.heartbeat_interval,
+            tick_now,
+            started,
+        );
+        let cancel = guard.cancel.clone();
+        let script_home = home.to_path_buf();
+        let workdir = claim.job.workdir.clone();
+        let interpreter = claim.job.interpreter.clone();
+        let timeout = self.resolve_script_timeout();
+        let handle = tokio::task::spawn_blocking(move || {
+            run_job_script(
+                &script_home,
+                &script,
+                workdir.as_deref(),
+                interpreter.as_deref(),
+                timeout,
+                &cancel,
+            )
+        });
+        let outcome = tokio::select! {
+            joined = handle => {
+                match joined {
+                    Ok(outcome) => Ok(outcome),
+                    Err(e) => Err(format!("Script execution failed: {e}")),
+                }
+            }
+            _ = guard.cancelled() => Err("claim lost during script run; script cancelled".to_owned()),
+        };
+        guard.stop().await;
+        outcome
+    }
+
+    /// Run a job's pre-run script before any claim (the agent-job
+    /// prompt-build phase, upstream `_run_job_script` inline in
+    /// prompt construction). No claim exists yet, so no heartbeat:
+    /// the configured timeout bounds the run.
+    async fn run_script_pre_claim(&self, home: &Path, job: &Job) -> ScriptOutcome {
+        let Some(script) = job.script.clone().filter(|s| !s.trim().is_empty()) else {
+            return ScriptOutcome {
+                success: false,
+                output: "no_agent=True requires a script — with no agent and no script \
+                         there is nothing for the job to run."
+                    .to_owned(),
+            };
+        };
+        let script_home = home.to_path_buf();
+        let workdir = job.workdir.clone();
+        let interpreter = job.interpreter.clone();
+        let timeout = self.resolve_script_timeout();
+        tokio::task::spawn_blocking(move || {
+            run_job_script(
+                &script_home,
+                &script,
+                workdir.as_deref(),
+                interpreter.as_deref(),
+                timeout,
+                &CancellationToken::new(),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| ScriptOutcome {
+            success: false,
+            output: format!("Script execution failed: {e}"),
+        })
     }
 
     /// Interpret one finished turn and settle its claim in a fresh
@@ -1084,6 +1410,276 @@ impl AgentCronRunner {
         }
     }
 
+    /// Finish a claim in a fresh short-lived store scope (`manual`
+    /// selects the manual fence). Used by the delivery/script settle
+    /// paths that run outside [`Self::settle_turn`]'s scope.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_scoped(
+        &self,
+        home: &Path,
+        claim: &ClaimedJob,
+        manual: bool,
+        delivered: bool,
+        receipt: Option<&str>,
+        error: Option<&str>,
+        now: &Zoned,
+    ) -> CronResult<()> {
+        let store = Self::open_store(home)?;
+        if manual {
+            store.finish_claim_manual(
+                &claim.job.id,
+                &claim.token,
+                &claim.attempt_id,
+                delivered,
+                receipt,
+                error,
+                now,
+            )
+        } else {
+            store.finish_claim(
+                &claim.job.id,
+                &claim.token,
+                &claim.attempt_id,
+                delivered,
+                receipt,
+                error,
+                now,
+            )
+        }
+    }
+
+    /// Settle one finished output (turn text or `no_agent` stdout):
+    /// silence/failure-evidence and `local` keep the existing
+    /// publish-before-settle file lane; a non-local platform with a
+    /// registered adapter delivers through it and books the adapter
+    /// receipt (delivery failure settles `failed` naming the lane —
+    /// never fake-delivered). Without an adapter the pre-turn check
+    /// has already refused; this defensive branch settles the same
+    /// honest failure instead of publishing a local file.
+    async fn settle_output(
+        &self,
+        home: &Path,
+        claim: &ClaimedJob,
+        manual: bool,
+        output: Result<String, String>,
+        now: &Zoned,
+        started: Instant,
+    ) -> CronResult<SettledTurn> {
+        let text = match output {
+            Ok(text)
+                if claim.job.platform != "local"
+                    && cron_failure_evidence(&text).is_none()
+                    && !is_silent_response(&text) =>
+            {
+                text
+            }
+            other => return self.settle_turn(home, claim, manual, other, now, started),
+        };
+        let settle_now = fresh_now(now, started);
+        match self.delivery_adapter(&claim.job.platform) {
+            Some(adapter) => match adapter.deliver(&claim.job, &text, &claim.attempt_id).await {
+                Ok(receipt) => {
+                    self.finish_scoped(
+                        home,
+                        claim,
+                        manual,
+                        true,
+                        Some(&receipt),
+                        None,
+                        &settle_now,
+                    )?;
+                    Ok(SettledTurn {
+                        outcome: TurnTickOutcome::Delivered,
+                        delivery_file: None,
+                        error: None,
+                        text: Some(text),
+                    })
+                }
+                Err(error) => {
+                    let detail = format!("delivery to {} failed: {error}", claim.job.platform);
+                    self.finish_scoped(
+                        home,
+                        claim,
+                        manual,
+                        false,
+                        None,
+                        Some(&detail),
+                        &settle_now,
+                    )?;
+                    Ok(SettledTurn {
+                        outcome: TurnTickOutcome::DeliveryFailed,
+                        delivery_file: None,
+                        error: Some(detail),
+                        text: Some(text),
+                    })
+                }
+            },
+            None => {
+                let error = format!(
+                    "delivery to {} is not wired in this build",
+                    claim.job.platform
+                );
+                self.finish_scoped(home, claim, manual, false, None, Some(&error), &settle_now)?;
+                Ok(SettledTurn {
+                    outcome: TurnTickOutcome::DeliveryFailed,
+                    delivery_file: None,
+                    error: Some(error),
+                    text: Some(text),
+                })
+            }
+        }
+    }
+
+    /// Execute one claimed job end to end: silent-empty agent script
+    /// jobs settle delivered-silent with no turn; `no_agent` jobs run
+    /// their script under the heartbeat and deliver stdout verbatim
+    /// (failure alerts the delivery lane when wired, then settles
+    /// `failed` — upstream `_run_no_agent_job`); agent jobs run one
+    /// guarded turn honoring the job's model/provider/base-url pins.
+    /// All paths settle through [`Self::settle_output`].
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_claimed(
+        &self,
+        home: &Path,
+        claim: &ClaimedJob,
+        manual: bool,
+        assembled: &str,
+        script_silent_empty: bool,
+        tick_now: &Zoned,
+        started: Instant,
+    ) -> CronResult<SettledTurn> {
+        let settle_now = fresh_now(tick_now, started);
+        if script_silent_empty {
+            self.finish_scoped(home, claim, manual, true, None, None, &settle_now)?;
+            return Ok(SettledTurn {
+                outcome: TurnTickOutcome::Silent,
+                delivery_file: None,
+                error: None,
+                text: Some(String::new()),
+            });
+        }
+        if claim.job.no_agent {
+            let outcome = match self
+                .run_script_guarded(home, claim, tick_now, started)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return self.settle_turn(home, claim, manual, Err(error), &settle_now, started);
+                }
+            };
+            if !outcome.success {
+                // Deliver the error alert through the job's lane when
+                // wired (a silently broken watchdog is the worst-case
+                // outcome); the attempt still settles `failed`.
+                let mut error = outcome.output;
+                if claim.job.platform != "local"
+                    && let Some(adapter) = self.delivery_adapter(&claim.job.platform)
+                {
+                    let name = claim.job.name.as_deref().unwrap_or(&claim.job.id);
+                    let when = match crate::schedule::resolve_zone(&claim.job.tz) {
+                        Ok(tz) => settle_now
+                            .with_time_zone(tz)
+                            .strftime("%Y-%m-%d %H:%M:%S")
+                            .to_string(),
+                        Err(_) => settle_now.strftime("%Y-%m-%d %H:%M:%S").to_string(),
+                    };
+                    let alert = format!(
+                        "⚠ Cron watchdog '{name}' script failed\n\n{error}\n\nTime: {when}"
+                    );
+                    if let Err(delivery_error) =
+                        adapter.deliver(&claim.job, &alert, &claim.attempt_id).await
+                    {
+                        error = format!("{error} (alert delivery also failed: {delivery_error})");
+                    }
+                }
+                return self.settle_turn(home, claim, manual, Err(error), &settle_now, started);
+            }
+            let text = if outcome.output.trim().is_empty() || !parse_wake_gate(&outcome.output) {
+                "[SILENT]".to_owned()
+            } else {
+                outcome.output
+            };
+            return self
+                .settle_output(home, claim, manual, Ok(text), &settle_now, started)
+                .await;
+        }
+        let session_id = format!("cron-{}-{}", claim.job.id, claim.attempt_id);
+        let overrides = claim.job.turn_overrides();
+        let turn = self
+            .run_turn_guarded(
+                home,
+                &claim.job.id,
+                &claim.token,
+                &claim.attempt_id,
+                &session_id,
+                assembled,
+                &overrides,
+                tick_now,
+                started,
+            )
+            .await;
+        self.settle_output(home, claim, manual, turn, &settle_now, started)
+            .await
+    }
+
+    /// Assemble the run prompt for one job, executing any pre-run
+    /// script first (upstream prompt-build semantics): success with
+    /// output injects a `Script Output` context block; success with
+    /// EMPTY output returns `script_silent_empty = true` (upstream
+    /// returns None — no AI call, nothing to report) without even
+    /// assembling; failure injects a `Script Error` block carrying
+    /// only the vetted one-line summary (never captured output) and
+    /// the agent still runs to report it. `no_agent` jobs assemble
+    /// nothing (the script IS the job). The block rides the port's
+    /// extra-prompt lane, so the production port's tiered scan still
+    /// covers the assembled prompt before any claim — upstream
+    /// prepends the block ahead of the prompt; here it is appended
+    /// after the job payload inside the same scanned assembly.
+    async fn assemble_for_job(
+        &self,
+        home: &Path,
+        job: &Job,
+        extra_prompt: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        if job.no_agent {
+            return Ok((String::new(), false));
+        }
+        let mut extra_parts: Vec<String> = Vec::new();
+        if job.script.is_some() {
+            let outcome = self.run_script_pre_claim(home, job).await;
+            if outcome.success && outcome.output.trim().is_empty() {
+                return Ok((String::new(), true));
+            }
+            if outcome.success {
+                extra_parts.push(format!(
+                    "## Script Output\nThe following data was collected by a pre-run script. \
+                     Use it as context for your analysis.\n\n```\n{}\n```",
+                    outcome.output
+                ));
+            } else {
+                eprintln!(
+                    "hermes-agent cron: job {} pre-run script failed: {}",
+                    job.id, outcome.output
+                );
+                extra_parts.push(format!(
+                    "## Script Error\nThe data-collection script failed. Report this to the user; \
+                     its full output is in the Hermes log on this machine (`hermes logs errors`).\n\n```\n{}\n```",
+                    script_failure_summary(&outcome.output)
+                ));
+            }
+        }
+        if let Some(extra) = extra_prompt.filter(|e| !e.trim().is_empty()) {
+            extra_parts.push(extra.to_owned());
+        }
+        let extra = extra_parts.join("\n\n");
+        let assembled = self
+            .port
+            .assemble(home, job, (!extra.is_empty()).then_some(extra.as_str()))
+            .await?;
+        Ok((assembled, false))
+    }
+
     /// One agent-running tick over one profile home at `now`.
     ///
     /// Order per due job: assemble+scan (refusal claims nothing)
@@ -1130,28 +1726,36 @@ impl AgentCronRunner {
                 })
                 .collect());
         }
-        self.port
-            .preflight(home)
-            .await
-            .map_err(|e| CronError::InvalidState("cron turn preflight".into(), e))?;
+        // Tick-level preflight (missing API key skips the profile
+        // without burning attempts) — skipped only when every due
+        // job is `no_agent` (script-only jobs never reach a model,
+        // so a missing provider key must not block them).
+        let needs_preflight = due.is_empty() || due.iter().any(|job| !job.no_agent);
+        if needs_preflight {
+            self.port
+                .preflight(home)
+                .await
+                .map_err(|e| CronError::InvalidState("cron turn preflight".into(), e))?;
+        }
         let mut fired = Vec::new();
         'jobs: for scanned in due {
             let mut job = scanned;
-            let mut assembled = match self.port.assemble(home, &job, None).await {
-                Ok(prompt) => prompt,
-                Err(error) => {
-                    fired.push(TurnDueJob {
-                        scheduled_ts: job.next_due_ts.unwrap_or_default(),
-                        job,
-                        attempt_id: None,
-                        missed_count: 0,
-                        outcome: TurnTickOutcome::AssembleFailed,
-                        delivery_file: None,
-                        error: Some(error),
-                    });
-                    continue 'jobs;
-                }
-            };
+            let (mut assembled, mut script_silent_empty) =
+                match self.assemble_for_job(home, &job, None).await {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        fired.push(TurnDueJob {
+                            scheduled_ts: job.next_due_ts.unwrap_or_default(),
+                            job,
+                            attempt_id: None,
+                            missed_count: 0,
+                            outcome: TurnTickOutcome::AssembleFailed,
+                            delivery_file: None,
+                            error: Some(error),
+                        });
+                        continue 'jobs;
+                    }
+                };
             for round in 0..2u8 {
                 // Claim-time emergency-stop recheck: the pre-tick
                 // fence ran before assemble (an await), so a pause
@@ -1246,21 +1850,24 @@ impl AgentCronRunner {
                                 continue 'jobs;
                             }
                         }
-                        assembled = match self.port.assemble(home, &job, None).await {
-                            Ok(prompt) => prompt,
-                            Err(error) => {
-                                fired.push(TurnDueJob {
-                                    scheduled_ts: job.next_due_ts.unwrap_or(claim.scheduled_ts),
-                                    job,
-                                    attempt_id: Some(released_attempt),
-                                    missed_count: claim.missed_count,
-                                    outcome: TurnTickOutcome::AssembleFailed,
-                                    delivery_file: None,
-                                    error: Some(error),
-                                });
-                                continue 'jobs;
-                            }
-                        };
+                        let (new_assembled, new_silent) =
+                            match self.assemble_for_job(home, &job, None).await {
+                                Ok(pair) => pair,
+                                Err(error) => {
+                                    fired.push(TurnDueJob {
+                                        scheduled_ts: job.next_due_ts.unwrap_or(claim.scheduled_ts),
+                                        job,
+                                        attempt_id: Some(released_attempt),
+                                        missed_count: claim.missed_count,
+                                        outcome: TurnTickOutcome::AssembleFailed,
+                                        delivery_file: None,
+                                        error: Some(error),
+                                    });
+                                    continue 'jobs;
+                                }
+                            };
+                        assembled = new_assembled;
+                        script_silent_empty = new_silent;
                         continue;
                     }
                     let error = "job changed during run setup".to_owned();
@@ -1287,7 +1894,10 @@ impl AgentCronRunner {
                     });
                     continue 'jobs;
                 }
-                if claim.job.platform != "local" {
+                if claim.job.platform != "local"
+                    && !script_silent_empty
+                    && self.delivery_adapter(&claim.job.platform).is_none()
+                {
                     let error = format!(
                         "delivery to {} is not wired in this build",
                         claim.job.platform
@@ -1313,21 +1923,17 @@ impl AgentCronRunner {
                     });
                     continue 'jobs;
                 }
-                let session_id = format!("cron-{}-{}", claim.job.id, claim.attempt_id);
-                let turn = self
-                    .run_turn_guarded(
+                let settled = self
+                    .execute_claimed(
                         home,
-                        &claim.job.id,
-                        &claim.token,
-                        &claim.attempt_id,
-                        &session_id,
+                        &claim,
+                        false,
                         &assembled,
+                        script_silent_empty,
                         now,
                         started,
                     )
-                    .await;
-                let settled =
-                    self.settle_turn(home, &claim, false, turn, &fresh_now(now, started), started)?;
+                    .await?;
                 let outcome = settled.outcome;
                 let delivery_file = settled.delivery_file;
                 let error = settled.error;
@@ -1368,7 +1974,7 @@ impl AgentCronRunner {
         if let Some(notice) = estop_notice(home) {
             return Err(ManualRunRefusal::Estop(notice));
         }
-        if job.platform != "local" {
+        if job.platform != "local" && self.delivery_adapter(&job.platform).is_none() {
             return Err(ManualRunRefusal::NotWired(format!(
                 "delivery to {} is not wired in this build; job not run, nothing changed",
                 job.platform
@@ -1376,16 +1982,19 @@ impl AgentCronRunner {
         }
         // Preflight (missing API key etc.) before any claim, like
         // the tick path: a configuration error must refuse without
-        // burning an attempt, never settle a failed attempt.
-        self.port
-            .preflight(home)
-            .await
-            .map_err(ManualRunRefusal::Preflight)?;
+        // burning an attempt, never settle a failed attempt. Pinned
+        // jobs preflight against their pins; `no_agent` jobs never
+        // reach a model, so no provider preflight applies.
+        if !job.no_agent {
+            self.port
+                .preflight_with_overrides(home, &job.turn_overrides())
+                .await
+                .map_err(ManualRunRefusal::Preflight)?;
+        }
         let started = Instant::now();
         let mut current = job.clone();
-        let mut assembled = self
-            .port
-            .assemble(home, &current, extra_prompt)
+        let (mut assembled, mut script_silent_empty) = self
+            .assemble_for_job(home, &current, extra_prompt)
             .await
             .map_err(ManualRunRefusal::Blocked)?;
         for round in 0..2u8 {
@@ -1445,11 +2054,12 @@ impl AgentCronRunner {
                     }
                     current = jobs_fresh(home, &claim.job.id)
                         .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
-                    assembled = self
-                        .port
-                        .assemble(home, &current, extra_prompt)
+                    let (new_assembled, new_silent) = self
+                        .assemble_for_job(home, &current, extra_prompt)
                         .await
                         .map_err(ManualRunRefusal::Blocked)?;
+                    assembled = new_assembled;
+                    script_silent_empty = new_silent;
                     continue;
                 }
                 let error = "job changed during run setup".to_owned();
@@ -1477,21 +2087,17 @@ impl AgentCronRunner {
                     error: Some(error),
                 });
             }
-            let session_id = format!("cron-{}-{}", claim.job.id, claim.attempt_id);
-            let turn = self
-                .run_turn_guarded(
+            let settled = self
+                .execute_claimed(
                     home,
-                    &claim.job.id,
-                    &claim.token,
-                    &claim.attempt_id,
-                    &session_id,
+                    &claim,
+                    true,
                     &assembled,
+                    script_silent_empty,
                     now,
                     started,
                 )
-                .await;
-            let settled = self
-                .settle_turn(home, &claim, true, turn, &fresh_now(now, started), started)
+                .await
                 .map_err(|e| ManualRunRefusal::Store(e.to_string()))?;
             let outcome = settled.outcome;
             let delivery_file = settled.delivery_file;

@@ -25,26 +25,28 @@
 //!    text-only reply books `crashed` (protocol violation),
 //!    never done.
 //!
-//! Caps (daemon v1): `kanban.max_in_progress_per_profile` from
-//! the profile's `config.yaml` bounds the board tick; absent,
-//! [`DEFAULT_KANBAN_PER_PROFILE_CAP`] applies with a one-time
-//! startup note per profile. The cap is board-wide (assignee-
-//! aware accounting beyond the board tick is deferred).
+//! Caps: `kanban.max_spawn` when set bounds the board tick as a
+//! live per-board concurrency cap (the dispatcher
+//! `max_concurrency`); otherwise
+//! `kanban.max_in_progress_per_profile` bounds it board-wide,
+//! and absent that [`DEFAULT_KANBAN_PER_PROFILE_CAP`] applies
+//! with a one-time startup note per profile. The per-profile cap
+//! is ALSO enforced per-assignee inside the tick ([`TickCaps`],
+//! upstream `skipped_per_profile_capped` bucket) when set.
 //! `kanban.failure_limit` maps onto the dispatcher breaker.
-//! `kanban.dry_run: true` is refused honestly: no dry-run tick
-//! exists in this build, so the profile is skipped (warned
-//! once) and nothing is claimed. `kanban.max_in_progress`
-//! (host-wide) is enforced across profiles when set in any
-//! profile's `config.yaml`: at each board decision the accounted
-//! total is RUNNING rows across ALL boards (persisted claims,
-//! including other drivers' and still-running work) plus the
-//! shared in-flight worker count plus claims this driver
-//! already made this cycle; a profile whose share would exceed
-//! the cap is skipped (logged). Board order rotates per cycle
-//! so a busy first profile cannot starve later ones. When
-//! unset, only the per-profile caps bound dispatch (the serve
-//! startup line says so). `kanban.max_spawn` (per-tick spawns)
-//! is not honored on this path — flagged here, not silent.
+//! `kanban.dry_run: true` runs a real dry tick: would-spawn is
+//! previewed and logged, nothing is claimed, and the worker
+//! factory is never invoked (nor the transport preflighted).
+//! `kanban.max_in_progress` (host-wide) is enforced across
+//! profiles when set in any profile's `config.yaml`: at each
+//! board decision the accounted total is RUNNING rows across ALL
+//! boards (persisted claims, including other drivers' and
+//! still-running work) plus the shared in-flight worker count
+//! plus claims this driver already made this cycle; a profile
+//! whose share would exceed the cap is skipped (logged). Board
+//! order rotates per cycle so a busy first profile cannot
+//! starve later ones. When unset, only the per-profile/spawn
+//! caps bound dispatch (the serve startup line says so).
 //! Shutdown latches: once latched, no further board is claimed
 //! and no new worker turn starts (a claimed-but-not-started
 //! worker returns a free-requeue `Cancelled`).
@@ -58,7 +60,7 @@ use std::time::Duration;
 
 use hermes_kanban::{
     DEFAULT_CLAIM_TTL_SECONDS, DEFAULT_FAILURE_LIMIT, DONE_GATE_REFUSAL, Dispatcher, KanbanDb,
-    TickResult, WorkerContext, WorkerFn, WorkerOutcome, now_unix,
+    KanbanWorkerIdentity, TickCaps, TickResult, WorkerContext, WorkerFn, WorkerOutcome, now_unix,
 };
 
 use crate::ShutdownReceiver;
@@ -129,6 +131,9 @@ pub struct KanbanDaemonConfig {
     /// Host-wide cap (`kanban.max_in_progress`), enforced across
     /// profiles by the driver when set (see module docs).
     pub max_in_progress: Option<usize>,
+    /// Per-board live concurrency bound (`kanban.max_spawn`):
+    /// already-running tasks count against it.
+    pub max_spawn: Option<usize>,
     pub failure_limit: Option<i64>,
     pub dry_run: bool,
 }
@@ -148,6 +153,7 @@ impl KanbanDaemonConfig {
         Self {
             max_in_progress_per_profile: positive_usize("max_in_progress_per_profile"),
             max_in_progress: positive_usize("max_in_progress"),
+            max_spawn: positive_usize("max_spawn"),
             failure_limit: positive_usize("failure_limit").map(|n| n as i64),
             dry_run: section
                 .and_then(|s| s.get("dry_run"))
@@ -184,6 +190,134 @@ pub fn build_kanban_worker_prompt(ctx: &WorkerContext) -> String {
         "Complete this kanban task.\n\nTask: {}\n\nTitle: {}\n\nBody:\n{}\n\n{}",
         ctx.task_id, ctx.title, body, KANBAN_DONE_PROTOCOL
     )
+}
+
+/// The dispatcher grant for one claimed run, in tool-config form
+/// (upstream `HERMES_KANBAN_TASK` / `HERMES_KANBAN_RUN_ID` /
+/// `HERMES_KANBAN_CLAIM_LOCK`): the driver owns the grant; turn
+/// integration wires it into kanban tool registration per turn.
+pub fn kanban_worker_identity(ctx: &WorkerContext) -> KanbanWorkerIdentity {
+    KanbanWorkerIdentity {
+        task_id: ctx.task_id.clone(),
+        run_id: Some(ctx.run_id),
+        claim_lock: Some(ctx.claim_lock.clone()),
+    }
+}
+
+/// Worker prompt from the kernel's capped `build_worker_context`
+/// (header, body, attachments, prior attempts, parent handoffs,
+/// comments — upstream worker-context parity) plus the driver-
+/// owned identity lines and the done protocol. Falls back to
+/// [`build_kanban_worker_prompt`] with an honest log line when
+/// the board cannot be opened or rendered.
+pub fn build_kanban_worker_prompt_for(db_path: &Path, ctx: &WorkerContext) -> String {
+    match KanbanDb::open(db_path) {
+        Ok(db) => match db.build_worker_context(&ctx.task_id, now_unix()) {
+            Ok(context) => {
+                let identity = kanban_worker_identity(ctx);
+                format!(
+                    "{context}\nWorker identity (dispatcher grant): \
+                     HERMES_KANBAN_TASK={} HERMES_KANBAN_RUN_ID={} \
+                     HERMES_KANBAN_CLAIM_LOCK={}\n\n{}",
+                    identity.task_id,
+                    identity.run_id.unwrap_or_default(),
+                    identity.claim_lock.as_deref().unwrap_or_default(),
+                    KANBAN_DONE_PROTOCOL
+                )
+            }
+            Err(error) => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: cannot render worker context for task {} from {} ({error}); falling back to title/body prompt",
+                    ctx.task_id,
+                    db_path.display()
+                );
+                build_kanban_worker_prompt(ctx)
+            }
+        },
+        Err(error) => {
+            eprintln!(
+                "hermes-agent gateway: kanban: cannot open board {} for worker context ({error}); falling back to title/body prompt",
+                db_path.display()
+            );
+            build_kanban_worker_prompt(ctx)
+        }
+    }
+}
+
+/// Host-plumbing env names a kanban worker may inherit from the
+/// dispatcher process (upstream `kanban_worker_env._HOST_NAMES`,
+/// trimmed to the names this build's subprocess tools read).
+/// Everything else — profile secrets included — is dropped.
+const WORKER_ENV_HOST_NAMES: [&str; 28] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "TZ",
+    "LANG",
+    "LANGUAGE",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSH_AUTH_SOCK",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+];
+
+/// Build the environment for one kanban worker turn: `base_env`
+/// reduced to host plumbing (`LC_*` included), then the profile
+/// home and the dispatcher grant stamped on top (upstream
+/// spawn-env shape: allowlist, never a scrub of known secret
+/// names). Turn integration passes this to subprocess tooling;
+/// in-process turns carry the same grant via
+/// [`kanban_worker_identity`].
+pub fn kanban_worker_env(
+    ctx: &WorkerContext,
+    profile_home: &Path,
+    db_path: &Path,
+    base_env: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (key, value) in base_env {
+        let upper = key.to_ascii_uppercase();
+        if WORKER_ENV_HOST_NAMES.contains(&upper.as_str()) || upper.starts_with("LC_") {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    let identity = kanban_worker_identity(ctx);
+    out.insert(
+        "HERMES_HOME".to_string(),
+        profile_home.display().to_string(),
+    );
+    out.insert(
+        "HERMES_KANBAN_DB".to_string(),
+        db_path.display().to_string(),
+    );
+    out.insert("HERMES_KANBAN_TASK".to_string(), identity.task_id);
+    out.insert(
+        "HERMES_KANBAN_RUN_ID".to_string(),
+        identity.run_id.unwrap_or_default().to_string(),
+    );
+    if let Some(claim_lock) = identity.claim_lock {
+        out.insert("HERMES_KANBAN_CLAIM_LOCK".to_string(), claim_lock);
+    }
+    out.insert("HERMES_SESSION_SOURCE".to_string(), "kanban".to_string());
+    out
 }
 
 /// One claimed run currently executing in a worker, tracked
@@ -540,7 +674,7 @@ impl WorkerFn for ProductionKanbanWorker {
                     &secrets,
                     &self.info.skills_roots(),
                     &format!("kanban-{}", ctx.task_id),
-                    &build_kanban_worker_prompt(ctx),
+                    &build_kanban_worker_prompt_for(&self.db_path, ctx),
                     "kanban",
                     cancel,
                 ))
@@ -703,8 +837,9 @@ impl KanbanDriver {
     /// One cycle at `now` (epoch seconds): tick every profile
     /// board that exists, under its dispatch lock. Returns
     /// `(profile, outcome)` for boards actually considered
-    /// (absent boards, dry-run refusals, preflight/open failures
-    /// produce no entry — they are warned once instead).
+    /// (absent boards and preflight/open failures produce no
+    /// entry — they are warned once instead; `kanban.dry_run`
+    /// profiles report a dry-preview `Ran` outcome).
     ///
     /// Synchronous by design (the dispatcher and worker seams are
     /// sync; the production worker owns a runtime and `block_on`s
@@ -754,16 +889,14 @@ impl KanbanDriver {
                 continue;
             }
             let cfg = KanbanDaemonConfig::at(&info.home);
-            if cfg.dry_run {
-                if self.dry_run_warned.insert(info.home.clone()) {
-                    eprintln!(
-                        "hermes-agent gateway: warning: kanban dispatcher: profile {} has kanban.dry_run=true; dry-run dispatch is not supported in this build, so nothing was dispatched for this profile",
-                        info.home.display()
-                    );
-                }
-                continue;
+            if cfg.dry_run && self.dry_run_warned.insert(info.home.clone()) {
+                eprintln!(
+                    "hermes-agent gateway: kanban dispatcher: profile {} has kanban.dry_run=true; previewing dispatch without claiming or spawning",
+                    info.home.display()
+                );
             }
             if !self.skip_preflight
+                && !cfg.dry_run
                 && let Err(error) = hermes_agent::turn_factory::cron_preflight(
                     &info.home,
                     info.python_root.as_deref(),
@@ -822,6 +955,9 @@ impl KanbanDriver {
             let per_profile_cap = cfg
                 .max_in_progress_per_profile
                 .unwrap_or(DEFAULT_KANBAN_PER_PROFILE_CAP);
+            // Board bound: `kanban.max_spawn` when set, else the
+            // per-profile cap as the daemon-v1 board bound.
+            let board_bound = cfg.max_spawn.unwrap_or(per_profile_cap);
             let effective_cap = match host_cap {
                 Some(cap) => {
                     // Accounted = RUNNING rows across all boards
@@ -844,9 +980,9 @@ impl KanbanDriver {
                         );
                         continue;
                     }
-                    per_profile_cap.min(remaining as usize)
+                    board_bound.min(remaining as usize)
                 }
-                None => per_profile_cap,
+                None => board_bound,
             };
             let dispatcher = Dispatcher {
                 max_concurrency: effective_cap,
@@ -858,9 +994,33 @@ impl KanbanDriver {
             // with the same limit the dispatcher books with.
             self.slot
                 .set_failure_limit(cfg.failure_limit.unwrap_or(DEFAULT_FAILURE_LIMIT));
-            let worker = (self.factory)(&info, &db_path);
-            match dispatcher.tick(&db, worker.as_ref(), now) {
+            let tick_caps = TickCaps {
+                max_in_progress_per_profile: cfg.max_in_progress_per_profile,
+                ..Default::default()
+            };
+            let tick_result = if cfg.dry_run {
+                // Dry preview: factory never invoked, worker never
+                // runs, nothing claimed (kernel dry tick).
+                let noop = |_: &WorkerContext| WorkerOutcome::Cancelled {
+                    reason: "kanban dry-run preview; worker never invoked".to_owned(),
+                };
+                dispatcher.tick_with_caps(&db, &noop, now, &tick_caps, true)
+            } else {
+                let worker = (self.factory)(&info, &db_path);
+                dispatcher.tick_with_caps(&db, worker.as_ref(), now, &tick_caps, false)
+            };
+            match tick_result {
                 Ok(result) => {
+                    if result.dry_run {
+                        eprintln!(
+                            "hermes-agent gateway: kanban: profile {} dry-run preview: would_spawn={} would_promote={} would_reclaim={} skipped_per_profile_capped={} (nothing claimed)",
+                            info.name,
+                            result.would_spawn.len(),
+                            result.promoted,
+                            result.lease_expired,
+                            result.skipped_per_profile_capped.len()
+                        );
+                    }
                     host_claimed += result.claimed;
                     if result.claimed > 0 || result.promoted > 0 || result.lease_expired > 0 {
                         eprintln!(
@@ -1149,7 +1309,7 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_config_refuses_dispatch_and_claims_nothing() {
+    fn dry_run_config_previews_dispatch_and_claims_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let task_id = seed_task(&root, "dry work");
@@ -1157,13 +1317,124 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut drv = driver(root.clone(), seen.clone());
         let outcomes = drv.tick_cycle_at(T0 + 60);
-        assert!(outcomes.is_empty(), "refused profile yields no outcome");
-        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(outcomes.len(), 1, "dry profile yields a preview outcome");
+        let KanbanTickOutcome::Ran(result) = &outcomes[0].1 else {
+            panic!("expected Ran, got {:?}", outcomes[0].1);
+        };
+        assert!(result.dry_run, "{result:?}");
+        assert_eq!(result.claimed, 0, "{result:?}");
+        assert_eq!(
+            result.would_spawn,
+            vec![(task_id.clone(), String::new())],
+            "{result:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "worker factory never ran");
         let db = KanbanDb::open(&root.join("kanban.db")).unwrap();
         assert_eq!(
             db.get_task(&task_id).unwrap().unwrap().status,
             TaskStatus::Ready
         );
+    }
+
+    #[test]
+    fn max_spawn_config_bounds_board_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for i in 0..3 {
+            seed_task(&root, &format!("spawn{i}"));
+        }
+        std::fs::write(
+            root.join("config.yaml"),
+            "kanban:\n  max_spawn: 2\n  max_in_progress_per_profile: 5\n",
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen.clone());
+        let outcomes = drv.tick_cycle_at(T0 + 60);
+        let KanbanTickOutcome::Ran(result) = &outcomes[0].1 else {
+            panic!("expected Ran, got {:?}", outcomes[0].1);
+        };
+        assert_eq!(result.done, 2, "max_spawn bound the board: {result:?}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn worker_env_scrubs_secrets_and_stamps_grant() {
+        let ctx = WorkerContext {
+            task_id: "t_1234abcd".into(),
+            run_id: 7,
+            claim_lock: "lock-xyz".into(),
+            claim_expires: T0 + 900,
+            assignee: Some("worker-a".into()),
+            title: "t".into(),
+            body: None,
+            attempt_failures: 0,
+        };
+        let mut base = std::collections::BTreeMap::new();
+        base.insert("PATH".into(), "/usr/bin".into());
+        base.insert("LC_ALL".into(), "C.UTF-8".into());
+        base.insert("OPENAI_API_KEY".into(), "sk-secret".into());
+        base.insert("SOME_RANDOM_TOKEN".into(), "tok".into());
+        base.insert("HERMES_KANBAN_TASK".into(), "t_inherited".into());
+        let env = kanban_worker_env(
+            &ctx,
+            Path::new("/profiles/worker-a"),
+            Path::new("/profiles/worker-a/kanban.db"),
+            &base,
+        );
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(env.get("LC_ALL").map(String::as_str), Some("C.UTF-8"));
+        assert!(
+            !env.contains_key("OPENAI_API_KEY"),
+            "secret dropped: {env:?}"
+        );
+        assert!(
+            !env.contains_key("SOME_RANDOM_TOKEN"),
+            "unknown dropped: {env:?}"
+        );
+        assert_eq!(
+            env.get("HERMES_KANBAN_TASK").map(String::as_str),
+            Some("t_1234abcd"),
+            "grant stamps over inherited value"
+        );
+        assert_eq!(
+            env.get("HERMES_KANBAN_RUN_ID").map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            env.get("HERMES_KANBAN_CLAIM_LOCK").map(String::as_str),
+            Some("lock-xyz")
+        );
+        assert_eq!(
+            env.get("HERMES_HOME").map(String::as_str),
+            Some("/profiles/worker-a")
+        );
+        let identity = kanban_worker_identity(&ctx);
+        assert_eq!(identity.task_id, "t_1234abcd");
+        assert_eq!(identity.run_id, Some(7));
+    }
+
+    #[test]
+    fn worker_prompt_for_uses_kernel_context_and_identity_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let task_id = seed_task(&root, "contextual work");
+        let ctx = WorkerContext {
+            task_id: task_id.clone(),
+            run_id: 3,
+            claim_lock: "lock-1".into(),
+            claim_expires: T0 + 900,
+            assignee: None,
+            title: "contextual work".into(),
+            body: Some("details here".into()),
+            attempt_failures: 0,
+        };
+        let prompt = build_kanban_worker_prompt_for(&root.join("kanban.db"), &ctx);
+        assert!(prompt.contains("# Kanban task"), "{prompt}");
+        assert!(prompt.contains("details here"), "{prompt}");
+        assert!(prompt.contains("HERMES_KANBAN_TASK="), "{prompt}");
+        assert!(prompt.contains("HERMES_KANBAN_RUN_ID=3"), "{prompt}");
+        assert!(prompt.contains(KANBAN_DONE_PROTOCOL), "{prompt}");
     }
 
     #[test]
@@ -1285,12 +1556,13 @@ mod tests {
         let cfg_home = tempfile::tempdir().unwrap();
         std::fs::write(
             cfg_home.path().join("config.yaml"),
-            "kanban:\n  max_in_progress_per_profile: 4\n  max_in_progress: 7\n  failure_limit: 3\n",
+            "kanban:\n  max_in_progress_per_profile: 4\n  max_in_progress: 7\n  max_spawn: 9\n  failure_limit: 3\n",
         )
         .unwrap();
         let cfg = KanbanDaemonConfig::at(cfg_home.path());
         assert_eq!(cfg.max_in_progress_per_profile, Some(4));
         assert_eq!(cfg.max_in_progress, Some(7));
+        assert_eq!(cfg.max_spawn, Some(9));
         assert_eq!(cfg.failure_limit, Some(3));
         assert!(!cfg.dry_run);
     }

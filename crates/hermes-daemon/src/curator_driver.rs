@@ -1,0 +1,1608 @@
+//! Curator idle auto-run driver: one skill-maintenance pass per
+//! profile on an hourly poll (upstream gateway housekeeping
+//! "Curator tick": 60 ticks of the 60 s housekeeping interval),
+//! until shutdown.
+//!
+//! Eligibility mirrors upstream `agent/curator.py::maybe_run_curator`
+//! gates, in order:
+//! 1. `curator.enabled` (config, default on) and not paused
+//!    (`<home>/skills/.curator_state` `paused`).
+//! 2. Interval due: `last_run_at` present and at least
+//!    `curator.interval_hours` old (default 168). A missing or
+//!    unparseable `last_run_at` seeds `last_run_at = now` with the
+//!    upstream seed summary and defers one interval
+//!    (`agent/idle_schedule.py::interval_due`), so a fresh profile
+//!    is never pruned on its first tick.
+//! 3. Idle: measured chat inactivity at least
+//!    `curator.min_idle_hours` (default 2). Production measurement
+//!    mirrors the Desktop serve host
+//!    (`hermes_cli/web_server_sessions.py`): now minus the newest
+//!    of the daemon start and the profile's latest session
+//!    activity (`sessions.last_activity_at`, falling back to
+//!    `started_at`) in its own `state.db`. (The Python gateway
+//!    housekeeping pass instead passes `idle_for_seconds=inf`;
+//!    this daemon has real session stores to measure, so it
+//!    measures.) The emergency stop is checked before any state
+//!    write: an engaged estop (`hermes_agent::policy`) skips the
+//!    profile entirely.
+//! 4. Claim: the cross-process run claim at
+//!    `<home>/skills/.locks/curator-run` (upstream
+//!    `idle_schedule.claim_run`: O_EXCL create with an owner
+//!    record, guard-file flock around unlink, dead-owner takeover,
+//!    3600 s stale takeover when the owner is unprovable). A held
+//!    claim skips the cycle honestly; the claim is released after
+//!    the pass (and on drop).
+//!
+//! The pass itself is the deterministic prune composition the CLI
+//! runs (`hermes-cli` `run_curator_run`): pre-run snapshot
+//! (`curator.backup`, failure aborts before any transition),
+//! `hermes_skills::apply_automatic_transitions` over the profile's
+//! own ledger/discovery with cron-referenced skills protected,
+//! a `logs/curator/<stamp>/run.json` + `REPORT.md` report, and the
+//! `.curator_state` bump (`last_run_at`, `run_count`,
+//! `last_run_summary`, `last_run_duration_seconds`,
+//! `last_report_path`). A corrupt ledger, unreadable state file,
+//! or failed snapshot fails the profile's cycle loudly and bumps
+//! nothing; a failed state save after applied transitions is
+//! reported as such, never claimed as a clean run.
+//!
+//! Named limitation: the LLM consolidation fork
+//! (`curator.consolidate`) is not wired in this daemon — the fork
+//! runner (restricted staging registry + turn) lives in the CLI
+//! binary crate. When `curator.consolidate` is on, the prune pass
+//! still runs and the summary records
+//! `llm: skipped (consolidation fork not wired in daemon driver)`;
+//! no merge is ever claimed. Upstream default is consolidate-off,
+//! so prune-only is the normal path.
+
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use crate::ShutdownReceiver;
+use crate::cron_ticker::{ProfileInfo, enumerate_profiles};
+
+/// Driver poll cadence in seconds (upstream gateway housekeeping
+/// curator tick: every 60th 60 s housekeeping tick).
+pub const CURATOR_DRIVER_INTERVAL_SECS: u64 = 3600;
+/// Default `curator.interval_hours` (upstream
+/// `DEFAULT_INTERVAL_HOURS` = 24 * 7).
+pub const CURATOR_DEFAULT_INTERVAL_HOURS: u64 = 168;
+/// Default `curator.min_idle_hours` (upstream
+/// `DEFAULT_MIN_IDLE_HOURS`).
+pub const CURATOR_DEFAULT_MIN_IDLE_HOURS: f64 = 2.0;
+/// Default `curator.stale_after_days` (upstream
+/// `DEFAULT_STALE_AFTER_DAYS`).
+pub const CURATOR_DEFAULT_STALE_DAYS: u64 = 14;
+/// Default `curator.archive_after_days` (upstream
+/// `DEFAULT_ARCHIVE_AFTER_DAYS`).
+pub const CURATOR_DEFAULT_ARCHIVE_DAYS: u64 = 30;
+/// Claim staleness in seconds (upstream `_CLAIM_STALE_SECONDS` /
+/// `CLAIM_STALE_SECONDS`): an unprovable owner's claim older than
+/// this counts as crashed.
+pub const CURATOR_CLAIM_STALE_SECS: i64 = 3600;
+/// Seed summary persisted on first observation (upstream
+/// `should_run_now` seed text, verbatim).
+pub const CURATOR_SEED_SUMMARY: &str = "deferred first run \u{2014} curator seeded, will run after one interval; use `hermes curator run --dry-run` to preview now";
+/// Summary suffix recorded when consolidation is configured but
+/// the fork is not wired in this daemon (never a fake merge).
+pub const CURATOR_CONSOLIDATION_UNWIRED_NOTE: &str =
+    "llm: skipped (consolidation fork not wired in daemon driver)";
+
+/// `<home>/skills/.curator_state` (upstream `_state_file`).
+pub fn curator_state_path(home: &Path) -> PathBuf {
+    home.join("skills").join(".curator_state")
+}
+
+/// `<home>/skills/.locks/curator-run` (upstream `_run_claim_path`).
+pub fn curator_claim_path(home: &Path) -> PathBuf {
+    home.join("skills").join(".locks").join("curator-run")
+}
+
+/// `curator:` config section of one profile home with upstream
+/// defaults (bounded day/hour counts floor at their default when
+/// < 1, upstream `_bounded_count`; the driver additionally warns
+/// once per bad value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CuratorConfig {
+    pub enabled: bool,
+    pub interval_hours: u64,
+    pub min_idle_hours: f64,
+    pub stale_after_days: u64,
+    pub archive_after_days: u64,
+    pub consolidate: bool,
+    pub backup_enabled: bool,
+    pub backup_keep: usize,
+}
+
+const BOUNDED_KEYS: [(&str, u64); 3] = [
+    ("interval_hours", CURATOR_DEFAULT_INTERVAL_HOURS),
+    ("stale_after_days", CURATOR_DEFAULT_STALE_DAYS),
+    ("archive_after_days", CURATOR_DEFAULT_ARCHIVE_DAYS),
+];
+
+fn bounded_count(section: &serde_json::Value, key: &str, default: u64) -> u64 {
+    section
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| *n >= 1)
+        .unwrap_or(default)
+}
+
+impl CuratorConfig {
+    pub fn at(home: &Path) -> Self {
+        let text = std::fs::read_to_string(home.join("config.yaml")).unwrap_or_default();
+        let value = hermes_yaml::parse_yaml_to_value(&text).unwrap_or(serde_json::Value::Null);
+        let section = value
+            .get("curator")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let backup = section
+            .get("backup")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        Self {
+            enabled: section
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            interval_hours: bounded_count(
+                &section,
+                "interval_hours",
+                CURATOR_DEFAULT_INTERVAL_HOURS,
+            ),
+            min_idle_hours: section
+                .get("min_idle_hours")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(CURATOR_DEFAULT_MIN_IDLE_HOURS),
+            stale_after_days: bounded_count(
+                &section,
+                "stale_after_days",
+                CURATOR_DEFAULT_STALE_DAYS,
+            ),
+            archive_after_days: bounded_count(
+                &section,
+                "archive_after_days",
+                CURATOR_DEFAULT_ARCHIVE_DAYS,
+            ),
+            consolidate: section
+                .get("consolidate")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            backup_enabled: backup
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            backup_keep: backup
+                .get("keep")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|n| *n >= 1)
+                .map(|n| n as usize)
+                .unwrap_or(hermes_skills::DEFAULT_BACKUP_KEEP),
+        }
+    }
+}
+
+/// Epoch seconds for an ISO-8601 stamp. A trailing `Z` and numeric
+/// offsets parse directly; a naive stamp is read as UTC (upstream
+/// `interval_due` replaces a missing tzinfo with UTC). `None` when
+/// unparseable — the caller treats that as "never run" (seed),
+/// matching upstream `parse_iso`.
+fn parse_iso_epoch(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(zoned) = text.parse::<jiff::ZonedDateTime>() {
+        return Some(zoned.timestamp().as_second());
+    }
+    if let Ok(ts) = text.parse::<jiff::Timestamp>() {
+        return Some(ts.as_second());
+    }
+    let naive = if text.len() == 10 {
+        format!("{text}T00:00:00")
+    } else {
+        text.to_owned()
+    };
+    format!("{naive}+00:00")
+        .parse::<jiff::ZonedDateTime>()
+        .ok()
+        .map(|zoned| zoned.timestamp().as_second())
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for an epoch second (UTC).
+fn format_iso_epoch(epoch: i64) -> String {
+    match jiff::Timestamp::from_second(epoch) {
+        Ok(ts) => ts.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// `YYYYMMDD-HHMMSS` report-stamp for an epoch second (UTC).
+fn format_stamp(epoch: i64) -> String {
+    match jiff::Timestamp::from_second(epoch) {
+        Ok(ts) => ts.strftime("%Y%m%d-%H%M%S").to_string(),
+        Err(_) => "unknown".to_owned(),
+    }
+}
+
+/// Default `.curator_state` object (upstream `load_state` base).
+fn curator_state_defaults() -> serde_json::Value {
+    serde_json::json!({
+        "last_run_at": null,
+        "last_run_duration_seconds": null,
+        "last_run_summary": null,
+        "last_run_summary_shown_at": null,
+        "last_report_path": null,
+        "paused": false,
+        "run_count": 0,
+    })
+}
+
+/// Load `<home>/skills/.curator_state`. Missing reads as defaults;
+/// corrupt/non-object/other-IO is `Err` (the CLI's curator refuses
+/// on unreadable state rather than overwriting it — mirrored so a
+/// damaged file is left byte-identical and named, never seeded
+/// over).
+fn load_curator_state(home: &Path) -> Result<serde_json::Value, String> {
+    let path = curator_state_path(home);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(value @ serde_json::Value::Object(_)) => Ok(value),
+                Ok(_) => Err(format!(
+                    "curator state at {} is not a JSON object",
+                    path.display()
+                )),
+                Err(e) => Err(format!(
+                    "curator state at {} is unreadable ({e})",
+                    path.display()
+                )),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(curator_state_defaults()),
+        Err(e) => Err(format!(
+            "curator state at {} cannot be read ({e})",
+            path.display()
+        )),
+    }
+}
+
+/// Save `<home>/skills/.curator_state` atomically (pretty JSON +
+/// trailing newline, mode preserved/`0644` — the dashboard pause
+/// writer's shape).
+fn save_curator_state(home: &Path, state: &serde_json::Value) -> Result<(), String> {
+    let path = curator_state_path(home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let mut text = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("cannot encode curator state: {e}"))?;
+    text.push('\n');
+    hermes_config::atomic_write_preserving_mode(&path, text.as_bytes(), 0o644)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------------
+// Cross-process run claim (upstream `agent/idle_schedule.py`).
+//
+// The claim file at `<home>/skills/.locks/curator-run` is created
+// O_EXCL with an owner record `{pid, start, machine, image}`;
+// every unlink happens under the `<claim>.guard` file lock so a
+// takeover never removes a fresh claim. A claim whose owner is
+// provably dead (pid gone, pid reused, or this pid's pre-exec
+// image) is taken over at once; a live owner's claim never is;
+// when the owner cannot be proven either way (other machine, no
+// procfs), a claim older than [`CURATOR_CLAIM_STALE_SECS`] counts
+// as crashed. When the lock dir cannot be created the pass runs
+// anyway (upstream), logged here rather than silently.
+// ---------------------------------------------------------------------
+
+/// Per-process-image token for claim owner records (upstream
+/// `_IMAGE`): unique per driver construction.
+fn new_image_token() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mixed = nanos
+        ^ ((std::process::id() as u128) << 64)
+        ^ ((COUNTER.fetch_add(1, Ordering::SeqCst) as u128) << 32);
+    format!("{mixed:032x}")
+}
+
+/// This machine's boot identity: the kernel boot id where procfs
+/// exposes it, else empty (owner then unprovable — the stale
+/// takeover path, upstream parity for hosts without a machine
+/// identity).
+fn machine_token() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Process start token from `/proc/<pid>/stat` field 22
+/// (starttime in clock ticks since boot). `None` when procfs or
+/// the process is unavailable.
+fn proc_start_token(pid: u32) -> Option<String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = text.rsplit(')').next()?;
+    // Fields after comm start at field 3 (state); starttime is
+    // field 22, i.e. index 19 in the remainder.
+    rest.split_whitespace().nth(19).map(str::to_owned)
+}
+
+fn procfs_available() -> bool {
+    std::fs::read_to_string("/proc/self/stat").is_ok()
+}
+
+/// Whether a claim owner still runs: `Some(true)` alive,
+/// `Some(false)` provably dead, `None` unprovable (upstream
+/// `_owner_alive`).
+fn claim_owner_alive(owner: Option<&serde_json::Value>, image: &str) -> Option<bool> {
+    let pid = owner?.get("pid")?.as_i64()?;
+    if pid <= 0 {
+        return None;
+    }
+    let start = owner?.get("start").and_then(serde_json::Value::as_str)?;
+    let machine = owner
+        .and_then(|o| o.get("machine"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let mine = machine_token();
+    if machine.is_empty() || mine.is_empty() || machine != mine {
+        return None;
+    }
+    if pid as u32 == std::process::id() {
+        let recorded_image = owner
+            .and_then(|o| o.get("image"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(recorded) = recorded_image
+            && recorded != image
+        {
+            // Claim taken by this pid's image before an exec,
+            // which never released it: provably abandoned.
+            return Some(false);
+        }
+        return Some(true);
+    }
+    let pid_u32 = u32::try_from(pid).ok()?;
+    match proc_start_token(pid_u32) {
+        Some(live_start) => Some(live_start == start),
+        None => procfs_available().then_some(false),
+    }
+}
+
+fn read_claim_owner(lock_path: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(lock_path).ok()?;
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(value @ serde_json::Value::Object(_)) => Some(value),
+        _ => None,
+    }
+}
+
+/// Whether the existing claim at `lock_path` may be taken over
+/// (upstream `_abandoned`).
+fn claim_abandoned(lock_path: &Path, now_epoch: i64, image: &str) -> bool {
+    match claim_owner_alive(read_claim_owner(lock_path).as_ref(), image) {
+        Some(alive) => !alive,
+        None => {
+            let modified = std::fs::metadata(lock_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            match modified {
+                Some(mtime) => now_epoch - mtime > CURATOR_CLAIM_STALE_SECS,
+                None => false,
+            }
+        }
+    }
+}
+
+fn guard_lock_path(lock_path: &Path) -> PathBuf {
+    let file_name = lock_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "curator-run".to_owned());
+    lock_path.with_file_name(format!("{file_name}.guard"))
+}
+
+/// One claimant's handle on the run claim. `held == false` is the
+/// upstream "lock dir cannot be created, run anyway" fallback:
+/// the pass proceeds but there is nothing to release.
+struct ClaimHandle {
+    lock_path: PathBuf,
+    image: String,
+    held: bool,
+}
+
+impl ClaimHandle {
+    fn release(&self) {
+        if !self.held {
+            return;
+        }
+        let guard_path = guard_lock_path(&self.lock_path);
+        let Ok(guard_file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&guard_path)
+        else {
+            return;
+        };
+        let mut guard = fd_lock::RwLock::new(guard_file);
+        let Ok(_held) = guard.write() else {
+            return;
+        };
+        let owner = read_claim_owner(&self.lock_path);
+        let own_pid = std::process::id() as i64;
+        let recorded = owner
+            .as_ref()
+            .and_then(|o| o.get("pid"))
+            .and_then(serde_json::Value::as_i64);
+        let recorded_image = owner
+            .as_ref()
+            .and_then(|o| o.get("image"))
+            .and_then(serde_json::Value::as_str);
+        let mine = owner.is_none()
+            || (recorded == Some(own_pid) && recorded_image.is_none_or(|img| img == self.image));
+        if mine {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+impl Drop for ClaimHandle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Outcome of a claim attempt.
+enum ClaimOutcome {
+    Held(ClaimHandle),
+    /// A live (or unprovably-live, non-stale) owner holds the claim.
+    Refused,
+}
+
+/// O_EXCL-create the claim file with this process's owner record.
+/// `false` when the file already exists (or cannot be created).
+fn try_create_claim(lock_path: &Path, image: &str) -> bool {
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock_path)
+    {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let owner = serde_json::json!({
+        "pid": std::process::id(),
+        "start": proc_start_token(std::process::id()).unwrap_or_default(),
+        "machine": machine_token(),
+        "image": image,
+    });
+    let body = format!("{owner}\n");
+    if file.write_all(body.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(lock_path);
+        return false;
+    }
+    true
+}
+
+/// Claim one curator pass for `home` (upstream `claim_run`).
+fn claim_run(home: &Path, now_epoch: i64, image: &str) -> ClaimOutcome {
+    let lock_path = curator_claim_path(home);
+    if let Some(parent) = lock_path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "hermes-agent gateway: curator: cannot create lock dir {} ({e}); running this pass without the cross-process claim",
+            parent.display()
+        );
+        return ClaimOutcome::Held(ClaimHandle {
+            lock_path,
+            image: image.to_owned(),
+            held: false,
+        });
+    }
+    if try_create_claim(&lock_path, image) {
+        return ClaimOutcome::Held(ClaimHandle {
+            lock_path,
+            image: image.to_owned(),
+            held: true,
+        });
+    }
+    // Contended: judge + takeover under the guard lock.
+    let guard_path = guard_lock_path(&lock_path);
+    let guard_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&guard_path)
+    {
+        Ok(file) => file,
+        Err(_) => return ClaimOutcome::Refused,
+    };
+    let mut guard = fd_lock::RwLock::new(guard_file);
+    let Ok(_held_guard) = guard.write() else {
+        return ClaimOutcome::Refused;
+    };
+    if try_create_claim(&lock_path, image) {
+        return ClaimOutcome::Held(ClaimHandle {
+            lock_path,
+            image: image.to_owned(),
+            held: true,
+        });
+    }
+    if !claim_abandoned(&lock_path, now_epoch, image) {
+        return ClaimOutcome::Refused;
+    }
+    let _ = std::fs::remove_file(&lock_path);
+    if try_create_claim(&lock_path, image) {
+        ClaimOutcome::Held(ClaimHandle {
+            lock_path,
+            image: image.to_owned(),
+            held: true,
+        })
+    } else {
+        ClaimOutcome::Refused
+    }
+}
+
+/// What one profile's tick decided this cycle.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CuratorProfileOutcome {
+    /// A real prune pass ran and its state was persisted.
+    Ran {
+        summary: String,
+        counts: hermes_skills::TransitionCounts,
+        duration_secs: f64,
+        report_dir: Option<PathBuf>,
+        /// Transitions applied but the state save failed (named,
+        /// never claimed clean).
+        state_save_error: Option<String>,
+    },
+    /// First observation: `last_run_at` seeded, one interval deferred.
+    Seeded,
+    /// `curator.enabled` is false.
+    SkippedDisabled,
+    /// `.curator_state` `paused` is true.
+    SkippedPaused,
+    /// Last run is younger than `interval_hours`.
+    SkippedNotDue { last_run_at: String },
+    /// Measured idle below `min_idle_hours`.
+    SkippedNotIdle { idle_secs: f64, required_secs: f64 },
+    /// The cross-process claim is held elsewhere.
+    SkippedLocked,
+    /// The emergency stop is engaged.
+    SkippedEstop,
+    /// No `<home>/skills` directory to curate.
+    SkippedNoSkillsDir,
+    /// `.curator_state` unreadable; file left untouched.
+    RefusedUnreadableState { error: String },
+    /// The pass failed before completing (nothing claimed beyond
+    /// what the error names).
+    Failed { error: String },
+}
+
+/// One tick cycle's per-profile outcomes.
+#[derive(Debug, Default)]
+pub struct CuratorCycleReport {
+    pub profiles: Vec<(String, CuratorProfileOutcome)>,
+}
+
+impl CuratorCycleReport {
+    pub fn outcome_for(&self, profile: &str) -> Option<&CuratorProfileOutcome> {
+        self.profiles
+            .iter()
+            .find(|(name, _)| name == profile)
+            .map(|(_, outcome)| outcome)
+    }
+}
+
+/// Measured chat inactivity for one profile: seconds since the
+/// newest of the daemon start and the profile's latest session
+/// activity in its own `state.db` (read-only open; any failure
+/// leaves the daemon-start floor). Mirrors the Desktop serve
+/// host's `max(started_at, session last_active)` idle measure.
+#[allow(clippy::cast_possible_truncation)]
+fn measured_idle_secs(info: &ProfileInfo, now_epoch: i64, process_start_epoch: i64) -> f64 {
+    let mut last_activity = process_start_epoch;
+    let db = info.home.join("state.db");
+    if db.is_file()
+        && let Ok(store) = hermes_store::ReadOnlyStore::open_read_only(&db)
+        && let Ok(latest) = store.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(MAX(COALESCE(last_activity_at, started_at)), 0) FROM sessions",
+            )?;
+            let value: f64 = stmt.query_row([], |row| row.get(0))?;
+            Ok(value)
+        })
+        && latest > 0.0
+    {
+        let latest_epoch = latest as i64;
+        last_activity = last_activity.max(latest_epoch);
+    }
+    (now_epoch - last_activity).max(0) as f64
+}
+
+/// Skill names referenced by any cron job (structured `skills`
+/// list, plus whole-word payload matches) — treated as protected
+/// by the transitions (upstream `_cron_referenced_skills`; the
+/// CLI's `cron_referenced_skill_names` composition). Best-effort:
+/// a missing/unreadable cron store yields an empty set (warned
+/// once by the caller on failure). Never creates `cron.db`.
+fn cron_referenced_skill_names(home: &Path, known: &[String]) -> Result<HashSet<String>, String> {
+    let db = home.join("cron.db");
+    if !db.is_file() {
+        return Ok(HashSet::new());
+    }
+    let store =
+        hermes_cron::CronStore::open(&db).map_err(|e| format!("cannot open cron store: {e}"))?;
+    let jobs = store
+        .list_jobs()
+        .map_err(|e| format!("cannot list cron jobs: {e}"))?;
+    Ok(known
+        .iter()
+        .filter(|name| {
+            jobs.iter().any(|job| {
+                job.skills.iter().any(|skill| skill == *name)
+                    || job
+                        .payload
+                        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                        .any(|token| token == name.as_str())
+            })
+        })
+        .cloned()
+        .collect())
+}
+
+/// Idle-measurement seam: `(profile, now_epoch)` in, idle
+/// seconds out. Production measures real session activity (see
+/// [`measured_idle_secs`]); tests inject constants.
+pub type CuratorIdleFn = dyn Fn(&ProfileInfo, i64) -> f64 + Send + Sync;
+
+/// The hourly curator driver over every profile under one
+/// effective root. The prune pass is synchronous local file work
+/// (ledger + discovery + transitions), so cycles run via
+/// `spawn_blocking` like the goals watcher's.
+pub struct CuratorDriver {
+    root: PathBuf,
+    python_root: Option<PathBuf>,
+    /// Injected idle seam (tests); `None` measures real session
+    /// activity per profile (see [`measured_idle_secs`]).
+    idle_fn: Option<Arc<CuratorIdleFn>>,
+    /// Daemon-start epoch: the idle floor before any session
+    /// activity exists (Desktop serve parity).
+    process_start_epoch: i64,
+    /// Claim owner image token for this driver.
+    image: String,
+    /// Homes already warned about in this process (once per home).
+    warned: HashSet<PathBuf>,
+    /// Bad bounded-config warnings issued, once per
+    /// (home, key, bad value) — upstream `_warned_bad_values`.
+    warned_bad: HashSet<(PathBuf, &'static str, i64)>,
+}
+
+impl CuratorDriver {
+    /// Production driver (real profile enumeration over the
+    /// effective root, measured idle).
+    pub fn production(root: PathBuf, python_root: Option<PathBuf>) -> Self {
+        Self {
+            root,
+            python_root,
+            idle_fn: None,
+            process_start_epoch: hermes_agent::turn_factory::now_unix_secs(),
+            image: new_image_token(),
+            warned: HashSet::new(),
+            warned_bad: HashSet::new(),
+        }
+    }
+
+    /// Builder: inject the idle-measurement seam (tests).
+    pub fn with_idle_fn(mut self, idle_fn: Arc<CuratorIdleFn>) -> Self {
+        self.idle_fn = Some(idle_fn);
+        self
+    }
+
+    fn idle_for(&self, info: &ProfileInfo, now_epoch: i64) -> f64 {
+        match &self.idle_fn {
+            Some(f) => f(info, now_epoch),
+            None => measured_idle_secs(info, now_epoch, self.process_start_epoch),
+        }
+    }
+
+    fn warn_once(&mut self, home: &Path, message: &str) {
+        if self.warned.insert(home.to_path_buf()) {
+            eprintln!(
+                "hermes-agent gateway: warning: curator driver: profile {} skipped: {}",
+                home.display(),
+                message
+            );
+        }
+    }
+
+    /// Warn once per (home, key, bad value) when a bounded
+    /// `curator.*` count is < 1 and the upstream default is used
+    /// instead.
+    fn warn_bad_bounds(&mut self, home: &Path) {
+        let text = std::fs::read_to_string(home.join("config.yaml")).unwrap_or_default();
+        let value = hermes_yaml::parse_yaml_to_value(&text).unwrap_or(serde_json::Value::Null);
+        let section = value
+            .get("curator")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        for (key, default) in BOUNDED_KEYS {
+            if let Some(raw) = section.get(key).and_then(serde_json::Value::as_i64)
+                && raw < 1
+                && self.warned_bad.insert((home.to_path_buf(), key, raw))
+            {
+                eprintln!(
+                    "hermes-agent gateway: curator: profile {}: curator.{key} must be >= 1 (got {raw}); using the default of {default}",
+                    home.display()
+                );
+            }
+        }
+    }
+}
+
+/// Outcome of one real prune pass (before the state-bump fields
+/// are folded into the outcome by the tick).
+struct PassOutcome {
+    summary: String,
+    counts: hermes_skills::TransitionCounts,
+    duration_secs: f64,
+    report_dir: Option<PathBuf>,
+    transition_errors: Vec<String>,
+    state_save_error: Option<String>,
+}
+
+impl CuratorDriver {
+    /// One real prune pass for a due, idle, claimed profile: the
+    /// CLI curator composition (snapshot → transitions → report →
+    /// state bump) over the profile's own files. Errors before
+    /// the transitions abort the pass with nothing bumped; a
+    /// state-save failure after applied transitions is carried in
+    /// the outcome, never hidden.
+    fn run_pass(
+        &mut self,
+        info: &ProfileInfo,
+        cfg: &CuratorConfig,
+        state: &mut serde_json::Value,
+        now_epoch: i64,
+    ) -> Result<PassOutcome, String> {
+        let home = &info.home;
+        let profile_skills = home.join("skills");
+        let ledger_path = profile_skills.join(".usage.json");
+        let mut ledger = hermes_skills::UsageLedger::load(&ledger_path)
+            .map_err(|e| format!("usage ledger unreadable ({e}); the file was left untouched"))?;
+        let roots: Vec<hermes_skills::SkillRoot> = info
+            .skills_roots()
+            .iter()
+            .map(|root| {
+                hermes_skills::SkillRoot::new(
+                    root.clone(),
+                    if root == &profile_skills {
+                        hermes_skills::RootTier::Profile
+                    } else {
+                        hermes_skills::RootTier::Bundled
+                    },
+                )
+            })
+            .collect();
+        let discovered = hermes_skills::discover_skills(&roots)
+            .map_err(|e| format!("cannot scan skills: {e}; nothing was changed"))?
+            .entries;
+        let known_names: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
+        let protected = match cron_referenced_skill_names(home, &known_names) {
+            Ok(set) => set,
+            Err(error) => {
+                self.warn_once(
+                    home,
+                    &format!("{error}; cron-referenced skills unprotected this pass"),
+                );
+                HashSet::new()
+            }
+        };
+        let started = std::time::Instant::now();
+        // Pre-change snapshot (never on a failed run): failure
+        // aborts BEFORE any transition (CLI parity).
+        let mut snapshot_id: Option<String> = None;
+        if cfg.backup_enabled {
+            match hermes_skills::snapshot_skills(
+                &profile_skills,
+                "pre-run",
+                cfg.backup_keep,
+                now_epoch,
+            ) {
+                Ok(info) => snapshot_id = info.map(|s| s.id),
+                Err(e) => {
+                    return Err(format!(
+                        "pre-run snapshot failed ({e}); run aborted, nothing was changed"
+                    ));
+                }
+            }
+        }
+        let outcome = hermes_skills::apply_automatic_transitions(
+            &mut ledger,
+            &discovered,
+            &protected,
+            &profile_skills,
+            now_epoch,
+            cfg.stale_after_days,
+            cfg.archive_after_days,
+            false,
+        )
+        .map_err(|e| format!("transitions failed: {e}"))?;
+        let counts = outcome.counts.clone();
+        let duration_secs = started.elapsed().as_secs_f64();
+        let mut summary = format!(
+            "auto: {} marked stale, {} archived, {} reactivated",
+            counts.marked_stale, counts.archived, counts.reactivated
+        );
+        if cfg.consolidate {
+            summary.push_str(&format!("; {CURATOR_CONSOLIDATION_UNWIRED_NOTE}"));
+            self.warn_once(
+                home,
+                "curator.consolidate is on but the LLM consolidation fork is not wired in the daemon driver; prune pass only",
+            );
+        }
+        // Per-run report (best-effort, upstream/TUI shape): a
+        // failed write is named and the previous report path
+        // stays in state.
+        let stamp = format_stamp(now_epoch);
+        let reports_root = home.join("logs").join("curator");
+        let mut report_dir = reports_root.join(&stamp);
+        let mut suffix = 0u32;
+        while report_dir.exists() {
+            suffix += 1;
+            report_dir = reports_root.join(format!("{stamp}-{suffix}"));
+        }
+        let report_payload = serde_json::json!({
+            "started_at": format_iso_epoch(now_epoch),
+            "duration_seconds": duration_secs,
+            "dry_run": false,
+            "snapshot_id": snapshot_id,
+            "consolidation": if cfg.consolidate {
+                serde_json::json!({"status": "skipped", "note": CURATOR_CONSOLIDATION_UNWIRED_NOTE})
+            } else {
+                serde_json::json!({"status": "off"})
+            },
+            "auto_transitions": {
+                "marked_stale": counts.marked_stale,
+                "archived": counts.archived,
+                "reactivated": counts.reactivated,
+                "checked": counts.checked,
+                "seeded": counts.seeded,
+            },
+        });
+        let mut report_md = format!(
+            "# Curator run {stamp}\n\n- checked: {}\n- marked stale: {}\n- archived: {}\n- reactivated: {}\n- seeded/reanchored: {}\n",
+            counts.checked, counts.marked_stale, counts.archived, counts.reactivated, counts.seeded
+        );
+        let list_line = |label: &str, names: &[String], md: &mut String| {
+            if !names.is_empty() {
+                md.push_str(&format!("- {label}: {}\n", names.join(", ")));
+            }
+        };
+        list_line("marked stale", &outcome.stale_names, &mut report_md);
+        list_line("archived", &outcome.archived_names, &mut report_md);
+        list_line("reactivated", &outcome.reactivated_names, &mut report_md);
+        list_line("reanchored", &outcome.reanchored_names, &mut report_md);
+        for err in &outcome.errors {
+            report_md.push_str(&format!("- error: {err}\n"));
+        }
+        let report_dir_written = (|| -> Result<(), String> {
+            std::fs::create_dir_all(&report_dir)
+                .map_err(|e| format!("cannot create {}: {e}", report_dir.display()))?;
+            let run_json = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&report_payload).unwrap_or_default()
+            );
+            hermes_config::atomic_write_preserving_mode(
+                &report_dir.join("run.json"),
+                run_json.as_bytes(),
+                0o644,
+            )
+            .map_err(|e| {
+                format!(
+                    "cannot write {}: {e}",
+                    report_dir.join("run.json").display()
+                )
+            })?;
+            hermes_config::atomic_write_preserving_mode(
+                &report_dir.join("REPORT.md"),
+                report_md.as_bytes(),
+                0o644,
+            )
+            .map_err(|e| {
+                format!(
+                    "cannot write {}: {e}",
+                    report_dir.join("REPORT.md").display()
+                )
+            })
+        })();
+        let written_report_dir = match &report_dir_written {
+            Ok(()) => Some(report_dir.clone()),
+            Err(e) => {
+                eprintln!(
+                    "hermes-agent gateway: curator: profile={} report write failed: {e}",
+                    info.name
+                );
+                None
+            }
+        };
+        // State bump (migrate legacy keys first, CLI parity).
+        if let Some(obj) = state.as_object_mut() {
+            obj.remove("runs");
+            obj.remove("summary");
+        }
+        let prev_runs = state
+            .get("run_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        state["run_count"] = serde_json::json!(prev_runs + 1);
+        state["last_run_at"] = serde_json::json!(format_iso_epoch(now_epoch));
+        state["last_run_summary"] = serde_json::json!(summary.clone());
+        state["last_run_duration_seconds"] = serde_json::json!(duration_secs);
+        if let Some(dir) = &written_report_dir {
+            state["last_report_path"] = serde_json::json!(dir.display().to_string());
+        }
+        let state_save_error = save_curator_state(home, state).err();
+        Ok(PassOutcome {
+            summary,
+            counts,
+            duration_secs,
+            report_dir: written_report_dir,
+            transition_errors: outcome.errors,
+            state_save_error,
+        })
+    }
+
+    /// One profile's tick at `now_epoch` (see module docs for the
+    /// gate order).
+    fn tick_profile(&mut self, info: &ProfileInfo, now_epoch: i64) -> CuratorProfileOutcome {
+        let home = &info.home;
+        if !home.join("skills").is_dir() {
+            return CuratorProfileOutcome::SkippedNoSkillsDir;
+        }
+        let cfg = CuratorConfig::at(home);
+        self.warn_bad_bounds(home);
+        if !cfg.enabled {
+            return CuratorProfileOutcome::SkippedDisabled;
+        }
+        // Estop stops tick work before any state write (seeding
+        // included): an engaged emergency stop means no new work.
+        if hermes_agent::policy::estop_is_engaged(home) {
+            eprintln!(
+                "hermes-agent gateway: curator: profile={} skipped: emergency stop engaged ({})",
+                info.name,
+                hermes_agent::policy::estop_paused_notice(home)
+            );
+            return CuratorProfileOutcome::SkippedEstop;
+        }
+        let mut state = match load_curator_state(home) {
+            Ok(state) => state,
+            Err(error) => {
+                self.warn_once(home, &error);
+                return CuratorProfileOutcome::RefusedUnreadableState { error };
+            }
+        };
+        if state.get("paused").and_then(serde_json::Value::as_bool) == Some(true) {
+            return CuratorProfileOutcome::SkippedPaused;
+        }
+        // Interval gate with first-observation seeding.
+        let last_run_text = state
+            .get("last_run_at")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let last_run_epoch = parse_iso_epoch(&last_run_text);
+        let Some(last_run_epoch) = last_run_epoch else {
+            state["last_run_at"] = serde_json::json!(format_iso_epoch(now_epoch));
+            state["last_run_summary"] = serde_json::json!(CURATOR_SEED_SUMMARY);
+            return match save_curator_state(home, &state) {
+                Ok(()) => {
+                    eprintln!(
+                        "hermes-agent gateway: curator: profile={} seeded (first run deferred one interval)",
+                        info.name
+                    );
+                    CuratorProfileOutcome::Seeded
+                }
+                Err(error) => CuratorProfileOutcome::Failed {
+                    error: format!("cannot seed curator state: {error}"),
+                },
+            };
+        };
+        let interval_secs = i64::try_from(cfg.interval_hours)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(3600);
+        if now_epoch - last_run_epoch < interval_secs {
+            return CuratorProfileOutcome::SkippedNotDue {
+                last_run_at: last_run_text,
+            };
+        }
+        // Idle gate.
+        let required_secs = cfg.min_idle_hours * 3600.0;
+        let idle_secs = self.idle_for(info, now_epoch);
+        if idle_secs < required_secs {
+            return CuratorProfileOutcome::SkippedNotIdle {
+                idle_secs,
+                required_secs,
+            };
+        }
+        // Cross-process claim.
+        let claim = match claim_run(home, now_epoch, &self.image) {
+            ClaimOutcome::Held(handle) => handle,
+            ClaimOutcome::Refused => {
+                eprintln!(
+                    "hermes-agent gateway: curator: profile={} skipped_locked: another process holds the curator-run claim",
+                    info.name
+                );
+                return CuratorProfileOutcome::SkippedLocked;
+            }
+        };
+        let result = self.run_pass(info, &cfg, &mut state, now_epoch);
+        // Release before returning (Drop does it too; explicit
+        // here so the ordering is obvious at the call site).
+        claim.release();
+        match result {
+            Ok(pass) => {
+                eprintln!(
+                    "hermes-agent gateway: curator: profile={} {} (checked={}, duration={:.3}s)",
+                    info.name, pass.summary, pass.counts.checked, pass.duration_secs
+                );
+                for err in &pass.transition_errors {
+                    eprintln!(
+                        "hermes-agent gateway: curator: profile={} transition error: {err}",
+                        info.name
+                    );
+                }
+                if let Some(error) = &pass.state_save_error {
+                    eprintln!(
+                        "hermes-agent gateway: curator: profile={} WARNING: transitions were applied and saved to the ledger, but curator state was not updated: {error}",
+                        info.name
+                    );
+                }
+                CuratorProfileOutcome::Ran {
+                    summary: pass.summary,
+                    counts: pass.counts,
+                    duration_secs: pass.duration_secs,
+                    report_dir: pass.report_dir,
+                    state_save_error: pass.state_save_error,
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "hermes-agent gateway: curator: profile={} pass failed: {error}",
+                    info.name
+                );
+                CuratorProfileOutcome::Failed { error }
+            }
+        }
+    }
+
+    /// One cycle at `now_epoch`: re-enumerate profiles, tick each
+    /// with a `skills/` tree. Returns per-profile outcomes.
+    pub fn tick_cycle_at(&mut self, now_epoch: i64) -> CuratorCycleReport {
+        let mut report = CuratorCycleReport::default();
+        for info in enumerate_profiles(&self.root, self.python_root.as_deref()) {
+            let outcome = self.tick_profile(&info, now_epoch);
+            report.profiles.push((info.name.clone(), outcome));
+        }
+        report
+    }
+
+    /// Poll forever on the hourly cadence until shutdown flips.
+    /// Each cycle runs on the blocking pool (sync file/seam work);
+    /// aborting this task at shutdown does not cancel an in-flight
+    /// blocking cycle — its claim releases on drop and the
+    /// process exit reaps the thread.
+    pub async fn run(self, mut shutdown_rx: ShutdownReceiver) {
+        let driver = Arc::new(std::sync::Mutex::new(self));
+        loop {
+            let shared = driver.clone();
+            let now = hermes_agent::turn_factory::now_unix_secs();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut driver = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                driver.tick_cycle_at(now);
+            })
+            .await;
+            tokio::select! {
+                _ = shutdown_rx.wait_for(|v| *v) => break,
+                _ = tokio::time::sleep(Duration::from_secs(CURATOR_DRIVER_INTERVAL_SECS)) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn iso(epoch: i64) -> String {
+        format_iso_epoch(epoch)
+    }
+
+    /// Seed a TempDir profile home with one agent-created skill
+    /// whose last activity is `last_used_epoch`.
+    fn seed_skill(home: &Path, name: &str, last_used_epoch: i64) {
+        let dir = home.join("skills").join(name);
+        std::fs::create_dir_all(&dir).expect("skill dir");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\n---\n# {name}\nbody"),
+        )
+        .expect("skill body");
+        let ledger = serde_json::json!({
+            name: {
+                "created_by": "agent",
+                "use_count": 3,
+                "last_used_at": iso(last_used_epoch),
+                "created_at": iso(last_used_epoch - 90 * 86_400),
+                "state": "active",
+            }
+        });
+        std::fs::write(
+            home.join("skills").join(".usage.json"),
+            serde_json::to_string_pretty(&ledger).expect("ledger json"),
+        )
+        .expect("ledger");
+    }
+
+    fn write_state(home: &Path, state: serde_json::Value) {
+        std::fs::write(
+            curator_state_path(home),
+            serde_json::to_string_pretty(&state).expect("state json"),
+        )
+        .expect("state file");
+    }
+
+    fn read_state(home: &Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(curator_state_path(home)).expect("state file");
+        serde_json::from_str(&text).expect("state json")
+    }
+
+    fn write_config(home: &Path, yaml: &str) {
+        std::fs::write(home.join("config.yaml"), yaml).expect("config");
+    }
+
+    fn driver_idle(root: PathBuf, idle_secs: f64) -> CuratorDriver {
+        CuratorDriver::production(root, None)
+            .with_idle_fn(Arc::new(move |_info: &ProfileInfo, _now: i64| idle_secs))
+    }
+
+    fn ledger_state(home: &Path, name: &str) -> String {
+        let ledger = hermes_skills::UsageLedger::load(&home.join("skills").join(".usage.json"))
+            .expect("ledger loads");
+        ledger.get(name).expect("record").state.clone()
+    }
+
+    #[test]
+    fn first_tick_seeds_and_defers_without_transitioning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // 40d idle: would archive if a pass ran.
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::Seeded),
+            "{report:?}"
+        );
+        let state = read_state(home);
+        assert_eq!(state["last_run_at"], serde_json::json!(iso(NOW)));
+        assert_eq!(
+            state["last_run_summary"],
+            serde_json::json!(CURATOR_SEED_SUMMARY)
+        );
+        assert_eq!(state["run_count"], serde_json::json!(0));
+        assert_eq!(ledger_state(home, "old-one"), "active");
+        assert!(home.join("skills").join("old-one").exists());
+    }
+
+    #[test]
+    fn not_due_and_bad_interval_floor_to_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        // interval_hours below 1 floors to the 168h default, so a
+        // run 2h ago is NOT due (a literal 0 would always be due).
+        write_config(home, "curator:\n  interval_hours: 0\n");
+        write_state(
+            home,
+            serde_json::json!({
+                "last_run_at": iso(NOW - 2 * 3600),
+                "paused": false,
+                "run_count": 7,
+            }),
+        );
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        assert!(
+            matches!(
+                report.outcome_for("default"),
+                Some(CuratorProfileOutcome::SkippedNotDue { .. })
+            ),
+            "{report:?}"
+        );
+        assert_eq!(read_state(home)["run_count"], serde_json::json!(7));
+        assert_eq!(ledger_state(home, "old-one"), "active");
+    }
+
+    #[test]
+    fn due_and_idle_runs_pass_and_persists_last_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_state(
+            home,
+            serde_json::json!({
+                "last_run_at": iso(NOW - 200 * 3600),
+                "paused": false,
+                "run_count": 3,
+                "legacy_marker": "kept",
+            }),
+        );
+        let mut driver = driver_idle(home.to_path_buf(), 100_000.0);
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran {
+            summary,
+            counts,
+            report_dir,
+            state_save_error,
+            ..
+        } = outcome
+        else {
+            panic!("expected Ran, got {outcome:?}");
+        };
+        assert_eq!(counts.archived, 1, "{outcome:?}");
+        assert_eq!(state_save_error, &None);
+        assert!(summary.contains("1 archived"), "{summary}");
+        // Real effects: dir archived, ledger flipped.
+        assert!(!home.join("skills").join("old-one").exists());
+        assert!(
+            home.join("skills")
+                .join(".archive")
+                .join("old-one")
+                .join("SKILL.md")
+                .exists()
+        );
+        assert_eq!(ledger_state(home, "old-one"), "archived");
+        // Persisted last-run state.
+        let state = read_state(home);
+        assert_eq!(state["last_run_at"], serde_json::json!(iso(NOW)));
+        assert_eq!(state["run_count"], serde_json::json!(4));
+        assert_eq!(state["legacy_marker"], serde_json::json!("kept"));
+        assert!(
+            state["last_run_summary"]
+                .as_str()
+                .expect("summary")
+                .contains("1 archived")
+        );
+        assert!(state["last_run_duration_seconds"].is_number());
+        let report_dir = report_dir.as_ref().expect("report dir recorded");
+        assert!(report_dir.join("run.json").is_file());
+        assert!(report_dir.join("REPORT.md").is_file());
+        assert_eq!(
+            state["last_report_path"].as_str(),
+            Some(report_dir.display().to_string()).as_deref()
+        );
+        // Claim released after the pass.
+        assert!(!curator_claim_path(home).exists());
+    }
+
+    #[test]
+    fn due_but_not_idle_skips_without_state_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        let last = iso(NOW - 200 * 3600);
+        write_state(
+            home,
+            serde_json::json!({
+                "last_run_at": last,
+                "paused": false,
+                "run_count": 2,
+            }),
+        );
+        let mut driver = driver_idle(home.to_path_buf(), 60.0);
+        let report = driver.tick_cycle_at(NOW);
+        assert!(
+            matches!(
+                report.outcome_for("default"),
+                Some(CuratorProfileOutcome::SkippedNotIdle { idle_secs, required_secs })
+                    if *idle_secs == 60.0 && *required_secs == 2.0 * 3600.0
+            ),
+            "{report:?}"
+        );
+        let state = read_state(home);
+        assert_eq!(state["last_run_at"], serde_json::json!(last));
+        assert_eq!(state["run_count"], serde_json::json!(2));
+        assert_eq!(ledger_state(home, "old-one"), "active");
+    }
+
+    #[test]
+    fn disabled_and_paused_skip_without_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_config(home, "curator:\n  enabled: false\n");
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedDisabled),
+            "{report:?}"
+        );
+        assert!(
+            !curator_state_path(home).exists(),
+            "disabled tick must not seed state"
+        );
+
+        write_config(home, "curator:\n  enabled: true\n");
+        write_state(
+            home,
+            serde_json::json!({
+                "last_run_at": iso(NOW - 200 * 3600),
+                "paused": true,
+                "run_count": 5,
+            }),
+        );
+        let report = driver.tick_cycle_at(NOW);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedPaused),
+            "{report:?}"
+        );
+        assert_eq!(read_state(home)["run_count"], serde_json::json!(5));
+        assert_eq!(ledger_state(home, "old-one"), "active");
+    }
+
+    #[test]
+    fn estop_skips_before_any_state_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        assert!(!hermes_agent::policy::estop_is_engaged(home));
+        hermes_agent::policy::estop_engage(home, "test halt").expect("engage estop");
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedEstop),
+            "{report:?}"
+        );
+        assert!(
+            !curator_state_path(home).exists(),
+            "estop tick must not even seed state"
+        );
+        assert_eq!(ledger_state(home, "old-one"), "active");
+        assert!(hermes_agent::policy::estop_disengage(home));
+    }
+
+    #[test]
+    fn unreadable_state_refused_and_left_byte_identical() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        std::fs::write(curator_state_path(home), "not json at all").expect("corrupt state");
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        assert!(
+            matches!(
+                report.outcome_for("default"),
+                Some(CuratorProfileOutcome::RefusedUnreadableState { .. })
+            ),
+            "{report:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(curator_state_path(home)).expect("state bytes"),
+            "not json at all"
+        );
+        assert_eq!(ledger_state(home, "old-one"), "active");
+    }
+
+    #[test]
+    fn consolidate_config_records_named_unwired_note_but_prunes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_config(home, "curator:\n  consolidate: true\n");
+        write_state(
+            home,
+            serde_json::json!({
+                "last_run_at": iso(NOW - 200 * 3600),
+                "paused": false,
+                "run_count": 0,
+            }),
+        );
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran {
+            summary, counts, ..
+        } = outcome
+        else {
+            panic!("expected Ran, got {outcome:?}");
+        };
+        assert_eq!(counts.archived, 1);
+        assert!(
+            summary.contains(CURATOR_CONSOLIDATION_UNWIRED_NOTE),
+            "{summary}"
+        );
+        let state = read_state(home);
+        assert!(
+            state["last_run_summary"]
+                .as_str()
+                .expect("summary")
+                .contains(CURATOR_CONSOLIDATION_UNWIRED_NOTE)
+        );
+        let run_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                home.join("logs")
+                    .join("curator")
+                    .join(format_stamp(NOW))
+                    .join("run.json"),
+            )
+            .expect("run.json"),
+        )
+        .expect("run.json parses");
+        assert_eq!(
+            run_json["consolidation"]["status"],
+            serde_json::json!("skipped")
+        );
+    }
+
+    #[test]
+    fn lock_held_by_live_owner_skips_and_dead_owner_is_taken_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_state(
+            home,
+            serde_json::json!({
+                "last_run_at": iso(NOW - 200 * 3600),
+                "paused": false,
+                "run_count": 1,
+            }),
+        );
+        let lock_path = curator_claim_path(home);
+        std::fs::create_dir_all(lock_path.parent().expect("locks dir")).expect("locks");
+
+        // Live owner: a real sleeping child with its real start
+        // token and this machine's boot id. Skipped when procfs
+        // is unavailable (CI hosts without /proc).
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep child");
+        let child_pid = child.id();
+        let Some(start) = proc_start_token(child_pid) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+        let owner = serde_json::json!({
+            "pid": child_pid,
+            "start": start,
+            "machine": machine_token(),
+            "image": "other-image",
+        });
+        std::fs::write(&lock_path, format!("{owner}\n")).expect("claim file");
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedLocked),
+            "{report:?}"
+        );
+        assert_eq!(ledger_state(home, "old-one"), "active");
+        assert!(lock_path.exists(), "live claim untouched");
+
+        // Kill the child: the claim is now provably dead and the
+        // next tick takes over and runs the pass.
+        child.kill().expect("kill child");
+        let _ = child.wait();
+        let report = driver.tick_cycle_at(NOW);
+        assert!(
+            matches!(
+                report.outcome_for("default"),
+                Some(CuratorProfileOutcome::Ran { .. })
+            ),
+            "{report:?}"
+        );
+        assert_eq!(ledger_state(home, "old-one"), "archived");
+        assert!(!lock_path.exists(), "claim released after takeover pass");
+    }
+
+    #[test]
+    fn stale_unprovable_claim_is_taken_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_state(
+            home,
+            serde_json::json!({
+                "last_run_at": iso(NOW - 200 * 3600),
+                "paused": false,
+                "run_count": 1,
+            }),
+        );
+        let lock_path = curator_claim_path(home);
+        std::fs::create_dir_all(lock_path.parent().expect("locks dir")).expect("locks");
+        // Owner on another machine: unprovable either way.
+        let owner = serde_json::json!({
+            "pid": 424242,
+            "start": "12345",
+            "machine": "other-machine",
+            "image": "other-image",
+        });
+        std::fs::write(&lock_path, format!("{owner}\n")).expect("claim file");
+        // Age relative to the fake clock with GNU touch; skip
+        // the test when touch cannot age files (the real mtime
+        // is far from the fake NOW, so relative aging is the
+        // only meaningful setup).
+        let age_to = |epoch: i64| {
+            std::process::Command::new("touch")
+                .args(["-d", &format!("@{epoch}")])
+                .arg(&lock_path)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        if !age_to(NOW - 60) {
+            return;
+        }
+        // Fresh (vs fake now) unprovable claim: not stale, held.
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedLocked),
+            "fresh unprovable claim must hold: {report:?}"
+        );
+        // Past the stale horizon: taken over.
+        if !age_to(NOW - 7200) {
+            return;
+        }
+        let report = driver.tick_cycle_at(NOW);
+        assert!(
+            matches!(
+                report.outcome_for("default"),
+                Some(CuratorProfileOutcome::Ran { .. })
+            ),
+            "stale unprovable claim must be taken over: {report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_once_with_shutdown_already_flipped_exits_after_one_cycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        seed_skill(&home, "old-one", NOW - 40 * 86_400);
+        let (tx, rx) = crate::shutdown_pair();
+        tx.send(true).expect("flip shutdown");
+        let driver = driver_idle(home.clone(), f64::INFINITY);
+        // Real clock in run(): seeding uses wall now, so the
+        // assertion is on state existence, not the fake NOW.
+        driver.run(rx).await;
+        assert!(curator_state_path(&home).is_file(), "one cycle ran");
+        let state = read_state(&home);
+        assert_eq!(
+            state["last_run_summary"],
+            serde_json::json!(CURATOR_SEED_SUMMARY)
+        );
+    }
+}

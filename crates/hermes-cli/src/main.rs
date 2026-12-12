@@ -2542,7 +2542,7 @@ enum KanbanCommand {
         ids: Vec<String>,
         #[arg(
             long = "dry-run",
-            help = "Refused by name in this build (no dry-run kernel op)"
+            help = "Validate the promotion without mutating state"
         )]
         dry_run: bool,
         #[arg(long = "json", help = "Emit machine-readable JSON result")]
@@ -2573,13 +2573,13 @@ enum KanbanCommand {
     Dispatch {
         #[arg(
             long = "dry-run",
-            help = "Refused by name in this build (no dry-run kernel op)"
+            help = "Don't actually spawn processes; just print what would happen"
         )]
         dry_run: bool,
         #[arg(
             long = "max",
             value_name = "N",
-            help = "Accepted for parity; this pass spawns no workers"
+            help = "In-progress bound for the dry-run preview; the non-dry CLI pass spawns no workers"
         )]
         max: Option<usize>,
         #[arg(
@@ -6531,7 +6531,7 @@ fn cli_tool_registry_with_runner(
     store: Arc<StoreHolder>,
     session_id: &str,
     turn_runner: Option<Arc<dyn CronTurnRunner>>,
-    delegate_turn: Option<Arc<dyn hermes_cron::TurnFn>>,
+    delegate_turn: Option<DelegateTurnFactory>,
     secrets: Option<&ProfileSecrets>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
     cli_tool_registry_with_runner_and_clarify(
@@ -6557,7 +6557,7 @@ fn cli_tool_registry_with_runner_and_clarify(
     store: Arc<StoreHolder>,
     session_id: &str,
     turn_runner: Option<Arc<dyn CronTurnRunner>>,
-    delegate_turn: Option<Arc<dyn hermes_cron::TurnFn>>,
+    delegate_turn: Option<DelegateTurnFactory>,
     secrets: Option<&ProfileSecrets>,
     clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
@@ -7676,6 +7676,12 @@ struct ContextDelegateTurnFn {
     ctx: ChatContext,
     depth: u8,
     overrides: ChatOverrides,
+    /// Child session this turn runs in, minted by the spawn path
+    /// and stamped on the delegation row at spawn (so `steer` can
+    /// reach the live-child registry and `continue` can resume the
+    /// same session). `None` (direct cron-child construction)
+    /// mints a fresh session per run.
+    session_id: Option<String>,
     /// Parent gate posture, inherited by the child turn: an
     /// unattended parent's delegate children run under the same
     /// deny-prompt gate, never the interactive gate with cloned
@@ -7692,22 +7698,39 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<String, String> {
         let mut ctx = tui::clone_context(&self.ctx);
-        ctx.session_id = delegate_child_session_id();
-        let turn = run_one_turn_inner_ex(
+        ctx.session_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(delegate_child_session_id);
+        // Live-child registration: `action='steer'` pushes into
+        // this inbox (drained by the agent loop between
+        // iterations); unregistered when the turn settles so a
+        // steer to a finished child fails by name instead of
+        // queueing into the void.
+        let inbox = hermes_agent::register_child(&ctx.session_id, cancel.clone());
+        let turn = run_one_turn_inner_ex_steer(
             &ctx,
             prompt,
             self.depth + 1,
             &self.overrides,
             &DELEGATE_BLOCKED_TOOLS,
             self.unattended,
+            Some(inbox),
         );
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             result = turn => result,
             _ = cancel.cancelled() => Err("delegate cancelled before completion".to_owned()),
-        }
+        };
+        hermes_agent::unregister_child(&ctx.session_id);
+        result
     }
 }
+
+/// Per-task factory for delegate child turns: mints the child turn
+/// for one pre-minted child session id (the spawn path stamps that
+/// same id on the delegation row before spawning).
+type DelegateTurnFactory = Arc<dyn Fn(String) -> Arc<dyn hermes_cron::TurnFn> + Send + Sync>;
 
 /// Child-turn seam for a registry built at `depth`, unless the
 /// delegation depth bound is reached (then `delegate_task` answers
@@ -7717,26 +7740,38 @@ fn delegate_turn_fn_for(
     depth: u8,
     overrides: &ChatOverrides,
     unattended: bool,
-) -> Option<Arc<dyn hermes_cron::TurnFn>> {
+) -> Option<DelegateTurnFactory> {
     if depth >= MAX_DELEGATE_DEPTH {
         None
     } else {
-        Some(Arc::new(ContextDelegateTurnFn {
+        let base = Arc::new(ContextDelegateTurnFn {
             ctx: tui::clone_context(ctx),
             depth,
             overrides: overrides.clone(),
             unattended,
+            session_id: None,
+        });
+        Some(Arc::new(move |session_id: String| {
+            Arc::new(ContextDelegateTurnFn {
+                ctx: tui::clone_context(&base.ctx),
+                depth: base.depth,
+                overrides: base.overrides.clone(),
+                unattended: base.unattended,
+                session_id: Some(session_id),
+            }) as Arc<dyn hermes_cron::TurnFn>
         }))
     }
 }
 
-/// Actions this build truly supports (upstream
+/// Actions this build supports (upstream
 /// `DELEGATE_TASK_SCHEMA` action enum, `agent/subagents/registry.py`
 /// `_CONTROL_ACTIONS` plus `continuation.py`): spawn, list/status,
-/// and stop. `steer` and `continue` are recognized upstream actions
-/// this build refuses by name (see the refusal helpers below).
-const DELEGATE_SUPPORTED_ACTIONS: [&str; 4] = ["spawn", "list", "status", "stop"];
-const DELEGATE_UNSUPPORTED_ACTIONS: [&str; 2] = ["steer", "continue"];
+/// steer, stop, and continue — steer/continue carry named runtime
+/// refusals for the not-live / not-resumable cases (see payload
+/// helpers below), never a fake success.
+const DELEGATE_SUPPORTED_ACTIONS: [&str; 6] =
+    ["spawn", "list", "status", "steer", "stop", "continue"];
+const DELEGATE_UNSUPPORTED_ACTIONS: [&str; 0] = [];
 
 /// Register the real `delegate_task` tool (upstream
 /// `tools/delegate_task_tool.py`, toolset `delegation`). Subset of
@@ -7749,15 +7784,18 @@ const DELEGATE_UNSUPPORTED_ACTIONS: [&str; 2] = ["steer", "continue"];
 /// the runner is shared for this registry's lifetime, so
 /// `action='stop'` really fires a running child's cancellation
 /// token; `list`/`status` read this conversation's persisted
-/// delegation records. `steer` has no live-child channel in this
-/// build (child turns receive a prompt and a cancellation token
-/// only) and `continue` has no persisted child resume spec, so
-/// both return named refusals instead of faking delivery.
+/// delegation records. Child turns register in the process-wide
+/// steer registry under the child session stamped on their
+/// delegation row, so `steer` really queues into the live child
+/// (drained between iterations); `continue` rebuilds a finished
+/// child in its stamped session via the runner's resume spec.
+/// Not-live / not-resumable cases refuse by name (nothing queued,
+/// nothing run) instead of faking delivery.
 fn register_delegate_tool(
     registry: &HermesToolRegistry,
     profile_home: &Path,
     session_id: &str,
-    delegate_turn: Option<Arc<dyn hermes_cron::TurnFn>>,
+    delegate_turn: Option<DelegateTurnFactory>,
 ) -> hermes_contracts::ContractsResult<()> {
     let home = profile_home.to_path_buf();
     let parent_session = session_id.to_owned();
@@ -7772,7 +7810,7 @@ fn register_delegate_tool(
              final text inline; a task still running at the wait is reported with its \
              delegation id. Live control via action: 'list'/'status' returns this conversation's \
              delegations (subagent_id, goal, state); 'stop' with subagent_id cancels a \
-             pending/running child; 'steer' and 'continue' return named refusals in this build."
+             pending/running child; 'steer' queues a course correction into a live child, delivered at its next iteration boundary; 'continue' resumes a finished child in its own session with a follow-up message."
                 .to_owned(),
         parameters: serde_json::json!({
             "type": "object",
@@ -7792,7 +7830,7 @@ fn register_delegate_tool(
                 },
                 "goal": {"type": "string", "description": "Legacy single-task shape: what this subagent should accomplish."},
                 "context": {"type": "string", "description": "Legacy single-task shape: background for the child."},
-                "action": {"type": "string", "enum": ["spawn", "list", "status", "steer", "stop", "continue"], "default": "spawn", "description": "Live control of delegations: 'list'/'status' = this conversation's subagent_id/goal/state records; 'stop' = cancel one child by subagent_id; 'steer'/'continue' are recognized but refused by name in this build. Omit or 'spawn' to run tasks; control actions ignore tasks."},
+                "action": {"type": "string", "enum": ["spawn", "list", "status", "steer", "stop", "continue"], "default": "spawn", "description": "Live control of delegations: 'list'/'status' = this conversation's subagent_id/goal/state records; 'stop' = cancel one child by subagent_id; 'steer' = queue a course correction into a live child named by subagent_id; 'continue' = resume a finished child named by subagent_id with message as its next instruction. Omit or 'spawn' to run tasks; control actions ignore tasks."},
                 "subagent_id": {"type": "string", "description": "Required for action='steer'/'stop'/'continue' (ids from spawn results or action='list')."},
                 "message": {"type": "string", "description": "Required for action='steer' (course correction) and 'continue' (the child's next instruction)."}
             },
@@ -7988,7 +8026,9 @@ fn delegate_list_payload(
             "status": row.state.as_str(),
             "state": row.state.as_str(),
             "running_seconds": (now_ts - since).max(0),
-            "accepting_steer": false,
+            "accepting_steer": row.child_session_id.as_ref().is_some_and(|cs| {
+                hermes_agent::child_registry().is_live(cs)
+            }),
             "live_transcript": null,
         }));
     }
@@ -8057,13 +8097,14 @@ fn delegate_stop_payload(
     }
 }
 
-/// `action='steer'` refusal: upstream queues text into the live
-/// child via `AIAgent.steer()` (registry.py `steer_subagent`);
-/// this build's child turns receive only a prompt and a
-/// `CancellationToken` — there is no channel a running child
-/// drains between iterations, and inventing a queue nothing
-/// reads would fake delivery. Refused by name; nothing sent.
-fn delegate_steer_refusal(
+/// `action='steer'`: queue text into the live child via the
+/// process-wide steer registry (upstream `steer_subagent` ->
+/// `AIAgent.steer()`); the child drains it as a user message
+/// after its current tool batch. The delegation row's stamped
+/// child session id is the registry key. Finished children,
+/// unstamped rows, unregistered children, and a full queue are
+/// named errors — the message is never silently dropped.
+fn delegate_steer_payload(
     profile_home: &Path,
     parent_session: &str,
     cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
@@ -8073,9 +8114,10 @@ fn delegate_steer_refusal(
         Ok(sid) => sid,
         Err(payload) => return payload,
     };
-    if let Err(payload) = delegate_required_message(args, "steer") {
-        return payload;
-    }
+    let message = match delegate_required_message(args, "steer") {
+        Ok(message) => message,
+        Err(payload) => return payload,
+    };
     let runner = match delegate_runner_for(profile_home, cell) {
         Ok(runner) => runner,
         Err(e) => return delegate_action_error(e),
@@ -8093,24 +8135,59 @@ fn delegate_steer_refusal(
             row.state.as_str()
         ));
     }
-    delegate_action_error(format!(
-        "action='steer' is not supported in this build: no live-child steer channel exists \
-         (child turns receive a prompt and a cancellation token only; there is no queue a \
-         running child drains between iterations). Subagent '{sid}' was NOT messaged and \
-         keeps running unchanged. Supported actions: spawn, list, status, stop."
-    ))
+    let Some(child_session) = row.child_session_id.clone() else {
+        return delegate_action_error(format!(
+            "action='steer' refused for '{sid}': its delegation row carries no stamped \
+             child session id, so there is no live-child queue to push into. The message \
+             was NOT delivered; the child keeps running unchanged. Spawned children in \
+             this build always stamp their session — this row predates that or was \
+             created outside the delegate spawn path."
+        ));
+    };
+    match hermes_agent::child_registry().push(&child_session, &message) {
+        Ok(()) => serde_json::json!({
+            "success": true,
+            "action": "steer",
+            "subagent_id": sid,
+            "child_session_id": child_session,
+            "status": "queued",
+            "accepting_steer": true,
+            "note": "Steer queued for the live child; it is delivered as a user \
+                     message after the child's current tool batch finishes — never \
+                     mid-tool-call, and without interrupting the child.",
+        }),
+        Err(hermes_agent::SteerError::UnknownChild { .. }) => delegate_action_error(format!(
+            "action='steer' refused for '{sid}': the delegation is running in \
+                 the store, but no live child is registered under child session \
+                 '{child_session}' in this process (it finished, was never \
+                 registered, or runs under another process). The message was NOT \
+                 queued anywhere; nothing was delivered."
+        )),
+        Err(hermes_agent::SteerError::SteerFull { capacity, .. }) => {
+            delegate_action_error(format!(
+                "action='steer' refused for '{sid}': the child's steer queue is full \
+                 ({capacity} undelivered messages). The message was NOT accepted — \
+                 nothing was dropped or truncated. Wait for delivery, then steer again."
+            ))
+        }
+        Err(hermes_agent::SteerError::EmptyMessage) => {
+            delegate_action_error("action='steer' requires a non-empty 'message'.".to_owned())
+        }
+    }
 }
 
-/// `action='continue'` refusal: upstream rebuilds the finished
-/// child from a retained resume spec (route, toolsets, session id,
-/// transcript — continuation.py `_resume_spec`); this build's
-/// delegation records persist only prompt/result/state and the
-/// child-turn seam mints a fresh session per run, so a true
-/// same-conversation resume cannot be honored. Refused by name;
-/// spawn a new task instead. Nothing was run.
-fn delegate_continue_refusal(
+/// `action='continue'`: rebuild the finished child in its
+/// stamped session (upstream `continuation.py`
+/// `continue_subagent` from `_resume_spec`) and run `message` as
+/// its next instruction. The resumed turn loads the child's
+/// persisted transcript (same session id), so context carries.
+/// A new delegation row is minted for the resumed run, stamped
+/// with the same child session id. Unknown / still-running /
+/// unstamped children refuse by name; nothing runs.
+async fn delegate_continue_payload(
     profile_home: &Path,
     parent_session: &str,
+    delegate_turn: &Option<DelegateTurnFactory>,
     cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
@@ -8118,9 +8195,10 @@ fn delegate_continue_refusal(
         Ok(sid) => sid,
         Err(payload) => return payload,
     };
-    if let Err(payload) = delegate_required_message(args, "continue") {
-        return payload;
-    }
+    let message = match delegate_required_message(args, "continue") {
+        Ok(message) => message,
+        Err(payload) => return payload,
+    };
     let runner = match delegate_runner_for(profile_home, cell) {
         Ok(runner) => runner,
         Err(e) => return delegate_action_error(e),
@@ -8138,25 +8216,89 @@ fn delegate_continue_refusal(
     if !row.state.is_terminal() {
         return delegate_action_error(format!(
             "Subagent '{sid}' is still running (state '{}'): action='continue' applies only \
-             to finished children, and action='steer' is not supported in this build. \
-             Stop it first (action='stop') or wait for it to finish.",
+             to finished children; steer the live child with action='steer' or stop it \
+             first (action='stop').",
             row.state.as_str()
         ));
     }
-    delegate_action_error(format!(
-        "action='continue' is not supported in this build: delegation records persist \
-         prompt/result/state only — not the child session id, route, toolsets, or \
-         transcript a resume would rebuild from — and the child-turn seam mints a fresh \
-         session per run. Subagent '{sid}' was NOT resumed and nothing was run. Spawn a \
-         new task with action='spawn' instead. Supported actions: spawn, list, status, stop."
-    ))
+    let spec = match runner.resume_spec(&sid) {
+        Ok(Some(spec)) => spec,
+        Ok(None) => {
+            return delegate_action_error(format!(
+                "action='continue' refused for '{sid}': its delegation row carries no \
+                 stamped child session id, so the child cannot be resumed in its own \
+                 conversation. Minting a fresh session would fake continuity — refused. \
+                 Spawn a new task with action='spawn' instead. Nothing was run."
+            ));
+        }
+        Err(e) => {
+            return delegate_action_error(format!(
+                "action='continue' refused for '{sid}': cannot read its resume spec: {e}. \
+                 Nothing was run."
+            ));
+        }
+    };
+    let Some(factory) = delegate_turn.clone() else {
+        return delegate_tool_error(format!(
+            "delegate_task is unavailable at this nesting depth (max depth {MAX_DELEGATE_DEPTH}); tasks not run, nothing changed"
+        ));
+    };
+    let request = hermes_cron::DelegateRequest {
+        id: None,
+        prompt: message,
+        parent_session: Some(parent_session.to_owned()),
+        child_session_id: Some(spec.child_session_id.clone()),
+    };
+    let turn = factory(spec.child_session_id.clone());
+    let new_id = match runner.spawn(request, turn) {
+        Ok(id) => id,
+        Err(e) => {
+            return delegate_action_error(format!(
+                "action='continue' refused for '{sid}': resumed spawn failed: {e}. \
+                 The finished child was not resumed."
+            ));
+        }
+    };
+    let timeout = Duration::from_secs(DELEGATE_TASK_TIMEOUT_SECS);
+    match runner.wait(&new_id, timeout).await {
+        Ok(result) => {
+            if result.state.is_terminal() {
+                delegate_drop_runner_if_idle(cell);
+            }
+            let mut payload = serde_json::json!({
+                "success": true,
+                "action": "continue",
+                "subagent_id": sid,
+                "child_session_id": spec.child_session_id,
+                "new_subagent_id": new_id,
+                "state": result.state.as_str(),
+            });
+            if let Some(text) = &result.text {
+                payload["summary"] = serde_json::json!(text);
+            }
+            if let Some(error) = &result.error {
+                payload["error"] = serde_json::json!(error);
+            }
+            if !result.state.is_terminal() {
+                payload["detail"] = serde_json::json!(format!(
+                    "resumed child still running after the {DELEGATE_TASK_TIMEOUT_SECS}s \
+                     synchronous wait; delegation {new_id} continues in the background                      (cron.db delegations table). Poll with action='list'."
+                ));
+            }
+            payload
+        }
+        Err(e) => delegate_action_error(format!(
+            "action='continue' for '{sid}': resumed delegation {new_id} result \
+             unavailable: {e}"
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn delegate_tool_payload(
     profile_home: &Path,
     parent_session: &str,
-    delegate_turn: &Option<Arc<dyn hermes_cron::TurnFn>>,
+    delegate_turn: &Option<DelegateTurnFactory>,
     runner_cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
@@ -8174,8 +8316,7 @@ async fn delegate_tool_payload(
                     other => {
                         return delegate_action_error(format!(
                             "Unknown action '{other}'. Supported actions: spawn, list, status, \
-                             stop. 'steer' and 'continue' are recognized upstream actions but \
-                             are not supported in this build (they return named refusals)."
+                             steer, stop, continue."
                         ));
                     }
                 }
@@ -8194,9 +8335,16 @@ async fn delegate_tool_payload(
             return delegate_list_payload(profile_home, parent_session, runner_cell, action, args);
         }
         "stop" => return delegate_stop_payload(profile_home, parent_session, runner_cell, args),
-        "steer" => return delegate_steer_refusal(profile_home, parent_session, runner_cell, args),
+        "steer" => return delegate_steer_payload(profile_home, parent_session, runner_cell, args),
         "continue" => {
-            return delegate_continue_refusal(profile_home, parent_session, runner_cell, args);
+            return delegate_continue_payload(
+                profile_home,
+                parent_session,
+                delegate_turn,
+                runner_cell,
+                args,
+            )
+            .await;
         }
         _ => {}
     }
@@ -8262,7 +8410,7 @@ async fn delegate_tool_payload(
             );
         }
     }
-    let Some(turn) = delegate_turn.clone() else {
+    let Some(factory) = delegate_turn.clone() else {
         return delegate_tool_error(format!(
             "delegate_task is unavailable at this nesting depth (max depth {MAX_DELEGATE_DEPTH}); tasks not run, nothing changed"
         ));
@@ -8281,12 +8429,17 @@ async fn delegate_tool_payload(
         } else {
             format!("{goal}\n\nContext:\n{context}")
         };
+        // Stamp the child session on the row at spawn: steer
+        // reaches the live child under this id, continue resumes
+        // it. The per-task turn runs in exactly this session.
+        let child_session_id = delegate_child_session_id();
         let request = hermes_cron::DelegateRequest {
             id: None,
             prompt,
             parent_session: Some(parent_session.to_owned()),
+            child_session_id: Some(child_session_id.clone()),
         };
-        match runner.spawn(request, turn.clone()) {
+        match runner.spawn(request, factory(child_session_id)) {
             Ok(id) => spawned.push((index, goal.clone(), id)),
             Err(e) => failures.push(serde_json::json!({
                 "index": index,
@@ -9297,6 +9450,25 @@ async fn run_one_turn_inner_ex(
     deny_tools: &[&str],
     unattended: bool,
 ) -> Result<String, String> {
+    run_one_turn_inner_ex_steer(
+        ctx, user_text, depth, overrides, deny_tools, unattended, None,
+    )
+    .await
+}
+
+/// [`run_one_turn_inner_ex`] with a live-child steer inbox: the
+/// agent loop drains queued steer text between iterations
+/// (delegate child turns only; every other caller passes `None`).
+#[allow(clippy::too_many_arguments)]
+async fn run_one_turn_inner_ex_steer(
+    ctx: &ChatContext,
+    user_text: &str,
+    depth: u8,
+    overrides: &ChatOverrides,
+    deny_tools: &[&str],
+    unattended: bool,
+    steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
+) -> Result<String, String> {
     // REPL/oneshot have no prompt surface: the gate runs with a
     // DenyPrompt (fail closed). Safe commands run; Ask/Dangerous
     // commands are BLOCKED. This deliberately diverges from the
@@ -9335,7 +9507,7 @@ async fn run_one_turn_inner_ex(
             denied: deny_tools.iter().map(|name| (*name).to_owned()).collect(),
         })
     };
-    run_turn_with(
+    run_turn_with_steer(
         ctx,
         &effective_text,
         &[],
@@ -9344,6 +9516,7 @@ async fn run_one_turn_inner_ex(
         chat_agent_config(ctx),
         None,
         None,
+        steer_inbox,
     )
     .await
 }
@@ -9748,8 +9921,36 @@ async fn run_turn_with(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<String, String> {
-    let result = run_turn_with_result(
-        ctx, user_text, images, transport, registry, agent_cfg, observer, cancel,
+    run_turn_with_steer(
+        ctx, user_text, images, transport, registry, agent_cfg, observer, cancel, None,
+    )
+    .await
+}
+
+/// [`run_turn_with`] with a live-child steer inbox injected into
+/// the agent (delegate child turns only).
+#[allow(clippy::too_many_arguments)]
+async fn run_turn_with_steer(
+    ctx: &ChatContext,
+    user_text: &str,
+    images: &[PathBuf],
+    transport: Arc<dyn Transport>,
+    registry: Arc<dyn hermes_contracts::ToolRegistry>,
+    agent_cfg: AgentConfig,
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+    cancel: Option<hermes_agent::CancellationToken>,
+    steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
+) -> Result<String, String> {
+    let result = run_turn_with_result_steer(
+        ctx,
+        user_text,
+        images,
+        transport,
+        registry,
+        agent_cfg,
+        observer,
+        cancel,
+        steer_inbox,
     )
     .await?;
     final_reply(&result)
@@ -9769,6 +9970,24 @@ async fn run_turn_with_result(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<hermes_agent::TurnResult, String> {
+    run_turn_with_result_steer(
+        ctx, user_text, images, transport, registry, agent_cfg, observer, cancel, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
+async fn run_turn_with_result_steer(
+    ctx: &ChatContext,
+    user_text: &str,
+    images: &[PathBuf],
+    transport: Arc<dyn Transport>,
+    registry: Arc<dyn hermes_contracts::ToolRegistry>,
+    agent_cfg: AgentConfig,
+    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
+    cancel: Option<hermes_agent::CancellationToken>,
+    steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
+) -> Result<hermes_agent::TurnResult, String> {
     // Emergency stop gate on every runner path (the usage path
     // checks earlier too; the legacy runner reaches here
     // directly). Fail closed with the paused notice.
@@ -9779,6 +9998,9 @@ async fn run_turn_with_result(
     let tool_names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
     seed_system_once(ctx, &session_id, &tool_names).await?;
     let mut agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
+    if let Some(inbox) = steer_inbox {
+        agent = agent.with_steer_inbox(inbox);
+    }
     if let Some(observer) = observer {
         agent = agent.with_observer(observer);
     }
@@ -12550,16 +12772,10 @@ fn run_kanban_verb(home: &Path, root: &Path, verb: &KanbanCommand) -> ExitCode {
             if args.worker.is_empty() {
                 return fail("swarm requires at least one --worker PROFILE:TITLE".to_owned());
             }
-            let db = open_db!();
-            let created_by = args.created_by.clone();
-            let root_spec = hermes_kanban::CreateTask {
-                title: args.goal.clone(),
-                created_by: created_by.clone(),
-                idempotency_key: args.idempotency_key.clone(),
-                ..Default::default()
-            };
-            let root = kernel!(db.create_task(&root_spec, now));
-            let mut worker_ids: Vec<String> = Vec::new();
+            // Parse and validate every worker spec BEFORE any
+            // card is created, then hand the whole graph to the
+            // kernel's create_swarm (no partial-graph-on-error).
+            let mut workers: Vec<hermes_kanban::SwarmWorkerSpec> = Vec::new();
             for spec_text in &args.worker {
                 let Some((profile, rest)) = spec_text.split_once(':') else {
                     return fail(format!(
@@ -12582,39 +12798,45 @@ fn run_kanban_verb(home: &Path, root: &Path, verb: &KanbanCommand) -> ExitCode {
                         "invalid --worker '{spec_text}': expected PROFILE:TITLE[:SKILL,SKILL]"
                     ));
                 }
-                let spec = hermes_kanban::CreateTask {
+                workers.push(hermes_kanban::SwarmWorkerSpec {
+                    profile: profile.trim().to_owned(),
                     title: title.trim().to_owned(),
-                    assignee: Some(profile.trim().to_owned()),
-                    created_by: created_by.clone(),
-                    parents: vec![root.id.clone()],
-                    skills: (!skills.is_empty()).then_some(skills),
-                    ..Default::default()
-                };
-                let worker = kernel!(db.create_task(&spec, now));
-                worker_ids.push(worker.id.clone());
+                    body: String::new(),
+                    skills,
+                    priority: 0,
+                    max_runtime_seconds: None,
+                });
             }
-            let verifier_spec = hermes_kanban::CreateTask {
-                title: format!("Verify swarm: {}", args.goal),
-                assignee: Some(args.verifier.clone()),
-                created_by: created_by.clone(),
-                parents: worker_ids.clone(),
-                ..Default::default()
+            let db = open_db!();
+            let spec = hermes_kanban::SwarmSpec {
+                goal: args.goal.clone(),
+                workers,
+                verifier_assignee: args.verifier.clone(),
+                synthesizer_assignee: args.synthesizer.clone(),
+                root_title: Some(args.goal.clone()),
+                verifier_title: format!("Verify swarm: {}", args.goal),
+                synthesizer_title: format!("Synthesize swarm: {}", args.goal),
+                tenant: None,
+                created_by: args.created_by.clone().unwrap_or_default(),
+                workspace_kind: None,
+                workspace_path: None,
+                priority: 0,
+                idempotency_key: args.idempotency_key.clone(),
             };
-            let verifier = kernel!(db.create_task(&verifier_spec, now));
-            let synth_spec = hermes_kanban::CreateTask {
-                title: format!("Synthesize swarm: {}", args.goal),
-                assignee: Some(args.synthesizer.clone()),
-                created_by,
-                parents: vec![verifier.id.clone()],
-                ..Default::default()
+            let created = kernel!(db.create_swarm(&spec, now));
+            let line_for = |db: &hermes_kanban::KanbanDb, id: &str| -> String {
+                match db.get_task(id) {
+                    Ok(Some(task)) => kanban_task_line(&task),
+                    Ok(None) => id.to_owned(),
+                    Err(e) => format!("{id} (lookup failed: {e})"),
+                }
             };
-            let synthesizer = kernel!(db.create_task(&synth_spec, now));
-            println!("root\t{}", kanban_task_line(&root));
-            for id in &worker_ids {
+            println!("root\t{}", line_for(&db, &created.root_id));
+            for id in &created.worker_ids {
                 println!("worker\t{id}");
             }
-            println!("verifier\t{}", verifier.id);
-            println!("synthesizer\t{}", synthesizer.id);
+            println!("verifier\t{}", line_for(&db, &created.verifier_id));
+            println!("synthesizer\t{}", line_for(&db, &created.synthesizer_id));
             ExitCode::SUCCESS
         }
         KanbanCommand::List(args) => {
@@ -13145,10 +13367,53 @@ fn run_kanban_verb(home: &Path, root: &Path, verb: &KanbanCommand) -> ExitCode {
             json,
         } => {
             if *dry_run {
-                return kanban_refusal(
-                    "promote --dry-run",
-                    "dry-run validation is not wired in this build (the kernel promote is a real mutation); run without --dry-run to promote",
-                );
+                let db = open_db!();
+                let mut would_promote: Vec<String> = Vec::new();
+                let mut would_not: Vec<serde_json::Value> = Vec::new();
+                for id in std::iter::once(task_id).chain(ids.iter()) {
+                    match db.promote_task_dry_run(id) {
+                        Ok((true, _)) => would_promote.push(id.clone()),
+                        Ok((false, reason)) => would_not.push(serde_json::json!({
+                            "task_id": id,
+                            "reason": reason,
+                        })),
+                        Err(e) => return fail(format!("cannot validate {id}: {e}")),
+                    }
+                }
+                let blocked_ids: Vec<String> = would_not
+                    .iter()
+                    .filter_map(|e| e["task_id"].as_str().map(str::to_owned))
+                    .collect();
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "dry_run": true,
+                            "would_promote": would_promote,
+                            "would_not_promote": would_not,
+                        })
+                    );
+                } else {
+                    for id in &would_promote {
+                        println!("{id} would promote");
+                    }
+                    for entry in &would_not {
+                        println!(
+                            "{} would not promote: {}",
+                            entry["task_id"].as_str().unwrap_or("?"),
+                            entry["reason"].as_str().unwrap_or("unknown")
+                        );
+                    }
+                    println!("note: dry-run validated only; nothing was mutated");
+                }
+                return if blocked_ids.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    fail(format!(
+                        "tasks would not promote (unknown, wrong status, or unsatisfied parents): {}",
+                        blocked_ids.join(", ")
+                    ))
+                };
             }
             let reason_text = reason.join(" ");
             let reason_arg = (!reason_text.trim().is_empty()).then_some(reason_text.as_str());
@@ -13224,10 +13489,66 @@ fn run_kanban_verb(home: &Path, root: &Path, verb: &KanbanCommand) -> ExitCode {
             json,
         } => {
             if *dry_run {
-                return kanban_refusal(
-                    "dispatch --dry-run",
-                    "dry-run is not wired in this build (a dispatch pass mutates for real); run without --dry-run",
-                );
+                // Kernel dry tick: read-only preview (promote /
+                // reclaim / would-spawn under the same budgets);
+                // the worker closure is never invoked in dry-run.
+                let db = open_db!();
+                let dispatcher = hermes_kanban::Dispatcher {
+                    max_concurrency: usize::MAX,
+                    failure_limit: *failure_limit,
+                    ..hermes_kanban::Dispatcher::default()
+                };
+                let caps = hermes_kanban::TickCaps {
+                    max_in_progress: *max,
+                    host_running_other_boards: 0,
+                    max_in_progress_per_profile: None,
+                };
+                let never_worker =
+                    |_ctx: &hermes_kanban::WorkerContext| hermes_kanban::WorkerOutcome::Failed {
+                        error: "dry-run preview never invokes a worker".to_owned(),
+                        exit_code: None,
+                    };
+                let preview = match dispatcher.tick_with_caps(&db, &never_worker, now, &caps, true)
+                {
+                    Ok(result) => result,
+                    Err(e) => return fail(format!("cannot preview dispatch: {e}")),
+                };
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "dry_run": true,
+                            "promoted_ready": preview.promoted,
+                            "released_expired": preview.lease_expired,
+                            "would_spawn": preview.would_spawn,
+                            "skipped_per_profile_capped": preview.skipped_per_profile_capped,
+                            "running": preview.running_after,
+                            "max": max,
+                            "note": "preview only, nothing was mutated; the non-dry CLI pass reclaims and promotes only and spawns no workers (the gateway kanban driver spawns workers)",
+                        })
+                    );
+                } else {
+                    println!("dry-run: nothing was mutated");
+                    println!("would reclaim {} expired lease(s)", preview.lease_expired);
+                    println!("would promote {} task(s) to ready", preview.promoted);
+                    for (id, assignee) in &preview.would_spawn {
+                        println!("would spawn {id} (assignee {assignee})");
+                    }
+                    if !preview.skipped_per_profile_capped.is_empty() {
+                        println!(
+                            "would skip {} task(s) over the per-profile cap",
+                            preview.skipped_per_profile_capped.len()
+                        );
+                    }
+                    println!(
+                        "note: preview only; the non-dry CLI pass reclaims and promotes only and spawns no workers{}",
+                        match max {
+                            Some(cap) => format!(" (--max {cap} bounds the preview)"),
+                            None => String::new(),
+                        }
+                    );
+                }
+                return ExitCode::SUCCESS;
             }
             let db = open_db!();
             let released = kernel!(db.release_expired_leases(*failure_limit, now));
@@ -17832,13 +18153,135 @@ async fn main() -> ExitCode {
         Command::Dashboard(args) => run_dashboard_cmd(&profile, args, false).await,
         Command::Serve(args) => run_dashboard_cmd(&profile, args, true).await,
         Command::TuiGateway => {
-            // Not wired to real agent execution in this build: the
-            // only in-tree responder seam is the tui-gateway crate's
-            // synchronous `Responder` (echo by default), and no real
-            // turn-running responder exists behind it. Refuse by
-            // name at startup instead of listening with echo.
-            eprintln!("tui-gateway is not wired in this build; nothing was started");
-            ExitCode::FAILURE
+            // Real serve: `prompt.submit` runs the unattended agent
+            // turn (`turn_factory::run_unattended_turn_cancellable`,
+            // deny-prompt gate) under the gateway session id against
+            // this profile's own store, which persists the transcript
+            // — so `session.resume` after a restart replays it from
+            // the store (`load_history` below). Streaming deltas are
+            // not fabricated: the runner returns the final text and
+            // the gateway stamps a terminal completion only.
+            // Startup failures (unresolvable profile, engaged
+            // emergency stop, no usable model transport) refuse BY
+            // NAME before any socket is bound; nothing listens.
+            let resolver = HomeResolver::<ProcessEnv>::process();
+            let startup: Result<hermes_tui_gateway::AppState, String> = (|| {
+                let paths = effective_profile_paths(&resolver, &profile)?;
+                if hermes_agent::policy::estop_is_engaged(&paths.profile_home) {
+                    return Err(hermes_agent::policy::estop_paused_notice(
+                        &paths.profile_home,
+                    ));
+                }
+                let secrets = Arc::new(ProfileSecrets::load_from_process_env(
+                    &paths.profile_home,
+                    paths.python_root.as_deref(),
+                ));
+                let model = hermes_agent::turn_factory::resolve_chat_model(
+                    &paths.profile_home,
+                    paths.python_root.as_deref(),
+                    &secrets,
+                );
+                hermes_agent::turn_factory::make_transport(&model, &paths.profile_home, &secrets)
+                    .map_err(|e| {
+                    format!("no usable model transport for profile {profile} (model {model}): {e}")
+                })?;
+                let skills_roots = skills_roots_for_paths(&paths);
+                let tokens: Arc<
+                    std::sync::Mutex<
+                        std::collections::HashMap<String, hermes_agent::CancellationToken>,
+                    >,
+                > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                let run_tokens = tokens.clone();
+                let cancel_tokens = tokens.clone();
+                let run_home = paths.profile_home.clone();
+                let run_name = profile.clone();
+                let run_python_root = paths.python_root.clone();
+                let run_secrets = secrets.clone();
+                let history_db = paths.state_db.clone();
+                let responder = hermes_tui_gateway::ClosureResponder::new(
+                    move |session_id: &str, prompt: &str| -> Result<String, String> {
+                        let token = hermes_agent::CancellationToken::new();
+                        run_tokens
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(session_id.to_owned(), token.clone());
+                        let home = run_home.clone();
+                        let name = run_name.clone();
+                        let python_root = run_python_root.clone();
+                        let turn_secrets = run_secrets.clone();
+                        let roots = skills_roots.clone();
+                        let sid = session_id.to_owned();
+                        let text = prompt.to_owned();
+                        let joined = std::thread::spawn(move || -> Result<String, String> {
+                            let runtime = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| e.to_string())?;
+                            let outcome = runtime.block_on(
+                                hermes_agent::turn_factory::run_unattended_turn_cancellable(
+                                    &home,
+                                    &name,
+                                    python_root.as_deref(),
+                                    &turn_secrets,
+                                    &roots,
+                                    &sid,
+                                    &text,
+                                    "tui_gateway",
+                                    token,
+                                ),
+                            )?;
+                            outcome.require_completed_text()
+                        })
+                        .join();
+                        run_tokens
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(session_id);
+                        match joined {
+                            Ok(result) => result,
+                            Err(_) => Err("tui-gateway turn thread panicked".to_owned()),
+                        }
+                    },
+                )
+                .with_cancel(move |session_id: &str| {
+                    let token = cancel_tokens
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(session_id)
+                        .cloned();
+                    if let Some(token) = token {
+                        token.cancel();
+                    }
+                })
+                .with_history(move |session_id: &str| {
+                    let reader = hermes_store::ReadOnlyStore::open_read_only(&history_db).ok()?;
+                    let sid = SessionId::new(session_id.to_owned());
+                    reader.load_session(&sid).ok()??;
+                    let messages = reader.load_messages(&sid).ok()?;
+                    Some(
+                        messages
+                            .into_iter()
+                            .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
+                            .collect(),
+                    )
+                });
+                Ok(hermes_tui_gateway::AppState::new(Arc::new(responder)))
+            })();
+            match startup {
+                Err(error) => {
+                    eprintln!(
+                        "hermes-agent tui-gateway: {error}; nothing was started and nothing is listening"
+                    );
+                    ExitCode::FAILURE
+                }
+                Ok(state) => match hermes_tui_gateway::run(state).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("hermes-agent tui-gateway: serve failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+            }
         }
         Command::Tui => run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await,
         Command::Acp(args) => run_acp(&args, &profile).await,
@@ -21852,11 +22295,14 @@ mod tests {
             seen: std::sync::Mutex::new(Vec::new()),
         });
         let registry = hermes_tools::HermesToolRegistry::with_base_dir(home);
+        let fake_for_factory = fake.clone();
         register_delegate_tool(
             &registry,
             home,
             "parent-session",
-            Some(fake.clone() as Arc<dyn hermes_cron::TurnFn>),
+            Some(Arc::new(move |_sid: String| {
+                fake_for_factory.clone() as Arc<dyn hermes_cron::TurnFn>
+            })),
         )
         .expect("register delegate");
         let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
@@ -21910,6 +22356,14 @@ mod tests {
             .expect("row exists");
         assert_eq!(row.state, hermes_cron::DelegationState::Done);
         assert_eq!(row.parent_session.as_deref(), Some("parent-session"));
+        // Spawn stamps the child session the turn ran in (steer /
+        // continue addressing), even for a fake turn.
+        assert!(
+            row.child_session_id
+                .as_deref()
+                .is_some_and(|cs| cs.starts_with("delegate-")),
+            "row: {row:?}"
+        );
         drop(store);
         // Legacy single-goal shape still works.
         let out = registry
@@ -21973,22 +22427,37 @@ mod tests {
         );
     }
 
-    /// Blocking child-turn fake for live-control tests: runs until
-    /// its cancellation token fires (the real stop path).
-    struct BlockingDelegateTurn;
+    /// Blocking child-turn fake for live-control tests: registers
+    /// in the live-child steer registry under its stamped session
+    /// (the production `ContextDelegateTurnFn` contract), blocks
+    /// until its cancellation token fires (the real stop path) on
+    /// its first run, and answers immediately on later runs (the
+    /// `continue` resume).
+    struct RegisteringBlockingTurn {
+        session_id: String,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
     #[async_trait::async_trait]
-    impl hermes_cron::TurnFn for BlockingDelegateTurn {
+    impl hermes_cron::TurnFn for RegisteringBlockingTurn {
         async fn run_turn(
             &self,
             prompt: &str,
             cancel: tokio_util::sync::CancellationToken,
         ) -> Result<String, String> {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err("delegate cancelled before completion".to_owned()),
-                _ = tokio::time::sleep(Duration::from_secs(60)) => Ok(format!("done: {prompt}")),
-            }
+            let call_no = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let _inbox = hermes_agent::register_child(&self.session_id, cancel.clone());
+            let result = if call_no == 1 {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err("delegate cancelled before completion".to_owned()),
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => Ok(format!("done: {prompt}")),
+                }
+            } else {
+                Ok(format!("done: {prompt}"))
+            };
+            hermes_agent::unregister_child(&self.session_id);
+            result
         }
     }
 
@@ -21998,11 +22467,24 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         let registry = Arc::new(hermes_tools::HermesToolRegistry::with_base_dir(home));
+        // Factory records each stamped child session and builds a
+        // registering blocking turn for it (production contract).
+        let seen_child_session: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let turn_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory_seen = seen_child_session.clone();
+        let factory_calls = turn_calls.clone();
         register_delegate_tool(
             &registry,
             home,
             "parent-session",
-            Some(Arc::new(BlockingDelegateTurn) as Arc<dyn hermes_cron::TurnFn>),
+            Some(Arc::new(move |sid: String| {
+                *factory_seen.lock().expect("seen lock") = Some(sid.clone());
+                Arc::new(RegisteringBlockingTurn {
+                    session_id: sid,
+                    calls: factory_calls.clone(),
+                }) as Arc<dyn hermes_cron::TurnFn>
+            })),
         )
         .expect("register delegate");
         let call = |arguments: serde_json::Value| hermes_contracts::ToolCall {
@@ -22039,7 +22521,7 @@ mod tests {
                 .as_array()
                 .expect("supported")
                 .len(),
-            4,
+            6,
             "{out}"
         );
         let out = registry
@@ -22086,7 +22568,31 @@ mod tests {
             }
         }
         assert!(!sid.is_empty(), "child never appeared in list");
-        // steer: named refusal, child NOT messaged (keeps running).
+        // The child registers in the steer registry at turn start
+        // (row flips running just before); wait for liveness.
+        let child_session = seen_child_session
+            .lock()
+            .expect("seen lock")
+            .clone()
+            .expect("factory-stamped child session");
+        for _ in 0..200 {
+            if hermes_agent::child_registry().is_live(&child_session) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            hermes_agent::child_registry().is_live(&child_session),
+            "child never registered live"
+        );
+        // list reports the live child as steerable.
+        let out = registry
+            .dispatch(call(serde_json::json!({"action": "list"})))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["subagents"][0]["accepting_steer"], true, "{out}");
+        // steer: real queue into the live child's inbox.
         let out = registry
             .dispatch(call(serde_json::json!({
                 "action": "steer", "subagent_id": sid, "message": "focus on tests"
@@ -22094,22 +22600,14 @@ mod tests {
             .await
             .expect("dispatch");
         let out = tool_payload(&out);
-        assert_eq!(out["success"], false, "{out}");
-        assert!(
-            out["error"]
-                .as_str()
-                .expect("error")
-                .contains("not supported"),
-            "{out}"
-        );
-        assert!(
-            out["unsupported_actions"]
-                .as_array()
-                .expect("unsupported")
-                .iter()
-                .any(|v| v == "steer"),
-            "{out}"
-        );
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["status"], "queued", "{out}");
+        assert_eq!(out["child_session_id"], child_session, "{out}");
+        let inbox = hermes_agent::child_registry()
+            .inbox_for(&child_session)
+            .expect("live inbox");
+        assert_eq!(inbox.pending(&child_session), 1);
+        assert_eq!(inbox.drain(&child_session), ["focus on tests"]);
         // continue on a running child: named refusal.
         let out = registry
             .dispatch(call(serde_json::json!({
@@ -22152,14 +22650,49 @@ mod tests {
         assert_eq!(out["success"], true, "{out}");
         assert_eq!(out["count"], 1, "{out}");
         assert_eq!(out["subagents"][0]["status"], "cancelled", "{out}");
-        for args in [
-            serde_json::json!({"action": "stop", "subagent_id": sid}),
-            serde_json::json!({"action": "continue", "subagent_id": sid, "message": "again"}),
-        ] {
+        for args in [serde_json::json!({"action": "stop", "subagent_id": sid})] {
             let out = registry.dispatch(call(args)).await.expect("dispatch");
             let out = tool_payload(&out);
             assert_eq!(out["success"], false, "{out}");
         }
+        // steer on the finished child names the finish (no queue).
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "steer", "subagent_id": sid, "message": "still there?"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("already finished"),
+            "{out}"
+        );
+        // continue: resumes the finished child in its stamped
+        // session as a new delegation (fake answers immediately).
+        let out = registry
+            .dispatch(call(serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "and also lint"
+            })))
+            .await
+            .expect("dispatch");
+        let out = tool_payload(&out);
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["action"], "continue", "{out}");
+        assert_eq!(out["state"], "done", "{out}");
+        assert_eq!(out["child_session_id"], child_session, "{out}");
+        assert!(
+            out["summary"]
+                .as_str()
+                .expect("summary")
+                .contains("and also lint"),
+            "{out}"
+        );
+        let resumed_id = out["new_subagent_id"].as_str().expect("new id").to_owned();
+        assert_ne!(resumed_id, sid, "{out}");
         // Another conversation's records are invisible and
         // untouchable. The first registry must drop (releasing
         // its store's writer flock) before a direct store open.
@@ -22183,7 +22716,9 @@ mod tests {
             .expect("dispatch");
         let out = tool_payload(&out);
         assert_eq!(out["success"], true, "{out}");
-        assert_eq!(out["count"], 1, "{out}");
+        // Own rows: the cancelled original plus its resumed run
+        // (the foreign row stays invisible).
+        assert_eq!(out["count"], 2, "{out}");
         let out = registry2
             .dispatch(call(
                 serde_json::json!({"action": "stop", "subagent_id": "foreign-1"}),
@@ -22199,6 +22734,179 @@ mod tests {
             .expect("get")
             .expect("row");
         assert_eq!(foreign.state, hermes_cron::DelegationState::Pending);
+        // The resumed run is its own row, stamped with the SAME
+        // child session as the original (same-conversation resume).
+        let resumed = store
+            .get_delegation(&resumed_id)
+            .expect("get resumed")
+            .expect("resumed row");
+        assert_eq!(resumed.state, hermes_cron::DelegationState::Done);
+        assert_eq!(
+            resumed.child_session_id.as_deref(),
+            Some(child_session.as_str())
+        );
+        let original = store
+            .get_delegation(&sid)
+            .expect("get original")
+            .expect("original row");
+        assert_eq!(
+            original.child_session_id.as_deref(),
+            Some(child_session.as_str())
+        );
+    }
+
+    #[test]
+    fn kanban_promote_and_dispatch_dry_runs_do_not_mutate() {
+        // B6-9 task 1: promote --dry-run validates via the kernel
+        // dry op and dispatch --dry-run previews via the kernel
+        // dry tick; neither mutates the board.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let now = hermes_kanban::now_unix();
+        let (parent_id, child_id) = {
+            let db = hermes_kanban::KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let parent = db
+                .create_task(
+                    &hermes_kanban::CreateTask {
+                        title: "parent".to_owned(),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .expect("create parent");
+            let child = db
+                .create_task(
+                    &hermes_kanban::CreateTask {
+                        title: "child".to_owned(),
+                        parents: vec![parent.id.clone()],
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .expect("create child");
+            assert_eq!(child.status, hermes_kanban::TaskStatus::Todo);
+            (parent.id, child.id)
+        };
+        let status_of = |id: &str| {
+            let db = hermes_kanban::KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            db.get_task(id).expect("get").expect("row").status
+        };
+        let promote = |dry_run: bool| {
+            run_kanban_verb(
+                home,
+                home,
+                &KanbanCommand::Promote {
+                    task_id: child_id.clone(),
+                    reason: Vec::new(),
+                    ids: Vec::new(),
+                    dry_run,
+                    json: true,
+                },
+            )
+        };
+        // Unsatisfied parent: dry-run refuses by name, no mutation.
+        assert_eq!(promote(true), ExitCode::FAILURE);
+        assert_eq!(status_of(&child_id), hermes_kanban::TaskStatus::Todo);
+        // Dispatch dry-run previews only (child stays todo).
+        assert_eq!(
+            run_kanban_verb(
+                home,
+                home,
+                &KanbanCommand::Dispatch {
+                    dry_run: true,
+                    max: None,
+                    failure_limit: 2,
+                    json: true,
+                },
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(status_of(&child_id), hermes_kanban::TaskStatus::Todo);
+        // Complete the parent for real (its own mutation path).
+        {
+            let db = hermes_kanban::KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let opts = hermes_kanban::CompleteOpts {
+                result: Some("done".to_owned()),
+                summary: None,
+                expected_run_id: None,
+                force: false,
+                observed_pr_head_sha: None,
+            };
+            assert!(
+                db.complete_task_with_metadata(&parent_id, &opts, None, now)
+                    .expect("complete parent")
+            );
+        }
+        // A blocked task with no parents passes dry-run validation
+        // (and stays blocked — nothing mutated).
+        let blocked_id = {
+            let db = hermes_kanban::KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            db.create_task(
+                &hermes_kanban::CreateTask {
+                    title: "blocked".to_owned(),
+                    initial_blocked: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .expect("create blocked")
+            .id
+        };
+        assert_eq!(
+            run_kanban_verb(
+                home,
+                home,
+                &KanbanCommand::Promote {
+                    task_id: blocked_id.clone(),
+                    reason: Vec::new(),
+                    ids: Vec::new(),
+                    dry_run: true,
+                    json: true,
+                },
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(status_of(&blocked_id), hermes_kanban::TaskStatus::Blocked);
+        // Swarm: an invalid worker spec creates nothing; a valid
+        // spec builds root + worker + verifier + synthesizer via
+        // the kernel create_swarm op.
+        let count = || {
+            let db = hermes_kanban::KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            db.list_tasks(None, None).expect("list").len()
+        };
+        let before = count();
+        assert_eq!(
+            run_kanban_verb(
+                home,
+                home,
+                &KanbanCommand::Swarm(KanbanSwarmArgs {
+                    goal: "ship it".to_owned(),
+                    worker: vec!["nocolon".to_owned()],
+                    verifier: "verf".to_owned(),
+                    synthesizer: "synth".to_owned(),
+                    created_by: None,
+                    idempotency_key: None,
+                }),
+            ),
+            ExitCode::FAILURE
+        );
+        assert_eq!(count(), before, "invalid swarm created cards");
+        assert_eq!(
+            run_kanban_verb(
+                home,
+                home,
+                &KanbanCommand::Swarm(KanbanSwarmArgs {
+                    goal: "ship it".to_owned(),
+                    worker: vec!["prof-a:Do the thing:skill1".to_owned()],
+                    verifier: "verf".to_owned(),
+                    synthesizer: "synth".to_owned(),
+                    created_by: None,
+                    idempotency_key: None,
+                }),
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(count(), before + 4, "swarm graph size");
     }
 
     #[tokio::test]

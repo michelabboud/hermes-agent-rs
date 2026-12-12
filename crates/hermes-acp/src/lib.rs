@@ -33,17 +33,51 @@
 //! - `session/cancel` — notification (or request) that promptly ends an
 //!   in-flight turn on that session with stop reason `cancelled`;
 //!   the reply is sent only after the responder task has joined.
+//! - `session/fork` — duplicates a session under a fresh id through
+//!   the mode's store seam (gateway port copy with parent linkage,
+//!   or the responder/factory fork seam), refused while the parent
+//!   has a prompt in flight. Advertised exactly when such a seam
+//!   exists; otherwise an honest invalid-params refusal, never a
+//!   simulated copy.
+//! - `session/list` — lists own sessions (responder catalog when
+//!   provided, unioned with connection-registered sessions that
+//!   have history), newest first, cursor-paged upstream-style.
+//!   Always advertised: the registered-sessions subset is always
+//!   real; persisted sessions from earlier connections need the
+//!   catalog seam (`SessionPort` has no list verb yet).
+//! - `session/set_model` — pins a model for later prompts of the
+//!   session, refused while a turn runs, refused when the responder
+//!   cannot build a pinned model, and refused for a rejected model
+//!   id. The pin reaches the factory per prompt
+//!   (`AgentFactory::build_agent_with_model`).
+//! - `session/set_config_option` — stores a config value on the
+//!   session and snapshots it onto later prompts; `model` delegates
+//!   to the model switch, `edit_approval_policy` derives the
+//!   session mode, `reasoning_effort`/`service_tier` are validated,
+//!   other ids are stored verbatim (upstream in-process
+//!   semantics). Enforcement of stored keys beyond `model` is the
+//!   factory's build seam.
 //! - `authenticate` — succeeds only for method ids advertised in
 //!   `initialize` (the configured provider when credentials resolve,
 //!   plus upstream's `hermes-setup` terminal method); anything else
 //!   is an honest `auth_required` (-32000) error.
 //! - `session/update` — outgoing notification method used while a prompt
-//!   streams; incoming ones are ignored.
+//!   streams; incoming ones are ignored. During a prompt this
+//!   carries `agent_message_chunk` text deltas and, for real agent
+//!   turns, `tool_call` / `tool_call_update` notifications as tools
+//!   start and finish (titles are bare tool names and result
+//!   content is the agent loop's short preview — the in-crate
+//!   `TurnObserver` seam carries no more; calls still open at turn
+//!   end are flushed as `failed`). After `session/new`, `load`,
+//!   `resume`, and `fork` replies it also carries
+//!   `available_commands_update` listing exactly the slash
+//!   commands this server handles locally (`/help`, `/version`,
+//!   answered in the prompt path without a model turn).
 //!
-//! Deliberately not implemented (never advertised): `session/fork`,
-//! `session/list`, `set_session_model/config/mode`, image/audio
-//! prompt blocks, and tool-call `session/update` notifications
-//! (agent turns still run their tools; only assistant text streams).
+//! Deliberately not implemented (never advertised): `set_session_mode`,
+//! image/audio prompt blocks, reasoning-delta notifications, and
+//! the wider upstream slash catalog (only `/help` and `/version`
+//! are locally handled here, so only they are advertised).
 //!
 //! Two modes:
 //!
@@ -81,7 +115,7 @@ pub use framing::{
 };
 pub use responder::{
     AcpResponder, AgentFactory, AgentResponder, CancelToken, DeltaSender, EchoResponder,
-    RespondRequest,
+    RespondRequest, StoredSessionInfo, TurnEvent,
 };
 pub use server::{AcpServer, ServerMode};
 pub use types::{

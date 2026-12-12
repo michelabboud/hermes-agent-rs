@@ -24,7 +24,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hermes_cron::{AgentCronRunner, CronTurnPort, Job as CronJob, TICK_INTERVAL_SECS};
+use hermes_cron::{
+    AgentCronRunner, CronDeliveryRegistry, CronTurnOverrides, CronTurnPort, Job as CronJob,
+    TICK_INTERVAL_SECS,
+};
 use jiff::ZonedDateTime as Zoned;
 
 use crate::ShutdownReceiver;
@@ -266,6 +269,80 @@ impl DaemonCronTurnPort {
         self.profiles.get(home).cloned()
     }
 
+    /// Profile secrets with the job's model/provider/base-url pins
+    /// applied (Wave 11.4 B6-9): the captured process env is rebuilt
+    /// pair-by-pair from the public captured-key list, pin overrides
+    /// win over it, and the profile `.env` layer still applies under
+    /// the snapshot exactly as an unpinned turn resolves. The model
+    /// pin lands in `HERMES_LLM_MODEL`, which `resolve_chat_model`
+    /// reads first; a provider pin prefixes the model
+    /// (`provider/model`) so the transport's explicit-slug routing
+    /// selects that wire unless the model already carries a slug;
+    /// a base-url pin lands in `HERMES_LLM_BASE_URL` (OpenAI-wire
+    /// endpoint, upstream semantics). No process env is mutated and
+    /// no other profile's values can leak into the pinned view.
+    fn pinned_secrets(
+        &self,
+        info: &ProfileInfo,
+        overrides: &CronTurnOverrides,
+    ) -> hermes_agent::turn_factory::ProfileSecrets {
+        use hermes_agent::turn_factory::{CAPTURED_ENV_KEYS, ProcessEnvSnapshot, ProfileSecrets};
+        let mut pairs: Vec<(String, String)> = CAPTURED_ENV_KEYS
+            .iter()
+            .filter_map(|key| {
+                self.env_snapshot
+                    .get(key)
+                    .map(|v| ((*key).to_owned(), v.to_owned()))
+            })
+            .collect();
+        let set_pair = |pairs: &mut Vec<(String, String)>, key: &str, value: &str| {
+            if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == key) {
+                slot.1 = value.to_owned();
+            } else {
+                pairs.push((key.to_owned(), value.to_owned()));
+            }
+        };
+        if let Some(base_url) = overrides
+            .base_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            set_pair(&mut pairs, "HERMES_LLM_BASE_URL", base_url.trim());
+        }
+        let pinned_model: Option<String> =
+            match (overrides.provider.as_deref(), overrides.model.as_deref()) {
+                (Some(provider), Some(model)) if !model.contains('/') => {
+                    Some(format!("{provider}/{model}"))
+                }
+                (_, Some(model)) => Some(model.to_owned()),
+                (Some(provider), None) => {
+                    // Provider-only pin: prefix the profile-resolved model
+                    // so the wire routes by the pinned provider.
+                    let base = ProfileSecrets::load(
+                        &self.env_snapshot,
+                        &info.home,
+                        info.python_root.as_deref(),
+                    );
+                    let resolved = hermes_agent::turn_factory::resolve_chat_model(
+                        &info.home,
+                        info.python_root.as_deref(),
+                        &base,
+                    );
+                    Some(if resolved.contains('/') {
+                        resolved
+                    } else {
+                        format!("{provider}/{resolved}")
+                    })
+                }
+                (None, None) => None,
+            };
+        if let Some(model) = pinned_model {
+            set_pair(&mut pairs, "HERMES_LLM_MODEL", &model);
+        }
+        let snapshot = ProcessEnvSnapshot::from_vars(pairs);
+        ProfileSecrets::load(&snapshot, &info.home, info.python_root.as_deref())
+    }
+
     /// Refusal for a home outside the trusted enumeration: the
     /// dashboard trigger (and any other caller) must not reach a
     /// rejected alias by asking this port about an unlisted home.
@@ -331,6 +408,51 @@ impl CronTurnPort for DaemonCronTurnPort {
             &secrets,
         )
     }
+
+    async fn run_turn_with_overrides(
+        &self,
+        home: &Path,
+        session_id: &str,
+        prompt: &str,
+        overrides: &CronTurnOverrides,
+    ) -> Result<String, String> {
+        if overrides.is_empty() {
+            return self.run_turn(home, session_id, prompt).await;
+        }
+        let Some(info) = self.info_for(home) else {
+            return Err(Self::untrusted_refusal(home));
+        };
+        let secrets = self.pinned_secrets(&info, overrides);
+        hermes_agent::turn_factory::run_cron_turn(
+            &info.home,
+            &info.name,
+            info.python_root.as_deref(),
+            &secrets,
+            &info.skills_roots(),
+            session_id,
+            prompt,
+        )
+        .await
+    }
+
+    async fn preflight_with_overrides(
+        &self,
+        home: &Path,
+        overrides: &CronTurnOverrides,
+    ) -> Result<(), String> {
+        if overrides.is_empty() {
+            return self.preflight(home).await;
+        }
+        let Some(info) = self.info_for(home) else {
+            return Err(Self::untrusted_refusal(home));
+        };
+        let secrets = self.pinned_secrets(&info, overrides);
+        hermes_agent::turn_factory::cron_preflight(
+            &info.home,
+            info.python_root.as_deref(),
+            &secrets,
+        )
+    }
 }
 
 /// Build the production port over a fresh profile enumeration,
@@ -360,6 +482,12 @@ pub struct CronTicker {
     /// profiles ticked before it. Called once per profile at the
     /// start of its tick.
     now_fn: Option<Arc<dyn Fn() -> Zoned + Send + Sync>>,
+    /// Delivery-lane registry for non-local jobs (production: the
+    /// real webhook adapter behind the default SSRF guard; platform
+    /// adapters are registered by integration over gateway adapters).
+    /// `None` (tests) leaves every non-local platform unwired, which
+    /// settles failed honestly before any turn.
+    delivery_registry: Option<Arc<CronDeliveryRegistry>>,
     runner_owner: String,
     /// Homes already warned about in this process (missing key
     /// or corrupt store): one line per home, never per cycle.
@@ -391,6 +519,7 @@ impl CronTicker {
             env_snapshot,
             port_override: None,
             now_fn: None,
+            delivery_registry: Some(Arc::new(CronDeliveryRegistry::with_default_webhook())),
             runner_owner: format!("hermes-cron-ticker-{}", std::process::id()),
             warned: HashSet::new(),
         }
@@ -408,6 +537,7 @@ impl CronTicker {
             env_snapshot: Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
             port_override: Some(port),
             now_fn: None,
+            delivery_registry: None,
             runner_owner: "hermes-cron-ticker-test".to_owned(),
             warned: HashSet::new(),
         }
@@ -418,6 +548,14 @@ impl CronTicker {
     /// between profiles). Production leaves this unset.
     pub fn with_now_fn(mut self, now_fn: Arc<dyn Fn() -> Zoned + Send + Sync>) -> Self {
         self.now_fn = Some(now_fn);
+        self
+    }
+
+    /// Builder: override the delivery-lane registry (integration
+    /// registers gateway platform adapters here; production defaults
+    /// to the webhook lane behind the default SSRF guard).
+    pub fn with_delivery_registry(mut self, registry: Arc<CronDeliveryRegistry>) -> Self {
+        self.delivery_registry = Some(registry);
         self
     }
 
@@ -481,6 +619,10 @@ impl CronTicker {
                     hermes_agent::turn_factory::config_catch_up_missed_at(&info.home)
                         .unwrap_or(true),
                 );
+            let runner = match &self.delivery_registry {
+                Some(registry) => runner.with_delivery_registry(registry.clone()),
+                None => runner,
+            };
             if let Err(error) = port.preflight(&info.home).await {
                 self.warn_once(&info.home, &error);
                 continue;
@@ -1034,5 +1176,66 @@ mod tests {
             T0 + 3600 + 600,
             "later profile stamped fresh at its own tick start, not the shared cycle ts"
         );
+    }
+
+    /// B6-9 pins: the daemon port folds job model/provider/base-url
+    /// pins into the profile secret view so the shared turn factory
+    /// resolves the pinned model/base without touching process env,
+    /// while captured env keys and the profile `.env` layer still
+    /// apply underneath.
+    #[test]
+    fn pinned_secrets_apply_model_provider_and_base_url_pins() {
+        use hermes_agent::turn_factory::ProcessEnvSnapshot;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(root.join(".env"), "OPENAI_API_KEY=profile-file-key\n").expect("env file");
+        let snapshot = Arc::new(ProcessEnvSnapshot::from_vars([(
+            "HERMES_LLM_MODEL",
+            "env-model",
+        )]));
+        let port = DaemonCronTurnPort::new(root, None, snapshot);
+        let info = ProfileInfo {
+            name: "default".to_owned(),
+            home: root.to_path_buf(),
+            root: root.to_path_buf(),
+            python_root: None,
+        };
+
+        let pinned = port.pinned_secrets(
+            &info,
+            &CronTurnOverrides {
+                model: Some("pinned-model".to_owned()),
+                provider: Some("openai".to_owned()),
+                base_url: Some("https://proxy.example.test/v1".to_owned()),
+            },
+        );
+        // Provider pin prefixes a bare model; env model loses to the pin.
+        assert_eq!(pinned.get("HERMES_LLM_MODEL"), Some("openai/pinned-model"));
+        assert_eq!(
+            pinned.get("HERMES_LLM_BASE_URL"),
+            Some("https://proxy.example.test/v1")
+        );
+        // The profile .env layer still applies underneath the snapshot.
+        assert_eq!(pinned.get("OPENAI_API_KEY"), Some("profile-file-key"));
+        // And the shared resolver sees the pinned model first.
+        assert_eq!(
+            hermes_agent::turn_factory::resolve_chat_model(root, None, &pinned),
+            "openai/pinned-model"
+        );
+
+        // A model already carrying a slug is not double-prefixed.
+        let slugged = port.pinned_secrets(
+            &info,
+            &CronTurnOverrides {
+                model: Some("anthropic/claude-x".to_owned()),
+                provider: Some("openai".to_owned()),
+                base_url: None,
+            },
+        );
+        assert_eq!(slugged.get("HERMES_LLM_MODEL"), Some("anthropic/claude-x"));
+
+        // Unpinned resolution is unchanged (env model wins).
+        let base = info.secrets(&port.env_snapshot);
+        assert_eq!(base.get("HERMES_LLM_MODEL"), Some("env-model"));
     }
 }

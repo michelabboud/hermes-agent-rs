@@ -13,18 +13,33 @@
 //!
 //! Deviations from upstream, all forced by the registration contract
 //! (handlers take resolved config, never environment reads):
-//! - No dispatcher-worker environment identity (`HERMES_KANBAN_TASK`
-//!   and friends). Tools take explicit `task_id`s; a bare
-//!   `kanban_show` returns upstream's no-task hint payload, and
-//!   run-lifecycle mutations pass `expected_run_id = None` (the
-//!   kernel's status CAS and live-claim fence still apply). The
-//!   env-based worker-ownership/delegated-child/orchestrator-only
-//!   guards therefore do not exist here — registration is the gate.
+//! - Dispatcher-worker identity (`HERMES_KANBAN_TASK` /
+//!   `HERMES_KANBAN_RUN_ID` / `HERMES_KANBAN_CLAIM_LOCK`) arrives
+//!   as an explicit resolver on [`KanbanToolConfig`] (default
+//!   `None`), wired per worker turn by the daemon driver / turn
+//!   integration — tools never read process environment for it.
+//!   With a grant present: omitted `task_id` defaults to the
+//!   worker's own task, lifecycle mutations are scoped to that
+//!   task and thread `expected_run_id` (fail-closed when the grant
+//!   carries no run id), and heartbeat uses claim-lock proof.
+//!   Without one (orchestrator/CLI paths) behavior is unchanged.
+//!   The delegated-child guard has no counterpart here (no
+//!   delegation env marker is wired in this build).
 //! - Comment author / `created_by` identity is the profile-home leaf
 //!   name (fallback `"worker"`), never caller args.
-//! - `kanban_create` refuses a non-blank `project` (project worktree
-//!   resolution has no Rust counterpart yet) instead of storing an
-//!   id nothing would ever resolve.
+//! - `kanban_create` resolves a non-blank `project` against the
+//!   profile's own `projects.db` (read-only, upstream
+//!   `get_project` id-then-slug order) and refuses an unknown
+//!   project by name. Upstream silently drops an unresolvable
+//!   link and creates a scratch task instead; this build refuses
+//!   so a typo never files work in the wrong workspace. The
+//!   cross-profile `project_source_task_id` fallback is not
+//!   wired (no tool arg carries it upstream either).
+//! - `dry_run` on `kanban_create` / `kanban_complete` /
+//!   `kanban_block` is a Rust extension: upstream tools have no
+//!   dry-run (its dry-runs are CLI `promote`/`dispatch`). It
+//!   validates through the kernel dry-run previews and persists
+//!   nothing.
 //! - `kanban_request_review` does not verify the reviewer profile
 //!   exists (no profile registry is reachable from this config).
 //! - Goal-mode completion judging fails open, matching upstream
@@ -44,7 +59,8 @@ use std::sync::Arc;
 use base64::Engine;
 use hermes_contracts::{ContractsResult, ToolSpec};
 use hermes_kanban::{
-    BlockKind, CompleteOpts, CreateTask, KanbanDb, Task, TaskAttachment, TaskStatus,
+    BlockKind, CompleteOpts, CreateTask, KanbanDb, KanbanWorkerIdentity, Task, TaskAttachment,
+    TaskStatus,
 };
 use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport, ReqwestTransport};
 use hermes_security::RegexSecretScanner;
@@ -86,6 +102,13 @@ const VALID_STATUSES_SORTED: [&str; 9] = [
 const DESC_TASK_ID_DEFAULT: &str = "Task id. If omitted, defaults to HERMES_KANBAN_TASK from the env — the task the dispatcher spawned you to work on. That default only exists for a dispatcher-spawned worker; any other caller has no default and must pass an explicit task_id (use kanban_list to discover ids).";
 const DESC_BOARD: &str = "Kanban board slug to target. When omitted, the call resolves the active board the usual way: HERMES_KANBAN_DB env → HERMES_KANBAN_BOARD env → the 'current' symlink under the kanban home → 'default'. Pass an explicit slug only when the caller (e.g. a Telegram routing layer) needs to override the env-pinned active board for this one call.";
 
+/// Resolves the dispatcher-granted worker identity for the
+/// current turn (upstream `HERMES_KANBAN_TASK` / `_RUN_ID` /
+/// `_CLAIM_LOCK` env, carried explicitly — tools never read
+/// process environment). `None` (the default) means an
+/// orchestrator/CLI session with no worker grant.
+pub type WorkerIdentityResolver = Arc<dyn Fn() -> Option<KanbanWorkerIdentity> + Send + Sync>;
+
 /// Resolved configuration for the kanban tools: the profile home
 /// (whose `kanban.db` is the board), plus the `kanban_attach_url`
 /// fetch seams. Production wiring leaves both seams `None` (a
@@ -99,6 +122,9 @@ pub struct KanbanToolConfig {
     pub http_transport: Option<Arc<dyn HttpTransport>>,
     /// DNS resolver for the SSRF guard; `None` uses the system resolver.
     pub dns_resolver: Option<Arc<DnsResolver>>,
+    /// Worker-identity resolver for dispatcher-spawned turns;
+    /// `None` (default) keeps orchestrator semantics.
+    pub worker_identity_resolver: Option<WorkerIdentityResolver>,
 }
 
 impl KanbanToolConfig {
@@ -108,6 +134,19 @@ impl KanbanToolConfig {
             profile_home: profile_home.into(),
             http_transport: None,
             dns_resolver: None,
+            worker_identity_resolver: None,
+        }
+    }
+
+    /// Production defaults with a worker-identity resolver wired
+    /// (daemon driver / per-turn integration supplies the grant).
+    pub fn with_worker_identity(
+        profile_home: impl Into<PathBuf>,
+        resolver: WorkerIdentityResolver,
+    ) -> Self {
+        Self {
+            worker_identity_resolver: Some(resolver),
+            ..Self::new(profile_home)
         }
     }
 }
@@ -120,6 +159,7 @@ struct KanbanCtx {
     identity: String,
     http: Arc<dyn HttpTransport>,
     resolver: Option<Arc<DnsResolver>>,
+    worker_identity_resolver: Option<WorkerIdentityResolver>,
 }
 
 impl KanbanCtx {
@@ -129,6 +169,11 @@ impl KanbanCtx {
 
     fn now(&self) -> i64 {
         hermes_kanban::now_unix()
+    }
+
+    /// The dispatcher grant for this turn, when wired.
+    fn worker_identity(&self) -> Option<KanbanWorkerIdentity> {
+        self.worker_identity_resolver.as_ref().and_then(|r| r())
     }
 }
 
@@ -147,6 +192,19 @@ impl HermesToolRegistry {
     /// at `<profile_home>/kanban.db` (created on first use).
     pub fn register_kanban_tools(&self, profile_home: &Path) -> ContractsResult<()> {
         self.register_kanban_tools_with_config(KanbanToolConfig::new(profile_home))
+    }
+
+    /// Register with a worker-identity resolver (dispatcher-spawned
+    /// turns; default `None` keeps orchestrator semantics).
+    pub fn register_kanban_tools_with_identity(
+        &self,
+        profile_home: &Path,
+        resolver: WorkerIdentityResolver,
+    ) -> ContractsResult<()> {
+        self.register_kanban_tools_with_config(KanbanToolConfig::with_worker_identity(
+            profile_home,
+            resolver,
+        ))
     }
 }
 
@@ -167,6 +225,7 @@ fn open_ctx(config: &KanbanToolConfig) -> ContractsResult<KanbanCtx> {
         db: Arc::new(db),
         http,
         resolver: config.dns_resolver.clone(),
+        worker_identity_resolver: config.worker_identity_resolver.clone(),
     })
 }
 
@@ -407,17 +466,65 @@ fn check_unknown(
     ))
 }
 
-/// Explicit task id (no env default exists in this build; upstream
-/// `_require_task_id`).
-fn require_task_id(args: &Map<String, Value>) -> Result<String, String> {
-    match arg_string(args, "task_id") {
-        Some(tid) => Ok(tid.trim().to_string()),
-        None => Err(
-            "task_id is required: this session has no dispatcher-assigned task to \
-             default to. Pass an explicit task_id; discover task ids with kanban_list."
-                .to_string(),
-        ),
+/// Task id resolution (upstream `_require_task_id`): explicit arg
+/// wins; otherwise the worker grant's own task when wired;
+/// otherwise a named refusal.
+fn resolve_task_id(ctx: &KanbanCtx, args: &Map<String, Value>) -> Result<String, String> {
+    if let Some(tid) = arg_string(args, "task_id") {
+        return Ok(tid.trim().to_string());
     }
+    if let Some(worker) = ctx.worker_identity() {
+        return Ok(worker.task_id);
+    }
+    Err(
+        "task_id is required: this session has no dispatcher-assigned task to \
+         default to. Pass an explicit task_id; discover task ids with kanban_list."
+            .to_string(),
+    )
+}
+
+/// Worker-ownership guard for run-lifecycle mutations (upstream
+/// `_worker_guard`): with a grant present the target must be the
+/// worker's own task and the grant must carry a run id, which is
+/// returned as the kernel `expected_run_id` proof. Without a
+/// grant (orchestrator path) returns `None` — the kernel's status
+/// CAS and live-claim fence still apply.
+fn worker_guard(ctx: &KanbanCtx, tool: &str, tid: &str) -> Result<Option<i64>, String> {
+    let Some(worker) = ctx.worker_identity() else {
+        return Ok(None);
+    };
+    if tid != worker.task_id {
+        return Err(format!(
+            "{tool} refused: worker is scoped to task {}; refusing to mutate {tid}. \
+             Use kanban_comment to hand off information to other tasks, or \
+             kanban_create to spawn follow-up work.",
+            worker.task_id
+        ));
+    }
+    match worker.run_id {
+        Some(run_id) => Ok(Some(run_id)),
+        None => Err(format!(
+            "{tool} refused: this worker cannot resolve its run id, so it cannot \
+             prove ownership of the card's current run. A stale or unbound worker \
+             must not terminate a run a live successor owns. Re-run through the \
+             dispatcher so the run id is pinned, or use an orchestrator/CLI path \
+             that passes an explicit expected_run_id."
+        )),
+    }
+}
+
+/// Scope check for non-lifecycle worker tools (heartbeat):
+/// a granted worker may only act on its own task.
+fn worker_scope(ctx: &KanbanCtx, tool: &str, tid: &str) -> Result<(), String> {
+    if let Some(worker) = ctx.worker_identity()
+        && tid != worker.task_id
+    {
+        return Err(format!(
+            "{tool} refused: worker is scoped to task {}; refusing to act on {tid}.",
+            worker.task_id
+        ));
+    }
+    Ok(())
 }
 
 fn existing_task(ctx: &KanbanCtx, tid: &str) -> Result<Task, Value> {
@@ -627,6 +734,10 @@ pub fn kanban_complete_spec() -> ToolSpec {
                 "artifacts",
                 json!({"type": "array", "items": {"type": "string"}, "description": "Optional list of absolute paths to deliverable files you produced during this run — generated charts, PDFs, spreadsheets, images, archives. Examples: [\"~/.hermes/cache/scratch/q3-revenue.png\", \"~/.hermes/cache/scratch/report.pdf\"]. The gateway notifier uploads each path as a native attachment to the subscribed chat (images embed inline, everything else uploads as a file) so the deliverable lands with the completion notification. Skip intermediate scratch files and references that are not the deliverable. The path must exist on disk at completion. Files inside a managed scratch workspace are copied to durable task attachments before cleanup; a missing declared scratch artifact keeps the task in-flight so you can fix the path and retry."}),
             ),
+            (
+                "dry_run",
+                json!({"type": "boolean", "description": "Optional dry-run (Rust extension beyond upstream tools): validate the completion against every kernel gate and report would_complete without persisting anything. Default false.", "default": false}),
+            ),
         ]),
         &[],
     )
@@ -648,6 +759,10 @@ pub fn kanban_block_spec() -> ToolSpec {
             (
                 "kind",
                 json!({"type": "string", "enum": ["dependency", "needs_input", "capability", "transient"], "description": "Why you're blocked. 'dependency' waits in todo and resumes automatically when an incomplete parent finishes; if no parent is open it is recorded as needs_input instead. The others surface to a human. Omit only if none apply."}),
+            ),
+            (
+                "dry_run",
+                json!({"type": "boolean", "description": "Optional dry-run (Rust extension beyond upstream tools): validate the block transition and report the landed status/effective kind without persisting anything. Default false.", "default": false}),
             ),
         ]),
         &["reason"],
@@ -941,6 +1056,10 @@ pub fn kanban_create_spec() -> ToolSpec {
                     "Provider the 'model' belongs to (e.g. 'openrouter', 'anthropic', 'nous'). Set this whenever the model is not from the assignee profile's configured provider — a model name alone is resolved against the profile's provider and will fail if it belongs to a different one. Requires 'model'.",
                 ),
             ),
+            (
+                "dry_run",
+                json!({"type": "boolean", "description": "Optional dry-run (Rust extension beyond upstream tools): run full create validation (including project resolution and parent checks) and report the would-be status without creating the task. Default false.", "default": false}),
+            ),
         ]),
         &["title", "assignee"],
     )
@@ -993,13 +1112,19 @@ fn show_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let Some(tid) = arg_string(args, "task_id").map(|s| s.trim().to_string()) else {
-        return json!({
-            "current_task": null,
-            "hint": "No dispatcher-assigned task in this session, so there is no \
-                     task to show by default. Call kanban_list to see task ids on \
-                     the board, then kanban_show(task_id=<id>) for full state.",
-        });
+    let tid = match arg_string(args, "task_id").map(|s| s.trim().to_string()) {
+        Some(tid) => tid,
+        None => match resolve_task_id(ctx, args) {
+            Ok(tid) => tid,
+            Err(_) => {
+                return json!({
+                    "current_task": null,
+                    "hint": "No dispatcher-assigned task in this session, so there is no \
+                             task to show by default. Call kanban_list to see task ids on \
+                             the board, then kanban_show(task_id=<id>) for full state.",
+                });
+            }
+        },
     };
     let task = match existing_task(ctx, &tid) {
         Ok(t) => t,
@@ -1234,6 +1359,7 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         "created_cards",
         "artifacts",
         "board",
+        "dry_run",
     ];
     if let Err(m) = check_unknown("kanban_complete", args, &allowed, &allowed) {
         return err(m);
@@ -1241,8 +1367,12 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
+        Err(m) => return err(m),
+    };
+    let expected_run_id = match worker_guard(ctx, "kanban_complete", &tid) {
+        Ok(v) => v,
         Err(m) => return err(m),
     };
     let summary = redact_opt(match args.get("summary") {
@@ -1294,10 +1424,27 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     let opts = CompleteOpts {
         result,
         summary,
-        expected_run_id: None,
+        expected_run_id,
         force: false,
         observed_pr_head_sha: None,
     };
+    let dry_run = match parse_bool_arg(args, "dry_run") {
+        Ok(b) => b,
+        Err(m) => return err(m),
+    };
+    if dry_run {
+        return match ctx.db.dry_run_complete_task(&tid, &opts, ctx.now()) {
+            Ok(report) => json!({
+                "ok": true,
+                "dry_run": true,
+                "task_id": tid,
+                "would_complete": report.would_complete,
+                "reason": report.reason,
+                "status": report.status.map(|s| s.as_str()),
+            }),
+            Err(e) => kernel_err("kanban_complete", &e),
+        };
+    }
     match ctx
         .db
         .complete_task_with_metadata(&tid, &opts, metadata, ctx.now())
@@ -1357,15 +1504,19 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
 }
 
 fn block_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
-    let allowed = ["task_id", "reason", "kind", "board"];
+    let allowed = ["task_id", "reason", "kind", "board", "dry_run"];
     if let Err(m) = check_unknown("kanban_block", args, &allowed, &allowed) {
         return err(m);
     }
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
+        Err(m) => return err(m),
+    };
+    let expected_run_id = match worker_guard(ctx, "kanban_block", &tid) {
+        Ok(v) => v,
         Err(m) => return err(m),
     };
     let reason = match require_text(
@@ -1407,9 +1558,28 @@ fn block_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
              kanban_complete instead — the completion judge will evaluate it."
         ));
     }
+    let dry_run = match parse_bool_arg(args, "dry_run") {
+        Ok(b) => b,
+        Err(m) => return err(m),
+    };
+    if dry_run {
+        return match ctx.db.dry_run_block_task(&tid, kind, expected_run_id) {
+            Ok(report) => json!({
+                "ok": true,
+                "dry_run": true,
+                "task_id": tid,
+                "would_block": report.would_block,
+                "reason": report.reason,
+                "landed_status": report.landed_status.map(|s| s.as_str()),
+                "requested_kind": report.requested_kind.map(|k| k.as_str()),
+                "effective_kind": report.effective_kind.map(|k| k.as_str()),
+            }),
+            Err(e) => kernel_err("kanban_block", &e),
+        };
+    }
     match ctx
         .db
-        .block_task(&tid, kind, Some(&reason), None, ctx.now())
+        .block_task(&tid, kind, Some(&reason), expected_run_id, ctx.now())
     {
         Err(e) => kernel_err("kanban_block", &e),
         Ok(false) => err(format!(
@@ -1713,8 +1883,12 @@ fn schedule_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
+        Err(m) => return err(m),
+    };
+    let expected_run_id = match worker_guard(ctx, "kanban_schedule", &tid) {
+        Ok(v) => v,
         Err(m) => return err(m),
     };
     let reason: Option<String> = match args.get("reason") {
@@ -1746,10 +1920,13 @@ fn schedule_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         Ok(d) => d,
         Err(m) => return err(m),
     };
-    match ctx
-        .db
-        .schedule_task(&tid, deadline, reason.as_deref(), None, ctx.now())
-    {
+    match ctx.db.schedule_task(
+        &tid,
+        deadline,
+        reason.as_deref(),
+        expected_run_id,
+        ctx.now(),
+    ) {
         Err(e) => kernel_err("kanban_schedule", &e),
         Ok(false) => err(format!(
             "could not schedule {tid} (unknown id or not in todo/ready/running/blocked)"
@@ -1773,8 +1950,12 @@ fn request_review_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
+        Err(m) => return err(m),
+    };
+    let expected_run_id = match worker_guard(ctx, "kanban_request_review", &tid) {
+        Ok(v) => v,
         Err(m) => return err(m),
     };
     let summary = match require_text(
@@ -1799,7 +1980,7 @@ fn request_review_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
             summary: Some(&summary),
             reviewer: reviewer.as_deref(),
             metadata: metadata.as_ref(),
-            expected_run_id: None,
+            expected_run_id,
             force: false,
         },
         ctx.now(),
@@ -1820,8 +2001,12 @@ fn request_changes_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value 
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
+        Err(m) => return err(m),
+    };
+    let expected_run_id = match worker_guard(ctx, "kanban_request_changes", &tid) {
+        Ok(v) => v,
         Err(m) => return err(m),
     };
     let reason = match require_text(
@@ -1832,7 +2017,10 @@ fn request_changes_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value 
         Ok(r) => redact(&r),
         Err(m) => return err(m),
     };
-    match ctx.db.request_changes(&tid, &reason, None, ctx.now()) {
+    match ctx
+        .db
+        .request_changes(&tid, &reason, expected_run_id, ctx.now())
+    {
         Err(e) => kernel_err("kanban_request_changes", &e),
         Ok(None) => err(format!(
             "could not request changes for {tid}: invalid review state"
@@ -1849,15 +2037,38 @@ fn heartbeat_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
         Err(m) => return err(m),
     };
+    if let Err(m) = worker_scope(ctx, "kanban_heartbeat", &tid) {
+        return err(m);
+    }
     let note = match args.get("note") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(other) => Some(other.to_string()),
     };
+    // Granted worker: claim-lock proof (upstream
+    // `heartbeat_claim(claimer=HERMES_KANBAN_CLAIM_LOCK)`).
+    // Orchestrator path keeps the status-only heartbeat.
+    if let Some(worker) = ctx.worker_identity()
+        && let Some(claim_lock) = worker.claim_lock.as_deref()
+    {
+        return match ctx.db.heartbeat_claim(
+            &tid,
+            claim_lock,
+            hermes_kanban::DEFAULT_CLAIM_TTL_SECONDS,
+            ctx.now(),
+        ) {
+            Err(e) => kernel_err("kanban_heartbeat", &e),
+            Ok(false) => err(format!(
+                "could not heartbeat {tid}: lease lost or claim lock mismatch \
+                 (unknown id, not running, or no longer owned by this worker)"
+            )),
+            Ok(true) => json!({"ok": true, "task_id": tid}),
+        };
+    }
     match ctx.db.heartbeat_task(&tid, note.as_deref(), ctx.now()) {
         Err(e) => kernel_err("kanban_heartbeat", &e),
         Ok(false) => err(format!(
@@ -1875,15 +2086,9 @@ fn comment_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match arg_string(args, "task_id") {
-        Some(t) => t.trim().to_string(),
-        None => {
-            return err(
-                "task_id is required: comments are per-task and this session has \
-                 no dispatcher-assigned task to default to. Discover task ids \
-                 with kanban_list, or pass the task id you mean.",
-            );
-        }
+    let tid = match resolve_task_id(ctx, args) {
+        Ok(t) => t,
+        Err(m) => return err(m),
     };
     let body = match require_text(args, "body", "body is required") {
         Ok(b) => redact(&b),
@@ -2007,7 +2212,7 @@ fn attach_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
         Err(m) => return err(m),
     };
@@ -2045,7 +2250,7 @@ fn attachments_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
         Err(m) => return err(m),
     };
@@ -2295,7 +2500,7 @@ async fn attach_url_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value
     if let Err(m) = check_board(args, &ctx.profile_home) {
         return err(m);
     }
-    let tid = match require_task_id(args) {
+    let tid = match resolve_task_id(ctx, args) {
         Ok(t) => t,
         Err(m) => return err(m),
     };
@@ -2364,6 +2569,7 @@ fn create_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         "board",
         "session_id",
         "project_id",
+        "dry_run",
     ];
     let valid = [
         "assignee",
@@ -2386,6 +2592,7 @@ fn create_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         "triage",
         "workspace_kind",
         "workspace_path",
+        "dry_run",
     ];
     if let Err(m) = check_unknown("kanban_create", args, &allowed, &valid) {
         return err(m);
@@ -2406,20 +2613,38 @@ fn create_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
             );
         }
     };
-    // Project worktrees have no Rust resolution yet: refuse loudly
-    // instead of storing an id nothing would ever resolve.
-    let project = if args.contains_key("project") {
+    // Project link: resolve against this profile's own
+    // `projects.db` (read-only). An unknown id/slug refuses by
+    // name — upstream silently drops the link instead.
+    let project_name = if args.contains_key("project") {
         arg_string(args, "project")
     } else {
         arg_string(args, "project_id")
-    };
-    if let Some(project) = project.filter(|p| !p.trim().is_empty()) {
-        return err(format!(
-            "kanban_create: project workspaces are not supported in this build \
-             (project {project:?} refused; omit project to create a \
-             scratch/dir/worktree task)"
-        ));
     }
+    .filter(|p| !p.trim().is_empty());
+    let resolved_project = match project_name {
+        Some(name) => {
+            let projects_db = ctx.profile_home.join("projects.db");
+            match hermes_kanban::resolve_project_link(&projects_db, &name) {
+                Ok(Some(resolved)) => Some(resolved),
+                Ok(None) => {
+                    return err(format!(
+                        "kanban_create: unknown project {name:?}: no project with \
+                         that id or slug in {} (create the project first, or \
+                         omit project to create a scratch/dir/worktree task)",
+                        projects_db.display()
+                    ));
+                }
+                Err(e) => {
+                    return err(format!(
+                        "kanban_create: cannot resolve project {name:?} from {}: {e}",
+                        projects_db.display()
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
     // `session_id` compat arg: accepted for upstream parity; the
     // state.db provenance stamp has no counterpart here.
     let workspace_kind = arg_string(args, "workspace_kind");
@@ -2496,7 +2721,28 @@ fn create_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         pr_url: None,
         pr_expected_head_sha: None,
     };
-    let task = match ctx.db.create_task(&spec, ctx.now()) {
+    let dry_run = match parse_bool_arg(args, "dry_run") {
+        Ok(b) => b,
+        Err(m) => return err(m),
+    };
+    if dry_run {
+        return match ctx.db.dry_run_create_task(&spec, resolved_project.as_ref()) {
+            Ok(report) => json!({
+                "ok": true,
+                "dry_run": true,
+                "existing_task_id": report.existing_task_id,
+                "status": report.initial_status.as_str(),
+                "workspace_kind": report.workspace_kind,
+                "project_id": report.project_id,
+                "subscribed": false,
+            }),
+            Err(e) => kernel_err("kanban_create", &e),
+        };
+    }
+    let task = match ctx
+        .db
+        .create_task_with_project(&spec, resolved_project.as_ref(), ctx.now())
+    {
         Ok(t) => t,
         Err(e) => return kernel_err("kanban_create", &e),
     };
@@ -3348,6 +3594,7 @@ mod tests {
                 profile_home: home.clone(),
                 http_transport: Some(Arc::new(SocketTransport { addr })),
                 dns_resolver: Some(public_resolver),
+                worker_identity_resolver: None,
             })
             .expect("register");
 
@@ -3424,10 +3671,7 @@ mod tests {
             json!({"title": "Proj", "assignee": "worker-a", "project": "demo"}),
         )
         .await;
-        assert!(
-            err_text(&project).contains("project workspaces are not supported"),
-            "{project}"
-        );
+        assert!(err_text(&project).contains("unknown project"), "{project}");
 
         let off_board = call(
             &registry,
@@ -3438,6 +3682,169 @@ mod tests {
         assert!(
             err_text(&off_board).contains("not available in this build"),
             "{off_board}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_tools_validate_without_persisting() {
+        let (_dir, home, registry) = setup();
+        let dry_create = ok_payload(
+            &call(
+                &registry,
+                "kanban_create",
+                json!({"title": "Dry only", "assignee": "worker-a", "dry_run": true}),
+            )
+            .await,
+        );
+        assert_eq!(dry_create["dry_run"], json!(true));
+        assert_eq!(dry_create["status"], json!("ready"));
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            assert!(db.list_tasks(None, None).expect("list").is_empty());
+        }
+
+        let tid = create_task(&registry, "Real task").await;
+        let dry_complete = ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"task_id": tid, "summary": "looks done", "dry_run": true}),
+            )
+            .await,
+        );
+        assert_eq!(dry_complete["dry_run"], json!(true));
+        assert_eq!(dry_complete["would_complete"], json!(true));
+        let dry_block = ok_payload(
+            &call(
+                &registry,
+                "kanban_block",
+                json!({"task_id": tid, "reason": "waiting", "kind": "needs_input", "dry_run": true}),
+            )
+            .await,
+        );
+        assert_eq!(dry_block["would_block"], json!(true));
+        assert_eq!(dry_block["landed_status"], json!("blocked"));
+        assert_eq!(dry_block["effective_kind"], json!("needs_input"));
+
+        let shown = ok_payload(&call(&registry, "kanban_show", json!({"task_id": tid})).await);
+        assert_eq!(shown["task"]["status"], json!("ready"));
+    }
+
+    #[tokio::test]
+    async fn worker_identity_threads_run_id_scopes_and_heartbeats() {
+        let dir = TempDir::new().expect("tempdir");
+        let home = dir.path().join("profiles").join("worker-a");
+        std::fs::create_dir_all(&home).expect("profile home");
+        let grant: Arc<std::sync::Mutex<Option<KanbanWorkerIdentity>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let registry = HermesToolRegistry::new();
+        {
+            let grant = grant.clone();
+            registry
+                .register_kanban_tools_with_identity(
+                    &home,
+                    Arc::new(move || grant.lock().expect("grant").clone()),
+                )
+                .expect("register");
+        }
+        let tid = create_task(&registry, "Owned task").await;
+        let other = create_task(&registry, "Other task").await;
+        let now = hermes_kanban::now_unix();
+        let (run_id, claim_lock) = {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let claim = db
+                .claim_task(&tid, Some("lock-1"), 900, None, now)
+                .expect("claim")
+                .expect("claimed");
+            assert!(
+                db.record_worker_pid(&tid, Some(claim.run_id), Some("lock-1"), 4242)
+                    .expect("record pid")
+            );
+            (claim.run_id, claim.claim_lock)
+        };
+        *grant.lock().expect("grant") = Some(KanbanWorkerIdentity {
+            task_id: tid.clone(),
+            run_id: Some(run_id),
+            claim_lock: Some(claim_lock.clone()),
+        });
+
+        // Heartbeat with claim-lock proof on the owned running task.
+        let beat = ok_payload(&call(&registry, "kanban_heartbeat", json!({})).await);
+        assert_eq!(beat["task_id"], json!(tid));
+
+        // Scope: mutating another task refuses by name.
+        let scoped = call(
+            &registry,
+            "kanban_complete",
+            json!({"task_id": other, "summary": "nope"}),
+        )
+        .await;
+        assert!(err_text(&scoped).contains("scoped to task"), "{scoped}");
+
+        // Complete own task without task_id: run id threads through
+        // the live-claim fence.
+        let done = ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"summary": "finished by owner"}),
+            )
+            .await,
+        );
+        assert_eq!(done["task_id"], json!(tid));
+
+        // Unbound grant (no run id) fails closed on lifecycle tools.
+        let tid2 = create_task(&registry, "Unbound task").await;
+        *grant.lock().expect("grant") = Some(KanbanWorkerIdentity {
+            task_id: tid2.clone(),
+            run_id: None,
+            claim_lock: None,
+        });
+        let unbound = call(
+            &registry,
+            "kanban_complete",
+            json!({"summary": "should refuse"}),
+        )
+        .await;
+        assert!(
+            err_text(&unbound).contains("cannot resolve its run id"),
+            "{unbound}"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_create_resolves_profile_projects_db() {
+        let (_dir, home, registry) = setup();
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let seed = format!(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT NOT NULL, \
+             primary_path TEXT); INSERT INTO projects VALUES ('proj-1', 'demo', '{}');",
+            repo.display()
+        );
+        let status = std::process::Command::new("sqlite3")
+            .arg(home.join("projects.db"))
+            .arg(seed)
+            .status()
+            .expect("sqlite3 CLI required to seed projects.db in tests");
+        assert!(status.success(), "sqlite3 seed failed: {status}");
+
+        let created = ok_payload(
+            &call(
+                &registry,
+                "kanban_create",
+                json!({"title": "Projected", "assignee": "worker-a", "project": "demo"}),
+            )
+            .await,
+        );
+        assert_eq!(created["project_id"], json!("proj-1"));
+        assert_eq!(created["workspace_kind"], json!("worktree"));
+        assert!(
+            created["workspace_path"]
+                .as_str()
+                .expect("workspace_path")
+                .contains("/.worktrees/"),
+            "{created}"
         );
     }
 }

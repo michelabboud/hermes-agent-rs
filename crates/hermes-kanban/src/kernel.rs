@@ -26,8 +26,9 @@ use crate::db::{
 };
 use crate::error::{KanbanError, KanbanResult};
 use crate::types::{
-    BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, EditTask, FailureDisposition,
-    RecordFailure, ReviewHandoff, StoreAttachment, Task, TaskAttachment, TaskComment, TaskEvent,
+    BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, DryBlockReport, DryCompleteReport,
+    DryCreateReport, EditTask, FailureDisposition, RecordFailure, ResolvedProject, ReviewHandoff,
+    StoreAttachment, SwarmCreated, SwarmSpec, Task, TaskAttachment, TaskComment, TaskEvent,
     TaskRun, TaskStatus,
 };
 
@@ -158,122 +159,61 @@ impl crate::db::KanbanDb {
     /// `blocked` (if requested) > `triage` (if requested) > `todo`
     /// (any parent not `done`) > `ready` (Python `initial_task_state`).
     pub fn create_task(&self, spec: &CreateTask, now: i64) -> KanbanResult<Task> {
-        // --- Validation (before any write; Python create_task) ---
-        let title = spec.title.trim().to_string();
-        if title.is_empty() {
-            return Err(KanbanError::InvalidInput("title is required".into()));
-        }
-        let workspace_kind = spec
-            .workspace_kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("scratch")
-            .to_string();
-        if !VALID_WORKSPACE_KINDS.contains(&workspace_kind.as_str()) {
-            return Err(KanbanError::InvalidInput(format!(
-                "workspace_kind must be one of {VALID_WORKSPACE_KINDS:?}, got {workspace_kind:?}"
-            )));
-        }
-        let branch_name = spec
-            .branch_name
-            .as_deref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if branch_name.is_some() && workspace_kind != "worktree" {
-            return Err(KanbanError::InvalidInput(
-                "branch_name is only valid for worktree workspaces".into(),
-            ));
-        }
-        if spec
-            .provider_override
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
-            && spec
-                .model_override
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(|s| s.is_empty())
-        {
-            return Err(KanbanError::InvalidInput(
-                "provider_override requires a model_override".into(),
-            ));
-        }
-        let reasoning_effort = match spec.reasoning_effort.as_deref() {
-            None => None,
-            Some(r) => {
-                let v = r.trim().to_lowercase();
-                if v.is_empty() {
-                    None
-                } else if VALID_REASONING_EFFORTS.contains(&v.as_str()) {
-                    Some(v)
-                } else {
-                    return Err(KanbanError::InvalidInput(format!(
-                        "reasoning_effort must be one of {VALID_REASONING_EFFORTS:?}, got {r:?}"
-                    )));
-                }
-            }
-        };
-        let contract = validate_completion_contract(spec.completion_contract.as_deref())?;
-        let pr_url = spec
-            .pr_url
-            .as_deref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let pr_expected_head_sha = match spec.pr_expected_head_sha.as_deref() {
-            None => None,
-            Some(s) if s.trim().is_empty() => None,
-            Some(s) => {
-                if pr_url.is_none() {
-                    return Err(KanbanError::InvalidInput(
-                        "pr_expected_head_sha requires pr_url".into(),
-                    ));
-                }
-                Some(normalize_expected_sha(s)?)
-            }
-        };
-        let skills: Option<Vec<String>> = spec.skills.as_ref().map(|list| {
-            list.iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
-        if let Some(list) = &skills
-            && list.iter().any(|s| s.contains(','))
-        {
-            return Err(KanbanError::InvalidInput(
-                "skills entries must not contain commas".into(),
-            ));
-        }
-        let assignee = canonical_assignee(spec.assignee.as_deref());
-        let parents: Vec<String> = spec
-            .parents
-            .iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
+        self.create_task_with_project(spec, None, now)
+    }
+
+    /// [`Self::create_task`] with a caller-resolved project link
+    /// (upstream `_resolve_project_link`): a resolved project with a
+    /// primary repo upgrades a `scratch` request to `worktree`,
+    /// anchors the workspace at `<primary_path>/.worktrees/<task-id>`
+    /// when no explicit path was given, and defaults the branch to
+    /// the deterministic `<slug>/<task-id>[-<title-slug>]` form.
+    /// A malformed resolved project refuses by name (upstream drops
+    /// an unresolvable link silently; this kernel never does).
+    pub fn create_task_with_project(
+        &self,
+        spec: &CreateTask,
+        project: Option<&ResolvedProject>,
+        now: i64,
+    ) -> KanbanResult<Task> {
+        let prep = prepare_create(spec, project)?;
+        let title = &prep.title;
+        let workspace_kind = &prep.workspace_kind;
+        let branch_name = &prep.branch_name;
+        let assignee = &prep.assignee;
+        let parents = &prep.parents;
+        let contract = &prep.contract;
+        let pr_url = &prep.pr_url;
+        let pr_expected_head_sha = &prep.pr_expected_head_sha;
+        let reasoning_effort = &prep.reasoning_effort;
+        let skills = &prep.skills;
 
         // Retry once on the (astronomically unlikely) id collision.
         let mut last_err: Option<KanbanError> = None;
         for _attempt in 0..2 {
             let task_id = new_task_id();
+            let eff_workspace_path = effective_workspace_path(spec, project, &task_id);
+            let eff_branch_name = branch_name
+                .clone()
+                .or_else(|| project.map(|p| project_branch_name(&p.slug, &task_id, title)));
             let result = self.write_txn(|tx| {
                 self.insert_task(
                     tx,
                     TaskInsert {
                         task_id: &task_id,
                         spec,
-                        title: &title,
-                        workspace_kind: &workspace_kind,
-                        branch_name: branch_name.as_deref(),
+                        title,
+                        workspace_kind,
+                        branch_name: eff_branch_name.as_deref(),
                         assignee: assignee.as_deref(),
-                        parents: &parents,
+                        parents,
                         contract: contract.as_deref(),
                         pr_url: pr_url.as_deref(),
                         pr_expected_head_sha: pr_expected_head_sha.as_deref(),
                         reasoning_effort: reasoning_effort.as_deref(),
                         skills: skills.as_ref(),
+                        workspace_path: eff_workspace_path.as_deref(),
+                        project_id: prep.project_id.as_deref(),
                         now,
                     },
                 )
@@ -291,6 +231,321 @@ impl crate::db::KanbanDb {
         }
         Err(last_err.unwrap_or_else(|| KanbanError::InvalidInput("task creation failed".into())))
     }
+
+    /// Dry-run create: the full validation `create_task` runs
+    /// (including project shape, parent existence, and the
+    /// idempotency winner) with no task row, link, or event
+    /// written. Upstream has no kernel dry-run create (its
+    /// dry-runs are CLI `promote`/`dispatch`); this is the kernel
+    /// counterpart the tool/CLI dry-run surfaces report from.
+    pub fn dry_run_create_task(
+        &self,
+        spec: &CreateTask,
+        project: Option<&ResolvedProject>,
+    ) -> KanbanResult<DryCreateReport> {
+        let prep = prepare_create(spec, project)?;
+        let idempotency_key = spec
+            .idempotency_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let parents = prep.parents.clone();
+        let (existing_task_id, parent_statuses) = self.with_connection(|conn| {
+            let existing: Option<String> = match idempotency_key.as_deref() {
+                Some(key) => conn
+                    .query_row(
+                        "SELECT id FROM tasks WHERE idempotency_key = ?1 \
+                         AND status != 'archived' ORDER BY created_at DESC LIMIT 1",
+                        [key],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+                None => None,
+            };
+            let mut statuses: Vec<TaskStatus> = Vec::with_capacity(parents.len());
+            for pid in &parents {
+                let row: Option<(String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT status, tenant FROM tasks WHERE id = ?1",
+                        [pid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((status_raw, _)) = row else {
+                    return Err(KanbanError::UnknownParent {
+                        parent_id: pid.clone(),
+                    });
+                };
+                statuses.push(
+                    TaskStatus::from_db_str(&status_raw)
+                        .ok_or_else(|| KanbanError::InvalidStatus(status_raw.clone()))?,
+                );
+            }
+            Ok((existing, statuses))
+        })?;
+        let initial_status = if spec.initial_blocked {
+            TaskStatus::Blocked
+        } else if spec.triage {
+            TaskStatus::Triage
+        } else if parent_statuses.iter().any(|s| *s != TaskStatus::Done) {
+            TaskStatus::Todo
+        } else {
+            TaskStatus::Ready
+        };
+        Ok(DryCreateReport {
+            existing_task_id,
+            initial_status,
+            workspace_kind: prep.workspace_kind,
+            project_id: prep.project_id,
+        })
+    }
+}
+
+/// Validated create inputs shared by the real and dry-run paths.
+struct PreparedCreate {
+    title: String,
+    workspace_kind: String,
+    branch_name: Option<String>,
+    assignee: Option<String>,
+    parents: Vec<String>,
+    contract: Option<String>,
+    pr_url: Option<String>,
+    pr_expected_head_sha: Option<String>,
+    reasoning_effort: Option<String>,
+    skills: Option<Vec<String>>,
+    project_id: Option<String>,
+}
+
+/// Full pre-write validation for `create_task` (Python
+/// `create_task` checks), including the project-link shape and
+/// the scratch-to-worktree upgrade for a resolved project.
+fn prepare_create(
+    spec: &CreateTask,
+    project: Option<&ResolvedProject>,
+) -> KanbanResult<PreparedCreate> {
+    let title = spec.title.trim().to_string();
+    if title.is_empty() {
+        return Err(KanbanError::InvalidInput("title is required".into()));
+    }
+    let mut workspace_kind = spec
+        .workspace_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("scratch")
+        .to_string();
+    if !VALID_WORKSPACE_KINDS.contains(&workspace_kind.as_str()) {
+        return Err(KanbanError::InvalidInput(format!(
+            "workspace_kind must be one of {VALID_WORKSPACE_KINDS:?}, got {workspace_kind:?}"
+        )));
+    }
+    let branch_name = spec
+        .branch_name
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if branch_name.is_some() && workspace_kind != "worktree" {
+        return Err(KanbanError::InvalidInput(
+            "branch_name is only valid for worktree workspaces".into(),
+        ));
+    }
+    // Project link: refuse a malformed resolution by name; upgrade
+    // scratch to worktree when the project anchors a primary repo.
+    let mut project_id: Option<String> = None;
+    if let Some(p) = project {
+        if p.id.trim().is_empty() || p.slug.trim().is_empty() {
+            return Err(KanbanError::InvalidInput(
+                "project link requires a non-empty project id and slug".into(),
+            ));
+        }
+        if let Some(repo) = p.primary_path.as_deref().filter(|s| !s.trim().is_empty())
+            && !std::path::Path::new(repo.trim()).is_absolute()
+        {
+            return Err(KanbanError::InvalidInput(format!(
+                "project {:?} primary_path must be an absolute path, got {repo:?}",
+                p.id
+            )));
+        }
+        project_id = Some(p.id.trim().to_string());
+        if workspace_kind == "scratch"
+            && p.primary_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            workspace_kind = "worktree".to_string();
+        }
+    }
+    if spec
+        .provider_override
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        && spec
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty())
+    {
+        return Err(KanbanError::InvalidInput(
+            "provider_override requires a model_override".into(),
+        ));
+    }
+    let reasoning_effort = match spec.reasoning_effort.as_deref() {
+        None => None,
+        Some(r) => {
+            let v = r.trim().to_lowercase();
+            if v.is_empty() {
+                None
+            } else if VALID_REASONING_EFFORTS.contains(&v.as_str()) {
+                Some(v)
+            } else {
+                return Err(KanbanError::InvalidInput(format!(
+                    "reasoning_effort must be one of {VALID_REASONING_EFFORTS:?}, got {r:?}"
+                )));
+            }
+        }
+    };
+    let contract = validate_completion_contract(spec.completion_contract.as_deref())?;
+    let pr_url = spec
+        .pr_url
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pr_expected_head_sha = match spec.pr_expected_head_sha.as_deref() {
+        None => None,
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => {
+            if pr_url.is_none() {
+                return Err(KanbanError::InvalidInput(
+                    "pr_expected_head_sha requires pr_url".into(),
+                ));
+            }
+            Some(normalize_expected_sha(s)?)
+        }
+    };
+    let skills: Option<Vec<String>> = spec.skills.as_ref().map(|list| {
+        list.iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    if let Some(list) = &skills
+        && list.iter().any(|s| s.contains(','))
+    {
+        return Err(KanbanError::InvalidInput(
+            "skills entries must not contain commas".into(),
+        ));
+    }
+    let assignee = canonical_assignee(spec.assignee.as_deref());
+    let parents: Vec<String> = spec
+        .parents
+        .iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    Ok(PreparedCreate {
+        title,
+        workspace_kind,
+        branch_name,
+        assignee,
+        parents,
+        contract,
+        pr_url,
+        pr_expected_head_sha,
+        reasoning_effort,
+        skills,
+        project_id,
+    })
+}
+
+/// Explicit workspace path wins; a resolved project with a primary
+/// repo anchors `<repo>/.worktrees/<task-id>` (upstream).
+fn effective_workspace_path(
+    spec: &CreateTask,
+    project: Option<&ResolvedProject>,
+    task_id: &str,
+) -> Option<String> {
+    if let Some(p) = spec
+        .workspace_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(p.to_string());
+    }
+    let repo = project?
+        .primary_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    Some(
+        std::path::Path::new(repo.trim())
+            .join(".worktrees")
+            .join(task_id)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Deterministic project branch (upstream `branch_name_for`):
+/// `<slug>/<task-id>[-<title-slug>]`, title slug capped at 40 chars.
+fn project_branch_name(slug: &str, task_id: &str, title: &str) -> String {
+    let base = format!("{}/{}", slug.trim(), task_id);
+    let mut tslug = String::with_capacity(title.len());
+    for c in title.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            tslug.push(c);
+        } else {
+            tslug.push('-');
+        }
+    }
+    let tslug = tslug.trim_matches('-');
+    let tslug: String = tslug.chars().take(40).collect();
+    let tslug = tslug.trim_matches('-');
+    if tslug.is_empty() {
+        base
+    } else {
+        format!("{base}-{tslug}")
+    }
+}
+
+/// Resolve a project id or slug from a profile `projects.db`
+/// (upstream `projects_db.get_project`: id first, then slug),
+/// read-only. A missing file or row resolves to `Ok(None)` —
+/// callers refuse by name; this never creates the file. A blank
+/// `primary_path` reads as `None`.
+pub fn resolve_project_link(
+    projects_db_path: &std::path::Path,
+    id_or_slug: &str,
+) -> KanbanResult<Option<ResolvedProject>> {
+    let needle = id_or_slug.trim();
+    if needle.is_empty() || !projects_db_path.exists() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        projects_db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT id, slug, primary_path FROM projects WHERE id = ?1",
+            [needle],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let row = match row {
+        Some(r) => Some(r),
+        None => conn
+            .query_row(
+                "SELECT id, slug, primary_path FROM projects WHERE slug = ?1",
+                [needle.to_lowercase()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?,
+    };
+    Ok(row.map(|(id, slug, primary_path)| ResolvedProject {
+        id,
+        slug,
+        primary_path: primary_path.filter(|s| !s.trim().is_empty()),
+    }))
 }
 
 /// Borrowed parameters for one `insert_task` call.
@@ -307,6 +562,8 @@ struct TaskInsert<'a> {
     pr_expected_head_sha: Option<&'a str>,
     reasoning_effort: Option<&'a str>,
     skills: Option<&'a Vec<String>>,
+    workspace_path: Option<&'a str>,
+    project_id: Option<&'a str>,
     now: i64,
 }
 
@@ -378,9 +635,9 @@ impl crate::db::KanbanDb {
                 created_at, workspace_kind, workspace_path, branch_name, tenant, \
                 idempotency_key, max_runtime_seconds, skills, max_retries, model_override, \
                 provider_override, reasoning_effort, goal_mode, goal_max_turns, session_id, \
-                completion_contract, pr_url, pr_expected_head_sha) \
+                completion_contract, pr_url, pr_expected_head_sha, project_id) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             rusqlite::params![
                 ins.task_id,
                 ins.title,
@@ -391,7 +648,7 @@ impl crate::db::KanbanDb {
                 spec.created_by,
                 ins.now,
                 ins.workspace_kind,
-                spec.workspace_path,
+                ins.workspace_path,
                 ins.branch_name,
                 tenant,
                 spec.idempotency_key,
@@ -413,6 +670,7 @@ impl crate::db::KanbanDb {
                 ins.contract,
                 ins.pr_url,
                 ins.pr_expected_head_sha,
+                ins.project_id,
             ],
         )?;
         for pid in ins.parents {
@@ -430,7 +688,8 @@ impl crate::db::KanbanDb {
                 "status": status.as_str(),
                 "parents": ins.parents,
                 "workspace_kind": ins.workspace_kind,
-                "workspace_path": spec.workspace_path,
+                "workspace_path": ins.workspace_path,
+                "project_id": ins.project_id,
                 "goal_mode": spec.goal_mode.then_some(true),
             })),
             None,
@@ -2360,6 +2619,208 @@ impl crate::db::KanbanDb {
             Ok(true)
         })
     }
+
+    /// Dry-run promote (upstream `promote_task(dry_run=True)`):
+    /// validates status and parent satisfaction only, writes
+    /// nothing. Returns `(would_promote, refusal_reason)`.
+    pub fn promote_task_dry_run(&self, task_id: &str) -> KanbanResult<(bool, Option<String>)> {
+        let Some(cur) = self.get_task(task_id)? else {
+            return Ok((false, Some(format!("task {task_id} not found"))));
+        };
+        if cur.status != TaskStatus::Todo && cur.status != TaskStatus::Blocked {
+            return Ok((
+                false,
+                Some(format!(
+                    "task {task_id} is {:?}; promote only applies to 'todo' or 'blocked'",
+                    cur.status.as_str()
+                )),
+            ));
+        }
+        let unsatisfied = self.unsatisfied_parents(task_id)?;
+        if !unsatisfied.is_empty() {
+            return Ok((
+                false,
+                Some(format!(
+                    "unsatisfied parent dependencies: {}",
+                    unsatisfied
+                        .iter()
+                        .map(|(pid, _)| pid.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            ));
+        }
+        Ok((true, None))
+    }
+
+    /// Dry-run complete: previews every completion gate (parents,
+    /// PR exact-head, empty evidence, live claim, run-id CAS,
+    /// eligible status) in gate order, writing nothing — the real
+    /// gates append auditable events, dry-run never does.
+    pub fn dry_run_complete_task(
+        &self,
+        task_id: &str,
+        opts: &CompleteOpts,
+        now: i64,
+    ) -> KanbanResult<DryCompleteReport> {
+        let refuse = |reason: String, status: Option<TaskStatus>| DryCompleteReport {
+            would_complete: false,
+            reason: Some(reason),
+            status,
+        };
+        let Some(task) = self.get_task(task_id)? else {
+            return Ok(refuse(format!("task {task_id} not found"), None));
+        };
+        let status = task.status;
+        if !self.with_connection(|conn| parents_satisfied(conn, task_id))? {
+            return Ok(refuse(
+                "unsatisfied parent dependencies".to_string(),
+                Some(status),
+            ));
+        }
+        if let Some(expected) = task.pr_expected_head_sha.as_deref()
+            && !observed_matches(expected, opts.observed_pr_head_sha.as_deref())
+        {
+            return Ok(refuse(
+                format!(
+                    "PR head mismatch: expected {expected}, observed {:?}",
+                    opts.observed_pr_head_sha
+                ),
+                Some(status),
+            ));
+        }
+        if status != TaskStatus::Review
+            && !substantive(opts.result.as_deref())
+            && !substantive(opts.summary.as_deref())
+            && !substantive(task.result.as_deref())
+        {
+            return Ok(refuse(
+                "no completion evidence (result/summary empty)".to_string(),
+                Some(status),
+            ));
+        }
+        if opts.expected_run_id.is_none() && !opts.force && claim_is_live(&task, now) {
+            return Ok(refuse(
+                "task is running under a live claim; pass expected_run_id or force".to_string(),
+                Some(status),
+            ));
+        }
+        if let Some(expected_run) = opts.expected_run_id
+            && task.current_run_id != Some(expected_run)
+        {
+            return Ok(refuse(
+                "expected_run_id does not match the task's current run".to_string(),
+                Some(status),
+            ));
+        }
+        if !matches!(
+            status,
+            TaskStatus::Running | TaskStatus::Ready | TaskStatus::Blocked | TaskStatus::Review
+        ) {
+            return Ok(refuse(
+                format!(
+                    "task is {}; complete requires running, ready, blocked, or review",
+                    status.as_str()
+                ),
+                Some(status),
+            ));
+        }
+        Ok(DryCompleteReport {
+            would_complete: true,
+            reason: None,
+            status: Some(status),
+        })
+    }
+
+    /// Dry-run block: previews the classify-in-place and
+    /// running/ready transition rules (including the `dependency`
+    /// re-kind to sticky `needs_input` and the recurrence loop
+    /// routing) without mutating the task, its run, or events.
+    pub fn dry_run_block_task(
+        &self,
+        task_id: &str,
+        kind: Option<BlockKind>,
+        expected_run_id: Option<i64>,
+    ) -> KanbanResult<DryBlockReport> {
+        let refuse = |reason: String| DryBlockReport {
+            would_block: false,
+            reason: Some(reason),
+            landed_status: None,
+            requested_kind: kind,
+            effective_kind: kind,
+        };
+        let Some(cur) = self.get_task(task_id)? else {
+            return Ok(refuse(format!("task {task_id} not found")));
+        };
+        if cur.status == TaskStatus::Blocked {
+            if kind.is_none() {
+                return Ok(refuse(
+                    "task is blocked without a kind; nothing to classify".to_string(),
+                ));
+            }
+            if expected_run_id.is_some() {
+                return Ok(refuse(
+                    "a parked blocked card has no live run to own; expected_run_id refused"
+                        .to_string(),
+                ));
+            }
+            if cur.block_kind.is_some() {
+                return Ok(refuse(
+                    "task is already blocked with a typed kind".to_string(),
+                ));
+            }
+            if cur.current_run_id.is_some() {
+                return Ok(refuse(
+                    "task is blocked with a live run; classify-in-place refused".to_string(),
+                ));
+            }
+            return Ok(DryBlockReport {
+                would_block: true,
+                reason: None,
+                landed_status: Some(TaskStatus::Blocked),
+                requested_kind: kind,
+                effective_kind: kind,
+            });
+        }
+        if cur.status != TaskStatus::Running && cur.status != TaskStatus::Ready {
+            return Ok(refuse(format!(
+                "task is {}; block requires running or ready",
+                cur.status.as_str()
+            )));
+        }
+        if let Some(expected_run) = expected_run_id
+            && cur.current_run_id != Some(expected_run)
+        {
+            return Ok(refuse(
+                "expected_run_id does not match the task's current run".to_string(),
+            ));
+        }
+        let source_status = if cur.status == TaskStatus::Running {
+            self.with_connection(|conn| retry_status_for_run(conn, task_id, cur.current_run_id))?
+        } else {
+            TaskStatus::Ready
+        };
+        let mut effective_kind = kind;
+        if kind == Some(BlockKind::Dependency)
+            && self.with_connection(|conn| parents_satisfied(conn, task_id))?
+        {
+            effective_kind = Some(BlockKind::NeedsInput);
+        }
+        let (landed, _, _) = route_block(
+            effective_kind,
+            None,
+            source_status,
+            cur.block_kind,
+            cur.block_recurrences,
+        );
+        Ok(DryBlockReport {
+            would_block: true,
+            reason: None,
+            landed_status: Some(landed),
+            requested_kind: kind,
+            effective_kind,
+        })
+    }
 }
 
 /// Pure block routing (Python `_route_block`): returns
@@ -2957,6 +3418,449 @@ impl crate::db::KanbanDb {
         }
         Ok(child_ids)
     }
+}
+
+/// Structured blackboard comment prefix (upstream
+/// `BLACKBOARD_PREFIX` in `kanban_swarm.py`).
+pub const SWARM_BLACKBOARD_PREFIX: &str = "[swarm:blackboard] ";
+
+impl crate::db::KanbanDb {
+    /// Atomically create a Kanban Swarm v1 graph (upstream
+    /// `create_swarm`): a planning root that starts `blocked` and
+    /// is completed inline in the same transaction so parallel
+    /// workers can dispatch while the root stays the shared
+    /// blackboard, one `ready`/`todo` worker per spec under the
+    /// root, a verifier waiting on every worker, and a
+    /// synthesizer waiting on the verifier. The topology is
+    /// recorded as a structured blackboard comment on the root;
+    /// an idempotent replay recovers it instead of duplicating
+    /// the graph. `recompute_ready` runs after commit when the
+    /// root activated.
+    pub fn create_swarm(&self, spec: &SwarmSpec, now: i64) -> KanbanResult<SwarmCreated> {
+        let goal = spec.goal.trim().to_string();
+        if goal.is_empty() {
+            return Err(KanbanError::InvalidInput("goal is required".into()));
+        }
+        if spec.verifier_assignee.trim().is_empty() {
+            return Err(KanbanError::InvalidInput(
+                "verifier_assignee is required".into(),
+            ));
+        }
+        if spec.synthesizer_assignee.trim().is_empty() {
+            return Err(KanbanError::InvalidInput(
+                "synthesizer_assignee is required".into(),
+            ));
+        }
+        if spec.workers.is_empty() {
+            return Err(KanbanError::InvalidInput(
+                "at least one worker is required".into(),
+            ));
+        }
+        for (i, w) in spec.workers.iter().enumerate() {
+            if w.profile.trim().is_empty() {
+                return Err(KanbanError::InvalidInput(format!(
+                    "workers[{}].profile is required",
+                    i + 1
+                )));
+            }
+            if w.title.trim().is_empty() {
+                return Err(KanbanError::InvalidInput(format!(
+                    "workers[{}].title is required",
+                    i + 1
+                )));
+            }
+        }
+        let created_by = if spec.created_by.trim().is_empty() {
+            "swarm-orchestrator".to_string()
+        } else {
+            spec.created_by.trim().to_string()
+        };
+        let root_title = spec.root_title.clone().unwrap_or_else(|| {
+            let first = goal
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect::<String>();
+            format!("Swarm: {first}")
+        });
+        let root_body = format!(
+            "Kanban Swarm v1 planning/root card. This card is completed \
+             immediately so parallel workers can start while it remains the \
+             shared blackboard and audit anchor.\n\nGoal:\n{goal}"
+        );
+        let common = |title: String,
+                      body: Option<String>,
+                      assignee: Option<String>,
+                      parents: Vec<String>,
+                      priority: i64,
+                      skills: Option<Vec<String>>,
+                      max_runtime_seconds: Option<i64>,
+                      initial_blocked: bool,
+                      idempotency_key: Option<String>|
+         -> CreateTask {
+            CreateTask {
+                title,
+                body,
+                assignee,
+                created_by: Some(created_by.clone()),
+                workspace_kind: spec.workspace_kind.clone(),
+                workspace_path: spec.workspace_path.clone(),
+                tenant: spec.tenant.clone(),
+                priority,
+                parents,
+                initial_blocked,
+                idempotency_key,
+                skills,
+                max_runtime_seconds,
+                ..Default::default()
+            }
+        };
+        // One transaction for the whole graph (upstream
+        // `create_swarm` + `_activate_root_inline`): the dispatcher
+        // never sees a half-built swarm.
+        let (created, activated) = self.write_txn(|tx| {
+            let root_spec = common(
+                root_title.clone(),
+                Some(root_body.clone()),
+                Some(created_by.clone()),
+                Vec::new(),
+                spec.priority,
+                None,
+                None,
+                true,
+                spec.idempotency_key.clone(),
+            );
+            let root_prep = prepare_create(&root_spec, None)?;
+            let root_id = new_task_id();
+            let root = self.insert_task(
+                tx,
+                TaskInsert {
+                    task_id: &root_id,
+                    spec: &root_spec,
+                    title: &root_prep.title,
+                    workspace_kind: &root_prep.workspace_kind,
+                    branch_name: root_prep.branch_name.as_deref(),
+                    assignee: root_prep.assignee.as_deref(),
+                    parents: &root_prep.parents,
+                    contract: root_prep.contract.as_deref(),
+                    pr_url: root_prep.pr_url.as_deref(),
+                    pr_expected_head_sha: root_prep.pr_expected_head_sha.as_deref(),
+                    reasoning_effort: root_prep.reasoning_effort.as_deref(),
+                    skills: root_prep.skills.as_ref(),
+                    workspace_path: root_spec.workspace_path.as_deref(),
+                    project_id: None,
+                    now,
+                },
+            )?;
+            let root_id = root.id.clone();
+            // Idempotency may have returned an existing root:
+            // recover its topology from the blackboard.
+            if let Some(existing) = swarm_topology_in(tx, &root_id)? {
+                return Ok((existing, false));
+            }
+            let context_suffix = format!(
+                "\n\n## Swarm protocol\n- Swarm root / shared blackboard: `{root_id}`.\n\
+                 - Read sibling/parent handoffs from Kanban context before working.\n\
+                 - Put machine-readable facts in completion metadata.\n\
+                 - Put cross-worker notes on the root task using structured comments.\n\
+                 - Goal: {goal}\n"
+            );
+            let mut worker_ids: Vec<String> = Vec::with_capacity(spec.workers.len());
+            for w in &spec.workers {
+                let ws = common(
+                    w.title.clone(),
+                    Some(format!("{}{context_suffix}", w.body)),
+                    Some(w.profile.clone()),
+                    vec![root_id.clone()],
+                    if w.priority != 0 {
+                        w.priority
+                    } else {
+                        spec.priority
+                    },
+                    (!w.skills.is_empty()).then(|| w.skills.clone()),
+                    w.max_runtime_seconds,
+                    false,
+                    None,
+                );
+                let prep = prepare_create(&ws, None)?;
+                let wid = new_task_id();
+                let task = self.insert_task(tx, swarm_insert(&wid, &ws, &prep, now))?;
+                worker_ids.push(task.id);
+            }
+            let verifier_spec = common(
+                spec.verifier_title.clone(),
+                Some(format!(
+                    "Review every worker handoff and blackboard update. Gate the swarm: \
+                     complete only with metadata {{\"gate\": \"pass\"}} when evidence is \
+                     sufficient; otherwise block with exact missing work.{context_suffix}"
+                )),
+                Some(spec.verifier_assignee.clone()),
+                worker_ids.clone(),
+                spec.priority,
+                Some(vec!["requesting-code-review".to_string()]),
+                None,
+                false,
+                None,
+            );
+            let v_prep = prepare_create(&verifier_spec, None)?;
+            let vid = new_task_id();
+            let verifier =
+                self.insert_task(tx, swarm_insert(&vid, &verifier_spec, &v_prep, now))?;
+            let synth_spec = common(
+                spec.synthesizer_title.clone(),
+                Some(format!(
+                    "Synthesize the verified worker outputs into the final deliverable. \
+                     Do not start until the verifier has passed the gate.{context_suffix}"
+                )),
+                Some(spec.synthesizer_assignee.clone()),
+                vec![verifier.id.clone()],
+                spec.priority,
+                Some(vec!["humanizer".to_string()]),
+                None,
+                false,
+                None,
+            );
+            let s_prep = prepare_create(&synth_spec, None)?;
+            let sid = new_task_id();
+            let synthesizer =
+                self.insert_task(tx, swarm_insert(&sid, &synth_spec, &s_prep, now))?;
+            let created = SwarmCreated {
+                root_id: root_id.clone(),
+                worker_ids,
+                verifier_id: verifier.id,
+                synthesizer_id: synthesizer.id,
+            };
+            let mut topology = serde_json::to_value(&created).unwrap_or(serde_json::Value::Null);
+            if let serde_json::Value::Object(map) = &mut topology {
+                map.insert("goal".to_string(), json!(goal));
+            }
+            insert_blackboard_comment(tx, &root_id, &created_by, "topology", &topology, now)?;
+            // Activate the root inline (upstream
+            // `_activate_root_inline`): blocked -> done with a
+            // synthesized completed run, same transaction.
+            let mut activated = false;
+            if let Some(cur) = load_task(tx, &root_id)?
+                && cur.status == TaskStatus::Blocked
+            {
+                let n = tx.execute(
+                    "UPDATE tasks SET status = 'done', completed_at = ?1, \
+                        claim_lock = NULL, claim_expires = NULL, worker_pid = NULL \
+                     WHERE id = ?2 AND status = 'blocked'",
+                    rusqlite::params![now, root_id],
+                )?;
+                if n != 1 {
+                    return Err(KanbanError::InvalidInput(
+                        "could not activate the completed swarm topology".into(),
+                    ));
+                }
+                let summary = "Swarm topology planned; root remains the shared blackboard.";
+                let run_id = crate::db::synthesize_ended_run(
+                    tx,
+                    &root_id,
+                    "completed",
+                    Some(summary),
+                    Some(json!({
+                        "kind": "kanban_swarm_v1",
+                        "goal": goal,
+                        "worker_count": created.worker_ids.len(),
+                    })),
+                    None,
+                    now,
+                )?;
+                append_event(
+                    tx,
+                    &root_id,
+                    "completed",
+                    Some(json!({"result_len": 0, "summary": summary})),
+                    Some(run_id),
+                    now,
+                )?;
+                activated = true;
+            }
+            Ok((created, activated))
+        })?;
+        if activated {
+            let _ = self.recompute_ready(DEFAULT_FAILURE_LIMIT, now);
+        }
+        Ok(created)
+    }
+
+    /// Append one structured update to a swarm root blackboard
+    /// (upstream `post_blackboard_update`).
+    pub fn post_swarm_blackboard_update(
+        &self,
+        root_id: &str,
+        author: &str,
+        key: &str,
+        value: &serde_json::Value,
+        now: i64,
+    ) -> KanbanResult<i64> {
+        if root_id.trim().is_empty() {
+            return Err(KanbanError::InvalidInput("root_id is required".into()));
+        }
+        if author.trim().is_empty() {
+            return Err(KanbanError::InvalidInput("author is required".into()));
+        }
+        if key.trim().is_empty() {
+            return Err(KanbanError::InvalidInput("key is required".into()));
+        }
+        let mut payload = std::collections::BTreeMap::new();
+        payload.insert("key".to_string(), json!(key.trim()));
+        payload.insert("value".to_string(), value.clone());
+        let body = format!(
+            "{SWARM_BLACKBOARD_PREFIX}{}",
+            serde_json::to_string(&payload).unwrap_or_default()
+        );
+        self.add_comment(root_id, author.trim(), &body, now)
+    }
+
+    /// Merge a swarm root's structured blackboard comments
+    /// (upstream `latest_blackboard`): later comments win per key;
+    /// `_authors` records the winning author per key.
+    pub fn latest_swarm_blackboard(&self, root_id: &str) -> KanbanResult<serde_json::Value> {
+        let comments = self.list_comments(root_id)?;
+        let mut merged: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        let mut authors: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        for comment in comments {
+            let Some(rest) = comment.body.strip_prefix(SWARM_BLACKBOARD_PREFIX) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(rest) else {
+                continue;
+            };
+            let Some(key) = parsed.get("key").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if key.is_empty() {
+                continue;
+            }
+            merged.insert(
+                key.to_string(),
+                parsed
+                    .get("value")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            authors.insert(key.to_string(), json!(comment.author));
+        }
+        if !authors.is_empty() {
+            merged.insert("_authors".to_string(), serde_json::Value::Object(authors));
+        }
+        Ok(serde_json::Value::Object(merged))
+    }
+}
+
+/// `TaskInsert` for one swarm graph node from its prepared spec.
+fn swarm_insert<'a>(
+    task_id: &'a str,
+    spec: &'a CreateTask,
+    prep: &'a PreparedCreate,
+    now: i64,
+) -> TaskInsert<'a> {
+    TaskInsert {
+        task_id,
+        spec,
+        title: &prep.title,
+        workspace_kind: &prep.workspace_kind,
+        branch_name: prep.branch_name.as_deref(),
+        assignee: prep.assignee.as_deref(),
+        parents: &prep.parents,
+        contract: prep.contract.as_deref(),
+        pr_url: prep.pr_url.as_deref(),
+        pr_expected_head_sha: prep.pr_expected_head_sha.as_deref(),
+        reasoning_effort: prep.reasoning_effort.as_deref(),
+        skills: prep.skills.as_ref(),
+        workspace_path: spec.workspace_path.as_deref(),
+        project_id: None,
+        now,
+    }
+}
+
+/// Insert one blackboard comment inside the caller's transaction.
+fn insert_blackboard_comment(
+    tx: &Transaction<'_>,
+    root_id: &str,
+    author: &str,
+    key: &str,
+    value: &serde_json::Value,
+    now: i64,
+) -> KanbanResult<()> {
+    let mut payload = std::collections::BTreeMap::new();
+    payload.insert("key".to_string(), json!(key));
+    payload.insert("value".to_string(), value.clone());
+    let body = format!(
+        "{SWARM_BLACKBOARD_PREFIX}{}",
+        serde_json::to_string(&payload).unwrap_or_default()
+    );
+    tx.execute(
+        "INSERT INTO task_comments (task_id, author, body, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![root_id, author, body, now],
+    )?;
+    append_event(
+        tx,
+        root_id,
+        "commented",
+        Some(json!({"author": author, "len": body_len(&payload)})),
+        None,
+        now,
+    )?;
+    Ok(())
+}
+
+fn body_len(payload: &std::collections::BTreeMap<String, serde_json::Value>) -> usize {
+    serde_json::to_string(payload).map(|s| s.len()).unwrap_or(0) + SWARM_BLACKBOARD_PREFIX.len()
+}
+
+/// Recover a swarm topology recorded on the root blackboard, if
+/// one is complete (upstream idempotent-recovery branch).
+fn swarm_topology_in(tx: &Transaction<'_>, root_id: &str) -> KanbanResult<Option<SwarmCreated>> {
+    let mut stmt = tx.prepare(
+        "SELECT author, body FROM task_comments WHERE task_id = ?1 \
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let mut rows = stmt.query([root_id])?;
+    let mut topology: Option<SwarmCreated> = None;
+    while let Some(row) = rows.next()? {
+        let body: String = row.get(1)?;
+        let Some(rest) = body.strip_prefix(SWARM_BLACKBOARD_PREFIX) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(rest) else {
+            continue;
+        };
+        if parsed.get("key").and_then(|v| v.as_str()) != Some("topology") {
+            continue;
+        }
+        let value = parsed
+            .get("value")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let worker_ids: Vec<String> = value
+            .get("worker_ids")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let verifier_id = value.get("verifier_id").and_then(|v| v.as_str());
+        let synthesizer_id = value.get("synthesizer_id").and_then(|v| v.as_str());
+        if worker_ids.is_empty() || verifier_id.is_none() || synthesizer_id.is_none() {
+            continue;
+        }
+        topology = Some(SwarmCreated {
+            root_id: root_id.to_string(),
+            worker_ids,
+            verifier_id: verifier_id.unwrap().to_string(),
+            synthesizer_id: synthesizer_id.unwrap().to_string(),
+        });
+    }
+    Ok(topology)
 }
 
 /// Delete every row referencing `task_id` (the schema has no

@@ -2,10 +2,10 @@
 
 use hermes_tui_gateway::dispatch::{dispatch_raw, dispatch_value};
 use hermes_tui_gateway::inventory::{CANONICAL_METHODS, LEGACY_METHODS, METHOD_ALIASES};
-use hermes_tui_gateway::state::{AppState, Config, EchoResponder};
+use hermes_tui_gateway::state::{AppState, ClosureResponder, Config, EchoResponder};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn state() -> AppState {
     AppState::new(Arc::new(EchoResponder))
@@ -282,7 +282,8 @@ fn replay_ring_order_and_eviction() {
             json!({"session_id": session_id, "text": format!("turn-{turn}")}),
         );
     }
-    // 4 turns x 3 events (start/delta/complete) = seqs 1..=12; cap 3.
+    // 4 turns x 3 events (start/delta/complete) = seqs 1..=12;
+    // cap 3.
     let page = call(
         &state,
         json!(50),
@@ -303,7 +304,7 @@ fn replay_ring_order_and_eviction() {
         &state,
         json!(51),
         "session.events.since",
-        json!({"session_id": session_id, "last_seen": 11}),
+        json!({"session_id": session_id, "last_seen": 7}),
     );
     let tail_seqs: Vec<u64> = result_of(&tail)["events"]
         .as_array()
@@ -311,7 +312,7 @@ fn replay_ring_order_and_eviction() {
         .iter()
         .map(|e| e["seq"].as_u64().unwrap())
         .collect();
-    assert_eq!(tail_seqs, vec![12]);
+    assert_eq!(tail_seqs, vec![10, 11, 12]);
     let reply = call(
         &state,
         json!(52),
@@ -445,4 +446,163 @@ fn approval_respond_settles_by_session() {
         json!({"session_id": "ghost", "choice": "deny"}),
     );
     assert_eq!(error_code(&reply), 4001);
+}
+
+/// Fake-transport responder: stands in for the real model transport
+/// the binary wires in. Its fixed answer must come back verbatim —
+/// submit never rewrites responder text.
+#[test]
+fn prompt_submit_completes_with_fake_transport_text_and_resume_replays_it() {
+    let responder = ClosureResponder::new(|_session_id, prompt| {
+        Ok(format!("fake-transport answer to: {prompt}"))
+    });
+    let state = AppState::new(Arc::new(responder));
+    let session_id = create_session(&state);
+    let reply = call(
+        &state,
+        json!(1),
+        "prompt.submit",
+        json!({"session_id": session_id, "text": "question one"}),
+    );
+    assert_eq!(
+        result_of(&reply)["assistant_text"],
+        "fake-transport answer to: question one"
+    );
+    let resumed = call(
+        &state,
+        json!(2),
+        "session.resume",
+        json!({"session_id": session_id}),
+    );
+    let messages = result_of(&resumed)["messages"].as_array().unwrap();
+    assert_eq!(result_of(&resumed)["message_count"], 2);
+    assert_eq!(messages[0]["content"], "question one");
+    assert_eq!(
+        messages[1]["content"],
+        "fake-transport answer to: question one"
+    );
+    // Events are start + whole-text delta + terminal complete.
+    let page = call(
+        &state,
+        json!(3),
+        "session.events.since",
+        json!({"session_id": session_id, "last_seen": 0}),
+    );
+    let events = result_of(&page)["events"].as_array().unwrap();
+    let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types,
+        vec!["message.start", "message.delta", "message.complete"]
+    );
+    assert_eq!(events[2]["payload"]["status"], "ok");
+}
+
+/// A failing responder refuses the submit with an RPC error, stamps
+/// an error completion, and writes no assistant row.
+#[test]
+fn prompt_submit_failure_is_an_error_not_fake_assistant_text() {
+    let responder = ClosureResponder::new(|_session_id, _prompt| {
+        Err("no usable model transport (test double)".to_owned())
+    });
+    let state = AppState::new(Arc::new(responder));
+    let session_id = create_session(&state);
+    let reply = call(
+        &state,
+        json!(1),
+        "prompt.submit",
+        json!({"session_id": session_id, "text": "hello"}),
+    );
+    assert_eq!(error_code(&reply), -32603);
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no usable model transport")
+    );
+    let history = call(
+        &state,
+        json!(2),
+        "session.history",
+        json!({"session_id": session_id}),
+    );
+    let messages = result_of(&history)["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "user");
+    let page = call(
+        &state,
+        json!(3),
+        "session.events.since",
+        json!({"session_id": session_id, "last_seen": 0}),
+    );
+    let events = result_of(&page)["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["type"], "message.complete");
+    assert_eq!(events[1]["payload"]["status"], "error");
+    assert!(
+        events[1]["payload"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Error: ")
+    );
+}
+
+/// Resume of a session this process never created replays the
+/// durable history the responder supplies (the own-profile store
+/// seam the binary wires); unknown ids still refuse.
+#[test]
+fn session_resume_materializes_durable_history() {
+    let responder = ClosureResponder::new(|_session_id, _prompt| Ok("unused".to_owned()))
+        .with_history(|session_id| {
+            (session_id == "stored-123").then(|| {
+                vec![
+                    json!({"role": "user", "content": "earlier question"}),
+                    json!({"role": "assistant", "content": "earlier answer"}),
+                ]
+            })
+        });
+    let state = AppState::new(Arc::new(responder));
+    let resumed = call(
+        &state,
+        json!(1),
+        "session.resume",
+        json!({"session_id": "stored-123"}),
+    );
+    let result = result_of(&resumed);
+    assert_eq!(result["message_count"], 2);
+    assert_eq!(result["messages"][0]["content"], "earlier question");
+    assert_eq!(result["messages"][1]["content"], "earlier answer");
+    // Materialized once: later submits append to the same session.
+    let reply = call(
+        &state,
+        json!(2),
+        "prompt.submit",
+        json!({"session_id": "stored-123", "text": "follow-up"}),
+    );
+    assert_eq!(result_of(&reply)["assistant_text"], "unused");
+    let ghost = call(
+        &state,
+        json!(3),
+        "session.resume",
+        json!({"session_id": "never-stored"}),
+    );
+    assert_eq!(error_code(&ghost), 4001);
+}
+
+/// `prompt.cancel` reaches the responder's cancel hook, not just
+/// gateway bookkeeping.
+#[test]
+fn prompt_cancel_reaches_responder_hook() {
+    let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = cancelled.clone();
+    let responder = ClosureResponder::new(|_session_id, prompt| Ok(prompt.to_owned()))
+        .with_cancel(move |session_id| seen.lock().unwrap().push(session_id.to_owned()));
+    let state = AppState::new(Arc::new(responder));
+    let session_id = create_session(&state);
+    call(
+        &state,
+        json!(1),
+        "prompt.cancel",
+        json!({"session_id": session_id}),
+    );
+    assert_eq!(*cancelled.lock().unwrap(), vec![session_id]);
 }

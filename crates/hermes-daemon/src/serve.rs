@@ -950,7 +950,7 @@ pub async fn serve_daemon_with(
         }
         Err(error) => {
             eprintln!(
-                "hermes-agent gateway: warning: unattended drivers disabled: {error}; scheduled cron jobs will not fire automatically, the kanban dispatcher will not tick, and idle goals/loops will not continue"
+                "hermes-agent gateway: warning: unattended drivers disabled: {error}; scheduled cron jobs will not fire automatically, the kanban dispatcher will not tick, idle goals/loops will not continue, and the curator idle pass will not run"
             );
             (resolved_home, None, true)
         }
@@ -1165,6 +1165,27 @@ pub async fn serve_daemon_with(
         );
         Some(task)
     };
+    // Curator idle driver: one real skill-maintenance prune pass
+    // per profile when the curator gates pass (enabled, not
+    // paused, interval due with first-tick seeding, measured
+    // idle, cross-process claim free, estop clear), on the
+    // hourly upstream housekeeping cadence. Named limitation:
+    // the LLM consolidation fork is not wired in this daemon —
+    // the prune pass only, recorded as such in every summary.
+    // Same diversion refusal as the other drivers.
+    let curator_task = if ticker_refused {
+        None
+    } else {
+        let task = tokio::spawn(
+            crate::curator_driver::CuratorDriver::production(home.clone(), python_root.clone())
+                .run(shutdown_tx.subscribe()),
+        );
+        eprintln!(
+            "hermes-agent gateway: curator driver active: idle skill-maintenance prune pass every {}s per profile (gates from curator config: interval_hours/min_idle_hours, .curator_state paused + last_run_at); note: LLM consolidation fork not wired in this daemon, prune pass only",
+            crate::curator_driver::CURATOR_DRIVER_INTERVAL_SECS
+        );
+        Some(task)
+    };
     let gateway_task = tokio::spawn(gateway_server.into_future());
     let dashboard_task = tokio::spawn(dashboard_server.into_future());
 
@@ -1189,6 +1210,13 @@ pub async fn serve_daemon_with(
         // Abort bounds the wait like the cron ticker; a blocking
         // cycle already running settles through the stores on
         // its own thread (see goals_watcher::run docs).
+        task.abort();
+    }
+    if let Some(task) = curator_task {
+        // Abort bounds the wait like the goals watcher; a
+        // blocking cycle already running settles on its thread
+        // and releases its claim on drop (see
+        // curator_driver::run docs).
         task.abort();
     }
     if let Some(mut task) = ticker_task {

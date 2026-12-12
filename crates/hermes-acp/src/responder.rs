@@ -2,8 +2,9 @@
 //! its cancellation token, and the echo responder used by tests and by
 //! the explicit `--echo-responder` stdio flag.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -66,9 +67,63 @@ impl Default for CancelToken {
     }
 }
 
-/// Channel the server gives a responder to stream text deltas on. Each
-/// item becomes one `agent_message_chunk` `session/update` notification.
-pub type DeltaSender = mpsc::Sender<String>;
+/// One streamed turn event from a responder to the server. Text
+/// becomes an `agent_message_chunk` notification in order; tool
+/// events become `tool_call` / `tool_call_update` notifications.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnEvent {
+    /// One assistant text fragment.
+    Text(String),
+    /// A tool call started. `title` is the bare tool name (the
+    /// observer seam fires before arguments arrive — see
+    /// [`crate::types::ToolCallStart`]).
+    ToolCallStart {
+        /// Adapter-minted tool-call id (`tc-<12 hex>`).
+        tool_call_id: String,
+        /// Tool name (also the start event's title in this subset).
+        name: String,
+    },
+    /// A tool call finished (or was abandoned at turn end).
+    ToolCallUpdate {
+        /// Id of the matching [`TurnEvent::ToolCallStart`].
+        tool_call_id: String,
+        /// Tool name, for kind mapping.
+        name: String,
+        /// Executor verdict: `true` = failed.
+        is_error: bool,
+        /// Short result preview from the agent loop's observer
+        /// seam (not the full tool output).
+        preview: String,
+        /// Raw argument fragments accumulated for this call.
+        arguments: String,
+    },
+}
+
+impl TurnEvent {
+    fn text(fragment: impl Into<String>) -> Self {
+        TurnEvent::Text(fragment.into())
+    }
+}
+
+/// Channel the server gives a responder to stream turn events on.
+pub type DeltaSender = mpsc::Sender<TurnEvent>;
+
+/// One stored session as the backing store reports it for
+/// `session/list` (a factory catalog seam; `None` from
+/// [`AcpResponder::list_sessions`] means "no catalog — the server
+/// lists the sessions registered on this connection").
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSessionInfo {
+    /// Stored session id.
+    pub session_id: String,
+    /// Session working directory as stored.
+    pub cwd: String,
+    /// Session title, when the store reports one.
+    pub title: Option<String>,
+    /// Last activity as an ISO 8601 string, when known. Catalog
+    /// entries sort by this string descending (missing sorts last).
+    pub updated_at: Option<String>,
+}
 
 /// One prompt turn handed to a responder.
 #[derive(Debug, Clone)]
@@ -84,6 +139,13 @@ pub struct RespondRequest {
     pub prompt: Vec<PromptBlock>,
     /// Cancellation signal for this turn.
     pub cancel: CancelToken,
+    /// Model pinned for this session by `session/set_model` (or a
+    /// `model` config option), when the client pinned one. `None`
+    /// means "the factory's configured model".
+    pub model: Option<String>,
+    /// Session config options set via `session/set_config_option`
+    /// (free-form id -> string value), snapshotted for this turn.
+    pub config_options: BTreeMap<String, String>,
 }
 
 impl RespondRequest {
@@ -138,6 +200,57 @@ pub trait AcpResponder: Send + Sync {
     async fn load_history(&self, _session_id: &str) -> Result<Option<Vec<MessageRecord>>, String> {
         Ok(None)
     }
+
+    /// Whether `session/fork` is implemented (advertised in
+    /// `initialize` only when true; the gateway-projection port is
+    /// an independent real seam the server also checks). Default: no.
+    fn supports_fork(&self) -> bool {
+        false
+    }
+
+    /// Fork `session_id` into `new_id` in the backing store (history
+    /// copied, parent linkage recorded by the store seam) and return
+    /// the number of messages copied. Default: honestly unsupported.
+    /// The `Err` detail reaches the client nowhere — the server maps
+    /// an unsupported fork to its not-advertised refusal before
+    /// calling this when [`Self::supports_fork`] is false.
+    async fn fork_session(&self, _session_id: &str, _new_id: &str) -> Result<usize, String> {
+        Err("session/fork is not supported by this responder".to_string())
+    }
+
+    /// Stored-session catalog for `session/list`, optionally filtered
+    /// by working directory: `Ok(Some(entries))` when a catalog seam
+    /// exists, `Ok(None)` when it does not (the server then lists
+    /// sessions registered on this connection, which is always
+    /// real), `Err(detail)` when the store itself failed.
+    async fn list_sessions(
+        &self,
+        _cwd: Option<&str>,
+    ) -> Result<Option<Vec<StoredSessionInfo>>, String> {
+        Ok(None)
+    }
+
+    /// Whether `session/set_model` may pin a model for later prompts
+    /// of a session (the factory must actually build that model —
+    /// see [`AgentFactory::build_agent_with_model`]). Default: no,
+    /// so an accepted-but-ignored model switch can never happen.
+    fn supports_model_switch(&self) -> bool {
+        false
+    }
+
+    /// Validate a requested model id before it is stored
+    /// (`Err(detail)` maps to an invalid-params refusal and leaves
+    /// the session on its previous model). Default: accept any
+    /// non-empty id (transport construction is then the backstop).
+    async fn validate_model(&self, _model_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Model in force by default, for the `models` field of session
+    /// responses. `None` omits the field entirely.
+    fn current_model(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Echo responder: streams `echo: <prompt>` back word by word.
@@ -189,7 +302,7 @@ impl AcpResponder for EchoResponder {
             } else {
                 format!(" {word}")
             };
-            if deltas.send(piece).await.is_err() {
+            if deltas.send(TurnEvent::text(piece)).await.is_err() {
                 return Ok(StopReason::Cancelled);
             }
             if !self.chunk_delay.is_zero() {
@@ -228,20 +341,130 @@ pub trait AgentFactory: Send + Sync {
         observer: Arc<dyn TurnObserver>,
     ) -> Result<Agent, String>;
 
+    /// Agent for one turn honoring a session-pinned `model` and
+    /// `config_options` (from `session/set_model` /
+    /// `session/set_config_option`). The default delegates to
+    /// [`Self::build_agent`] and therefore applies neither — which
+    /// is why [`Self::supports_model_override`] defaults to `false`
+    /// and the server refuses model switches until a factory
+    /// overrides this method *and* opts in. A factory that opts in
+    /// must build its transport and agent config for `model`
+    /// (`Some`) instead of its configured default, and should apply
+    /// known config keys it understands (e.g. `reasoning_effort`,
+    /// `service_tier`) to the agent config.
+    async fn build_agent_with_model(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        cancel: CancellationToken,
+        observer: Arc<dyn TurnObserver>,
+        _model: Option<&str>,
+        _config_options: &BTreeMap<String, String>,
+    ) -> Result<Agent, String> {
+        self.build_agent(session_id, cwd, cancel, observer).await
+    }
+
+    /// Whether this factory actually builds a session-pinned model
+    /// (see [`Self::build_agent_with_model`]). Default: `false`.
+    fn supports_model_override(&self) -> bool {
+        false
+    }
+
+    /// Validate a model id requested via `session/set_model`
+    /// before it is stored. Default: accept (the transport build
+    /// at prompt time then remains the backstop).
+    async fn validate_model(&self, _model_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Model in force by default, for `models` response fields.
+    /// Default: `None` (field omitted).
+    fn current_model(&self) -> Option<String> {
+        None
+    }
+
     /// Stored transcript for `session_id` (for
     /// `session/load` / `session/resume` replay).
     async fn load_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, String>;
+
+    /// Whether `session/fork` can copy a stored session into
+    /// `new_id` with parent linkage. Default: `false`.
+    fn supports_fork(&self) -> bool {
+        false
+    }
+
+    /// Copy `parent_id`'s stored history into `new_id` (parent
+    /// linkage recorded), returning the copied message count.
+    /// `Err` on an unknown parent or store failure. Default:
+    /// honestly unsupported.
+    async fn fork_session(&self, _parent_id: &str, _new_id: &str) -> Result<usize, String> {
+        Err("session/fork is not implemented by this agent factory".to_string())
+    }
+
+    /// Whether a stored-session catalog exists for `session/list`
+    /// beyond the sessions registered on this connection.
+    /// Default: `false`.
+    fn supports_list(&self) -> bool {
+        false
+    }
+
+    /// Stored-session catalog, optionally filtered by working
+    /// directory. `Ok(None)` = no catalog seam (server falls back
+    /// to registered sessions). Default: `Ok(None)`.
+    async fn list_sessions(
+        &self,
+        _cwd: Option<&str>,
+    ) -> Result<Option<Vec<StoredSessionInfo>>, String> {
+        Ok(None)
+    }
 }
 
-/// [`TurnObserver`] forwarding text fragments into an unbounded
-/// channel the responder drains onto the bounded ACP delta
-/// channel. Tool-call observations are deliberately not forwarded:
-/// this ACP subset streams assistant text only (documented in the
-/// crate docs); tool work still runs and persists through the
-/// agent loop exactly as in chat.
+/// One open tool call in [`ChannelObserver`]: the id minted at
+/// start plus the raw argument fragments accumulated since.
+struct PendingToolCall {
+    tool_call_id: String,
+    arguments: String,
+}
+
+/// [`TurnObserver`] forwarding text and tool events into an
+/// unbounded channel the responder drains onto the bounded ACP
+/// event channel, preserving wire order across text and tools.
+///
+/// Tool pairing mirrors upstream `acp_adapter/events.py`: each
+/// start mints an id (`tc-<12 hex>`, upstream `make_tool_call_id`)
+/// and queues FIFO per tool name; argument fragments accumulate
+/// onto the oldest open call of that name; a result closes the
+/// oldest open call with the executor's verdict. The observer
+/// seam (name only at start/result) is the reason titles are bare
+/// tool names and result content is the loop's short preview —
+/// both named subset gaps in [`crate::types::ToolCallStart`].
 struct ChannelObserver {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<TurnEvent>,
     forwarded_bytes: Arc<AtomicUsize>,
+    pending: Mutex<HashMap<String, VecDeque<PendingToolCall>>>,
+}
+
+impl ChannelObserver {
+    fn new(tx: mpsc::UnboundedSender<TurnEvent>, forwarded_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            tx,
+            forwarded_bytes,
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Adapter-minted tool-call id, upstream shape:
+    /// `tc-` + the first 12 hex chars of a fresh UUID.
+    fn mint_tool_call_id() -> String {
+        let hex: String = uuid::Uuid::new_v4()
+            .as_simple()
+            .encode_lower(&mut uuid::Uuid::encode_buffer())
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(12)
+            .collect();
+        format!("tc-{hex}")
+    }
 }
 
 impl TurnObserver for ChannelObserver {
@@ -251,14 +474,70 @@ impl TurnObserver for ChannelObserver {
         }
         self.forwarded_bytes
             .fetch_add(fragment.len(), Ordering::SeqCst);
-        let _ = self.tx.send(fragment.to_owned());
+        let _ = self.tx.send(TurnEvent::text(fragment.to_owned()));
     }
 
-    fn on_tool_call_start(&self, _name: &str) {}
+    fn on_tool_call_start(&self, name: &str) {
+        let tool_call_id = Self::mint_tool_call_id();
+        self.pending
+            .lock()
+            .expect("pending tool calls lock")
+            .entry(name.to_owned())
+            .or_default()
+            .push_back(PendingToolCall {
+                tool_call_id: tool_call_id.clone(),
+                arguments: String::new(),
+            });
+        let _ = self.tx.send(TurnEvent::ToolCallStart {
+            tool_call_id,
+            name: name.to_owned(),
+        });
+    }
 
-    fn on_tool_call_args(&self, _name: &str, _fragment: &str) {}
+    fn on_tool_call_args(&self, name: &str, fragment: &str) {
+        if fragment.is_empty() {
+            return;
+        }
+        let mut pending = self.pending.lock().expect("pending tool calls lock");
+        if let Some(queue) = pending.get_mut(name)
+            && let Some(call) = queue.front_mut()
+        {
+            call.arguments.push_str(fragment);
+        }
+    }
 
-    fn on_tool_result(&self, _name: &str, _is_error: bool, _preview: &str) {}
+    fn on_tool_result(&self, name: &str, is_error: bool, preview: &str) {
+        let call = {
+            let mut pending = self.pending.lock().expect("pending tool calls lock");
+            let popped = pending
+                .get_mut(name)
+                .and_then(VecDeque::pop_front)
+                .map(|call| (call.tool_call_id, call.arguments));
+            match popped {
+                Some(pair) => pair,
+                None => {
+                    // No start was observed for this result (the
+                    // loop always emits start first in-tree; stay
+                    // lossless if that ever changes): mint an id
+                    // and emit the start before its closing update.
+                    let tool_call_id = Self::mint_tool_call_id();
+                    let _ = self.tx.send(TurnEvent::ToolCallStart {
+                        tool_call_id: tool_call_id.clone(),
+                        name: name.to_owned(),
+                    });
+                    (tool_call_id, String::new())
+                }
+            }
+        };
+        let (tool_call_id, arguments) = call;
+        let _ = self.tx.send(TurnEvent::ToolCallUpdate {
+            tool_call_id,
+            name: name.to_owned(),
+            is_error,
+            preview: preview.to_owned(),
+            arguments,
+        });
+    }
 }
 
 /// Short failure detail for a refusal payload: the first line of
@@ -333,6 +612,33 @@ impl AcpResponder for AgentResponder {
         true
     }
 
+    fn supports_fork(&self) -> bool {
+        self.factory.supports_fork()
+    }
+
+    async fn fork_session(&self, session_id: &str, new_id: &str) -> Result<usize, String> {
+        self.factory.fork_session(session_id, new_id).await
+    }
+
+    async fn list_sessions(
+        &self,
+        cwd: Option<&str>,
+    ) -> Result<Option<Vec<StoredSessionInfo>>, String> {
+        self.factory.list_sessions(cwd).await
+    }
+
+    fn supports_model_switch(&self) -> bool {
+        self.factory.supports_model_override()
+    }
+
+    async fn validate_model(&self, model_id: &str) -> Result<(), String> {
+        self.factory.validate_model(model_id).await
+    }
+
+    fn current_model(&self) -> Option<String> {
+        self.factory.current_model()
+    }
+
     async fn load_history(&self, session_id: &str) -> Result<Option<Vec<MessageRecord>>, String> {
         match self.factory.load_messages(session_id).await {
             Ok(records) if !records.is_empty() => Ok(Some(records)),
@@ -347,16 +653,21 @@ impl AcpResponder for AgentResponder {
         deltas: DeltaSender,
     ) -> Result<StopReason, ResponderError> {
         let prompt_text = request.prompt_text();
-        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<String>();
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<TurnEvent>();
         let forwarded = Arc::new(AtomicUsize::new(0));
-        let observer: Arc<dyn TurnObserver> = Arc::new(ChannelObserver {
-            tx: obs_tx,
-            forwarded_bytes: Arc::clone(&forwarded),
-        });
+        let observer: Arc<dyn TurnObserver> =
+            Arc::new(ChannelObserver::new(obs_tx, Arc::clone(&forwarded)));
         let cancel = CancellationToken::new();
         let agent = match self
             .factory
-            .build_agent(&request.session_id, &request.cwd, cancel.clone(), observer)
+            .build_agent_with_model(
+                &request.session_id,
+                &request.cwd,
+                cancel.clone(),
+                observer,
+                request.model.as_deref(),
+                &request.config_options,
+            )
             .await
         {
             Ok(agent) => agent,
@@ -365,7 +676,11 @@ impl AcpResponder for AgentResponder {
                 // …) as the turn's text and as the refusal detail;
                 // never a fabricated reply.
                 let detail = refusal_detail("agent_build_failed", &error);
-                if deltas.send(short_error_detail(&error)).await.is_err() {
+                if deltas
+                    .send(TurnEvent::text(short_error_detail(&error)))
+                    .await
+                    .is_err()
+                {
                     return Ok(StopReason::Cancelled);
                 }
                 return Err(ResponderError(detail));
@@ -379,11 +694,11 @@ impl AcpResponder for AgentResponder {
             cancel.cancel();
         });
 
-        // Observer fragments -> bounded ACP delta channel.
+        // Observer events -> bounded ACP event channel, in order.
         let forward_deltas = deltas.clone();
         let forwarder = tokio::spawn(async move {
-            while let Some(fragment) = obs_rx.recv().await {
-                if forward_deltas.send(fragment).await.is_err() {
+            while let Some(event) = obs_rx.recv().await {
+                if forward_deltas.send(event).await.is_err() {
                     break;
                 }
             }
@@ -411,7 +726,10 @@ impl AcpResponder for AgentResponder {
                     let raw = result.final_response.as_deref().unwrap_or("");
                     if forwarded.load(Ordering::SeqCst) == 0
                         && !raw.is_empty()
-                        && deltas.send(short_error_detail(raw)).await.is_err()
+                        && deltas
+                            .send(TurnEvent::text(short_error_detail(raw)))
+                            .await
+                            .is_err()
                     {
                         return Ok(StopReason::Cancelled);
                     }
@@ -426,7 +744,7 @@ impl AcpResponder for AgentResponder {
                 if forwarded.load(Ordering::SeqCst) == 0
                     && stop != StopReason::Cancelled
                     && let Some(text) = result.final_response.as_deref().filter(|t| !t.is_empty())
-                    && deltas.send(text.to_owned()).await.is_err()
+                    && deltas.send(TurnEvent::text(text.to_owned())).await.is_err()
                 {
                     return Ok(StopReason::Cancelled);
                 }
@@ -436,7 +754,7 @@ impl AcpResponder for AgentResponder {
                 let detail = refusal_detail("transport_failed", &error.to_string());
                 if forwarded.load(Ordering::SeqCst) == 0
                     && deltas
-                        .send(short_error_detail(&error.to_string()))
+                        .send(TurnEvent::text(short_error_detail(&error.to_string())))
                         .await
                         .is_err()
                 {
@@ -497,14 +815,74 @@ mod tests {
                 text: "hello brave world".into(),
             }],
             cancel: CancelToken::new(),
+            model: None,
+            config_options: BTreeMap::new(),
         };
         let stop = EchoResponder::new().respond(req, tx).await.unwrap();
         assert_eq!(stop, StopReason::EndTurn);
         let mut got = String::new();
-        while let Ok(piece) = rx.try_recv() {
+        while let Ok(TurnEvent::Text(piece)) = rx.try_recv() {
             got.push_str(&piece);
         }
         assert!(got.contains("hello"), "echo pieces: {got:?}");
         assert!(got.contains("world"), "echo pieces: {got:?}");
+    }
+
+    #[test]
+    fn observer_pairs_tool_start_args_and_result_fifo() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<TurnEvent>();
+        let observer = ChannelObserver::new(tx, Arc::new(AtomicUsize::new(0)));
+        // Two same-name calls open before either resolves: fragments
+        // land on the oldest, results close FIFO (upstream events.py).
+        observer.on_tool_call_start("read_file");
+        observer.on_tool_call_start("read_file");
+        observer.on_tool_call_args("read_file", "{\"pa");
+        observer.on_tool_call_args("read_file", "th\":\"/a\"}");
+        observer.on_tool_result("read_file", false, "body-a");
+        observer.on_tool_call_args("read_file", "{\"path\":\"/b\"}");
+        observer.on_tool_result("read_file", true, "boom");
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(events.len(), 4, "{events:?}");
+        let TurnEvent::ToolCallStart {
+            tool_call_id: first_id,
+            name: first_name,
+        } = &events[0]
+        else {
+            panic!("expected start, got {:?}", events[0]);
+        };
+        assert_eq!(first_name, "read_file");
+        assert!(
+            first_id.starts_with("tc-") && first_id.len() == 15,
+            "{first_id}"
+        );
+        let TurnEvent::ToolCallUpdate {
+            tool_call_id,
+            arguments,
+            is_error,
+            ..
+        } = &events[2]
+        else {
+            panic!("expected update, got {:?}", events[2]);
+        };
+        assert_eq!(tool_call_id, first_id);
+        assert_eq!(arguments, "{\"path\":\"/a\"}");
+        assert!(!is_error);
+        let TurnEvent::ToolCallUpdate {
+            tool_call_id: second_id,
+            arguments,
+            is_error,
+            preview,
+            ..
+        } = &events[3]
+        else {
+            panic!("expected update, got {:?}", events[3]);
+        };
+        assert_ne!(second_id, first_id);
+        assert_eq!(arguments, "{\"path\":\"/b\"}");
+        assert!(is_error);
+        assert_eq!(preview, "boom");
     }
 }

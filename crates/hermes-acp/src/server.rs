@@ -16,7 +16,7 @@
 //! `session/cancel` and end-of-input both cancel the token and
 //! *join* the responder task before replying or returning.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,13 +29,17 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use crate::framing::{
     Frame, FrameReader, NdjsonRead, NdjsonReader, write_frame, write_ndjson_line,
 };
-use crate::responder::{AcpResponder, CancelToken, RespondRequest, short_error_detail};
+use crate::responder::{AcpResponder, CancelToken, RespondRequest, TurnEvent, short_error_detail};
 use crate::types::{
-    AgentCapabilities, AgentInfo, AgentMessageChunk, AuthenticateParams, CancelParams, ErrorCode,
-    InitializeResult, JsonRpcError, LoadSessionParams, NewSessionParams, NewSessionResult,
+    AVAILABLE_COMMANDS, AgentCapabilities, AgentInfo, AgentMessageChunk, AuthenticateParams,
+    CancelParams, ErrorCode, ForkSessionCapabilities, ForkSessionParams, ForkSessionResult,
+    InitializeResult, JsonRpcError, LIST_SESSIONS_PAGE_SIZE, ListSessionCapabilities,
+    ListSessionsParams, ListSessionsResult, LoadSessionParams, NewSessionParams, NewSessionResult,
     PROTOCOL_VERSION, PromptCapabilities, PromptParams, PromptResult, ResumeSessionCapabilities,
-    ResumeSessionResult, SessionCapabilities, SessionUpdateParams, StopReason,
-    TERMINAL_SETUP_AUTH_METHOD_ID, TextContent, UserMessageChunk, auth_methods_for,
+    ResumeSessionResult, SESSION_MODES, SessionCapabilities, SessionInfoEntry, SessionModelOption,
+    SessionModelState, SessionUpdateParams, SetConfigOptionParams, SetModelParams, StopReason,
+    TERMINAL_SETUP_AUTH_METHOD_ID, TextContent, ToolCallStart, ToolCallUpdate, UserMessageChunk,
+    auth_methods_for, help_text, mode_for_edit_policy, tool_kind_for,
 };
 
 /// How sessions and turns are backed.
@@ -130,6 +134,39 @@ struct SessionState {
     active: Option<ActiveTurn>,
     /// Last generation issued (next accepted prompt gets +1).
     generation: u64,
+    /// Model pinned by `session/set_model` (or a `model` config
+    /// option); `None` = the factory's configured model.
+    model: Option<String>,
+    /// Config options set via `session/set_config_option`,
+    /// snapshotted onto every prompt's request.
+    config_options: BTreeMap<String, String>,
+    /// ACP session mode id derived from the
+    /// `edit_approval_policy` config option, when one was set.
+    /// Stored state only in this crate: enforcing the policy
+    /// belongs to the factory's approval gate (integration seam).
+    mode: Option<String>,
+    /// Whether the session has any conversation history (an
+    /// accepted prompt, or a fork that copied messages); mirrors
+    /// upstream `list_sessions`'s history filter.
+    has_history: bool,
+    /// Last activity as an ISO 8601 string (`updatedAt` in
+    /// `session/list`).
+    updated_at: String,
+}
+
+impl SessionState {
+    fn new(cwd: String) -> Self {
+        Self {
+            cwd,
+            active: None,
+            generation: 0,
+            model: None,
+            config_options: BTreeMap::new(),
+            mode: None,
+            has_history: false,
+            updated_at: iso8601_now(),
+        }
+    }
 }
 
 /// ACP server value: mode plus the live session table.
@@ -392,11 +429,15 @@ impl AcpServer {
         // execute: only true notification methods (`session/cancel`)
         // are accepted id-less. Answer once with the null id and
         // do not run anything.
-        const REQUEST_METHODS: [&str; 6] = [
+        const REQUEST_METHODS: [&str; 10] = [
             "initialize",
             "session/new",
             "session/load",
             "session/resume",
+            "session/fork",
+            "session/list",
+            "session/set_model",
+            "session/set_config_option",
             "session/prompt",
             "authenticate",
         ];
@@ -410,7 +451,14 @@ impl AcpServer {
         // Session methods require a completed `initialize` first.
         if matches!(
             method,
-            "session/new" | "session/load" | "session/resume" | "session/prompt"
+            "session/new"
+                | "session/load"
+                | "session/resume"
+                | "session/fork"
+                | "session/list"
+                | "session/set_model"
+                | "session/set_config_option"
+                | "session/prompt"
         ) && !self.initialized.load(Ordering::SeqCst)
         {
             let err = JsonRpcError::with_message(
@@ -430,6 +478,8 @@ impl AcpServer {
                 }
                 self.initialized.store(true, Ordering::SeqCst);
                 let load_supported = self.mode.responder().supports_load();
+                let fork_supported =
+                    self.mode.responder().supports_fork() || self.mode.port().is_some();
                 let result = InitializeResult {
                     protocol_version: PROTOCOL_VERSION,
                     agent_info: AgentInfo {
@@ -444,6 +494,8 @@ impl AcpServer {
                             embedded_context: false,
                         },
                         session_capabilities: SessionCapabilities {
+                            fork: fork_supported.then_some(ForkSessionCapabilities {}),
+                            list: Some(ListSessionCapabilities {}),
                             resume: load_supported.then_some(ResumeSessionCapabilities {}),
                         },
                     },
@@ -456,6 +508,10 @@ impl AcpServer {
             "session/new" => self.handle_new_session(writer, params, id).await,
             "session/load" => self.handle_load_session(writer, params, id, false).await,
             "session/resume" => self.handle_load_session(writer, params, id, true).await,
+            "session/fork" => self.handle_fork_session(writer, params, id).await,
+            "session/list" => self.handle_list_sessions(writer, params, id).await,
+            "session/set_model" => self.handle_set_model(writer, params, id).await,
+            "session/set_config_option" => self.handle_set_config_option(writer, params, id).await,
             "session/prompt" => self.handle_prompt(writer, params, id).await,
             // `session/cancel` is the ACP v1 notification name; the
             // `session/cancelled` spelling is accepted as an alias.
@@ -516,18 +572,22 @@ impl AcpServer {
             }
         }
 
-        self.sessions.lock().await.insert(
-            session_id.clone(),
-            SessionState {
-                cwd,
-                active: None,
-                generation: 0,
-            },
-        );
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), SessionState::new(cwd));
 
-        let result = NewSessionResult { session_id };
+        let result = NewSessionResult {
+            session_id: session_id.clone(),
+            models: self.models_for(None),
+        };
         writer
             .reply_result(&id, serde_json::to_value(result).unwrap_or(Value::Null))
+            .await?;
+        // Upstream schedules the commands advertisement after the
+        // session response fields (`_session_response_fields`); the
+        // notification therefore follows the reply, never precedes it.
+        self.send_available_commands_update(writer, &session_id)
             .await
     }
 
@@ -708,7 +768,10 @@ impl AcpServer {
         };
         // Check-and-insert under one lock acquisition: if a prompt
         // became active while history loaded, refuse instead of
-        // replacing the live entry.
+        // replacing the live entry. Re-registering an already-known
+        // session keeps its pinned model/config/mode (only the cwd
+        // follows the latest load/resume, upstream `update_cwd`).
+        let requested_cwd = params.cwd.clone();
         let became_busy = {
             let mut sessions = self.sessions.lock().await;
             if sessions
@@ -716,15 +779,19 @@ impl AcpServer {
                 .is_some_and(|s| s.active.is_some())
             {
                 true
+            } else if let Some(existing) = sessions.get_mut(&effective_id) {
+                if let Some(cwd) = &requested_cwd {
+                    existing.cwd = cwd.clone();
+                }
+                if found {
+                    existing.has_history = true;
+                }
+                existing.updated_at = iso8601_now();
+                false
             } else {
-                sessions.insert(
-                    effective_id.clone(),
-                    SessionState {
-                        cwd: params.cwd.unwrap_or_else(|| ".".to_string()),
-                        active: None,
-                        generation: 0,
-                    },
-                );
+                let mut state = SessionState::new(requested_cwd.unwrap_or_else(|| ".".to_string()));
+                state.has_history = found;
+                sessions.insert(effective_id.clone(), state);
                 false
             }
         };
@@ -745,16 +812,515 @@ impl AcpServer {
                 }
             }
         }
+        let session_model = {
+            let sessions = self.sessions.lock().await;
+            sessions.get(&effective_id).and_then(|s| s.model.clone())
+        };
+        let models = self.models_for(session_model.as_deref());
         if resume {
             let result = ResumeSessionResult {
-                session_id: effective_id,
+                session_id: effective_id.clone(),
+                models,
             };
             writer
                 .reply_result(&id, serde_json::to_value(result).unwrap_or(Value::Null))
-                .await
+                .await?;
         } else {
-            writer.reply_result(&id, json!({})).await
+            // `session/load` answers `{}` unless a model state is
+            // known, in which case it carries `models` like
+            // upstream's `LoadSessionResponse` fields.
+            let payload = match models {
+                Some(models) => {
+                    json!({ "models": serde_json::to_value(models).unwrap_or(Value::Null) })
+                }
+                None => json!({}),
+            };
+            writer.reply_result(&id, payload).await?;
         }
+        // Commands advertisement follows the response (see
+        // `handle_new_session`).
+        self.send_available_commands_update(writer, &effective_id)
+            .await
+    }
+
+    /// `session/fork`: duplicate a session under a fresh id. The
+    /// copy path is the mode's real store seam — gateway-projection
+    /// copies through the [`SessionPort`] (ensure with parent
+    /// linkage, then append the parent's records with fresh message
+    /// uids); in-process goes through the responder/factory fork
+    /// seam. A fork of an unadvertised seam is refused, never
+    /// simulated; an unknown parent is invalid-params. Refused
+    /// while the parent has a prompt in flight.
+    async fn handle_fork_session<W>(
+        &self,
+        writer: &Outbound<W>,
+        params: Value,
+        id: Value,
+    ) -> Result<(), std::io::Error>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let params: ForkSessionParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(err) => return writer.reply_error(&id, &err).await,
+        };
+        // Snapshot the parent's registered state (if any) and refuse
+        // a fork beside a live turn, upstream's idle-only rule.
+        let parent_snapshot = {
+            let sessions = self.sessions.lock().await;
+            sessions.get(&params.session_id).map(|s| {
+                (
+                    s.active.is_some(),
+                    s.cwd.clone(),
+                    s.model.clone(),
+                    s.config_options.clone(),
+                    s.mode.clone(),
+                )
+            })
+        };
+        if parent_snapshot.as_ref().is_some_and(|(busy, ..)| *busy) {
+            let err = JsonRpcError::with_message(
+                ErrorCode::SessionBusy,
+                format!(
+                    "session/fork refused: session '{}' has a prompt in flight",
+                    params.session_id
+                ),
+            );
+            return writer.reply_error(&id, &err).await;
+        }
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let copied: usize;
+        if let Some(port) = self.mode.port() {
+            let records = match port
+                .load_messages(&hermes_contracts::SessionId::new(params.session_id.clone()))
+                .await
+            {
+                Ok(records) => records,
+                Err(e) => {
+                    let err = JsonRpcError::with_message(
+                        ErrorCode::InternalError,
+                        format!("session store error: {e}"),
+                    );
+                    return writer.reply_error(&id, &err).await;
+                }
+            };
+            if parent_snapshot.is_none() && records.is_empty() {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InvalidParams,
+                    format!("session not found: {}", params.session_id),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+            let ensure = EnsureSessionRequest {
+                session_id: hermes_contracts::SessionId::new(new_id.clone()),
+                source: "acp".to_string(),
+                parent_session_id: Some(hermes_contracts::SessionId::new(
+                    params.session_id.clone(),
+                )),
+                model: parent_snapshot
+                    .as_ref()
+                    .and_then(|(_, _, m, _, _)| m.clone()),
+                user_id: None,
+                session_key: Some(new_id.clone()),
+            };
+            if let Err(e) = port.ensure_session(ensure).await {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InternalError,
+                    format!("session store error: {e}"),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+            if !records.is_empty() {
+                // Fresh message uids: identity belongs to the row in
+                // its own session, never copied across the fork.
+                let cloned: Vec<MessageRecord> = records
+                    .into_iter()
+                    .map(|mut r| {
+                        r.message_uid = None;
+                        r
+                    })
+                    .collect();
+                copied = cloned.len();
+                let batch = AppendMessagesRequest {
+                    session_id: hermes_contracts::SessionId::new(new_id.clone()),
+                    messages: cloned,
+                };
+                if let Err(e) = port.append_messages(batch).await {
+                    let err = JsonRpcError::with_message(
+                        ErrorCode::InternalError,
+                        format!("session store error: {e}"),
+                    );
+                    return writer.reply_error(&id, &err).await;
+                }
+            } else {
+                copied = 0;
+            }
+        } else {
+            if !self.mode.responder().supports_fork() {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InvalidParams,
+                    "session/fork is not supported by this agent (fork was not advertised)",
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+            let known = if parent_snapshot.is_some() {
+                true
+            } else {
+                match self.mode.responder().load_history(&params.session_id).await {
+                    Ok(history) => history.is_some_and(|r| !r.is_empty()),
+                    Err(e) => {
+                        let err = JsonRpcError::with_message(
+                            ErrorCode::InternalError,
+                            format!("session store error: {e}"),
+                        );
+                        return writer.reply_error(&id, &err).await;
+                    }
+                }
+            };
+            if !known {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InvalidParams,
+                    format!("session not found: {}", params.session_id),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+            match self
+                .mode
+                .responder()
+                .fork_session(&params.session_id, &new_id)
+                .await
+            {
+                Ok(count) => copied = count,
+                Err(e) => {
+                    let err = JsonRpcError::with_message(
+                        ErrorCode::InternalError,
+                        format!("session store error: {e}"),
+                    );
+                    return writer.reply_error(&id, &err).await;
+                }
+            }
+        }
+        let cwd = params
+            .cwd
+            .clone()
+            .or_else(|| parent_snapshot.as_ref().map(|(_, c, _, _, _)| c.clone()))
+            .unwrap_or_else(|| ".".to_string());
+        let mut state = SessionState::new(cwd);
+        if let Some((_, _, model, config_options, mode)) = &parent_snapshot {
+            state.model = model.clone();
+            state.config_options = config_options.clone();
+            state.mode = mode.clone();
+        }
+        state.has_history = copied > 0;
+        let models = self.models_for(state.model.as_deref());
+        self.sessions.lock().await.insert(new_id.clone(), state);
+        let result = ForkSessionResult {
+            session_id: new_id.clone(),
+            models,
+        };
+        writer
+            .reply_result(&id, serde_json::to_value(result).unwrap_or(Value::Null))
+            .await?;
+        self.send_available_commands_update(writer, &new_id).await
+    }
+
+    /// `session/list`: the responder's stored catalog when it
+    /// provides one, unioned with sessions registered on this
+    /// connection that have history (upstream's filter); otherwise
+    /// just the registered sessions. Sorted newest activity first,
+    /// paged by cursor-as-session-id at a fixed page size — an
+    /// unknown cursor yields an empty page (upstream semantics).
+    /// The catalog seam is the responder's; without it, sessions
+    /// persisted by earlier connections are not listed (named
+    /// limitation: `SessionPort` has no list verb yet).
+    async fn handle_list_sessions<W>(
+        &self,
+        writer: &Outbound<W>,
+        params: Value,
+        id: Value,
+    ) -> Result<(), std::io::Error>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let params: ListSessionsParams = match parse_params_allow_missing(params) {
+            Ok(p) => p,
+            Err(err) => return writer.reply_error(&id, &err).await,
+        };
+        let catalog = match self
+            .mode
+            .responder()
+            .list_sessions(params.cwd.as_deref())
+            .await
+        {
+            Ok(catalog) => catalog,
+            Err(e) => {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InternalError,
+                    format!("session store error: {e}"),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+        };
+        let mut entries: Vec<SessionInfoEntry> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(catalog) = catalog {
+            for entry in catalog {
+                seen.insert(entry.session_id.clone());
+                entries.push(SessionInfoEntry {
+                    session_id: entry.session_id,
+                    cwd: entry.cwd,
+                    title: entry.title,
+                    updated_at: entry.updated_at,
+                });
+            }
+        }
+        {
+            let sessions = self.sessions.lock().await;
+            for (session_id, state) in sessions.iter() {
+                if seen.contains(session_id) || !state.has_history {
+                    continue;
+                }
+                if let Some(want) = &params.cwd
+                    && !cwd_matches(&state.cwd, want)
+                {
+                    continue;
+                }
+                entries.push(SessionInfoEntry {
+                    session_id: session_id.clone(),
+                    cwd: state.cwd.clone(),
+                    title: None,
+                    updated_at: Some(state.updated_at.clone()),
+                });
+            }
+        }
+        // Newest activity first (upstream `list_sessions` sort);
+        // entries without a timestamp sort last.
+        entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        if let Some(cursor) = &params.cursor {
+            match entries.iter().position(|e| &e.session_id == cursor) {
+                Some(idx) => {
+                    entries.drain(..=idx);
+                }
+                None => entries.clear(),
+            }
+        }
+        let has_more = entries.len() > LIST_SESSIONS_PAGE_SIZE;
+        let page: Vec<SessionInfoEntry> =
+            entries.into_iter().take(LIST_SESSIONS_PAGE_SIZE).collect();
+        let next_cursor = if has_more {
+            page.last().map(|e| e.session_id.clone())
+        } else {
+            None
+        };
+        let result = ListSessionsResult {
+            sessions: page,
+            next_cursor,
+        };
+        writer
+            .reply_result(&id, serde_json::to_value(result).unwrap_or(Value::Null))
+            .await
+    }
+
+    /// `session/set_model`: pin a model for later prompts of the
+    /// session. Refused while a turn runs (upstream's busy rule),
+    /// refused when the responder cannot actually build a pinned
+    /// model, and refused for a model the responder rejects — in
+    /// every refusal the session keeps its previous model.
+    async fn handle_set_model<W>(
+        &self,
+        writer: &Outbound<W>,
+        params: Value,
+        id: Value,
+    ) -> Result<(), std::io::Error>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let params: SetModelParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(err) => return writer.reply_error(&id, &err).await,
+        };
+        match self
+            .apply_session_model(&params.session_id, &params.model_id)
+            .await
+        {
+            Ok(()) => writer.reply_result(&id, json!({})).await,
+            Err(err) => writer.reply_error(&id, &err).await,
+        }
+    }
+
+    /// Validate + store a session model pin. Shared by
+    /// `session/set_model` and the `model` config option.
+    async fn apply_session_model(
+        &self,
+        session_id: &str,
+        model_id: &str,
+    ) -> Result<(), JsonRpcError> {
+        if model_id.trim().is_empty() {
+            return Err(JsonRpcError::with_message(
+                ErrorCode::InvalidParams,
+                "modelId must not be empty",
+            ));
+        }
+        {
+            let sessions = self.sessions.lock().await;
+            match sessions.get(session_id) {
+                None => {
+                    return Err(JsonRpcError::with_message(
+                        ErrorCode::InvalidParams,
+                        format!("session not found: {session_id}"),
+                    ));
+                }
+                Some(state) if state.active.is_some() => {
+                    return Err(JsonRpcError::with_message(
+                        ErrorCode::SessionBusy,
+                        "Session is busy; switch models while the session is idle",
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if !self.mode.responder().supports_model_switch() {
+            return Err(JsonRpcError::with_message(
+                ErrorCode::InvalidParams,
+                "session/set_model is not supported by this agent \
+                 (model switch was not advertised)",
+            ));
+        }
+        if let Err(e) = self.mode.responder().validate_model(model_id).await {
+            return Err(JsonRpcError::with_message(
+                ErrorCode::InvalidParams,
+                format!("invalid modelId: {}", short_error_detail(&e)),
+            ));
+        }
+        // Re-check under the lock at store time: a prompt claimed
+        // during validation must win over the switch (the switch is
+        // refused, never applied under a running turn).
+        let mut sessions = self.sessions.lock().await;
+        match sessions.get_mut(session_id) {
+            None => Err(JsonRpcError::with_message(
+                ErrorCode::InvalidParams,
+                format!("session not found: {session_id}"),
+            )),
+            Some(state) if state.active.is_some() => Err(JsonRpcError::with_message(
+                ErrorCode::SessionBusy,
+                "Session is busy; switch models while the session is idle",
+            )),
+            Some(state) => {
+                state.model = Some(model_id.to_string());
+                state.updated_at = iso8601_now();
+                Ok(())
+            }
+        }
+    }
+
+    /// `session/set_config_option`: store a config value on the
+    /// session (snapshotted onto later prompts). Known ids are
+    /// validated and applied to session state — `model` delegates
+    /// to the model switch, `edit_approval_policy` derives the
+    /// session mode, `reasoning_effort`/`service_tier` are checked
+    /// against the known vocabularies; any other id is stored
+    /// verbatim, upstream in-process semantics. The reply carries
+    /// `configOptions: []` exactly as upstream's in-process
+    /// `SetSessionConfigOptionResponse` (this crate does not
+    /// advertise typed config options on session responses).
+    /// Enforcement of stored keys beyond `model` is the factory's
+    /// build seam (see `AgentFactory::build_agent_with_model`).
+    async fn handle_set_config_option<W>(
+        &self,
+        writer: &Outbound<W>,
+        params: Value,
+        id: Value,
+    ) -> Result<(), std::io::Error>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let params: SetConfigOptionParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(err) => return writer.reply_error(&id, &err).await,
+        };
+        let value = match &params.value {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Null => String::new(),
+            other => {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InvalidParams,
+                    format!("config value must be a scalar, got {}", json_kind(other)),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+        };
+        // Existence first, so an unknown session is refused even
+        // for a free-form id (upstream `get_session` gate).
+        {
+            let sessions = self.sessions.lock().await;
+            if !sessions.contains_key(&params.session_id) {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InvalidParams,
+                    format!("session not found: {}", params.session_id),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+        }
+        let config_id = params.config_id.as_str();
+        if config_id == "model" {
+            return match self.apply_session_model(&params.session_id, &value).await {
+                Ok(()) => {
+                    writer
+                        .reply_result(&id, json!({ "configOptions": [] }))
+                        .await
+                }
+                Err(err) => writer.reply_error(&id, &err).await,
+            };
+        }
+        if config_id == crate::types::EDIT_APPROVAL_POLICY_CONFIG_ID {
+            let valid = SESSION_MODES
+                .iter()
+                .any(|(_, policy, _, _)| *policy == value);
+            if !valid {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InvalidParams,
+                    format!("invalid edit_approval_policy value: {value}"),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+        } else if config_id == "reasoning_effort" {
+            let valid = value == "default"
+                || hermes_agent::turn_factory::VALID_REASONING_EFFORTS.contains(&value.as_str());
+            if !valid {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InvalidParams,
+                    format!("invalid reasoning_effort value: {value}"),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+        } else if config_id == "service_tier" {
+            // Upstream `SERVICE_TIER_LABELS` keys
+            // (`acp_adapter/gateway_session_meta.py`).
+            let valid = ["normal", "fast", "auto", "cold"].contains(&value.as_str());
+            if !valid {
+                let err = JsonRpcError::with_message(
+                    ErrorCode::InvalidParams,
+                    format!("invalid service_tier value: {value}"),
+                );
+                return writer.reply_error(&id, &err).await;
+            }
+        }
+        {
+            let mut sessions = self.sessions.lock().await;
+            let state = sessions
+                .get_mut(&params.session_id)
+                .expect("session existence checked above; sessions are never removed");
+            if config_id == crate::types::EDIT_APPROVAL_POLICY_CONFIG_ID {
+                state.mode = Some(mode_for_edit_policy(&value).to_string());
+            }
+            state.config_options.insert(config_id.to_string(), value);
+            state.updated_at = iso8601_now();
+        }
+        writer
+            .reply_result(&id, json!({ "configOptions": [] }))
+            .await
     }
 
     async fn handle_prompt<W>(
@@ -802,6 +1368,75 @@ impl AcpServer {
                 .await;
         }
 
+        // Local slash commands: exactly the advertised set
+        // (`AVAILABLE_COMMANDS`) is handled here without a model
+        // turn, mirroring upstream's in-process dispatch (first
+        // token, case-insensitive; unknown `/commands` fall through
+        // to the responder as normal prompt text). These are
+        // non-mutating, so they neither claim the turn slot nor are
+        // busy-gated; in gateway mode both messages persist like a
+        // normal exchange.
+        let first_token = prompt_text.split_whitespace().next().unwrap_or("");
+        let local_reply = if first_token.eq_ignore_ascii_case("/help") {
+            Some(help_text())
+        } else if first_token.eq_ignore_ascii_case("/version") {
+            Some(format!("hermes-agent {}", env!("CARGO_PKG_VERSION")))
+        } else {
+            None
+        };
+        if let Some(reply_text) = local_reply {
+            if let Some(port) = self.mode.port() {
+                let sid = hermes_contracts::SessionId::new(params.session_id.clone());
+                for record in [
+                    message_record("user", &prompt_text),
+                    message_record("assistant", &reply_text),
+                ] {
+                    let batch = AppendMessagesRequest {
+                        session_id: sid.clone(),
+                        messages: vec![record],
+                    };
+                    if let Err(e) = port.append_messages(batch).await {
+                        let err = JsonRpcError::with_message(
+                            ErrorCode::InternalError,
+                            format!("session store error: {e}"),
+                        );
+                        return writer.reply_error(&id, &err).await;
+                    }
+                }
+            }
+            {
+                let mut sessions = self.sessions.lock().await;
+                if let Some(state) = sessions.get_mut(&params.session_id) {
+                    state.has_history = true;
+                    state.updated_at = iso8601_now();
+                }
+            }
+            let params_out = SessionUpdateParams {
+                session_id: params.session_id.clone(),
+                update: AgentMessageChunk {
+                    session_update: "agent_message_chunk",
+                    content: TextContent {
+                        kind: "text",
+                        text: reply_text,
+                    },
+                    message_id: uuid::Uuid::new_v4().to_string(),
+                },
+            };
+            let envelope = json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": serde_json::to_value(params_out).unwrap_or(Value::Null),
+            });
+            writer.write_value(&envelope).await?;
+            let result = PromptResult {
+                stop_reason: StopReason::EndTurn,
+                error_detail: None,
+            };
+            return writer
+                .reply_result(&id, serde_json::to_value(result).unwrap_or(Value::Null))
+                .await;
+        }
+
         // One active prompt per session: claim the slot under the
         // lock with a fresh generation-scoped token + done signal.
         // A concurrent prompt is refused (session busy) and never
@@ -823,10 +1458,19 @@ impl AcpServer {
                     cancel: cancel.clone(),
                     done: Arc::clone(&done),
                 });
-                Some((cancel, done, generation, state.cwd.clone()))
+                state.has_history = true;
+                state.updated_at = iso8601_now();
+                Some((
+                    cancel,
+                    done,
+                    generation,
+                    state.cwd.clone(),
+                    state.model.clone(),
+                    state.config_options.clone(),
+                ))
             }
         };
-        let (cancel, done, generation, cwd) = match claimed {
+        let (cancel, done, generation, cwd, model, config_options) = match claimed {
             Some(claimed) => claimed,
             None => {
                 let err = JsonRpcError::with_message(
@@ -869,6 +1513,8 @@ impl AcpServer {
             cwd,
             prompt: params.prompt.clone(),
             cancel: cancel.clone(),
+            model,
+            config_options,
         };
 
         tokio::spawn(async move {
@@ -928,6 +1574,56 @@ impl AcpServer {
             state.active = None;
         }
     }
+
+    /// `models` response field for a session: the session's pinned
+    /// model, else the responder's current model, as a one-entry
+    /// picker (see [`SessionModelState`]); `None` when neither is
+    /// known, so the field is omitted rather than fabricated.
+    fn models_for(&self, session_model: Option<&str>) -> Option<SessionModelState> {
+        let current = session_model
+            .map(str::to_string)
+            .or_else(|| self.mode.responder().current_model())?;
+        let current = current.trim().to_string();
+        if current.is_empty() {
+            return None;
+        }
+        Some(SessionModelState {
+            available_models: vec![SessionModelOption {
+                model_id: current.clone(),
+                name: current.clone(),
+            }],
+            current_model_id: current,
+        })
+    }
+
+    /// Emit the `available_commands_update` notification for a
+    /// session, after its creating/loading/forking response
+    /// (upstream `_schedule_available_commands_update` timing).
+    /// The list is exactly `AVAILABLE_COMMANDS` — the commands
+    /// this server handles locally — never a larger catalog it
+    /// cannot execute.
+    async fn send_available_commands_update<W>(
+        &self,
+        writer: &Outbound<W>,
+        session_id: &str,
+    ) -> Result<(), std::io::Error>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let update = json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": AVAILABLE_COMMANDS
+                .iter()
+                .map(|(name, description)| json!({ "name": name, "description": description }))
+                .collect::<Vec<_>>(),
+        });
+        let envelope = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": session_id, "update": update },
+        });
+        writer.write_value(&envelope).await
+    }
 }
 
 /// Run one turn: spawn the responder, forward deltas as `session/update`
@@ -945,7 +1641,7 @@ async fn run_turn<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (delta_tx, mut delta_rx) = mpsc::channel::<String>(32);
+    let (delta_tx, mut delta_rx) = mpsc::channel::<TurnEvent>(32);
     let cancel = request.cancel.clone();
 
     let responder_task = tokio::spawn(async move { responder.respond(request, delta_tx).await });
@@ -953,6 +1649,12 @@ where
     let message_id = uuid::Uuid::new_v4().to_string();
     let mut combined = String::new();
     let mut cancelled = false;
+    // Tool calls started but not yet closed, in start order. Any
+    // still open when the turn ends are flushed as `failed` below
+    // (upstream `flush_open_tool_calls`): a blocked/denied tool
+    // projects no completion, and an open bubble must not spin
+    // forever on the client.
+    let mut open_tool_calls: Vec<(String, String)> = Vec::new();
 
     loop {
         tokio::select! {
@@ -963,7 +1665,7 @@ where
             }
             piece = delta_rx.recv() => {
                 match piece {
-                    Some(text) => {
+                    Some(TurnEvent::Text(text)) => {
                         combined.push_str(&text);
                         let params = SessionUpdateParams {
                             session_id: session_id.to_string(),
@@ -986,6 +1688,72 @@ where
                             break;
                         }
                     }
+                    Some(TurnEvent::ToolCallStart { tool_call_id, name }) => {
+                        open_tool_calls.push((tool_call_id.clone(), name.clone()));
+                        let update = ToolCallStart {
+                            session_update: "tool_call",
+                            title: name.clone(),
+                            kind: tool_kind_for(&name),
+                            status: "pending",
+                            tool_call_id,
+                            raw_input: None,
+                        };
+                        let envelope = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": serde_json::to_value(update).unwrap_or(Value::Null),
+                            },
+                        });
+                        if out.write_value(&envelope).await.is_err() {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    Some(TurnEvent::ToolCallUpdate {
+                        tool_call_id,
+                        name,
+                        is_error,
+                        preview,
+                        arguments,
+                    }) => {
+                        open_tool_calls.retain(|(id, _)| id != &tool_call_id);
+                        // Raw input rides the closing update: the
+                        // observer seam delivers argument fragments
+                        // only after the start, complete by now.
+                        let raw_input = serde_json::from_str::<Value>(&arguments)
+                            .ok()
+                            .filter(Value::is_object);
+                        let content = if preview.is_empty() {
+                            None
+                        } else {
+                            Some(vec![TextContent {
+                                kind: "text",
+                                text: preview,
+                            }])
+                        };
+                        let update = ToolCallUpdate {
+                            session_update: "tool_call_update",
+                            tool_call_id,
+                            status: if is_error { "failed" } else { "completed" },
+                            kind: Some(tool_kind_for(&name)),
+                            content,
+                            raw_input,
+                        };
+                        let envelope = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": serde_json::to_value(update).unwrap_or(Value::Null),
+                            },
+                        });
+                        if out.write_value(&envelope).await.is_err() {
+                            cancelled = true;
+                            break;
+                        }
+                    }
                     None => break,
                 }
             }
@@ -998,10 +1766,11 @@ where
         // once the responder has actually stopped.
         drop(delta_rx);
         let _ = responder_task.await;
+        flush_open_tool_calls(&out, session_id, &open_tool_calls).await;
         return (StopReason::Cancelled, combined, None);
     }
 
-    match responder_task.await {
+    let settled = match responder_task.await {
         Ok(Ok(reason)) => (reason, combined, None),
         Ok(Err(e)) => (
             StopReason::Refusal,
@@ -1015,6 +1784,99 @@ where
                 "responder task failed: {join_err}"
             ))),
         ),
+    };
+    flush_open_tool_calls(&out, session_id, &open_tool_calls).await;
+    settled
+}
+
+/// Close every tool call still open at turn end as `failed` with
+/// upstream's abandoned text (`build_tool_abandoned` in
+/// `acp_adapter/tools.py`). Write failures are ignored: the turn
+/// is already settling and the prompt reply (or its absence on a
+/// dead transport) is the honest signal there.
+async fn flush_open_tool_calls<W>(
+    out: &Outbound<W>,
+    session_id: &str,
+    open_tool_calls: &[(String, String)],
+) where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    for (tool_call_id, name) in open_tool_calls {
+        let update = ToolCallUpdate {
+            session_update: "tool_call_update",
+            tool_call_id: tool_call_id.clone(),
+            status: "failed",
+            kind: Some(tool_kind_for(name)),
+            content: Some(vec![TextContent {
+                kind: "text",
+                text: "This tool call ended without a result (blocked, denied, or interrupted)."
+                    .to_string(),
+            }]),
+            raw_input: None,
+        };
+        let envelope = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": serde_json::to_value(update).unwrap_or(Value::Null),
+            },
+        });
+        let _ = out.write_value(&envelope).await;
+    }
+}
+
+/// Current time as an ISO 8601 UTC string (`updatedAt` values).
+fn iso8601_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    iso8601_from_epoch(secs)
+}
+
+/// Format epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` (Howard Hinnant's
+/// civil-from-days algorithm; no chrono dependency in this crate).
+fn iso8601_from_epoch(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (hh, mm, ss) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100 + yoe / 400);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// Working-directory equality for `session/list` filtering:
+/// trailing slashes are insignificant. Symlink aliasing (upstream
+/// `_normalize_cwd_for_compare`) needs filesystem resolution this
+/// crate deliberately does not do on the registered-sessions path;
+/// a responder catalog may still match aliases on its own.
+fn cwd_matches(have: &str, want: &str) -> bool {
+    fn trim_slash(s: &str) -> &str {
+        s.trim_end_matches('/')
+    }
+    trim_slash(have) == trim_slash(want)
+}
+
+/// JSON kind name for refusal messages (`"object"`, `"array"`, …).
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -1155,4 +2017,25 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso8601_from_epoch_matches_known_instants() {
+        assert_eq!(iso8601_from_epoch(0), "1970-01-01T00:00:00Z");
+        // 2026-01-01T00:00:00Z and a leap-day instant in 2024.
+        assert_eq!(iso8601_from_epoch(1_767_225_600), "2026-01-01T00:00:00Z");
+        assert_eq!(iso8601_from_epoch(1_709_208_000), "2024-02-29T12:00:00Z");
+    }
+
+    #[test]
+    fn cwd_matches_ignores_trailing_slash_only() {
+        assert!(cwd_matches("/tmp/proj", "/tmp/proj/"));
+        assert!(cwd_matches("/tmp/proj", "/tmp/proj"));
+        assert!(!cwd_matches("/tmp/proj", "/tmp/other"));
+        assert!(!cwd_matches("", "/tmp"));
+    }
 }

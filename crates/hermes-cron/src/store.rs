@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     grace_minutes    INTEGER,
     catch_up         INTEGER,
     skills           TEXT NOT NULL DEFAULT '[]',
+    script           TEXT,
+    workdir          TEXT,
+    interpreter      TEXT,
+    no_agent         INTEGER NOT NULL DEFAULT 0,
+    model            TEXT,
+    provider         TEXT,
+    base_url         TEXT,
     created_ts       INTEGER NOT NULL,
     updated_ts       INTEGER NOT NULL
 );
@@ -90,6 +97,7 @@ CREATE TABLE IF NOT EXISTS delegations (
     id            TEXT PRIMARY KEY,
     prompt        TEXT NOT NULL,
     parent_session TEXT,
+    child_session_id TEXT,
     state         TEXT NOT NULL
                   CHECK (state IN ('pending', 'running', 'done', 'failed', 'cancelled')),
     result_text   TEXT,
@@ -160,6 +168,56 @@ pub struct Job {
     /// Skill names preloaded (in order) before every run of this job
     /// (Python `skills` list); empty for ordinary prompt jobs.
     pub skills: Vec<String>,
+    /// Pre-run script path (Python `script` field), resolved against
+    /// `<home>/scripts/` at run time. `None` for ordinary prompt jobs.
+    /// Legacy rows stored the path in `payload` with
+    /// `payload_kind = "script"`; [`job_from_row`] surfaces that here.
+    pub script: Option<String>,
+    /// Absolute cwd for the script subprocess (Python `workdir`),
+    /// validated at create/update, re-checked softly at run time.
+    pub workdir: Option<String>,
+    /// Optional Python interpreter for `.py` scripts (Python
+    /// `interpreter`), validated at run time.
+    pub interpreter: Option<String>,
+    /// Script IS the job (Python `no_agent`): stdout is delivered
+    /// verbatim and no model turn runs. Requires `script`.
+    pub no_agent: bool,
+    /// Pinned model (Python `model`); `None` follows profile config.
+    pub model: Option<String>,
+    /// Pinned provider (Python `provider`); `None` follows profile config.
+    pub provider: Option<String>,
+    /// Pinned base URL (Python `base_url`); `None` follows profile config.
+    pub base_url: Option<String>,
+}
+
+impl Job {
+    /// The per-job model/provider/base-url pins as the pass-through
+    /// struct the turn port consumes (Python `model`/`provider`/
+    /// `base_url` job fields, `cron/jobs.py` create_job schema).
+    pub fn turn_overrides(&self) -> CronTurnOverrides {
+        CronTurnOverrides {
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            base_url: self.base_url.clone(),
+        }
+    }
+}
+
+/// Per-job turn pins handed to the turn port (`model`/`provider`/
+/// `base_url`). All-`None` is the ordinary unpinned job: the port
+/// resolves model and provider from profile config exactly as before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CronTurnOverrides {
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+}
+
+impl CronTurnOverrides {
+    /// True when no pin is set (ordinary profile-resolved turn).
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.provider.is_none() && self.base_url.is_none()
+    }
 }
 
 /// Input for [`CronStore::create_job`]. Defaults match Python: enabled,
@@ -186,6 +244,20 @@ pub struct NewJob {
     /// Skills to preload per run; canonicalized on create
     /// (trim, drop empties, dedupe preserving order).
     pub skills: Vec<String>,
+    /// Pre-run script path under `<home>/scripts/` (Python `script`).
+    pub script: Option<String>,
+    /// Absolute script cwd (Python `workdir`); validated at create.
+    pub workdir: Option<String>,
+    /// Optional Python for `.py` scripts (Python `interpreter`).
+    pub interpreter: Option<String>,
+    /// Deliver script stdout verbatim, run no model (Python `no_agent`).
+    pub no_agent: bool,
+    /// Pinned model (Python `model`); trimmed, blank clears to `None`.
+    pub model: Option<String>,
+    /// Pinned provider (Python `provider`); trimmed, blank -> `None`.
+    pub provider: Option<String>,
+    /// Pinned base URL (Python `base_url`); trimmed, blank -> `None`.
+    pub base_url: Option<String>,
 }
 
 impl NewJob {
@@ -205,8 +277,109 @@ impl NewJob {
             grace_minutes: None,
             catch_up: None,
             skills: Vec::new(),
+            script: None,
+            workdir: None,
+            interpreter: None,
+            no_agent: false,
+            model: None,
+            provider: None,
+            base_url: None,
         }
     }
+
+    /// Script-only job (Python `no_agent=True`): the script under
+    /// `<home>/scripts/` IS the job; its stdout is the delivered report.
+    pub fn script_only(schedule: Schedule, script: impl Into<String>) -> Self {
+        let mut job = Self::prompt(schedule, String::new());
+        job.script = Some(script.into());
+        job.no_agent = true;
+        job
+    }
+}
+
+/// Trim-and-drop-empty normalization for the optional text job fields
+/// (Python `_normalize_job_optional_text`, `cron/jobs.py`).
+fn normalize_optional_text(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Expand a leading `~` (or `~/`) against `$HOME`. `~user` forms are
+/// refused: there is no user-database lookup here, and silently using
+/// the current home for another user's path would be wrong.
+fn expand_tilde(raw: &str) -> CronResult<PathBuf> {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                CronError::InvalidSchedule(format!("cannot expand {raw:?}: HOME is not set"))
+            })?;
+        let mut path = PathBuf::from(home);
+        if raw.len() > 1 {
+            path.push(&raw[2..]);
+        }
+        Ok(path)
+    } else if raw.starts_with('~') {
+        Err(CronError::InvalidSchedule(format!(
+            "cannot expand {raw:?}: only '~' and '~/...' are supported"
+        )))
+    } else {
+        Ok(PathBuf::from(raw))
+    }
+}
+
+/// Validate + canonicalize a job `workdir` (Python `_normalize_workdir`,
+/// `cron/jobs.py`): `~` expands, relative paths are rejected (cron runs
+/// detached from any cwd), and the path must exist as a directory NOW.
+/// Run time deliberately does not re-require it (the script runner
+/// falls back to the scripts-dir parent with the configured path gone).
+fn normalize_workdir(value: &Option<String>) -> CronResult<Option<String>> {
+    let Some(raw) = normalize_optional_text(value) else {
+        return Ok(None);
+    };
+    let expanded = expand_tilde(&raw)?;
+    if !expanded.is_absolute() {
+        return Err(CronError::InvalidSchedule(format!(
+            "Cron workdir must be an absolute path (got {raw:?}). \
+             Cron jobs run detached from any shell cwd, so relative paths are ambiguous."
+        )));
+    }
+    let resolved = expanded.canonicalize().map_err(|e| {
+        CronError::InvalidSchedule(format!(
+            "Cron workdir does not exist: {}: {e}",
+            expanded.display()
+        ))
+    })?;
+    if !resolved.is_dir() {
+        return Err(CronError::InvalidSchedule(format!(
+            "Cron workdir is not a directory: {}",
+            resolved.display()
+        )));
+    }
+    Ok(Some(resolved.to_string_lossy().into_owned()))
+}
+
+/// Create/update invariant for the `script` field (Python
+/// `_script_is_command_line`, `cron/jobs_invariants.py`): a value with
+/// whitespace is a shell command line (`echo hi`), not a path. Upstream
+/// additionally allowlists a whitespace-bearing name that resolves to
+/// a real file under the profile scripts dir; the store has no home
+/// context to resolve against, so spaced filenames are refused here
+/// and reported instead of stored unresolvable.
+fn validate_script_field(script: &Option<String>) -> CronResult<()> {
+    if let Some(script) = script
+        && script.chars().any(char::is_whitespace)
+    {
+        return Err(CronError::InvalidSchedule(format!(
+            "script must name a file under the profile scripts directory (e.g. 'watchdog.sh'), \
+             not a shell command line: {script:?} has whitespace. Write the command into a \
+             script file there and pass its filename."
+        )));
+    }
+    Ok(())
 }
 
 /// Canonicalize a skill-name list (Python `cron/jobs.py`
@@ -241,6 +414,20 @@ pub struct JobPatch {
     pub repeat_times: Option<Option<i64>>,
     pub grace_minutes: Option<Option<i64>>,
     pub catch_up: Option<Option<bool>>,
+    /// `Some(Some(path))` sets the pre-run script; `Some(None)` clears it.
+    pub script: Option<Option<String>>,
+    /// `Some(Some(path))` sets the script cwd; `Some(None)` clears it.
+    pub workdir: Option<Option<String>>,
+    /// `Some(Some(path))` sets the `.py` interpreter; `Some(None)` clears.
+    pub interpreter: Option<Option<String>>,
+    /// `Some(true)` makes the script the job (requires a script).
+    pub no_agent: Option<bool>,
+    /// `Some(Some(text))` pins the model; `Some(None)` unpins it.
+    pub model: Option<Option<String>>,
+    /// `Some(Some(text))` pins the provider; `Some(None)` unpins it.
+    pub provider: Option<Option<String>>,
+    /// `Some(Some(text))` pins the base URL; `Some(None)` unpins it.
+    pub base_url: Option<Option<String>>,
     /// `Some(true)` resumes (paused -> scheduled, stored slot kept);
     /// `Some(false)` pauses.
     pub enabled: Option<bool>,
@@ -322,6 +509,19 @@ pub fn schedule_payload_fingerprint(job: &Job) -> u64 {
     for skill in &job.skills {
         hash = mix_str(hash, skill);
     }
+    fn mix_opt_str(hash: u64, value: &Option<String>) -> u64 {
+        match value {
+            Some(v) => mix_str(mix(hash, b"s"), v),
+            None => mix(hash, b"n"),
+        }
+    }
+    hash = mix_opt_str(hash, &job.script);
+    hash = mix_opt_str(hash, &job.workdir);
+    hash = mix_opt_str(hash, &job.interpreter);
+    hash = mix(hash, &[u8::from(job.no_agent)]);
+    hash = mix_opt_str(hash, &job.model);
+    hash = mix_opt_str(hash, &job.provider);
+    hash = mix_opt_str(hash, &job.base_url);
     hash
 }
 
@@ -547,7 +747,8 @@ pub fn validate_job_id(id: &str) -> CronResult<()> {
 const JOB_COLUMNS: &str = "id, name, kind, expr, interval_minutes, run_at_ts, tz, \
     payload_kind, payload, platform, target, next_due_ts, enabled, state, \
     claim_token, claim_owner, claim_expires_ts, last_run_ts, last_status, \
-    repeat_times, repeat_completed, grace_minutes, catch_up, skills";
+    repeat_times, repeat_completed, grace_minutes, catch_up, skills, \
+    script, workdir, interpreter, no_agent, model, provider, base_url";
 
 /// Column index of `skills` in [`JOB_COLUMNS`] (parse-error reporting).
 const SKILLS_COLUMN_INDEX: usize = 23;
@@ -581,13 +782,26 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
             run_at_ts: row.get::<_, Option<i64>>("run_at_ts")?.unwrap_or(0),
         },
     };
+    let payload_kind: String = row.get("payload_kind")?;
+    let payload: String = row.get("payload")?;
+    // Legacy compatibility: pre-script-column rows stored the script
+    // path as the payload of a `payload_kind = "script"` job. Surface
+    // it as `script` so the runner executes it instead of treating
+    // the path text as a prompt.
+    let script: Option<String> = row.get::<_, Option<String>>("script")?.or_else(|| {
+        if payload_kind == "script" && !payload.trim().is_empty() {
+            Some(payload.clone())
+        } else {
+            None
+        }
+    });
     Ok(Job {
         id: row.get("id")?,
         name: row.get("name")?,
         schedule,
         tz: row.get("tz")?,
-        payload_kind: row.get("payload_kind")?,
-        payload: row.get("payload")?,
+        payload_kind,
+        payload,
         platform: row.get("platform")?,
         target: row.get("target")?,
         next_due_ts: row.get("next_due_ts")?,
@@ -603,6 +817,13 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         grace_minutes: row.get("grace_minutes")?,
         catch_up: row.get::<_, Option<i64>>("catch_up")?.map(|v| v != 0),
         skills: skills_from_row(row)?,
+        script,
+        workdir: row.get("workdir")?,
+        interpreter: row.get("interpreter")?,
+        no_agent: row.get::<_, i64>("no_agent")? != 0,
+        model: row.get("model")?,
+        provider: row.get("provider")?,
+        base_url: row.get("base_url")?,
     })
 }
 
@@ -673,6 +894,26 @@ impl CronStore {
         if has_skills == 0 {
             tx.execute_batch("ALTER TABLE jobs ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'")?;
         }
+        // Idempotent migration for the script/pin columns (same
+        // pattern: CREATE TABLE IF NOT EXISTS does not retrofit).
+        for (column, ddl) in [
+            ("script", "TEXT"),
+            ("workdir", "TEXT"),
+            ("interpreter", "TEXT"),
+            ("no_agent", "INTEGER NOT NULL DEFAULT 0"),
+            ("model", "TEXT"),
+            ("provider", "TEXT"),
+            ("base_url", "TEXT"),
+        ] {
+            let present: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = ?1",
+                params![column],
+                |row| row.get(0),
+            )?;
+            if present == 0 {
+                tx.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {column} {ddl}"))?;
+            }
+        }
         tx.commit()?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -703,9 +944,30 @@ impl CronStore {
             )));
         }
         let skills = canonical_skill_names(&input.skills);
+        let script = normalize_optional_text(&input.script);
+        let workdir = normalize_workdir(&input.workdir)?;
+        let interpreter = normalize_optional_text(&input.interpreter);
+        let model = normalize_optional_text(&input.model);
+        let provider = normalize_optional_text(&input.provider);
+        let base_url = normalize_optional_text(&input.base_url);
+        // Execution-mode invariants (upstream `_validate_job_mode_invariants`,
+        // `cron/jobs_invariants.py`): no_agent requires a script, and a
+        // whitespace-bearing script value is a command line, not a path.
+        validate_script_field(&script)?;
+        if input.no_agent && script.is_none() {
+            return Err(CronError::InvalidSchedule(
+                "no_agent=True requires a script — with no agent and no script \
+                 there is nothing for the job to run."
+                    .into(),
+            ));
+        }
         // A skills-bearing job may carry an empty prompt body: its
         // skills are preloaded at run time (upstream prompt-or-skills).
-        if input.payload.trim().is_empty() && input.payload_kind != "script" && skills.is_empty() {
+        if input.payload.trim().is_empty()
+            && input.payload_kind != "script"
+            && script.is_none()
+            && skills.is_empty()
+        {
             return Err(CronError::InvalidSchedule(
                 "empty payload: a job needs a prompt or script body".into(),
             ));
@@ -748,8 +1010,9 @@ impl CronStore {
         conn.execute(
             "INSERT INTO jobs (id, name, kind, expr, interval_minutes, run_at_ts, tz, \
              payload_kind, payload, platform, target, next_due_ts, enabled, state, \
-             repeat_times, grace_minutes, catch_up, skills, created_ts, updated_ts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
+             repeat_times, grace_minutes, catch_up, skills, script, workdir, \
+             interpreter, no_agent, model, provider, base_url, created_ts, updated_ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?26)",
             params![
                 id,
                 input.name,
@@ -769,6 +1032,13 @@ impl CronStore {
                 input.grace_minutes,
                 input.catch_up.map(i64::from),
                 skills_json,
+                script,
+                workdir,
+                interpreter,
+                i64::from(input.no_agent),
+                model,
+                provider,
+                base_url,
                 now_s,
             ],
         )?;
@@ -995,7 +1265,54 @@ impl CronStore {
             None => job.skills.clone(),
         };
         let payload = patch.payload.clone().unwrap_or_else(|| job.payload.clone());
-        if payload.trim().is_empty() && job.payload_kind != "script" && skills.is_empty() {
+        // Script/pin fields merge over the stored row (outer `None` =
+        // untouched; `Some(None)` clears), then the merged record is
+        // revalidated whole — the no_agent/script invariant has no
+        // update-door bypass (upstream `_validate_job_mode_invariants`).
+        let script = match &patch.script {
+            Some(v) => normalize_optional_text(v),
+            None => job.script.clone(),
+        };
+        validate_script_field(&script).map_err(|e| match e {
+            CronError::InvalidSchedule(m) => invalid(m),
+            other => other,
+        })?;
+        let workdir = match &patch.workdir {
+            Some(v) => normalize_workdir(v).map_err(|e| match e {
+                CronError::InvalidSchedule(m) => invalid(m),
+                other => other,
+            })?,
+            None => job.workdir.clone(),
+        };
+        let interpreter = match &patch.interpreter {
+            Some(v) => normalize_optional_text(v),
+            None => job.interpreter.clone(),
+        };
+        let no_agent = patch.no_agent.unwrap_or(job.no_agent);
+        if no_agent && script.is_none() {
+            return Err(invalid(
+                "no_agent=True requires a script — with no agent and no script \
+                 there is nothing for the job to run."
+                    .into(),
+            ));
+        }
+        let model = match &patch.model {
+            Some(v) => normalize_optional_text(v),
+            None => job.model.clone(),
+        };
+        let provider = match &patch.provider {
+            Some(v) => normalize_optional_text(v),
+            None => job.provider.clone(),
+        };
+        let base_url = match &patch.base_url {
+            Some(v) => normalize_optional_text(v),
+            None => job.base_url.clone(),
+        };
+        if payload.trim().is_empty()
+            && job.payload_kind != "script"
+            && script.is_none()
+            && skills.is_empty()
+        {
             return Err(invalid(
                 "empty payload: a job needs a prompt or script body".into(),
             ));
@@ -1084,7 +1401,9 @@ impl CronStore {
             "UPDATE jobs SET name = ?2, kind = ?3, expr = ?4, interval_minutes = ?5, \
              run_at_ts = ?6, tz = ?7, payload = ?8, platform = ?9, target = ?10, \
              next_due_ts = ?11, enabled = ?12, state = ?13, repeat_times = ?14, \
-             grace_minutes = ?15, catch_up = ?16, skills = ?17, updated_ts = ?18 \
+             grace_minutes = ?15, catch_up = ?16, skills = ?17, script = ?18, \
+             workdir = ?19, interpreter = ?20, no_agent = ?21, model = ?22, \
+             provider = ?23, base_url = ?24, updated_ts = ?25 \
              WHERE id = ?1",
             params![
                 id,
@@ -1104,6 +1423,13 @@ impl CronStore {
                 grace_minutes,
                 catch_up.map(i64::from),
                 skills_json,
+                script,
+                workdir,
+                interpreter,
+                i64::from(no_agent),
+                model,
+                provider,
+                base_url,
                 now_s,
             ],
         )?;
@@ -1926,7 +2252,7 @@ impl CronStore {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT id, prompt, parent_session, state, result_text, error, \
-             created_ts, started_ts, finished_ts FROM delegations WHERE id = ?1",
+             created_ts, started_ts, finished_ts, child_session_id FROM delegations WHERE id = ?1",
             params![id],
             delegation_from_row,
         )
@@ -1939,7 +2265,7 @@ impl CronStore {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, prompt, parent_session, state, result_text, error, \
-             created_ts, started_ts, finished_ts FROM delegations \
+             created_ts, started_ts, finished_ts, child_session_id FROM delegations \
              ORDER BY created_ts DESC, id DESC",
         )?;
         let rows = stmt
@@ -1973,6 +2299,23 @@ impl CronStore {
              error = COALESCE(?6, error) \
              WHERE id = ?1 AND state = ?2",
             params![id, from.as_str(), to.as_str(), now_s, result, error],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Stamp the child session id a delegation's turn runs (or ran)
+    /// in. This is the durable half of a later `continue`: upstream
+    /// `_resume_spec` rebuilds the finished child in this session.
+    /// `false` when no delegation row matches `id`.
+    pub fn set_delegation_child_session(
+        &self,
+        id: &str,
+        child_session_id: &str,
+    ) -> CronResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE delegations SET child_session_id = ?2 WHERE id = ?1",
+            params![id, child_session_id],
         )?;
         Ok(changed == 1)
     }
@@ -2020,6 +2363,9 @@ pub struct DelegationRecord {
     pub id: String,
     pub prompt: String,
     pub parent_session: Option<String>,
+    /// Child session id stamped for a later `continue` resume;
+    /// `None` until stamped (rows predating the column included).
+    pub child_session_id: Option<String>,
     pub state: DelegationState,
     pub result_text: Option<String>,
     pub error: Option<String>,
@@ -2081,6 +2427,7 @@ fn delegation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationRe
         created_ts: row.get(6)?,
         started_ts: row.get(7)?,
         finished_ts: row.get(8)?,
+        child_session_id: row.get(9)?,
     })
 }
 
@@ -2482,5 +2829,163 @@ mod tests {
         std::fs::write(profile.join("state.db"), b"").expect("seed sibling");
         std::fs::write(profile.join("cron.db"), b"").expect("seed real cron.db");
         CronStore::open(&profile.join("cron.db")).expect("real cron.db opens");
+    }
+
+    /// Migration: a database created with the pre-script schema (no
+    /// `skills`, no script/pin columns) opens, reads its legacy job
+    /// (a `payload_kind = "script"` payload surfaces as `script`),
+    /// and accepts the new fields on update.
+    #[test]
+    fn open_migrates_pre_script_schema_and_preserves_legacy_script_job() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cron.db");
+        {
+            let conn = Connection::open(&db).expect("raw conn");
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY, name TEXT,
+                    kind TEXT NOT NULL, expr TEXT, interval_minutes INTEGER,
+                    run_at_ts INTEGER, tz TEXT NOT NULL,
+                    payload_kind TEXT NOT NULL, payload TEXT NOT NULL,
+                    platform TEXT NOT NULL, target TEXT NOT NULL,
+                    next_due_ts INTEGER, enabled INTEGER NOT NULL DEFAULT 1,
+                    state TEXT NOT NULL DEFAULT 'scheduled',
+                    claim_token TEXT, claim_owner TEXT, claim_at_ts INTEGER,
+                    claim_expires_ts INTEGER, last_run_ts INTEGER,
+                    last_status TEXT, repeat_times INTEGER,
+                    repeat_completed INTEGER NOT NULL DEFAULT 0,
+                    grace_minutes INTEGER, catch_up INTEGER,
+                    created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL
+                );",
+            )
+            .expect("old schema");
+            conn.execute(
+                "INSERT INTO jobs (id, kind, tz, payload_kind, payload, platform, \
+                 target, next_due_ts, created_ts, updated_ts) \
+                 VALUES ('legacy1', 'interval', 'UTC', 'script', 'watchdog.sh', \
+                 'local', '', 1767225600, 1767225600, 1767225600)",
+                [],
+            )
+            .expect("legacy row");
+            conn.execute(
+                "INSERT INTO jobs (id, kind, interval_minutes, tz, payload_kind, \
+                 payload, platform, target, next_due_ts, created_ts, updated_ts) \
+                 VALUES ('plain1', 'interval', 5, 'UTC', 'prompt', 'do it', \
+                 'local', '', 1767225600, 1767225600, 1767225600)",
+                [],
+            )
+            .expect("plain row");
+        }
+        let store = temp_store(dir.path());
+        let legacy = store.get_job("legacy1").expect("read").expect("legacy row");
+        assert_eq!(legacy.script.as_deref(), Some("watchdog.sh"));
+        assert!(!legacy.no_agent);
+        assert!(legacy.model.is_none() && legacy.provider.is_none());
+        let plain = store.get_job("plain1").expect("read").expect("plain row");
+        assert_eq!(plain.script, None);
+
+        let updated = store
+            .update_job(
+                "legacy1",
+                &JobPatch {
+                    no_agent: Some(true),
+                    model: Some(Some(" pinned-model ".to_owned())),
+                    provider: Some(Some("anthropic".to_owned())),
+                    ..JobPatch::default()
+                },
+                &at(T0),
+            )
+            .expect("update migrates");
+        assert!(updated.no_agent);
+        assert_eq!(updated.model.as_deref(), Some("pinned-model"));
+        assert_eq!(updated.provider.as_deref(), Some("anthropic"));
+        assert_eq!(
+            updated.turn_overrides(),
+            CronTurnOverrides {
+                model: Some("pinned-model".to_owned()),
+                provider: Some("anthropic".to_owned()),
+                base_url: None,
+            }
+        );
+        // Clearing a pin with Some(None) unpins it.
+        let cleared = store
+            .update_job(
+                "legacy1",
+                &JobPatch {
+                    model: Some(None),
+                    ..JobPatch::default()
+                },
+                &at(T0),
+            )
+            .expect("clear pin");
+        assert_eq!(cleared.model, None);
+        // The no_agent/script invariant has no update-door bypass:
+        // clearing the script of a no_agent job is refused whole.
+        let err = store
+            .update_job(
+                "legacy1",
+                &JobPatch {
+                    script: Some(None),
+                    ..JobPatch::default()
+                },
+                &at(T0),
+            )
+            .expect_err("clearing script under no_agent refused");
+        assert!(err.to_string().contains("no_agent"), "{err}");
+    }
+
+    /// Create-time invariants for the script/pin fields (upstream
+    /// `_validate_job_mode_invariants` + `_normalize_workdir`).
+    #[test]
+    fn create_validates_script_workdir_and_pins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        let workdir = dir.path().join("work");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+
+        let mut job = NewJob::script_only(Schedule::interval(5).expect("interval"), "watchdog.sh");
+        job.workdir = Some(workdir.display().to_string());
+        job.model = Some("  m1  ".to_owned());
+        job.provider = Some(" ".to_owned());
+        let created = store.create_job(&job, &at(T0)).expect("created");
+        assert_eq!(created.script.as_deref(), Some("watchdog.sh"));
+        assert!(created.no_agent);
+        assert_eq!(created.model.as_deref(), Some("m1"));
+        assert_eq!(created.provider, None, "blank provider normalizes to None");
+        assert_eq!(
+            created.workdir.as_deref(),
+            Some(
+                workdir
+                    .canonicalize()
+                    .expect("canon")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+
+        // no_agent without a script is refused.
+        let mut bad = NewJob::prompt(Schedule::interval(5).expect("interval"), "x");
+        bad.no_agent = true;
+        let err = store
+            .create_job(&bad, &at(T0))
+            .expect_err("no_agent needs script");
+        assert!(err.to_string().contains("no_agent"), "{err}");
+
+        // A command line is not a script path.
+        let bad = NewJob::script_only(
+            Schedule::interval(5).expect("interval"),
+            "echo hi && rm -rf /",
+        );
+        let err = store
+            .create_job(&bad, &at(T0))
+            .expect_err("command line refused");
+        assert!(err.to_string().contains("command line"), "{err}");
+
+        // Relative workdir is refused; absolute must exist.
+        let mut bad = NewJob::script_only(Schedule::interval(5).expect("interval"), "w.sh");
+        bad.workdir = Some("relative/dir".to_owned());
+        assert!(store.create_job(&bad, &at(T0)).is_err());
+        bad.workdir = Some("/nonexistent/hermes-cron-test-dir".to_owned());
+        assert!(store.create_job(&bad, &at(T0)).is_err());
     }
 }

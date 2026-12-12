@@ -45,6 +45,12 @@
 //! 8. **Interrupt.** The [`CancellationToken`] is checked at every
 //!    iteration boundary and before every API attempt; cancellation exits
 //!    with `interrupted`, preserving everything already persisted.
+//! 9. **Steer.** With a [`SteerInbox`] installed
+//!    ([`Agent::with_steer_inbox`]), queued steer text for the session
+//!    is drained at iteration boundaries — persisted as user rows and
+//!    injected at the next model call, never mid-tool-call — and a
+//!    steer queued during the final answer takes one more iteration
+//!    instead of being lost at turn end. No inbox installed = no drain.
 //!
 //! Deliberately not yet: summarising compression / credential pool /
 //! provider fallback (W2-A2/D), system-prompt building (sibling
@@ -76,6 +82,7 @@ use crate::result::{
     REASON_STREAM_INTERRUPTED, REASON_TEXT_RESPONSE, REASON_TRUNCATED, TurnResult,
 };
 use crate::retry::TurnRetryState;
+use crate::steer::SteerInbox;
 use crate::truncation::{EMPTY_RESPONSE_NUDGE, continuation_prompt, join_truncated_parts};
 
 /// Python `_MAX_OUTER_LOOP_ERRORS`: repeated hard errors cap the loop.
@@ -232,6 +239,7 @@ pub struct Agent {
     stop_gate: Option<Arc<dyn StopGate>>,
     partial_transport: Option<Arc<dyn PartialStreamTransport>>,
     observer: Option<Arc<dyn TurnObserver>>,
+    steer_inbox: Option<Arc<SteerInbox>>,
 }
 
 impl Agent {
@@ -253,6 +261,7 @@ impl Agent {
             stop_gate: None,
             partial_transport: None,
             observer: None,
+            steer_inbox: None,
         }
     }
 
@@ -292,6 +301,55 @@ impl Agent {
     pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    /// Builder: install the steer inbox this turn drains between
+    /// iterations (default: none — today's behavior, no drain).
+    /// Queued steers for this session are persisted as user rows and
+    /// injected at the next model-call boundary, never mid-tool-call;
+    /// see [`SteerInbox`]. Pair with
+    /// [`crate::register_child`] so a control surface can push into
+    /// the same inbox while the child runs.
+    pub fn with_steer_inbox(mut self, inbox: Arc<SteerInbox>) -> Self {
+        self.steer_inbox = Some(inbox);
+        self
+    }
+
+    /// The installed steer inbox, if any.
+    pub fn steer_inbox(&self) -> Option<&Arc<SteerInbox>> {
+        self.steer_inbox.as_ref()
+    }
+
+    /// Drain pending steers for `session_id`: persist each as a user
+    /// row (the durability fence) and append it to the working
+    /// transcript. Returns the delivered texts (empty when no inbox
+    /// is installed or nothing is pending). A persistence failure
+    /// returns the error before anything is appended to `messages`,
+    /// so the caller folds it into a failed turn like every other
+    /// mid-turn append.
+    async fn drain_steer_into(
+        &self,
+        session_id: &SessionId,
+        messages: &mut Vec<serde_json::Value>,
+    ) -> Result<Vec<String>, hermes_contracts::ContractsError> {
+        let Some(inbox) = &self.steer_inbox else {
+            return Ok(Vec::new());
+        };
+        let pending = inbox.drain(session_id.as_str());
+        if pending.is_empty() {
+            return Ok(pending);
+        }
+        let records: Vec<MessageRecord> = pending.iter().map(|t| user_record(t)).collect();
+        self.session
+            .append_messages(AppendMessagesRequest {
+                session_id: session_id.clone(),
+                messages: records,
+            })
+            .await?;
+        for text in &pending {
+            messages.push(user_json(text));
+        }
+        Ok(pending)
     }
 
     /// Replay collected events / a completed response to the
@@ -465,6 +523,22 @@ impl Agent {
                     });
                 }
                 need_iteration = false;
+            }
+
+            // Steer drain at the iteration boundary: queued steer
+            // text lands as user rows after the previous tool batch
+            // (persisted before this model call), never mid-tool-call.
+            // Recovery restarts (empty/length/stop-gate continues)
+            // pass here too — still between model calls.
+            if let Err(err) = self.drain_steer_into(session_id, &mut messages).await {
+                outer_errors += 1;
+                return Ok(self.persistence_failure(
+                    &err,
+                    outer_errors,
+                    last_assistant_text.clone(),
+                    api_calls,
+                    messages.len(),
+                ));
             }
 
             // One API call with its classifier-driven retry loop. `api_calls`
@@ -790,6 +864,28 @@ impl Agent {
                         api_calls,
                         messages.len(),
                     ));
+                }
+                // Turn-end steer: text queued while this final answer
+                // was being produced is delivered (persisted) and the
+                // loop takes one more iteration for it, instead of
+                // completing over an undelivered steer. The candidate
+                // above is already durable, so continuing is safe.
+                match self.drain_steer_into(session_id, &mut messages).await {
+                    Ok(delivered) if !delivered.is_empty() => {
+                        need_iteration = true;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        outer_errors += 1;
+                        return Ok(self.persistence_failure(
+                            &err,
+                            outer_errors,
+                            last_assistant_text.clone(),
+                            api_calls,
+                            messages.len(),
+                        ));
+                    }
                 }
                 return Ok(TurnResult {
                     final_response: Some(candidate),

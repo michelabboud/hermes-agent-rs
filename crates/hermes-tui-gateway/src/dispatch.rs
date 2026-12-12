@@ -369,7 +369,7 @@ fn session_resume(method: &str, params: &Map<String, Value>, state: &AppState) -
     )?;
     let session_id = require_session_id(params)?;
     let session = state
-        .get_session(&session_id)
+        .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
     Ok(json!({
         "session_id": session.session_id,
@@ -402,7 +402,7 @@ fn session_status(method: &str, params: &Map<String, Value>, state: &AppState) -
     )?;
     let session_id = require_session_id(params)?;
     let session = state
-        .get_session(&session_id)
+        .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
     Ok(json!({
         "session_id": session.session_id,
@@ -426,7 +426,7 @@ fn session_history(
     )?;
     let session_id = require_session_id(params)?;
     let session = state
-        .get_session(&session_id)
+        .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
     Ok(json!({
         "session_id": session.session_id,
@@ -443,7 +443,7 @@ fn session_info(method: &str, params: &Map<String, Value>, state: &AppState) -> 
     )?;
     let session_id = require_session_id(params)?;
     let session = state
-        .get_session(&session_id)
+        .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
     Ok(session.info_json())
 }

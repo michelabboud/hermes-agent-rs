@@ -3,7 +3,7 @@
 //! two-dispatcher / two-holder race (never double-claim).
 
 use hermes_kanban::{
-    BlockKind, CreateTask, Dispatcher, ExitClassification, KanbanDb, RawExit, TaskStatus,
+    BlockKind, CreateTask, Dispatcher, ExitClassification, KanbanDb, RawExit, TaskStatus, TickCaps,
     WorkerContext, WorkerOutcome, booked_exit_for_raw, classify_exit_code, classify_outcome,
     classify_worker_exit,
 };
@@ -490,4 +490,136 @@ fn done_gate_requires_completion_and_tool_evidence() {
         DONE_GATE_REFUSAL.contains("without running any tool"),
         "{DONE_GATE_REFUSAL}"
     );
+}
+
+#[test]
+fn per_profile_and_host_caps_defer_named_buckets() {
+    let (_dir, db, _path) = open_temp();
+    for title in ["a1", "a2", "b1"] {
+        let assignee = if title.starts_with('a') {
+            "alice"
+        } else {
+            "bob"
+        };
+        db.create_task(
+            &CreateTask {
+                title: title.to_string(),
+                assignee: Some(assignee.into()),
+                ..Default::default()
+            },
+            T0,
+        )
+        .expect("create");
+    }
+    let ran: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ran2 = ran.clone();
+    let worker = move |ctx: &WorkerContext| {
+        ran2.lock().expect("lock").push(ctx.title.clone());
+        done_outcome()
+    };
+    let dispatcher = Dispatcher {
+        max_concurrency: 10,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+    // Per-profile cap 1: second alice task defers by name, bob runs.
+    let caps = TickCaps {
+        max_in_progress_per_profile: Some(1),
+        ..Default::default()
+    };
+    let r = dispatcher
+        .tick_with_caps(&db, &worker, T0 + 1, &caps, false)
+        .expect("capped tick");
+    assert_eq!(r.spawned, 2, "{r:?}");
+    assert_eq!(r.skipped_per_profile_capped.len(), 1, "{r:?}");
+    assert_eq!(r.skipped_per_profile_capped[0].1, "alice");
+    assert_eq!(r.skipped_per_profile_capped[0].2, 1);
+    let mut ran_titles = ran.lock().expect("lock").clone();
+    ran_titles.sort();
+    assert_eq!(ran_titles.len(), 2, "{ran_titles:?}");
+    assert!(ran_titles.contains(&"b1".to_string()), "{ran_titles:?}");
+    assert!(
+        ran_titles.iter().any(|t| t == "a1" || t == "a2"),
+        "exactly one alice task ran: {ran_titles:?}"
+    );
+
+    // Host cap already consumed by other boards: nothing spawns.
+    let host_caps = TickCaps {
+        max_in_progress: Some(1),
+        host_running_other_boards: 1,
+        ..Default::default()
+    };
+    let r2 = dispatcher
+        .tick_with_caps(&db, &worker, T0 + 2, &host_caps, false)
+        .expect("host capped tick");
+    assert_eq!(r2.spawned, 0, "{r2:?}");
+    assert_eq!(ran.lock().expect("lock").len(), 2);
+}
+
+#[test]
+fn dry_run_tick_previews_without_writing_or_running() {
+    let (_dir, db, _path) = open_temp();
+    let parent = create(&db, "parent");
+    let child = db
+        .create_task(
+            &CreateTask {
+                title: "child".into(),
+                parents: vec![parent.id.clone()],
+                assignee: Some("alice".into()),
+                ..Default::default()
+            },
+            T0,
+        )
+        .expect("child");
+    let ready = create(&db, "ready-one");
+    let calls: Arc<Mutex<i64>> = Arc::new(Mutex::new(0));
+    let calls2 = calls.clone();
+    let worker = move |_ctx: &WorkerContext| {
+        *calls2.lock().expect("lock") += 1;
+        done_outcome()
+    };
+    let dispatcher = Dispatcher {
+        max_concurrency: 5,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+    let events_before: i64 = [parent.id.clone(), child.id.clone(), ready.id.clone()]
+        .iter()
+        .map(|id| db.list_events(id).expect("events").len() as i64)
+        .sum();
+    let r = dispatcher
+        .tick_with_caps(&db, &worker, T0 + 1, &TickCaps::default(), true)
+        .expect("dry tick");
+    assert!(r.dry_run, "{r:?}");
+    assert_eq!(r.claimed, 0);
+    assert_eq!(r.spawned, 0);
+    assert_eq!(*calls.lock().expect("lock"), 0, "worker must never run");
+    // Parent is ready now; child is todo behind it and previews as
+    // would-promote only after the parent completes (not yet).
+    let mut would_ids: Vec<String> = r.would_spawn.iter().map(|(id, _)| id.clone()).collect();
+    would_ids.sort();
+    let mut expected_ids = vec![parent.id.clone(), ready.id.clone()];
+    expected_ids.sort();
+    assert_eq!(would_ids, expected_ids, "{r:?}");
+    assert_eq!(r.promoted, 0, "{r:?}");
+    // Zero writes: statuses and event rows unchanged.
+    assert_eq!(
+        db.get_task(&parent.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Ready
+    );
+    assert_eq!(
+        db.get_task(&child.id)
+            .expect("get")
+            .expect("present")
+            .status,
+        TaskStatus::Todo
+    );
+    let events_after: i64 = [parent.id.clone(), child.id.clone(), ready.id.clone()]
+        .iter()
+        .map(|id| db.list_events(id).expect("events").len() as i64)
+        .sum();
+    assert_eq!(events_after, events_before);
 }

@@ -208,6 +208,11 @@ pub struct NewSessionParams {
 pub struct NewSessionResult {
     /// Fresh ACP session id handed to the client.
     pub session_id: String,
+    /// Model picker state, present only when the responder knows a
+    /// current model (see [`SessionModelState`]); omitted otherwise,
+    /// never fabricated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<SessionModelState>,
 }
 
 /// Params of `session/prompt`.
@@ -275,6 +280,10 @@ pub struct AuthenticateParams {
 pub struct ResumeSessionResult {
     /// ACP session id to continue prompting.
     pub session_id: String,
+    /// Model picker state when a current model is known; omitted
+    /// otherwise (see [`NewSessionResult::models`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<SessionModelState>,
 }
 
 /// One `user_message_chunk` update, used only when replaying
@@ -358,11 +367,12 @@ pub struct AgentInfo {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
-    /// Loading an existing session is not implemented in this subset.
+    /// Whether `session/load` is implemented by the responder.
     pub load_session: bool,
     /// Prompt capabilities (text-only in this subset).
     pub prompt_capabilities: PromptCapabilities,
-    /// Session capabilities (none in this subset).
+    /// Session capabilities actually implemented (see
+    /// [`SessionCapabilities`]).
     pub session_capabilities: SessionCapabilities,
 }
 
@@ -379,20 +389,305 @@ pub struct PromptCapabilities {
 }
 
 /// `sessionCapabilities` object (subset): `resume` is advertised
-/// exactly when the responder can load stored history; `fork` and
-/// `list` are not implemented and are omitted, never advertised.
+/// exactly when the responder can load stored history; `fork` is
+/// advertised exactly when a real fork seam exists (responder
+/// factory or gateway store port); `list` is always advertised
+/// because the server can always list the sessions registered on
+/// this connection (a responder catalog, when provided, widens it
+/// to stored sessions not registered here).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCapabilities {
+    /// Present (empty object) when `session/fork` is implemented.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkSessionCapabilities>,
+    /// Present (empty object) — `session/list` is always served.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list: Option<ListSessionCapabilities>,
     /// Present (empty object) when `session/resume` — and, with it,
     /// `session/load` — is implemented by the responder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<ResumeSessionCapabilities>,
 }
 
+/// `sessionCapabilities.fork` object (no options yet).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ForkSessionCapabilities {}
+
+/// `sessionCapabilities.list` object (no options yet).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ListSessionCapabilities {}
+
 /// `sessionCapabilities.resume` object (no options yet).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ResumeSessionCapabilities {}
+
+/// Params of `session/fork` (upstream `fork_session(cwd, session_id,
+/// mcp_servers)` in `acp_adapter/server.py`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSessionParams {
+    /// Existing ACP session to fork.
+    pub session_id: String,
+    /// Working directory for the fork; defaults to the parent
+    /// session's directory when omitted.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Editor MCP servers offered by the client. Accepted and
+    /// ignored (no MCP registration in this crate).
+    #[serde(default)]
+    pub mcp_servers: Option<Value>,
+}
+
+/// Result of `session/fork`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSessionResult {
+    /// Fresh ACP session id of the fork.
+    pub session_id: String,
+    /// Model picker state when a current model is known; omitted
+    /// otherwise (see [`NewSessionResult::models`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<SessionModelState>,
+}
+
+/// Params of `session/list` (upstream `list_sessions(cursor, cwd)`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsParams {
+    /// Pagination cursor: a `sessionId` returned as `nextCursor`;
+    /// results resume after it. An unknown cursor yields an empty
+    /// page, never the full list (upstream semantics).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Only list sessions whose working directory matches.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// One `session/list` entry (ACP `SessionInfo` subset): the fields
+/// this server actually knows; `title`/`updatedAt` are omitted when
+/// unknown rather than fabricated.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoEntry {
+    /// ACP session id.
+    pub session_id: String,
+    /// Session working directory as captured at creation.
+    pub cwd: String,
+    /// Session title, when the backing store reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Last-activity timestamp (ISO 8601), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Result of `session/list`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsResult {
+    /// One page of session entries, newest activity first.
+    pub sessions: Vec<SessionInfoEntry>,
+    /// Cursor for the next page (the last entry's id) when more
+    /// sessions remain; omitted on the final page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Fixed `session/list` page size (upstream `_LIST_SESSIONS_PAGE_SIZE`
+/// in `acp_adapter/server.py`).
+pub const LIST_SESSIONS_PAGE_SIZE: usize = 50;
+
+/// Params of `session/set_model` (upstream `set_session_model`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetModelParams {
+    /// ACP session whose model should switch.
+    pub session_id: String,
+    /// Requested model id (may carry a `provider:` prefix on
+    /// gateway-shaped clients; interpretation is the responder
+    /// factory's).
+    pub model_id: String,
+}
+
+/// Params of `session/set_config_option` (upstream
+/// `set_config_option(config_id, session_id, value)`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetConfigOptionParams {
+    /// ACP session to configure.
+    pub session_id: String,
+    /// Config option id (`"model"`, `"edit_approval_policy"`,
+    /// `"reasoning_effort"`, `"service_tier"`, or a free-form id
+    /// stored verbatim).
+    pub config_id: String,
+    /// Requested value. ACP sends a string for select options
+    /// (and booleans for boolean options); scalars are stored as
+    /// their string form, compound values are refused.
+    #[serde(default)]
+    pub value: Value,
+}
+
+/// `availableModels` entry of [`SessionModelState`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModelOption {
+    /// Model id to pass back to `session/set_model`.
+    pub model_id: String,
+    /// Display name.
+    pub name: String,
+}
+
+/// `models` object on session responses when a current model is
+/// known. This crate has no model catalog of its own, so the entry
+/// list holds exactly the current model (the shape of upstream's
+/// `fallback_model_state`); the field is omitted entirely when no
+/// current model is known.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModelState {
+    /// Available models (just the current one — see type docs).
+    pub available_models: Vec<SessionModelOption>,
+    /// Model in force for the session.
+    pub current_model_id: String,
+}
+
+/// ACP `ToolKind` for a hermes tool name, ported from upstream
+/// `TOOL_KIND_MAP` (`acp_adapter/tools.py`); unlisted tools are
+/// `"other"`.
+pub fn tool_kind_for(tool_name: &str) -> &'static str {
+    match tool_name {
+        "read_file" | "skill_view" | "skills_list" | "browser_snapshot" | "browser_vision"
+        | "browser_get_images" | "vision_analyze" => "read",
+        "write_file" | "patch" | "skill_manage" => "edit",
+        "search_files" => "search",
+        "terminal" | "process" | "execute_code" | "browser_click" | "browser_type"
+        | "browser_scroll" | "browser_press" | "browser_back" | "delegate_task"
+        | "image_generate" | "text_to_speech" => "execute",
+        "web_search" | "web_extract" | "browser_navigate" => "fetch",
+        "_thinking" => "think",
+        _ => "other",
+    }
+}
+
+/// One `tool_call` update (ACP `ToolCallStart` subset): emitted when
+/// a tool call starts. `rawInput` carries the parsed arguments
+/// object only when the full argument set is already known (the
+/// burst observer path); on the streaming path arguments arrive
+/// after the start, so they ride the closing update instead.
+/// `locations` (file paths) are a named subset gap — the in-crate
+/// observer seam does not hand argument values to the start event.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallStart {
+    /// Discriminator, always `"tool_call"`.
+    pub session_update: &'static str,
+    /// Adapter-minted tool-call id (`tc-<12 hex>`, upstream
+    /// `make_tool_call_id` shape).
+    pub tool_call_id: String,
+    /// Display title. The observer seam fires the start before
+    /// argument fragments arrive, so the title is the bare tool
+    /// name in this subset (upstream prefixes a per-tool preview).
+    pub title: String,
+    /// ACP tool kind (see [`tool_kind_for`]).
+    pub kind: &'static str,
+    /// Always `"pending"` at start.
+    pub status: &'static str,
+    /// Parsed raw arguments, when already known complete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<Value>,
+}
+
+/// One `tool_call_update` update (ACP `ToolCallProgress` subset):
+/// the closing update for a started tool call. `content` carries
+/// the observer preview text (the agent loop's short single-run
+/// preview, not the full tool output — a named subset gap);
+/// `rawOutput` is never sent because this seam has no full output.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallUpdate {
+    /// Discriminator, always `"tool_call_update"`.
+    pub session_update: &'static str,
+    /// Id of the started call this closes.
+    pub tool_call_id: String,
+    /// `"completed"` or `"failed"` (executor verdict).
+    pub status: &'static str,
+    /// ACP tool kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// Result preview as one text content block, when non-empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Vec<TextContent>>,
+    /// Parsed raw arguments object accumulated for this call, when
+    /// they parsed as a JSON object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<Value>,
+}
+
+/// The slash commands this ACP server handles locally in its prompt
+/// path, as `(name, description)` — advertised via
+/// `available_commands_update` so the list is never ahead of real
+/// handling. Descriptions mirror upstream `acp_adapter/commands.py`
+/// / `gateway_session_meta.py` for the same names.
+pub const AVAILABLE_COMMANDS: [(&str, &str); 2] = [
+    ("help", "List available commands"),
+    ("version", "Show Hermes version"),
+];
+
+/// Text answered locally for a `/help` prompt: exactly the
+/// advertised commands above, plus the fall-through rule (true in
+/// this server: unrecognized `/commands` reach the model).
+pub fn help_text() -> String {
+    let mut out = String::from("Available commands:\n");
+    for (name, description) in AVAILABLE_COMMANDS {
+        out.push_str(&format!("\n  /{name:<10}{description}"));
+    }
+    out.push_str("\n\nUnrecognized /commands are sent to the model as normal messages.");
+    out
+}
+
+/// ACP edit-approval mode ids (upstream `acp_adapter/modes.py`
+/// `MODES`): id -> (edit approval policy, display name, description).
+pub const SESSION_MODES: [(&str, &str, &str, &str); 3] = [
+    ("default", "ask", "Default", "Ask before edits."),
+    (
+        "accept_edits",
+        "workspace_session",
+        "Accept Edits",
+        "Auto-allow workspace and temp-dir edits; still asks for sensitive paths.",
+    ),
+    (
+        "dont_ask",
+        "session",
+        "Don't Ask",
+        "Auto-allow file edits for this session except sensitive paths.",
+    ),
+];
+
+/// Config id carrying the edit approval policy in
+/// `session/set_config_option` (upstream `EDIT_APPROVAL_POLICY_CONFIG_ID`).
+pub const EDIT_APPROVAL_POLICY_CONFIG_ID: &str = "edit_approval_policy";
+
+/// Mode id for an edit approval policy value (upstream
+/// `EDIT_APPROVAL_POLICY_TO_MODE`, defaulting to `"default"`).
+pub fn mode_for_edit_policy(policy: &str) -> &'static str {
+    SESSION_MODES
+        .iter()
+        .find(|(_, p, _, _)| *p == policy)
+        .map(|(id, _, _, _)| *id)
+        .unwrap_or("default")
+}
+
+/// Edit approval policy for a mode id (upstream
+/// `MODE_TO_EDIT_APPROVAL_POLICY`, defaulting to `"ask"`).
+pub fn edit_policy_for_mode(mode: &str) -> &'static str {
+    SESSION_MODES
+        .iter()
+        .find(|(id, _, _, _)| *id == mode)
+        .map(|(_, p, _, _)| *p)
+        .unwrap_or("ask")
+}
 
 #[cfg(test)]
 mod tests {
@@ -442,11 +737,42 @@ mod tests {
     fn session_capabilities_omit_resume_unless_advertised() {
         let bare = serde_json::to_value(SessionCapabilities::default()).unwrap();
         assert!(bare.get("resume").is_none(), "bare caps: {bare}");
+        assert!(bare.get("fork").is_none(), "bare caps: {bare}");
+        assert!(bare.get("list").is_none(), "bare caps: {bare}");
         let with_resume = serde_json::to_value(SessionCapabilities {
             resume: Some(ResumeSessionCapabilities {}),
+            ..SessionCapabilities::default()
         })
         .unwrap();
         assert_eq!(with_resume["resume"], json!({}));
+        let with_fork_list = serde_json::to_value(SessionCapabilities {
+            fork: Some(ForkSessionCapabilities {}),
+            list: Some(ListSessionCapabilities {}),
+            ..SessionCapabilities::default()
+        })
+        .unwrap();
+        assert_eq!(with_fork_list["fork"], json!({}));
+        assert_eq!(with_fork_list["list"], json!({}));
+    }
+
+    #[test]
+    fn tool_kind_matches_upstream_map() {
+        assert_eq!(tool_kind_for("read_file"), "read");
+        assert_eq!(tool_kind_for("write_file"), "edit");
+        assert_eq!(tool_kind_for("search_files"), "search");
+        assert_eq!(tool_kind_for("terminal"), "execute");
+        assert_eq!(tool_kind_for("web_search"), "fetch");
+        assert_eq!(tool_kind_for("todo"), "other");
+        assert_eq!(tool_kind_for("something_new"), "other");
+    }
+
+    #[test]
+    fn mode_policy_round_trip_and_defaults() {
+        assert_eq!(mode_for_edit_policy("ask"), "default");
+        assert_eq!(mode_for_edit_policy("session"), "dont_ask");
+        assert_eq!(mode_for_edit_policy("bogus"), "default");
+        assert_eq!(edit_policy_for_mode("accept_edits"), "workspace_session");
+        assert_eq!(edit_policy_for_mode("bogus"), "ask");
     }
 
     #[test]

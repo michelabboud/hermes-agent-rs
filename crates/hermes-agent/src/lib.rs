@@ -38,6 +38,7 @@ pub mod partial;
 pub mod policy;
 pub mod result;
 pub mod retry;
+pub mod steer;
 pub mod truncation;
 pub mod turn_factory;
 
@@ -56,6 +57,10 @@ pub use result::{
     REASON_TRUNCATED, REASON_UNKNOWN, TurnResult,
 };
 pub use retry::{DEFAULT_MAX_RETRIES, TurnRetryState};
+pub use steer::{
+    ChildSteerRegistry, STEER_QUEUE_CAPACITY, SteerError, SteerInbox, child_registry,
+    register_child, unregister_child,
+};
 pub use tokio_util::sync::CancellationToken;
 pub use truncation::{
     EMPTY_RESPONSE_NUDGE, LENGTH_CONTINUATION_NETWORK_STUB, LENGTH_CONTINUATION_OUTPUT_LIMIT,

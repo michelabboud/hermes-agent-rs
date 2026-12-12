@@ -2050,10 +2050,35 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
 /// persistent-kernel `execute_code`) register here so CLI and
 /// unattended turns share one tool list; unattended gating for
 /// the unsafe subset lives in [`DenyPromptRegistry`].
+/// Dispatcher-grant resolver for kanban tools: the shape
+/// `HermesToolRegistry::register_kanban_tools_with_identity`
+/// consumes (`hermes_tools::WorkerIdentityResolver` is this same
+/// `Arc` type, unnameable outside hermes-tools). Dispatcher-spawned
+/// worker turns (the daemon kanban driver) supply the claimed
+/// run's grant here so `kanban_*` tools scope/default to the
+/// worker's own task; every other turn passes `None` and keeps
+/// orchestrator semantics.
+pub type KanbanWorkerIdentityResolver =
+    Arc<dyn Fn() -> Option<hermes_kanban::KanbanWorkerIdentity> + Send + Sync>;
+
+/// [`build_core_tool_registry_with_kanban_identity`] with no worker
+/// grant (orchestrator/CLI/unattended-default semantics).
 pub fn build_core_tool_registry(
     skills_roots: &[PathBuf],
     profile_home: &Path,
     secrets: Option<&ProfileSecrets>,
+) -> Result<Arc<HermesToolRegistry>, String> {
+    build_core_tool_registry_with_kanban_identity(skills_roots, profile_home, secrets, None)
+}
+
+/// [`build_core_tool_registry`] plus an optional dispatcher worker
+/// grant for the kanban tools (`Some` only on driver-spawned
+/// worker turns; see [`KanbanWorkerIdentityResolver`]).
+pub fn build_core_tool_registry_with_kanban_identity(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    kanban_identity: Option<KanbanWorkerIdentityResolver>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
@@ -2141,9 +2166,14 @@ pub fn build_core_tool_registry(
     // egress happens only with a configured provider key, which
     // the handlers enforce before any network call.
     let stage2_config = profile_config_value_at(profile_home);
-    registry
-        .register_kanban_tools(profile_home)
-        .map_err(|e| e.to_string())?;
+    match &kanban_identity {
+        Some(resolver) => registry
+            .register_kanban_tools_with_identity(profile_home, resolver.clone())
+            .map_err(|e| e.to_string())?,
+        None => registry
+            .register_kanban_tools(profile_home)
+            .map_err(|e| e.to_string())?,
+    }
     registry
         .register_web_extract(http_transport.clone())
         .map_err(|e| e.to_string())?;
@@ -3303,6 +3333,40 @@ pub async fn run_unattended_turn_cancellable(
         source,
         None,
         cancel,
+        None,
+    )
+    .await
+}
+
+/// [`run_unattended_turn_cancellable`] plus a dispatcher worker
+/// grant for the turn's kanban tools (daemon kanban-driver worker
+/// turns only; see [`KanbanWorkerIdentityResolver`]). `None` is
+/// exactly [`run_unattended_turn_cancellable`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unattended_turn_cancellable_with_kanban_identity(
+    profile_home: &Path,
+    profile_name: &str,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    skills_roots: &[PathBuf],
+    session_id: &str,
+    prompt: &str,
+    source: &str,
+    cancel: crate::CancellationToken,
+    kanban_identity: Option<KanbanWorkerIdentityResolver>,
+) -> Result<UnattendedTurnOutcome, String> {
+    run_unattended_turn_inner(
+        profile_home,
+        profile_name,
+        python_root,
+        secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        source,
+        None,
+        cancel,
+        kanban_identity,
     )
     .await
 }
@@ -3339,6 +3403,7 @@ pub async fn run_unattended_turn_with_store(
         source,
         Some(store),
         crate::CancellationToken::new(),
+        None,
     )
     .await
 }
@@ -3378,6 +3443,7 @@ async fn run_unattended_turn_inner(
     source: &str,
     shared_store: Option<Arc<hermes_store::StoreHolder>>,
     cancel: crate::CancellationToken,
+    kanban_identity: Option<KanbanWorkerIdentityResolver>,
 ) -> Result<UnattendedTurnOutcome, String> {
     // Emergency stop first, before transport or any database is
     // touched (shared sentinel semantics with the CLI): an
@@ -3398,7 +3464,12 @@ async fn run_unattended_turn_inner(
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let core = build_core_tool_registry(skills_roots, profile_home, Some(secrets))?;
+    let core = build_core_tool_registry_with_kanban_identity(
+        skills_roots,
+        profile_home,
+        Some(secrets),
+        kanban_identity,
+    )?;
     let tool_names: Vec<String> = core.list().iter().map(|s| s.name.clone()).collect();
     let gate = Arc::new(
         DenyPromptRegistry::new_with_secrets(
@@ -3824,6 +3895,67 @@ mod tests {
         assert!(names.contains(&"skills_list".to_owned()), "{names:?}");
         assert!(names.contains(&"skill_manage".to_owned()), "{names:?}");
         assert!(!names.is_empty());
+    }
+
+    #[tokio::test]
+    async fn core_registry_kanban_identity_scopes_task_default() {
+        // Worker-identity wiring (B6-9 task 5): with a dispatcher
+        // grant resolver, kanban tools default to the worker's own
+        // task; without one (unattended default) the same call is
+        // the named task_id-required refusal.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let now = hermes_kanban::now_unix();
+        let (tid, run_id, claim_lock) = {
+            let db = hermes_kanban::KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let task = db
+                .create_task(
+                    &hermes_kanban::CreateTask {
+                        title: "Owned task".to_owned(),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .expect("create");
+            let claim = db
+                .claim_task(&task.id, Some("lock-1"), 900, None, now)
+                .expect("claim")
+                .expect("claimed");
+            (task.id, claim.run_id, claim.claim_lock)
+        };
+        let identity = hermes_kanban::KanbanWorkerIdentity {
+            task_id: tid.clone(),
+            run_id: Some(run_id),
+            claim_lock: Some(claim_lock),
+        };
+        let resolver: KanbanWorkerIdentityResolver = Arc::new(move || Some(identity.clone()));
+        let registry =
+            build_core_tool_registry_with_kanban_identity(&[], home, None, Some(resolver))
+                .expect("registry builds");
+        let call = ToolCall {
+            name: "kanban_heartbeat".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let out = registry.dispatch(call).await.expect("dispatch");
+        let text = serde_json::to_string(&out).expect("serialize");
+        assert!(
+            text.contains(&tid),
+            "heartbeat defaults to grant task: {text}"
+        );
+
+        let plain = build_core_tool_registry(&[], home, None).expect("registry builds");
+        let out = plain
+            .dispatch(ToolCall {
+                name: "kanban_heartbeat".to_owned(),
+                arguments: serde_json::json!({}),
+            })
+            .await
+            .expect("dispatch");
+        let text = serde_json::to_string(&out).expect("serialize");
+        assert!(
+            text.contains("task_id is required"),
+            "no-grant heartbeat refuses by name: {text}"
+        );
     }
 
     #[test]
@@ -5322,6 +5454,13 @@ mod tests {
             grace_minutes: None,
             catch_up: None,
             skills,
+            script: None,
+            workdir: None,
+            interpreter: None,
+            no_agent: false,
+            model: None,
+            provider: None,
+            base_url: None,
         };
 
         // Escaping symlink: hard refusal, body never enters prompt.

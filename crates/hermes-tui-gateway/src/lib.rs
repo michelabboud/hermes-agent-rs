@@ -10,7 +10,9 @@
 //! sequence numbers. Fully implemented: negotiation (`client.hello` /
 //! `initialize`, `ping`, capabilities, `runtime.describe`), session
 //! create/list/resume/status/history/info/close, prompt submit through
-//! an injected [`Responder`] (echo by default), cancel/interrupt,
+//! an injected [`Responder`] (the binary wires the real agent turn
+//! runner; [`EchoResponder`] is a test-only seam and is never served
+//! in production), cancel/interrupt,
 //! SRQ answering (`request.answer`, `clarify.lock`/`respond`,
 //! `approval.respond`, and `srq-*` response frames), and replay fetch
 //! (`session.events.since` / `session.events.stats`). Every other
@@ -33,7 +35,10 @@ pub use inventory::{
     resolve_alias,
 };
 pub use server::{ServeError, bind_addr_from_env, router, serve};
-pub use state::{AppState, Config, EchoResponder, ReplayPage, Responder, RpcError, SessionState};
+pub use state::{
+    AppState, ClosureResponder, Config, EchoResponder, ReplayPage, Responder, RpcError,
+    SessionState,
+};
 
 /// Run the gateway on the `PORT_TUI_WS` address until interrupted by
 /// task abort. Used by the binary; tests use [`serve`] directly.

@@ -243,7 +243,137 @@ pub fn job_catches_up(
 /// (upstream `parse_schedule` help text, jobs.py).
 const ACCEPTED_SCHEDULE_FORMS: &str = "use a 5-field cron expression \
 ('0 9 * * *'), a recurring interval ('30m', 'every 30m', 'every 2h'), \
-a one-shot delay ('in 30m'), or an ISO timestamp ('2026-02-03T14:00:00')";
+a one-shot delay ('in 30m'), a weekday/time phrase ('every monday 9am', \
+'weekdays at 9am'), or an ISO timestamp ('2026-02-03T14:00:00')";
+
+/// Weekday name -> cron day-of-week field (upstream
+/// `_WEEKDAY_TO_CRON_DOW`, jobs.py; cron numbering 0=Sunday).
+fn weekday_to_cron_dow(token: &str) -> Option<&'static str> {
+    Some(match token {
+        "sunday" | "sun" => "0",
+        "monday" | "mon" => "1",
+        "tuesday" | "tue" | "tues" => "2",
+        "wednesday" | "wed" | "weds" => "3",
+        "thursday" | "thu" | "thur" | "thurs" => "4",
+        "friday" | "fri" => "5",
+        "saturday" | "sat" => "6",
+        _ => return None,
+    })
+}
+
+/// Keyword day-specs (upstream `_DAYSPEC_TO_CRON_DOW`, jobs.py).
+fn dayspec_to_cron_dow(token: &str) -> Option<&'static str> {
+    Some(match token {
+        "day" | "daily" | "everyday" => "*",
+        "weekday" | "weekdays" => "1-5",
+        "weekend" | "weekends" => "0,6",
+        _ => return None,
+    })
+}
+
+/// Parse ``9am``/``9:30am``/``14:00``/``7`` (bare 24h hour)/``noon``/
+/// ``midnight`` into a 24-hour `(hour, minute)` (upstream
+/// `_parse_clock_time`, jobs.py). Returns `None` when unrecognized.
+fn parse_clock_time(text: &str) -> Option<(u32, u32)> {
+    let t: String = text
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if t.is_empty() {
+        return None;
+    }
+    if t == "noon" || t == "midday" {
+        return Some((12, 0));
+    }
+    if t == "midnight" {
+        return Some((0, 0));
+    }
+    let (digits, meridiem) = if let Some(stripped) = t.strip_suffix("am") {
+        (stripped, Some(false))
+    } else if let Some(stripped) = t.strip_suffix("pm") {
+        (stripped, Some(true))
+    } else {
+        (t.as_str(), None)
+    };
+    let (hour_text, minute_text) = match digits.split_once(':') {
+        Some((h, m)) => (h, Some(m)),
+        None => (digits, None),
+    };
+    if hour_text.is_empty() || hour_text.len() > 2 || !hour_text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let minute: u32 = match minute_text {
+        Some(m) if m.len() == 2 && m.bytes().all(|b| b.is_ascii_digit()) => m.parse().ok()?,
+        Some(_) => return None,
+        None => 0,
+    };
+    let mut hour: u32 = hour_text.parse().ok()?;
+    if let Some(pm) = meridiem {
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour = hour % 12 + u32::from(pm) * 12;
+    }
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some((hour, minute))
+}
+
+/// Convert ``<when> [at] <time>`` ("monday 9am", "weekday at 9am",
+/// "monday, wednesday at 9am") to a 5-field cron expr, or `None` so
+/// the caller falls back to the interval path (upstream
+/// `_natural_every_to_cron`, jobs.py).
+fn natural_every_to_cron(rest: &str) -> Option<String> {
+    let tokens: Vec<String> = rest
+        .to_lowercase()
+        .replace(',', " ")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let (dow, idx) = match dayspec_to_cron_dow(&tokens[0]) {
+        Some(dow) => (dow.to_owned(), 1),
+        None => {
+            let mut days: Vec<&'static str> = Vec::new();
+            let mut idx = tokens.len();
+            for (i, tok) in tokens.iter().enumerate() {
+                if tok == "and" {
+                    continue;
+                }
+                match weekday_to_cron_dow(tok) {
+                    Some(mapped) => {
+                        if !days.contains(&mapped) {
+                            days.push(mapped);
+                        }
+                    }
+                    None => {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+            if days.is_empty() {
+                return None;
+            }
+            (days.join(","), idx)
+        }
+    };
+    let mut time_tokens = &tokens[idx..];
+    if time_tokens.first().is_some_and(|t| t == "at") {
+        time_tokens = &time_tokens[1..];
+    }
+    if time_tokens.is_empty() {
+        return None;
+    }
+    let (hour, minute) = parse_clock_time(&time_tokens.join(" "))?;
+    Some(format!("{minute} {hour} * * {dow}"))
+}
 
 /// Parse a duration into minutes (upstream `parse_duration`, jobs.py):
 /// `30m` -> 30, `2h` -> 120, `1d` -> 1440, bare `hour` -> 60.
@@ -266,12 +396,11 @@ pub fn parse_duration_minutes(s: &str) -> Option<i64> {
 }
 
 /// Parse a schedule string into a [`Schedule`] (upstream `parse_schedule`,
-/// jobs.py, restricted to the forms the suggestion/blueprint catalogs
-/// emit): 5-6 field cron, `every <duration>`, bare duration (recurring
+/// jobs.py): 5-6 field cron, `every <duration>`, bare duration (recurring
 /// interval), `in <duration>` (one-shot at `now + duration`, elapsed),
-/// or an ISO timestamp (one-shot; offset-aware is the instant, naive is
-/// wall clock in `tz`). Natural phrases (`every monday 9am`) are NOT
-/// accepted in this build and fail with the accepted-forms message.
+/// an ISO timestamp (one-shot; offset-aware is the instant, naive is
+/// wall clock in `tz`), or a natural weekday/time phrase
+/// (`every monday 9am`, `weekdays at 9am`) converted to cron.
 pub fn parse_schedule_str(s: &str, tz: &TimeZone, now: &Zoned) -> CronResult<Schedule> {
     let schedule = s.trim();
     if schedule.is_empty() {
@@ -282,6 +411,11 @@ pub fn parse_schedule_str(s: &str, tz: &TimeZone, now: &Zoned) -> CronResult<Sch
     let lower = schedule.to_lowercase();
     if let Some(rest) = lower.strip_prefix("every ") {
         let rest = rest.trim();
+        // Natural day/time phrase first (upstream `parse_schedule`):
+        // "every monday 9am" is cron, any other "every X" is an interval.
+        if let Some(expr) = natural_every_to_cron(rest) {
+            return Schedule::cron(expr);
+        }
         return parse_duration_minutes(rest)
             .and_then(|m| Schedule::interval(m).ok())
             .ok_or_else(|| {
@@ -299,6 +433,11 @@ pub fn parse_schedule_str(s: &str, tz: &TimeZone, now: &Zoned) -> CronResult<Sch
         })
     {
         return Schedule::cron(schedule);
+    }
+    // Bare natural day/time phrase ("weekdays at 9am"), same helper as
+    // the `every ` form (upstream `parse_schedule` reuses it).
+    if let Some(expr) = natural_every_to_cron(&lower) {
+        return Schedule::cron(expr);
     }
     // ISO timestamp: contains 'T' or starts with a date.
     let is_iso = schedule.contains('T')
@@ -435,14 +574,37 @@ mod tests {
     #[test]
     fn parse_schedule_str_rejects_garbage_and_natural_phrases() {
         let now = fixed_now();
-        for input in [
-            "",
-            "every monday 9am",
-            "30x",
-            "0 minutes",
-            "2026-13-40T99:99:99Z",
-            "in 0m",
+        for input in ["", "30x", "0 minutes", "2026-13-40T99:99:99Z", "in 0m"] {
+            assert!(
+                parse_schedule_str(input, &utc(), &now).is_err(),
+                "{input:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_schedule_str_natural_phrases() {
+        let now = fixed_now();
+        for (input, expr) in [
+            ("every monday 9am", "0 9 * * 1"),
+            ("monday 9am", "0 9 * * 1"),
+            ("weekdays at 9am", "0 9 * * 1-5"),
+            ("every day at 9:30am", "30 9 * * *"),
+            ("every monday, wednesday at 9am", "0 9 * * 1,3"),
+            ("every monday and friday at noon", "0 12 * * 1,5"),
+            ("weekends at midnight", "0 0 * * 0,6"),
+            ("every tue 14:00", "0 14 * * 2"),
         ] {
+            assert_eq!(
+                parse_schedule_str(input, &utc(), &now).expect(input),
+                Schedule::Cron {
+                    expr: expr.to_owned()
+                },
+                "{input}"
+            );
+        }
+        // Unparseable clock / out-of-range hours stay rejected.
+        for input in ["every monday 25am", "every monday 9:99", "every funday 9am"] {
             assert!(
                 parse_schedule_str(input, &utc(), &now).is_err(),
                 "{input:?} must be rejected"
