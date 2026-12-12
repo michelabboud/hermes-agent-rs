@@ -271,11 +271,12 @@ fn complete_gates_empty_wrong_run_and_live_claim() {
         matches!(err, KanbanError::EmptyCompletion { .. }),
         "{err:?}"
     );
-    // Wrong run id: CAS loses, still running.
-    assert!(
-        !db.complete_task(&task.id, &done_opts(claim.run_id + 99, "x"), T0 + 1)
-            .expect("wrong run")
-    );
+    // Wrong run id under a live (lease-only, no PID stamped yet)
+    // claim: named LiveClaim refusal, still running.
+    let err = db
+        .complete_task(&task.id, &done_opts(claim.run_id + 99, "x"), T0 + 1)
+        .expect_err("wrong run refused");
+    assert!(matches!(err, KanbanError::LiveClaim { .. }), "{err:?}");
     assert_eq!(
         db.get_task(&task.id).expect("get").expect("p").status,
         TaskStatus::Running
@@ -1574,7 +1575,8 @@ fn dry_run_create_complete_block_promote_persist_nothing() {
         .claim_task(&parent.id, Some("w1"), 900, None, T0 + 1)
         .expect("claim")
         .expect("claimed");
-    // The live-claim fence keys on a recorded PID under the lease.
+    // The live-claim fence keys on the unexpired lease (a recorded
+    // PID strengthens it but is not required).
     assert!(
         db.record_worker_pid(&parent.id, Some(claim.run_id), Some("w1"), 4242)
             .expect("record pid")
@@ -1853,16 +1855,20 @@ fn block_cannot_clear_replacement_live_claim_without_force() {
     assert_eq!(loaded.status, TaskStatus::Running);
     assert_eq!(loaded.current_run_id, Some(c1.run_id));
 
-    // A mismatched run id CAS-misses without clearing.
-    assert!(
-        !db.block_task(
+    // A mismatched run id under the live claim is a named
+    // LiveClaim refusal without clearing.
+    let err = db
+        .block_task(
             &task.id,
             Some(BlockKind::NeedsInput),
             Some("stale"),
             Some(c1.run_id + 999),
-            T0 + 2
+            T0 + 2,
         )
-        .expect("mismatch block")
+        .expect_err("mismatch block refused");
+    assert!(
+        matches!(err, KanbanError::LiveClaim { .. }),
+        "expected LiveClaim, got {err:?}"
     );
     assert_eq!(
         db.get_task(&task.id).expect("get").expect("present").status,
@@ -1912,5 +1918,288 @@ fn block_cannot_clear_replacement_live_claim_without_force() {
     assert_eq!(
         payload["operator_force"]["cleared_run_id"],
         serde_json::json!(c1.run_id)
+    );
+}
+
+#[test]
+fn lease_only_live_claim_fences_complete_block_review_schedule() {
+    // Lease-only variant of the PID-stamped fence test above: the
+    // in-process dispatcher claims without stamping a PID first, so
+    // an unexpired lease alone must fence every clearing transition.
+    // (On the pre-fix code `claim_is_live` required a PID, so the
+    // `None` calls below cleared/scheduled the claim and the
+    // `Err(LiveClaim)` assertions failed by construction.)
+    let (_dir, db, _path) = open_temp();
+    let claimed = |db: &KanbanDb, title: &str| {
+        let task = db.create_task(&spec(title), T0).expect("create");
+        let claim = db
+            .claim_task(&task.id, Some("dispatch:1"), 600, None, T0)
+            .expect("claim")
+            .expect("won");
+        // Deliberately no `record_worker_pid`: lease-only claim.
+        let loaded = db.get_task(&task.id).expect("get").expect("present");
+        assert_eq!(loaded.worker_pid, None);
+        (task, claim)
+    };
+
+    // complete: None and wrong run refused; matching owner succeeds.
+    let (task, claim) = claimed(&db, "lease complete");
+    let err = db
+        .complete_task(
+            &task.id,
+            &CompleteOpts {
+                result: Some("x".into()),
+                ..Default::default()
+            },
+            T0 + 1,
+        )
+        .expect_err("None must not clear a lease-only live claim");
+    assert!(matches!(err, KanbanError::LiveClaim { .. }), "{err:?}");
+    let err = db
+        .complete_task(&task.id, &done_opts(claim.run_id + 99, "x"), T0 + 1)
+        .expect_err("wrong run refused");
+    assert!(matches!(err, KanbanError::LiveClaim { .. }), "{err:?}");
+    assert_eq!(
+        db.get_task(&task.id).expect("get").expect("p").status,
+        TaskStatus::Running
+    );
+    assert!(
+        db.complete_task(&task.id, &done_opts(claim.run_id, "mine"), T0 + 2)
+            .expect("owner complete")
+    );
+
+    // block: None refused; matching owner blocks.
+    let (task, claim) = claimed(&db, "lease block");
+    let err = db
+        .block_task(
+            &task.id,
+            Some(BlockKind::NeedsInput),
+            Some("sneaky"),
+            None,
+            T0 + 1,
+        )
+        .expect_err("None must not clear a lease-only live claim");
+    assert!(matches!(err, KanbanError::LiveClaim { .. }), "{err:?}");
+    assert_eq!(
+        db.get_task(&task.id).expect("get").expect("p").status,
+        TaskStatus::Running
+    );
+    assert!(
+        db.block_task(
+            &task.id,
+            Some(BlockKind::NeedsInput),
+            Some("mine"),
+            Some(claim.run_id),
+            T0 + 2
+        )
+        .expect("owner block")
+    );
+
+    // review: None refused (named LiveClaim, not a silent miss);
+    // matching owner hands off.
+    let (task, claim) = claimed(&db, "lease review");
+    let err = db
+        .request_review(&task.id, Some("pls"), None, None, false, T0 + 1)
+        .expect_err("None must not clear a lease-only live claim");
+    assert!(matches!(err, KanbanError::LiveClaim { .. }), "{err:?}");
+    assert_eq!(
+        db.get_task(&task.id).expect("get").expect("p").status,
+        TaskStatus::Running
+    );
+    assert!(
+        db.request_review(
+            &task.id,
+            Some("pls"),
+            None,
+            Some(claim.run_id),
+            false,
+            T0 + 2
+        )
+        .expect("owner review")
+    );
+
+    // schedule: None and wrong run refused (schedule previously had
+    // no live-claim check at all); matching owner schedules.
+    let (task, claim) = claimed(&db, "lease schedule");
+    let err = db
+        .schedule_task(&task.id, Some(T0 + 100), Some("later"), None, T0 + 1)
+        .expect_err("None must not park a lease-only live claim");
+    assert!(matches!(err, KanbanError::LiveClaim { .. }), "{err:?}");
+    let err = db
+        .schedule_task(
+            &task.id,
+            Some(T0 + 100),
+            Some("later"),
+            Some(claim.run_id + 99),
+            T0 + 1,
+        )
+        .expect_err("wrong run refused");
+    assert!(matches!(err, KanbanError::LiveClaim { .. }), "{err:?}");
+    assert_eq!(
+        db.get_task(&task.id).expect("get").expect("p").status,
+        TaskStatus::Running
+    );
+    assert!(
+        db.schedule_task(
+            &task.id,
+            Some(T0 + 100),
+            Some("later"),
+            Some(claim.run_id),
+            T0 + 2
+        )
+        .expect("owner schedule")
+    );
+
+    // Dry-run complete previews the lease-only fence too.
+    let (task, claim) = claimed(&db, "lease dry");
+    let dry = db
+        .dry_run_complete_task(
+            &task.id,
+            &CompleteOpts {
+                summary: Some("done".into()),
+                ..Default::default()
+            },
+            T0 + 1,
+        )
+        .expect("dry");
+    assert!(!dry.would_complete, "{dry:?}");
+    assert!(
+        dry.reason
+            .as_deref()
+            .expect("reason")
+            .contains("live claim"),
+        "{dry:?}"
+    );
+    let _ = claim;
+}
+
+#[test]
+fn expired_lease_is_not_fenced_and_is_claimable() {
+    let (_dir, db, _path) = open_temp();
+    // After expiry a None completion is no longer fenced.
+    let task = db
+        .create_task(&spec("expired complete"), T0)
+        .expect("create");
+    db.claim_task(&task.id, Some("w"), 10, None, T0)
+        .expect("claim")
+        .expect("won");
+    assert!(
+        db.complete_task(
+            &task.id,
+            &CompleteOpts {
+                result: Some("late".into()),
+                ..Default::default()
+            },
+            T0 + 11,
+        )
+        .expect("expired lease must not fence")
+    );
+    // And an expired lease reclaims, then a fresh claim wins.
+    let task2 = db
+        .create_task(&spec("expired reclaim"), T0)
+        .expect("create2");
+    db.claim_task(&task2.id, Some("w"), 10, None, T0)
+        .expect("claim2")
+        .expect("won2");
+    let reclaimed = db.release_expired_leases(2, T0 + 11).expect("release");
+    assert!(reclaimed.contains(&task2.id), "{reclaimed:?}");
+    assert!(
+        db.claim_task(&task2.id, Some("w2"), 600, None, T0 + 12)
+            .expect("reclaim claim")
+            .is_some()
+    );
+}
+
+#[test]
+fn review_exemption_requires_handoff_evidence() {
+    let (_dir, db, _path) = open_temp();
+    // Ready -> Review without a summary records no evidence: an
+    // empty approval must refuse instead of riding the exemption.
+    // (Pre-fix, every `review` completion was exempt, so this
+    // `EmptyCompletion` assertion failed by construction.)
+    let bare = db.create_task(&spec("bare review"), T0).expect("bare");
+    assert!(
+        db.request_review(&bare.id, None, None, None, false, T0 + 1)
+            .expect("operator ready->review")
+    );
+    assert_eq!(
+        db.get_task(&bare.id).expect("get").expect("p").status,
+        TaskStatus::Review
+    );
+    let err = db
+        .complete_task(&bare.id, &CompleteOpts::default(), T0 + 2)
+        .expect_err("empty approval without handoff evidence refused");
+    assert!(
+        matches!(err, KanbanError::EmptyCompletion { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        db.get_task(&bare.id).expect("get").expect("p").status,
+        TaskStatus::Review
+    );
+    let dry = db
+        .dry_run_complete_task(&bare.id, &CompleteOpts::default(), T0 + 2)
+        .expect("dry bare");
+    assert!(!dry.would_complete, "{dry:?}");
+    // Evidence supplied at approval time completes the same card.
+    assert!(
+        db.complete_task(
+            &bare.id,
+            &CompleteOpts {
+                summary: Some("reviewed, evidence attached in thread".into()),
+                ..Default::default()
+            },
+            T0 + 3,
+        )
+        .expect("approval with evidence")
+    );
+
+    // A summary-bearing handoff qualifies for the exemption.
+    let evidenced = db
+        .create_task(&spec("evidenced review"), T0)
+        .expect("evidenced");
+    assert!(
+        db.request_review(
+            &evidenced.id,
+            Some("implemented and tested"),
+            None,
+            None,
+            false,
+            T0 + 1
+        )
+        .expect("ready->review with summary")
+    );
+    assert!(
+        db.complete_task(&evidenced.id, &CompleteOpts::default(), T0 + 2)
+            .expect("empty approval after evidenced handoff")
+    );
+    assert_eq!(
+        db.get_task(&evidenced.id).expect("get").expect("p").status,
+        TaskStatus::Done
+    );
+
+    // Stored artifacts are evidence-bearing too.
+    let artifacted = db
+        .create_task(&spec("artifact review"), T0)
+        .expect("artifacted");
+    assert!(
+        db.request_review(&artifacted.id, None, None, None, false, T0 + 1)
+            .expect("ready->review bare")
+    );
+    db.store_attachment(
+        &artifacted.id,
+        &hermes_kanban::StoreAttachment {
+            filename: "report.txt",
+            stored_path: "/tmp/report.txt",
+            content_type: None,
+            size: 4,
+            uploaded_by: Some("agent"),
+        },
+        T0 + 2,
+    )
+    .expect("store artifact");
+    assert!(
+        db.complete_task(&artifacted.id, &CompleteOpts::default(), T0 + 3)
+            .expect("empty approval with stored artifacts")
     );
 }

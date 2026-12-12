@@ -141,6 +141,188 @@ fn env_remove_locked(home: &Path, key: &str) -> ApiResult<()> {
     write_env_file_locked(home, &values)
 }
 
+// ---- aux pair publish (.env + config.yaml together) -------------------------
+//
+// `put_auxiliary` must never publish the switched credential in
+// `.env` while `config.yaml` still points at the old state (or
+// the reverse). Both files are staged to fixed sibling names,
+// fsynced, backed up, then renamed in order (`.env` first,
+// `config.yaml` second). A failure between the renames restores
+// both destinations from their backups and removes every staged
+// artifact. Recovery semantics are restore-backup: at the start
+// of the next publish, any still-staged file beside a backup
+// means the previous publish died mid-renames, so both backups
+// are restored and staged files dropped before publishing anew;
+// leftovers with no staged sibling are a completed publish whose
+// backup cleanup was interrupted, so they are simply removed.
+// Fixed sibling names are safe because callers hold the config
+// write flock across the whole publish.
+
+fn aux_staged_name(file_name: &str) -> String {
+    format!("{file_name}.hermes-staged")
+}
+
+fn aux_backup_name(file_name: &str) -> String {
+    format!("{file_name}.hermes-bak")
+}
+
+fn remove_aux_artifact(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn recover_aux_pair_artifacts(home: &Path) {
+    let names = [".env", "config.yaml"];
+    let any_staged = names
+        .iter()
+        .any(|name| home.join(aux_staged_name(name)).exists());
+    let any_backup = names
+        .iter()
+        .any(|name| home.join(aux_backup_name(name)).exists());
+    if any_staged && any_backup {
+        // Died mid-publish: restore both previous files.
+        for name in names {
+            let backup = home.join(aux_backup_name(name));
+            if backup.exists() {
+                let _ = std::fs::rename(&backup, home.join(name));
+            }
+        }
+    }
+    for name in names {
+        remove_aux_artifact(&home.join(aux_staged_name(name)));
+        remove_aux_artifact(&home.join(aux_backup_name(name)));
+    }
+}
+
+/// Unix mode for a staged pair file: the destination's existing
+/// mode when it exists, else `new_file_mode` (`.env` 0600,
+/// config 0644 — the same choices the single-file writers make).
+fn aux_target_mode(dest: &Path, new_file_mode: u32) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        match std::fs::metadata(dest) {
+            Ok(meta) => meta.permissions().mode() & 0o777,
+            Err(_) => new_file_mode,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dest;
+        new_file_mode
+    }
+}
+
+fn stage_aux_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn sync_aux_dir(home: &Path) {
+    if let Ok(dir) = std::fs::File::open(home) {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Publish `.env` + `config.yaml` as a pair (see the block comment
+/// above). Callers hold the config write flock.
+fn publish_aux_pair(home: &Path, env_bytes: &[u8], config_bytes: &[u8]) -> ApiResult<()> {
+    publish_aux_pair_inner(home, env_bytes, config_bytes, false)
+}
+
+/// [`publish_aux_pair`] with a fault seam for tests:
+/// `fail_second_rename` makes the second rename fail after the
+/// first succeeded — exactly the mid-publish window the restore
+/// path exists for. Error details name the IO failure only; file
+/// contents (including any secret) are never included.
+fn publish_aux_pair_inner(
+    home: &Path,
+    env_bytes: &[u8],
+    config_bytes: &[u8],
+    fail_second_rename: bool,
+) -> ApiResult<()> {
+    recover_aux_pair_artifacts(home);
+    let pair: [(&str, &[u8], u32); 2] = [
+        (".env", env_bytes, 0o600),
+        ("config.yaml", config_bytes, 0o644),
+    ];
+    // Stage both siblings and fsync before touching destinations.
+    for (name, bytes, new_mode) in &pair {
+        let dest = home.join(name);
+        let staged = home.join(aux_staged_name(name));
+        let mode = aux_target_mode(&dest, *new_mode);
+        if let Err(e) = stage_aux_file(&staged, bytes, mode) {
+            for (name, _, _) in &pair {
+                remove_aux_artifact(&home.join(aux_staged_name(name)));
+            }
+            return Err(server_err(format!("stage auxiliary publish: {e}")));
+        }
+    }
+    // Back up both current destinations (absence recorded: a file
+    // that did not exist is removed again on restore).
+    let mut existed = [false; 2];
+    for (index, (name, _, _)) in pair.iter().enumerate() {
+        let dest = home.join(name);
+        if dest.exists() {
+            existed[index] = true;
+            if let Err(e) = std::fs::copy(&dest, home.join(aux_backup_name(name))) {
+                for (name, _, _) in &pair {
+                    remove_aux_artifact(&home.join(aux_staged_name(name)));
+                    remove_aux_artifact(&home.join(aux_backup_name(name)));
+                }
+                return Err(server_err(format!("back up auxiliary publish: {e}")));
+            }
+        }
+    }
+    // Rename in order; on any failure restore both destinations.
+    let mut failure: Option<std::io::Error> = None;
+    for (index, (name, _, _)) in pair.iter().enumerate() {
+        if fail_second_rename && index == 1 {
+            failure = Some(std::io::Error::other(
+                "injected fault: second rename failed",
+            ));
+            break;
+        }
+        let staged = home.join(aux_staged_name(name));
+        if let Err(e) = std::fs::rename(&staged, home.join(name)) {
+            failure = Some(e);
+            break;
+        }
+    }
+    if let Some(e) = failure {
+        for (index, (name, _, _)) in pair.iter().enumerate() {
+            let dest = home.join(name);
+            let backup = home.join(aux_backup_name(name));
+            if existed[index] {
+                let _ = std::fs::rename(&backup, &dest);
+            } else {
+                let _ = std::fs::remove_file(&dest);
+            }
+            remove_aux_artifact(&home.join(aux_staged_name(name)));
+            remove_aux_artifact(&backup);
+        }
+        sync_aux_dir(home);
+        return Err(server_err(format!(
+            "auxiliary publish failed; previous files restored: {e}"
+        )));
+    }
+    for (name, _, _) in &pair {
+        remove_aux_artifact(&home.join(aux_backup_name(name)));
+    }
+    sync_aux_dir(home);
+    Ok(())
+}
+
 fn str_of(value: &Value, key: &str) -> String {
     value
         .get(key)
@@ -356,11 +538,16 @@ fn validate_aux_entry(entry: &Value, known: &BTreeSet<String>) -> ApiResult<()> 
 
 /// Apply one slot assignment onto `aux` (mutable `auxiliary` object).
 /// `entry` fields: task, provider, model, base_url, reasoning_effort?, api_key?
+/// A non-empty `api_key` is only *staged* into `pending_env`; the
+/// caller publishes `.env` and `config.yaml` together
+/// ([`publish_aux_pair`]) after the whole batch applies, so a
+/// failure mid-batch or mid-publish never leaves the switched
+/// credential live under the old config (or vice versa).
 fn apply_aux_entry(
-    home: &Path,
     aux: &mut Map<String, Value>,
     entry: &Value,
     known: &BTreeSet<String>,
+    pending_env: &mut BTreeMap<String, String>,
 ) -> ApiResult<()> {
     let task = str_of(entry, "task");
     if task.is_empty() {
@@ -427,7 +614,7 @@ fn apply_aux_entry(
                         "_"
                     )
                 );
-                env_set_locked(home, &env_name, key.trim())?;
+                pending_env.insert(env_name.clone(), key.trim().to_owned());
                 slot_obj.insert("api_key".into(), json!(format!("${{{env_name}}}")));
             }
             Some(_) => {
@@ -453,8 +640,9 @@ pub async fn put_auxiliary(
     };
     // Hold the shared config flock across re-read, merge, and
     // write so a concurrent writer's edits merge, not clobber.
-    // (`apply_aux_entry` writes `.env` through the locked variant;
-    // the flock is not re-entrant.)
+    // (`apply_aux_entry` only stages `.env` updates in memory; the
+    // pair publish at the end writes both files under this same
+    // lock — the flock is not re-entrant.)
     let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
         Ok(lock) => lock,
         Err(e) => return server_err(e.to_string()),
@@ -546,10 +734,10 @@ pub async fn put_auxiliary(
         return bad("no auxiliary assignments supplied");
     }
     // Validate the whole batch before any write (M8):
-    // `apply_aux_entry` persists `api_key` to `.env` as it goes, so
-    // applying entries one by one would leave an earlier key
-    // persisted when a later entry is rejected. The config flock
-    // above stays held across validation and application.
+    // `apply_aux_entry` stages `api_key` into memory, so applying
+    // entries one by one writes nothing; the pair publish below
+    // runs only once every entry applied cleanly. The config
+    // flock above stays held across validation and application.
     for entry in &entries {
         if !entry.is_object() {
             return bad("auxiliary assignment must be an object");
@@ -561,6 +749,7 @@ pub async fn put_auxiliary(
             return e;
         }
     }
+    let mut pending_env: BTreeMap<String, String> = BTreeMap::new();
     for entry in &entries {
         if !entry.is_object() {
             return bad("auxiliary assignment must be an object");
@@ -583,15 +772,35 @@ pub async fn put_auxiliary(
             }
             continue;
         }
-        if let Err(e) = apply_aux_entry(&home, &mut aux, entry, &known) {
+        if let Err(e) = apply_aux_entry(&mut aux, entry, &known, &mut pending_env) {
             return e;
         }
     }
     if let Some(obj) = config.as_object_mut() {
         obj.insert("auxiliary".into(), Value::Object(aux));
     }
-    if let Err(e) = write_config_file_locked(&home, &config) {
-        return e;
+    if pending_env.is_empty() {
+        if let Err(e) = write_config_file_locked(&home, &config) {
+            return e;
+        }
+    } else {
+        // Pair publish: `.env` and `config.yaml` stage together
+        // and rename together under the flock; a failure between
+        // the renames restores both files from backups (see
+        // `publish_aux_pair_inner`).
+        let mut env_values = read_env_file(&home);
+        env_values.extend(pending_env);
+        let mut env_text = String::new();
+        for (key, value) in &env_values {
+            env_text.push_str(&format!("{key}={value}\n"));
+        }
+        let yaml_text = match hermes_yaml::emit_yaml(&config) {
+            Ok(text) => text,
+            Err(e) => return server_err(format!("config.yaml emit: {e}")),
+        };
+        if let Err(e) = publish_aux_pair(&home, env_text.as_bytes(), yaml_text.as_bytes()) {
+            return e;
+        }
     }
     let mut out = auxiliary_response(&config);
     if let Some(obj) = out.as_object_mut() {
@@ -2824,9 +3033,10 @@ mod tests {
 
     /// Regression (M3): `put_auxiliary` holds the config flock
     /// across re-read and write; an entry carrying `api_key` must
-    /// still complete (its `.env` write goes through the locked
-    /// variant — the flock is not re-entrant) and persist both the
-    /// config env reference and the `.env` value.
+    /// still complete (the `.env` update is staged in memory and
+    /// published with the config under the same flock — the flock
+    /// is not re-entrant) and persist both the config env
+    /// reference and the `.env` value.
     #[tokio::test]
     async fn aux_put_with_api_key_writes_env_under_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2856,8 +3066,8 @@ mod tests {
     }
 
     /// Regression (M8): a partially invalid auxiliary batch writes
-    /// nothing. The first entry carries an `api_key` (persisted to
-    /// `.env` on apply); when a later entry is rejected the whole
+    /// nothing. The first entry carries an `api_key` (staged in
+    /// memory on apply); when a later entry is rejected the whole
     /// batch must leave `.env` and `config.yaml` byte-identical.
     #[tokio::test]
     async fn aux_put_invalid_batch_writes_nothing() {
@@ -2915,6 +3125,111 @@ mod tests {
             std::fs::read(dir.path().join("config.yaml")).expect("config after 2") == config_before,
             "config must be unchanged after a rejected batch"
         );
+    }
+
+    /// Pair publish (G): a failure between the two renames (fault
+    /// seam) restores BOTH files byte-identical, leaves no staged
+    /// or backup artifacts, and the error body never carries
+    /// either secret value.
+    #[tokio::test]
+    async fn aux_pair_publish_failure_restores_both_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let env_before: &[u8] = b"HERMES_AUX_VISION_API_KEY=old-test-key-value\nEXISTING=keep-me\n";
+        let config_before: &[u8] = b"auxiliary:\n  vision:\n    provider: anthropic\n";
+        std::fs::write(home.join(".env"), env_before).expect("seed env");
+        std::fs::write(home.join("config.yaml"), config_before).expect("seed config");
+        let new_secret = "pair-publish-new-secret-value";
+        let new_env = format!("HERMES_AUX_VISION_API_KEY={new_secret}\nEXISTING=keep-me\n");
+        let err = publish_aux_pair_inner(
+            home,
+            new_env.as_bytes(),
+            b"auxiliary:\n  vision:\n    provider: google\n",
+            true,
+        )
+        .expect_err("injected second-rename fault must fail the publish");
+        let bytes = axum::body::to_bytes(err.into_body(), usize::MAX)
+            .await
+            .expect("error body bytes");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(new_secret),
+            "error must never echo the new secret"
+        );
+        assert!(
+            !text.contains("old-test-key-value"),
+            "error must never echo the existing secret"
+        );
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect(".env after"),
+            env_before,
+            ".env restored byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config after"),
+            config_before,
+            "config.yaml restored byte-identical"
+        );
+        for artifact in [
+            ".env.hermes-staged",
+            ".env.hermes-bak",
+            "config.yaml.hermes-staged",
+            "config.yaml.hermes-bak",
+        ] {
+            assert!(
+                !home.join(artifact).exists(),
+                "no leftover publish artifact: {artifact}"
+            );
+        }
+    }
+
+    /// Pair-publish recovery (G): artifacts from a publish that
+    /// died mid-renames (new `.env` landed, config staged never
+    /// renamed, both backups present) are rolled back to the
+    /// backups at the start of the next publish, which then
+    /// succeeds cleanly.
+    #[tokio::test]
+    async fn aux_pair_publish_recovers_incomplete_previous_publish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let env_before: &[u8] = b"HERMES_AUX_VISION_API_KEY=old-test-key-value\n";
+        let config_before: &[u8] = b"auxiliary:\n  vision:\n    provider: anthropic\n";
+        // Half-switched state: `.env` already renamed, config not.
+        std::fs::write(
+            home.join(".env"),
+            b"HERMES_AUX_VISION_API_KEY=half-switched\n",
+        )
+        .expect("half-switched env");
+        std::fs::write(home.join("config.yaml"), config_before).expect("seed config");
+        std::fs::write(home.join(".env.hermes-bak"), env_before).expect("env backup");
+        std::fs::write(home.join("config.yaml.hermes-bak"), config_before).expect("config backup");
+        std::fs::write(home.join("config.yaml.hermes-staged"), b"partial-stage")
+            .expect("config staged");
+        let new_env: &[u8] = b"HERMES_AUX_VISION_API_KEY=recovered-test-key\n";
+        let new_config: &[u8] = b"auxiliary:\n  vision:\n    provider: google\n";
+        publish_aux_pair_inner(home, new_env, new_config, false)
+            .expect("next publish recovers then succeeds");
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect(".env after"),
+            new_env,
+            "recovery publish lands the new .env"
+        );
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config after"),
+            new_config,
+            "recovery publish lands the new config"
+        );
+        for artifact in [
+            ".env.hermes-staged",
+            ".env.hermes-bak",
+            "config.yaml.hermes-staged",
+            "config.yaml.hermes-bak",
+        ] {
+            assert!(
+                !home.join(artifact).exists(),
+                "no leftover publish artifact: {artifact}"
+            );
+        }
     }
 
     /// Regression (B6-1/M3 residual): `upsert_custom_endpoint`

@@ -15,6 +15,16 @@
 //! Unsupported actions (console, cookies, tabs, …) likewise return
 //! a named error listing [`SUPPORTED_ACTIONS`].
 //!
+//! `browser_exec` `click`/`fill_input` and `eval`/`code` are
+//! state-changing (form submits, navigation, typed values):
+//! the CLI approval gate classes them like the raw-CDP
+//! passthrough below; this handler performs no prompting.
+//!
+//! `goto` checks only the initial URL against the SSRF policy
+//! before navigating. Chromium-internal redirects can still
+//! leave that checked target, and no re-check exists at this
+//! layer — a documented residual, not a silent guarantee.
+//!
 //! `browser_cdp` is a real raw-CDP passthrough over the same
 //! client (upstream `tools/browser_cdp_tool.py`). `browser_dialog`
 //! and `browser_vault` have no Rust seam yet (no dialog-supervisor
@@ -256,6 +266,8 @@ async fn run_browser_action(config: &BrowserExecConfig, args: &Value) -> Value {
         _ => None,
     };
     if let Some(u) = &url {
+        // Initial URL only: Chromium-internal redirects are not
+        // re-checked at this layer (documented residual above).
         let policy = SsrfPolicy {
             allow_private: config.allow_private_urls,
         };

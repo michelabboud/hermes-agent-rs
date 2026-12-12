@@ -167,19 +167,28 @@ pub trait HttpTransport: Send + Sync {
     /// address than the one that was checked (DNS-rebinding gap).
     /// The request URL keeps its original host name, preserving the
     /// `Host` header and TLS SNI/certificate verification against
-    /// that name. Hosts absent from `resolutions` resolve normally.
+    /// that name. A transport that cannot honour the pins must
+    /// refuse a non-empty `resolutions` instead of silently
+    /// resolving the host itself: re-resolution defeats the guard
+    /// the caller just applied.
     ///
-    /// The default implementation ignores `resolutions` and runs
-    /// [`execute`](Self::execute) — correct for fakes and for
-    /// transports whose connections the caller does not pin.
-    /// [`ReqwestTransport`] overrides this with per-host resolve
-    /// overrides on a freshly built client.
+    /// The default implementation refuses any non-empty
+    /// `resolutions` with a named error and delegates only an empty
+    /// pin set to [`execute`](Self::execute). Fakes that record pins
+    /// override this and delegate; [`ReqwestTransport`] overrides
+    /// it with per-host resolve overrides on a freshly built,
+    /// proxy-free client.
     async fn execute_pinned(
         &self,
         req: &HttpRequest,
         resolutions: PinnedResolutions,
     ) -> Result<HttpResponse> {
-        let _ = resolutions;
+        if !resolutions.is_empty() {
+            return Err(MediaError::Transport {
+                provider: "http".into(),
+                detail: "pinned execution refused: this transport does not honour caller-validated resolutions".into(),
+            });
+        }
         self.execute(req).await
     }
 
@@ -327,6 +336,67 @@ mod live {
             Self { client }
         }
 
+        /// Host name (lowercase, no port, no brackets) of a request
+        /// URL's authority, for pin-coverage checks. Userinfo, when
+        /// present, is stripped (everything up to the last `@`); at
+        /// most the host name ever reaches an error message. `None`
+        /// when the URL carries no parseable authority.
+        fn request_url_host(url: &str) -> Option<String> {
+            let (_, rest) = url.split_once("://")?;
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            let authority = authority.rsplit('@').next().unwrap_or(authority);
+            if authority.is_empty() {
+                return None;
+            }
+            if let Some(bracketed) = authority.strip_prefix('[') {
+                let host = bracketed.split(']').next().unwrap_or("");
+                if host.is_empty() {
+                    return None;
+                }
+                return Some(host.to_ascii_lowercase());
+            }
+            let host = authority.split(':').next().unwrap_or("");
+            if host.is_empty() {
+                None
+            } else {
+                Some(host.to_ascii_lowercase())
+            }
+        }
+
+        /// Refuse pinned execution unless the request URL's host has
+        /// a caller-validated pin. An absent pin (or an empty pin
+        /// set, or an unparseable host) must never fall through to a
+        /// normal resolve: that would dial an address the caller's
+        /// guard never approved. Errors name the host only.
+        fn ensure_pin_coverage(req_url: &str, resolutions: &PinnedResolutions) -> Result<()> {
+            let refuse = |detail: String| MediaError::Transport {
+                provider: "http".into(),
+                detail,
+            };
+            if resolutions.is_empty() {
+                return Err(refuse(
+                    "pinned execution refused: no caller-validated resolution supplied for the request host"
+                        .into(),
+                ));
+            }
+            let Some(host) = Self::request_url_host(req_url) else {
+                return Err(refuse(
+                    "pinned execution refused: request URL has no parseable host".into(),
+                ));
+            };
+            if resolutions
+                .iter()
+                .any(|(pinned_host, _)| pinned_host.eq_ignore_ascii_case(&host))
+            {
+                Ok(())
+            } else {
+                Err(refuse(format!(
+                    "pinned execution refused: no caller-validated resolution for request host {host:?}"
+                )))
+            }
+        }
+
         /// Fresh client carrying per-host resolve overrides for the
         /// caller-validated `resolutions`, always with
         /// `Policy::none()`: pinned execution is the
@@ -348,8 +418,13 @@ mod live {
                     .or_default()
                     .push(*addr);
             }
-            let mut builder =
-                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            // `no_proxy()`: guarded requests must dial the pinned
+            // addresses directly. With automatic proxies enabled an
+            // environment proxy would resolve the host itself,
+            // defeating every pin (and the SSRF guard behind it).
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy();
             for (host, addrs) in &by_host {
                 builder = builder.resolve_to_addrs(host, addrs);
             }
@@ -503,6 +578,7 @@ mod live {
             req: &HttpRequest,
             resolutions: PinnedResolutions,
         ) -> Result<HttpResponse> {
+            Self::ensure_pin_coverage(&req.url, &resolutions)?;
             let client = self.pinned_client(&resolutions)?;
             Self::send(&client, req, None).await
         }
@@ -522,6 +598,7 @@ mod live {
             resolutions: PinnedResolutions,
             max_body_bytes: usize,
         ) -> Result<HttpResponse> {
+            Self::ensure_pin_coverage(&req.url, &resolutions)?;
             let client = self.pinned_client(&resolutions)?;
             Self::send(&client, req, Some(max_body_bytes)).await
         }
@@ -687,12 +764,22 @@ mod tests {
         format!("http://127.0.0.1:{port}/x")
     }
 
+    /// Serializes the live-http tests in this module: the proxy
+    /// regression test mutates process-global proxy env vars for its
+    /// window, and a concurrent test building a proxy-honouring
+    /// client inside that window would dial the dead proxy instead
+    /// of its loopback server.
+    #[cfg(feature = "live-http")]
+    static LIVE_HTTP_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     #[cfg(feature = "live-http")]
     #[tokio::test]
     async fn live_execute_limited_streams_under_cap_and_refuses_over_cap() {
         // Regression (H1c): without a declared length the live
         // transport must stop accumulating at the cap instead of
         // buffering the whole body first.
+        let _live_guard = LIVE_HTTP_TEST_LOCK.lock().await;
         use super::ReqwestTransport;
         let transport = ReqwestTransport::no_redirect();
         let url = one_shot_close_delimited_server("200 OK", vec![b'a'; 10]);
@@ -722,6 +809,7 @@ mod tests {
         // Regression (H1a/H2b/d): `ReqwestTransport::new()` must
         // surface a 302 unfollowed (no second request to the target),
         // so callers revalidate hops / confine credentials themselves.
+        let _live_guard = LIVE_HTTP_TEST_LOCK.lock().await;
         use super::ReqwestTransport;
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -793,6 +881,161 @@ mod tests {
         assert_eq!(fake.captured().len(), 1);
     }
 
+    /// Transport implementing only `execute`: the trait-default
+    /// pinned path must refuse non-empty pins instead of silently
+    /// ignoring the caller's validated resolutions.
+    struct ExecuteOnlyTransport;
+
+    #[async_trait::async_trait]
+    impl HttpTransport for ExecuteOnlyTransport {
+        async fn execute(&self, _req: &HttpRequest) -> Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_execute_pinned_refuses_nonempty_pins_and_delegates_empty() {
+        let transport = ExecuteOnlyTransport;
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: "https://example.test/x".into(),
+            headers: vec![],
+            body: HttpBody::Empty,
+        };
+        let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let err = transport
+            .execute_pinned(&req, vec![("example.test".to_string(), addr)])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pinned execution refused"),
+            "{err}"
+        );
+        // The limited default inherits the refusal via execute_pinned.
+        let err = transport
+            .execute_pinned_limited(&req, vec![("example.test".to_string(), addr)], 100)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pinned execution refused"),
+            "{err}"
+        );
+        // An empty pin set carries nothing to honour: delegate.
+        let ok = transport.execute_pinned(&req, vec![]).await.unwrap();
+        assert_eq!(ok.body, b"ok");
+    }
+
+    #[cfg(feature = "live-http")]
+    #[tokio::test]
+    async fn live_pinned_missing_or_empty_host_pin_refused() {
+        // Regression (hexe R7): a pinned call whose URL host has no
+        // caller-validated pin must be refused by name, never dialed
+        // via a normal resolve. The refusal precedes any send, so no
+        // socket is touched (the .test host would not resolve here).
+        use super::ReqwestTransport;
+        let transport = ReqwestTransport::new();
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: "http://other.example.test/x".into(),
+            headers: vec![],
+            body: HttpBody::Empty,
+        };
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = transport
+            .execute_pinned(&req, vec![("pinned.example.test".to_string(), addr)])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no caller-validated resolution for request host"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("other.example.test"), "{err}");
+        // Hosts-present-but-empty is the same refusal, both flavours.
+        let err = transport
+            .execute_pinned_limited(&req, vec![], 1024)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no caller-validated resolution"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "live-http")]
+    #[tokio::test]
+    async fn live_pinned_client_ignores_environment_proxy() {
+        let _live_guard = LIVE_HTTP_TEST_LOCK.lock().await;
+        // Regression (hexe R7): the pinned client's builder must
+        // disable automatic proxies, or an environment proxy resolves
+        // the host itself and every caller pin is defeated. The
+        // proxy env points at a closed port below: if the pinned
+        // client honoured it, the request would fail to connect
+        // instead of reaching the pinned loopback server.
+        use super::ReqwestTransport;
+        let proxy_keys = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ];
+        let saved: Vec<(String, Option<String>)> = proxy_keys
+            .iter()
+            .chain(["NO_PROXY", "no_proxy"].iter())
+            .map(|k| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        // SAFETY: this test binary's live tests use loopback URLs
+        // only (kept proxy-free via NO_PROXY below) and restore the
+        // environment before any assertion can panic out of the
+        // window; no other thread reads these variables unsafely.
+        unsafe {
+            for key in proxy_keys {
+                std::env::set_var(key, "http://127.0.0.1:1");
+            }
+            // Loopback stays proxy-free for any concurrent test
+            // client built inside this window; the pinned host is
+            // deliberately not listed.
+            std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+            std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        }
+        let (port, captured) = one_shot_capture_server();
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: format!("http://pinned.example.test:{port}/x"),
+            headers: vec![],
+            body: HttpBody::Empty,
+        };
+        let outcome = ReqwestTransport::new()
+            .execute_pinned_limited(
+                &req,
+                vec![(
+                    "pinned.example.test".to_string(),
+                    SocketAddr::from(([127, 0, 0, 1], port)),
+                )],
+                1024,
+            )
+            .await;
+        // SAFETY: same restored-environment window as the sets above.
+        unsafe {
+            for (key, value) in saved {
+                match value {
+                    Some(value) => std::env::set_var(&key, value),
+                    None => std::env::remove_var(&key),
+                }
+            }
+        }
+        let resp = outcome.expect("pinned request must bypass the environment proxy");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        let _ = captured.recv_timeout(std::time::Duration::from_secs(5));
+    }
+
     /// One-shot loopback server capturing the request head; returns
     /// (base port, captured-head receiver).
     #[cfg(feature = "live-http")]
@@ -824,6 +1067,7 @@ mod tests {
         // publicly, while the Host header keeps the original name.
         // Before the pinning API the URL host was re-resolved by
         // reqwest (the check/connect gap).
+        let _live_guard = LIVE_HTTP_TEST_LOCK.lock().await;
         use super::ReqwestTransport;
         let (port, captured) = one_shot_capture_server();
         let req = HttpRequest {

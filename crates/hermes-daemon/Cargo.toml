@@ -53,7 +53,7 @@ hermes-desktop-bridge = { path = "../hermes-desktop-bridge" }
 hermes-observe = { path = "../hermes-observe" }
 hermes-secrets = { path = "../hermes-secrets" }
 hermes-tools = { path = "../hermes-tools" }
-hermes-providers = { path = "../hermes-providers" }
+hermes-providers = { path = "../hermes-providers", features = ["oauth2-pkce"] }
 hermes-security = { path = "../hermes-security" }
 hermes-skills = { path = "../hermes-skills" }
 hermes-store = { path = "../hermes-store" }

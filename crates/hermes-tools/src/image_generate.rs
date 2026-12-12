@@ -23,9 +23,12 @@
 //! delivery-URL downloads land under `cache_dir/generated/images/`.
 //! (Upstream FAL returns the bare delivery URL; this build caches it
 //! best-effort like the OpenAI-shaped backends and falls back to the URL
-//! when the download fails.)
+//! on fetch failure only. A guard-refused delivery URL — private or
+//! metadata resolution, userinfo, non-https, credentialed redirect —
+//! fails closed instead of echoing the unvalidated URL.)
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,7 +41,7 @@ use hermes_media::image_gen::{
     resolve_fal_image_model,
 };
 use hermes_media::media_files::{GENERATED_IMAGE_KIND, save_bytes};
-use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport};
+use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport, PinnedResolutions};
 use hermes_media::vision::sniff_image_mime;
 use hermes_media::{MediaError, Result as MediaResult};
 use serde_json::{Value, json};
@@ -671,22 +674,100 @@ pub(crate) fn safe_prefix(provider: &str, model: &str, fallback: &str) -> String
     }
 }
 
-/// Validate one provider-returned download hop with the SSRF guard:
-/// https only, no userinfo, no IP literals, no localhost/metadata
-/// hosts, and every resolved address public. `resolver` overrides the
-/// system DNS seam in tests; `None` uses the system resolver.
-async fn download_hop_acceptable(
+/// Outcome of a best-effort delivery download. The distinction is
+/// the fail-closed policy (hexe R1): a guard refusal means the
+/// delivery URL itself is untrusted, so callers must surface
+/// `success: false` and never fall back to the bare URL; a fetch
+/// failure means the URL passed the guard but could not be fetched
+/// or cached here, so the bare-URL fallback remains allowed.
+#[derive(Debug)]
+pub(crate) enum DownloadOutcome {
+    /// Bytes fetched through the pinned, guard-validated dial.
+    Fetched(Vec<u8>, String),
+    /// Network/timeout/5xx/cache-class failure (including DNS
+    /// resolution failure): bare-URL fallback allowed. The reason
+    /// is retained for diagnostics/tests; callers intentionally do
+    /// not surface it (the fallback URL is the user-visible result).
+    #[allow(dead_code)]
+    FetchFailed(String),
+    /// SSRF guard refusal naming the guard class (private or
+    /// non-public resolution, userinfo, non-https scheme, IP-literal
+    /// or loopback/metadata host, credentialed redirect). Fail
+    /// closed: never echo the URL (it may carry credentials).
+    GuardRefused(String),
+}
+
+/// Guard-class name for a `url_guard` refusal message. The classes
+/// are static strings; the URL and any userinfo in it never appear.
+fn guard_refusal_class(message: &str) -> &'static str {
+    if message.contains("userinfo") {
+        "userinfo in URL"
+    } else if message.contains("must use https") || message.contains("must be an https URL") {
+        "non-https scheme"
+    } else if message.contains("IP literal") {
+        "IP-literal host"
+    } else if message.contains("loopback") {
+        "loopback host"
+    } else if message.contains("metadata") {
+        "metadata host"
+    } else if message.contains("non-public") {
+        "private or non-public resolution"
+    } else if message.contains("no host") || message.contains("malformed") {
+        "malformed host"
+    } else {
+        "SSRF guard refusal"
+    }
+}
+
+/// Validate one provider-returned download hop with the SSRF guard
+/// (https only, no userinfo, no IP literals, no localhost/metadata
+/// hosts, every resolved address public) and return the validated
+/// addresses as pins for the dial, so the connection cannot be
+/// re-resolved to a different address than the one checked.
+/// `resolver` overrides the system DNS seam in tests; `None` uses
+/// the system resolver. DNS resolution failure is a fetch failure;
+/// every other guard refusal is fail-closed.
+async fn guard_delivery_hop(
     url: &str,
     resolver: Option<&crate::url_guard::DnsResolver>,
-) -> bool {
-    match resolver {
-        Some(resolver) => crate::url_guard::validate_public_https_url_with(url, resolver)
-            .await
-            .is_ok(),
-        None => crate::url_guard::validate_public_https_url(url)
-            .await
-            .is_ok(),
+) -> std::result::Result<PinnedResolutions, DownloadOutcome> {
+    let validated = match resolver {
+        Some(resolver) => crate::url_guard::validate_public_https_url_with(url, resolver).await,
+        None => crate::url_guard::validate_public_https_url(url).await,
+    };
+    let host = validated.map_err(|message| {
+        if message.contains("did not resolve") {
+            DownloadOutcome::FetchFailed("delivery host did not resolve".into())
+        } else {
+            DownloadOutcome::GuardRefused(guard_refusal_class(&message).to_string())
+        }
+    })?;
+    // Re-resolve for the pins and re-check every answer public (the
+    // same seam web_extract/vision use): the dial then uses exactly
+    // these addresses, never a fresh resolution.
+    let port = crate::web_extract::url_explicit_port(url).unwrap_or(443);
+    let fetch_failed = || DownloadOutcome::FetchFailed("delivery host did not resolve".into());
+    let addrs: Vec<IpAddr> = match resolver {
+        Some(resolver) => resolver(host.clone()).await.map_err(|_| fetch_failed())?,
+        None => match tokio::net::lookup_host((host.as_str(), port)).await {
+            Ok(iter) => iter.map(|addr| addr.ip()).collect(),
+            Err(_) => return Err(fetch_failed()),
+        },
+    };
+    if addrs.is_empty() {
+        return Err(fetch_failed());
     }
+    for ip in &addrs {
+        if !crate::url_guard::is_public_ip(*ip) {
+            return Err(DownloadOutcome::GuardRefused(
+                "private or non-public resolution".into(),
+            ));
+        }
+    }
+    Ok(addrs
+        .into_iter()
+        .map(|ip| (host.clone(), SocketAddr::new(ip, port)))
+        .collect())
 }
 
 fn resolve_redirect(current: &str, location: &str) -> String {
@@ -756,9 +837,11 @@ fn extension_for(kind: &str, content_type: Option<&str>, url: &str) -> String {
 
 /// Best-effort delivery download (upstream `save_url` best-effort cache):
 /// manual redirects with per-hop public-address validation (https,
-/// no credentials, no private/metadata resolutions), size-capped, and
-/// never carrying provider credentials. `None` on any failure —
-/// callers fall back to the bare URL and nothing is fetched.
+/// no credentials, no private/metadata resolutions), size-capped,
+/// dialed through the pinned validated addresses, and never carrying
+/// provider credentials. Outcomes are classified per
+/// [`DownloadOutcome`]: guard refusals fail closed in callers (no
+/// bare-URL success), fetch failures keep the bare-URL fallback.
 pub(crate) async fn download_best_effort(
     transport: &dyn HttpTransport,
     url: &str,
@@ -766,37 +849,53 @@ pub(crate) async fn download_best_effort(
     timeout: Duration,
     kind: &str,
     resolver: Option<&crate::url_guard::DnsResolver>,
-) -> Option<(Vec<u8>, String)> {
+) -> DownloadOutcome {
     let mut current = url.to_string();
     for hop in 0..=IMAGE_MAX_REDIRECTS {
-        if !download_hop_acceptable(&current, resolver).await {
-            return None;
-        }
+        let resolutions = match guard_delivery_hop(&current, resolver).await {
+            Ok(resolutions) => resolutions,
+            Err(outcome) => return outcome,
+        };
         let req = HttpRequest {
             method: "GET".into(),
             url: current.clone(),
             headers: vec![],
             body: HttpBody::Empty,
         };
-        let resp = tokio::time::timeout(timeout, transport.execute_limited(&req, cap))
-            .await
-            .ok()?
-            .ok()?;
+        let resp = match tokio::time::timeout(
+            timeout,
+            transport.execute_pinned_limited(&req, resolutions, cap),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => {
+                return DownloadOutcome::FetchFailed("delivery download failed".into());
+            }
+            Err(_) => {
+                return DownloadOutcome::FetchFailed("delivery download timed out".into());
+            }
+        };
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if hop >= IMAGE_MAX_REDIRECTS {
-                return None;
+                return DownloadOutcome::FetchFailed("too many redirects".into());
             }
-            let location = resp.header("location")?;
+            let Some(location) = resp.header("location") else {
+                return DownloadOutcome::FetchFailed("redirect without location".into());
+            };
             current = resolve_redirect(&current, location);
             continue;
         }
         if !(200..300).contains(&resp.status) || resp.body.is_empty() {
-            return None;
+            return DownloadOutcome::FetchFailed(format!(
+                "delivery download returned HTTP {}",
+                resp.status
+            ));
         }
         let ext = extension_for(kind, resp.header("content-type"), &current);
-        return Some((resp.body, ext));
+        return DownloadOutcome::Fetched(resp.body, ext);
     }
-    None
+    DownloadOutcome::FetchFailed("too many redirects".into())
 }
 /// Upstream `_handle_image_generate` order: prompt check -> source
 /// confinement/inlining -> provider dispatch -> materialise -> envelope.
@@ -901,7 +1000,13 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         _ => {
             let client =
                 match FalImageClient::new(&base, key, configured_model, config.transport.clone()) {
-                    Ok(c) => c.with_poll(config.poll_interval, config.max_polls),
+                    Ok(c) => {
+                        let c = c.with_poll(config.poll_interval, config.max_polls);
+                        match &config.dns_resolver {
+                            Some(resolver) => c.with_source_resolver(resolver.clone()),
+                            None => c,
+                        }
+                    }
                     Err(e) => {
                         let (et, msg) = map_media_error(&e);
                         return image_error(&msg, et, provider, "", &prompt, aspect);
@@ -919,7 +1024,8 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
     };
 
     // Materialise: bytes always cached (io_error on failure, upstream
-    // materialize_image); URLs cached best-effort, bare URL on failure.
+    // materialize_image); URLs cached best-effort — bare URL on fetch
+    // failure only, guard refusals fail closed (see DownloadOutcome).
     let image_ref: String = match &result.image {
         ImageOutput::Bytes(bytes) => {
             let dir = config.cache_dir.join(GENERATED_IMAGE_KIND);
@@ -960,8 +1066,10 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             )
             .await;
             match downloaded {
-                Some((bytes, ext)) => {
+                DownloadOutcome::Fetched(bytes, ext) => {
                     let dir = config.cache_dir.join(GENERATED_IMAGE_KIND);
+                    // Cache-write failures are fetch-class: the URL
+                    // passed the guard, so the bare-URL fallback stands.
                     if ensure_dir_confined(&config.profile_home, &dir)
                         .await
                         .is_err()
@@ -975,7 +1083,19 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
                         }
                     }
                 }
-                None => url.clone(),
+                DownloadOutcome::FetchFailed(_) => url.clone(),
+                DownloadOutcome::GuardRefused(reason) => {
+                    return image_error(
+                        &format!(
+                            "generated image delivery URL refused by SSRF guard ({reason}); refusing to return the unvalidated URL"
+                        ),
+                        "guard_refused",
+                        provider,
+                        &result.model,
+                        &prompt,
+                        aspect,
+                    );
+                }
             }
         }
     };
@@ -1031,6 +1151,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HttpTransport for ScriptedTransport {
+        // Record-and-delegate fake (like media FakeTransport): pins
+        // are accepted and recorded by the caller-visible request
+        // queue (the scripted dial ignores them, tests assert on
+        // requests). The trait default now refuses non-empty pins,
+        // so fakes must override explicitly.
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            _resolutions: PinnedResolutions,
+        ) -> MediaResult<hermes_media::transport::HttpResponse> {
+            self.execute(req).await
+        }
+
         async fn execute(
             &self,
             req: &HttpRequest,
@@ -1381,7 +1514,10 @@ mod tests {
                 Some(resolver.as_ref()),
             )
             .await;
-            assert!(got.is_none(), "{url} must be refused");
+            assert!(
+                matches!(got, DownloadOutcome::GuardRefused(_)),
+                "{url} must be a guard refusal, got {got:?}"
+            );
         }
         assert!(
             fake.captured().is_empty(),
@@ -1391,7 +1527,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_result_url_falls_back_to_bare_url_without_fetch() {
+    async fn credentialed_redirect_and_dns_failure_classification() {
+        // A redirect to a credentialed URL is a guard refusal at the
+        // second hop and is never fetched.
+        let fake = ScriptedTransport::new(vec![hermes_media::transport::HttpResponse {
+            status: 302,
+            headers: vec![(
+                "location".into(),
+                "https://user:hunter2@cdn.example.test/b.png".into(),
+            )],
+            body: vec![],
+        }]);
+        let public = public_resolver();
+        let got = download_best_effort(
+            &*fake,
+            "https://cdn.example.test/a.png",
+            IMAGE_SOURCE_MAX_BYTES,
+            Duration::from_secs(5),
+            "image",
+            Some(public.as_ref()),
+        )
+        .await;
+        assert!(
+            matches!(&got, DownloadOutcome::GuardRefused(reason) if reason.contains("userinfo")),
+            "credentialed redirect must be a userinfo guard refusal, got {got:?}"
+        );
+        assert!(
+            !format!("{got:?}").contains("hunter2"),
+            "credentials must never surface: {got:?}"
+        );
+        assert_eq!(fake.captured().len(), 1, "second hop must not be fetched");
+
+        // DNS resolution failure is fetch-class, not a guard refusal:
+        // nothing is fetched and the bare-URL fallback stays allowed.
+        let fake = ScriptedTransport::new(vec![]);
+        let failing: Arc<crate::url_guard::DnsResolver> =
+            Arc::new(|_host: String| Box::pin(async move { Err("nxdomain".into()) }));
+        let got = download_best_effort(
+            &*fake,
+            "https://cdn.example.test/a.png",
+            IMAGE_SOURCE_MAX_BYTES,
+            Duration::from_secs(5),
+            "image",
+            Some(failing.as_ref()),
+        )
+        .await;
+        assert!(
+            matches!(got, DownloadOutcome::FetchFailed(_)),
+            "DNS failure must be fetch-class, got {got:?}"
+        );
+        assert!(fake.captured().is_empty());
+    }
+
+    #[tokio::test]
+    async fn private_result_url_refused_without_bare_url_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let fake = ScriptedTransport::new(vec![
             submit_resp(),
@@ -1411,10 +1600,21 @@ mod tests {
         let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
             .await
             .unwrap();
-        assert_eq!(out["success"], true, "{out}");
-        assert_eq!(
-            out["image"], "https://cdn.example.test/a.png",
-            "privately-resolved result must fall back to the bare URL: {out}"
+        // Regression (hexe R1): a guard-refused result must fail
+        // closed with a named refusal — never a bare-URL success.
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "guard_refused", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("private or non-public resolution"),
+            "{out}"
+        );
+        assert_eq!(out["image"], Value::Null, "{out}");
+        assert!(
+            !out.to_string().contains("cdn.example.test"),
+            "guard refusal must not echo the result URL: {out}"
         );
         assert_eq!(
             fake.captured().len(),
@@ -1422,6 +1622,67 @@ mod tests {
             "no download request may be sent: {:?}",
             fake.captured()
         );
+    }
+
+    #[tokio::test]
+    async fn credentialed_result_url_refused_without_echoing_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"images":[{"url":"https://user:hunter2@cdn.example.test/a.png","width":8,"height":8}]}),
+            ),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "fal".to_string(),
+            endpoint("fal-key", "https://queue.example.test"),
+        );
+        let out = image_generate_handler(config(fake.clone(), dir.path(), providers))(
+            json!({"prompt": "a cat"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "guard_refused", "{out}");
+        assert!(out["error"].as_str().unwrap().contains("userinfo"), "{out}");
+        assert_eq!(out["image"], Value::Null, "{out}");
+        assert!(
+            !out.to_string().contains("hunter2"),
+            "credentials must never be echoed: {out}"
+        );
+        assert_eq!(fake.captured().len(), 3, "no download may be sent");
+    }
+
+    #[tokio::test]
+    async fn fetch_failure_result_url_still_falls_back_to_bare_url() {
+        // Fetch-class failures (here HTTP 500 on a guard-passing URL)
+        // keep the documented bare-URL fallback.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"images":[{"url":"https://cdn.example.test/a.png","width":8,"height":8}]}),
+            ),
+            bytes_resp(500, "text/plain", b"boom".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "fal".to_string(),
+            endpoint("fal-key", "https://queue.example.test"),
+        );
+        let out = image_generate_handler(config(fake.clone(), dir.path(), providers))(
+            json!({"prompt": "a cat"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["image"], "https://cdn.example.test/a.png", "{out}");
+        assert_eq!(fake.captured().len(), 4);
     }
 
     #[cfg(unix)]

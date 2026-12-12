@@ -19,10 +19,16 @@
 //! Lines without the sentinel are stray fd-level writes from
 //! user code (`os.write(1, ...)`) and are appended to that
 //! call's stdout. Caps are enforced during I/O, not after it:
-//! the protocol line reader stops accumulating past
-//! [`MAX_STREAM_BYTES`] bytes, stray accumulation is checked
-//! per line, and the per-call deadline starts at call entry so
-//! the stdin write competes for the same budget as the read.
+//! in the worker, `sys.stdout`/`sys.stderr` are diverted to
+//! bounded writers (see `BOOTSTRAP`) that retain at most the
+//! configured `max_output_chars` per stream as a head/tail pair
+//! plus a truncation marker, discarding the rest as it is
+//! written, so capture memory is bounded at the producer before
+//! anything crosses the pipe; the protocol line reader stops
+//! accumulating past [`MAX_STREAM_BYTES`] bytes, stray
+//! accumulation is checked per line, and the per-call deadline
+//! starts at call entry so the stdin write competes for the
+//! same budget as the read.
 //! Per-call timeouts and oversized streams kill the worker's
 //! whole process group (timeout poison); the next call
 //! respawns a fresh kernel and state is lost — reported
@@ -63,12 +69,65 @@ const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 /// Sentinel prefix marking a protocol response line.
 const RESULT_SENTINEL: &str = "\u{1}HERMES-EXEC-RESULT\u{1}";
 
+/// Placeholder in [`BOOTSTRAP`] replaced at spawn with the
+/// configured per-stream capture cap (`max_output_chars`).
+const CAPTURE_CAP_TOKEN: &str = "__HERMES_CAPTURE_CAP__";
+
 /// Worker bootstrap: persistent-globals loop speaking the
 /// NDJSON-in / sentinel-JSON-out protocol documented above.
+/// Per-call capture goes through `_BoundedWriter`, which
+/// retains only a head/tail pair totalling the capture cap
+/// (plus the truncation marker once over it) and discards the
+/// rest of every write as it arrives, so a call emitting far
+/// past the cap neither grows worker memory nor blocks on a
+/// pipe; the response line stays within the cap plus marker.
 const BOOTSTRAP: &str = r#"
 import io, json, sys, traceback
 _real_out = sys.stdout
 _g = {"__name__": "__main__"}
+_CAPTURE_CAP = __HERMES_CAPTURE_CAP__
+class _BoundedWriter(io.TextIOBase):
+    def __init__(self, cap):
+        super().__init__()
+        self._cap = max(int(cap), 0)
+        self._head_cap = self._cap // 2
+        self._tail_cap = self._cap - self._head_cap
+        self._head = ""
+        self._tail = ""
+        self._total = 0
+    def writable(self):
+        return True
+    def isatty(self):
+        return False
+    def seekable(self):
+        return False
+    def write(self, s):
+        if not isinstance(s, str):
+            raise TypeError("write() argument must be str, not %s" % type(s).__name__)
+        if not s:
+            return 0
+        start = self._total
+        self._total += len(s)
+        if start < self._head_cap:
+            take = min(len(s), self._head_cap - start)
+            self._head += s[:take]
+        if self._tail_cap:
+            if len(s) >= self._tail_cap:
+                self._tail = s[-self._tail_cap:]
+            elif self._tail:
+                self._tail = (self._tail + s)[-self._tail_cap:]
+            else:
+                self._tail = s
+        return len(s)
+    def flush(self):
+        pass
+    def getvalue(self):
+        if self._total <= self._cap:
+            if self._total <= len(self._head):
+                return self._head
+            tail_start = self._total - len(self._tail)
+            return self._head + self._tail[len(self._head) - tail_start:]
+        return self._head + "\n\u2026 [truncated]\n" + self._tail
 def _exit_code(exc, err):
     code = exc.code
     if code is None:
@@ -78,7 +137,7 @@ def _exit_code(exc, err):
     err.write(str(code) + "\n")
     return 1
 def _run(req):
-    out, err = io.StringIO(), io.StringIO()
+    out, err = _BoundedWriter(_CAPTURE_CAP), _BoundedWriter(_CAPTURE_CAP)
     old_out, old_err, old_in = sys.stdout, sys.stderr, sys.stdin
     sys.stdout, sys.stderr = out, err
     sys.stdin = io.StringIO("")
@@ -166,10 +225,12 @@ impl ExecuteCodeKernel {
 
     async fn spawn_worker(&self) -> Result<Worker, String> {
         let mut command = Command::new(&self.config.python);
+        let bootstrap =
+            BOOTSTRAP.replace(CAPTURE_CAP_TOKEN, &self.config.max_output_chars.to_string());
         command
             .arg("-u")
             .arg("-c")
-            .arg(BOOTSTRAP)
+            .arg(bootstrap)
             .current_dir(&self.config.base_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -657,7 +718,9 @@ pub fn cap_output(text: &str, max_chars: usize) -> String {
         return text.to_owned();
     }
     let marker = EXECUTE_CODE_TRUNCATION_MARKER;
-    let budget = max_chars.saturating_sub(marker.chars().count());
+    // The two separator newlines around the marker count too,
+    // so the capped result never exceeds `max_chars`.
+    let budget = max_chars.saturating_sub(marker.chars().count() + 2);
     let head_len = budget / 2;
     let tail_len = budget - head_len;
     let head: String = text.chars().take(head_len).collect();
@@ -713,6 +776,18 @@ impl HermesToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cap_output_stays_within_max_chars_including_marker() {
+        let capped = cap_output(&"x".repeat(10_000), 100);
+        assert!(
+            capped.chars().count() <= 100,
+            "capped output must not exceed max_chars, got {}",
+            capped.chars().count()
+        );
+        assert!(capped.contains(EXECUTE_CODE_TRUNCATION_MARKER), "{capped}");
+        assert_eq!(cap_output("short", 100), "short");
+    }
 
     fn kernel_in(dir: &std::path::Path, timeout_secs: u64) -> Arc<ExecuteCodeKernel> {
         let mut config = ExecuteCodeConfig::new(dir);
@@ -958,16 +1033,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_output_mid_stream_kills_worker_and_respawns() {
+    async fn oversized_output_is_bounded_at_producer_and_kernel_survives() {
         let dir = tempfile::tempdir().expect("tempdir");
         let kernel = kernel_in(dir.path(), 30);
         let out = kernel.execute(&json!({"code": "marker = 1"})).await;
         assert_eq!(out["success"], true, "{out}");
-        // One response line far past the 8 MiB in-flight bound:
-        // the reader must stop mid-stream, kill the kernel, and
-        // never hand back the unbounded accumulation.
+        // Far past every cap on both streams: the worker's bounded
+        // writers retain only the capture cap (head/tail plus the
+        // truncation marker), so the response line stays small and
+        // the call succeeds truncated instead of the worker's
+        // capture growing to 9M chars and poisoning the kernel.
         let out = kernel
-            .execute(&json!({"code": "print('x' * 9_000_000)"}))
+            .execute(&json!({"code": "print('x' * 9_000_000); print('end-marker')"}))
+            .await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["exit_code"], 0, "{out}");
+        let output = out["output"].as_str().expect("output");
+        assert!(
+            output.contains(EXECUTE_CODE_TRUNCATION_MARKER),
+            "producer truncation marker expected: {output:.200}"
+        );
+        assert!(
+            output.chars().count() <= EXECUTE_CODE_MAX_OUTPUT_CHARS,
+            "returned output must stay capped, got {} chars",
+            output.chars().count()
+        );
+        assert!(
+            output.contains("end-marker"),
+            "tail of the stream is preserved: {output:.200}"
+        );
+        // Same bound on stderr, kernel still alive afterwards.
+        let out = kernel
+            .execute(&json!({"code": "import sys; sys.stderr.write('y' * 3_000_000); print('stderr-done')"}))
+            .await;
+        assert_eq!(out["success"], true, "{out}");
+        let stderr = out["stderr"].as_str().expect("stderr");
+        assert!(
+            stderr.contains(EXECUTE_CODE_TRUNCATION_MARKER),
+            "stderr truncation marker expected"
+        );
+        assert!(
+            stderr.chars().count() <= EXECUTE_CODE_MAX_OUTPUT_CHARS,
+            "returned stderr must stay capped, got {} chars",
+            stderr.chars().count()
+        );
+        assert!(
+            out["output"]
+                .as_str()
+                .expect("output")
+                .contains("stderr-done"),
+            "{out}"
+        );
+        // The kernel survived (not poisoned): state is intact.
+        let out = kernel.execute(&json!({"code": "print(marker)"})).await;
+        assert_eq!(out["success"], true, "{out}");
+        assert!(
+            out["output"].as_str().expect("output").contains("1"),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_stray_fd_write_still_kills_worker_and_respawns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kernel = kernel_in(dir.path(), 30);
+        let out = kernel.execute(&json!({"code": "marker = 1"})).await;
+        assert_eq!(out["success"], true, "{out}");
+        // fd-level writes bypass sys.stdout (and its bounded
+        // writer): one stray line far past the 8 MiB in-flight
+        // bound still stops the reader mid-stream and poisons
+        // the kernel, exactly as oversize always has.
+        let out = kernel
+            .execute(&json!({"code": "import os; os.write(1, b'x' * 9_000_000)"}))
             .await;
         assert_eq!(out["success"], false, "{out}");
         assert_eq!(out["status"], "error", "{out}");

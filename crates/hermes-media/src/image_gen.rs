@@ -540,36 +540,61 @@ pub async fn validate_public_fetch_url_pinned(
     Ok((host, addrs, port))
 }
 
-/// Lowercase host of an https base URL (`None` when unparseable).
-fn https_host_of(url: &str) -> Option<String> {
+/// Normalized `https://host:port` origin of an https URL: lowercase
+/// host, explicit port or 443 when absent, so `https://h` and
+/// `https://h:443` compare equal while a different port does not.
+/// `None` for non-https URLs, userinfo, malformed authorities, an
+/// unparseable port, or a bare IPv4-literal host (named hosts only,
+/// as before).
+fn https_origin_of(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let end = bracketed.find(']')?;
+        let host = &bracketed[..end];
+        if host.is_empty() {
+            return None;
+        }
+        let after = &bracketed[end + 1..];
+        let port = if after.is_empty() {
+            443
+        } else {
+            after.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        return Some(format!("https://[{}]:{}", host.to_ascii_lowercase(), port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port_str)) => (host, port_str.parse::<u16>().ok()?),
+        None => (authority, 443),
+    };
+    let host = host.trim().to_ascii_lowercase();
     if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
-    Some(host)
+    Some(format!("https://{host}:{port}"))
 }
 
-/// Approved hosts for authenticated FAL queue follow-up URLs: the
-/// configured base host plus [`FAL_APPROVED_HOSTS`].
-fn fal_approved_hosts(base_url: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = FAL_APPROVED_HOSTS.iter().map(|h| h.to_string()).collect();
-    if let Some(host) = https_host_of(base_url)
-        && !hosts.contains(&host)
+/// Approved origins for authenticated FAL queue follow-up URLs: the
+/// configured base origin plus [`FAL_APPROVED_HOSTS`] on the default
+/// https port. Comparison is by full origin (scheme + host + port),
+/// never by hostname alone: a queue URL on an approved host but a
+/// different port is a different origin and must not receive the
+/// caller's credentials.
+fn fal_approved_origins(base_url: &str) -> Vec<String> {
+    let mut origins: Vec<String> = FAL_APPROVED_HOSTS
+        .iter()
+        .map(|h| format!("https://{h}:443"))
+        .collect();
+    if let Some(origin) = https_origin_of(base_url)
+        && !origins.contains(&origin)
     {
-        hosts.push(host);
+        origins.push(origin);
     }
-    hosts
+    origins
 }
 
 /// Refuse a provider-supplied queue URL that is not https on an
@@ -581,7 +606,7 @@ fn validate_fal_queue_url(
     provider: &str,
     what: &str,
 ) -> Result<()> {
-    let ok = https_host_of(url).is_some_and(|h| approved.contains(&h));
+    let ok = https_origin_of(url).is_some_and(|o| approved.contains(&o));
     if ok {
         Ok(())
     } else {
@@ -590,6 +615,19 @@ fn validate_fal_queue_url(
             format!("{what} is not on an approved fal origin; refusing to send credentials"),
         ))
     }
+}
+
+/// Validate one source URL before it is handed to a FAL provider:
+/// `data:` sources (tool-inlined local files) pass untouched; every
+/// other source must be a public https URL under the delivery guard
+/// (https only, no userinfo, no IP literals, publicly resolving).
+/// Errors never echo the URL or any userinfo in it.
+async fn validate_fal_bound_source(url: &str, resolver: &HostResolver) -> Result<()> {
+    if url.starts_with("data:") {
+        return Ok(());
+    }
+    validate_public_fetch_url(url, resolver).await?;
+    Ok(())
 }
 
 fn fal_auth_headers(api_key: &Option<String>, submit: bool) -> Vec<(String, String)> {
@@ -660,10 +698,10 @@ pub(crate) async fn fal_submit_and_wait(
         })?
         .to_string();
     // Authenticated follow-ups stay on approved fal origins: the
-    // configured base host plus queue.fal.run/fal.run. A foreign
+    // configured base origin plus queue.fal.run/fal.run. A foreign
     // status/response URL is a named refusal before any credentialed
     // request to it is made.
-    let approved = fal_approved_hosts(base_url);
+    let approved = fal_approved_origins(base_url);
     validate_fal_queue_url(&status_url, &approved, provider, "status_url")?;
     validate_fal_queue_url(&response_url, &approved, provider, "response_url")?;
     let mut completed = false;
@@ -1231,6 +1269,7 @@ pub struct FalImageClient {
     poll_interval: std::time::Duration,
     max_polls: usize,
     poll_deadline: std::time::Duration,
+    source_resolver: std::sync::Arc<HostResolver>,
     transport: std::sync::Arc<dyn HttpTransport>,
 }
 
@@ -1249,8 +1288,18 @@ impl FalImageClient {
             poll_interval: FAL_POLL_INTERVAL,
             max_polls: FAL_MAX_POLLS,
             poll_deadline: FAL_POLL_DEADLINE,
+            source_resolver: system_host_resolver(),
             transport,
         })
+    }
+
+    /// Resolver for untrusted edit/upscale source URLs (tests inject
+    /// answers; defaults to the system resolver). Edit sources and
+    /// upscale inputs are validated against it before any provider
+    /// request carries them.
+    pub fn with_source_resolver(mut self, resolver: std::sync::Arc<HostResolver>) -> Self {
+        self.source_resolver = resolver;
+        self
     }
 
     /// Poll cadence + budget (tests shrink both).
@@ -1286,7 +1335,18 @@ impl FalImageClient {
         Ok(result)
     }
 
-    async fn upscale(&self, image_url: &str, prompt: &str) -> Option<String> {
+    async fn upscale(&self, image_url: &str, prompt: &str) -> Result<Option<String>> {
+        // Guard the provider-returned input like a delivery URL
+        // before handing it to the upscaler queue: credentialed,
+        // non-https and privately-resolved inputs are hard refusals
+        // (named error, never sent). A DNS failure is a fetch
+        // failure, not a guard refusal: skip the optional upscale
+        // and keep the native image.
+        match validate_public_fetch_url(image_url, self.source_resolver.as_ref()).await {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("did not resolve") => return Ok(None),
+            Err(e) => return Err(e),
+        }
         let payload = serde_json::json!({
             "image_url": image_url,
             "prompt": format!("masterpiece, best quality, highres, {prompt}"),
@@ -1298,13 +1358,15 @@ impl FalImageClient {
             "num_inference_steps": 18,
             "enable_safety_checker": false,
         });
-        let result = self.run_queue(FAL_UPSCALER_MODEL, payload).await.ok()?;
-        result
+        let Ok(result) = self.run_queue(FAL_UPSCALER_MODEL, payload).await else {
+            return Ok(None);
+        };
+        Ok(result
             .get("image")
             .and_then(|i| i.get("url"))
             .and_then(|u| u.as_str())
             .filter(|u| !u.is_empty())
-            .map(str::to_string)
+            .map(str::to_string))
     }
 }
 
@@ -1356,6 +1418,13 @@ impl ImageGenProvider for FalImageClient {
                 clamped.truncate(cap);
             }
             let fitted = fit_inline_budget(&clamped, FAL_INLINE_BUDGET);
+            // Guard every edit source before any provider request
+            // carries it (the provider fetches remote sources itself,
+            // so an unguarded private/credentialed URL would be
+            // handed straight to it).
+            for source in &fitted {
+                validate_fal_bound_source(source, self.source_resolver.as_ref()).await?;
+            }
             let payload = build_fal_image_payload(
                 &model,
                 &req.prompt,
@@ -1386,7 +1455,7 @@ impl ImageGenProvider for FalImageClient {
         let mut upscaled = false;
         let mut final_url = url;
         if req.upscale
-            && let Some(up) = self.upscale(&final_url, req.prompt.trim()).await
+            && let Some(up) = self.upscale(&final_url, req.prompt.trim()).await?
         {
             final_url = up;
             upscaled = true;
@@ -2054,7 +2123,8 @@ mod tests {
             fake.clone(),
         )
         .unwrap()
-        .with_poll(std::time::Duration::ZERO, 5);
+        .with_poll(std::time::Duration::ZERO, 5)
+        .with_source_resolver(resolver_returning("93.184.216.34"));
         let out = client
             .generate(&ImageGenRequest {
                 prompt: "edit it".into(),
@@ -2135,7 +2205,8 @@ mod tests {
             fake.clone(),
         )
         .unwrap()
-        .with_poll(std::time::Duration::ZERO, 5);
+        .with_poll(std::time::Duration::ZERO, 5)
+        .with_source_resolver(resolver_returning("93.184.216.34"));
         let out = client
             .generate(&ImageGenRequest {
                 prompt: "cat".into(),
@@ -2165,7 +2236,8 @@ mod tests {
         let client =
             FalImageClient::new("https://queue.example.test", Some("k".into()), None, fake)
                 .unwrap()
-                .with_poll(std::time::Duration::ZERO, 5);
+                .with_poll(std::time::Duration::ZERO, 5)
+                .with_source_resolver(resolver_returning("93.184.216.34"));
         let out = client
             .generate(&ImageGenRequest {
                 prompt: "cat".into(),
@@ -2341,6 +2413,195 @@ mod tests {
             "got {r:?}"
         );
         assert_eq!(fake.captured().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fal_queue_url_port_mismatch_refused_and_explicit_443_allowed() {
+        // Regression (hexe R1): the authenticated queue allowlist
+        // compares full origins. An approved hostname on a different
+        // port is a different origin and must receive no credentials.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![fal_submit_urls(
+            "https://queue.example.test:8443/status/req-1",
+            "https://queue.example.test/result/req-1",
+        )]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("fal-secret".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5);
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidResponse{ref detail,..}) if detail.contains("approved fal origin")),
+            "got {r:?}"
+        );
+        let captured = fake.captured();
+        assert_eq!(
+            captured.len(),
+            1,
+            "only the submit may be sent: {captured:?}"
+        );
+        assert!(
+            captured.iter().all(|req| !req.url.contains("8443")),
+            "wrong-port origin must never be contacted: {captured:?}"
+        );
+        assert!(
+            !format!("{r:?}").contains("fal-secret"),
+            "error must not leak the key: {r:?}"
+        );
+
+        // An explicit :443 is the same origin as the implicit port.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit_urls(
+                "https://queue.example.test:443/status/req-1",
+                "https://queue.example.test:443/result/req-1",
+            ),
+            FakeTransport::json_response(200, serde_json::json!({"status":"COMPLETED"})),
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"images":[{"url":"https://cdn.example.test/a.png"}]}),
+            ),
+        ]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("k".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5);
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.image,
+            ImageOutput::Url("https://cdn.example.test/a.png".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn fal_edit_sources_refused_before_provider_call() {
+        // Regression (hexe R1): FAL edit inputs reach the provider
+        // unchecked before this guard. A privately-resolved source
+        // is refused before ANY provider request is sent.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("fal-secret".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_source_resolver(resolver_returning("10.0.0.5"));
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "edit".into(),
+                model: Some("fal-ai/nano-banana-pro".into()),
+                image_url: Some("https://i.example.test/x.png".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidArgument(ref m)) if m.contains("non-public")),
+            "got {r:?}"
+        );
+        assert!(
+            fake.captured().is_empty(),
+            "refused source must reach zero provider requests: {:?}",
+            fake.captured()
+        );
+
+        // Credentialed and non-https sources are shape refusals; the
+        // refusal never echoes the credentials.
+        for (source, needle) in [
+            ("https://user:hunter2@i.example.test/x.png", "userinfo"),
+            ("http://i.example.test/x.png", "must use https"),
+        ] {
+            let fake = std::sync::Arc::new(FakeTransport::new(vec![]));
+            let client = FalImageClient::new(
+                "https://queue.example.test",
+                Some("fal-secret".into()),
+                None,
+                fake.clone(),
+            )
+            .unwrap()
+            .with_source_resolver(resolver_returning("93.184.216.34"));
+            let r = client
+                .generate(&ImageGenRequest {
+                    prompt: "edit".into(),
+                    model: Some("fal-ai/nano-banana-pro".into()),
+                    image_url: Some(source.into()),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                matches!(r, Err(MediaError::InvalidArgument(ref m)) if m.contains(needle)),
+                "{source}: got {r:?}"
+            );
+            assert!(fake.captured().is_empty(), "{source} must not be sent");
+            assert!(
+                !format!("{r:?}").contains("hunter2"),
+                "credentials must never surface: {r:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fal_upscale_credentialed_input_refused_never_sent() {
+        // Regression (hexe R1): the provider-returned native URL fed
+        // the upscaler queue unchecked. A credentialed input is a
+        // hard refusal before the upscaler submit.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit("IN_QUEUE"),
+            FakeTransport::json_response(200, serde_json::json!({"status":"COMPLETED"})),
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"images":[{"url":"https://user:hunter2@cdn.example.test/native.png"}]}),
+            ),
+        ]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("k".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5)
+        .with_source_resolver(resolver_returning("93.184.216.34"));
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "cat".into(),
+                upscale: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidArgument(ref m)) if m.contains("userinfo")),
+            "got {r:?}"
+        );
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 3, "submit+poll+result only: {captured:?}");
+        assert!(
+            captured
+                .iter()
+                .all(|req| !req.url.contains("clarity-upscaler")),
+            "upscaler must never be called with the refused input: {captured:?}"
+        );
+        assert!(
+            !format!("{r:?}").contains("hunter2"),
+            "credentials must never surface: {r:?}"
+        );
     }
 
     #[tokio::test]

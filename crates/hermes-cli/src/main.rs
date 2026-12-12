@@ -104,28 +104,17 @@ fn wants_version(args: &[String]) -> bool {
     args.iter().any(|a| a == "-V" || a == "--version")
 }
 
-/// Pre-scan raw argv for the first `-p`/`--profile` value, before clap
-/// parse (Python CLI parity: the profile must re-home resolution before
-/// any parsing or config load can observe the wrong home).
+/// Pre-scan raw argv for the profile selection, before clap
+/// parse (Python CLI parity: the profile must re-home resolution
+/// before any parsing or config load can observe the wrong home).
+/// Delegates to the one shared token-role parse
+/// ([`scan_arg_roles`], Hexe #6 R12): only a leading
+/// `-p`/`--profile` BEFORE the subcommand word counts — tokens
+/// after `--`, option values of known value flags, and
+/// subcommand data (`send --file -pfoo`) are never read as a
+/// profile selection.
 fn extract_profile(args: &[String]) -> Option<String> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "-p" || arg == "--profile" {
-            return args.get(i + 1).cloned();
-        }
-        if let Some(value) = arg.strip_prefix("--profile=") {
-            return Some(value.to_owned());
-        }
-        if !arg.starts_with("--")
-            && let Some(value) = arg.strip_prefix("-p")
-            && !value.is_empty()
-        {
-            return Some(value.to_owned());
-        }
-        i += 1;
-    }
-    None
+    scan_arg_roles(args).profile
 }
 
 /// Canonicalize a `--reasoning` level word (clap value parser):
@@ -235,6 +224,8 @@ struct RawChatFlags {
     provider: Option<String>,
     reasoning: Option<String>,
     toolsets: Option<String>,
+    enabled_toolsets: Option<String>,
+    disabled_toolsets: Option<String>,
     skills: Vec<String>,
     yolo: bool,
     resume: Option<String>,
@@ -253,6 +244,8 @@ impl RawChatFlags {
             provider: cli.provider.clone(),
             reasoning: cli.reasoning.clone(),
             toolsets: cli.toolsets.clone(),
+            enabled_toolsets: cli.enabled_toolsets.clone(),
+            disabled_toolsets: cli.disabled_toolsets.clone(),
             skills: cli.skills.clone(),
             yolo: cli.yolo,
             resume: cli.resume.clone(),
@@ -514,6 +507,7 @@ struct ResumeRow {
 }
 
 /// Resume request decoded from `--resume`/`-c`.
+#[derive(Debug, Clone)]
 enum ResumeRequest {
     Latest,
     ByName(String),
@@ -649,8 +643,16 @@ fn resolve_resume_session(
 #[derive(Debug, Default)]
 struct ResolvedChatFlags {
     session_id: Option<String>,
+    /// Deferred `--resume`/`-c` lookup (Hexe #6 R11): validation
+    /// is database-free, so the request rides unresolved until
+    /// the credential preflight passes and
+    /// [`resolve_pending_resume`] fills `session_id`.
+    resume_request: Option<ResumeRequest>,
     skill_bodies: Vec<(String, String)>,
     toolsets: Option<Vec<String>>,
+    /// Validated `--enabled-toolsets`/`--disabled-toolsets`
+    /// filters (legacy semantics, honored on the standard path).
+    toolset_filters: legacy_tools::ToolsetFilters,
     provider: Option<String>,
     model_override: Option<String>,
     in_dir: Option<PathBuf>,
@@ -664,6 +666,10 @@ struct ResolvedChatFlags {
 struct ChatOverrides {
     provider: Option<String>,
     toolsets: Option<Vec<String>>,
+    /// `--enabled-toolsets`/`--disabled-toolsets` filters honored
+    /// on the standard path (Hexe #6 R11), applied after the
+    /// `--toolsets` allowlist in the turn registry assembly.
+    toolset_filters: legacy_tools::ToolsetFilters,
     skill_bodies: Vec<(String, String)>,
 }
 
@@ -672,16 +678,24 @@ impl ResolvedChatFlags {
         ChatOverrides {
             provider: self.provider.clone(),
             toolsets: self.toolsets.clone(),
+            toolset_filters: self.toolset_filters.clone(),
             skill_bodies: self.skill_bodies.clone(),
         }
     }
 }
 
 /// Validate and resolve the merged chat flags against the
-/// selected profile — provider supported, toolsets known, skills
-/// loadable, resume target exists, `--in` a real directory,
-/// `--max-turns` positive. Pure reads only (read-only store for
-/// resume): an `Err((exit, line))` here has changed nothing.
+/// selected profile — provider supported, toolsets known
+/// (`--toolsets` and the `--enabled-toolsets`/
+/// `--disabled-toolsets` pair, exit 2 on unknown names like the
+/// legacy runner), skills loadable, `--in` a real directory,
+/// `--max-turns` positive. Database-free (Hexe #6 R11): the
+/// `--resume` lookup is deferred into
+/// [`ResolvedChatFlags::resume_request`] and resolved only after
+/// the credential preflight passes (see
+/// [`resolve_pending_resume`]), so a keyless invocation refuses
+/// on the missing key before any store is opened. An
+/// `Err((exit, line))` here has changed nothing.
 fn validate_chat_flags(
     raw: &RawChatFlags,
     profile: &str,
@@ -716,6 +730,26 @@ fn validate_chat_flags(
         }
         None => None,
     };
+    // `--enabled-toolsets`/`--disabled-toolsets` (Hexe #6 R11):
+    // validated here exactly like the legacy runner validates
+    // them (unknown name = exit 2 before any credential or store
+    // work), then honored on the standard path via
+    // [`ChatOverrides::toolset_filters`] instead of being dropped
+    // by the top-level `--message` route.
+    let toolset_filters = legacy_tools::ToolsetFilters::from_raw(
+        raw.enabled_toolsets.as_deref(),
+        raw.disabled_toolsets.as_deref(),
+    );
+    for name in toolset_filters
+        .enabled
+        .iter()
+        .flatten()
+        .chain(toolset_filters.disabled.iter().flatten())
+    {
+        if !legacy_tools::is_known_toolset(name) {
+            return Err((2, format!("Unknown toolset: {name}. Nothing was changed.")));
+        }
+    }
     let in_dir = match raw.in_dir.as_deref() {
         Some(dir) => {
             let canonical = std::fs::canonicalize(dir).map_err(|e| {
@@ -734,11 +768,14 @@ fn validate_chat_flags(
         }
         None => None,
     };
-    let needs_paths = !raw.skills.is_empty()
-        || resume_request(&raw.resume, &raw.continue_last).is_some()
-        || (raw.model.is_none() && provider.is_some());
+    let needs_paths = !raw.skills.is_empty() || (raw.model.is_none() && provider.is_some());
     let mut resolved = ResolvedChatFlags {
+        // Deferred resume lookup (R11): resolved post-preflight
+        // by `resolve_pending_resume`, never against a database
+        // from inside validation.
+        resume_request: resume_request(&raw.resume, &raw.continue_last),
         toolsets,
+        toolset_filters,
         provider: provider.clone(),
         in_dir: in_dir.clone(),
         model_override: match (&raw.model, &provider) {
@@ -755,12 +792,6 @@ fn validate_chat_flags(
             let roots = skills_roots_for_paths(&paths);
             resolved.skill_bodies = load_preloaded_skill_bodies(&roots, &raw.skills)?;
         }
-        if let Some(request) = resume_request(&raw.resume, &raw.continue_last) {
-            resolved.session_id = Some(
-                resolve_resume_session(&paths.state_db, &request, in_dir.as_deref())
-                    .map_err(|e| (1, e))?,
-            );
-        }
         if raw.model.is_none() && provider.is_some() {
             let base = resolve_chat_model(
                 &paths.profile_home,
@@ -774,6 +805,24 @@ fn validate_chat_flags(
         }
     }
     Ok(resolved)
+}
+
+/// Resolve a deferred `--resume`/`-c` request (Hexe #6 R11)
+/// against the profile's own read-only session store. Callers
+/// invoke this only AFTER `build_chat_context_preflight`'s
+/// credential check has passed, so a keyless invocation refuses
+/// on the missing key before any store is opened; with
+/// credentials present, unknown requests keep their named exit-1
+/// error from [`resolve_resume_session`]. No request is a no-op.
+fn resolve_pending_resume(db_path: &Path, resolved: &mut ResolvedChatFlags) -> Result<(), String> {
+    if let Some(request) = resolved.resume_request.take() {
+        resolved.session_id = Some(resolve_resume_session(
+            db_path,
+            &request,
+            resolved.in_dir.as_deref(),
+        )?);
+    }
+    Ok(())
 }
 
 /// Apply resolved chat overrides onto a built context (model,
@@ -865,6 +914,48 @@ fn wrap_toolset_filter(
     for name in selected {
         if let Some(tools) = legacy_tools::resolve_toolset(name, &available) {
             allowed.extend(tools);
+        }
+    }
+    Arc::new(ToolsetFilterRegistry { inner, allowed })
+}
+
+/// Honor `--enabled-toolsets`/`--disabled-toolsets` on the
+/// standard chat path (Hexe #6 R11): legacy selection semantics
+/// (`selected_tool_names` in `legacy_tools` — enabled union, or
+/// every registered tool when enabled is absent, then disabled
+/// subtracted last) over whatever registry remains after the
+/// `--toolsets` allowlist. Absent filters pass the registry
+/// through untouched. Names were validated in
+/// `validate_chat_flags`; an unresolvable name contributes no
+/// tools here rather than widening the selection.
+fn wrap_toolset_filters(
+    inner: Arc<dyn hermes_contracts::ToolRegistry>,
+    filters: &legacy_tools::ToolsetFilters,
+) -> Arc<dyn hermes_contracts::ToolRegistry> {
+    if !filters.is_present() {
+        return inner;
+    }
+    let specs = inner.list();
+    let available: std::collections::BTreeSet<&str> =
+        specs.iter().map(|spec| spec.name.as_str()).collect();
+    let mut allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    match &filters.enabled {
+        Some(names) => {
+            for name in names {
+                if let Some(tools) = legacy_tools::resolve_toolset(name, &available) {
+                    allowed.extend(tools);
+                }
+            }
+        }
+        None => allowed.extend(available.iter().map(|tool| (*tool).to_owned())),
+    }
+    if let Some(names) = &filters.disabled {
+        for name in names {
+            if let Some(tools) = legacy_tools::resolve_toolset(name, &available) {
+                for tool in tools {
+                    allowed.remove(&tool);
+                }
+            }
         }
     }
     Arc::new(ToolsetFilterRegistry { inner, allowed })
@@ -1595,6 +1686,19 @@ struct ArgRoleScan {
     /// of that head during the scan (see
     /// [`unknown_head_is_unavailable`]).
     early_refuse: Option<String>,
+    /// Leading `-p`/`--profile` value (first wins), recorded only
+    /// in head position — before the subcommand word, never from
+    /// an option value or a token after `--` (Hexe #6 R12; this is
+    /// what [`extract_profile`] returns).
+    profile: Option<String>,
+    /// `--safe-mode` appeared in leading (global, before-head)
+    /// position: raw dispatch must refuse it by name instead of
+    /// silently ignoring it (Hexe #6 R12).
+    safe_mode_before_head: bool,
+    /// `--tui` appeared in leading (global, before-head)
+    /// position: raw dispatch must refuse it by name instead of
+    /// dispatching the verb (Hexe #6 R12).
+    tui_before_head: bool,
 }
 
 fn scan_arg_roles(raw: &[String]) -> ArgRoleScan {
@@ -1607,6 +1711,9 @@ fn scan_arg_roles(raw: &[String]) -> ArgRoleScan {
         leading_deferred: false,
         deferred: false,
         early_refuse: None,
+        profile: None,
+        safe_mode_before_head: false,
+        tui_before_head: false,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -1621,7 +1728,17 @@ fn scan_arg_roles(raw: &[String]) -> ArgRoleScan {
         }
         let flag = token.split('=').next().unwrap_or(token.as_str());
         // Profile selection: head position only (see struct doc).
+        // The first leading selection wins; values of known value
+        // flags are consumed by their own branches below and never
+        // reach here, and the `--` break above ends the scan.
         if before_head && (flag == "-p" || flag == "--profile") {
+            if scan.profile.is_none() {
+                scan.profile = if let Some((_, value)) = token.split_once('=') {
+                    Some(value.to_owned())
+                } else {
+                    raw.get(i + 1).cloned()
+                };
+            }
             i += if token.contains('=') { 1 } else { 2 };
             continue;
         }
@@ -1629,6 +1746,10 @@ fn scan_arg_roles(raw: &[String]) -> ArgRoleScan {
             && !token.starts_with("--")
             && token.strip_prefix("-p").is_some_and(|v| !v.is_empty())
         {
+            if scan.profile.is_none() {
+                let value = token.strip_prefix("-p").unwrap_or_default();
+                scan.profile = Some(value.strip_prefix('=').unwrap_or(value).to_owned());
+            }
             i += 1;
             continue;
         }
@@ -1645,6 +1766,14 @@ fn scan_arg_roles(raw: &[String]) -> ArgRoleScan {
         }
         if LEGACY_PROMPT_BOOL_FLAGS.contains(&flag) {
             // Modifier only: never query intent on its own.
+            // Leading `--safe-mode`/`--tui` are recorded for the
+            // raw-dispatch refusal gate (Hexe #6 R12).
+            if before_head && flag == "--safe-mode" {
+                scan.safe_mode_before_head = true;
+            }
+            if before_head && flag == "--tui" {
+                scan.tui_before_head = true;
+            }
             i += 1;
             continue;
         }
@@ -2004,6 +2133,66 @@ const KNOWN_SUBVERBS: &[(&str, &[&str])] = &[
     ),
     ("portal", &["login", "info", "status", "open", "tools"]),
     ("proxy", &["start", "status", "providers", "list"]),
+    // Cluster C tails (clap spellings + aliases).
+    ("vault", &["add", "list", "rm", "sources", "key"]),
+    (
+        "secrets",
+        &["bitwarden", "bw", "onepassword", "op", "1password"],
+    ),
+    (
+        "egress",
+        &[
+            "install", "setup", "start", "stop", "restart", "reload", "status", "disable", "config",
+        ],
+    ),
+    ("browser", &["close-profile", "export-signins"]),
+    (
+        "connectors",
+        &["list", "ls", "accounts", "connect", "rename", "disconnect"],
+    ),
+    (
+        "computer-use",
+        &["install", "status", "doctor", "permissions", "screen"],
+    ),
+    (
+        "pets",
+        &[
+            "list", "install", "select", "show", "off", "scale", "remove", "doctor",
+        ],
+    ),
+    (
+        "plugins",
+        &[
+            "install",
+            "search",
+            "browse",
+            "validate",
+            "update",
+            "auto-update",
+            "autoupdate",
+            "adopt",
+            "trust-update-url",
+            "check-updates",
+            "check",
+            "remove",
+            "rm",
+            "uninstall",
+            "list",
+            "ls",
+            "enable",
+            "disable",
+            "capabilities",
+            "idle-tasks",
+            "idle",
+            "doctor",
+            "pack",
+            "show",
+            "info",
+            "config",
+            "configure",
+            "settings",
+        ],
+    ),
 ];
 
 /// The one honest line for an unknown sub-verb of a known
@@ -2063,6 +2252,37 @@ fn tails_a_invocation(raw: &[String]) -> Option<(String, Vec<String>)> {
         return None;
     }
     Some((head, rest))
+}
+
+/// Global-refusal gate for the raw (tails-A) dispatch (Hexe #6
+/// R12): a leading `--safe-mode` or `--tui` (before the head
+/// word, per the shared [`scan_arg_roles`] parse) must refuse by
+/// name with the same exit codes the clap path uses — `--safe-mode`
+/// exit 1 via the refused-flag family, `--tui` exit 2 via the
+/// tui/subcommand conflict — instead of being silently ignored
+/// while the raw verb (e.g. a live `send`) dispatches. Tokens
+/// after the head are the subcommand's own argv and never trip
+/// this gate. Returns `(exit code, line)`; `None` dispatches.
+fn raw_global_refusal(raw: &[String], head: &str) -> Option<(u8, String)> {
+    let scan = scan_arg_roles(raw);
+    if scan.safe_mode_before_head {
+        return Some((
+            1,
+            format!(
+                "error: --safe-mode is not available in this build: {}. Nothing was changed.",
+                refused_flag_reason("--safe-mode")
+            ),
+        ));
+    }
+    if scan.tui_before_head {
+        return Some((
+            2,
+            format!(
+                "error: --tui cannot be combined with the {head} subcommand. Nothing was changed."
+            ),
+        ));
+    }
+    None
 }
 
 fn prescan_unknown_subverb(raw: &[String]) -> Option<String> {
@@ -8107,19 +8327,30 @@ fn delegate_cached_runner(
         .and_then(|slot| slot.as_ref().map(Arc::clone))
 }
 
-/// Read delegation records WITHOUT taking (or caching) the
-/// `cron.db` writer lock on the read path (Hexe #5 M6):
-/// a cached executor reuses its already-open store; otherwise
-/// the store opens short-lived (list, then drop before
-/// returning) and is never cached in the runner cell, so a
-/// bare `list`/`status` cannot starve cron writers. A missing
-/// `cron.db` reads as zero records and creates nothing.
-///
-/// Integration swap point: once `hermes-cron` grows a true
-/// read-only open (`CronStore::open_read_only`: sqlite
-/// `mode=ro`, no flock, no schema init), the uncached branch
-/// below becomes that one call — no flock at all, including
-/// while another process holds the writer.
+/// Stored-string form → [`hermes_cron::DelegationState`],
+/// mirroring `hermes-cron`'s private row decoder (unknown
+/// strings read as `Pending`).
+fn delegation_state_from_stored(s: &str) -> hermes_cron::DelegationState {
+    match s {
+        "running" => hermes_cron::DelegationState::Running,
+        "done" => hermes_cron::DelegationState::Done,
+        "failed" => hermes_cron::DelegationState::Failed,
+        "cancelled" => hermes_cron::DelegationState::Cancelled,
+        _ => hermes_cron::DelegationState::Pending,
+    }
+}
+
+/// Read delegation records WITHOUT opening (or caching) the
+/// `cron.db` writer store on the read path (Hexe #5 M6, Hexe #6
+/// delegation timeout): a cached executor reuses its
+/// already-open store; otherwise the records are read through
+/// the session store's never-create read-only door
+/// (`ReadOnlyStore::open_read_only`: sqlite `mode=ro`, no flock,
+/// no schema init, no lock file) and never cached in the runner
+/// cell — so a bare `list`/`status` neither blocks behind nor
+/// steals the writer lock, including while another process
+/// holds the writer. A missing `cron.db` reads as zero records
+/// and creates nothing.
 fn delegate_records_readonly(
     profile_home: &Path,
     cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
@@ -8133,12 +8364,36 @@ fn delegate_records_readonly(
     if !db_path.exists() {
         return Ok(Vec::new());
     }
-    let store = hermes_cron::CronStore::open(&db_path)
-        .map_err(|e| format!("delegate_task: cannot open delegation store: {e}"))?;
+    let store = hermes_store::ReadOnlyStore::open_read_only(&db_path)
+        .map_err(|e| format!("delegate_task: cannot open delegation store read-only: {e}"))?;
     let rows = store
-        .list_delegations()
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, prompt, parent_session, state, result_text, error, \
+                        created_ts, started_ts, finished_ts, child_session_id FROM delegations \
+                        ORDER BY created_ts DESC, id DESC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok(hermes_cron::DelegationRecord {
+                    id: row.get(0)?,
+                    prompt: row.get(1)?,
+                    parent_session: row.get(2)?,
+                    state: delegation_state_from_stored(&row.get::<_, String>(3)?),
+                    result_text: row.get(4)?,
+                    error: row.get(5)?,
+                    created_ts: row.get(6)?,
+                    started_ts: row.get(7)?,
+                    finished_ts: row.get(8)?,
+                    child_session_id: row.get(9)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            Ok(out)
+        })
         .map_err(|e| format!("delegate_task: cannot list delegations: {e}"))?;
-    drop(store);
     Ok(rows)
 }
 
@@ -8159,10 +8414,17 @@ fn delegate_owned_row(
 }
 
 /// Release the shared runner (and its store's exclusive writer
-/// flock) once no delegation is pending/running, so short-lived
+/// flock) once no delegation is pending/running AND no child
+/// task is still live in the child registry, so short-lived
 /// `CronStore::open` callers (cronjob tool, tests) never block
-/// behind an idle registry. While a child is still running the
-/// runner — and its cancellation token — stay alive.
+/// behind an idle registry. Row state alone is not enough
+/// (Hexe #6 delegation timeout): a timed-out child's row is
+/// CAS-marked terminal (`cancelled`) while the child task may
+/// still be live (the named zombie in
+/// `delegate_settle_after_timeout`) — evicting then would drop
+/// the runner and its cancellation-token map while the child
+/// lives, so a second cancel could never reach it. While any
+/// child is live the runner — and its token — stay registered.
 fn delegate_drop_runner_if_idle(
     cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
 ) {
@@ -8174,7 +8436,15 @@ fn delegate_drop_runner_if_idle(
     };
     let any_live = runner
         .list_records()
-        .map(|rows| rows.iter().any(|row| !row.state.is_terminal()))
+        .map(|rows| {
+            rows.iter().any(|row| {
+                !row.state.is_terminal()
+                    || row
+                        .child_session_id
+                        .as_deref()
+                        .is_some_and(|session| hermes_agent::child_registry().is_live(session))
+            })
+        })
         .unwrap_or(false);
     if !any_live {
         *slot = None;
@@ -9822,6 +10092,10 @@ async fn run_one_turn_inner_ex_steer(
         Some(selected) => wrap_toolset_filter(gated, selected),
         None => gated,
     };
+    // `--enabled-toolsets`/`--disabled-toolsets` filters (R11):
+    // honored on the standard path after the `--toolsets`
+    // allowlist, exactly as the legacy runner honors them.
+    let registry = wrap_toolset_filters(registry, &overrides.toolset_filters);
     let registry: Arc<dyn hermes_contracts::ToolRegistry> = if deny_tools.is_empty() {
         registry
     } else {
@@ -11834,8 +12108,11 @@ struct LegacyRequest {
     reasoning: Option<String>,
     /// Preloaded skill bodies for a fresh session's first turn.
     skill_bodies: Vec<(String, String)>,
-    /// Resumed session id (`-r`/`-c`), already resolved in `main`.
-    session_id: Option<String>,
+    /// Deferred resume request (`-r`/`-c`, R11): resolved inside
+    /// `run_legacy` only after its credential preflight passes.
+    resume_request: Option<ResumeRequest>,
+    /// `--in` workspace scoping the deferred resume lookup.
+    resume_in_dir: Option<PathBuf>,
     /// `--yolo` bit applied to the context approvals at boot.
     yolo: bool,
 }
@@ -12032,8 +12309,24 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     if request.yolo {
         ctx.approvals.set_yolo(true);
     }
-    if let Some(session_id) = &request.session_id {
-        ctx.session_id = session_id.clone();
+    // Deferred resume lookup (R11): the credential preflight
+    // above has passed, so an unknown request now earns its
+    // named exit-1 error; keyless runs never reach here.
+    if let Some(resume) = &request.resume_request {
+        let paths = match effective_profile_paths(&resolver, profile) {
+            Ok(paths) => paths,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match resolve_resume_session(&paths.state_db, resume, request.resume_in_dir.as_deref()) {
+            Ok(session_id) => ctx.session_id = session_id,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     // Preloaded skills ride a fresh session's first (only) turn.
     let prompt = if request.skill_bodies.is_empty() {
@@ -18266,10 +18559,14 @@ fn run_mcp_at_home(home: &Path, args: McpArgs) -> ExitCode {
 async fn run_tui_subcommand(
     profile: &str,
     raw: &RawChatFlags,
-    resolved: &ResolvedChatFlags,
+    resolved: &mut ResolvedChatFlags,
 ) -> ExitCode {
     let refused: Option<&'static str> = if raw.toolsets.is_some() {
         Some("--toolsets")
+    } else if raw.enabled_toolsets.is_some() {
+        Some("--enabled-toolsets")
+    } else if raw.disabled_toolsets.is_some() {
+        Some("--disabled-toolsets")
     } else if !raw.skills.is_empty() {
         Some("--skills")
     } else if raw.query.is_some() {
@@ -18291,6 +18588,20 @@ async fn run_tui_subcommand(
             return ExitCode::FAILURE;
         }
     };
+    // Deferred resume lookup (R11): validation stayed
+    // database-free; resolve `--resume` once the context (and
+    // its store) is built, before the overrides apply it.
+    let resume_db = match effective_profile_paths(&resolver, profile) {
+        Ok(paths) => paths.state_db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = resolve_pending_resume(&resume_db, resolved) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     apply_chat_overrides(&mut ctx, raw, resolved);
     if let Some(provider) = &resolved.provider
         && provider != "auto"
@@ -18344,6 +18655,14 @@ async fn main() -> ExitCode {
     // refuse their heads. The module claims only its heads; anything
     // else falls through to the prescan/clap flow unchanged.
     if let Some((head, rest)) = tails_a_invocation(raw) {
+        // Leading global refusals gate the raw dispatch (Hexe #6
+        // R12): `--safe-mode`/`--tui` before the head refuse by
+        // name (exit 1/2, matching the clap path) instead of
+        // dispatching the verb live.
+        if let Some((code, line)) = raw_global_refusal(raw, &head) {
+            eprintln!("{line}");
+            return ExitCode::from(code);
+        }
         let profile = prescanned
             .clone()
             .unwrap_or_else(|| hermes_home::DEFAULT_PROFILE.to_owned());
@@ -18549,7 +18868,7 @@ async fn main() -> ExitCode {
     // database opens (chat family only: bare, `chat`, `tui`, and
     // the legacy runner reached from bare invocations).
     let chat_family = no_command || command_is_chat || command_is_tui;
-    let (raw_flags, resolved_flags) = if chat_family {
+    let (raw_flags, mut resolved_flags) = if chat_family {
         let mut raw = RawChatFlags::from_cli(&cli);
         if let Some(Command::Chat(chat)) = &cli.command {
             raw.merge_chat(chat);
@@ -18614,7 +18933,8 @@ async fn main() -> ExitCode {
             provider: resolved_flags.provider.clone(),
             reasoning: raw_flags.reasoning.clone(),
             skill_bodies: resolved_flags.skill_bodies.clone(),
-            session_id: resolved_flags.session_id.clone(),
+            resume_request: resolved_flags.resume_request.clone(),
+            resume_in_dir: resolved_flags.in_dir.clone(),
             yolo: raw_flags.yolo,
         };
         return run_legacy(&profile, request).await;
@@ -18638,7 +18958,7 @@ async fn main() -> ExitCode {
                 // surface was already refused once, pre-chdir, by
                 // the merged intent resolution in `main` — nothing
                 // prompt-shaped can reach this arm.
-                run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await
+                run_tui_subcommand(&profile, &raw_flags, &mut resolved_flags).await
             } else {
                 // Mode resolution: an explicit --oneshot value wins;
                 // bare --oneshot joins the following prompt words;
@@ -18690,6 +19010,20 @@ async fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
+                // Deferred resume lookup (R11): credential
+                // preflight passed above, so resolve `--resume`
+                // now (named exit-1 error for unknown requests).
+                let resume_db = match effective_profile_paths(&resolver, &profile) {
+                    Ok(paths) => paths.state_db,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Err(e) = resolve_pending_resume(&resume_db, &mut resolved_flags) {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
                 apply_chat_overrides(&mut ctx, &raw_flags, &resolved_flags);
                 let overrides = resolved_flags.overrides();
                 if let Some(prompt) = oneshot_prompt {
@@ -18891,7 +19225,7 @@ async fn main() -> ExitCode {
                 },
             }
         }
-        Command::Tui => run_tui_subcommand(&profile, &raw_flags, &resolved_flags).await,
+        Command::Tui => run_tui_subcommand(&profile, &raw_flags, &mut resolved_flags).await,
         Command::Acp(args) => run_acp(&args, &profile).await,
         Command::Update(args) => run_update(&args, &profile),
         Command::RestartServices(args) => run_restart_services(&args),
@@ -19583,6 +19917,7 @@ impl hermes_acp::AgentFactory for AcpChatAgentFactory {
         let overrides = ChatOverrides {
             provider: None,
             toolsets: None,
+            toolset_filters: legacy_tools::ToolsetFilters::default(),
             skill_bodies: Vec::new(),
         };
         let concrete = cli_tool_registry_with_runner(
@@ -19987,6 +20322,48 @@ mod tests {
         );
         assert_eq!(extract_profile(&argv(&["--profile"])), None);
         assert_eq!(extract_profile(&argv(&["chat"])), None);
+    }
+
+    #[test]
+    fn profile_prescan_honors_leading_position_only() {
+        // Hexe #6 R12: the profile extractor shares the one
+        // argument-role parse — subcommand data, option values,
+        // and tokens after `--` never select a profile.
+        // `send --file -pfoo`: `-pfoo` is the `--file` value in
+        // subcommand position; the selected (default) profile
+        // keeps the send, not a phantom `foo` profile.
+        assert_eq!(
+            extract_profile(&argv(&[
+                "send", "--file", "-pfoo", "--to", "telegram", "hi"
+            ])),
+            None
+        );
+        // `-p` after the subcommand is the subcommand's own token.
+        assert_eq!(extract_profile(&argv(&["send", "-p", "foo", "hi"])), None);
+        assert_eq!(extract_profile(&argv(&["chat", "-pfoo"])), None);
+        // Tokens after `--` are data, never a selection.
+        assert_eq!(extract_profile(&argv(&["--", "-pfoo"])), None);
+        assert_eq!(
+            extract_profile(&argv(&["-p", "coder", "--", "--profile=other"])).as_deref(),
+            Some("coder")
+        );
+        // Values of known value flags are consumed by their flag,
+        // never read as a profile (leading position included).
+        assert_eq!(extract_profile(&argv(&["--model", "-pfoo", "chat"])), None);
+        // Leading global position still selects, in every spelling,
+        // and the first selection wins over later leading ones.
+        assert_eq!(
+            extract_profile(&argv(&["--safe-mode", "-p", "coder", "send", "hi"])).as_deref(),
+            Some("coder")
+        );
+        assert_eq!(
+            extract_profile(&argv(&["-pcoder", "send", "hi"])).as_deref(),
+            Some("coder")
+        );
+        assert_eq!(
+            extract_profile(&argv(&["--profile=coder", "send", "hi"])).as_deref(),
+            Some("coder")
+        );
     }
 
     #[test]
@@ -20444,6 +20821,70 @@ mod tests {
         assert!(
             names(&["file", "terminal"]).len() == 6,
             "union of plain toolsets"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrap_toolset_filters_honored_on_standard_path() {
+        // Hexe #6 R11: `--enabled-toolsets`/`--disabled-toolsets`
+        // honored on the standard path with legacy semantics —
+        // enabled union (or all), disabled subtracted last —
+        // enforced at BOTH list and dispatch.
+        let names = |filters: legacy_tools::ToolsetFilters| -> Vec<String> {
+            let registry: Arc<dyn hermes_contracts::ToolRegistry> =
+                Arc::new(legacy_probe_registry().expect("probe registry"));
+            wrap_toolset_filters(registry, &filters)
+                .list()
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        };
+        // Disabled filter excludes the toolset's tools.
+        let disabled = names(legacy_tools::ToolsetFilters {
+            enabled: None,
+            disabled: Some(vec!["terminal".to_owned()]),
+        });
+        assert!(!disabled.contains(&"terminal".to_owned()), "{disabled:?}");
+        assert!(
+            !disabled.contains(&"process_manage".to_owned()),
+            "{disabled:?}"
+        );
+        assert!(disabled.contains(&"read_file".to_owned()), "{disabled:?}");
+        // Enabled restricts to the union; disabled still subtracts.
+        let enabled = names(legacy_tools::ToolsetFilters {
+            enabled: Some(vec!["file".to_owned(), "terminal".to_owned()]),
+            disabled: Some(vec!["terminal".to_owned()]),
+        });
+        assert_eq!(
+            enabled,
+            vec!["patch", "read_file", "search_files", "write_file"],
+            "enabled union minus disabled"
+        );
+        // Absent filters pass through untouched.
+        let all = names(legacy_tools::ToolsetFilters::default());
+        assert_eq!(all.len(), 6, "{all:?}");
+        // Dispatch of an excluded tool is refused by the filter,
+        // never reaching the inner registry.
+        let registry: Arc<dyn hermes_contracts::ToolRegistry> =
+            Arc::new(legacy_probe_registry().expect("probe registry"));
+        let filtered = wrap_toolset_filters(
+            registry,
+            &legacy_tools::ToolsetFilters {
+                enabled: None,
+                disabled: Some(vec!["terminal".to_owned()]),
+            },
+        );
+        let out = filtered
+            .dispatch(hermes_contracts::ToolCall {
+                name: "terminal".to_owned(),
+                arguments: serde_json::json!({"command": "echo hi"}),
+            })
+            .await
+            .expect("dispatch");
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(
+            out["error"].as_str().expect("error").contains("terminal"),
+            "{out}"
         );
     }
 
@@ -23763,6 +24204,164 @@ mod tests {
         }
     }
 
+    /// Stubborn blocking turn for the zombie-retention test:
+    /// registers live like a real child turn but ignores its
+    /// cancellation token entirely, finishing only when the test
+    /// releases the gate.
+    struct StubbornTurn {
+        session_id: String,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_cron::TurnFn for StubbornTurn {
+        async fn run_turn(
+            &self,
+            _prompt: &str,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<String, String> {
+            let _inbox = hermes_agent::register_child(&self.session_id, cancel);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !self.released.load(std::sync::atomic::Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            hermes_agent::unregister_child(&self.session_id);
+            Ok("stubborn child finished".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_timeout_zombie_keeps_runner_until_child_exits() {
+        // Hexe #6 delegation timeout: cancel marks the row
+        // terminal first, so a still-live stubborn child is a
+        // zombie — the confirmation detail names it, the shared
+        // runner (and its cancellation-token map) stays
+        // registered while the child lives, and only the child's
+        // actual exit releases the slot.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let runner = delegate_runner_for(home, &cell).expect("runner");
+        let session = "delegate-stubborn-test";
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let id = runner
+            .spawn(
+                hermes_cron::DelegateRequest {
+                    id: None,
+                    prompt: "stubborn task".to_owned(),
+                    parent_session: Some("parent-session".to_owned()),
+                    child_session_id: Some(session.to_owned()),
+                },
+                Arc::new(StubbornTurn {
+                    session_id: session.to_owned(),
+                    released: released.clone(),
+                }),
+            )
+            .expect("spawn");
+        // Wait until the child is live-registered and running.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let live = hermes_agent::child_registry().is_live(session);
+            let state = runner.result(&id).expect("result").state;
+            if live && state == hermes_cron::DelegationState::Running {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child never went live (live={live}, state={state:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Timeout settle: row terminal (cancelled) but the child
+        // task itself is still live — confirmation must NAME the
+        // zombie instead of claiming the slot released.
+        let (state, detail) =
+            delegate_settle_after_timeout(&runner, &id, Duration::from_millis(300)).await;
+        assert_eq!(state, hermes_cron::DelegationState::Cancelled, "{detail}");
+        assert!(
+            detail.contains("still live"),
+            "zombie must be named, not confirmed away: {detail}"
+        );
+        // Idle-drop must NOT evict the runner while the child is
+        // live: the token map stays reachable (second cancel
+        // still lands on the retained runner) and status/list
+        // keep reading through it.
+        delegate_drop_runner_if_idle(&cell);
+        assert!(
+            delegate_cached_runner(&cell).is_some(),
+            "runner retained while the zombie child lives"
+        );
+        assert!(
+            runner.cancel(&id).is_ok(),
+            "second cancel reaches the retained runner"
+        );
+        let payload = delegate_list_payload(
+            home,
+            "parent-session",
+            &cell,
+            "list",
+            &serde_json::json!({}),
+        );
+        assert_eq!(payload["success"], true, "{payload}");
+        assert_eq!(payload["count"], 1, "{payload}");
+        // Release the child: it exits and unregisters, and only
+        // then does the idle-drop release the runner slot.
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hermes_agent::child_registry().is_live(session) {
+            assert!(Instant::now() < deadline, "child never exited");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        delegate_drop_runner_if_idle(&cell);
+        assert!(
+            delegate_cached_runner(&cell).is_none(),
+            "runner released only after the child actually exited"
+        );
+    }
+
+    #[test]
+    fn delegate_records_readonly_succeeds_while_writer_held() {
+        // Hexe #6 delegation timeout (read path): with the
+        // `cron.db` writer store held open (its flock taken), an
+        // uncached list/status must still answer through the
+        // read-only door — never opening (or blocking behind)
+        // the writer — and must cache nothing in the cell.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let writer = hermes_cron::CronStore::open(&home.join("cron.db")).expect("writer store");
+        writer
+            .create_delegation(
+                "held-1",
+                "held-writer task",
+                Some("parent-session"),
+                &jiff::ZonedDateTime::now(),
+            )
+            .expect("seed delegation");
+        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_cell = cell.clone();
+        let thread_home = home.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(delegate_records_readonly(&thread_home, &thread_cell));
+        });
+        let rows = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("read-only list must not block behind the held writer")
+            .expect("read-only list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "held-1");
+        assert_eq!(rows[0].prompt, "held-writer task");
+        assert!(
+            delegate_cached_runner(&cell).is_none(),
+            "read-only list caches no runner/writer"
+        );
+        drop(writer);
+    }
+
     #[test]
     fn kanban_promote_and_dispatch_dry_runs_do_not_mutate() {
         // B6-9 task 1: promote --dry-run validates via the kernel
@@ -24349,6 +24948,120 @@ mod tests {
     }
 
     #[test]
+    fn validate_chat_flags_defers_resume_and_validates_toolset_filters() {
+        // Hexe #6 R11: validation is database-free — an unknown
+        // resume target does NOT error here (it defers), and the
+        // `--enabled-toolsets`/`--disabled-toolsets` pair is
+        // validated with the legacy runner's exit-2 semantics so
+        // the standard `--message` path can honor it.
+        let raw = RawChatFlags {
+            resume: Some("no-such-session".to_owned()),
+            enabled_toolsets: Some("nosuchset".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = validate_chat_flags(&raw, "default").expect_err("unknown enabled");
+        assert_eq!(code, 2);
+        assert!(line.contains("Unknown toolset: nosuchset"), "{line}");
+        let raw = RawChatFlags {
+            disabled_toolsets: Some("alsonotreal".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let (code, line) = validate_chat_flags(&raw, "default").expect_err("unknown disabled");
+        assert_eq!(code, 2);
+        assert!(line.contains("Unknown toolset: alsonotreal"), "{line}");
+        // Valid pair + deferred resume: everything resolves
+        // without any profile path or database being touched.
+        let raw = RawChatFlags {
+            resume: Some("no-such-session".to_owned()),
+            enabled_toolsets: Some("file, terminal".to_owned()),
+            disabled_toolsets: Some("terminal".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let resolved = validate_chat_flags(&raw, "default").expect("deferred resume validates");
+        assert_eq!(
+            resolved.session_id, None,
+            "resume not resolved in validation"
+        );
+        assert!(
+            matches!(resolved.resume_request, Some(ResumeRequest::ByName(_))),
+            "resume request rides deferred: {:?}",
+            resolved.resume_request
+        );
+        assert_eq!(
+            resolved.toolset_filters.enabled,
+            Some(vec!["file".to_owned(), "terminal".to_owned()])
+        );
+        assert_eq!(
+            resolved.toolset_filters.disabled,
+            Some(vec!["terminal".to_owned()])
+        );
+    }
+
+    #[test]
+    fn resume_resolution_defers_until_credential_preflight_passes() {
+        // Hexe #6 R11 ordering, replaying the standard dispatch
+        // over a temp home: keyless `--resume` refuses on the
+        // missing key BEFORE any resume lookup or store open
+        // (no state.db created); with a key, the preflight
+        // passes and the unknown id earns its named error.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        std::fs::write(home.join("config.yaml"), "model:\n  default: gpt-4o-mini\n")
+            .expect("config");
+        let env = ScopedEnv::cleared(&TRANSPORT_ENV_KEYS);
+        let resolver = HomeResolver::new(FakeEnv {
+            home: PathBuf::from("/home/tester"),
+            hermes_home: Some(home.to_string_lossy().into_owned()),
+        });
+        let raw = RawChatFlags {
+            resume: Some("no-such-session".to_owned()),
+            query: Some("hello".to_owned()),
+            ..RawChatFlags::default()
+        };
+        let mut resolved = validate_chat_flags(&raw, "default").expect("database-free validation");
+        let state_db = home.join("state.db");
+        // Keyless: the credential preflight refuses first — the
+        // no-key error wins over the unknown-resume error and no
+        // store is opened.
+        let err = build_chat_context_preflight(
+            &resolver,
+            "default",
+            Some(ChatTransportPreflight::Standard {
+                model_override: resolved.model_override.clone(),
+                provider_override: resolved.provider.clone(),
+            }),
+        )
+        .err()
+        .expect("keyless preflight refuses");
+        assert!(err.contains("OPENAI_API_KEY"), "no-key error wins: {err}");
+        assert!(
+            !err.contains("no such session"),
+            "unknown-resume error must not surface first: {err}"
+        );
+        assert!(!state_db.exists(), "no store opened on refusal");
+        assert_eq!(resolved.session_id, None, "resume still deferred");
+        // Keyed: preflight passes (store opens), then the deferred
+        // resume lookup names the unknown session (exit-1 line).
+        env.set("HERMES_LLM_API_KEY", "test-resume-key");
+        let ctx = build_chat_context_preflight(
+            &resolver,
+            "default",
+            Some(ChatTransportPreflight::Standard {
+                model_override: resolved.model_override.clone(),
+                provider_override: resolved.provider.clone(),
+            }),
+        )
+        .expect("keyed preflight passes");
+        drop(ctx);
+        let paths = effective_profile_paths(&resolver, "default").expect("paths");
+        let err = resolve_pending_resume(&paths.state_db, &mut resolved)
+            .expect_err("unknown resume id still named");
+        assert!(err.contains("no such session"), "{err}");
+        assert!(err.contains("no-such-session"), "{err}");
+        assert_eq!(resolved.session_id, None);
+    }
+
+    #[test]
     fn resume_request_and_resolution_over_seeded_store() {
         use hermes_store::SessionRepo;
         assert!(matches!(
@@ -24889,6 +25602,55 @@ mod tests {
     }
 
     #[test]
+    fn raw_global_refusal_gates_leading_safe_mode_and_tui() {
+        // Hexe #6 R12: leading `--safe-mode`/`--tui` (global
+        // scope, before the head) refuse the raw dispatch by
+        // name with the clap path's exit codes instead of being
+        // silently ignored while the verb dispatches live.
+        let (code, line) = raw_global_refusal(
+            &argv(&["--safe-mode", "send", "--to", "telegram", "hi"]),
+            "send",
+        )
+        .expect("leading safe-mode refuses");
+        assert_eq!(code, 1);
+        assert!(line.contains("--safe-mode"), "{line}");
+        let (code, line) =
+            raw_global_refusal(&argv(&["-p", "coder", "--safe-mode", "send", "hi"]), "send")
+                .expect("leading safe-mode after -p refuses");
+        assert_eq!(code, 1);
+        assert!(line.contains("--safe-mode"), "{line}");
+        let (code, line) =
+            raw_global_refusal(&argv(&["--tui", "send", "--to", "telegram", "hi"]), "send")
+                .expect("leading tui refuses");
+        assert_eq!(code, 2);
+        assert!(line.contains("--tui"), "{line}");
+        assert!(line.contains("send"), "{line}");
+        // `--safe-mode` wins when both lead (refused-flag order).
+        let (code, _) = raw_global_refusal(&argv(&["--tui", "--safe-mode", "send", "hi"]), "send")
+            .expect("both leading refuses");
+        assert_eq!(code, 1);
+        // After the head these are the subcommand's own tokens:
+        // the gate does not fire (the verb handler owns them).
+        assert_eq!(
+            raw_global_refusal(&argv(&["send", "--safe-mode", "hi"]), "send"),
+            None
+        );
+        assert_eq!(
+            raw_global_refusal(&argv(&["send", "--tui", "hi"]), "send"),
+            None
+        );
+        // No leading refusals: dispatch proceeds.
+        assert_eq!(
+            raw_global_refusal(&argv(&["send", "--to", "telegram", "hi"]), "send"),
+            None
+        );
+        assert_eq!(
+            raw_global_refusal(&argv(&["-p", "coder", "send", "hi"]), "send"),
+            None
+        );
+    }
+
+    #[test]
     fn tails_a_invocation_claims_only_delivered_raw_heads() {
         assert_eq!(
             tails_a_invocation(&argv(&["send", "--to", "telegram", "hi"])),
@@ -25010,6 +25772,93 @@ mod tests {
         assert_eq!(prescan_unknown_subverb(&argv(&["config", "--help"])), None);
         assert_eq!(prescan_unknown_subverb(&argv(&["--oneshot", "hi"])), None);
         assert_eq!(prescan_unknown_subverb(&argv(&["hello", "world"])), None);
+    }
+
+    #[test]
+    fn prescan_tails_c_heads_canonical_and_bogus() {
+        // Canonical spellings and aliases defer to clap (prescan passes).
+        for (head, verb) in [
+            ("vault", "add"),
+            ("vault", "list"),
+            ("vault", "rm"),
+            ("vault", "sources"),
+            ("vault", "key"),
+            ("secrets", "bitwarden"),
+            ("secrets", "bw"),
+            ("secrets", "onepassword"),
+            ("secrets", "op"),
+            ("secrets", "1password"),
+            ("egress", "install"),
+            ("egress", "setup"),
+            ("egress", "start"),
+            ("egress", "status"),
+            ("egress", "config"),
+            ("browser", "close-profile"),
+            ("browser", "export-signins"),
+            ("connectors", "list"),
+            ("connectors", "ls"),
+            ("connectors", "accounts"),
+            ("connectors", "connect"),
+            ("connectors", "rename"),
+            ("connectors", "disconnect"),
+            ("computer-use", "install"),
+            ("computer-use", "status"),
+            ("computer-use", "doctor"),
+            ("computer-use", "permissions"),
+            ("computer-use", "screen"),
+            ("pets", "list"),
+            ("pets", "show"),
+            ("pets", "off"),
+            ("pets", "doctor"),
+            ("plugins", "check-updates"),
+            ("plugins", "check"),
+            ("plugins", "idle-tasks"),
+            ("plugins", "idle"),
+            ("plugins", "pack"),
+            ("plugins", "auto-update"),
+            ("plugins", "autoupdate"),
+            ("plugins", "remove"),
+            ("plugins", "rm"),
+            ("plugins", "uninstall"),
+            ("plugins", "list"),
+            ("plugins", "ls"),
+            ("plugins", "show"),
+            ("plugins", "info"),
+            ("plugins", "config"),
+            ("plugins", "configure"),
+            ("plugins", "settings"),
+        ] {
+            assert_eq!(
+                prescan_unknown_subverb(&argv(&[head, verb])),
+                None,
+                "{head} {verb} is a known sub-verb"
+            );
+        }
+        // Bogus sub-verbs under each C-tail head refuse by name.
+        for head in [
+            "vault",
+            "secrets",
+            "egress",
+            "browser",
+            "connectors",
+            "computer-use",
+            "pets",
+            "plugins",
+        ] {
+            assert_eq!(
+                prescan_unknown_subverb(&argv(&[head, "frobnicate"])),
+                Some(format!("{head} frobnicate")),
+                "{head} frobnicate refuses by name"
+            );
+            let notice = unknown_subverb_notice(&format!("{head} frobnicate"));
+            assert!(
+                notice.starts_with(&format!(
+                    "{head} frobnicate is not available in this build: "
+                )),
+                "{notice}"
+            );
+            assert!(notice.ends_with("Nothing was changed."), "{notice}");
+        }
     }
 
     fn seed_config_home() -> (tempfile::TempDir, PathBuf) {

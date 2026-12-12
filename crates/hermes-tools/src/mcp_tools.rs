@@ -52,9 +52,11 @@
 //! possibly partially executed tool, and never fake success.
 //! Dropping the last handler (e.g. dropping the registry) kills
 //! the spawned server. Reader lines, the pending-message queue,
-//! pipe writes, and structured results are all bounded during
-//! I/O (see the `MAX_*` constants); oversize server output is a
-//! named error and the connection respawns on the next call.
+//! pipe writes, structured results, and tool discovery (pages,
+//! tool count, and cumulative description/schema bytes across
+//! pages — see the `MAX_*` constants) are all bounded during
+//! I/O; oversize server output is a named error and the
+//! connection respawns on the next call.
 //!
 //! Named unsupported surface: HTTP/SSE transports and OAuth (a
 //! config selecting them fails registration by name), server-
@@ -87,6 +89,18 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const DEFAULT_MCP_TOOL_TIMEOUT_SECS: u64 = 300;
 /// Max `tools/list` pages followed (upstream `_MCP_LIST_MAX_PAGES`).
 const MAX_LIST_PAGES: usize = 50;
+/// Max tools accumulated across all discovery pages. The page
+/// cap alone bounds nothing when a server returns many small
+/// tools per page, so discovery also stops at this count.
+const MAX_DISCOVERED_TOOLS: usize = 1024;
+/// Cumulative accounted bytes of discovered tool names,
+/// descriptions, and input schemas across all pages. A server
+/// returning 50 pages of large schemas/descriptions is stopped
+/// here long before the retained listing (and the proxy's
+/// tool-list payload built from it) can grow without bound;
+/// exceeding either budget is a named truncation error and no
+/// tools from that listing are registered.
+const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
 /// Hard cap on one rendered MCP text result (upstream
 /// `_MCP_HARD_RESULT_CAP_CHARS`, `tools/mcp/schema.py:487`).
 const HARD_RESULT_CAP_CHARS: usize = 2_000_000;
@@ -240,6 +254,31 @@ fn normalize_mcp_schema(schema: &Value) -> Value {
         }
     }
     Value::Object(map)
+}
+
+/// Accounted size of one JSON value for the discovery budget:
+/// string bytes plus structural overhead, summed with
+/// saturation so a hostile schema cannot wrap the counter.
+/// Depth is bounded by the parser's own nesting limit.
+fn json_accounted_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(n) => n.to_string().len(),
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(json_accounted_bytes(item) + 1)
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (key, val)| {
+            acc.saturating_add(key.len() + 3 + json_accounted_bytes(val))
+        }),
+    }
 }
 
 /// One tool as listed by a server (`tools/list` entry shape kept
@@ -845,9 +884,13 @@ impl McpClient {
     }
 
     /// `tools/list` across all pages (cursor pagination, capped at
-    /// [`MAX_LIST_PAGES`]) under the caller's `deadline` — connect,
-    /// handshake, every page, and every write share the one
-    /// call-start budget. Caller holds the state lock.
+    /// [`MAX_LIST_PAGES`] pages, [`MAX_DISCOVERED_TOOLS`] tools, and
+    /// [`MAX_DISCOVERY_BYTES`] accounted bytes of names, descriptions,
+    /// and schemas, cumulative across pages) under the caller's
+    /// `deadline` — connect, handshake, every page, and every write
+    /// share the one call-start budget. Exceeding a discovery budget
+    /// truncates discovery with a named error before the next entry
+    /// is retained. Caller holds the state lock.
     fn list_blocking_locked(
         &self,
         state: &mut ClientState,
@@ -855,6 +898,7 @@ impl McpClient {
     ) -> Result<Vec<ListedTool>, String> {
         let conn = self.ensure_conn(state, deadline)?;
         let mut tools = Vec::new();
+        let mut accounted_bytes: usize = 0;
         let mut cursor: Option<String> = None;
         for _page in 0..MAX_LIST_PAGES {
             let params = match &cursor {
@@ -891,6 +935,34 @@ impl McpClient {
                 let Some(raw_name) = entry.get("name").and_then(Value::as_str) else {
                     continue;
                 };
+                if tools.len() >= MAX_DISCOVERED_TOOLS {
+                    return Err(format!(
+                        "mcp server '{}' tools/list discovery budget exceeded and was \
+                         truncated: more than {MAX_DISCOVERED_TOOLS} tools listed; \
+                         refusing to accumulate further tools",
+                        self.spec.name
+                    ));
+                }
+                let cost = raw_name
+                    .len()
+                    .saturating_add(
+                        entry
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map_or(0, |d| d.len()),
+                    )
+                    .saturating_add(entry.get("inputSchema").map_or(4, json_accounted_bytes));
+                if accounted_bytes.saturating_add(cost) > MAX_DISCOVERY_BYTES {
+                    return Err(format!(
+                        "mcp server '{}' tools/list discovery budget exceeded and was \
+                         truncated: accounted {accounted_bytes} bytes of tool \
+                         names/descriptions/schemas so far, next tool adds {cost} bytes, \
+                         exceeding the {MAX_DISCOVERY_BYTES}-byte discovery cap; \
+                         refusing to accumulate further tools",
+                        self.spec.name
+                    ));
+                }
+                accounted_bytes = accounted_bytes.saturating_add(cost);
                 tools.push(ListedTool {
                     raw_name: raw_name.to_string(),
                     description: entry
@@ -1496,7 +1568,25 @@ for line in sys.stdin:
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "fake", "version": "0.1"}}})
     elif method == "tools/list":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+        mode = sys.argv[3] if len(sys.argv) > 3 else None
+        if mode in ("paginate-bytes", "paginate-count"):
+            params = msg.get("params") or {}
+            cursor = params.get("cursor")
+            start = int(cursor) if cursor else 0
+            if mode == "paginate-bytes":
+                page = [{"name": "tool%d" % (start + i), "description": "d" * 8000,
+                         "inputSchema": {"type": "object", "properties": {}}}
+                        for i in range(20)]
+                nxt = start + 20
+            else:
+                page = [{"name": "tool%d" % (start + i), "description": "small",
+                         "inputSchema": {"type": "object", "properties": {}}}
+                        for i in range(100)]
+                nxt = start + 100
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "tools": page, "nextCursor": str(nxt)}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
     elif method == "tools/call":
         params = msg.get("params") or {}
         name = params.get("name")
@@ -2076,6 +2166,69 @@ for line in sys.stdin:
             vec!["mcp__collider__call".to_string()],
             "only the proxy placeholder from this server may exist"
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_byte_budget_truncates_paginated_listing() {
+        let env = fake_env();
+        let mut config = fake_config(&env, "pager", 10);
+        config.args.push("paginate-bytes".to_string());
+        let registry = HermesToolRegistry::new();
+        registry.register_mcp_tools(vec![config]).expect("register");
+        // 20 tools/page x 8000-byte descriptions with a cursor that
+        // never ends: the 50-page cap alone would retain ~26 MB of
+        // descriptions/schemas, so the cumulative byte budget must
+        // truncate discovery first, with a named error, and register
+        // none of the server's tools.
+        let envelope = call(&registry, "mcp__pager__call", json!({})).await;
+        assert_error_contains(&envelope, "discovery budget exceeded");
+        assert_error_contains(&envelope, "truncated");
+        assert_error_contains(&envelope, "byte discovery cap");
+        let body = envelope.to_string();
+        assert!(
+            !body.contains("50 pages"),
+            "byte budget must trip before the page cap: {body}"
+        );
+        assert!(
+            body.len() < 5000,
+            "error payload stays bounded despite megabytes streamed: {} bytes",
+            body.len()
+        );
+        assert!(
+            registry.describe("mcp__pager__tool0").is_none(),
+            "no tools registered from a truncated listing"
+        );
+        let names: Vec<String> = registry.list().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["mcp__pager__call".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn discovery_tool_count_budget_truncates_paginated_listing() {
+        let env = fake_env();
+        let mut config = fake_config(&env, "pager", 10);
+        config.args.push("paginate-count".to_string());
+        let registry = HermesToolRegistry::new();
+        registry.register_mcp_tools(vec![config]).expect("register");
+        // 100 tiny tools/page with a cursor that never ends: byte
+        // use stays far below the cap, so the tool-count budget is
+        // what must truncate discovery (at page 11, not 50).
+        let envelope = call(&registry, "mcp__pager__call", json!({})).await;
+        assert_error_contains(&envelope, "discovery budget exceeded");
+        assert_error_contains(
+            &envelope,
+            &format!("more than {MAX_DISCOVERED_TOOLS} tools"),
+        );
+        let body = envelope.to_string();
+        assert!(
+            !body.contains("byte discovery cap"),
+            "count budget, not byte budget, must trip: {body}"
+        );
+        assert!(
+            registry.describe("mcp__pager__tool0").is_none(),
+            "no tools registered from a truncated listing"
+        );
+        let names: Vec<String> = registry.list().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["mcp__pager__call".to_string()]);
     }
 
     #[cfg(unix)]

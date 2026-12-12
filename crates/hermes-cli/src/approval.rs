@@ -8,13 +8,19 @@
 //! command (H3): bytes fed to an already-running interpreter
 //! are instructions that never received launch-time review.
 //! Raw browser control enters the same spirit of gate (H6):
-//! `browser_cdp` calls and `browser_exec` `eval`/`code` actions
-//! are approval-required at Dangerous-risk presentation keyed
-//! by browser class, because raw CDP and page JavaScript drive
-//! the configured browser outside the handler's `goto`
-//! private-network check. Other `browser_exec` actions
-//! (`goto`/`text`/`screenshot`/`click`/`fill_input`) delegate;
-//! `goto`'s private-target refusal stays in the tool handler.
+//! `browser_cdp` calls and `browser_exec` `eval`/`code`/`click`/
+//! `fill_input` actions are approval-required at
+//! Dangerous-risk presentation keyed by browser class, because
+//! raw CDP, page JavaScript, element clicks (form submits,
+//! navigation, authenticated-session actions), and typed input
+//! drive the configured browser outside the handler's `goto`
+//! private-network check. The remaining `browser_exec` actions
+//! (`goto`/`text`/`screenshot`) delegate; `goto`'s
+//! private-target refusal stays in the tool handler and checks
+//! only the initial URL — Chromium-internal redirects can
+//! still leave that checked target, a residual no gate at
+//! this layer can re-check. `fill_input` previews show the
+//! selector and text length only, never the typed value.
 //!
 //! Non-terminal tools otherwise delegate untouched. Terminal calls without a
 //! usable `command` argument also delegate, so the inner terminal
@@ -1188,14 +1194,18 @@ impl GatedRegistry {
     }
 
     /// Gate one raw-browser-control dispatch (H6): `browser_cdp`
-    /// (any method) and `browser_exec` `eval`/`code` actions run
-    /// the normal approval-class gate keyed by browser class —
-    /// yolo/off, the persisted allowlist, and session grants
-    /// dispatch without prompting; otherwise a Dangerous-risk
-    /// prompt (redacted preview) races the turn. Everything else
-    /// browser-shaped delegates untouched, so `goto` keeps its
-    /// handler-side private-network refusal and read actions
-    /// keep their current behavior.
+    /// (any method) and `browser_exec` `eval`/`code`/`click`/
+    /// `fill_input` actions run the normal approval-class gate
+    /// keyed by browser class — yolo/off, the persisted
+    /// allowlist, and session grants dispatch without
+    /// prompting; an unattended snapshot blocks; otherwise a
+    /// Dangerous-risk prompt (redacted preview) races the
+    /// turn, and a non-interactive prompt channel fails
+    /// closed. Everything else browser-shaped delegates
+    /// untouched, so `goto` keeps its handler-side
+    /// private-network refusal (initial URL only; internal
+    /// redirects are beyond this layer) and read actions keep
+    /// their current behavior.
     async fn dispatch_browser(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
         let Some((class_key, preview)) = browser_approval_preview(&call.name, &call.arguments)
         else {
@@ -1309,9 +1319,10 @@ impl ToolRegistry for GatedRegistry {
             call.name.as_str(),
             hermes_tools::BROWSER_CDP_NAME | hermes_tools::BROWSER_EXEC_NAME
         ) {
-            // Raw CDP and page-JS evaluation drive the configured
-            // browser outside the handler's goto network check
-            // (H6): approval-required like terminal-class tools.
+            // Raw CDP, page-JS evaluation, clicks, and typed
+            // input drive the configured browser outside the
+            // handler's goto network check (H6):
+            // approval-required like terminal-class tools.
             // Ungated browser_exec actions delegate inside
             // `dispatch_browser`.
             return self.dispatch_browser(call).await;
@@ -1340,6 +1351,18 @@ const BROWSER_CDP_APPROVAL_KEY: &str = "browser_cdp";
 const BROWSER_EVAL_APPROVAL_KEY: &str = "browser_eval";
 /// Allowlist/session-grant key for `browser_exec` `code` calls.
 const BROWSER_CODE_APPROVAL_KEY: &str = "browser_code";
+/// Allowlist/session-grant key for `browser_exec` `click` actions:
+/// a click can submit forms, navigate, or act inside an
+/// authenticated browser session.
+const BROWSER_CLICK_APPROVAL_KEY: &str = "browser_click";
+/// Allowlist/session-grant key for `browser_exec` `fill_input`
+/// actions: typed input can carry credentials or form data.
+const BROWSER_FILL_INPUT_APPROVAL_KEY: &str = "browser_fill_input";
+/// Allowlist/session-grant key for a `browser_exec` `fill_form`
+/// action. No such handler action exists in the Rust tree today;
+/// the class is reserved so a future multi-field fill is gated
+/// from the start rather than inheriting the ungated pass-through.
+const BROWSER_FILL_FORM_APPROVAL_KEY: &str = "browser_fill_form";
 /// Approval-preview character cap (the card shows the preview,
 /// not an unbounded expression/parameter blob).
 const BROWSER_PREVIEW_MAX_CHARS: usize = 2_000;
@@ -1348,11 +1371,18 @@ const BROWSER_PREVIEW_MAX_CHARS: usize = 2_000;
 /// or `None` when the call delegates untouched. Every
 /// `browser_cdp` call is classed (raw CDP can navigate, evaluate,
 /// or capture outside the `goto` check); `browser_exec` classes
-/// only its `code` parameter (checked first, mirroring the
-/// handler) and its `eval` action with a usable expression.
-/// `goto`/`text`/`screenshot`/`click`/`fill_input` and an
-/// `eval` without an expression delegate so the handler keeps
-/// its network policy and validation errors.
+/// its `code` parameter (checked first, mirroring the handler),
+/// its `eval` action with a usable expression, and its
+/// state-changing `click`/`fill_input` actions (plus a
+/// defensive `fill_form` class; no such handler action exists
+/// yet). Clicks submit forms and act in authenticated
+/// sessions; fills type caller-supplied values that may be
+/// credentials, so their previews show the selector (and, for
+/// fills, the value length) only — never the typed value; the
+/// shared redaction pass in `dispatch_browser` still runs on
+/// the preview. `goto`/`text`/`screenshot` and an `eval`
+/// without an expression delegate so the handler keeps its
+/// network policy and validation errors.
 fn browser_approval_preview(name: &str, arguments: &serde_json::Value) -> Option<(String, String)> {
     let preview = match name {
         hermes_tools::BROWSER_CDP_NAME => {
@@ -1381,17 +1411,50 @@ fn browser_approval_preview(name: &str, arguments: &serde_json::Value) -> Option
                 let action = arguments
                     .get("action")
                     .and_then(serde_json::Value::as_str)?;
-                if !action.trim().eq_ignore_ascii_case("eval") {
-                    return None;
-                }
-                let expression = arguments
-                    .get("expression")
+                let selector = arguments
+                    .get("selector")
                     .and_then(serde_json::Value::as_str)
-                    .filter(|e| !e.trim().is_empty())?;
-                (
-                    BROWSER_EVAL_APPROVAL_KEY.to_owned(),
-                    format!("browser_exec eval: {expression}"),
-                )
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("<missing selector>");
+                match action.trim().to_ascii_lowercase().as_str() {
+                    "eval" => {
+                        let expression = arguments
+                            .get("expression")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|e| !e.trim().is_empty())?;
+                        (
+                            BROWSER_EVAL_APPROVAL_KEY.to_owned(),
+                            format!("browser_exec eval: {expression}"),
+                        )
+                    }
+                    "click" => (
+                        BROWSER_CLICK_APPROVAL_KEY.to_owned(),
+                        format!("browser_exec click: {selector}"),
+                    ),
+                    "fill_input" => {
+                        // Never preview the typed value: it may
+                        // be a credential. The selector and the
+                        // value length are the approvable facts;
+                        // secret patterns in the selector still
+                        // pass through the redaction pass.
+                        let text_len = arguments
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .map_or(0, |text| text.chars().count());
+                        (
+                            BROWSER_FILL_INPUT_APPROVAL_KEY.to_owned(),
+                            format!(
+                                "browser_exec fill_input: {selector} \
+                                 ({text_len} chars, value redacted)"
+                            ),
+                        )
+                    }
+                    "fill_form" => (
+                        BROWSER_FILL_FORM_APPROVAL_KEY.to_owned(),
+                        format!("browser_exec fill_form: {selector} (values redacted)"),
+                    ),
+                    _ => return None,
+                }
             }
         }
         _ => return None,
@@ -2175,8 +2238,10 @@ mod tests {
     async fn browser_goto_and_read_actions_pass_gate_to_handler() {
         // Public goto passes the gate to the handler (whose SSRF
         // policy still guards private targets downstream), as do
-        // the non-control browser_exec actions. An eval with no
+        // the read-only browser_exec actions. An eval with no
         // expression delegates for the handler's validation error.
+        // `click`/`fill_input` no longer pass here (see
+        // `browser_click_and_fill_require_approval_and_deny_blocks`).
         let dir = tempfile::tempdir().unwrap();
         let spy = SpyRegistry::new();
         let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
@@ -2191,8 +2256,6 @@ mod tests {
             serde_json::json!({"action": "goto", "url": "http://127.0.0.1:9/"}),
             serde_json::json!({"action": "text"}),
             serde_json::json!({"action": "screenshot"}),
-            serde_json::json!({"action": "click", "selector": "#go"}),
-            serde_json::json!({"action": "fill_input", "selector": "#q", "text": "x"}),
             serde_json::json!({"action": "eval"}),
         ] {
             let out = reg
@@ -2201,8 +2264,143 @@ mod tests {
                 .unwrap();
             assert_eq!(out["content"], "ran", "{out}");
         }
-        assert_eq!(spy.count(), 7);
+        assert_eq!(spy.count(), 5);
         assert_eq!(prompt.count(), 0, "ungated actions never prompt");
+    }
+
+    #[tokio::test]
+    async fn browser_click_and_fill_require_approval_and_deny_blocks() {
+        // A click can submit a form or act in an authenticated
+        // session, and a fill types caller-supplied values:
+        // both prompt at Dangerous risk like `eval`, and Deny
+        // never reaches the inner registry. The fill preview
+        // carries the selector and value length only — the
+        // typed value (here a credential-shaped secret) must
+        // never appear in it.
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(browser_call(
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"action": "click", "selector": "#submit-login"}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).starts_with("BLOCKED: user denied"),
+            "{out}"
+        );
+        assert_eq!(prompt.last_risk(), Some(RiskClass::Dangerous));
+        assert!(
+            prompt
+                .last_command()
+                .starts_with("browser_exec click: #submit-login"),
+            "{}",
+            prompt.last_command()
+        );
+        let secret = "s3cr3t-value-do-not-show";
+        let out = reg
+            .dispatch(browser_call(
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"action": "fill_input", "selector": "#password", "text": secret}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).starts_with("BLOCKED: user denied"),
+            "{out}"
+        );
+        assert_eq!(prompt.last_risk(), Some(RiskClass::Dangerous));
+        let preview = prompt.last_command();
+        assert!(
+            preview.starts_with("browser_exec fill_input: #password"),
+            "{preview}"
+        );
+        assert!(
+            !preview.contains(secret),
+            "fill preview must never carry the typed value: {preview}"
+        );
+        assert_eq!(spy.count(), 0, "denied click/fill never dispatched");
+        assert_eq!(prompt.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn browser_click_session_grant_skips_second_prompt() {
+        // `Session` grants the click class for this session only:
+        // a second click skips the prompt, but `fill_input` is a
+        // separate class and still prompts.
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Session);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        for _ in 0..2 {
+            let out = reg
+                .dispatch(browser_call(
+                    hermes_tools::BROWSER_EXEC_NAME,
+                    serde_json::json!({"action": "click", "selector": "#go"}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(out["content"], "ran", "{out}");
+        }
+        assert_eq!(spy.count(), 2);
+        assert_eq!(prompt.count(), 1, "session grant covers the second click");
+        let out = reg
+            .dispatch(browser_call(
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"action": "fill_input", "selector": "#q", "text": "x"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 3);
+        assert_eq!(prompt.count(), 2, "fill class is granted separately");
+    }
+
+    #[tokio::test]
+    async fn browser_click_and_fill_blocked_under_unattended_snapshot() {
+        // A malformed profile config fails the snapshot closed
+        // (unattended): click/fill dispatch is BLOCKED with no
+        // prompt and no inner call, even though the scripted
+        // prompt would have allowed it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), "approvals: [unclosed\n").unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Once);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        for args in [
+            serde_json::json!({"action": "click", "selector": "#go"}),
+            serde_json::json!({"action": "fill_input", "selector": "#q", "text": "x"}),
+        ] {
+            let out = reg
+                .dispatch(browser_call(hermes_tools::BROWSER_EXEC_NAME, args))
+                .await
+                .unwrap();
+            assert!(
+                blocked_text(&out).starts_with("BLOCKED:"),
+                "{}",
+                blocked_text(&out)
+            );
+        }
+        assert_eq!(spy.count(), 0);
+        assert_eq!(prompt.count(), 0, "unattended snapshot never prompts");
     }
 
     #[tokio::test]
@@ -2217,14 +2415,23 @@ mod tests {
             Arc::new(hermes_security::DenyPrompt),
             Arc::new(ApprovalState::default()),
         );
-        let out = reg
-            .dispatch(browser_call(
+        for (name, args) in [
+            (
                 hermes_tools::BROWSER_CDP_NAME,
                 serde_json::json!({"method": "Browser.getVersion"}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(out["is_error"], true);
+            ),
+            (
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"action": "click", "selector": "#go"}),
+            ),
+            (
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"action": "fill_input", "selector": "#q", "text": "x"}),
+            ),
+        ] {
+            let out = reg.dispatch(browser_call(name, args)).await.unwrap();
+            assert_eq!(out["is_error"], true, "{out}");
+        }
         assert_eq!(spy.count(), 0);
     }
 
@@ -2235,15 +2442,18 @@ mod tests {
         let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
         let state = Arc::new(ApprovalState::new(true));
         let reg = gated(dir.path(), &spy, prompt.clone(), state);
-        let out = reg
-            .dispatch(browser_call(
-                hermes_tools::BROWSER_EXEC_NAME,
-                serde_json::json!({"action": "eval", "expression": "1 + 1"}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(out["content"], "ran", "{out}");
-        assert_eq!(spy.count(), 1);
+        for args in [
+            serde_json::json!({"action": "eval", "expression": "1 + 1"}),
+            serde_json::json!({"action": "click", "selector": "#go"}),
+            serde_json::json!({"action": "fill_input", "selector": "#q", "text": "x"}),
+        ] {
+            let out = reg
+                .dispatch(browser_call(hermes_tools::BROWSER_EXEC_NAME, args))
+                .await
+                .unwrap();
+            assert_eq!(out["content"], "ran", "{out}");
+        }
+        assert_eq!(spy.count(), 3);
         assert_eq!(prompt.count(), 0);
     }
 

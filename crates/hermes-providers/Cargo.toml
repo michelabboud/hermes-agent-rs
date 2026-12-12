@@ -24,6 +24,9 @@ secrecy = "0.10.3"
 rust_decimal = { version = "1.43.0", features = ["serde"] }
 tempfile = "3.27.0"
 oauth2 = { version = "5.0.0", default-features = false, optional = true }
+# Already transitive in Cargo.lock at 0.9.5 (rand_chacha 0.9, rand_core 0.9.5);
+# direct edge only for the pool `random` strategy uniform pick.
+rand = "0.9.5"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }

@@ -121,6 +121,12 @@ pub enum TransportError {
     /// The request never produced an HTTP response.
     #[error("network error: {0}")]
     Network(String),
+    /// The peer answered with a redirect (3xx). The production
+    /// transport refuses to follow it: a redirect could carry a
+    /// bearer token (or a token-bearing URL path) to a different
+    /// origin/listener than the one the adapter authenticated.
+    #[error("redirect refused: HTTP {0} (redirects are never followed with credentials)")]
+    Redirect(u16),
 }
 
 /// The async HTTP seam every HTTP adapter sends through.
@@ -131,6 +137,10 @@ pub trait HttpTransport: Send + Sync {
 }
 
 /// Production transport backed by a shared `reqwest::Client`.
+/// Redirects are never followed (`Policy::none`): adapters send
+/// bearer credentials, and following a 3xx could replay them to a
+/// different origin or listener than the authenticated one. A 3xx
+/// response surfaces as [`TransportError::Redirect`] instead.
 pub struct ReqwestTransport {
     client: reqwest::Client,
 }
@@ -140,6 +150,7 @@ impl ReqwestTransport {
     pub fn new() -> Result<Self, TransportError> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| TransportError::Network(e.to_string()))?;
         Ok(Self { client })
@@ -174,6 +185,9 @@ impl HttpTransport for ReqwestTransport {
             .send()
             .await
             .map_err(|e| TransportError::Network(e.to_string()))?;
+        if resp.status().is_redirection() {
+            return Err(TransportError::Redirect(resp.status().as_u16()));
+        }
         let status = resp.status().as_u16();
         let body = resp
             .bytes()
@@ -274,7 +288,20 @@ pub const ERROR_BODY_LIMIT: usize = 200;
 
 /// Return the response unchanged when it is not an HTTP error; otherwise
 /// produce a [`AdapterError::Platform`] carrying a truncated body excerpt.
+/// A 3xx is also an error here: no platform adapter consumes a redirect
+/// body as success, and a redirect reaching this layer (e.g. via a fake
+/// transport in tests) must never be mistaken for the authenticated
+/// peer's answer.
 pub fn ensure_success(platform: &str, resp: HttpResponse) -> Result<HttpResponse, AdapterError> {
+    if (300..400).contains(&resp.status) {
+        return Err(AdapterError::Platform {
+            platform: platform.to_owned(),
+            message: format!(
+                "HTTP {}: redirect refused; redirects are never followed",
+                resp.status
+            ),
+        });
+    }
     if resp.status >= 400 {
         let body = resp.text_lossy();
         let excerpt: String = body.chars().take(ERROR_BODY_LIMIT).collect();
@@ -324,6 +351,65 @@ mod tests {
             .await
             .expect_err("must fail");
         assert!(err.to_string().contains("queue exhausted"));
+    }
+
+    #[test]
+    fn ensure_success_rejects_redirects_as_typed_platform_error() {
+        let err = ensure_success("demo", HttpResponse::text(302, "see elsewhere"))
+            .expect_err("302 must not pass as success");
+        match err {
+            AdapterError::Platform { platform, message } => {
+                assert_eq!(platform, "demo");
+                assert!(message.contains("302"), "{message}");
+                assert!(message.contains("redirect refused"), "{message}");
+            }
+            other => panic!("expected Platform error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reqwest_transport_refuses_redirect_and_never_follows_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/secret-path\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let transport = ReqwestTransport::new().expect("transport builds");
+        let err = transport
+            .request(
+                HttpRequest::new("GET", format!("http://127.0.0.1:{port}/start"))
+                    .header("Authorization", "Bearer must-not-redirect"),
+            )
+            .await
+            .expect_err("redirect must be refused, not followed");
+        match err {
+            TransportError::Redirect(status) => assert_eq!(status, 302),
+            other => panic!("expected typed Redirect error, got {other:?}"),
+        }
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the redirect target must never be requested"
+        );
     }
 
     #[test]

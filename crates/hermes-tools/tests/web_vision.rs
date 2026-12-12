@@ -50,6 +50,14 @@ impl FakeHttp {
 
 #[async_trait::async_trait]
 impl HttpTransport for FakeHttp {
+    async fn execute_pinned(
+        &self,
+        req: &HttpRequest,
+        _resolutions: hermes_media::transport::PinnedResolutions,
+    ) -> MediaResult<HttpResponse> {
+        self.execute(req).await
+    }
+
     async fn execute(&self, req: &HttpRequest) -> MediaResult<HttpResponse> {
         self.requests.lock().unwrap().push(req.clone());
         self.responses

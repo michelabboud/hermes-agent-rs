@@ -1584,22 +1584,67 @@ fn fallback_chain_at(
     (chain, dropped)
 }
 
+/// Provider-correct endpoint for one fallback rung (endpoint +
+/// credential are resolved as a pair, never cross-paired):
+/// the entry's explicit `base_url` wins; else the pooled
+/// credential's own `base_url` (loaded from `auth.json` under
+/// THIS provider's slug, so it belongs to the same provider as
+/// the credential it rides with); else — same-provider
+/// continuation only (fallback wire == primary wire) — the
+/// primary turn's resolved base; else the provider's own
+/// default endpoint. The primary profile's `model.base_url` /
+/// chat env base therefore never pairs a cross-provider
+/// credential with the primary's (possibly OpenAI-compatible
+/// gateway) endpoint. `None` means no provider-correct endpoint
+/// exists for the rung and the caller must skip it by name.
+fn fallback_base_for(
+    wire: JudgeWire,
+    entry_base: Option<&str>,
+    pool_base: Option<&str>,
+    primary_wire: JudgeWire,
+    primary_base: &str,
+) -> Option<String> {
+    let clean = |base: &str| base.trim().trim_end_matches('/').to_owned();
+    if let Some(base) = entry_base.filter(|b| !b.trim().is_empty()) {
+        return Some(clean(base));
+    }
+    if let Some(base) = pool_base.filter(|b| !b.trim().is_empty()) {
+        return Some(clean(base));
+    }
+    if wire == primary_wire && !primary_base.trim().is_empty() {
+        return Some(clean(primary_base));
+    }
+    Some(
+        match wire {
+            JudgeWire::OpenAi => JUDGE_OPENAI_BASE_URL,
+            JudgeWire::Anthropic => JUDGE_ANTHROPIC_BASE_URL,
+            JudgeWire::Codex => JUDGE_CODEX_BASE_URL,
+        }
+        .to_owned(),
+    )
+}
+
 /// Append one rung per usable fallback-chain entry (plus that
 /// provider's pooled credentials, non-Codex only) to the primary
 /// ladder: each entry resolves its own wire, credential (inline
 /// `api_key`, else `key_env` through the secrets snapshot, else
-/// the wire's env resolution), and endpoint (entry `base_url`
-/// wins). The pool advances across rungs on fallback-eligible
-/// verdicts and sanitizes the error it finally returns
+/// the wire's env resolution), and endpoint
+/// ([`fallback_base_for`]: entry `base_url` wins, the primary
+/// base applies only to same-wire continuation). The pool
+/// advances across rungs on fallback-eligible verdicts and
+/// sanitizes the error it finally returns
 /// (`hermes_providers::PoolTransport`). Entries this build
-/// cannot use (unsupported provider, no credential) are named
-/// once in a deduped stderr notice — never silently dropped,
-/// never with credential or endpoint values.
+/// cannot use (unsupported provider, no credential, no
+/// provider-correct endpoint) are named once in a deduped
+/// stderr notice — never silently dropped, never with
+/// credential or endpoint values.
 fn append_fallback_rungs(
     entries: &mut Vec<hermes_providers::PoolEntry>,
     seen: &mut HashSet<(String, String, String, String)>,
     profile_home: &Path,
     secrets: &ProfileSecrets,
+    primary_wire: JudgeWire,
+    primary_base: &str,
 ) {
     let (chain, mut skipped) = fallback_chain_at(profile_home, secrets);
     for entry in &chain {
@@ -1622,20 +1667,24 @@ fn append_fallback_rungs(
             }
         };
         let slug = wire_slug(wire);
-        let base_for = |pool_base: Option<String>| -> String {
-            entry
-                .base_url
-                .clone()
-                .or(pool_base)
-                .unwrap_or_else(|| match wire {
-                    JudgeWire::Anthropic => resolve_judge_base(
-                        wire,
-                        &config_base_url_at(profile_home).unwrap_or_default(),
-                        profile_home,
-                        secrets,
-                    ),
-                    _ => resolve_judge_base(wire, "", profile_home, secrets),
-                })
+        // Endpoint resolves as a pair with this entry's
+        // credential (see `fallback_base_for`): the primary
+        // turn's base is inherited only on same-wire
+        // continuation, never cross-provider.
+        let base_for = |pool_base: Option<String>| -> Option<String> {
+            fallback_base_for(
+                wire,
+                entry.base_url.as_deref(),
+                pool_base.as_deref(),
+                primary_wire,
+                primary_base,
+            )
+        };
+        let no_endpoint = |skipped: &mut Vec<String>| {
+            skipped.push(format!(
+                "{}/{}: no provider-correct endpoint configured for this provider",
+                entry.provider, entry.model
+            ));
         };
         let resolved_key = entry
             .api_key
@@ -1652,7 +1701,10 @@ fn append_fallback_rungs(
             .or_else(|| resolve_judge_key(wire, "", profile_home, secrets));
         let mut candidates: Vec<(Option<String>, String, String)> = Vec::new();
         if let Some(key) = &resolved_key {
-            candidates.push((None, key.clone(), base_for(None)));
+            match base_for(None) {
+                Some(base) => candidates.push((None, key.clone(), base)),
+                None => no_endpoint(&mut skipped),
+            }
         }
         if wire != JudgeWire::Codex {
             for credential in pool_credentials_at(profile_home, slug) {
@@ -1665,7 +1717,10 @@ fn append_fallback_rungs(
                 {
                     continue;
                 }
-                let base = base_for(credential.base_url.clone());
+                let Some(base) = base_for(credential.base_url.clone()) else {
+                    no_endpoint(&mut skipped);
+                    continue;
+                };
                 candidates.push((Some(credential.label.clone()), credential.secret, base));
             }
         }
@@ -1872,7 +1927,14 @@ pub fn make_transport_with_provider(
         }
     }
     if !explicit_override {
-        append_fallback_rungs(&mut entries, &mut seen, profile_home, secrets);
+        append_fallback_rungs(
+            &mut entries,
+            &mut seen,
+            profile_home,
+            secrets,
+            wire,
+            &base_url,
+        );
     }
     if entries.is_empty() {
         return Err(primary_missing);
@@ -5366,6 +5428,102 @@ mod tests {
             .err()
             .expect("no usable credential anywhere must refuse");
         assert!(err.contains("OPENAI_API_KEY"), "{err}");
+    }
+
+    #[test]
+    fn fallback_base_pairs_endpoint_with_provider() {
+        // Hexe #6 fallback pairing: endpoint + credential resolve
+        // as a pair per fallback provider. The primary turn's
+        // base (here an OpenAI-compatible gateway) must never be
+        // inherited cross-provider.
+        let gateway = "http://127.0.0.1:9/v1";
+        // Anthropic fallback + OpenAI gateway primary: the
+        // anthropic default, NOT the gateway (the old code passed
+        // the primary config base as the anthropic aux base).
+        assert_eq!(
+            fallback_base_for(JudgeWire::Anthropic, None, None, JudgeWire::OpenAi, gateway,)
+                .as_deref(),
+            Some(JUDGE_ANTHROPIC_BASE_URL)
+        );
+        // OpenAI fallback with no own base: the OpenAI default,
+        // even when the primary is Anthropic on a custom base.
+        assert_eq!(
+            fallback_base_for(
+                JudgeWire::OpenAi,
+                None,
+                None,
+                JudgeWire::Anthropic,
+                "http://127.0.0.1:9/anthropic",
+            )
+            .as_deref(),
+            Some(JUDGE_OPENAI_BASE_URL)
+        );
+        // Same-provider continuation inherits the primary base.
+        assert_eq!(
+            fallback_base_for(JudgeWire::OpenAi, None, None, JudgeWire::OpenAi, gateway,)
+                .as_deref(),
+            Some(gateway)
+        );
+        assert_eq!(
+            fallback_base_for(
+                JudgeWire::Anthropic,
+                None,
+                None,
+                JudgeWire::Anthropic,
+                "http://127.0.0.1:9/anthropic",
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:9/anthropic")
+        );
+        // An explicit entry base always wins, cross-provider or not.
+        assert_eq!(
+            fallback_base_for(
+                JudgeWire::Anthropic,
+                Some("http://127.0.0.1:9/explicit/"),
+                None,
+                JudgeWire::OpenAi,
+                gateway,
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:9/explicit")
+        );
+        assert_eq!(
+            fallback_base_for(
+                JudgeWire::OpenAi,
+                Some("http://127.0.0.1:9/explicit"),
+                None,
+                JudgeWire::OpenAi,
+                gateway,
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:9/explicit")
+        );
+        // The pooled credential's own base (auth.json, this
+        // provider's slug) beats both the primary base and the
+        // provider default: it is paired with that credential.
+        assert_eq!(
+            fallback_base_for(
+                JudgeWire::Anthropic,
+                None,
+                Some("http://127.0.0.1:9/pool"),
+                JudgeWire::OpenAi,
+                gateway,
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:9/pool")
+        );
+        // Blank spellings never pair: fall through to the default.
+        assert_eq!(
+            fallback_base_for(
+                JudgeWire::Anthropic,
+                Some("  "),
+                Some(""),
+                JudgeWire::OpenAi,
+                gateway,
+            )
+            .as_deref(),
+            Some(JUDGE_ANTHROPIC_BASE_URL)
+        );
     }
 
     #[test]

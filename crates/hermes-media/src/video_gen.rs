@@ -11,7 +11,8 @@
 
 use crate::error::{MediaError, Result};
 use crate::image_gen::{
-    FAL_POLL_INTERVAL, FAL_VIDEO_MAX_POLLS, FAL_VIDEO_POLL_DEADLINE, fal_submit_and_wait,
+    FAL_POLL_INTERVAL, FAL_VIDEO_MAX_POLLS, FAL_VIDEO_POLL_DEADLINE, HostResolver,
+    fal_submit_and_wait, system_host_resolver, validate_public_fetch_url,
 };
 use crate::transport::{HttpTransport, validate_base_url};
 use crate::video::{
@@ -652,6 +653,7 @@ pub struct FalVideoClient {
     poll_interval: Duration,
     max_polls: usize,
     poll_deadline: Duration,
+    source_resolver: std::sync::Arc<HostResolver>,
     transport: std::sync::Arc<dyn HttpTransport>,
 }
 
@@ -670,8 +672,18 @@ impl FalVideoClient {
             poll_interval: FAL_POLL_INTERVAL,
             max_polls: FAL_VIDEO_MAX_POLLS,
             poll_deadline: FAL_VIDEO_POLL_DEADLINE,
+            source_resolver: system_host_resolver(),
             transport,
         })
+    }
+
+    /// Resolver for untrusted image/upscale source URLs (tests
+    /// inject answers; defaults to the system resolver). The
+    /// image-to-video input and the upscale input are validated
+    /// against it before any provider request carries them.
+    pub fn with_source_resolver(mut self, resolver: std::sync::Arc<HostResolver>) -> Self {
+        self.source_resolver = resolver;
+        self
     }
 
     /// Poll cadence + budget (tests shrink both).
@@ -707,17 +719,27 @@ impl FalVideoClient {
         Ok(result)
     }
 
-    async fn upscale(&self, video_url: &str) -> Option<String> {
+    async fn upscale(&self, video_url: &str) -> Result<Option<String>> {
+        // Guard the provider-returned input like a delivery URL
+        // before handing it to the upscaler queue: credentialed,
+        // non-https and privately-resolved inputs are hard refusals
+        // (named error, never sent). A DNS failure is a fetch
+        // failure, not a guard refusal: skip the optional upscale
+        // and keep the native video.
+        match validate_public_fetch_url(video_url, self.source_resolver.as_ref()).await {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("did not resolve") => return Ok(None),
+            Err(e) => return Err(e),
+        }
         let payload = serde_json::json!({
             "video_url": video_url,
             "upscale_mode": "factor",
             "upscale_factor": FAL_VIDEO_UPSCALER_FACTOR,
         });
-        let result = self
-            .run_queue(FAL_VIDEO_UPSCALER_ENDPOINT, payload)
-            .await
-            .ok()?;
-        fal_video_url(&result)
+        let Ok(result) = self.run_queue(FAL_VIDEO_UPSCALER_ENDPOINT, payload).await else {
+            return Ok(None);
+        };
+        Ok(fal_video_url(&result))
     }
 }
 
@@ -810,6 +832,14 @@ impl VideoGenProvider for FalVideoClient {
             );
             (family_id, endpoint.to_string(), payload)
         };
+        // Guard the image-to-video input before any provider
+        // request carries it (the provider fetches remote sources
+        // itself). `data:` sources (tool-inlined local files) pass.
+        if let Some(url) = image_url
+            && !url.starts_with("data:")
+        {
+            validate_public_fetch_url(url, self.source_resolver.as_ref()).await?;
+        }
         let result = self.run_queue(&endpoint, payload.clone()).await?;
         let Some(url) = fal_video_url(&result) else {
             return Err(MediaError::invalid_response(
@@ -820,7 +850,7 @@ impl VideoGenProvider for FalVideoClient {
         let mut upscaled = false;
         let mut final_url = url;
         if req.upscale.unwrap_or(false)
-            && let Some(up) = self.upscale(&final_url).await
+            && let Some(up) = self.upscale(&final_url).await?
         {
             final_url = up;
             upscaled = true;
@@ -861,6 +891,11 @@ mod tests {
     use super::*;
     use crate::transport::HttpBody;
     use crate::transport::fake::FakeTransport;
+
+    fn resolver_returning(ip: &str) -> std::sync::Arc<HostResolver> {
+        let ip: std::net::IpAddr = ip.parse().unwrap();
+        std::sync::Arc::new(move |_host: String| Box::pin(async move { Ok(vec![ip]) }))
+    }
 
     fn fam_of(id: &str) -> FalVideoFamily {
         fal_video_family(id).unwrap_or_else(|| panic!("family {id}"))
@@ -1157,7 +1192,8 @@ mod tests {
             fake.clone(),
         )
         .unwrap()
-        .with_poll(Duration::ZERO, 5);
+        .with_poll(Duration::ZERO, 5)
+        .with_source_resolver(resolver_returning("93.184.216.34"));
         let out = client
             .generate(&VideoGenRequest {
                 prompt: "animate this dog".into(),
@@ -1196,7 +1232,8 @@ mod tests {
             fake.clone(),
         )
         .unwrap()
-        .with_poll(Duration::ZERO, 5);
+        .with_poll(Duration::ZERO, 5)
+        .with_source_resolver(resolver_returning("93.184.216.34"));
         let out = client
             .generate(&VideoGenRequest {
                 prompt: "waves".into(),
@@ -1250,5 +1287,79 @@ mod tests {
         .unwrap();
         assert!(client.generate(&VideoGenRequest::default()).await.is_err());
         assert!(fake.captured().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fal_video_image_input_private_refused_pre_provider() {
+        // Regression (hexe R1): the image-to-video input reached the
+        // provider unchecked. A privately-resolved source is refused
+        // before any provider request is sent.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![]));
+        let client = FalVideoClient::new(
+            "https://queue.example.test",
+            Some("fal-secret".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_source_resolver(resolver_returning("10.0.0.5"));
+        let r = client
+            .generate(&VideoGenRequest {
+                prompt: "animate".into(),
+                model: Some("pixverse-v6".into()),
+                image_url: Some("https://i.example.test/dog.png".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidArgument(ref m)) if m.contains("non-public")),
+            "got {r:?}"
+        );
+        assert!(
+            fake.captured().is_empty(),
+            "refused source must reach zero provider requests: {:?}",
+            fake.captured()
+        );
+    }
+
+    #[tokio::test]
+    async fn fal_video_upscale_credentialed_input_refused_never_sent() {
+        // Regression (hexe R1): the provider-returned native video
+        // URL fed the SeedVR upscaler unchecked. A credentialed
+        // input is a hard refusal before the upscaler submit.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"video":{"url":"https://user:hunter2@cdn.example.test/native.mp4"}}),
+        )]));
+        let client = FalVideoClient::new(
+            "https://queue.example.test",
+            Some("k".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(Duration::ZERO, 5)
+        .with_source_resolver(resolver_returning("93.184.216.34"));
+        let r = client
+            .generate(&VideoGenRequest {
+                prompt: "waves".into(),
+                upscale: Some(true),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidArgument(ref m)) if m.contains("userinfo")),
+            "got {r:?}"
+        );
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1, "native submit only: {captured:?}");
+        assert!(
+            captured.iter().all(|req| !req.url.contains("seedvr")),
+            "upscaler must never be called with the refused input: {captured:?}"
+        );
+        assert!(
+            !format!("{r:?}").contains("hunter2"),
+            "credentials must never surface: {r:?}"
+        );
     }
 }

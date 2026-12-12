@@ -66,7 +66,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite;
 
-use crate::dashboard_api::DashboardState;
+use crate::dashboard_api::{DashboardState, profile_home};
 
 /// Ticket lifetime, matching Python `ws_tickets.TTL_SECONDS` and the
 /// SPA's `getWsTicket` contract.
@@ -631,12 +631,70 @@ fn tungstenite_to_ax(msg: tungstenite::Message) -> Option<AxMessage> {
 /// Outbound text frames are passively observed into the attach
 /// registry (session mapping + replay ring); a reattach's buffered
 /// frames are replayed to the client before live pumping starts.
+/// Session id from one outbound frame's `result.session_id`
+/// (the same field [`attach_observe_outbound`] records).
+fn frame_session_id(frame: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(frame).ok()?;
+    value
+        .get("result")
+        .and_then(|r| r.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Keep the bulk-delete in-flight fence (RuntimeState per-session
+/// registry) in sync with the session this connection is attached
+/// to: register on first observation, re-register on session
+/// change, unregister on drop (pump end or cancellation).
+/// Cross-process turns (gateway process, cron ticker) are not
+/// visible here; those stay covered by the writer lock plus the
+/// 300s DB activity predicate in bulk-delete.
+struct FenceRegistration {
+    fence: Option<(DashboardState, PathBuf)>,
+    registered: Option<String>,
+}
+
+impl FenceRegistration {
+    fn new(fence: Option<(DashboardState, PathBuf)>) -> Self {
+        Self {
+            fence,
+            registered: None,
+        }
+    }
+
+    fn observe(&mut self, frame: &str) {
+        let Some((state, home)) = self.fence.as_ref() else {
+            return;
+        };
+        let Some(sid) = frame_session_id(frame) else {
+            return;
+        };
+        if self.registered.as_deref() == Some(sid.as_str()) {
+            return;
+        }
+        if let Some(old) = self.registered.take() {
+            state.unregister_inflight_session(home, &old);
+        }
+        state.register_inflight_session(home, &sid);
+        self.registered = Some(sid);
+    }
+}
+
+impl Drop for FenceRegistration {
+    fn drop(&mut self) {
+        if let (Some((state, home)), Some(sid)) = (self.fence.as_ref(), self.registered.as_ref()) {
+            state.unregister_inflight_session(home, sid);
+        }
+    }
+}
+
 async fn proxy_socket(
     socket: WebSocket,
     upstream: String,
     subject: String,
     attach_id: String,
     replay: Vec<String>,
+    fence: Option<(DashboardState, PathBuf)>,
 ) {
     let (ws_stream, _resp) = match tokio_tungstenite::connect_async(&upstream).await {
         Ok(pair) => pair,
@@ -685,6 +743,7 @@ async fn proxy_socket(
     let observed_subject = subject.clone();
     let observed_attach = attach_id.clone();
     let upstream_to_client = async {
+        let mut fence = FenceRegistration::new(fence);
         while let Some(Ok(msg)) = upstream_rx.next().await {
             let is_close = matches!(msg, tungstenite::Message::Close(_));
             if let tungstenite::Message::Text(text) = &msg {
@@ -696,6 +755,7 @@ async fn proxy_socket(
                     &observed_attach,
                     text,
                 );
+                fence.observe(text);
             }
             let Some(out) = tungstenite_to_ax(msg) else {
                 continue;
@@ -748,7 +808,15 @@ async fn ws_with_upstream(
         attach.map(String::as_str),
         Instant::now(),
     );
-    ws.on_upgrade(move |socket| proxy_socket(socket, upstream, subject, attach_id, replay))
+    // Bulk-delete fence context: the profile this socket serves
+    // (same resolution bulk-delete uses), so an attached session
+    // registers in the per-session in-flight registry for exactly
+    // this profile. Unresolvable profile = no registration (the
+    // 300s DB predicate still fences).
+    let fence = profile_home(state, query.get("profile").map(String::as_str))
+        .ok()
+        .map(|home| ((*state).clone(), home));
+    ws.on_upgrade(move |socket| proxy_socket(socket, upstream, subject, attach_id, replay, fence))
         .into_response()
 }
 
@@ -1456,6 +1524,33 @@ mod tests {
 
     fn test_state(home: &Path) -> DashboardState {
         Arc::new(RuntimeState::new(4242, home.to_path_buf()))
+    }
+
+    #[test]
+    fn fence_registration_tracks_observed_session_and_unregisters_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profiles").join("default");
+        std::fs::create_dir_all(&home).expect("home");
+        let state = test_state(&home);
+        let mut fence = FenceRegistration::new(Some((state.clone(), home.clone())));
+        // Non-session frames register nothing.
+        fence.observe(r#"{"method":"session/update","params":{}}"#);
+        assert!(!state.has_inflight_session(&home, "sess-a"));
+        // First result.session_id observation registers.
+        fence.observe(r#"{"result":{"session_id":"sess-a"}}"#);
+        assert!(state.has_inflight_session(&home, "sess-a"));
+        // Repeat observation is a no-op (still one registration).
+        fence.observe(r#"{"result":{"session_id":"sess-a"}}"#);
+        assert!(state.has_inflight_session(&home, "sess-a"));
+        // Session change moves the registration.
+        fence.observe(r#"{"result":{"session_id":"sess-b"}}"#);
+        assert!(!state.has_inflight_session(&home, "sess-a"));
+        assert!(state.has_inflight_session(&home, "sess-b"));
+        // Drop (pump end / cancellation) unregisters.
+        drop(fence);
+        assert!(!state.has_inflight_session(&home, "sess-b"));
+        assert_eq!(frame_session_id("not json"), None);
+        assert_eq!(frame_session_id("{}"), None);
     }
 
     async fn body_json(resp: Response) -> Value {

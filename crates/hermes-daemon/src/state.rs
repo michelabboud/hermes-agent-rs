@@ -6,11 +6,11 @@
 //! integrator wires a real inbound handler, goes through the
 //! `hermes-contracts` `SessionPort` trait behind that handler.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -76,6 +76,13 @@ pub struct RuntimeState {
     received: AtomicUsize,
     completed: AtomicUsize,
     handler_failures: AtomicUsize,
+    /// Per-session in-flight turn registry: profile-home key ->
+    /// session id -> live turn count. Session bulk-delete fences
+    /// only sessions registered here (plus its DB activity
+    /// predicate); the global `inflight` counter alone never
+    /// fences a delete, so one running handler cannot block
+    /// deletes in unrelated sessions or profiles.
+    inflight_sessions: Mutex<BTreeMap<String, BTreeMap<String, usize>>>,
 }
 
 impl RuntimeState {
@@ -99,6 +106,7 @@ impl RuntimeState {
             received: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
             handler_failures: AtomicUsize::new(0),
+            inflight_sessions: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -266,6 +274,99 @@ impl RuntimeState {
         self.handler_failures.load(Ordering::SeqCst)
     }
 
+    /// Register one in-flight turn for (`home`, `session_id`).
+    /// Counts nest: two concurrent turns on one session need two
+    /// unregistrations. Empty session ids are ignored (no turn can
+    /// be fenced by an id bulk-delete can never carry).
+    pub fn register_inflight_session(&self, home: &std::path::Path, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        self.register_inflight_session_key(&inflight_home_key(home), session_id);
+    }
+
+    /// Drop one in-flight turn registration for (`home`,
+    /// `session_id`). Unregistering a session that was never
+    /// registered is a no-op.
+    pub fn unregister_inflight_session(&self, home: &std::path::Path, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        self.unregister_inflight_session_key(&inflight_home_key(home), session_id);
+    }
+
+    fn register_inflight_session_key(&self, home_key: &str, session_id: &str) {
+        let mut sessions = self
+            .inflight_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *sessions
+            .entry(home_key.to_owned())
+            .or_default()
+            .entry(session_id.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    fn unregister_inflight_session_key(&self, home_key: &str, session_id: &str) {
+        let mut sessions = self
+            .inflight_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(per_home) = sessions.get_mut(home_key) {
+            if let Some(count) = per_home.get_mut(session_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    per_home.remove(session_id);
+                }
+            }
+            if per_home.is_empty() {
+                sessions.remove(home_key);
+            }
+        }
+    }
+
+    /// Whether (`home`, `session_id`) has a registered in-flight turn.
+    pub fn has_inflight_session(&self, home: &std::path::Path, session_id: &str) -> bool {
+        let sessions = self
+            .inflight_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions
+            .get(&inflight_home_key(home))
+            .is_some_and(|per_home| per_home.contains_key(session_id))
+    }
+
+    /// Session ids with a registered in-flight turn under `home`.
+    pub fn inflight_session_ids_for(&self, home: &std::path::Path) -> BTreeSet<String> {
+        let sessions = self
+            .inflight_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions
+            .get(&inflight_home_key(home))
+            .map(|per_home| per_home.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// RAII in-flight turn registration: the returned guard
+    /// unregisters on drop (including task cancellation), unlike a
+    /// manual register/unregister pair. Prefer this at turn sites.
+    pub fn track_inflight_session(
+        self: &Arc<Self>,
+        home: &std::path::Path,
+        session_id: &str,
+    ) -> InflightSessionGuard {
+        let home_key = inflight_home_key(home);
+        if !session_id.is_empty() {
+            self.register_inflight_session_key(&home_key, session_id);
+        }
+        InflightSessionGuard {
+            state: Arc::clone(self),
+            home_key,
+            session_id: session_id.to_owned(),
+        }
+    }
+
     /// Whole seconds since this state was created.
     pub fn uptime_s(&self) -> u64 {
         now_unix_s().saturating_sub(self.started_at_unix_s)
@@ -322,6 +423,34 @@ impl RuntimeState {
             handler_failures: self.handler_failures(),
             uptime_s: self.uptime_s(),
         }
+    }
+}
+
+/// RAII registration for one in-flight turn bound to a session
+/// (see [`RuntimeState::track_inflight_session`]). Drop
+/// unregisters, including when the owning task is cancelled.
+pub struct InflightSessionGuard {
+    state: Arc<RuntimeState>,
+    home_key: String,
+    session_id: String,
+}
+
+impl Drop for InflightSessionGuard {
+    fn drop(&mut self) {
+        if !self.session_id.is_empty() {
+            self.state
+                .unregister_inflight_session_key(&self.home_key, &self.session_id);
+        }
+    }
+}
+
+/// Registry key for a profile home: canonical form when the home
+/// exists (so registration and fence lookups agree across `..`,
+/// symlink and `/tmp` spellings), lexical form otherwise.
+fn inflight_home_key(home: &std::path::Path) -> String {
+    match home.canonicalize() {
+        Ok(canonical) => canonical.display().to_string(),
+        Err(_) => home.display().to_string(),
     }
 }
 
@@ -625,6 +754,46 @@ mod tests {
         assert!(token_eq("abc", "abc"));
         assert!(!token_eq("abc", "abd"));
         assert!(!token_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn inflight_session_registry_is_per_home_and_session() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let s = RuntimeState::new(1, dir_a.path().to_path_buf());
+        s.register_inflight_session(dir_a.path(), "sess-1");
+        assert!(s.has_inflight_session(dir_a.path(), "sess-1"));
+        assert!(!s.has_inflight_session(dir_a.path(), "sess-2"));
+        assert!(
+            !s.has_inflight_session(dir_b.path(), "sess-1"),
+            "same session id in another profile is unaffected"
+        );
+        assert_eq!(
+            s.inflight_session_ids_for(dir_a.path()),
+            BTreeSet::from(["sess-1".to_owned()])
+        );
+        // Counts nest: one unregister of two registrations still fences.
+        s.register_inflight_session(dir_a.path(), "sess-1");
+        s.unregister_inflight_session(dir_a.path(), "sess-1");
+        assert!(s.has_inflight_session(dir_a.path(), "sess-1"));
+        s.unregister_inflight_session(dir_a.path(), "sess-1");
+        assert!(!s.has_inflight_session(dir_a.path(), "sess-1"));
+        // Unregistering a never-registered session is a no-op, and an
+        // empty id registers nothing.
+        s.unregister_inflight_session(dir_a.path(), "never-registered");
+        s.register_inflight_session(dir_a.path(), "");
+        assert_eq!(s.inflight_session_ids_for(dir_a.path()), BTreeSet::new());
+    }
+
+    #[test]
+    fn inflight_session_guard_unregisters_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = Arc::new(RuntimeState::new(1, dir.path().to_path_buf()));
+        {
+            let _guard = s.track_inflight_session(dir.path(), "sess-9");
+            assert!(s.has_inflight_session(dir.path(), "sess-9"));
+        }
+        assert!(!s.has_inflight_session(dir.path(), "sess-9"));
     }
 
     #[test]

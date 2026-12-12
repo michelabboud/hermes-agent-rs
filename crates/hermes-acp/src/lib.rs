@@ -64,13 +64,22 @@
 //! - `session/update` — outgoing notification method used while a prompt
 //!   streams; incoming ones are ignored. During a prompt this
 //!   carries `agent_message_chunk` text deltas and, for real agent
-//!   turns, `tool_call` / `tool_call_update` notifications as tools
-//!   start and finish (titles are bare tool names and result
-//!   content is the agent loop's short preview — the in-crate
-//!   `TurnObserver` seam carries no more; calls still open at turn
-//!   end are flushed as `failed`). After `session/new`, `load`,
-//!   `resume`, and `fork` replies it also carries
-//!   `available_commands_update` listing exactly the slash
+//!   turns, rich tool-call notifications rendered by
+//!   [`tool_render`]: a bare `tool_call` start (title = tool name,
+//!   `pending`) when the observer seam fires, then one
+//!   `tool_call_update` (`in_progress`) once arguments are complete
+//!   carrying the upstream-style title (`<tool>: <preview>`, preview
+//!   capped at 80 chars; shell previews are sanitized first, with
+//!   embedded credentials masked as `***`), start content blocks,
+//!   file locations, and raw input for unknown tools. Completion
+//!   adds a `completed`/`failed` `tool_call_update` with the curated
+//!   per-tool formatter content (raw result only as `rawOutput` for
+//!   unpolished unstructured tools); calls still open at turn end
+//!   are flushed as `failed`, and `todo` results also emit `plan`
+//!   updates. History replay on `session/load` renders the same
+//!   rich starts/completions from stored tool-call rows. After
+//!   `session/new`, `load`, `resume`, and `fork` replies it also
+//!   carries `available_commands_update` listing exactly the slash
 //!   commands this server handles locally (`/help`, `/version`,
 //!   answered in the prompt path without a model turn).
 //!
@@ -107,6 +116,7 @@
 pub mod framing;
 pub mod responder;
 pub mod server;
+pub mod tool_render;
 pub mod types;
 
 pub use framing::{

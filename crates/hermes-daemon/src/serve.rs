@@ -1318,12 +1318,20 @@ mod tests {
     fn starter_errors_are_scrubbed_before_reaching_api_clients() {
         // Hexe #5 M7: turn-factory detail carrying a profile path
         // or a provider credential must never surface verbatim.
-        let secret_detail = "open failed for /home/testuser/.hermes/profiles/default/state.db: \
-             provider rejected [REDACTED]";
-        let public = public_starter_error(secret_detail);
+        // The fixture carries a real credential-shaped secret
+        // (an `sk-` token), so the absence assertions below prove
+        // the scrubber removes actual secret material — not
+        // merely that a pre-redacted placeholder stays absent.
+        let credential = "sk-live-9f8e7d6c5b4a39281706f5e4d3c2b1a09";
+        let secret_detail = format!(
+            "open failed for /home/testuser/.hermes/profiles/default/state.db: \
+             provider rejected credential {credential}"
+        );
+        let public = public_starter_error(&secret_detail);
         assert!(!public.contains("/home/testuser"), "{public}");
         assert!(!public.contains("state.db"), "{public}");
-        assert!(!public.contains("sk-live-secret-value"), "{public}");
+        assert!(!public.contains(credential), "{public}");
+        assert!(!public.contains(&credential[..7]), "{public}");
         assert!(public.contains("not exposed to API clients"), "{public}");
         // The honest unwired refusal passes through by name.
         assert_eq!(

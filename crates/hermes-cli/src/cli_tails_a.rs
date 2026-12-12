@@ -882,36 +882,150 @@ fn send_transport_kind(e: &reqwest::Error) -> &'static str {
     }
 }
 
+/// Percent-decode `%HH` escapes lossily (test/scrub aid): the decoded
+/// form reveals tokens hidden behind percent-encoding.
+fn percent_decode_lossy(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_percent_escape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+}
+
+/// Scrub one URL token (`scheme://...` up to a delimiter) whose
+/// credential-shaped parts must not survive display:
+///
+/// - percent-encoded bytes in path/query/fragment (an encoded token
+///   or encoded `@`/`:` separators survive a plain substring scrub)
+///   ⇒ replace the whole token with `scheme://***`;
+/// - a `user:pass@` shape inside the path (proxy credentials echoed
+///   in the path, outside the authority) ⇒ `scheme://***`;
+/// - userinfo in the authority ⇒ `scheme://***@host...` (existing
+///   behaviour, host and path kept);
+/// - any query/fragment ⇒ dropped entirely (queries routinely carry
+///   credentials and nested URLs), host and path kept.
+///
+/// URLs with none of these shapes (including a plain `@` in a path
+/// segment) pass through unchanged.
+fn scrub_url_token(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, after) = rest.split_at(authority_end);
+    if has_percent_escape(after) {
+        return format!("{scheme}://***");
+    }
+    let path_end = after.find(['?', '#']).unwrap_or(after.len());
+    let (path, _query) = after.split_at(path_end);
+    // `user:pass@` smuggled into a path segment (`/.../user:pass@h/...`).
+    if path.split('/').any(|seg| {
+        seg.split_once('@')
+            .is_some_and(|(before_at, _)| before_at.contains(':'))
+    }) {
+        return format!("{scheme}://***");
+    }
+    let host_part = match authority.find('@') {
+        Some(at) => format!("***{}", &authority[at..]),
+        None => authority.to_owned(),
+    };
+    format!("{scheme}://{host_part}{path}")
+}
+
 /// Defense-in-depth scrub for send error text before display
 /// (stderr and JSON alike): remove every occurrence of the
-/// configured platform token (regex-free substring replacement)
-/// and strip URL userinfo (`scheme://userinfo@host` becomes
-/// `scheme://***@host`). Provider-supplied detail (Telegram
-/// `description`, Discord `message`, Slack `error`) passes
-/// through here so a server echoing a credential cannot leak it.
+/// configured platform token (regex-free substring replacement),
+/// remove percent-encoded forms of it, strip URL userinfo
+/// (`scheme://userinfo@host` becomes `scheme://***@host`), and drop
+/// credential-shaped URL path/query material generically (see
+/// [`scrub_url_token`]). Provider-supplied detail (Telegram
+/// `description`, Discord `message`, Slack `error`) passes through
+/// here so a server echoing a credential — raw, percent-encoded, or
+/// as proxy userinfo in a path/query — cannot leak it.
 fn scrub_send_error(text: &str, token: &str) -> String {
     let mut out = if token.is_empty() {
         text.to_owned()
     } else {
         text.replace(token, "***")
     };
+    // Generic URL-token scrub.
     let mut search_from = 0;
     while search_from < out.len() {
         let Some(rel) = out[search_from..].find("://") else {
             break;
         };
-        let scheme_end = search_from + rel + 3;
-        let rest = &out[scheme_end..];
-        let boundary = rest
-            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        match rest[..boundary].find('@') {
-            Some(at) => {
-                out = format!("{}***{}", &out[..scheme_end], &out[scheme_end + at..]);
-                search_from = scheme_end + 3;
+        let at = search_from + rel;
+        let mut scheme_start = at;
+        while scheme_start > 0 {
+            let prev = out[..scheme_start].chars().next_back().expect("non-empty");
+            if prev.is_ascii_alphanumeric() || matches!(prev, '+' | '-' | '.') {
+                scheme_start -= prev.len_utf8();
+            } else {
+                break;
             }
-            None => search_from = scheme_end,
         }
+        let token_start = scheme_start;
+        let rest_from = at + 3;
+        let token_end = out[rest_from..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .map(|i| rest_from + i)
+            .unwrap_or(out.len());
+        let url = out[token_start..token_end].to_owned();
+        let replacement = scrub_url_token(&url);
+        if replacement == url {
+            search_from = token_end;
+            continue;
+        }
+        out = format!(
+            "{}{}{}",
+            &out[..token_start],
+            replacement,
+            &out[token_end..]
+        );
+        search_from = token_start + 3;
+    }
+    // Percent-encoded token forms: any whitespace-delimited token
+    // whose decoded form contains the configured token is dropped.
+    if !token.is_empty() && out.contains('%') {
+        out = out
+            .split_inclusive(|c: char| c.is_whitespace())
+            .map(|piece| {
+                let core = piece.trim_end();
+                let suffix = &piece[core.len()..];
+                if has_percent_escape(core) && percent_decode_lossy(core).contains(token) {
+                    format!("***{suffix}")
+                } else {
+                    piece.to_owned()
+                }
+            })
+            .collect();
     }
     out
 }
@@ -2360,6 +2474,51 @@ mod tests {
         // An '@' in the path (not userinfo) is left alone.
         let path_at = scrub_send_error("https://api.example.com/path@x", "tok");
         assert_eq!(path_at, "https://api.example.com/path@x");
+    }
+
+    fn pct_encode(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| format!("%{b:02X}"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    #[test]
+    fn scrub_send_error_removes_encoded_token_and_proxy_credentials() {
+        let token = "123456:test-token-do-not-print";
+        let encoded = pct_encode(token);
+        // Percent-encoded token in a URL path (Telegram-style /bot<token>/).
+        let in_url = scrub_send_error(
+            &format!("failed https://api.example.com/bot{encoded}/sendMessage"),
+            token,
+        );
+        assert!(!in_url.contains(token), "{in_url}");
+        assert!(!in_url.contains(&encoded), "{in_url}");
+        assert!(!in_url.contains("test-token-do-not-print"), "{in_url}");
+        assert!(in_url.contains("https://***"), "{in_url}");
+        // Percent-encoded token bare (no URL).
+        let bare = scrub_send_error(&format!("upstream echoed {encoded} back"), token);
+        assert!(!bare.contains(&encoded), "{bare}");
+        assert!(!bare.contains(token), "{bare}");
+        // Proxy credentials smuggled in a query (nested URL userinfo).
+        let in_query = scrub_send_error(
+            "failed https://api.example.com/send?next=https://proxyuser:hunter2@up.example/x",
+            token,
+        );
+        assert!(!in_query.contains("hunter2"), "{in_query}");
+        assert!(!in_query.contains("proxyuser"), "{in_query}");
+        assert!(!in_query.contains('?'), "{in_query}");
+        // Proxy `user:pass@` shape inside the path.
+        let in_path = scrub_send_error(
+            "failed https://api.example.com/proxy/user:hunter2@up.example/send",
+            token,
+        );
+        assert!(!in_path.contains("hunter2"), "{in_path}");
+        assert!(in_path.contains("https://***"), "{in_path}");
+        // Benign provider detail without URLs/tokens passes through.
+        let benign = scrub_send_error("Bad Request: chat not found", token);
+        assert_eq!(benign, "Bad Request: chat not found");
     }
 
     #[tokio::test]

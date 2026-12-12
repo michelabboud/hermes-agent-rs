@@ -963,6 +963,154 @@ fn prune_stale_chat_uploads(uploads: &Path) {
     }
 }
 
+/// Open the canonical uploads directory once and keep the handle
+/// for the whole staging operation. Mechanism (G): on Unix the
+/// directory is opened with `O_NOFOLLOW|O_DIRECTORY`, so a final
+/// component that is a symlink is refused outright (parent
+/// components are already canonical), and staged creates go
+/// through `openat` on this pinned handle — swapping the
+/// `uploads` pathname for a symlink mid-upload cannot redirect
+/// writes into the target. The reported path is separately
+/// re-verified against the canonical directory before success
+/// ([`staged_upload_path_confined`]), so a swap still refuses the
+/// upload rather than reporting a path that resolves elsewhere.
+/// Non-Unix fallback: a plain `File::open` handle plus the
+/// re-canonicalize-and-verify dance in
+/// [`create_staged_upload_file`].
+#[cfg(unix)]
+fn open_uploads_dir_handle(uploads: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::FromRawFd as _;
+    let c_path = std::ffi::CString::new(uploads.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload directory path contains NUL",
+        )
+    })?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn open_uploads_dir_handle(uploads: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(uploads)
+}
+
+/// Create one staged upload file by bare name, relative to the
+/// pinned uploads dir handle (Unix `openat` with `O_EXCL`, mode
+/// 0600, no symlink following). The name is minted by the caller
+/// (`web-<hex>-<safe-name>`, no separators). Non-Unix fallback
+/// re-canonicalizes the directory immediately before the create
+/// and verifies the staged file's canonical parent right after.
+#[cfg(unix)]
+fn create_staged_upload_file(
+    dir_handle: &std::fs::File,
+    _canonical_uploads: &Path,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    let c_name = std::ffi::CString::new(name).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "staged upload name contains NUL",
+        )
+    })?;
+    let fd = unsafe {
+        libc::openat(
+            dir_handle.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn create_staged_upload_file(
+    _dir_handle: &std::fs::File,
+    canonical_uploads: &Path,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    let canon_dir = std::fs::canonicalize(canonical_uploads)?;
+    if canon_dir != canonical_uploads {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "upload directory changed before staging",
+        ));
+    }
+    let path = canon_dir.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let file = options.open(&path)?;
+    let canon_file = path.canonicalize()?;
+    if canon_file.parent() != Some(canonical_uploads) {
+        let _ = std::fs::remove_file(&path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "staged file escaped the upload directory",
+        ));
+    }
+    Ok(file)
+}
+
+/// Remove a staged upload by bare name relative to the pinned dir
+/// handle (Unix `unlinkat`), so cleanup cannot be redirected by a
+/// swapped `uploads` pathname either.
+#[cfg(unix)]
+fn remove_staged_upload_file(dir_handle: &std::fs::File, _canonical_uploads: &Path, name: &str) {
+    use std::os::unix::io::AsRawFd as _;
+    let Ok(c_name) = std::ffi::CString::new(name) else {
+        return;
+    };
+    let rc = unsafe { libc::unlinkat(dir_handle.as_raw_fd(), c_name.as_ptr(), 0) };
+    let _ = rc;
+}
+
+#[cfg(not(unix))]
+fn remove_staged_upload_file(_dir_handle: &std::fs::File, canonical_uploads: &Path, name: &str) {
+    let _ = std::fs::remove_file(canonical_uploads.join(name));
+}
+
+/// Remove a staged upload through the pinned handle when the bare
+/// name is known; fall back to the pathname only when it is not.
+fn cleanup_staged_upload(
+    dir_handle: &std::fs::File,
+    canonical_uploads: &Path,
+    name: Option<&str>,
+    path: &Path,
+) {
+    match name {
+        Some(name) => remove_staged_upload_file(dir_handle, canonical_uploads, name),
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Whether `candidate` still resolves (canonically) to a file
+/// directly inside `canonical_uploads`. Used before reporting a
+/// staged upload: creation was pinned to the dir handle, but the
+/// reported pathname is only honest while it still resolves to
+/// that same directory.
+fn staged_upload_path_confined(canonical_uploads: &Path, candidate: &Path) -> bool {
+    match candidate.canonicalize() {
+        Ok(canonical) => canonical.parent() == Some(canonical_uploads),
+        Err(_) => false,
+    }
+}
+
 pub async fn chat_file_upload(
     State(state): State<DashboardState>,
     uri: Uri,
@@ -983,11 +1131,14 @@ pub async fn chat_file_upload(
     if named.is_some() && !home.is_dir() {
         return not_found("Profile home is unavailable");
     }
-    // Confine staging to the canonical profile home (M8): an
+    // Confine staging to the canonical profile home (M8/G): an
     // existing `uploads` entry is canonicalized and refused when it
     // resolves outside the home, so a symlinked `uploads` dir cannot
-    // redirect staged files (and the stale-prune) elsewhere. Writes
-    // and pruning use the canonical directory. `canonical_root`
+    // redirect staged files (and the stale-prune) elsewhere. The
+    // canonical dir is then pinned open once (see
+    // `open_uploads_dir_handle`); creates, the size fstat, and
+    // cleanups go through that handle, and the reported path is
+    // re-verified before success. `canonical_root`
     // creates a missing home (default profile only here; named
     // profiles already 404'd above when their home is absent).
     let canonical_home = match canonical_root(&state, profile.as_deref()) {
@@ -995,7 +1146,7 @@ pub async fn chat_file_upload(
         Err(e) => return e,
     };
     let uploads_candidate = canonical_home.join("uploads");
-    let uploads = if uploads_candidate.exists() {
+    let uploads = if std::fs::symlink_metadata(&uploads_candidate).is_ok() {
         let canonical_uploads = match uploads_candidate.canonicalize() {
             Ok(p) => p,
             Err(e) => {
@@ -1021,14 +1172,38 @@ pub async fn chat_file_upload(
                 std::fs::Permissions::from_mode(0o700),
             );
         }
-        uploads_candidate
+        // A create racing a planted symlink must still land (and
+        // be verified) under the canonical home: canonicalize the
+        // freshly created dir and apply the same confinement
+        // checks as the pre-existing branch.
+        let canonical_uploads = match uploads_candidate.canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                return server_err(format!("Could not resolve upload directory: {e}"));
+            }
+        };
+        if !canonical_uploads.starts_with(&canonical_home) {
+            return forbidden("Upload directory is outside the profile home");
+        }
+        if !canonical_uploads.is_dir() {
+            return server_err("Upload path is not a directory");
+        }
+        canonical_uploads
     };
+    // Prune runs on the canonical pathname (best-effort stale
+    // cleanup); every create/stat/cleanup after this point goes
+    // through the pinned dir handle below.
     prune_stale_chat_uploads(&uploads);
+    let uploads_handle = match open_uploads_dir_handle(&uploads) {
+        Ok(handle) => handle,
+        Err(e) => return server_err(format!("Could not open upload directory: {e}")),
+    };
 
     // Stream the single `file` field into a fresh staged file;
     // the byte cap aborts mid-stream and removes the partial.
     let mut total: u64 = 0;
     let mut target: Option<PathBuf> = None;
+    let mut target_name: Option<String> = None;
     let mut handle: Option<std::fs::File> = None;
     loop {
         let field = match multipart.next_field().await {
@@ -1037,7 +1212,12 @@ pub async fn chat_file_upload(
             Err(e) => {
                 drop(handle.take());
                 if let Some(path) = target.take() {
-                    let _ = std::fs::remove_file(&path);
+                    cleanup_staged_upload(
+                        &uploads_handle,
+                        &uploads,
+                        target_name.take().as_deref(),
+                        &path,
+                    );
                 }
                 return bad(format!("malformed multipart upload: {e}"));
             }
@@ -1054,7 +1234,12 @@ pub async fn chat_file_upload(
         if target.is_some() {
             drop(handle.take());
             if let Some(path) = target.take() {
-                let _ = std::fs::remove_file(&path);
+                cleanup_staged_upload(
+                    &uploads_handle,
+                    &uploads,
+                    target_name.take().as_deref(),
+                    &path,
+                );
             }
             return bad("expected exactly one file");
         }
@@ -1069,17 +1254,13 @@ pub async fn chat_file_upload(
                 chat_upload_random_hex(),
                 chat_upload_safe_filename(&filename)
             );
-            let candidate = uploads.join(candidate_name);
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            match options.open(&candidate) {
+            // Create relative to the pinned dir handle (openat on
+            // Unix), never by pathname: a swapped `uploads` path
+            // cannot redirect the staged file (G).
+            match create_staged_upload_file(&uploads_handle, &uploads, &candidate_name) {
                 Ok(file) => {
-                    target = Some(candidate);
+                    target = Some(uploads.join(&candidate_name));
+                    target_name = Some(candidate_name);
                     handle = Some(file);
                     break;
                 }
@@ -1097,7 +1278,12 @@ pub async fn chat_file_upload(
                     if total + chunk.len() as u64 > CHAT_UPLOAD_MAX_BYTES {
                         drop(file);
                         if let Some(path) = target.take() {
-                            let _ = std::fs::remove_file(&path);
+                            cleanup_staged_upload(
+                                &uploads_handle,
+                                &uploads,
+                                target_name.take().as_deref(),
+                                &path,
+                            );
                         }
                         return err(
                             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1107,7 +1293,12 @@ pub async fn chat_file_upload(
                     total += chunk.len() as u64;
                     if let Err(e) = file.write_all(&chunk) {
                         if let Some(path) = target.take() {
-                            let _ = std::fs::remove_file(&path);
+                            cleanup_staged_upload(
+                                &uploads_handle,
+                                &uploads,
+                                target_name.take().as_deref(),
+                                &path,
+                            );
                         }
                         return server_err(format!("Could not stage file: {e}"));
                     }
@@ -1116,7 +1307,12 @@ pub async fn chat_file_upload(
                 Err(e) => {
                     drop(file);
                     if let Some(path) = target.take() {
-                        let _ = std::fs::remove_file(&path);
+                        cleanup_staged_upload(
+                            &uploads_handle,
+                            &uploads,
+                            target_name.take().as_deref(),
+                            &path,
+                        );
                     }
                     return bad(format!("malformed multipart upload: {e}"));
                 }
@@ -1128,23 +1324,31 @@ pub async fn chat_file_upload(
         return bad("missing file");
     };
     if let Err(e) = file.flush().and_then(|()| file.sync_all()) {
-        let _ = std::fs::remove_file(&path);
+        cleanup_staged_upload(&uploads_handle, &uploads, target_name.as_deref(), &path);
         return server_err(format!("Could not stage file: {e}"));
     }
-    drop(file);
-    if named.is_some() && !home.is_dir() {
-        let _ = std::fs::remove_file(&path);
-        return not_found("Profile was deleted during upload");
-    }
-    // Report the staged file's actual size only (M8), never a
-    // running total across parts.
-    let size = match std::fs::metadata(&path) {
+    // Report the staged file's actual size from the open handle
+    // (fstat) only (M8/G), never a pathname stat after drop: a
+    // swapped path cannot inflate or redirect the reported size.
+    let size = match file.metadata() {
         Ok(metadata) => metadata.len(),
         Err(e) => {
-            let _ = std::fs::remove_file(&path);
+            cleanup_staged_upload(&uploads_handle, &uploads, target_name.as_deref(), &path);
             return server_err(format!("Could not stage file: {e}"));
         }
     };
+    drop(file);
+    if named.is_some() && !home.is_dir() {
+        cleanup_staged_upload(&uploads_handle, &uploads, target_name.as_deref(), &path);
+        return not_found("Profile was deleted during upload");
+    }
+    // Final pathname verification (G): the create was pinned to
+    // the dir handle, but the reported path is only honest while
+    // the canonical uploads pathname still resolves to that dir.
+    if !staged_upload_path_confined(&uploads, &path) {
+        cleanup_staged_upload(&uploads_handle, &uploads, target_name.as_deref(), &path);
+        return forbidden("Upload directory changed during upload");
+    }
     Json(json!({ "ok": true, "path": path.display().to_string(), "size": size })).into_response()
 }
 
@@ -3935,6 +4139,56 @@ mod tests {
         // for both reqwest and raw-socket clients. That stack
         // limitation is named for the integration stage; the cap
         // check in the handler mirrors upload_stream's pattern.
+    }
+
+    /// Dir-handle pinning (G): after the uploads dir handle is
+    /// open, swapping the `uploads` pathname for a symlink to an
+    /// outside dir cannot redirect staged creates (`openat` on the
+    /// pinned handle lands in the real dir), opening the swapped
+    /// pathname as a dir handle is refused (`O_NOFOLLOW`), the
+    /// pathname confinement verify refuses the escaped reported
+    /// path, and handle-relative cleanup still works.
+    #[cfg(unix)]
+    #[test]
+    fn staged_upload_create_is_pinned_to_open_dir_handle() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let real_uploads = dir.path().join("uploads");
+        std::fs::create_dir_all(&real_uploads).expect("uploads dir");
+        let canonical_uploads = real_uploads.canonicalize().expect("canonical uploads");
+        let handle = open_uploads_dir_handle(&canonical_uploads).expect("dir handle");
+        // Swap the pathname: real dir aside, symlink to outside.
+        let hidden = dir.path().join("uploads-hidden");
+        std::fs::rename(&real_uploads, &hidden).expect("rename uploads aside");
+        std::os::unix::fs::symlink(outside.path(), &real_uploads).expect("symlink swap");
+        assert!(
+            open_uploads_dir_handle(&real_uploads).is_err(),
+            "symlinked uploads pathname refused as a dir handle"
+        );
+        let name = "web-pinned-test.txt";
+        let mut file =
+            create_staged_upload_file(&handle, &canonical_uploads, name).expect("pinned create");
+        file.write_all(b"pinned-bytes").expect("write staged");
+        drop(file);
+        assert!(
+            !outside.path().join(name).exists(),
+            "staged file must not land in the symlink target"
+        );
+        assert_eq!(
+            std::fs::read(hidden.join(name)).expect("staged in real dir"),
+            b"pinned-bytes",
+            "staged file lands in the pinned real directory"
+        );
+        assert!(
+            !staged_upload_path_confined(&canonical_uploads, &real_uploads.join(name)),
+            "pathname verify refuses the escaped reported path"
+        );
+        remove_staged_upload_file(&handle, &canonical_uploads, name);
+        assert!(
+            !hidden.join(name).exists(),
+            "handle-relative cleanup removes the staged file despite the swap"
+        );
     }
 
     async fn spawn_upload_server(state: DashboardState) -> std::net::SocketAddr {

@@ -779,6 +779,65 @@ fn tui_flag_with_oneshot_or_prompt_refuses_before_starting() {
 }
 
 #[test]
+fn raw_global_flags_refuse_send_before_dispatch() {
+    // Hexe #6: raw tails-A dispatch must honor leading global
+    // refusals instead of silently dropping them and sending.
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["--safe-mode", "send", "hello"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--safe-mode"),
+        "got: {}",
+        stderr(&out)
+    );
+    let out = run(home.path(), &["--tui", "send", "hello"]);
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("--tui"), "got: {}", stderr(&out));
+    assert!(!home.path().join("state.db").exists());
+}
+
+#[test]
+fn message_resume_preflight_precedes_resume_lookup() {
+    // Hexe #6 R11: keyless --resume refuses on the missing key
+    // before any resume lookup or DB open; with a key, the
+    // unknown-session error still names the id.
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["--message", "hi", "--resume", "nope"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no LLM API key configured"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(
+        !home.path().join("state.db").exists(),
+        "preflight must precede any DB open"
+    );
+    let out = run_with_env(
+        home.path(),
+        &["--message", "hi", "--resume", "nope"],
+        &[("OPENAI_API_KEY", "test-fake-key-for-resume-test")],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("nope"), "got: {}", stderr(&out));
+}
+
+#[test]
+fn message_unknown_toolset_refuses_exit2() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(
+        home.path(),
+        &["--message", "hi", "--enabled-toolsets", "nosuchset"],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Unknown toolset: nosuchset"),
+        "got: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn toolsets_all_and_composite_select_tools() {
     let home = tempfile::tempdir().unwrap();
     // --toolsets all/debugging resolve through the legacy
@@ -979,15 +1038,20 @@ fn chat_flag_validation_errors_name_the_problem_and_change_nothing() {
             1,
             "unknown skill 'nosuchskill'",
         ),
+        // Hexe #6 R11: resume lookup is deferred until after the
+        // credential preflight passes, so keyless runs refuse on
+        // the missing key first (still exit 1, still no store
+        // opened — asserted below); the named unknown-resume
+        // error fires once credentials pass.
         (
             &["chat", "--oneshot", "hi", "--resume", "nosuchsession"],
             1,
-            "nosuchsession",
+            "no LLM API key configured",
         ),
         (
             &["chat", "--oneshot", "hi", "--continue"],
             1,
-            "cannot resume 'latest'",
+            "no LLM API key configured",
         ),
         (
             &["chat", "--oneshot", "hi", "--max-turns", "0"],

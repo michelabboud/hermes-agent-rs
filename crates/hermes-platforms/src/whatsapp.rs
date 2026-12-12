@@ -32,16 +32,17 @@
 //!   inbox as chat messages.
 
 use crate::common::{
-    Inbox, bearer_header, chunk_text, constant_time_eq, json_str, malformed, now_millis_string,
-    now_unix_secs, trim_base_url,
+    Inbox, bearer_header, chunk_text, constant_time_eq, json_str, malformed, now_unix_secs,
+    trim_base_url,
 };
 use crate::transport::{HttpRequest, HttpTransport, ensure_success, transport_error};
 use hermes_gateway::{
     AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId, sign_hmac_sha256_hex,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Platform id for this adapter (upstream plugin name).
 pub const PLATFORM: &str = "whatsapp";
@@ -50,6 +51,44 @@ pub const PLATFORM: &str = "whatsapp";
 /// `bridge_port` in config; never assumed silently — see
 /// [`WhatsAppConfig::unavailable_reason`]).
 pub const DEFAULT_BRIDGE_PORT: u16 = 3000;
+
+/// Header carrying the verified bridge proof (HMAC-SHA256 of the
+/// fresh challenge) on every authenticated request that follows a
+/// successful [`WhatsAppAdapter::prove_bridge`], binding that request
+/// to the challenge just proven. The external Node bridge does not
+/// verify this header (its protocol is fixed upstream), so it is not
+/// a substitute for the proof-before-token check — see the residual
+/// note on [`WhatsAppAdapter::prove_bridge`].
+pub const PROOF_HEADER: &str = "X-Hermes-Bridge-Proof";
+
+/// Bound on the replay seen-set of ingested bridge message ids
+/// (FIFO eviction; see [`WhatsAppAdapter::ingest_bridge_message`]).
+pub const MAX_SEEN_BRIDGE_IDS: usize = 1024;
+
+/// Bounded FIFO seen-set of bridge message ids already ingested, so a
+/// replayed or repeated `GET /messages` batch cannot queue the same
+/// inbound message twice within the bound.
+#[derive(Default)]
+struct SeenBridgeIds {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SeenBridgeIds {
+    /// Record `id`; returns `true` when it was not already present.
+    fn remember(&mut self, id: &str) -> bool {
+        if !self.set.insert(id.to_owned()) {
+            return false;
+        }
+        self.order.push_back(id.to_owned());
+        while self.order.len() > MAX_SEEN_BRIDGE_IDS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        true
+    }
+}
 
 /// Named refusal: the Node bridge is operator-provisioned.
 pub const BRIDGE_PROVISIONING_REFUSAL: &str = "whatsapp_bridge_not_provisioned: \
@@ -289,6 +328,7 @@ pub struct WhatsAppAdapter {
     config: WhatsAppConfig,
     inbox: Arc<Inbox>,
     closed: AtomicBool,
+    seen_ids: Mutex<SeenBridgeIds>,
 }
 
 impl WhatsAppAdapter {
@@ -299,6 +339,7 @@ impl WhatsAppAdapter {
             config,
             inbox: Arc::new(Inbox::default()),
             closed: AtomicBool::new(false),
+            seen_ids: Mutex::new(SeenBridgeIds::default()),
         }
     }
 
@@ -319,18 +360,34 @@ impl WhatsAppAdapter {
         nonempty(&self.config.bridge_token).unwrap_or_default()
     }
 
-    fn authed(&self, req: HttpRequest) -> HttpRequest {
+    /// Authenticated request bound to the proof just verified: the
+    /// bearer token plus [`PROOF_HEADER`] carrying that proof, so the
+    /// follow-up request is tied to the challenge the listener
+    /// answered (see [`WhatsAppAdapter::prove_bridge`] for the
+    /// residual the fixed external bridge protocol leaves open).
+    fn authed(&self, req: HttpRequest, proof: &str) -> HttpRequest {
         req.header("Authorization", bearer_header(&self.token()))
+            .header(PROOF_HEADER, proof)
     }
 
     /// Normalise one drained bridge message and queue it when
-    /// dispatchable. Returns the queued message.
+    /// dispatchable. Returns the queued message. Replay protection:
+    /// a message whose bridge `messageId` was already ingested
+    /// (within the [`MAX_SEEN_BRIDGE_IDS`] FIFO bound) is dropped and
+    /// returns `Ok(None)` instead of queueing a second copy.
+    /// Messages without an id cannot be deduplicated and queue as
+    /// before.
     pub fn ingest_bridge_message(
         &self,
         data: &Value,
     ) -> Result<Option<InboundMessage>, AdapterError> {
         let parsed = parse_bridge_message(data)?;
         if let Some(msg) = &parsed {
+            if let Some(id) = &msg.message_id
+                && !self.seen_ids.lock().expect("seen-ids lock").remember(id)
+            {
+                return Ok(None);
+            }
             self.inbox.push(msg.clone());
         }
         Ok(parsed)
@@ -348,7 +405,23 @@ impl WhatsAppAdapter {
     /// first never receives the token. Upstream polls/sends carry no
     /// per-message sequence or nonce beyond this challenge, and
     /// neither does this client.
-    async fn prove_bridge(&self) -> Result<(), AdapterError> {
+    ///
+    /// On success returns the verified proof (`authProof`, equal to
+    /// HMAC-SHA256(token, challenge)) so the caller can bind the
+    /// follow-up authenticated request to this challenge via
+    /// [`PROOF_HEADER`] (see [`WhatsAppAdapter::authed`]).
+    ///
+    /// Residual (honest bound): proof and the authenticated request
+    /// are separate connections to a fixed external bridge whose
+    /// protocol has no per-request proof verification and no
+    /// connection reuse we control. A listener replacement that
+    /// answers the proof correctly (i.e. holds the token) is
+    /// indistinguishable by construction; a replacement that does
+    /// not hold the token never receives it, and the production
+    /// transport additionally refuses redirects with credentials.
+    /// Eliminating the TOCTOU entirely needs a bridge protocol
+    /// change upstream (verify `X-Hermes-Bridge-Proof` server-side).
+    async fn prove_bridge(&self) -> Result<String, AdapterError> {
         if let Some(reason) = self.config.unavailable_reason() {
             return Err(AdapterError::Unavailable(reason));
         }
@@ -381,15 +454,15 @@ impl WhatsAppAdapter {
                     .to_owned(),
             ));
         }
-        Ok(())
+        Ok(expected)
     }
 
     /// Prove the listener first ([`WhatsAppAdapter::prove_bridge`]),
     /// then fetch `GET /health` with the bearer token. Returns the
     /// health JSON object on success.
     pub async fn verify_bridge(&self) -> Result<Value, AdapterError> {
-        self.prove_bridge().await?;
-        let health_req = self.authed(HttpRequest::new("GET", self.bridge_url("health")));
+        let proof = self.prove_bridge().await?;
+        let health_req = self.authed(HttpRequest::new("GET", self.bridge_url("health")), &proof);
         let resp = self
             .transport
             .request(health_req)
@@ -406,8 +479,11 @@ impl WhatsAppAdapter {
 
     async fn post_bridge(&self, path: &str, payload: &Value) -> Result<ReceiptId, AdapterError> {
         // Prove the listener holds the token before any bearer POST.
-        self.prove_bridge().await?;
-        let req = self.authed(HttpRequest::new("POST", self.bridge_url(path)).json(payload));
+        let proof = self.prove_bridge().await?;
+        let req = self.authed(
+            HttpRequest::new("POST", self.bridge_url(path)).json(payload),
+            &proof,
+        );
         let resp = self
             .transport
             .request(req)
@@ -415,12 +491,25 @@ impl WhatsAppAdapter {
             .map_err(|e| transport_error(PLATFORM, &e))?;
         let resp = ensure_success(PLATFORM, resp)?;
         let data: Value = resp.json_value().unwrap_or(Value::Null);
-        Ok(data
+        // Every `post_bridge` op (`send`, `send-media`, `send-poll`,
+        // `send-location`) is receipt-bearing: the bridge ack must
+        // carry `messageId`. A missing/blank id is a malformed ack —
+        // never synthesize a timestamp receipt the bridge did not
+        // issue.
+        match data
             .get("messageId")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(now_millis_string))
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(id) => Ok(id.trim().to_owned()),
+            None => Err(malformed(
+                PLATFORM,
+                format!(
+                    "bridge {path} acknowledgement missing messageId; \
+                     refusing to synthesize a receipt the bridge did not issue"
+                ),
+            )),
+        }
     }
 
     /// Send a media file natively through the bridge (`/send-media`).
@@ -495,8 +584,8 @@ impl WhatsAppAdapter {
     /// ([`WhatsAppAdapter::prove_bridge`]); on proof failure nothing
     /// polls and the token is never sent.
     pub async fn poll_once(&self) -> Result<usize, AdapterError> {
-        self.prove_bridge().await?;
-        let req = self.authed(HttpRequest::new("GET", self.bridge_url("messages")));
+        let proof = self.prove_bridge().await?;
+        let req = self.authed(HttpRequest::new("GET", self.bridge_url("messages")), &proof);
         let resp = self
             .transport
             .request(req)
@@ -653,6 +742,113 @@ mod tests {
         assert_eq!(body["chatId"], "15550102030@s.whatsapp.net");
         assert_eq!(body["message"], "hello bridge");
         assert_eq!(body["replyTo"], "wamid.in1");
+    }
+
+    #[tokio::test]
+    async fn ack_without_message_id_is_malformed_not_a_synthesized_receipt() {
+        for ack in [json!({}), json!({"messageId": "  "}), Value::Null] {
+            let ack = ack.clone();
+            let fake = Arc::new(FakeTransport::with_handler(move |req| {
+                if is_auth_proof(req) {
+                    correct_proof_response(req)
+                } else {
+                    HttpResponse::json(200, &ack)
+                }
+            }));
+            let adapter = WhatsAppAdapter::new(fake, cfg());
+            match adapter.send(&outbound("1555", "hi", None)).await {
+                Err(AdapterError::Malformed { platform, detail }) => {
+                    assert_eq!(platform, "whatsapp");
+                    assert!(detail.contains("missing messageId"), "{detail}");
+                }
+                other => panic!("expected named malformed-ack error, got {other:?}"),
+            }
+        }
+        // `send-media` rides the same receipt-bearing path.
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if is_auth_proof(req) {
+                correct_proof_response(req)
+            } else {
+                HttpResponse::json(200, &json!({"ok": true}))
+            }
+        }));
+        let adapter = WhatsAppAdapter::new(fake, cfg());
+        match adapter
+            .send_media("1555", "/tmp/x.png", "image", None, None)
+            .await
+        {
+            Err(AdapterError::Malformed { detail, .. }) => {
+                assert!(detail.contains("send-media"), "{detail}");
+                assert!(detail.contains("missing messageId"), "{detail}");
+            }
+            other => panic!("expected malformed ack for send-media, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_header_binds_authed_request_to_the_proven_challenge() {
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if is_auth_proof(req) {
+                correct_proof_response(req)
+            } else {
+                HttpResponse::json(200, &json!({"messageId": "m-proof"}))
+            }
+        }));
+        let adapter = WhatsAppAdapter::new(fake.clone(), cfg());
+        adapter
+            .send(&outbound("1555", "bound", None))
+            .await
+            .expect("send ok");
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 2);
+        let challenge = reqs[0]
+            .header_value("x-hermes-bridge-challenge")
+            .expect("challenge on proof request");
+        let expected = sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
+        assert_eq!(
+            reqs[1].header_value(PROOF_HEADER),
+            Some(expected.as_str()),
+            "authed request must carry the proof for the just-proven challenge"
+        );
+        assert!(
+            reqs[0].header_value(PROOF_HEADER).is_none(),
+            "proof header only follows a successful proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn ingested_bridge_message_ids_are_deduplicated_replay_safe() {
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if is_auth_proof(req) {
+                correct_proof_response(req)
+            } else {
+                HttpResponse::json(
+                    200,
+                    &json!([
+                        {"chatId": "1555@s.whatsapp.net", "body": "once", "messageId": "dup-1"},
+                        {"chatId": "1555@s.whatsapp.net", "body": "once replayed", "messageId": "dup-1"},
+                        {"chatId": "1555@s.whatsapp.net", "body": "twice", "messageId": "dup-2"}
+                    ]),
+                )
+            }
+        }));
+        let adapter = WhatsAppAdapter::new(fake, cfg());
+        // Direct ingest of the same id twice queues only the first.
+        let first =
+            json!({"chatId": "1555@s.whatsapp.net", "body": "direct", "messageId": "direct-1"});
+        assert!(adapter.ingest_bridge_message(&first).expect("ok").is_some());
+        assert!(
+            adapter.ingest_bridge_message(&first).expect("ok").is_none(),
+            "replayed id must be dropped, not queued twice"
+        );
+        // A poll batch containing an in-batch replay queues it once;
+        // the already-ingested direct id is also recognised across polls.
+        assert_eq!(adapter.poll_once().await.expect("poll ok"), 2);
+        assert_eq!(adapter.poll_once().await.expect("replay poll ok"), 0);
+        assert_eq!(adapter.next_inbound().await.expect("first").text, "direct");
+        assert_eq!(adapter.next_inbound().await.expect("second").text, "once");
+        assert_eq!(adapter.next_inbound().await.expect("third").text, "twice");
+        assert!(adapter.next_inbound().await.is_none());
     }
 
     #[tokio::test]

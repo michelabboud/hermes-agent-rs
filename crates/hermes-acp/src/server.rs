@@ -30,6 +30,9 @@ use crate::framing::{
     Frame, FrameReader, NdjsonRead, NdjsonReader, write_frame, write_ndjson_line,
 };
 use crate::responder::{AcpResponder, CancelToken, RespondRequest, TurnEvent, short_error_detail};
+use crate::tool_render::{
+    ABANDONED_TEXT, build_plan_update, build_start_render, build_tool_complete, coerce_tool_args,
+};
 use crate::types::{
     AVAILABLE_COMMANDS, AgentCapabilities, AgentInfo, AgentMessageChunk, AuthenticateParams,
     CancelParams, ErrorCode, ForkSessionCapabilities, ForkSessionParams, ForkSessionResult,
@@ -38,8 +41,8 @@ use crate::types::{
     PROTOCOL_VERSION, PromptCapabilities, PromptParams, PromptResult, ResumeSessionCapabilities,
     ResumeSessionResult, SESSION_MODES, SessionCapabilities, SessionInfoEntry, SessionModelOption,
     SessionModelState, SessionUpdateParams, SetConfigOptionParams, SetModelParams, StopReason,
-    TERMINAL_SETUP_AUTH_METHOD_ID, TextContent, ToolCallStart, ToolCallUpdate, UserMessageChunk,
-    auth_methods_for, help_text, mode_for_edit_policy, tool_kind_for,
+    TERMINAL_SETUP_AUTH_METHOD_ID, TextContent, ToolCallContent, ToolCallStart, ToolCallUpdate,
+    UserMessageChunk, auth_methods_for, help_text, mode_for_edit_policy, tool_kind_for,
 };
 
 /// How sessions and turns are backed.
@@ -806,8 +809,9 @@ impl AcpServer {
             return writer.reply_error(&id, &err).await;
         }
         if !resume && let Some(records) = &history {
+            let mut replay_state = ReplayState::default();
             for record in records {
-                if let Some(envelope) = replay_envelope(&effective_id, record) {
+                for envelope in replay_envelopes(&effective_id, record, &mut replay_state) {
                     writer.write_value(&envelope).await?;
                 }
             }
@@ -1690,13 +1694,56 @@ where
                     }
                     Some(TurnEvent::ToolCallStart { tool_call_id, name }) => {
                         open_tool_calls.push((tool_call_id.clone(), name.clone()));
+                        // Bare start: the observer seam fires this
+                        // before argument fragments arrive, so the
+                        // rich fields ride the in-progress update
+                        // below (upstream sends them here because
+                        // its callback already holds the arguments).
                         let update = ToolCallStart {
                             session_update: "tool_call",
                             title: name.clone(),
                             kind: tool_kind_for(&name),
                             status: "pending",
                             tool_call_id,
+                            content: None,
+                            locations: None,
                             raw_input: None,
+                        };
+                        let envelope = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": serde_json::to_value(update).unwrap_or(Value::Null),
+                            },
+                        });
+                        if out.write_value(&envelope).await.is_err() {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    Some(TurnEvent::ToolCallInProgress {
+                        tool_call_id,
+                        name,
+                        arguments,
+                    }) => {
+                        // The single richness update: arguments are
+                        // complete by now (streaming accumulation or
+                        // the burst path), so title/content/
+                        // locations/raw_input render exactly as
+                        // upstream's start does.
+                        let render =
+                            build_start_render(&name, arguments.as_ref().unwrap_or(&Value::Null));
+                        let update = ToolCallUpdate {
+                            session_update: "tool_call_update",
+                            tool_call_id,
+                            status: "in_progress",
+                            title: Some(render.title),
+                            kind: Some(tool_kind_for(&name)),
+                            content: render.content,
+                            locations: Some(render.locations),
+                            raw_input: render.raw_input,
+                            raw_output: None,
                         };
                         let envelope = json!({
                             "jsonrpc": "2.0",
@@ -1715,31 +1762,31 @@ where
                         tool_call_id,
                         name,
                         is_error,
-                        preview,
+                        result,
+                        parsed_arguments,
                         arguments,
+                        ..
                     }) => {
                         open_tool_calls.retain(|(id, _)| id != &tool_call_id);
-                        // Raw input rides the closing update: the
-                        // observer seam delivers argument fragments
-                        // only after the start, complete by now.
-                        let raw_input = serde_json::from_str::<Value>(&arguments)
-                            .ok()
-                            .filter(Value::is_object);
-                        let content = if preview.is_empty() {
-                            None
-                        } else {
-                            Some(vec![TextContent {
-                                kind: "text",
-                                text: preview,
-                            }])
-                        };
+                        let args_value = parsed_arguments
+                            .or_else(|| serde_json::from_str::<Value>(&arguments).ok())
+                            .unwrap_or(Value::Null);
+                        let render = build_tool_complete(
+                            &name,
+                            Some(&result),
+                            Some(&args_value),
+                            is_error,
+                        );
                         let update = ToolCallUpdate {
                             session_update: "tool_call_update",
                             tool_call_id,
-                            status: if is_error { "failed" } else { "completed" },
+                            status: if render.failed { "failed" } else { "completed" },
+                            title: None,
                             kind: Some(tool_kind_for(&name)),
-                            content,
-                            raw_input,
+                            content: render.content,
+                            locations: None,
+                            raw_input: None,
+                            raw_output: render.raw_output,
                         };
                         let envelope = json!({
                             "jsonrpc": "2.0",
@@ -1752,6 +1799,25 @@ where
                         if out.write_value(&envelope).await.is_err() {
                             cancelled = true;
                             break;
+                        }
+                        // Todo completion also re-emits the native
+                        // plan (upstream step callback order:
+                        // close first, then plan).
+                        if name == "todo"
+                            && let Some(plan) = build_plan_update(Some(&result))
+                        {
+                            let envelope = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": serde_json::to_value(plan).unwrap_or(Value::Null),
+                                },
+                            });
+                            if out.write_value(&envelope).await.is_err() {
+                                cancelled = true;
+                                break;
+                            }
                         }
                     }
                     None => break,
@@ -1806,13 +1872,12 @@ async fn flush_open_tool_calls<W>(
             session_update: "tool_call_update",
             tool_call_id: tool_call_id.clone(),
             status: "failed",
+            title: None,
             kind: Some(tool_kind_for(name)),
-            content: Some(vec![TextContent {
-                kind: "text",
-                text: "This tool call ended without a result (blocked, denied, or interrupted)."
-                    .to_string(),
-            }]),
+            content: Some(vec![ToolCallContent::text(ABANDONED_TEXT)]),
+            locations: None,
             raw_input: None,
+            raw_output: None,
         };
         let envelope = json!({
             "jsonrpc": "2.0",
@@ -1880,36 +1945,171 @@ fn json_kind(value: &Value) -> &'static str {
     }
 }
 
-/// One stored message as a `session/update` replay envelope for
-/// load/resume, or `None` for records this subset does not replay
-/// (system seeds, tool rows, empty content).
-fn replay_envelope(session_id: &str, record: &MessageRecord) -> Option<Value> {
-    let text = record.content.as_deref().filter(|t| !t.is_empty())?;
-    let message_id = uuid::Uuid::new_v4().to_string();
-    let content = TextContent {
-        kind: "text",
-        text: text.to_owned(),
-    };
-    let update = match record.role.as_str() {
-        "user" => serde_json::to_value(UserMessageChunk {
-            session_update: "user_message_chunk",
-            content,
-            message_id,
-        })
-        .ok()?,
-        "assistant" => serde_json::to_value(AgentMessageChunk {
-            session_update: "agent_message_chunk",
-            content,
-            message_id,
-        })
-        .ok()?,
-        _ => return None,
-    };
-    Some(json!({
+/// One `session/update` envelope wrapping an update value.
+fn update_envelope(session_id: &str, update: Value) -> Value {
+    json!({
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": { "sessionId": session_id, "update": update },
-    }))
+    })
+}
+
+/// Cross-record replay state: assistant `tool_calls` remembered
+/// by id until their `tool` result rows close them (upstream
+/// `_history_replay_updates`' `active_tool_calls`).
+#[derive(Default)]
+struct ReplayState {
+    active: HashMap<String, (String, Value)>,
+}
+
+/// Stored records as `session/update` replay envelopes for
+/// load/resume, in transcript order (upstream
+/// `_history_replay_updates`): user/assistant text chunks,
+/// rich tool-call starts from assistant `tool_calls` rows,
+/// formatted completions (plus todo plans) from `tool` rows.
+/// System seeds and unpairable rows replay nothing.
+fn replay_envelopes(
+    session_id: &str,
+    record: &MessageRecord,
+    state: &mut ReplayState,
+) -> Vec<Value> {
+    let mut envelopes = Vec::new();
+    let text = record.content.as_deref().filter(|t| !t.is_empty());
+    match record.role.as_str() {
+        "user" => {
+            if let Some(text) = text {
+                let update = UserMessageChunk {
+                    session_update: "user_message_chunk",
+                    content: TextContent {
+                        kind: "text",
+                        text: text.to_owned(),
+                    },
+                    message_id: uuid::Uuid::new_v4().to_string(),
+                };
+                if let Ok(value) = serde_json::to_value(update) {
+                    envelopes.push(update_envelope(session_id, value));
+                }
+            }
+        }
+        "assistant" => {
+            if let Some(text) = text {
+                let update = AgentMessageChunk {
+                    session_update: "agent_message_chunk",
+                    content: TextContent {
+                        kind: "text",
+                        text: text.to_owned(),
+                    },
+                    message_id: uuid::Uuid::new_v4().to_string(),
+                };
+                if let Ok(value) = serde_json::to_value(update) {
+                    envelopes.push(update_envelope(session_id, value));
+                }
+            }
+            if let Some(Value::Array(calls)) = &record.tool_calls {
+                for call in calls {
+                    let Some(call) = call.as_object() else {
+                        continue;
+                    };
+                    let tool_call_id = ["id", "call_id", "tool_call_id"]
+                        .iter()
+                        .filter_map(|k| call.get(*k))
+                        .find(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if tool_call_id.is_empty() {
+                        continue;
+                    }
+                    let (tool_name, args_value) = history_tool_call_name_args(call);
+                    state.active.insert(
+                        tool_call_id.to_string(),
+                        (tool_name.clone(), args_value.clone()),
+                    );
+                    // Stored arguments are known upfront, so the
+                    // replayed start is rich (upstream replay
+                    // yields build_tool_start directly).
+                    let render = build_start_render(&tool_name, &args_value);
+                    let update = ToolCallStart {
+                        session_update: "tool_call",
+                        tool_call_id: tool_call_id.to_string(),
+                        title: render.title,
+                        kind: tool_kind_for(&tool_name),
+                        status: "pending",
+                        content: render.content,
+                        locations: Some(render.locations),
+                        raw_input: render.raw_input,
+                    };
+                    if let Ok(value) = serde_json::to_value(update) {
+                        envelopes.push(update_envelope(session_id, value));
+                    }
+                }
+            }
+        }
+        "tool" => {
+            let tool_call_id = record.tool_call_id.as_deref().map(str::trim).unwrap_or("");
+            if tool_call_id.is_empty() {
+                return envelopes;
+            }
+            let (tool_name, args_value) = match state.active.remove(tool_call_id) {
+                Some(pair) => pair,
+                None => (record.tool_name.clone().unwrap_or_default(), Value::Null),
+            };
+            if tool_name.trim().is_empty() {
+                return envelopes;
+            }
+            let result_text = record.content.as_deref();
+            let render = build_tool_complete(&tool_name, result_text, Some(&args_value), false);
+            let update = ToolCallUpdate {
+                session_update: "tool_call_update",
+                tool_call_id: tool_call_id.to_string(),
+                status: if render.failed { "failed" } else { "completed" },
+                title: None,
+                kind: Some(tool_kind_for(&tool_name)),
+                content: render.content,
+                locations: None,
+                raw_input: None,
+                raw_output: render.raw_output,
+            };
+            if let Ok(value) = serde_json::to_value(update) {
+                envelopes.push(update_envelope(session_id, value));
+            }
+            if tool_name == "todo"
+                && let Some(plan) = build_plan_update(result_text)
+                && let Ok(value) = serde_json::to_value(plan)
+            {
+                envelopes.push(update_envelope(session_id, value));
+            }
+        }
+        _ => {}
+    }
+    envelopes
+}
+
+/// Function name/arguments from a stored tool call (upstream
+/// `_history_tool_call_name_args`): `function.name` /
+/// `function.arguments` (OpenAI shape, arguments a JSON string)
+/// or the flat `{id, name, arguments}` shape this crate stores.
+fn history_tool_call_name_args(call: &serde_json::Map<String, Value>) -> (String, Value) {
+    let function = call.get("function").and_then(Value::as_object);
+    let name = function
+        .and_then(|f| f.get("name"))
+        .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            call.get("name")
+                .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("unknown_tool")
+        .to_string();
+    let raw_args = function
+        .and_then(|f| f.get("arguments"))
+        .filter(|v| !matches!(v, Value::Null))
+        .or_else(|| call.get("arguments").filter(|v| !matches!(v, Value::Null)))
+        .or_else(|| call.get("args").filter(|v| !matches!(v, Value::Null)))
+        .cloned()
+        .unwrap_or(Value::Object(Default::default()));
+    let args_value = Value::Object(coerce_tool_args(&raw_args));
+    (name, args_value)
 }
 
 fn message_record(role: &str, content: &str) -> MessageRecord {

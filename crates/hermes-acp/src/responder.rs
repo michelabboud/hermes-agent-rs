@@ -83,6 +83,20 @@ pub enum TurnEvent {
         /// Tool name (also the start event's title in this subset).
         name: String,
     },
+    /// Arguments for an open tool call are complete (the observer
+    /// seam delivered the full parsed arguments at result time);
+    /// the server renders this once as the single `in_progress`
+    /// richness update between the bare start and the closing
+    /// update — upstream sends the same richness on the start
+    /// itself because its callback already holds the arguments.
+    ToolCallInProgress {
+        /// Id of the matching [`TurnEvent::ToolCallStart`].
+        tool_call_id: String,
+        /// Tool name.
+        name: String,
+        /// Parsed arguments object, when they parsed as one.
+        arguments: Option<serde_json::Value>,
+    },
     /// A tool call finished (or was abandoned at turn end).
     ToolCallUpdate {
         /// Id of the matching [`TurnEvent::ToolCallStart`].
@@ -92,8 +106,14 @@ pub enum TurnEvent {
         /// Executor verdict: `true` = failed.
         is_error: bool,
         /// Short result preview from the agent loop's observer
-        /// seam (not the full tool output).
+        /// seam (kept for compatibility; rendering uses
+        /// `result`).
         preview: String,
+        /// Full tool result text (upstream `result`).
+        result: String,
+        /// Parsed arguments from the full observer callback, when
+        /// present; otherwise parsed from `arguments` fragments.
+        parsed_arguments: Option<serde_json::Value>,
         /// Raw argument fragments accumulated for this call.
         arguments: String,
     },
@@ -420,10 +440,12 @@ pub trait AgentFactory: Send + Sync {
 }
 
 /// One open tool call in [`ChannelObserver`]: the id minted at
-/// start plus the raw argument fragments accumulated since.
+/// start, the raw argument fragments accumulated since, and the
+/// parsed arguments once the full result callback supplies them.
 struct PendingToolCall {
     tool_call_id: String,
     arguments: String,
+    parsed_arguments: Option<serde_json::Value>,
 }
 
 /// [`TurnObserver`] forwarding text and tool events into an
@@ -434,10 +456,20 @@ struct PendingToolCall {
 /// start mints an id (`tc-<12 hex>`, upstream `make_tool_call_id`)
 /// and queues FIFO per tool name; argument fragments accumulate
 /// onto the oldest open call of that name; a result closes the
-/// oldest open call with the executor's verdict. The observer
-/// seam (name only at start/result) is the reason titles are bare
-/// tool names and result content is the loop's short preview —
-/// both named subset gaps in [`crate::types::ToolCallStart`].
+/// oldest open call with the executor's verdict, preceded by one
+/// in-progress event carrying the parsed arguments (complete by
+/// result time). Rendering (titles, locations, formatted
+/// content) happens server-side in `crate::tool_render`.
+///
+/// Ordering/backpressure: this observer forwards into an
+/// *unbounded* channel because [`TurnObserver`] is a synchronous
+/// callback (`try_send`-style observers elsewhere drop on full;
+/// blocking here would stall the agent loop mid-turn). The
+/// forwarder task then hands events to the server's bounded
+/// `mpsc(32)` channel, so wire order stays single-forwarder
+/// ordered and the writer lock serialises emission. Bounding the
+/// observer hop itself needs a synchronous-observer redesign —
+/// deliberately out of scope.
 struct ChannelObserver {
     tx: mpsc::UnboundedSender<TurnEvent>,
     forwarded_bytes: Arc<AtomicUsize>,
@@ -487,6 +519,7 @@ impl TurnObserver for ChannelObserver {
             .push_back(PendingToolCall {
                 tool_call_id: tool_call_id.clone(),
                 arguments: String::new(),
+                parsed_arguments: None,
             });
         let _ = self.tx.send(TurnEvent::ToolCallStart {
             tool_call_id,
@@ -507,14 +540,47 @@ impl TurnObserver for ChannelObserver {
     }
 
     fn on_tool_result(&self, name: &str, is_error: bool, preview: &str) {
+        self.close_tool_call(name, is_error, preview, preview, None);
+    }
+
+    fn on_tool_result_full(
+        &self,
+        name: &str,
+        is_error: bool,
+        preview: &str,
+        full_result: &str,
+        arguments: &serde_json::Value,
+    ) {
+        self.close_tool_call(
+            name,
+            is_error,
+            preview,
+            full_result,
+            Some(arguments.clone()),
+        );
+    }
+}
+
+impl ChannelObserver {
+    /// Close the oldest open call for `name`: emit the single
+    /// in-progress richness event (arguments complete by now),
+    /// then the closing update with the full result text.
+    fn close_tool_call(
+        &self,
+        name: &str,
+        is_error: bool,
+        preview: &str,
+        result: &str,
+        parsed_arguments: Option<serde_json::Value>,
+    ) {
         let call = {
             let mut pending = self.pending.lock().expect("pending tool calls lock");
             let popped = pending
                 .get_mut(name)
                 .and_then(VecDeque::pop_front)
-                .map(|call| (call.tool_call_id, call.arguments));
+                .map(|call| (call.tool_call_id, call.arguments, call.parsed_arguments));
             match popped {
-                Some(pair) => pair,
+                Some(triple) => triple,
                 None => {
                     // No start was observed for this result (the
                     // loop always emits start first in-tree; stay
@@ -525,16 +591,28 @@ impl TurnObserver for ChannelObserver {
                         tool_call_id: tool_call_id.clone(),
                         name: name.to_owned(),
                     });
-                    (tool_call_id, String::new())
+                    (tool_call_id, String::new(), None)
                 }
             }
         };
-        let (tool_call_id, arguments) = call;
+        let (tool_call_id, arguments, pending_parsed) = call;
+        // Prefer the seam's parsed arguments; fall back to parsing
+        // the accumulated fragments (preview-only path).
+        let parsed = parsed_arguments
+            .or(pending_parsed)
+            .or_else(|| serde_json::from_str::<serde_json::Value>(&arguments).ok());
+        let _ = self.tx.send(TurnEvent::ToolCallInProgress {
+            tool_call_id: tool_call_id.clone(),
+            name: name.to_owned(),
+            arguments: parsed.clone(),
+        });
         let _ = self.tx.send(TurnEvent::ToolCallUpdate {
             tool_call_id,
             name: name.to_owned(),
             is_error,
             preview: preview.to_owned(),
+            result: result.to_owned(),
+            parsed_arguments: parsed,
             arguments,
         });
     }
@@ -653,6 +731,11 @@ impl AcpResponder for AgentResponder {
         deltas: DeltaSender,
     ) -> Result<StopReason, ResponderError> {
         let prompt_text = request.prompt_text();
+        // Unbounded observer hop: TurnObserver is synchronous, so
+        // the observer cannot await the server's bounded channel
+        // without stalling the agent loop. The forwarder below
+        // drains into the bounded mpsc(32) in order. Bounding this
+        // hop needs a synchronous-observer redesign (out of scope).
         let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<TurnEvent>();
         let forwarded = Arc::new(AtomicUsize::new(0));
         let observer: Arc<dyn TurnObserver> =
@@ -845,7 +928,10 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }
-        assert_eq!(events.len(), 4, "{events:?}");
+        // start, start, in-progress, update, in-progress, update:
+        // each result is preceded by its in-progress richness
+        // event carrying the parsed arguments.
+        assert_eq!(events.len(), 6, "{events:?}");
         let TurnEvent::ToolCallStart {
             tool_call_id: first_id,
             name: first_name,
@@ -858,31 +944,54 @@ mod tests {
             first_id.starts_with("tc-") && first_id.len() == 15,
             "{first_id}"
         );
+        let TurnEvent::ToolCallInProgress {
+            tool_call_id,
+            arguments,
+            ..
+        } = &events[2]
+        else {
+            panic!("expected in-progress, got {:?}", events[2]);
+        };
+        assert_eq!(tool_call_id, first_id);
+        assert_eq!(
+            arguments.as_ref().and_then(|v| v.get("path")),
+            Some(&serde_json::json!("/a")),
+            "fragment-parsed arguments ride the in-progress event"
+        );
         let TurnEvent::ToolCallUpdate {
             tool_call_id,
             arguments,
             is_error,
-            ..
-        } = &events[2]
-        else {
-            panic!("expected update, got {:?}", events[2]);
-        };
-        assert_eq!(tool_call_id, first_id);
-        assert_eq!(arguments, "{\"path\":\"/a\"}");
-        assert!(!is_error);
-        let TurnEvent::ToolCallUpdate {
-            tool_call_id: second_id,
-            arguments,
-            is_error,
-            preview,
+            result,
             ..
         } = &events[3]
         else {
             panic!("expected update, got {:?}", events[3]);
         };
+        assert_eq!(tool_call_id, first_id);
+        assert_eq!(arguments, "{\"path\":\"/a\"}");
+        assert!(!is_error);
+        assert_eq!(result, "body-a");
+        let TurnEvent::ToolCallUpdate {
+            tool_call_id: second_id,
+            arguments,
+            is_error,
+            preview,
+            result,
+            parsed_arguments,
+            ..
+        } = &events[5]
+        else {
+            panic!("expected update, got {:?}", events[5]);
+        };
         assert_ne!(second_id, first_id);
         assert_eq!(arguments, "{\"path\":\"/b\"}");
         assert!(is_error);
         assert_eq!(preview, "boom");
+        assert_eq!(result, "boom");
+        assert_eq!(
+            parsed_arguments.as_ref().and_then(|v| v.get("path")),
+            Some(&serde_json::json!("/b"))
+        );
     }
 }

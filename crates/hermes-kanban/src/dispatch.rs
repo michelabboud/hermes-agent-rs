@@ -353,6 +353,17 @@ impl Dispatcher {
             spawned += 1;
             result.claimed += 1;
             result.spawned += 1;
+            // In-process workers run inside this process, so record
+            // its PID on the claim (best effort: a lost race leaves
+            // the lease-only liveness fence to govern). Production
+            // claims then carry the same worker identity test stamps
+            // used to assume, without liveness depending on it.
+            let _ = db.record_worker_pid(
+                &task.id,
+                Some(claim.run_id),
+                Some(&claim.claim_lock),
+                i64::from(std::process::id()),
+            );
             if let Some(assignee) = task.assignee.as_deref() {
                 *per_profile_running.entry(assignee.to_string()).or_insert(0) += 1;
             }
@@ -398,7 +409,7 @@ impl Dispatcher {
                 };
                 match db.complete_task(task_id, &opts, now) {
                     Ok(true) => result.done += 1,
-                    Ok(false) => {
+                    Ok(false) | Err(crate::error::KanbanError::LiveClaim { .. }) => {
                         // Ownership lost meanwhile (reclaimed/superseded);
                         // the winning owner books the terminal state.
                     }
@@ -409,14 +420,17 @@ impl Dispatcher {
                         let reason = format!(
                             "PR exact-head mismatch: expected {expected}, observed {actual:?}"
                         );
-                        if db.block_task(
+                        match db.block_task(
                             task_id,
                             Some(BlockKind::NeedsInput),
                             Some(&reason),
                             Some(run_id),
                             now,
-                        )? {
-                            result.blocked += 1;
+                        ) {
+                            Ok(true) => result.blocked += 1,
+                            Ok(false) => {}
+                            Err(crate::error::KanbanError::LiveClaim { .. }) => {}
+                            Err(e) => return Err(e),
                         }
                     }
                     Err(e) => return Err(e),
@@ -490,8 +504,11 @@ impl Dispatcher {
                 }
             }
             WorkerOutcome::Blocked { kind, reason } => {
-                if db.block_task(task_id, Some(*kind), Some(reason), Some(run_id), now)? {
-                    result.blocked += 1;
+                match db.block_task(task_id, Some(*kind), Some(reason), Some(run_id), now) {
+                    Ok(true) => result.blocked += 1,
+                    Ok(false) => {}
+                    Err(crate::error::KanbanError::LiveClaim { .. }) => {}
+                    Err(e) => return Err(e),
                 }
             }
             WorkerOutcome::Cancelled { reason } => {

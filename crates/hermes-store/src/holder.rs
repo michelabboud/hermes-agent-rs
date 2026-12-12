@@ -64,9 +64,12 @@ const FRESH_META_KEYS: [&str; 2] = ["message_uid_backfill", "legacy_refusal_repa
 /// `state_meta` key listing the data-repair ids this build has applied
 /// (see [`REPAIR_STEP_IDS`]). Stores stamped v35 by older builds lack
 /// it, so their absence is the signal to run one restored-backfills
-/// repair pass on open; its presence means the pass already landed
-/// and is never re-run (the ladder steps are idempotent, but re-running
-/// them on every open would still rewrite rows newer code touched).
+/// repair pass on open. The stored VALUE is validated, not just its
+/// presence: an empty, partial (subset of ids), or unknown-id marker
+/// is incomplete and re-runs only the missing repairs (idempotent)
+/// before re-stamping the complete list; an exact complete list is
+/// the only no-op. Re-running still matters beyond idempotence: an
+/// already-current store may hold rows newer code touched.
 const SCHEMA_REPAIRS_MARKER_KEY: &str = "schema_repairs_applied";
 /// Data-repair ids the marker lists: every version-gated row backfill
 /// in the ladder. v29/v30 share one trigram step but keep both ids,
@@ -1680,6 +1683,7 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
                 found,
                 fts5_available,
                 &mut trigram_rebuild_needed,
+                None,
             )?;
             advance_message_uid_backfill(tx)?;
             if fts5_available && fts_migrations_complete {
@@ -1697,18 +1701,23 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
             // marker lands (stores stamped to v35 by older builds
             // that skipped the ladder converge here). Stores stamped
             // v35 before this build existed also lack the repairs
-            // marker: run the full ladder once (every step forced,
-            // all idempotent) and stamp the marker in the same
+            // marker: run the missing ladder steps once as a repair
+            // pass (gated per-step on the marker VALUE, all
+            // idempotent) and stamp the complete marker in the same
             // transaction, gated on FTS5/trigram completion exactly
             // like the version bump above — an incomplete pass leaves
-            // the marker absent so the next open retries it.
-            if !schema_repairs_marker_present(tx)? {
+            // the stored marker untouched so the next open retries
+            // the still-missing steps. Only an exact complete marker
+            // skips the pass.
+            let (marker_complete, missing_repairs) = schema_repairs_marker_state(tx)?;
+            if !marker_complete {
                 let fts_migrations_complete = run_data_migrations(
                     tx,
                     db_path,
                     0,
                     fts5_available,
                     &mut trigram_rebuild_needed,
+                    Some(&missing_repairs),
                 )?;
                 advance_message_uid_backfill(tx)?;
                 if fts5_available && fts_migrations_complete {
@@ -2220,18 +2229,36 @@ fn first_segments_not_marked_with_their_parent(
     Ok(flagged)
 }
 
-/// Whether the repairs marker ([`SCHEMA_REPAIRS_MARKER_KEY`]) is
-/// present. Presence is the repaired signal; the stamped value lists
-/// the repair ids applied for inspectability.
-fn schema_repairs_marker_present(tx: &Transaction<'_>) -> StoreResult<bool> {
-    let present: Option<String> = tx
+/// Repairs-marker state: `(complete, missing_ids)`. The marker
+/// VALUE lists the applied repair ids, comma-separated; only the
+/// exact complete set (every id in [`REPAIR_STEP_IDS`], no unknown
+/// ids) counts as repaired. An absent row, a NULL or empty-string
+/// value, a partial subset, or any unknown id is incomplete: the
+/// caller re-runs only `missing_ids` (idempotent steps) and
+/// re-stamps the complete list in the same transaction. A marker
+/// carrying every known id plus an unknown id therefore re-stamps
+/// (cleaning the unknown) without re-running any step.
+fn schema_repairs_marker_state(tx: &Transaction<'_>) -> StoreResult<(bool, Vec<&'static str>)> {
+    let stored: Option<Option<String>> = tx
         .query_row(
             "SELECT value FROM state_meta WHERE key = ?1",
             [SCHEMA_REPAIRS_MARKER_KEY],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(present.is_some())
+    let value = stored.flatten().unwrap_or_default();
+    let listed: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    let missing: Vec<&'static str> = REPAIR_STEP_IDS
+        .iter()
+        .copied()
+        .filter(|id| !listed.contains(id))
+        .collect();
+    let has_unknown = listed.iter().any(|token| !REPAIR_STEP_IDS.contains(token));
+    Ok((missing.is_empty() && !has_unknown, missing))
 }
 
 /// Stamp the repairs marker listing every repair id, inside `tx` so
@@ -2423,14 +2450,36 @@ fn plan_trigram_migration(tx: &Transaction<'_>) -> StoreResult<(bool, bool)> {
 /// rebuild after the FTS ensure step. Every failure is fail-closed
 /// (named [`migration_error`]); busy/lock errors propagate as-is so
 /// the open-level jittered retry replays the whole init.
+///
+/// `repair_ids` distinguishes the two callers: `None` is the genuine
+/// version-gated ladder (stored version below current), where every
+/// step keeps Python's exact predicate — including the v16 orphan
+/// heuristic, whose Python guard IS the heuristic shape itself
+/// (upstream `_schema.py` v16: untitled, <=25 messages, a tool row,
+/// no child). `Some(missing)` is the already-v35 repair pass, gated
+/// per-step on the validated marker value instead of the version:
+/// only the missing repairs re-run, and the v16 orphan stamp then
+/// additionally requires positive delegation provenance (see the
+/// v16 step), because on a current store the heuristic shape alone
+/// matches ordinary untitled root chats that merely used a tool.
 fn run_data_migrations(
     tx: &Transaction<'_>,
     db_path: &Path,
     current_version: i64,
     fts5_available: bool,
     trigram_rebuild_needed: &mut bool,
+    repair_ids: Option<&[&'static str]>,
 ) -> StoreResult<bool> {
-    if current_version < 16 {
+    // One predicate for both modes: the genuine ladder gates on the
+    // stored version, the repair pass on the missing marker ids.
+    // v29/v30 share one trigram step, so either id runs it.
+    let step_runs = |threshold: i64, ids: &[&'static str]| -> bool {
+        match repair_ids {
+            Some(missing) => ids.iter().any(|id| missing.contains(id)),
+            None => current_version < threshold,
+        }
+    };
+    if step_runs(16, &["v16"]) {
         // v16: tag delegate subagent rows so pickers stay clean
         // after parent deletes orphan them. The `json_valid` guard
         // (upstream's v33 lesson) keeps one malformed model_config
@@ -2446,25 +2495,45 @@ fn run_data_migrations(
             [],
         )
         .map_err(|e| migration_error("v16", e.to_string()))?;
+        // Repair pass only (already-v35 store): the heuristic shape
+        // above also matches an ordinary untitled root chat that used
+        // a tool, so stamping it `__orphaned__` would permanently hide
+        // a real chat from pickers. Require positive delegation
+        // provenance beyond the shape: the row was created as a
+        // subagent (`source`/`created_source`, the v33/v34 evidence)
+        // or carries the nonempty-string `_subagent_id` stamp spawn
+        // writes beside `_delegate_from` (upstream
+        // `agent/subagents/sessions.py`). The genuine pre-v16 ladder
+        // keeps Python's heuristic as-is: there the row predates the
+        // marker entirely, so the shape is the only evidence there is.
+        let orphan_provenance = if repair_ids.is_some() {
+            let subagent_id = sql_json_extract("model_config", "$._subagent_id");
+            let subagent_id_is_text = "json_type((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._subagent_id') = 'text'";
+            format!(
+                " AND (source = 'subagent' OR created_source = 'subagent' OR ({subagent_id_is_text} AND COALESCE({subagent_id}, '') != ''))"
+            )
+        } else {
+            String::new()
+        };
         tx.execute(
             &format!(
-                "UPDATE sessions SET model_config = json_set(COALESCE(model_config, '{{}}'), '$._delegate_from', '__orphaned__') WHERE parent_session_id IS NULL AND {delegate_from} IS NULL AND {branched_from} IS NULL AND title IS NULL AND message_count <= 25 AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id AND m.role = 'tool') AND NOT EXISTS (SELECT 1 FROM sessions ch WHERE ch.parent_session_id = sessions.id) AND {valid_json}"
+                "UPDATE sessions SET model_config = json_set(COALESCE(model_config, '{{}}'), '$._delegate_from', '__orphaned__') WHERE parent_session_id IS NULL AND {delegate_from} IS NULL AND {branched_from} IS NULL AND title IS NULL AND message_count <= 25 AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id AND m.role = 'tool') AND NOT EXISTS (SELECT 1 FROM sessions ch WHERE ch.parent_session_id = sessions.id) AND {valid_json}{orphan_provenance}"
             ),
             [],
         )
         .map_err(|e| migration_error("v16", e.to_string()))?;
     }
-    if current_version < 18 {
+    if step_runs(18, &["v18"]) {
         backfill_gateway_metadata_from_sessions_json(tx, db_path)?;
     }
-    if current_version < 20 {
+    if step_runs(20, &["v20"]) {
         tx.execute(SESSION_MODEL_USAGE_V20_SEED_SQL, [])
             .map_err(|e| migration_error("v20", e.to_string()))?;
     }
-    if current_version < 22 {
+    if step_runs(22, &["v22"]) {
         migrate_v22_session_model_usage(tx)?;
     }
-    if current_version < 23
+    if step_runs(23, &["v23"])
         && fts5_available
         && !fts_layout_drift_tables(tx)
             .map_err(|e| migration_error("v23", e.to_string()))?
@@ -2477,18 +2546,18 @@ fn run_data_migrations(
         set_meta_on_tx(tx, "fts_optimize_available", "1")
             .map_err(|e| migration_error("v23", e.to_string()))?;
     }
-    if current_version < 25 {
+    if step_runs(25, &["v25"]) {
         dedupe_legacy_system_prompts(tx)?;
     }
     let mut fts_migrations_complete = true;
-    if current_version < 30 && fts5_available {
+    if step_runs(30, &["v29", "v30"]) && fts5_available {
         // v29 cron exclusion + v30 subagent exclusion (one view
         // replacement rebuilds for both, as in Python).
         let (complete, rebuild) = plan_trigram_migration(tx)?;
         fts_migrations_complete = complete;
         *trigram_rebuild_needed = rebuild;
     }
-    if current_version < 33 {
+    if step_runs(33, &["v33"]) {
         // v33: re-tag delegate subagent rows whose reservation-time
         // row lost `_delegate_from` (see Python ladder comment).
         let delegate_from = sql_json_extract("model_config", "$._delegate_from");
@@ -2500,7 +2569,7 @@ fn run_data_migrations(
         )
         .map_err(|e| migration_error("v33", e.to_string()))?;
     }
-    if current_version < 34 {
+    if step_runs(34, &["v34"]) {
         // v34: adopt markerless subagent rows a user asked to hand
         // off (`_chat_adopted`), excluding compression-closed rows
         // with a continuation (see Python ladder comment).
@@ -2515,7 +2584,7 @@ fn run_data_migrations(
         )
         .map_err(|e| migration_error("v34", e.to_string()))?;
     }
-    if current_version < 35 {
+    if step_runs(35, &["v35"]) {
         // v35: re-bind a continued subagent's `_delegate_from` to
         // the row's own parent (see Python ladder + helper docs).
         for (session_id, parent_id) in first_segments_not_marked_with_their_parent(tx)? {
@@ -3007,6 +3076,21 @@ mod tests {
         assert_eq!(version, 17, "refused step leaves version unchanged");
     }
 
+    /// `_delegate_from` marker value on one session (`None` when the
+    /// session row or the marker is absent).
+    fn delegate_from_value(conn: &Connection, id: &str) -> Option<String> {
+        let config: Option<String> = conn
+            .query_row(
+                "SELECT model_config FROM sessions WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("session config row");
+        let config = config?;
+        let value: serde_json::Value = serde_json::from_str(&config).expect("config parses");
+        value["_delegate_from"].as_str().map(str::to_owned)
+    }
+
     /// Read one `state_meta` value (or `None` when absent).
     fn read_meta(conn: &Connection, key: &str) -> Option<String> {
         conn.query_row(
@@ -3123,6 +3207,227 @@ mod tests {
                 Ok(())
             })
             .expect("second open assertions");
+    }
+
+    /// The complete repairs-marker value this build stamps.
+    const FULL_REPAIRS_MARKER: &str = "v16,v18,v20,v22,v23,v25,v29,v30,v33,v34,v35";
+
+    #[test]
+    fn v35_repair_pass_never_orphan_stamps_an_ordinary_root_chat() {
+        // An already-v35, markerless store holding an ordinary
+        // untitled root chat with a tool message (the v16 heuristic
+        // shape, no delegation provenance): the repair pass must NOT
+        // stamp `__orphaned__` on it. A genuine orphan candidate —
+        // same shape, but `source='subagent'` with the `_subagent_id`
+        // stamp spawn writes — still gets repaired.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "DELETE FROM state_meta WHERE key = 'schema_repairs_applied';\
+             INSERT INTO sessions (id, source, started_at) \
+             VALUES ('ordinary-root', 'cli', 100.0);\
+             INSERT INTO sessions (id, source, started_at, model_config) \
+             VALUES ('genuine-orphan', 'subagent', 101.0, '{\"_subagent_id\": \"worker-9\"}');\
+             INSERT INTO messages (session_id, role, content, timestamp) \
+             VALUES ('ordinary-root', 'tool', 'tool output', 100.5);\
+             INSERT INTO messages (session_id, role, content, timestamp) \
+             VALUES ('genuine-orphan', 'tool', 'tool output', 101.5);",
+        )
+        .expect("seed v35 repair candidates");
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("repair open");
+        holder
+            .with_connection(|conn| {
+                assert_eq!(
+                    delegate_from_value(conn, "ordinary-root"),
+                    None,
+                    "ordinary root chat keeps no orphan stamp"
+                );
+                assert_eq!(
+                    delegate_from_value(conn, "genuine-orphan").as_deref(),
+                    Some("__orphaned__"),
+                    "genuine delegation provenance still repaired"
+                );
+                assert_eq!(
+                    read_meta(conn, "schema_repairs_applied").as_deref(),
+                    Some(FULL_REPAIRS_MARKER),
+                    "complete marker stamped with the repair pass"
+                );
+                Ok(())
+            })
+            .expect("repair-pass assertions");
+    }
+
+    #[test]
+    fn pre_v16_ladder_still_uses_the_python_orphan_heuristic() {
+        // Fresh-migration behavior is unchanged: a genuine pre-v16
+        // store's untitled, tool-using, childless root row still
+        // takes the `__orphaned__` stamp (Python's guard is the
+        // heuristic itself); only the already-current repair pass
+        // demands positive provenance.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "UPDATE schema_version SET version = 15;\
+             INSERT INTO sessions (id, source, started_at) \
+             VALUES ('legacy-root', 'cli', 100.0);\
+             INSERT INTO messages (session_id, role, content, timestamp) \
+             VALUES ('legacy-root', 'tool', 'tool output', 100.5);",
+        )
+        .expect("seed pre-v16 rows");
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("ladder open");
+        holder
+            .with_connection(|conn| {
+                assert_eq!(
+                    delegate_from_value(conn, "legacy-root").as_deref(),
+                    Some("__orphaned__"),
+                    "ladder heuristic unchanged for pre-v16 stores"
+                );
+                Ok(())
+            })
+            .expect("ladder assertions");
+    }
+
+    #[test]
+    fn empty_marker_value_reruns_repairs_and_restamps_the_full_list() {
+        // An empty-string marker is treated as absent: the missing
+        // repairs run and the complete list is stamped over it.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "UPDATE state_meta SET value = '' WHERE key = 'schema_repairs_applied';\
+             INSERT INTO sessions (id, source, started_at, model, input_tokens) \
+             VALUES ('empty-marker-parent', 'cli', 100.0, 'm1', 10);\
+             INSERT INTO sessions (id, source, started_at, parent_session_id) \
+             VALUES ('empty-marker-child', 'subagent', 101.0, 'empty-marker-parent');",
+        )
+        .expect("seed empty-marker rows");
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("repair open");
+        holder
+            .with_connection(|conn| {
+                assert_eq!(
+                    delegate_from_value(conn, "empty-marker-child").as_deref(),
+                    Some("empty-marker-parent"),
+                    "v16 repair reran past the empty marker"
+                );
+                let usage_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_model_usage \
+                     WHERE session_id = 'empty-marker-parent' AND task = '' AND input_tokens = 10",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(usage_rows, 1, "v20 repair reran");
+                assert_eq!(
+                    read_meta(conn, "schema_repairs_applied").as_deref(),
+                    Some(FULL_REPAIRS_MARKER),
+                    "full list restamped over the empty value"
+                );
+                Ok(())
+            })
+            .expect("empty-marker assertions");
+    }
+
+    #[test]
+    fn unknown_marker_value_reruns_and_restamps_the_full_list() {
+        // A marker carrying only unknown ids does not skip the pass:
+        // every known repair is missing, so all rerun and the
+        // complete known list replaces the unknown value.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "UPDATE state_meta SET value = 'bogus-repair' WHERE key = 'schema_repairs_applied';\
+             INSERT INTO sessions (id, source, started_at, model, input_tokens) \
+             VALUES ('unknown-marker-parent', 'cli', 100.0, 'm1', 10);",
+        )
+        .expect("seed unknown-marker rows");
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("repair open");
+        holder
+            .with_connection(|conn| {
+                let usage_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_model_usage \
+                     WHERE session_id = 'unknown-marker-parent' AND task = '' AND input_tokens = 10",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(usage_rows, 1, "v20 repair reran past the unknown marker");
+                assert_eq!(
+                    read_meta(conn, "schema_repairs_applied").as_deref(),
+                    Some(FULL_REPAIRS_MARKER),
+                    "unknown value replaced by the complete list"
+                );
+                Ok(())
+            })
+            .expect("unknown-marker assertions");
+    }
+
+    #[test]
+    fn partial_marker_completes_only_the_missing_repairs() {
+        // Marker lists only v16: v16 itself must NOT rerun (its
+        // parentful cli child stays untagged — v33 cannot tag it
+        // either, requiring `source='subagent'`), while the missing
+        // v20 seed does run; the marker is then completed.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "UPDATE state_meta SET value = 'v16' WHERE key = 'schema_repairs_applied';\
+             INSERT INTO sessions (id, source, started_at, model, input_tokens) \
+             VALUES ('partial-parent', 'cli', 100.0, 'm1', 10);\
+             INSERT INTO sessions (id, source, started_at, parent_session_id) \
+             VALUES ('partial-child', 'cli', 101.0, 'partial-parent');",
+        )
+        .expect("seed partial-marker rows");
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("repair open");
+        holder
+            .with_connection(|conn| {
+                assert_eq!(
+                    delegate_from_value(conn, "partial-child"),
+                    None,
+                    "listed v16 repair does not rerun"
+                );
+                let usage_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_model_usage \
+                     WHERE session_id = 'partial-parent' AND task = '' AND input_tokens = 10",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(usage_rows, 1, "missing v20 repair completes");
+                assert_eq!(
+                    read_meta(conn, "schema_repairs_applied").as_deref(),
+                    Some(FULL_REPAIRS_MARKER),
+                    "marker completed to the full list"
+                );
+                Ok(())
+            })
+            .expect("partial-marker assertions");
     }
 
     #[test]

@@ -1827,7 +1827,12 @@ async fn agent_turn_streams_tool_call_then_completed_update() {
         .collect();
     assert_eq!(
         kinds,
-        ["tool_call", "tool_call_update", "agent_message_chunk"],
+        [
+            "tool_call",
+            "tool_call_update",
+            "tool_call_update",
+            "agent_message_chunk"
+        ],
         "updates: {updates:?}"
     );
     let start = updates
@@ -1837,23 +1842,52 @@ async fn agent_turn_streams_tool_call_then_completed_update() {
     let start = &start["params"]["update"];
     let tool_call_id = start["toolCallId"].as_str().unwrap().to_string();
     assert!(tool_call_id.starts_with("tc-"), "{tool_call_id}");
+    // Live start is bare (arguments arrive after it); richness
+    // rides the single in-progress update.
     assert_eq!(start["title"], "read_file");
     assert_eq!(start["kind"], "read");
     assert_eq!(start["status"], "pending");
+    assert!(start.get("locations").is_none(), "bare start: {start}");
+    assert!(start.get("content").is_none(), "bare start: {start}");
+    let in_progress = updates
+        .iter()
+        .find(|u| u["params"]["update"]["status"] == "in_progress")
+        .expect("in_progress tool_call_update");
+    let in_progress = &in_progress["params"]["update"];
+    assert_eq!(in_progress["toolCallId"], tool_call_id);
+    assert_eq!(in_progress["title"], "read_file: x.txt");
+    assert_eq!(in_progress["kind"], "read");
+    assert_eq!(
+        in_progress["locations"],
+        json!([{ "path": "/tmp/x.txt" }]),
+        "locations: {in_progress}"
+    );
+    // read_file has no start content upstream (title/locations
+    // identify the call); polished tools never carry rawInput.
+    assert!(in_progress.get("content").is_none(), "{in_progress}");
+    assert!(in_progress.get("rawInput").is_none(), "{in_progress}");
     let update = updates
         .iter()
-        .find(|u| u["params"]["update"]["sessionUpdate"] == "tool_call_update")
-        .expect("tool_call_update");
+        .find(|u| {
+            u["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && u["params"]["update"]["status"] == "completed"
+        })
+        .expect("closing tool_call_update");
     let update = &update["params"]["update"];
     assert_eq!(update["toolCallId"], tool_call_id);
     assert_eq!(update["status"], "completed");
     assert_eq!(update["kind"], "read");
-    assert_eq!(update["rawInput"]["path"], "/tmp/x.txt");
+    assert!(update.get("rawInput").is_none(), "closing: {update}");
     assert!(
-        update["content"][0]["text"]
+        update.get("rawOutput").is_none(),
+        "polished+structured: {update}"
+    );
+    assert_eq!(update["content"][0]["type"], "content");
+    assert!(
+        update["content"][0]["content"]["text"]
             .as_str()
-            .is_some_and(|t| t.contains("file-body-text")),
-        "preview content: {update}"
+            .is_some_and(|t| t.contains("Read /tmp/x.txt") && t.contains("file-body-text")),
+        "formatted content: {update}"
     );
     let text: String = updates
         .iter()
@@ -1914,10 +1948,488 @@ async fn open_tool_call_is_flushed_failed_at_turn_end() {
     assert_eq!(flushed["toolCallId"], "tc-abandoned1");
     assert_eq!(flushed["status"], "failed");
     assert!(
-        flushed["content"][0]["text"]
+        flushed["content"][0]["content"]["text"]
             .as_str()
             .is_some_and(|t| t.contains("ended without a result")),
         "{flushed}"
+    );
+}
+
+/// Registry returning one fixed dispatch payload.
+struct FixedPayloadRegistry {
+    payload: Value,
+}
+
+#[async_trait::async_trait]
+impl hermes_contracts::ToolRegistry for FixedPayloadRegistry {
+    async fn dispatch(
+        &self,
+        _call: hermes_contracts::ToolCall,
+    ) -> hermes_contracts::ContractsResult<Value> {
+        Ok(self.payload.clone())
+    }
+
+    fn register(&self, _spec: hermes_contracts::ToolSpec) -> hermes_contracts::ContractsResult<()> {
+        Ok(())
+    }
+
+    fn list(&self) -> Vec<hermes_contracts::ToolSpec> {
+        Vec::new()
+    }
+
+    fn describe(&self, _name: &str) -> Option<hermes_contracts::ToolSpec> {
+        None
+    }
+}
+
+/// Registry echoing a per-path body for FIFO assertions.
+struct PathBodyRegistry;
+
+#[async_trait::async_trait]
+impl hermes_contracts::ToolRegistry for PathBodyRegistry {
+    async fn dispatch(
+        &self,
+        call: hermes_contracts::ToolCall,
+    ) -> hermes_contracts::ContractsResult<Value> {
+        let path = call.arguments["path"].as_str().unwrap_or("?");
+        Ok(json!({ "content": format!("body-for-{path}") }))
+    }
+
+    fn register(&self, _spec: hermes_contracts::ToolSpec) -> hermes_contracts::ContractsResult<()> {
+        Ok(())
+    }
+
+    fn list(&self) -> Vec<hermes_contracts::ToolSpec> {
+        Vec::new()
+    }
+
+    fn describe(&self, _name: &str) -> Option<hermes_contracts::ToolSpec> {
+        None
+    }
+}
+
+fn tool_turn_events(id: &str, name: &str, args_json: &str) -> Vec<hermes_llm::NormalizedEvent> {
+    vec![
+        hermes_llm::NormalizedEvent::ToolCallStarted {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        },
+        hermes_llm::NormalizedEvent::ToolCallArgsDelta {
+            id: id.to_owned(),
+            fragment: args_json.to_owned(),
+        },
+        hermes_llm::NormalizedEvent::Finish {
+            reason: Some("tool_calls".to_owned()),
+        },
+    ]
+}
+
+fn tool_updates<'a>(updates: &'a [Value], status: &str) -> Vec<&'a Value> {
+    updates
+        .iter()
+        .map(|u| &u["params"]["update"])
+        .filter(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == status)
+        .collect()
+}
+
+#[tokio::test]
+async fn nonzero_exit_code_closes_failed_even_when_executor_says_ok() {
+    let transport = Arc::new(hermes_llm::FakeTransport::new());
+    transport.script_stream([
+        Ok(tool_turn_events(
+            "c1",
+            "terminal",
+            "{\"command\":\"false\"}",
+        )),
+        Ok(vec![
+            hermes_llm::NormalizedEvent::TextDelta("after".to_owned()),
+            hermes_llm::NormalizedEvent::Finish {
+                reason: Some("stop".to_owned()),
+            },
+        ]),
+    ]);
+    let mut factory = TestFactory::new(transport, Arc::new(FakeSessionPort::default()));
+    // No `is_error` key: the executor verdict is ok, but the
+    // structured exit_code heuristic must still close failed.
+    factory.tool_registry = Some(Arc::new(FixedPayloadRegistry {
+        payload: json!({ "exit_code": 2, "output": "boom-out" }),
+    }));
+    let (server, _, _port) = agent_server(factory);
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+    let (resp, updates) = client
+        .request_with_updates(
+            65,
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "run false" }]
+            }),
+        )
+        .await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn", "{resp}");
+    let closing = tool_updates(&updates, "failed");
+    assert_eq!(closing.len(), 1, "updates: {updates:?}");
+    let text = closing[0]["content"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("boom-out"),
+        "generic formatted content: {text}"
+    );
+    assert!(
+        closing[0].get("rawOutput").is_none(),
+        "structured results never carry rawOutput: {}",
+        closing[0]
+    );
+}
+
+#[tokio::test]
+async fn parallel_same_name_calls_close_in_fifo_wire_order() {
+    let transport = Arc::new(hermes_llm::FakeTransport::new());
+    let mut first = tool_turn_events("c1", "read_file", "{\"path\":\"/a\"}");
+    first.pop(); // drop Finish; batch both calls in one stream
+    let mut events = first;
+    events.push(hermes_llm::NormalizedEvent::ToolCallStarted {
+        id: "c2".to_owned(),
+        name: "read_file".to_owned(),
+    });
+    events.push(hermes_llm::NormalizedEvent::ToolCallArgsDelta {
+        id: "c2".to_owned(),
+        fragment: "{\"path\":\"/b\"}".to_owned(),
+    });
+    events.push(hermes_llm::NormalizedEvent::Finish {
+        reason: Some("tool_calls".to_owned()),
+    });
+    transport.script_stream([
+        Ok(events),
+        Ok(vec![
+            hermes_llm::NormalizedEvent::TextDelta("done".to_owned()),
+            hermes_llm::NormalizedEvent::Finish {
+                reason: Some("stop".to_owned()),
+            },
+        ]),
+    ]);
+    let mut factory = TestFactory::new(transport, Arc::new(FakeSessionPort::default()));
+    factory.tool_registry = Some(Arc::new(PathBodyRegistry));
+    let (server, _, _port) = agent_server(factory);
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+    let (_resp, updates) = client
+        .request_with_updates(
+            66,
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "read both" }]
+            }),
+        )
+        .await;
+    let starts: Vec<&Value> = updates
+        .iter()
+        .map(|u| &u["params"]["update"])
+        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .collect();
+    assert_eq!(starts.len(), 2, "updates: {updates:?}");
+    let in_progress = tool_updates(&updates, "in_progress");
+    assert_eq!(in_progress.len(), 2, "updates: {updates:?}");
+    assert_eq!(in_progress[0]["toolCallId"], starts[0]["toolCallId"]);
+    assert_eq!(in_progress[1]["toolCallId"], starts[1]["toolCallId"]);
+    assert_eq!(in_progress[0]["title"], "read_file: a");
+    assert_eq!(in_progress[1]["title"], "read_file: b");
+    let closing = tool_updates(&updates, "completed");
+    assert_eq!(closing.len(), 2, "updates: {updates:?}");
+    assert_eq!(closing[0]["toolCallId"], starts[0]["toolCallId"]);
+    assert_eq!(closing[1]["toolCallId"], starts[1]["toolCallId"]);
+    let first_text = closing[0]["content"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    let second_text = closing[1]["content"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(first_text.contains("body-for-/a"), "{first_text}");
+    assert!(second_text.contains("body-for-/b"), "{second_text}");
+}
+
+#[tokio::test]
+async fn unknown_tool_carries_raw_input_and_raw_output() {
+    let transport = Arc::new(hermes_llm::FakeTransport::new());
+    transport.script_stream([
+        Ok(tool_turn_events(
+            "c1",
+            "custom_probe",
+            "{\"target\":\"thing\"}",
+        )),
+        Ok(vec![
+            hermes_llm::NormalizedEvent::TextDelta("after".to_owned()),
+            hermes_llm::NormalizedEvent::Finish {
+                reason: Some("stop".to_owned()),
+            },
+        ]),
+    ]);
+    let mut factory = TestFactory::new(transport, Arc::new(FakeSessionPort::default()));
+    factory.tool_registry = Some(Arc::new(FixedPayloadRegistry {
+        payload: Value::String("plain output text".to_string()),
+    }));
+    let (server, _, _port) = agent_server(factory);
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+    let (_resp, updates) = client
+        .request_with_updates(
+            67,
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "probe it" }]
+            }),
+        )
+        .await;
+    let in_progress = tool_updates(&updates, "in_progress");
+    assert_eq!(in_progress.len(), 1, "updates: {updates:?}");
+    // Unknown tool with arguments: args echo as content AND ride
+    // rawInput (upstream _build_tool_start else-branch).
+    assert_eq!(in_progress[0]["rawInput"], json!({ "target": "thing" }));
+    assert_eq!(in_progress[0]["title"], "custom_probe");
+    let content_text = in_progress[0]["content"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(content_text.contains("\"target\""), "{content_text}");
+    let closing = tool_updates(&updates, "completed");
+    assert_eq!(closing.len(), 1, "updates: {updates:?}");
+    // Unpolished + unstructured: rawOutput carries the raw text.
+    assert_eq!(closing[0]["rawOutput"], "plain output text");
+    assert_eq!(
+        closing[0]["content"][0]["content"]["text"],
+        "plain output text"
+    );
+}
+
+#[tokio::test]
+async fn todo_completion_emits_plan_update_after_close() {
+    let transport = Arc::new(hermes_llm::FakeTransport::new());
+    transport.script_stream([
+        Ok(tool_turn_events("c1", "todo", "{\"todos\":[]}")),
+        Ok(vec![
+            hermes_llm::NormalizedEvent::TextDelta("after".to_owned()),
+            hermes_llm::NormalizedEvent::Finish {
+                reason: Some("stop".to_owned()),
+            },
+        ]),
+    ]);
+    let mut factory = TestFactory::new(transport, Arc::new(FakeSessionPort::default()));
+    factory.tool_registry = Some(Arc::new(FixedPayloadRegistry {
+        payload: json!({
+            "todos": [
+                { "id": "1", "content": "first task", "status": "completed" },
+                { "id": "2", "content": "second task", "status": "in_progress" },
+                { "id": "3", "content": "old task", "status": "cancelled" }
+            ]
+        }),
+    }));
+    let (server, _, _port) = agent_server(factory);
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+    let (_resp, updates) = client
+        .request_with_updates(
+            68,
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "plan it" }]
+            }),
+        )
+        .await;
+    let kinds: Vec<&str> = updates
+        .iter()
+        .map(|u| u["params"]["update"]["sessionUpdate"].as_str().unwrap())
+        .filter(|k| *k != "available_commands_update")
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "tool_call",
+            "tool_call_update",
+            "tool_call_update",
+            "plan",
+            "agent_message_chunk"
+        ],
+        "updates: {updates:?}"
+    );
+    let plan = updates
+        .iter()
+        .find(|u| u["params"]["update"]["sessionUpdate"] == "plan")
+        .expect("plan update");
+    let plan = &plan["params"]["update"];
+    assert_eq!(
+        plan["entries"],
+        json!([
+            { "content": "first task", "priority": "medium", "status": "completed" },
+            { "content": "second task", "priority": "medium", "status": "in_progress" },
+            { "content": "[cancelled] old task", "priority": "medium", "status": "completed" }
+        ]),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn browser_type_title_never_shows_typed_text() {
+    // Built at runtime so no credential-shaped literal lands in
+    // the source tree.
+    let needle = ["SENT", "INEL"].concat();
+    let typed_args = json!({ "text": format!("tok-{needle}-typed"), "ref": "e1" }).to_string();
+    let transport = Arc::new(hermes_llm::FakeTransport::new());
+    transport.script_stream([
+        Ok(tool_turn_events("c1", "browser_type", &typed_args)),
+        Ok(vec![
+            hermes_llm::NormalizedEvent::TextDelta("after".to_owned()),
+            hermes_llm::NormalizedEvent::Finish {
+                reason: Some("stop".to_owned()),
+            },
+        ]),
+    ]);
+    let mut factory = TestFactory::new(transport, Arc::new(FakeSessionPort::default()));
+    factory.tool_registry = Some(Arc::new(FixedPayloadRegistry {
+        payload: json!({ "ok": true }),
+    }));
+    let (server, _, _port) = agent_server(factory);
+    let (mut client, _handle) = spawn_pair(server);
+    client.initialize().await;
+    let session_id = client.new_session().await;
+    let (_resp, updates) = client
+        .request_with_updates(
+            69,
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "type it" }]
+            }),
+        )
+        .await;
+    let in_progress = tool_updates(&updates, "in_progress");
+    assert_eq!(in_progress.len(), 1, "updates: {updates:?}");
+    // Typed browser text is secret-bearing: the preview (and so
+    // the title) suppresses it entirely, never prints it.
+    assert_eq!(in_progress[0]["title"], "browser_type");
+    assert!(
+        !in_progress[0]["title"].as_str().unwrap().contains(&needle),
+        "{}",
+        in_progress[0]
+    );
+}
+
+#[tokio::test]
+async fn load_replays_stored_tool_rows_via_factory_store_seam() {
+    let transport = Arc::new(hermes_llm::FakeTransport::new());
+    let port = Arc::new(FakeSessionPort::default());
+    let session = SessionId::new("tool-history-session");
+    let record = |role: &str,
+                  content: Option<String>,
+                  tool_name: Option<&str>,
+                  tool_calls: Option<Value>,
+                  tool_call_id: Option<&str>|
+     -> MessageRecord {
+        MessageRecord {
+            role: role.to_owned(),
+            content,
+            tool_name: tool_name.map(str::to_owned),
+            tool_calls,
+            tool_call_id: tool_call_id.map(str::to_owned),
+            timestamp: 0.0,
+            message_uid: None,
+        }
+    };
+    port.append_messages(AppendMessagesRequest {
+        session_id: session.clone(),
+        messages: vec![
+            record("user", Some("read it".to_string()), None, None, None),
+            record(
+                "assistant",
+                None,
+                None,
+                Some(json!([
+                    {
+                        "id": "call-1",
+                        "name": "read_file",
+                        "arguments": { "path": "/tmp/x.txt", "offset": 10 }
+                    }
+                ])),
+                None,
+            ),
+            record(
+                "tool",
+                Some(json!({ "content": "file-body-text", "total_lines": 42 }).to_string()),
+                Some("read_file"),
+                None,
+                Some("call-1"),
+            ),
+            record(
+                "assistant",
+                Some("done reading".to_string()),
+                None,
+                None,
+                None,
+            ),
+        ],
+    })
+    .await
+    .unwrap();
+    let factory = TestFactory::new(transport, port);
+    let (server, _, _port) = agent_server(factory);
+    let (mut client, _handle) = spawn_pair(server);
+    let init = client.initialize().await;
+    assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+    let (resp, updates) = client
+        .request_with_updates(
+            70,
+            "session/load",
+            json!({ "sessionId": "tool-history-session", "cwd": "/tmp" }),
+        )
+        .await;
+    assert_eq!(
+        resp["result"]["models"]["currentModelId"], "fake-model",
+        "{resp}"
+    );
+    let kinds: Vec<&str> = updates
+        .iter()
+        .map(|u| u["params"]["update"]["sessionUpdate"].as_str().unwrap())
+        .filter(|k| *k != "available_commands_update")
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message_chunk",
+            "tool_call",
+            "tool_call_update",
+            "agent_message_chunk"
+        ],
+        "replayed updates: {updates:?}"
+    );
+    let start = &updates[1]["params"]["update"];
+    assert_eq!(start["toolCallId"], "call-1");
+    assert_eq!(start["title"], "read_file: x.txt L10");
+    assert_eq!(start["kind"], "read");
+    assert_eq!(start["status"], "pending");
+    assert_eq!(
+        start["locations"],
+        json!([{ "path": "/tmp/x.txt", "line": 10 }]),
+        "{start}"
+    );
+    let closing = &updates[2]["params"]["update"];
+    assert_eq!(closing["toolCallId"], "call-1");
+    assert_eq!(closing["status"], "completed");
+    let text = closing["content"][0]["content"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Read /tmp/x.txt (from line 10) — 42 total lines"),
+        "{text}"
+    );
+    assert!(text.contains("file-body-text"), "{text}");
+    assert_eq!(
+        updates[3]["params"]["update"]["content"]["text"],
+        "done reading"
     );
 }
 

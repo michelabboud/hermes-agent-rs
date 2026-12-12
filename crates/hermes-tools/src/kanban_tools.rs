@@ -1334,22 +1334,84 @@ fn list_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     })
 }
 
-/// Persist declared handoff artifacts into the task's durable
-/// attachment store (`kanban/attachments/<task_id>/`) BEFORE any
-/// state change, returning the durable paths. Scratch sources are
-/// copied (size-capped, collision-free, canonical-parent confined)
-/// and registered as attachments; a source already inside the
-/// task's store is recorded as-is. With `persist == false`
-/// (dry-run) sources are only validated. Any failure removes
-/// copies made by this call and refuses by name — the caller must
-/// not change state.
-fn persist_handoff_artifacts(
+/// One staged handoff blob: copied into the task's attachment
+/// store but NOT yet registered in the database. The row (+ its
+/// `attached` event) is committed by the kernel in the same
+/// transaction as the lifecycle transition, so a refused handoff
+/// leaves zero rows and zero files (callers remove `dest` via
+/// [`cleanup_staged`] on any failure path).
+struct StagedArtifact {
+    dest: PathBuf,
+    filename: String,
+    stored_path: String,
+    size: i64,
+}
+
+fn cleanup_staged(staged: &[StagedArtifact]) {
+    for copy in staged {
+        let _ = std::fs::remove_file(&copy.dest);
+    }
+}
+
+/// Verified per-task attachment dir under the canonical attachments
+/// root: returns `(dest_dir, canon_dir)`. The root is canonicalized
+/// first (it is the trusted anchor), then the per-task dir must
+/// resolve to exactly the root's `<task_id>` child — a symlinked
+/// per-task dir (to anywhere else) is refused instead of trusting
+/// its canonical target as the new root.
+fn verified_task_attachment_dir(ctx: &KanbanCtx, tid: &str) -> Result<(PathBuf, PathBuf), String> {
+    let root = ctx.attachments_root();
+    std::fs::create_dir_all(&root)
+        .map_err(|e| format!("cannot create attachment store {root:?} ({e})"))?;
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("attachment store {root:?} is unavailable ({e})"))?;
+    let dest_dir = root.join(tid);
+    let refuse_symlink = |dest_dir: &Path| {
+        format!(
+            "task attachment dir {dest_dir:?} is a symlink; refusing to follow it \
+             outside the attachment store"
+        )
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&dest_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(refuse_symlink(&dest_dir));
+    }
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("cannot create artifact store {dest_dir:?} ({e})"))?;
+    if let Ok(meta) = std::fs::symlink_metadata(&dest_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(refuse_symlink(&dest_dir));
+    }
+    let canon_dir = dest_dir
+        .canonicalize()
+        .map_err(|e| format!("artifact store {dest_dir:?} is unavailable ({e})"))?;
+    if canon_dir.parent() != Some(canon_root.as_path()) || canon_dir != canon_root.join(tid) {
+        return Err(format!(
+            "task attachment dir {dest_dir:?} resolves outside the attachment store"
+        ));
+    }
+    Ok((dest_dir, canon_dir))
+}
+
+/// Stage declared handoff artifacts into the task's durable
+/// attachment store (`kanban/attachments/<task_id>/`) WITHOUT
+/// registering attachment rows, returning the durable paths plus
+/// the staged blobs. Scratch sources are copied (size-capped,
+/// collision-free, canonical-parent confined); a source already
+/// inside the task's store is recorded as-is (no copy, no new
+/// row). With `persist == false` (dry-run) sources are only
+/// validated. Any failure removes copies made by this call and
+/// refuses by name — the caller must not change state.
+fn stage_handoff_artifacts(
     ctx: &KanbanCtx,
     tool: &str,
     tid: &str,
     artifacts: &[String],
     persist: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Vec<StagedArtifact>), String> {
     if tid.is_empty() || tid.contains('/') || tid.contains('\\') || tid == "." || tid == ".." {
         return Err(format!(
             "{tool} could not preserve the declared artifacts: invalid task id \
@@ -1365,20 +1427,19 @@ fn persist_handoff_artifacts(
              the same handoff."
         )
     };
-    let dest_dir = ctx.attachments_root().join(tid);
     // Dry-run validates sources only and never writes, so the
-    // store directory need not exist there.
-    let canon_dir: PathBuf = if persist {
-        std::fs::create_dir_all(&dest_dir)
-            .map_err(|e| refuse(format!("cannot create artifact store {dest_dir:?} ({e})")))?;
-        dest_dir
-            .canonicalize()
-            .map_err(|e| refuse(format!("artifact store {dest_dir:?} is unavailable ({e})")))?
+    // store directory need not exist there. Persisting stagings go
+    // through the verified-dir check (canonical root + exact
+    // per-task child; a symlinked task dir is refused).
+    let (dest_dir, canon_dir): (PathBuf, PathBuf) = if persist {
+        verified_task_attachment_dir(ctx, tid).map_err(refuse)?
     } else {
-        dest_dir.clone()
+        let dest_dir = ctx.attachments_root().join(tid);
+        let canon_dir = dest_dir.clone();
+        (dest_dir, canon_dir)
     };
-    let mut created: Vec<PathBuf> = Vec::new();
-    let run = |created: &mut Vec<PathBuf>| -> Result<Vec<String>, String> {
+    let mut created: Vec<StagedArtifact> = Vec::new();
+    let run = |created: &mut Vec<StagedArtifact>| -> Result<Vec<String>, String> {
         let mut durable: Vec<String> = Vec::new();
         for path in artifacts {
             let src = Path::new(path);
@@ -1422,52 +1483,44 @@ fn persist_handoff_artifacts(
                     "artifact {path} escaped the task artifact store"
                 )));
             }
-            created.push(dest.clone());
             let stored_name = dest
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&safe_name)
                 .to_string();
-            ctx.db
-                .store_attachment(
-                    tid,
-                    &hermes_kanban::StoreAttachment {
-                        filename: &stored_name,
-                        stored_path: &canon_dest.to_string_lossy(),
-                        content_type: None,
-                        size: meta.len() as i64,
-                        uploaded_by: Some("agent"),
-                    },
-                    ctx.now(),
-                )
-                .map_err(|e| {
-                    let _ = std::fs::remove_file(&dest);
-                    refuse(format!("artifact {path} could not be registered ({e})"))
-                })?;
+            // Stage only: the attachment row is committed by the
+            // kernel in the transition transaction, never here.
+            created.push(StagedArtifact {
+                dest: dest.clone(),
+                filename: stored_name,
+                stored_path: canon_dest.to_string_lossy().into_owned(),
+                size: meta.len() as i64,
+            });
             durable.push(canon_dest.to_string_lossy().into_owned());
         }
         Ok(durable)
     };
     match run(&mut created) {
-        Ok(durable) => Ok(durable),
+        Ok(durable) => Ok((durable, std::mem::take(&mut created))),
         Err(m) => {
-            for copy in &created {
-                let _ = std::fs::remove_file(copy);
-            }
+            cleanup_staged(&created);
             Err(m)
         }
     }
 }
 
 /// Shared artifacts pre-check for complete/review handoffs: merged
-/// metadata plus durable copies of every declared artifact path.
+/// metadata plus staged copies of every declared artifact path.
+/// Staging writes files only — no attachment rows exist until the
+/// kernel commits them with the transition, and callers remove the
+/// staged files on every failure path after this returns.
 fn handoff_metadata(
     ctx: &KanbanCtx,
     tool: &str,
     tid: &str,
     args: &Map<String, Value>,
     persist: bool,
-) -> Result<Option<Value>, Value> {
+) -> Result<(Option<Value>, Vec<StagedArtifact>), Value> {
     let mut metadata = match args.get("metadata") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.clone()),
@@ -1480,12 +1533,17 @@ fn handoff_metadata(
     }
     let artifacts =
         coerce_str_list(args.get("artifacts"), "artifacts", "file paths", true).map_err(err)?;
+    let mut staged: Vec<StagedArtifact> = Vec::new();
     if let Some(artifacts) = artifacts.filter(|a| !a.is_empty()) {
-        let durable =
-            persist_handoff_artifacts(ctx, tool, tid, &artifacts, persist).map_err(err)?;
-        metadata = Some(merge_artifacts(metadata, &durable).map_err(err)?);
+        let (durable, staged_now) =
+            stage_handoff_artifacts(ctx, tool, tid, &artifacts, persist).map_err(err)?;
+        staged = staged_now;
+        metadata = Some(merge_artifacts(metadata, &durable).map_err(|m| {
+            cleanup_staged(&staged);
+            err(m)
+        })?);
     }
-    Ok(metadata)
+    Ok((metadata, staged))
 }
 
 fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
@@ -1543,14 +1601,21 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if summary.is_none() && result.is_none() {
         return err("provide at least one of: summary (preferred), result");
     }
-    let metadata = match handoff_metadata(ctx, "kanban_complete", &tid, args, !dry_run) {
-        Ok(m) => m,
+    // Stage artifact files FIRST (no DB rows yet); created-card and
+    // lifecycle validation below run before the kernel commits rows
+    // with the transition, and every failure path removes the
+    // staged files so a refused handoff leaves zero rows/files.
+    let (metadata, staged) = match handoff_metadata(ctx, "kanban_complete", &tid, args, !dry_run) {
+        Ok(pair) => pair,
         Err(v) => return v,
     };
     let created_cards =
         match coerce_str_list(args.get("created_cards"), "created_cards", "task ids", true) {
             Ok(v) => v.unwrap_or_default(),
-            Err(m) => return err(m),
+            Err(m) => {
+                cleanup_staged(&staged);
+                return err(m);
+            }
         };
     if !created_cards.is_empty() {
         let mut phantom: Vec<String> = Vec::new();
@@ -1564,10 +1629,14 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
                     }
                 }
                 Ok(None) => phantom.push(cid.clone()),
-                Err(e) => return kernel_err("kanban_complete", &e),
+                Err(e) => {
+                    cleanup_staged(&staged);
+                    return kernel_err("kanban_complete", &e);
+                }
             }
         }
         if !phantom.is_empty() {
+            cleanup_staged(&staged);
             return err(format!(
                 "kanban_complete blocked: the following created_cards do not exist \
                  or were not created by this worker: {}. Your task is still \
@@ -1598,23 +1667,45 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
             Err(e) => kernel_err("kanban_complete", &e),
         };
     }
-    match ctx
-        .db
-        .complete_task_with_metadata(&tid, &opts, metadata, ctx.now())
-    {
-        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => err(format!(
-            "kanban_complete refused: task {tid} is running under a live claim; \
-             the owning worker completes with its run id. Nothing changed. \
-             Wait for the worker to finish, or an operator (no worker grant) \
-             can retry with force=true."
-        )),
-        Err(hermes_kanban::KanbanError::EmptyCompletion { .. }) => err(format!(
-            "kanban_complete blocked: task {tid} has no completion evidence \
-             (result/summary empty). Your task is still in-flight (no state \
-             change). Retry kanban_complete with a non-empty summary or result \
-             describing what was done."
-        )),
-        Err(e) => kernel_err("kanban_complete", &e),
+    let store_atts: Vec<hermes_kanban::StoreAttachment<'_>> = staged
+        .iter()
+        .map(|s| hermes_kanban::StoreAttachment {
+            filename: &s.filename,
+            stored_path: &s.stored_path,
+            content_type: None,
+            size: s.size,
+            uploaded_by: Some("agent"),
+        })
+        .collect();
+    match ctx.db.complete_task_with_metadata_and_attachments(
+        &tid,
+        &opts,
+        metadata,
+        &store_atts,
+        ctx.now(),
+    ) {
+        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => {
+            cleanup_staged(&staged);
+            err(format!(
+                "kanban_complete refused: task {tid} is running under a live claim; \
+                 the owning worker completes with its run id. Nothing changed. \
+                 Wait for the worker to finish, or an operator (no worker grant) \
+                 can retry with force=true."
+            ))
+        }
+        Err(hermes_kanban::KanbanError::EmptyCompletion { .. }) => {
+            cleanup_staged(&staged);
+            err(format!(
+                "kanban_complete blocked: task {tid} has no completion evidence \
+                 (result/summary empty). Your task is still in-flight (no state \
+                 change). Retry kanban_complete with a non-empty summary or result \
+                 describing what was done."
+            ))
+        }
+        Err(e) => {
+            cleanup_staged(&staged);
+            kernel_err("kanban_complete", &e)
+        }
         Ok(false) => {
             let blockers = ctx.db.unsatisfied_parents(&tid).unwrap_or_default();
             if !blockers.is_empty() {
@@ -1623,6 +1714,7 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
                     .map(|(pid, status)| format!("{pid} ({status})"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                cleanup_staged(&staged);
                 return err(format!(
                     "could not complete {tid}: unsatisfied parent dependencies: \
                      {detail}; complete the parents first (done or archived)"
@@ -1637,6 +1729,7 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
                 .flatten()
                 .and_then(|t| t.last_failure_error)
                 .unwrap_or(fallback);
+            cleanup_staged(&staged);
             err(message)
         }
         Ok(true) => {
@@ -2113,6 +2206,11 @@ fn schedule_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         expected_run_id,
         ctx.now(),
     ) {
+        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => err(format!(
+            "kanban_schedule refused: task {tid} is running under a live claim \
+             owned by another run. Nothing changed. Wait for the worker to \
+             finish instead of parking its task."
+        )),
         Err(e) => kernel_err("kanban_schedule", &e),
         Ok(false) => err(format!(
             "could not schedule {tid} (unknown id or not in todo/ready/running/blocked)"
@@ -2153,14 +2251,25 @@ fn request_review_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         Ok(s) => redact(&s),
         Err(m) => return err(m),
     };
-    let metadata = match handoff_metadata(ctx, "kanban_request_review", &tid, args, true) {
-        Ok(m) => m,
+    let (metadata, staged) = match handoff_metadata(ctx, "kanban_request_review", &tid, args, true)
+    {
+        Ok(pair) => pair,
         Err(v) => return v,
     };
     let reviewer = redact_opt(arg_string(args, "reviewer"));
     // NOTE: upstream verifies the reviewer profile is installed; no
     // profile registry is reachable from this config (module docs).
-    match ctx.db.request_review_with_metadata(
+    let store_atts: Vec<hermes_kanban::StoreAttachment<'_>> = staged
+        .iter()
+        .map(|s| hermes_kanban::StoreAttachment {
+            filename: &s.filename,
+            stored_path: &s.stored_path,
+            content_type: None,
+            size: s.size,
+            uploaded_by: Some("agent"),
+        })
+        .collect();
+    match ctx.db.request_review_with_metadata_and_attachments(
         &tid,
         &hermes_kanban::ReviewHandoff {
             summary: Some(&summary),
@@ -2169,12 +2278,26 @@ fn request_review_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
             expected_run_id,
             force: false,
         },
+        &store_atts,
         ctx.now(),
     ) {
-        Err(e) => kernel_err("kanban_request_review", &e),
-        Ok(false) => err(format!(
-            "could not request review for {tid}: unknown id or not in running/ready"
-        )),
+        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => {
+            cleanup_staged(&staged);
+            err(format!(
+                "kanban_request_review refused: task {tid} is running under a \
+                 live claim owned by another run. Nothing changed."
+            ))
+        }
+        Err(e) => {
+            cleanup_staged(&staged);
+            kernel_err("kanban_request_review", &e)
+        }
+        Ok(false) => {
+            cleanup_staged(&staged);
+            err(format!(
+                "could not request review for {tid}: unknown id or not in running/ready"
+            ))
+        }
         Ok(true) => ok_landed(ctx, &tid, "review", json!({})),
     }
 }
@@ -2355,10 +2478,10 @@ fn store_attachment_blob(
         Ok(n) => n,
         Err(m) => return err(format!("{tool}: {m}")),
     };
-    let dest_dir = ctx.attachments_root().join(tid);
-    if let Err(e) = std::fs::create_dir_all(&dest_dir) {
-        return err(format!("{tool}: {e}"));
-    }
+    let (dest_dir, canon_dir) = match verified_task_attachment_dir(ctx, tid) {
+        Ok(pair) => pair,
+        Err(m) => return err(format!("{tool}: {m}")),
+    };
     let dest_path = collision_free_path(&dest_dir, &safe_name);
     if let Err(e) = std::fs::write(&dest_path, data) {
         return err(format!("{tool}: {e}"));
@@ -2366,6 +2489,12 @@ fn store_attachment_blob(
     let stored = dest_path
         .canonicalize()
         .unwrap_or_else(|_| dest_path.clone());
+    if stored.parent() != Some(canon_dir.as_path()) {
+        let _ = std::fs::remove_file(&dest_path);
+        return err(format!(
+            "{tool}: attachment escaped the task artifact store"
+        ));
+    }
     let stored_name = dest_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -3874,6 +4003,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HttpTransport for SocketTransport {
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            _resolutions: hermes_media::transport::PinnedResolutions,
+        ) -> MediaResult<HttpResponse> {
+            self.execute(req).await
+        }
+
         async fn execute(&self, req: &HttpRequest) -> MediaResult<HttpResponse> {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let path_and_query = {
@@ -4282,19 +4419,18 @@ mod tests {
             json!({"summary": "stale finish"}),
         )
         .await;
-        // Refused: the CAS loses to the replacement run (the board
-        // surfaces the reclaim reason stamped on the task).
-        assert!(
-            err_text(&completed).contains("claim lease expired"),
-            "{completed}"
-        );
+        // Refused by name: the stale run id does not match the
+        // replacement's live claim, so the tools surface the
+        // live-claim fence (the kernel previously CAS-missed into
+        // a generic "could not complete" carrying the reclaim note).
+        assert!(err_text(&completed).contains("live claim"), "{completed}");
         let blocked = call(
             &registry,
             "kanban_block",
             json!({"reason": "stale block", "kind": "needs_input"}),
         )
         .await;
-        assert!(err_text(&blocked).contains("could not block"), "{blocked}");
+        assert!(err_text(&blocked).contains("live claim"), "{blocked}");
         let forced = call(
             &registry,
             "kanban_complete",
@@ -4495,6 +4631,148 @@ mod tests {
                 .exists(),
             "dry-run must not persist artifacts"
         );
+    }
+
+    #[tokio::test]
+    async fn refused_handoff_leaves_no_attachment_rows_events_or_files() {
+        // Phantom created_cards must refuse BEFORE any attachment
+        // row/event/file persists. (Pre-fix, artifacts were copied
+        // and registered before the created-card check, so the
+        // zero-row/zero-file assertions below failed by construction.)
+        let (_dir, home, registry) = setup();
+        let scratch_dir = TempDir::new().expect("scratch");
+        let scratch = scratch_dir.path().join("report.txt");
+        std::fs::write(&scratch, b"deliverable-bytes").expect("scratch write");
+        let tid = create_task(&registry, "Phantom handoff task").await;
+        let refused = call(
+            &registry,
+            "kanban_complete",
+            json!({
+                "task_id": tid,
+                "summary": "done",
+                "artifacts": [scratch.to_string_lossy()],
+                "created_cards": ["t_phantom_missing"],
+            }),
+        )
+        .await;
+        assert!(
+            err_text(&refused).contains("created_cards do not exist"),
+            "{refused}"
+        );
+        let durable = home
+            .join("kanban")
+            .join("attachments")
+            .join(&tid)
+            .join("report.txt");
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let task = db.get_task(&tid).expect("get").expect("present");
+            assert_ne!(task.status.as_str(), "done", "state must not change");
+            assert!(
+                db.list_attachments(&tid).expect("attachments").is_empty(),
+                "refused handoff must not register artifacts"
+            );
+            assert!(
+                !db.list_events(&tid)
+                    .expect("events")
+                    .iter()
+                    .any(|e| e.kind == "attached"),
+                "refused handoff must not emit attached events"
+            );
+        }
+        assert!(!durable.exists(), "refused handoff must not leave files");
+
+        // Retry without the phantom card succeeds and registers once.
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"task_id": tid, "summary": "done", "artifacts": [scratch.to_string_lossy()]}),
+            )
+            .await,
+        );
+        assert_eq!(
+            std::fs::read(&durable).expect("durable copy"),
+            b"deliverable-bytes"
+        );
+
+        // A lifecycle-CAS refusal (already terminal) likewise leaves
+        // no new rows/files behind.
+        let scratch2 = scratch_dir.path().join("second.txt");
+        std::fs::write(&scratch2, b"second-bytes").expect("scratch2 write");
+        let refused2 = call(
+            &registry,
+            "kanban_complete",
+            json!({"task_id": tid, "summary": "again", "artifacts": [scratch2.to_string_lossy()]}),
+        )
+        .await;
+        assert_eq!(
+            refused2.get("is_error").and_then(Value::as_bool),
+            Some(true),
+            "{refused2}"
+        );
+        let durable2 = home
+            .join("kanban")
+            .join("attachments")
+            .join(&tid)
+            .join("second.txt");
+        assert!(
+            !durable2.exists(),
+            "CAS-refused handoff must not leave files"
+        );
+        let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+        assert_eq!(db.list_attachments(&tid).expect("attachments").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn symlinked_task_attachment_dir_refused() {
+        // A per-task attachment dir symlinked outside the canonical
+        // attachments root must refuse, not trust the target as the
+        // store. (Pre-fix the canonical target became the trusted
+        // root, so the copy landed outside and the row persisted.)
+        let (_dir, home, registry) = setup();
+        let outside = TempDir::new().expect("outside");
+        let tid = create_task(&registry, "Symlink handoff task").await;
+        let root = home.join("kanban").join("attachments");
+        std::fs::create_dir_all(&root).expect("attachments root");
+        std::os::unix::fs::symlink(outside.path(), root.join(&tid)).expect("symlink task dir");
+
+        let scratch_dir = TempDir::new().expect("scratch");
+        let scratch = scratch_dir.path().join("report.txt");
+        std::fs::write(&scratch, b"deliverable-bytes").expect("scratch write");
+        let refused = call(
+            &registry,
+            "kanban_complete",
+            json!({"task_id": tid, "summary": "done", "artifacts": [scratch.to_string_lossy()]}),
+        )
+        .await;
+        assert!(
+            err_text(&refused).contains("symlink"),
+            "refusal must name the symlink: {refused}"
+        );
+        assert!(
+            !outside.path().join("report.txt").exists(),
+            "nothing may be copied outside the store"
+        );
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let task = db.get_task(&tid).expect("get").expect("present");
+            assert_ne!(task.status.as_str(), "done", "state must not change");
+            assert!(db.list_attachments(&tid).expect("attachments").is_empty());
+        }
+
+        // Direct attach through the same symlinked dir refuses too.
+        let refused_attach = call(
+            &registry,
+            "kanban_attach",
+            json!({"task_id": tid, "filename": "x.txt", "content_base64": "aGk="}),
+        )
+        .await;
+        assert!(
+            err_text(&refused_attach).contains("symlink"),
+            "attach refusal must name the symlink: {refused_attach}"
+        );
+        assert!(!outside.path().join("x.txt").exists());
     }
 
     #[tokio::test]

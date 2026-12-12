@@ -19,7 +19,8 @@
 //! provider}` (+ `endpoint`/`upscaled` extras) or the error shape with
 //! `video: null`. Local source paths are inlined to data URLs only from
 //! under `profile_home`; delivery videos are cached best-effort under
-//! `cache_dir/generated/videos/` (bare URL on failure).
+//! `cache_dir/generated/videos/` (bare URL on fetch failure only —
+//! guard-refused delivery URLs fail closed, never bare-URL success).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,8 +39,8 @@ use hermes_media::video_gen::{
 use serde_json::{Value, json};
 
 use crate::image_generate::{
-    ProviderEndpoint, download_best_effort, ensure_dir_confined, inline_local_sources, safe_prefix,
-    validate_cache_confined,
+    DownloadOutcome, ProviderEndpoint, download_best_effort, ensure_dir_confined,
+    inline_local_sources, safe_prefix, validate_cache_confined,
 };
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
 
@@ -485,7 +486,13 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
         endpoint.model.clone(),
         config.transport.clone(),
     ) {
-        Ok(c) => c.with_poll(config.poll_interval, config.max_polls),
+        Ok(c) => {
+            let c = c.with_poll(config.poll_interval, config.max_polls);
+            match &config.dns_resolver {
+                Some(resolver) => c.with_source_resolver(resolver.clone()),
+                None => c,
+            }
+        }
         Err(e) => {
             let (et, msg) = map_media_error(&e);
             return video_error(&msg, et, "fal", "", &prompt, &aspect_raw);
@@ -512,7 +519,9 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
         }
     };
 
-    // Cache the delivery video best-effort; bare URL on any failure.
+    // Cache the delivery video best-effort; bare URL on fetch
+    // failure only. A guard refusal fails closed (named refusal,
+    // never the unvalidated URL).
     let video_ref: String = match download_best_effort(
         config.transport.as_ref(),
         &result.video,
@@ -523,8 +532,10 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     )
     .await
     {
-        Some((bytes, ext)) => {
+        DownloadOutcome::Fetched(bytes, ext) => {
             let dir = config.cache_dir.join(GENERATED_VIDEO_KIND);
+            // Cache-write failures are fetch-class: the URL passed
+            // the guard, so the bare-URL fallback stands.
             if ensure_dir_confined(&config.profile_home, &dir)
                 .await
                 .is_err()
@@ -538,7 +549,19 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
                 }
             }
         }
-        None => result.video.clone(),
+        DownloadOutcome::FetchFailed(_) => result.video.clone(),
+        DownloadOutcome::GuardRefused(reason) => {
+            return video_error(
+                &format!(
+                    "generated video delivery URL refused by SSRF guard ({reason}); refusing to return the unvalidated URL"
+                ),
+                "guard_refused",
+                "fal",
+                &result.model,
+                &prompt,
+                &aspect_raw,
+            );
+        }
     };
 
     let mut payload = json!({
@@ -589,6 +612,18 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HttpTransport for ScriptedTransport {
+        // Record-and-delegate fake (like media FakeTransport): the
+        // trait default now refuses non-empty pins, so fakes must
+        // override explicitly. Pins are accepted; the scripted dial
+        // ignores them and tests assert on recorded requests.
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            _resolutions: hermes_media::transport::PinnedResolutions,
+        ) -> hermes_media::Result<HttpResponse> {
+            self.execute(req).await
+        }
+
         async fn execute(&self, req: &HttpRequest) -> hermes_media::Result<HttpResponse> {
             self.requests
                 .lock()
@@ -741,6 +776,84 @@ mod tests {
             }
             other => panic!("expected JSON, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn private_delivery_url_refused_without_bare_url() {
+        // Regression (hexe R1): a guard-refused delivery video must
+        // fail closed with a named refusal, never bare-URL success.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"video":{"url":"https://cdn.example.test/v.mp4","content_type":"video/mp4"}}),
+            ),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert("fal".to_string(), fal_endpoint("fal-secret-for-test"));
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.dns_resolver = Some(Arc::new(|_host: String| {
+            Box::pin(async move { Ok(vec!["10.0.0.5".parse().unwrap()]) })
+        }));
+        let out = video_generate_handler(cfg)(json!({"prompt": "waves"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "guard_refused", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("private or non-public resolution"),
+            "{out}"
+        );
+        assert_eq!(out["video"], Value::Null, "{out}");
+        assert!(
+            !out.to_string().contains("cdn.example.test"),
+            "guard refusal must not echo the result URL: {out}"
+        );
+        assert!(
+            !out.to_string().contains("fal-secret-for-test"),
+            "key must never surface: {out}"
+        );
+        assert_eq!(
+            fake.captured().len(),
+            3,
+            "no download request may be sent: {:?}",
+            fake.captured()
+        );
+    }
+
+    #[tokio::test]
+    async fn private_image_input_refused_before_provider_call() {
+        // Regression (hexe R1): a privately-resolved image-to-video
+        // input is refused before any provider request carries it.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![]);
+        let mut providers = HashMap::new();
+        providers.insert("fal".to_string(), fal_endpoint("k"));
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.dns_resolver = Some(Arc::new(|_host: String| {
+            Box::pin(async move { Ok(vec!["10.0.0.5".parse().unwrap()]) })
+        }));
+        let out = video_generate_handler(cfg)(
+            json!({"prompt": "animate", "image_url": "https://i.example.test/dog.png"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "invalid_argument", "{out}");
+        assert!(
+            out["error"].as_str().unwrap().contains("non-public"),
+            "{out}"
+        );
+        assert!(
+            fake.captured().is_empty(),
+            "refused input must reach zero provider requests: {:?}",
+            fake.captured()
+        );
     }
 
     #[tokio::test]

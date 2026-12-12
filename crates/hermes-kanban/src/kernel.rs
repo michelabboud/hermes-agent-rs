@@ -21,8 +21,9 @@ use serde_json::json;
 use crate::db::{
     EndRun, TASK_COLUMNS, append_event, cap_chars, claim_is_live, claimer_id, current_run_id,
     end_or_synthesize_run, end_run, event_from_row, first_line, has_sticky_block, landing_status,
-    load_task, now_unix, parents_satisfied, reclaim_dangling_run_in, resume_status,
-    retry_status_for_run, run_from_row, substantive, task_from_row,
+    latest_event_payload, live_claim_blocks, load_task, now_unix, parents_satisfied,
+    reclaim_dangling_run_in, resume_status, retry_status_for_run, run_from_row, substantive,
+    task_from_row,
 };
 use crate::error::{KanbanError, KanbanResult};
 use crate::types::{
@@ -1808,6 +1809,30 @@ impl crate::db::KanbanDb {
         metadata: Option<serde_json::Value>,
         now: i64,
     ) -> KanbanResult<bool> {
+        self.complete_task_with_metadata_and_attachments(task_id, opts, metadata, &[], now)
+    }
+
+    /// [`Self::complete_task_with_metadata`] plus handoff attachment
+    /// rows committed in the SAME transaction as the completion CAS:
+    /// the staged blob rows and their `attached` events persist only
+    /// when the transition commits, and roll back with it on any
+    /// failure (callers stage files first and remove them when this
+    /// returns `Ok(false)` or an error).
+    pub fn complete_task_with_metadata_and_attachments(
+        &self,
+        task_id: &str,
+        opts: &CompleteOpts,
+        metadata: Option<serde_json::Value>,
+        attachments: &[StoreAttachment<'_>],
+        now: i64,
+    ) -> KanbanResult<bool> {
+        for att in attachments {
+            if att.filename.trim().is_empty() || att.stored_path.trim().is_empty() {
+                return Err(KanbanError::InvalidInput(
+                    "attachment filename and stored_path are required".into(),
+                ));
+            }
+        }
         let Some(task) = self.get_task(task_id)? else {
             return Ok(false);
         };
@@ -1840,12 +1865,16 @@ impl crate::db::KanbanDb {
                 actual: opts.observed_pr_head_sha.clone(),
             });
         }
-        // Empty-evidence gate (review approvals exempt).
-        if task.status != TaskStatus::Review
-            && !substantive(opts.result.as_deref())
-            && !substantive(opts.summary.as_deref())
-            && !substantive(task.result.as_deref())
-        {
+        // Empty-evidence gate. `review` approvals are exempt only
+        // when an evidence-bearing handoff was recorded (prior
+        // review-requested summary/artifacts, stored attachments, or
+        // this call's evidence): an operator Ready -> Review move
+        // without a summary must not launder an empty completion
+        // through the review exemption.
+        let has_evidence = self.with_connection(|conn| {
+            completion_has_evidence(conn, task_id, &task, opts, metadata.as_ref(), attachments)
+        })?;
+        if !has_evidence {
             let tid = task_id.to_string();
             let result = opts.result.clone();
             let summary = opts.summary.clone();
@@ -1878,7 +1907,7 @@ impl crate::db::KanbanDb {
             let Some(current) = load_task(tx, task_id)? else {
                 return Ok(false);
             };
-            if expected_run.is_none() && !force && claim_is_live(&current, now) {
+            if live_claim_blocks(&current, now, expected_run, force) {
                 return Err(KanbanError::LiveClaim {
                     task_id: task_id.to_string(),
                 });
@@ -1896,6 +1925,7 @@ impl crate::db::KanbanDb {
             if n != 1 {
                 return Ok(false);
             }
+            insert_attachments_in_tx(tx, task_id, attachments, now)?;
             let run_id = end_run(
                 tx,
                 task_id,
@@ -2210,7 +2240,7 @@ impl crate::db::KanbanDb {
             // `expected_run_id` proves ownership; `force_actor`
             // is the explicit operator override (audited below).
             let live = claim_is_live(&cur, now);
-            if live && expected_run_id.is_none() && force_actor.is_none() {
+            if live_claim_blocks(&cur, now, expected_run_id, force_actor.is_some()) {
                 return Err(KanbanError::LiveClaim {
                     task_id: task_id.to_string(),
                 });
@@ -2351,6 +2381,19 @@ impl crate::db::KanbanDb {
         now: i64,
     ) -> KanbanResult<bool> {
         self.write_txn(|tx| {
+            // Live-claim fence: scheduling clears the claim columns,
+            // so `None` (or a mismatched run id) must not park a task
+            // out from under its live lease. This transition has no
+            // operator-force surface, so a live claim is a named
+            // refusal here.
+            let Some(cur) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if live_claim_blocks(&cur, now, expected_run_id, false) {
+                return Err(KanbanError::LiveClaim {
+                    task_id: task_id.to_string(),
+                });
+            }
             let n = tx.execute(
                 "UPDATE tasks SET status = 'scheduled', claim_lock = NULL, \
                     claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, \
@@ -2384,8 +2427,9 @@ impl crate::db::KanbanDb {
 
     /// Hand a `running`/`ready` task to `review` (Python
     /// `request_review`, minus artifact staging/redaction — see crate
-    /// docs). A live claim needs `expected_run_id` or `force`, else
-    /// `Ok(false)`. `reviewer` reassigns the card when given.
+    /// docs). A live claim needs a matching `expected_run_id` or
+    /// `force`, else [`KanbanError::LiveClaim`]. `reviewer`
+    /// reassigns the card when given.
     pub fn request_review(
         &self,
         task_id: &str,
@@ -2416,6 +2460,26 @@ impl crate::db::KanbanDb {
         handoff: &ReviewHandoff<'_>,
         now: i64,
     ) -> KanbanResult<bool> {
+        self.request_review_with_metadata_and_attachments(task_id, handoff, &[], now)
+    }
+
+    /// [`Self::request_review_with_metadata`] plus handoff attachment
+    /// rows committed in the SAME transaction as the review CAS
+    /// (see [`Self::complete_task_with_metadata_and_attachments`]).
+    pub fn request_review_with_metadata_and_attachments(
+        &self,
+        task_id: &str,
+        handoff: &ReviewHandoff<'_>,
+        attachments: &[StoreAttachment<'_>],
+        now: i64,
+    ) -> KanbanResult<bool> {
+        for att in attachments {
+            if att.filename.trim().is_empty() || att.stored_path.trim().is_empty() {
+                return Err(KanbanError::InvalidInput(
+                    "attachment filename and stored_path are required".into(),
+                ));
+            }
+        }
         let ReviewHandoff {
             summary,
             reviewer,
@@ -2433,8 +2497,10 @@ impl crate::db::KanbanDb {
             let Some(cur) = load_task(tx, task_id)? else {
                 return Ok(false);
             };
-            if expected_run_id.is_none() && !force && claim_is_live(&cur, now) {
-                return Ok(false);
+            if live_claim_blocks(&cur, now, expected_run_id, force) {
+                return Err(KanbanError::LiveClaim {
+                    task_id: task_id.to_string(),
+                });
             }
             // Implementer: the active run's profile, else the assignee
             // when it is not the reviewer (never reviewer-as-self).
@@ -2463,6 +2529,7 @@ impl crate::db::KanbanDb {
             if n != 1 {
                 return Ok(false);
             }
+            insert_attachments_in_tx(tx, task_id, attachments, now)?;
             let run_id = end_or_synthesize_run(
                 tx,
                 task_id,
@@ -2726,17 +2793,16 @@ impl crate::db::KanbanDb {
                 Some(status),
             ));
         }
-        if status != TaskStatus::Review
-            && !substantive(opts.result.as_deref())
-            && !substantive(opts.summary.as_deref())
-            && !substantive(task.result.as_deref())
-        {
+        let has_evidence = self.with_connection(|conn| {
+            completion_has_evidence(conn, task_id, &task, opts, None, &[])
+        })?;
+        if !has_evidence {
             return Ok(refuse(
                 "no completion evidence (result/summary empty)".to_string(),
                 Some(status),
             ));
         }
-        if opts.expected_run_id.is_none() && !opts.force && claim_is_live(&task, now) {
+        if live_claim_blocks(&task, now, opts.expected_run_id, opts.force) {
             return Ok(refuse(
                 "task is running under a live claim; pass expected_run_id or force".to_string(),
                 Some(status),
@@ -2835,7 +2901,7 @@ impl crate::db::KanbanDb {
                 "expected_run_id does not match the task's current run".to_string(),
             ));
         }
-        if expected_run_id.is_none() && !force && claim_is_live(&cur, now) {
+        if live_claim_blocks(&cur, now, expected_run_id, force) {
             return Ok(refuse(
                 "task is running under a live claim; pass expected_run_id or operator force"
                     .to_string(),
@@ -2867,6 +2933,110 @@ impl crate::db::KanbanDb {
             effective_kind,
         })
     }
+}
+
+/// Insert handoff attachment rows (+ `attached` events) inside the
+/// caller's transaction, so they commit or roll back together with
+/// the lifecycle transition that carries them.
+fn insert_attachments_in_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    attachments: &[StoreAttachment<'_>],
+    now: i64,
+) -> KanbanResult<()> {
+    for att in attachments {
+        let filename = att.filename.trim();
+        tx.execute(
+            "INSERT INTO task_attachments \
+                (task_id, filename, stored_path, content_type, size, uploaded_by, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                task_id,
+                filename,
+                att.stored_path,
+                att.content_type,
+                att.size,
+                att.uploaded_by,
+                now
+            ],
+        )?;
+        append_event(
+            tx,
+            task_id,
+            "attached",
+            Some(json!({"filename": filename, "size": att.size, "by": att.uploaded_by})),
+            None,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether handoff `metadata` names artifacts (evidence-bearing).
+fn metadata_has_artifacts(metadata: Option<&serde_json::Value>) -> bool {
+    metadata
+        .and_then(|m| m.get("artifacts"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+}
+
+/// Completion evidence for the empty-evidence gate: this call's
+/// result/summary, the task's stored result, handoff artifacts
+/// (pending in-txn attachments, metadata `artifacts`, or stored
+/// attachment rows) — and, only from `review`, a recorded
+/// evidence-bearing review handoff (review-requested event summary
+/// or closing run summary/artifacts). A `review` card reached
+/// without any of those has no evidence and the gate refuses.
+fn completion_has_evidence(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    task: &Task,
+    opts: &CompleteOpts,
+    metadata: Option<&serde_json::Value>,
+    pending_attachments: &[StoreAttachment<'_>],
+) -> KanbanResult<bool> {
+    if substantive(opts.result.as_deref())
+        || substantive(opts.summary.as_deref())
+        || substantive(task.result.as_deref())
+        || !pending_attachments.is_empty()
+        || metadata_has_artifacts(metadata)
+    {
+        return Ok(true);
+    }
+    if task.status != TaskStatus::Review {
+        return Ok(false);
+    }
+    if let Some(payload) = latest_event_payload(conn, task_id, "review_requested", None)?
+        && substantive(payload.get("summary").and_then(|v| v.as_str()))
+    {
+        return Ok(true);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT summary, metadata FROM task_runs \
+         WHERE task_id = ?1 AND outcome = 'review_requested' ORDER BY id DESC",
+    )?;
+    let mut rows = stmt.query([task_id])?;
+    while let Some(row) = rows.next()? {
+        let summary: Option<String> = row.get(0)?;
+        if substantive(summary.as_deref()) {
+            return Ok(true);
+        }
+        let meta_text: Option<String> = row.get(1)?;
+        if let Some(text) = meta_text.as_deref()
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+            && metadata_has_artifacts(Some(&value))
+        {
+            return Ok(true);
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    let att_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM task_attachments WHERE task_id = ?1",
+        [task_id],
+        |row| row.get(0),
+    )?;
+    Ok(att_count > 0)
 }
 
 /// Pure block routing (Python `_route_block`): returns

@@ -16,7 +16,9 @@
 //!
 //! Out of scope here (Python plugin hooks with no Rust analogue yet):
 //! callable profile hooks (`create_client`, `fetch_models`,
-//! `refresh_runtime_credentials`, PKCE/device login hooks), lazy
+//! `refresh_runtime_credentials`, device login hooks; PKCE login
+//! *execution* likewise stays with the integrator — only its
+//! declarative config data is carried, see [`PkceProfileConfig`]), lazy
 //! per-home plugin discovery, and `LazyHeaders` callable header
 //! values. [`ProviderRegistry::new`] preloads the bundled upstream
 //! rows ([`crate::bundled_profiles`]); per-home/plugin profiles are
@@ -116,6 +118,96 @@ impl AuthType {
             AuthType::ExternalProcess => "external_process",
             AuthType::AwsSdk => "aws_sdk",
             AuthType::Other(value) => value,
+        }
+    }
+}
+
+/// How PKCE sign-in tokens are saved once exchanged (Python
+/// `providers/base.py`: `on_complete` is the ONLY credential save,
+/// invoked once with the token fields; the pool source is
+/// `manual:loopback_pkce` in `hermes_cli/auth_oauth_pkce_plugin.py`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PkceSaveKind {
+    /// Exchanged tokens are saved as OAuth pool credentials
+    /// (`oauth_tokens`, the default).
+    #[serde(rename = "oauth_tokens")]
+    #[default]
+    OAuthTokens,
+    /// Plugin-defined save kind, kept verbatim.
+    #[serde(untagged)]
+    Other(String),
+}
+
+fn default_pkce_redirect_path() -> String {
+    "/callback".to_owned()
+}
+
+fn default_pkce_timeout_seconds() -> u64 {
+    600
+}
+
+fn default_pkce_redirect_host() -> String {
+    "127.0.0.1".to_owned()
+}
+
+/// Declarative OAuth2 authorization-code + PKCE configuration for one
+/// provider (Python `OAuthPKCEConfig` in
+/// `hermes_cli/auth_oauth_pkce_plugin.py`, public-client subset: no
+/// client secret — PKCE is the proof). Pure data: carrying one on a
+/// profile changes no existing [`AuthType`] behavior; the login
+/// execution lives behind the `oauth2-pkce` feature in
+/// `crate::oauth_pkce`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkceProfileConfig {
+    /// OAuth client id (public client).
+    pub client_id: String,
+    /// Authorization endpoint URL.
+    pub auth_url: String,
+    /// Token endpoint URL.
+    pub token_url: String,
+    /// Requested scopes.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Loopback redirect path (`/callback` by default).
+    #[serde(
+        default = "default_pkce_redirect_path",
+        skip_serializing_if = "is_default_pkce_redirect_path"
+    )]
+    pub redirect_path: String,
+    /// Hosts the token endpoint may live on; empty means the
+    /// authorize URL's host (and its subdomains), mirroring Python
+    /// `validate_config`'s default allowlist.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Loopback host written into the redirect URI (`127.0.0.1` by
+    /// default; the listener always binds `127.0.0.1`).
+    #[serde(default = "default_pkce_redirect_host")]
+    pub redirect_host: String,
+    /// Callback wait timeout in seconds (600 by default, matching
+    /// Python `DEFAULT_OAUTH_TIMEOUT_SECONDS`).
+    #[serde(default = "default_pkce_timeout_seconds")]
+    pub timeout_seconds: u64,
+    /// How exchanged tokens are saved (`oauth_tokens` by default).
+    #[serde(default)]
+    pub save_kind: PkceSaveKind,
+}
+
+fn is_default_pkce_redirect_path(value: &str) -> bool {
+    value == "/callback"
+}
+
+impl Default for PkceProfileConfig {
+    fn default() -> Self {
+        PkceProfileConfig {
+            client_id: String::new(),
+            auth_url: String::new(),
+            token_url: String::new(),
+            scopes: Vec::new(),
+            redirect_path: default_pkce_redirect_path(),
+            allowed_hosts: Vec::new(),
+            redirect_host: default_pkce_redirect_host(),
+            timeout_seconds: default_pkce_timeout_seconds(),
+            save_kind: PkceSaveKind::default(),
         }
     }
 }
@@ -230,6 +322,14 @@ pub struct ProviderProfile {
     /// Proactive OAuth refresh skew in seconds; `None` = pool default.
     #[serde(default)]
     pub proactive_refresh_margin_seconds: Option<i64>,
+    /// Optional OAuth2 authorization-code + PKCE configuration.
+    /// `None` (the default for every bundled profile today) is
+    /// exactly the pre-PKCE behavior; `Some(..)` makes the provider
+    /// programmatically distinguishable via
+    /// [`ProviderProfile::pkce_config`] without changing
+    /// [`ProviderProfile::auth_type`] handling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkce: Option<PkceProfileConfig>,
 }
 
 impl ProviderProfile {
@@ -265,7 +365,14 @@ impl ProviderProfile {
             process_args_env_var: String::new(),
             secret_env_vars: Vec::new(),
             proactive_refresh_margin_seconds: None,
+            pkce: None,
         }
+    }
+
+    /// PKCE configuration when this profile declares one, else
+    /// `None` (today's behavior for every bundled profile).
+    pub fn pkce_config(&self) -> Option<&PkceProfileConfig> {
+        self.pkce.as_ref()
     }
 
     /// Synthesized generic custom profile (Python's generic legacy
@@ -516,6 +623,19 @@ impl ProviderRegistry {
             .collect()
     }
 
+    /// Registered profiles visible in pickers (`hidden` excluded,
+    /// sorted by canonical name) that carry PKCE configuration —
+    /// the type-level registration capability. Empty for the
+    /// bundled preload today (zero in-tree Python providers
+    /// register `start_pkce_login`); integrator-registered PKCE
+    /// profiles appear here once registered.
+    pub fn pkce_providers(&self) -> Vec<ProviderProfile> {
+        crate::bundled::pkce_capable_profiles(&self.listed())
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     /// Number of registered canonical profiles.
     pub fn len(&self) -> usize {
         self.profiles.len()
@@ -659,6 +779,62 @@ mod tests {
         // Unknown providers stay unknown (no synthesized rows).
         assert!(reg.resolve_provider("definitely-not-a-provider").is_none());
         assert!(reg.resolve_provider("acme-llama").is_none());
+    }
+
+    fn pkce_profile_config() -> PkceProfileConfig {
+        PkceProfileConfig {
+            client_id: "pkce-client".to_owned(),
+            auth_url: "https://auth.example.com/authorize".to_owned(),
+            token_url: "https://auth.example.com/token".to_owned(),
+            scopes: vec!["openid".to_owned()],
+            ..PkceProfileConfig::default()
+        }
+    }
+
+    #[test]
+    fn pkce_config_absent_by_default_and_after_serde_round_trip() {
+        let p = ProviderProfile::new("plain");
+        assert!(p.pkce_config().is_none());
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("\"pkce\""), "{json}");
+        let restored: ProviderProfile = serde_json::from_str(&json).unwrap();
+        assert!(restored.pkce_config().is_none());
+        // Minimal legacy JSON (no pkce key) still deserializes.
+        let legacy: ProviderProfile = serde_json::from_str(r#"{"name":"legacy"}"#).unwrap();
+        assert!(legacy.pkce_config().is_none());
+    }
+
+    #[test]
+    fn pkce_config_present_is_distinguishable_without_changing_auth_type() {
+        let mut p = profile("pkce-provider", &["pkce-alias"]);
+        p.auth_type = AuthType::from_python("oauth_external");
+        p.pkce = Some(pkce_profile_config());
+        let cfg = p.pkce_config().expect("pkce config present");
+        assert_eq!(cfg.client_id, "pkce-client");
+        assert_eq!(cfg.auth_url, "https://auth.example.com/authorize");
+        assert_eq!(cfg.token_url, "https://auth.example.com/token");
+        assert_eq!(cfg.scopes, vec!["openid".to_string()]);
+        assert_eq!(cfg.redirect_path, "/callback");
+        assert_eq!(cfg.timeout_seconds, 600);
+        assert_eq!(cfg.redirect_host, "127.0.0.1");
+        assert_eq!(cfg.save_kind, PkceSaveKind::OAuthTokens);
+        // Existing AuthType behavior untouched.
+        assert_eq!(p.auth_type, AuthType::OauthExternal);
+        assert_eq!(p.auth_type.as_str(), "oauth_external");
+        // Round-trips through serde and resolves through the registry.
+        let json = serde_json::to_string(&p).unwrap();
+        let restored: ProviderProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.pkce_config(), p.pkce_config());
+        let mut reg = ProviderRegistry::empty();
+        reg.register(p);
+        let resolved = reg.resolve_provider("PKCE-ALIAS").unwrap();
+        assert!(resolved.pkce_config().is_some());
+        // Registration capability surface sees exactly this profile;
+        // the bundled preload sees none.
+        let pkce_providers = reg.pkce_providers();
+        assert_eq!(pkce_providers.len(), 1);
+        assert_eq!(pkce_providers[0].name, "pkce-provider");
+        assert!(ProviderRegistry::new().pkce_providers().is_empty());
     }
 
     #[test]

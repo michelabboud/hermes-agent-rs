@@ -3527,6 +3527,7 @@ dependencies = [
  "hermes-contracts",
  "hermes-llm",
  "oauth2",
+ "rand 0.9.5",
  "rust_decimal",
  "secrecy",
  "serde",

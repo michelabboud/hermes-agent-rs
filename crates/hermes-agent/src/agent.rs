@@ -178,6 +178,23 @@ pub trait TurnObserver: Send + Sync {
     fn on_tool_call_args(&self, name: &str, fragment: &str);
     /// One finished tool execution (`preview` is short, single-run).
     fn on_tool_result(&self, name: &str, is_error: bool, preview: &str);
+    /// One finished tool execution carrying the full result text and
+    /// the call's parsed arguments. Default: delegates to
+    /// [`Self::on_tool_result`] with the short preview, so existing
+    /// implementors compile and behave unchanged; observers that
+    /// render rich tool output (ACP) override this method. The agent
+    /// loop always calls this companion at dispatch; `preview` is
+    /// the same short single-line preview `on_tool_result` receives.
+    fn on_tool_result_full(
+        &self,
+        name: &str,
+        is_error: bool,
+        preview: &str,
+        _full_result: &str,
+        _arguments: &serde_json::Value,
+    ) {
+        self.on_tool_result(name, is_error, preview);
+    }
 }
 
 /// Transport-side adapter: forwards live stream events to the
@@ -965,7 +982,13 @@ impl Agent {
                     Err(err) => (err.to_string(), true),
                 };
                 if let Some(observer) = &self.observer {
-                    observer.on_tool_result(&call.name, is_error, &preview_text(&content));
+                    observer.on_tool_result_full(
+                        &call.name,
+                        is_error,
+                        &preview_text(&content),
+                        &content,
+                        &call.arguments,
+                    );
                 }
                 tool_records.push(MessageRecord {
                     role: "tool".to_owned(),

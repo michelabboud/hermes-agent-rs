@@ -729,12 +729,32 @@ pub(crate) fn reclaim_dangling_run_in(
 }
 
 /// Whether a task row carries a live worker claim worth fencing.
-/// Python requires a live PID + fingerprint; this kernel (which never
-/// spawns or signals workers itself) fences on a recorded worker PID
-/// under an unexpired claim — see crate docs for the deviation.
+/// An unexpired lease (`claim_lock` present, `claim_expires > now`,
+/// still `running`) counts as live ownership regardless of whether a
+/// worker PID was recorded: the in-process dispatcher leases without
+/// a PID, so requiring one would let a caller passing no run id clear
+/// a live claim. A recorded PID strengthens the fence but its absence
+/// never frees a live lease. Python additionally requires a live
+/// PID plus fingerprint from its spawned workers; this kernel never
+/// spawns or signals workers itself (see crate docs).
 pub(crate) fn claim_is_live(task: &Task, now: i64) -> bool {
     task.status == TaskStatus::Running
         && task.claim_lock.is_some()
-        && task.worker_pid.is_some()
         && task.claim_expires.map(|e| e > now).unwrap_or(false)
+}
+
+/// Whether a live claim must refuse a transition: the claim is live,
+/// no audited operator force is asserted, and the caller did not
+/// prove ownership with the matching current run id. `None` never
+/// proves ownership of a live claim, and a mismatched supplied id
+/// does not either — only `Some(current_run_id)` does.
+pub(crate) fn live_claim_blocks(
+    task: &Task,
+    now: i64,
+    expected_run_id: Option<i64>,
+    force: bool,
+) -> bool {
+    claim_is_live(task, now)
+        && !force
+        && !matches!(expected_run_id, Some(run) if Some(run) == task.current_run_id)
 }

@@ -91,10 +91,20 @@
 //! routing (`/p/<profile>/...`), room grants, and durable
 //! (cross-process) run/idempotency stores — runs and idempotency
 //! records live in memory for this process only, under the named
-//! retention caps below (oldest terminal runs and oldest
-//! idempotency entries evict first). Chat `Idempotency-Key` IS
-//! honored in memory (same key + same fingerprint replays, same
-//! key + different fingerprint is a 409), mirroring runs.
+//! retention caps below. Run retention and run-idempotency
+//! retention are coupled: evicting a terminal run also evicts its
+//! idempotency entry, so an entry never outlives its run. A replay
+//! arriving after that eviction executes fresh under a new run id
+//! (`replayed: false`) — it never fabricates a `started` status
+//! for a run id that would 404 on poll. Live-run admission is
+//! bounded by [`MAX_LIVE_RUNS`]; past it, admission refuses with a
+//! named 429. Chat `Idempotency-Key` IS honored in memory (same
+//! key + same fingerprint replays, same key + different
+//! fingerprint is a 409), mirroring runs; the key is reserved
+//! BEFORE execution, so a concurrent same-key + same-body chat
+//! refuses with an explicit 409 `idempotency_in_flight` instead
+//! of running the starter a second time (the caller retries and
+//! then replays the settled outcome).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -130,9 +140,21 @@ pub const MAX_SESSION_HEADER_LEN: usize = 256;
 /// Retained run records (in-memory idempotency/run stores).
 /// Past the cap, the oldest terminal run evicts first; a live
 /// oldest run is skipped so eviction never drops an active turn.
+/// Evicting a run also evicts its idempotency entry (coupled
+/// retention), so a later replay executes fresh instead of
+/// resurrecting the evicted run id.
 pub const MAX_RETAINED_RUNS: usize = 512;
 /// Retained `/v1/runs` idempotency entries; oldest evicts first.
-pub const MAX_RUN_IDEMPOTENCY_ENTRIES: usize = 1024;
+/// Aligned with [`MAX_RETAINED_RUNS`] so entries can never
+/// outnumber — and, with the coupled eviction in
+/// `ApiServerState::evict_runs`, never outlive — retained runs.
+pub const MAX_RUN_IDEMPOTENCY_ENTRIES: usize = MAX_RETAINED_RUNS;
+/// Live-run admission ceiling for `POST /v1/runs`: at most this
+/// many non-terminal runs may exist at once. A new admission past
+/// the ceiling refuses with a named 429 `too_many_live_runs`
+/// instead of growing live state without bound. Reuses the
+/// retained-run cap as the admission ceiling.
+pub const MAX_LIVE_RUNS: usize = MAX_RETAINED_RUNS;
 /// Retained chat-completions idempotency entries; oldest first.
 pub const MAX_CHAT_IDEMPOTENCY_ENTRIES: usize = 1024;
 /// Per-run SSE replay backlog (upstream `_RunStream.BACKLOG_LIMIT`).
@@ -627,11 +649,52 @@ type CachedChatResponse = (u16, Vec<(String, String)>, Value);
 /// non-streaming wire replay (status, headers, body); `outcome` is
 /// the streaming replay source. Only starter-produced outcomes are
 /// stored — a starter `Err` (500) is never cached, so a retry runs.
+///
+/// `pending` marks the in-flight reservation recorded BEFORE the
+/// starter runs: while set, a concurrent same-key request refuses
+/// (409 `idempotency_in_flight` for the same fingerprint, 409
+/// `idempotency_key_conflict` for a different one) instead of
+/// executing the starter a second time. Completion replaces the
+/// pending entry with the settled outcome; a starter `Err` (or an
+/// abandoned stream) removes it so a retry executes fresh.
 #[derive(Clone)]
 struct ChatIdempotencyEntry {
     fingerprint: String,
     response: Option<CachedChatResponse>,
     outcome: Option<TurnOutcome>,
+    pending: bool,
+}
+
+impl ChatIdempotencyEntry {
+    fn pending(fingerprint: String) -> Self {
+        Self {
+            fingerprint,
+            response: None,
+            outcome: None,
+            pending: true,
+        }
+    }
+
+    fn completed(
+        fingerprint: String,
+        response: Option<CachedChatResponse>,
+        outcome: Option<TurnOutcome>,
+    ) -> Self {
+        Self {
+            fingerprint,
+            response,
+            outcome,
+            pending: false,
+        }
+    }
+}
+
+/// Outcome of [`ApiServerState::decide_chat_idempotency`]: serve a
+/// settled replay, or execute under a fresh in-flight reservation
+/// the caller now holds.
+enum ChatIdempotencyDecision {
+    Replay(Box<ChatIdempotencyEntry>),
+    Reserved,
 }
 
 impl ApiServerState {
@@ -782,10 +845,40 @@ impl ApiServerState {
             };
             let Some(victim) = victim else { break };
             self.runs.lock().expect("runs lock").remove(&victim);
-            let mut order = self.runs_order.lock().expect("runs order lock");
-            if let Some(pos) = order.iter().position(|id| *id == victim) {
-                order.remove(pos);
+            {
+                let mut order = self.runs_order.lock().expect("runs order lock");
+                if let Some(pos) = order.iter().position(|id| *id == victim) {
+                    order.remove(pos);
+                }
             }
+            // Coupled retention: the evicted run's idempotency
+            // entry goes with it, so a replay can never resurrect
+            // (or fabricate a status for) a run id that is gone.
+            self.remove_idempotency_for_run(&victim);
+        }
+    }
+
+    /// Drop every run-idempotency entry pointing at `run_id`
+    /// (coupled retention, see [`Self::evict_runs`]).
+    fn remove_idempotency_for_run(&self, run_id: &str) {
+        let victims: Vec<String> = {
+            let mut idem = self.idempotency.lock().expect("idempotency lock");
+            let victims: Vec<String> = idem
+                .iter()
+                .filter(|(_, (_, existing_run_id))| existing_run_id == run_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for victim in &victims {
+                idem.remove(victim);
+            }
+            victims
+        };
+        if !victims.is_empty() {
+            let mut order = self
+                .idempotency_order
+                .lock()
+                .expect("idempotency order lock");
+            order.retain(|key| !victims.contains(key));
         }
     }
 
@@ -834,17 +927,109 @@ impl ApiServerState {
         }
     }
 
-    /// Store one completed chat-idempotency response, evicting
-    /// oldest entries past [`MAX_CHAT_IDEMPOTENCY_ENTRIES`].
-    fn insert_chat_idempotency(&self, scoped_key: String, entry: ChatIdempotencyEntry) {
-        {
-            let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
-            cache.insert(scoped_key.clone(), entry);
+    /// Decide one keyed chat request under a single lock
+    /// acquisition: replay a settled entry, refuse a fingerprint
+    /// conflict or an in-flight duplicate, or record the
+    /// in-flight reservation BEFORE the caller executes anything.
+    /// The unwired refusal is decided here too, so a refused
+    /// caller never leaves a reservation behind.
+    fn decide_chat_idempotency(
+        &self,
+        scoped_key: &str,
+        fingerprint: &str,
+        stream: bool,
+    ) -> Result<ChatIdempotencyDecision, ApiError> {
+        let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+        match cache.get(scoped_key).cloned() {
+            Some(entry) if entry.fingerprint != fingerprint => Err(error_response(
+                StatusCode::CONFLICT,
+                "Idempotency-Key was already used with a different request payload",
+                "invalid_request_error",
+                None,
+                Some("idempotency_key_conflict"),
+            )),
+            Some(entry) if entry.pending => Err(error_response(
+                StatusCode::CONFLICT,
+                "Idempotency-Key request is already in flight; retry after it settles",
+                "invalid_request_error",
+                None,
+                Some("idempotency_in_flight"),
+            )),
+            Some(entry) => {
+                if !stream && entry.response.is_none() {
+                    // Settled streaming-origin entry with no
+                    // non-streaming wire replay: re-reserve the
+                    // key in-flight so this execution is
+                    // single-flight too, then run fresh.
+                    cache.insert(
+                        scoped_key.to_owned(),
+                        ChatIdempotencyEntry::pending(fingerprint.to_owned()),
+                    );
+                    Ok(ChatIdempotencyDecision::Reserved)
+                } else {
+                    Ok(ChatIdempotencyDecision::Replay(Box::new(entry)))
+                }
+            }
+            None => {
+                if self.starter.is_unwired() {
+                    return Err(unwired_refusal());
+                }
+                cache.insert(
+                    scoped_key.to_owned(),
+                    ChatIdempotencyEntry::pending(fingerprint.to_owned()),
+                );
+                drop(cache);
+                self.chat_idempotency_order
+                    .lock()
+                    .expect("chat idempotency order lock")
+                    .push_back(scoped_key.to_owned());
+                self.evict_chat_idempotency();
+                Ok(ChatIdempotencyDecision::Reserved)
+            }
         }
-        self.chat_idempotency_order
-            .lock()
-            .expect("chat idempotency order lock")
-            .push_back(scoped_key.clone());
+    }
+
+    /// Remove a still-pending chat reservation (starter `Err`,
+    /// abandoned stream, cancelled handler): a settled entry is
+    /// left untouched, so callers may invoke this unconditionally
+    /// on every exit path.
+    fn remove_pending_chat_idempotency(&self, scoped_key: &str) {
+        let removed = {
+            let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+            match cache.get(scoped_key) {
+                Some(entry) if entry.pending => cache.remove(scoped_key).is_some(),
+                _ => false,
+            }
+        };
+        if removed {
+            let mut order = self
+                .chat_idempotency_order
+                .lock()
+                .expect("chat idempotency order lock");
+            order.retain(|key| key != scoped_key);
+        }
+    }
+
+    /// Store one completed chat-idempotency response, replacing
+    /// any pending reservation for the key, evicting oldest
+    /// entries past [`MAX_CHAT_IDEMPOTENCY_ENTRIES`].
+    fn insert_chat_idempotency(&self, scoped_key: String, entry: ChatIdempotencyEntry) {
+        let is_new = {
+            let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+            let is_new = !cache.contains_key(&scoped_key);
+            cache.insert(scoped_key.clone(), entry);
+            is_new
+        };
+        if is_new {
+            self.chat_idempotency_order
+                .lock()
+                .expect("chat idempotency order lock")
+                .push_back(scoped_key.clone());
+        }
+        self.evict_chat_idempotency();
+    }
+
+    fn evict_chat_idempotency(&self) {
         loop {
             let victim = {
                 let cache = self.chat_idempotency.lock().expect("chat idempotency lock");
@@ -1376,8 +1561,12 @@ impl RunRecord {
         inner.last_event = Some(kind.to_owned());
         inner.updated_at = now_unix_secs();
         // Bounded fanout: a subscriber 256 events behind is
-        // detached (sender dropped); it can reconnect and replay
-        // from the retained backlog instead of growing memory.
+        // detached (sender dropped) instead of growing memory.
+        // Its stream layer emits an explicit `run.gap`
+        // (`subscriber_overflow`) event when the closed channel
+        // drains, before the stream ends; it can then reconnect
+        // and replay from the retained backlog. The gap cannot
+        // be queued here: the channel is full by construction.
         inner
             .senders
             .retain(|sender| sender.try_send(event.clone()).is_ok());
@@ -1722,6 +1911,19 @@ impl Drop for CancelGuard {
     }
 }
 
+/// Releases a chat-idempotency in-flight reservation when its
+/// owner goes away without settling (starter `Err`, abandoned
+/// stream, cancelled handler). Settled entries are untouched
+/// (see `remove_pending_chat_idempotency`), so this is safe to
+/// hold across the whole execution and drop at scope exit.
+struct PendingChatGuard(ApiServerState, String);
+
+impl Drop for PendingChatGuard {
+    fn drop(&mut self) {
+        self.0.remove_pending_chat_idempotency(&self.1);
+    }
+}
+
 struct ChatStreamState {
     rx: Option<mpsc::Receiver<TurnEvent>>,
     /// Chat-idempotency insertion on successful completion:
@@ -1739,6 +1941,9 @@ struct ChatStreamState {
     done_sent: bool,
     ended: bool,
     _guard: CancelGuard,
+    /// Releases the in-flight chat reservation if this stream is
+    /// abandoned before completion (no-op once settled).
+    _pending_guard: Option<PendingChatGuard>,
 }
 
 fn chunk_sse_event(chunk: &Value) -> Event {
@@ -1850,28 +2055,21 @@ async fn chat_completions_inner(
     let chat_idem_scoped = idempotency_key
         .as_ref()
         .map(|key| format!("chat\0{principal_scope}\0{key}"));
-    let chat_replay: Option<ChatIdempotencyEntry> = match &chat_idem_scoped {
-        Some(scoped) => {
-            let cache = state
-                .chat_idempotency
-                .lock()
-                .expect("chat idempotency lock");
-            match cache.get(scoped) {
-                Some(entry) if entry.fingerprint == chat_fingerprint => Some(entry.clone()),
-                Some(_) => {
-                    return Err(error_response(
-                        StatusCode::CONFLICT,
-                        "Idempotency-Key was already used with a different request payload",
-                        "invalid_request_error",
-                        None,
-                        Some("idempotency_key_conflict"),
-                    ));
-                }
-                None => None,
-            }
+    // Reserve-before-execute: a fresh key records its in-flight
+    // reservation here, under the same lock acquisition that
+    // checks for a replay/conflict, so overlapping same-key
+    // requests can never both reach the starter. A concurrent
+    // same-body duplicate gets the explicit 409
+    // `idempotency_in_flight` (see `decide_chat_idempotency`);
+    // after the first request settles, a retry replays instead.
+    let mut chat_replay: Option<ChatIdempotencyEntry> = None;
+    let mut chat_reserved = false;
+    if let Some(scoped) = &chat_idem_scoped {
+        match state.decide_chat_idempotency(scoped, &chat_fingerprint, stream)? {
+            ChatIdempotencyDecision::Replay(entry) => chat_replay = Some(*entry),
+            ChatIdempotencyDecision::Reserved => chat_reserved = true,
         }
-        None => None,
-    };
+    }
 
     let request = TurnRequest {
         system_prompt: parsed.system_prompt.clone(),
@@ -1925,6 +2123,9 @@ async fn chat_completions_inner(
                 (rx, handle, insert)
             }
         };
+        let pending_guard = idem_insert
+            .as_ref()
+            .map(|(idem_state, scoped, _)| PendingChatGuard(idem_state.clone(), scoped.clone()));
         let stream_state = ChatStreamState {
             rx: Some(rx),
             idem_insert,
@@ -1939,6 +2140,7 @@ async fn chat_completions_inner(
             done_sent: false,
             ended: false,
             _guard: CancelGuard(cancel),
+            _pending_guard: pending_guard,
         };
         let sse_stream = futures::stream::unfold(stream_state, |mut st| async move {
             loop {
@@ -2133,12 +2335,18 @@ async fn chat_completions_inner(
                         {
                             idem_state.insert_chat_idempotency(
                                 scoped,
-                                ChatIdempotencyEntry {
+                                ChatIdempotencyEntry::completed(
                                     fingerprint,
-                                    response: None,
-                                    outcome: Some(finished.outcome.clone()),
-                                },
+                                    None,
+                                    Some(finished.outcome.clone()),
+                                ),
                             );
+                        } else if finished.starter_error.is_some()
+                            && let Some((idem_state, scoped, _)) = st.idem_insert.take()
+                        {
+                            // Starter `Err` is never cached: release
+                            // the reservation so a retry executes.
+                            idem_state.remove_pending_chat_idempotency(&scoped);
                         }
                         st.finished = Some(finished);
                         // Loop: emit fallback, then finish, then DONE.
@@ -2176,7 +2384,17 @@ async fn chat_completions_inner(
 
     // Non-streaming: await the turn directly, draining (and
     // discarding) its events so the starter never blocks on a
-    // full channel nobody reads.
+    // full channel nobody reads. The guard releases the
+    // in-flight reservation on every unsettled exit (starter
+    // `Err` below, or this handler being cancelled); settled
+    // inserts replace the pending entry, so its drop no-ops.
+    let _pending_guard = if chat_reserved {
+        chat_idem_scoped
+            .as_ref()
+            .map(|scoped| PendingChatGuard(state.clone(), scoped.clone()))
+    } else {
+        None
+    };
     let (events_tx, mut events_rx) = mpsc::channel::<TurnEvent>(TURN_EVENT_QUEUE_LIMIT);
     let drain = tokio::spawn(async move { while events_rx.recv().await.is_some() {} });
     let outcome = state
@@ -2218,15 +2436,15 @@ async fn chat_completions_inner(
         if let Some(scoped) = &chat_idem_scoped {
             state.insert_chat_idempotency(
                 scoped.clone(),
-                ChatIdempotencyEntry {
-                    fingerprint: chat_fingerprint.clone(),
-                    response: Some((
+                ChatIdempotencyEntry::completed(
+                    chat_fingerprint.clone(),
+                    Some((
                         StatusCode::BAD_GATEWAY.as_u16(),
                         headers_to_pairs(&response_headers),
                         body.clone(),
                     )),
-                    outcome: Some(outcome.clone()),
-                },
+                    Some(outcome.clone()),
+                ),
             );
         }
         return Ok(json_response(
@@ -2264,15 +2482,15 @@ async fn chat_completions_inner(
     if let Some(scoped) = &chat_idem_scoped {
         state.insert_chat_idempotency(
             scoped.clone(),
-            ChatIdempotencyEntry {
-                fingerprint: chat_fingerprint.clone(),
-                response: Some((
+            ChatIdempotencyEntry::completed(
+                chat_fingerprint.clone(),
+                Some((
                     StatusCode::OK.as_u16(),
                     headers_to_pairs(&response_headers),
                     body.clone(),
                 )),
-                outcome: Some(outcome.clone()),
-            },
+                Some(outcome.clone()),
+            ),
         );
     }
     Ok(json_response(StatusCode::OK, response_headers, body))
@@ -2352,7 +2570,13 @@ fn fingerprint_parts(
 /// starter as chat completions. In-memory idempotency: a replayed
 /// key with the same fingerprint returns the original run
 /// (`replayed: true`); a different payload under the same key is
-/// a 409 conflict (upstream `:596-604`).
+/// a 409 conflict (upstream `:596-604`). Retention is coupled:
+/// once the original run is evicted its idempotency entry is gone
+/// too, so a replay after eviction executes fresh under a new
+/// run id (`replayed: false`) rather than resurrecting the old
+/// id. Admission is bounded by [`MAX_LIVE_RUNS`] live runs; past
+/// the ceiling a new admission refuses with a named 429
+/// `too_many_live_runs` (replays of existing runs are unaffected).
 async fn create_run_inner(
     state: ApiServerState,
     headers: HeaderMap,
@@ -2525,31 +2749,58 @@ async fn create_run_inner(
     {
         let mut runs = state.runs.lock().expect("runs lock");
         let mut idem = state.idempotency.lock().expect("idempotency lock");
-        if let Some(key) = &run_idem_scoped {
-            if let Some((original_fingerprint, original_run_id)) = idem.get(key) {
-                if *original_fingerprint != fingerprint {
-                    return Err(error_response(
-                        StatusCode::CONFLICT,
-                        "Idempotency-Key was already used with a different request payload",
-                        "invalid_request_error",
-                        None,
-                        Some("idempotency_key_conflict"),
-                    ));
-                }
-                let original_id = original_run_id.clone();
+        if let Some(key) = &run_idem_scoped
+            && let Some((original_fingerprint, original_run_id)) = idem.get(key).cloned()
+        {
+            if original_fingerprint != fingerprint {
+                return Err(error_response(
+                    StatusCode::CONFLICT,
+                    "Idempotency-Key was already used with a different request payload",
+                    "invalid_request_error",
+                    None,
+                    Some("idempotency_key_conflict"),
+                ));
+            }
+            if let Some(existing) = runs.get(&original_run_id) {
+                let status = existing.inner.lock().expect("run lock").status.clone();
                 drop(idem);
                 drop(runs);
                 let headers_out = session_key_headers(session_key.as_deref(), true);
-                let status = state
-                    .get_run(&original_id)
-                    .map(|existing| existing.inner.lock().expect("run lock").status.clone())
-                    .unwrap_or_else(|| "started".to_owned());
                 return Ok(json_response(
                     StatusCode::ACCEPTED,
                     headers_out,
-                    json!({ "run_id": original_id, "status": status, "replayed": true }),
+                    json!({ "run_id": original_run_id, "status": status, "replayed": true }),
                 ));
             }
+            // Expired: the original run was evicted. Coupled
+            // retention (`evict_runs`) normally removes this entry
+            // with it; drop any orphan defensively and fall
+            // through to execute fresh under the new run id —
+            // never fabricate a status for the evicted id.
+            idem.remove(key);
+            let mut order = state
+                .idempotency_order
+                .lock()
+                .expect("idempotency order lock");
+            order.retain(|queued| queued != key);
+            drop(order);
+        }
+        // Live admission ceiling, counted and enforced under the
+        // runs lock so concurrent admissions cannot overshoot.
+        let live_runs = runs.values().filter(|run| !run.is_terminal()).count();
+        if live_runs >= MAX_LIVE_RUNS {
+            return Err(error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "Too many live runs: admission is capped at {MAX_LIVE_RUNS} \
+                     concurrent runs; retry after a run settles"
+                ),
+                "server_error",
+                None,
+                Some("too_many_live_runs"),
+            ));
+        }
+        if let Some(key) = &run_idem_scoped {
             idem.insert(key.clone(), (fingerprint, run_id.clone()));
             state
                 .idempotency_order
@@ -2655,6 +2906,32 @@ struct LastSeqQuery {
     last_seq: Option<String>,
 }
 
+/// Explicit gap event (`event: run.gap`): the stream is about to
+/// end (or skip ahead) with events the client never received —
+/// either its live subscriber queue overflowed and it was
+/// detached (`subscriber_overflow`), or its cursor predates the
+/// retained backlog (`backlog_evicted`, emitted on connect
+/// instead). Clients reconnect with their last seen `seq` and
+/// replay-heal from the retained backlog; the gap makes the
+/// loss visible instead of a silent discontinuity.
+fn run_gap_sse_event(run_id: &str, reason: &str, extra: Value) -> Event {
+    let mut data = json!({
+        "event": "run.gap",
+        "run_id": run_id,
+        "timestamp": now_unix_secs(),
+        "reason": reason,
+    });
+    if let Value::Object(fields) = extra
+        && let Value::Object(map) = &mut data
+    {
+        map.extend(fields);
+    }
+    Event::default()
+        .event("run.gap")
+        .json_data(&data)
+        .unwrap_or_else(|_| Event::default().data(""))
+}
+
 fn to_run_sse_event(event: &crate::api::RunEvent) -> Event {
     let mut payload = event.data.clone();
     if let Value::Object(map) = &mut payload {
@@ -2670,7 +2947,12 @@ fn to_run_sse_event(event: &crate::api::RunEvent) -> Event {
 /// `GET /v1/runs/{run_id}/events` — replay-then-live SSE
 /// (upstream `:1294-1384`): `Last-Event-ID` header or `?last_seq=`
 /// resumes after a sequence number; the stream ends after the
-/// terminal run event.
+/// terminal run event. Two explicit `run.gap` markers keep loss
+/// visible: a cursor predating the retained backlog gets a
+/// `backlog_evicted` gap on connect (naming the missing seq
+/// range) before the retained replay, and a subscriber detached
+/// for overflowing its live queue gets a `subscriber_overflow`
+/// gap as the last event before close.
 async fn get_run_events(
     State(state): State<ApiServerState>,
     headers: HeaderMap,
@@ -2695,13 +2977,37 @@ async fn get_run_events(
     // Subscribe before snapshotting replay so no publication can
     // slip between the two; seq filtering dedupes at the seam.
     let (replay_all, live) = record.subscribe();
-    let replay: VecDeque<crate::api::RunEvent> = replay_all
-        .into_iter()
-        .filter(|event| (event.seq as i64) > last_seq)
-        .collect();
+    // Stale cursor: the events right after the client's cursor
+    // already fell out of the retained backlog, so replay would
+    // silently skip a seq range. Prefix the replay with a
+    // synthetic gap event naming that range (its seq is the last
+    // missing one, so the stream's dedupe passes it exactly once).
+    let expected_next = (last_seq + 1).max(1) as u64;
+    let mut replay: VecDeque<crate::api::RunEvent> = VecDeque::new();
+    if let Some(first) = replay_all.first()
+        && first.seq > expected_next
+    {
+        replay.push_back(crate::api::RunEvent {
+            seq: first.seq - 1,
+            kind: "run.gap".to_owned(),
+            data: json!({
+                "event": "run.gap",
+                "run_id": &run_id,
+                "timestamp": now_unix_secs(),
+                "reason": "backlog_evicted",
+                "missing_from": expected_next,
+                "missing_to": first.seq - 1,
+            }),
+        });
+    }
+    replay.extend(
+        replay_all
+            .into_iter()
+            .filter(|event| (event.seq as i64) > last_seq),
+    );
     let stream = futures::stream::unfold(
-        (replay, Some(live), last_seq.max(0) as u64),
-        |(mut queue, mut rx, mut last)| async move {
+        (replay, Some(live), last_seq.max(0) as u64, run_id.clone()),
+        |(mut queue, mut rx, mut last, run_id)| async move {
             loop {
                 if let Some(event) = queue.pop_front() {
                     if event.seq <= last {
@@ -2712,11 +3018,27 @@ async fn get_run_events(
                     if terminal {
                         rx = None;
                     }
-                    return Some((Ok(to_run_sse_event(&event)), (queue, rx, last)));
+                    return Some((Ok(to_run_sse_event(&event)), (queue, rx, last, run_id)));
                 }
                 let receiver = rx.as_mut()?;
                 match receiver.recv().await {
-                    None => return None,
+                    // Channel closed without a terminal event
+                    // reaching this subscriber: it was detached
+                    // for overflowing its queue. Emit the explicit
+                    // gap as the final event before closing (the
+                    // normal terminal path sets `rx = None` above
+                    // and never reaches this branch).
+                    None => {
+                        let gap = run_gap_sse_event(
+                            &run_id,
+                            "subscriber_overflow",
+                            json!({ "last_seq": last }),
+                        );
+                        return Some((
+                            Ok::<Event, std::convert::Infallible>(gap),
+                            (queue, None, last, run_id),
+                        ));
+                    }
                     Some(event) => {
                         if event.seq <= last {
                             continue;
@@ -2726,7 +3048,7 @@ async fn get_run_events(
                         if terminal {
                             rx = None;
                         }
-                        return Some((Ok(to_run_sse_event(&event)), (queue, rx, last)));
+                        return Some((Ok(to_run_sse_event(&event)), (queue, rx, last, run_id)));
                     }
                 }
             }
@@ -2919,6 +3241,40 @@ mod tests {
             let mut outcome = scripted_outcome(text);
             outcome.session_id = self.session_id.clone();
             Ok(outcome)
+        }
+    }
+
+    /// Starter that signals entry and blocks until released, so
+    /// a test can hold one turn in flight while issuing a second
+    /// request against the same idempotency key.
+    struct GatedTurnStarter {
+        seen: Arc<Mutex<Vec<TurnRequest>>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl GatedTurnStarter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl RunStarter for GatedTurnStarter {
+        async fn execute_turn(
+            &self,
+            request: TurnRequest,
+            _events: mpsc::Sender<TurnEvent>,
+            _cancel: CancelFlag,
+        ) -> Result<TurnOutcome, String> {
+            self.seen.lock().expect("seen lock").push(request);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(scripted_outcome("gated hello"))
         }
     }
 
@@ -4112,5 +4468,295 @@ mod tests {
             drained += 1;
         }
         assert_eq!(drained, RUN_SUBSCRIBER_QUEUE_LIMIT);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evicted_run_replay_executes_fresh_never_fabricated_started() {
+        let starter = ScriptedTurnStarter::new();
+        let seen = starter.seen.clone();
+        let state = keyed_state(starter);
+        let shared = state.clone();
+        let (base, server) = bind_state(state).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/runs");
+        let body = serde_json::json!({ "input": "evict me" });
+        let first = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "run-key-evict")
+            .json(&body)
+            .send()
+            .await
+            .expect("first run");
+        assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
+        let first_body: Value = first.json().await.expect("first json");
+        assert_eq!(first_body["replayed"], false);
+        let run_id = first_body["run_id"].as_str().expect("run id").to_owned();
+        poll_run_status(&client, &base, &run_id, &["completed"]).await;
+
+        // Force retention eviction of the completed run (and, by
+        // coupled retention, its idempotency entry).
+        for i in 0..MAX_RETAINED_RUNS {
+            let record = Arc::new(RunRecord::new(
+                format!("run_dummy_{i}"),
+                "sess".to_owned(),
+                None,
+                "hermes-test".to_owned(),
+            ));
+            record.set_status("completed");
+            shared.insert_run(record);
+        }
+        assert!(shared.get_run(&run_id).is_none(), "run evicted");
+        {
+            let idem = shared.idempotency.lock().expect("idempotency lock");
+            assert!(
+                idem.values().all(|(_, existing)| existing != &run_id),
+                "idempotency entry evicted with its run"
+            );
+        }
+        let gone = client
+            .get(format!("{base}/v1/runs/{run_id}"))
+            .header("authorization", bearer())
+            .send()
+            .await
+            .expect("poll evicted run");
+        assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Replay after eviction: fresh execution under a new id,
+        // never `replayed: true` with a fabricated `started` for
+        // the evicted (404-polling) id.
+        let replay = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "run-key-evict")
+            .json(&body)
+            .send()
+            .await
+            .expect("replay run");
+        assert_eq!(replay.status(), reqwest::StatusCode::ACCEPTED);
+        assert!(
+            replay.headers().get("idempotency-replayed").is_none(),
+            "fresh execution carries no replay marker"
+        );
+        let replay_body: Value = replay.json().await.expect("replay json");
+        assert_eq!(replay_body["replayed"], false);
+        let fresh_id = replay_body["run_id"].as_str().expect("fresh id").to_owned();
+        assert_ne!(fresh_id, run_id, "fresh run id, not the evicted one");
+        let status = poll_run_status(&client, &base, &fresh_id, &["completed"]).await;
+        assert_eq!(status["status"], "completed");
+        assert_eq!(
+            seen.lock().expect("seen lock").len(),
+            2,
+            "starter ran for the original and the fresh execution only"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_run_admission_cap_refuses_beyond_bound() {
+        let starter = ScriptedTurnStarter::new();
+        let seen = starter.seen.clone();
+        let state = keyed_state(starter);
+        let shared = state.clone();
+        // Fill the live ceiling with non-terminal records
+        // directly (retention keeps them: live runs never evict).
+        for i in 0..MAX_LIVE_RUNS {
+            shared.insert_run(Arc::new(RunRecord::new(
+                format!("run_live_{i}"),
+                "sess".to_owned(),
+                None,
+                "hermes-test".to_owned(),
+            )));
+        }
+        let (base, server) = bind_state(state).await;
+        let client = reqwest::Client::new();
+        let refused = client
+            .post(format!("{base}/v1/runs"))
+            .header("authorization", bearer())
+            .json(&serde_json::json!({ "input": "one too many" }))
+            .send()
+            .await
+            .expect("over-cap run");
+        assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let refused_body: Value = refused.json().await.expect("refused json");
+        assert_eq!(refused_body["error"]["code"], "too_many_live_runs");
+        assert_eq!(seen.lock().expect("seen lock").len(), 0, "nothing executed");
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_duplicate_chat_executes_starter_once() {
+        let gated = GatedTurnStarter::new();
+        let seen = gated.seen.clone();
+        let entered = gated.entered.clone();
+        let release = gated.release.clone();
+        let starter: Arc<dyn RunStarter> = gated;
+        let state = ApiServerState::new(starter, TEST_KEY, "hermes-test");
+        let (base, server) = bind_state(state).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/chat/completions");
+        let body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "gated hello" }]
+        });
+
+        let first_client = client.clone();
+        let first_url = url.clone();
+        let first_body = body.clone();
+        let first = tokio::spawn(async move {
+            first_client
+                .post(&first_url)
+                .header("authorization", bearer())
+                .header("idempotency-key", "chat-key-gated")
+                .json(&first_body)
+                .send()
+                .await
+                .expect("first chat")
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("starter entered within deadline");
+
+        // Same key + same body while in flight: explicit 409,
+        // no second execution.
+        let duplicate = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-gated")
+            .json(&body)
+            .send()
+            .await
+            .expect("duplicate chat");
+        assert_eq!(duplicate.status(), reqwest::StatusCode::CONFLICT);
+        let duplicate_body: Value = duplicate.json().await.expect("duplicate json");
+        assert_eq!(duplicate_body["error"]["code"], "idempotency_in_flight");
+
+        // Same key + different body while in flight: conflict.
+        let conflict = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-gated")
+            .json(&serde_json::json!({
+                "messages": [{ "role": "user", "content": "different gated" }]
+            }))
+            .send()
+            .await
+            .expect("conflicting chat");
+        assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+        let conflict_body: Value = conflict.json().await.expect("conflict json");
+        assert_eq!(conflict_body["error"]["code"], "idempotency_key_conflict");
+        assert_eq!(
+            seen.lock().expect("seen lock").len(),
+            1,
+            "starter ran exactly once while in flight"
+        );
+
+        release.notify_one();
+        let first_resp = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("first chat settled")
+            .expect("first chat task");
+        assert_eq!(first_resp.status(), reqwest::StatusCode::OK);
+
+        // After settle, a retry replays the outcome instead of
+        // executing again.
+        let replay = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-gated")
+            .json(&body)
+            .send()
+            .await
+            .expect("settled replay");
+        assert_eq!(replay.status(), reqwest::StatusCode::OK);
+        assert_eq!(replay.headers()["idempotency-replayed"], "true");
+        assert_eq!(seen.lock().expect("seen lock").len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sse_stale_cursor_gets_backlog_gap_on_connect() {
+        let state = keyed_state(ScriptedTurnStarter::new());
+        let record = Arc::new(RunRecord::new(
+            "run_gap_cursor".to_owned(),
+            "sess".to_owned(),
+            None,
+            "hermes-test".to_owned(),
+        ));
+        state.insert_run(record.clone());
+        for i in 0..(MAX_RUN_EVENT_BACKLOG + 5) {
+            record.publish("message.delta", json!({ "delta": i.to_string() }));
+        }
+        let (base, server) = bind_state(state).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("{base}/v1/runs/run_gap_cursor/events?last_seq=2"))
+            .header("authorization", bearer())
+            .send()
+            .await
+            .expect("events stream");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        // Backlog now holds seqs 6..=1005; cursor 2 predates it,
+        // so seqs 3..=5 are missing and must be named by a gap.
+        let body = read_stream_until(resp.bytes_stream(), "backlog_evicted").await;
+        assert!(body.contains("run.gap"), "gap event kind: {body}");
+        assert!(
+            body.contains("\"missing_from\":3"),
+            "gap range start: {body}"
+        );
+        assert!(body.contains("\"missing_to\":5"), "gap range end: {body}");
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sse_overflow_detach_emits_gap_before_close() {
+        let state = keyed_state(ScriptedTurnStarter::new());
+        let record = Arc::new(RunRecord::new(
+            "run_gap_overflow".to_owned(),
+            "sess".to_owned(),
+            None,
+            "hermes-test".to_owned(),
+        ));
+        state.insert_run(record.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::HeaderName::from_static("authorization"),
+            HeaderValue::from_str(&bearer()).expect("bearer header"),
+        );
+        let sse = get_run_events(
+            State(state),
+            headers,
+            Path("run_gap_overflow".to_owned()),
+            Query(LastSeqQuery { last_seq: None }),
+        )
+        .await
+        .ok()
+        .expect("events handler");
+        // Overflow the subscriber queue before the stream is ever
+        // polled: the subscriber detaches at the bound.
+        for i in 0..(RUN_SUBSCRIBER_QUEUE_LIMIT + 44) {
+            record.publish("message.delta", json!({ "delta": i.to_string() }));
+        }
+        assert!(
+            record.inner.lock().expect("run lock").senders.is_empty(),
+            "slow subscriber detached"
+        );
+        let response = sse.into_response();
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(10),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("stream finished within deadline")
+        .expect("stream body");
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("run.gap"), "gap event emitted: {body}");
+        assert!(
+            body.contains("subscriber_overflow"),
+            "overflow gap reason: {body}"
+        );
+        assert!(
+            body.trim_end().ends_with("[DONE]") || !body.contains("run.completed"),
+            "stream closed after the gap without a terminal event: {body}"
+        );
     }
 }

@@ -769,3 +769,54 @@ pub fn bundled_profiles() -> Vec<ProviderProfile> {
         },
     ]
 }
+
+/// Type-level PKCE registration capability: the profiles in
+/// `profiles` that carry a PKCE configuration
+/// ([`ProviderProfile::pkce_config`] is `Some`), in input order.
+///
+/// Registration surface only — this registers no provider by
+/// itself. Zero in-tree Python providers register
+/// `start_pkce_login`, so no bundled profile carries PKCE config
+/// today and this returns an empty vec for
+/// [`bundled_profiles`]; catalog emission for integrator-registered
+/// PKCE profiles is a later daemon cluster.
+pub fn pkce_capable_profiles(profiles: &[ProviderProfile]) -> Vec<&ProviderProfile> {
+    profiles
+        .iter()
+        .filter(|profile| profile.pkce_config().is_some())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::PkceProfileConfig;
+
+    #[test]
+    fn no_bundled_profile_registers_pkce() {
+        let profiles = bundled_profiles();
+        assert_eq!(profiles.len(), 46);
+        assert!(
+            profiles.iter().all(|p| p.pkce_config().is_none()),
+            "zero in-tree Python providers register start_pkce_login"
+        );
+        assert!(pkce_capable_profiles(&profiles).is_empty());
+    }
+
+    #[test]
+    fn pkce_capable_profiles_selects_only_configured_profiles() {
+        let mut plain = ProviderProfile::new("plain");
+        plain.pkce = None;
+        let mut capable = ProviderProfile::new("capable");
+        capable.pkce = Some(PkceProfileConfig {
+            client_id: "cid".to_owned(),
+            auth_url: "https://auth.example.com/authorize".to_owned(),
+            token_url: "https://auth.example.com/token".to_owned(),
+            ..PkceProfileConfig::default()
+        });
+        let profiles = vec![plain, capable];
+        let selected = pkce_capable_profiles(&profiles);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "capable");
+    }
+}

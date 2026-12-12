@@ -132,7 +132,12 @@ fn root_of(state: &DashboardState) -> PathBuf {
     state.home().clone()
 }
 
-/// Resolve a profile name to its home directory.
+/// Resolve a profile name to its home directory. A named profile
+/// whose directory (or the `profiles/` dir itself) resolves
+/// outside the daemon home root — e.g. a planted symlink — is
+/// refused here, once, so every handler that opens profile files
+/// (config, the profile's own `state.db`, uploads) under the
+/// returned path is confined to the trusted root.
 pub fn profile_home(state: &DashboardState, name: Option<&str>) -> ApiResult<PathBuf> {
     let root = root_of(state);
     let name = name.map(str::trim).filter(|n| !n.is_empty());
@@ -141,8 +146,49 @@ pub fn profile_home(state: &DashboardState, name: Option<&str>) -> ApiResult<Pat
         Some(raw) => {
             let validated = hermes_home::validate_profile_name(raw)
                 .map_err(|e| bad(format!("invalid profile name: {e}")))?;
-            Ok(root.join("profiles").join(validated.as_str()))
+            let candidate = root.join("profiles").join(validated.as_str());
+            confine_named_profile(&root, &candidate)?;
+            Ok(candidate)
         }
+    }
+}
+
+/// Named refusal for a profile directory escaping the daemon home.
+fn named_profile_outside_root() -> Response {
+    err(
+        StatusCode::FORBIDDEN,
+        "Profile directory is outside the trusted home root",
+    )
+}
+
+/// Require the canonical form of a named profile directory to stay
+/// under the canonical daemon home root. A missing candidate is
+/// admitted (creation flows make it later), but a `profiles/` dir
+/// that already escapes the root is refused even then, because a
+/// later create would follow it out.
+fn confine_named_profile(root: &Path, candidate: &Path) -> ApiResult<()> {
+    let canon_root = match root.canonicalize() {
+        Ok(path) => path,
+        // Daemon home missing: nothing can exist under it yet.
+        Err(_) => return Ok(()),
+    };
+    match candidate.canonicalize() {
+        Ok(canonical) => {
+            if canonical.starts_with(&canon_root) {
+                Ok(())
+            } else {
+                Err(named_profile_outside_root())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let profiles = root.join("profiles");
+            match profiles.canonicalize() {
+                Ok(canonical) if canonical.starts_with(&canon_root) => Ok(()),
+                Ok(_) => Err(named_profile_outside_root()),
+                Err(_) => Ok(()),
+            }
+        }
+        Err(e) => Err(server_err(format!("resolve profile directory: {e}"))),
     }
 }
 
@@ -1902,9 +1948,11 @@ macro_rules! delete_sessions_loop {
 /// no chain expansion. Active sessions are fenced into
 /// `skipped_active` (real ids): a row is active when it has not
 /// ended and its last activity is inside the sidebar live window
-/// (see the handler), or whenever any turn is in flight (the
-/// daemon state carries only a global inflight counter, never
-/// session ids, so no requested row can then be proven inactive).
+/// (see the handler), or when the session has a registered
+/// in-flight turn in the daemon state's per-session registry
+/// (`RuntimeState::track_inflight_session`). The global inflight
+/// counter alone never fences: an unrelated handler running in
+/// another session or profile must not block this delete.
 pub async fn bulk_delete_sessions(
     State(state): State<DashboardState>,
     Json(body): Json<Value>,
@@ -1941,7 +1989,7 @@ pub async fn bulk_delete_sessions(
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
-    let fence_while_inflight = state.inflight() > 0;
+    let inflight_sessions = state.inflight_session_ids_for(&home);
     let result = holder.with_connection(|conn| {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let work = (|| -> Result<(usize, Vec<String>), hermes_store::StoreError> {
@@ -1949,8 +1997,9 @@ pub async fn bulk_delete_sessions(
             // active when it has not ended and its last activity
             // (latest active message, else `started_at`) is within
             // the sidebar's 300s live window — the same predicate
-            // `sidebar_row_json` reports as `is_active`. While any
-            // turn is in flight, fence every existing row (above).
+            // `sidebar_row_json` reports as `is_active`. A session
+            // with a registered in-flight turn in this profile is
+            // fenced too; other profiles' turns never fence here.
             // Unknown ids are neither deleted nor skipped.
             let now = now_unix_s() as f64;
             let mut deletable: Vec<String> = Vec::new();
@@ -1975,7 +2024,7 @@ pub async fn bulk_delete_sessions(
                 let Some((ended_at, last_active)) = row else {
                     continue;
                 };
-                let active = fence_while_inflight
+                let active = inflight_sessions.contains(id)
                     || (ended_at.is_none() && last_active.is_some_and(|ts| now - ts < 300.0));
                 if active {
                     skipped_active.push(id.clone());
@@ -5294,9 +5343,9 @@ mod tests {
 
     /// Regression (M8): bulk delete fences active sessions into
     /// `skipped_active` with real ids. Active = unended with last
-    /// activity inside the 300s live window; while any turn is
-    /// inflight every existing row is fenced. Unknown ids appear
-    /// in neither list.
+    /// activity inside the 300s live window, or a session with a
+    /// registered in-flight turn. Unknown ids appear in neither
+    /// list.
     #[tokio::test]
     async fn session_bulk_delete_skips_active_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5345,9 +5394,9 @@ mod tests {
             vec!["live".to_owned()],
             "only the active session survives"
         );
-        // Inflight fence: end the session so the DB predicate alone
-        // would allow deletion; while a turn is in flight it must
-        // still be fenced (global counter, no per-session ids).
+        // Per-session inflight fence: end the session so the DB
+        // predicate alone would allow deletion; while THIS session
+        // has a registered in-flight turn it is still fenced.
         {
             let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
                 .expect("holder");
@@ -5358,14 +5407,128 @@ mod tests {
                 })
                 .expect("end live session");
         }
-        state.note_received();
+        let guard = state.track_inflight_session(dir.path(), "live");
         let resp =
             bulk_delete_sessions(State(state.clone()), Json(json!({ "ids": ["live"] }))).await;
         let body = body_json(resp).await;
         assert_eq!(body["deleted"], 0, "{body}");
         assert_eq!(body["skipped_active"], json!(["live"]), "{body}");
-        state.note_completed();
         assert!(store_session_ids(dir.path()).contains(&"live".to_owned()));
+        // Guard dropped (turn finished): the global inflight counter
+        // alone — an unrelated handler in flight — must NOT fence.
+        drop(guard);
+        state.note_received();
+        let resp =
+            bulk_delete_sessions(State(state.clone()), Json(json!({ "ids": ["live"] }))).await;
+        let body = body_json(resp).await;
+        assert_eq!(body["deleted"], 1, "{body}");
+        assert_eq!(body["skipped_active"], json!([]), "{body}");
+        state.note_completed();
+        assert!(!store_session_ids(dir.path()).contains(&"live".to_owned()));
+    }
+
+    /// Per-session, per-profile fence (G): a registered in-flight
+    /// turn fences only its own session — a sibling session in the
+    /// same profile stays deletable, and the same session id under
+    /// another profile is unaffected.
+    #[tokio::test]
+    async fn session_bulk_delete_fence_is_per_session_and_per_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("busy", "tui"), ("idle", "tui")],
+            &[("busy", "user", "hi busy"), ("idle", "user", "hi idle")],
+        );
+        let other_home = dir.path().join("profiles").join("other");
+        std::fs::create_dir_all(&other_home).expect("other home");
+        seed_store(
+            &other_home,
+            &[("busy", "tui")],
+            &[("busy", "user", "hi other")],
+        );
+        // End every row long ago so only the registry can fence.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs_f64();
+        for home in [dir.path().to_path_buf(), other_home.clone()] {
+            let holder =
+                hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute("UPDATE sessions SET ended_at = ?1", [now - 3600.0])?;
+                    Ok(())
+                })
+                .expect("end sessions");
+        }
+        let _guard = state.track_inflight_session(dir.path(), "busy");
+        let resp = bulk_delete_sessions(
+            State(state.clone()),
+            Json(json!({ "ids": ["busy", "idle"] })),
+        )
+        .await;
+        let status = resp.status();
+        let body = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], 1, "{body}");
+        assert_eq!(body["skipped_active"], json!(["busy"]), "{body}");
+        assert_eq!(store_session_ids(dir.path()), vec!["busy".to_owned()]);
+        // Same session id under the other profile: unaffected.
+        let resp = bulk_delete_sessions(
+            State(state.clone()),
+            Json(json!({ "ids": ["busy"], "profile": "other" })),
+        )
+        .await;
+        let status = resp.status();
+        let body = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], 1, "{body}");
+        assert_eq!(body["skipped_active"], json!([]), "{body}");
+        assert!(store_session_ids(&other_home).is_empty());
+    }
+
+    /// Named-profile symlink confinement (G): a `profiles/<name>`
+    /// symlink escaping the daemon home is refused before any
+    /// handler opens files under it; a real in-root profile dir
+    /// still resolves.
+    #[tokio::test]
+    async fn named_profile_symlink_escaping_root_is_refused() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let outside = tempfile::tempdir().expect("outside tempdir");
+            let state = test_state(dir.path());
+            std::fs::create_dir_all(dir.path().join("profiles")).expect("profiles dir");
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("profiles").join("escape"))
+                .expect("symlink profile");
+            let refusal = match profile_home(&state, Some("escape")) {
+                Ok(path) => panic!("escaping symlink profile must refuse, got {path:?}"),
+                Err(response) => response,
+            };
+            assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+            // Handler-level: bulk-delete refuses before opening any DB.
+            let resp = bulk_delete_sessions(
+                State(state.clone()),
+                Json(json!({ "ids": ["busy"], "profile": "escape" })),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let _ = body_json(resp).await;
+            assert!(
+                !outside.path().join("state.db").exists(),
+                "no database may be opened through the escaping profile"
+            );
+            // A real profile dir inside the root still resolves.
+            std::fs::create_dir_all(dir.path().join("profiles").join("real"))
+                .expect("real profile");
+            let resolved = profile_home(&state, Some("real")).expect("real profile resolves");
+            assert_eq!(resolved, dir.path().join("profiles").join("real"));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tempfile::tempdir().expect("tempdir");
+        }
     }
 
     #[tokio::test]

@@ -571,13 +571,94 @@ pub fn tool_kind_for(tool_name: &str) -> &'static str {
     }
 }
 
-/// One `tool_call` update (ACP `ToolCallStart` subset): emitted when
-/// a tool call starts. `rawInput` carries the parsed arguments
-/// object only when the full argument set is already known (the
-/// burst observer path); on the streaming path arguments arrive
-/// after the start, so they ride the closing update instead.
-/// `locations` (file paths) are a named subset gap — the in-crate
-/// observer seam does not hand argument values to the start event.
+/// One file location attached to a tool call (ACP
+/// `ToolCallLocation`): the `path` argument, plus a 1-based `line`
+/// from `offset`/`line` when the call carried one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallLocation {
+    /// File path.
+    pub path: String,
+    /// Line within the file, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+}
+
+/// One content block of a tool call (ACP `ToolCallContent`): either
+/// a wrapped content block (`{"type":"content","content":{...}}`,
+/// upstream `tool_content(text_block(...))`) or a file diff
+/// (`{"type":"diff","path":...,"oldText":...,"newText":...}`,
+/// upstream `tool_diff_content(...)`). Diff blocks are part of the
+/// wire shape but not yet populated — edit snapshot capture is a
+/// named follow-on (see `crate::tool_render`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type")]
+pub enum ToolCallContent {
+    /// Wrapped content block (`"content"`).
+    #[serde(rename = "content")]
+    Content {
+        /// The wrapped block (a text block in this subset).
+        content: TextContent,
+    },
+    /// File diff block (`"diff"`).
+    #[serde(rename = "diff")]
+    Diff {
+        /// File path the diff applies to.
+        path: String,
+        /// Previous file text, when known.
+        #[serde(rename = "oldText", skip_serializing_if = "Option::is_none")]
+        old_text: Option<String>,
+        /// New file text.
+        #[serde(rename = "newText")]
+        new_text: String,
+    },
+}
+
+impl ToolCallContent {
+    /// One wrapped text block (upstream `_text`).
+    pub fn text(text: impl Into<String>) -> Self {
+        ToolCallContent::Content {
+            content: TextContent {
+                kind: "text",
+                text: text.into(),
+            },
+        }
+    }
+}
+
+/// One `plan` update (ACP `AgentPlanUpdate`): the todo list state,
+/// emitted when a `todo` tool call completes (upstream
+/// `_build_plan_update_from_todo_result`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPlanUpdate {
+    /// Discriminator, always `"plan"`.
+    pub session_update: &'static str,
+    /// Full replacement entry list.
+    pub entries: Vec<PlanEntry>,
+}
+
+/// One entry of an [`AgentPlanUpdate`] (ACP `PlanEntry`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanEntry {
+    /// Task text.
+    pub content: String,
+    /// Always `"medium"` (upstream).
+    pub priority: &'static str,
+    /// `"pending"`, `"in_progress"`, or `"completed"`.
+    pub status: &'static str,
+}
+
+/// One `tool_call` update (ACP `ToolCallStart`). On the live path
+/// the observer seam fires the start before argument fragments
+/// arrive, so `title` is the bare tool name and the rich fields
+/// are omitted; the single `in_progress` update that follows once
+/// arguments are complete carries the preview title, start
+/// content, locations, and raw input (upstream `build_tool_start`
+/// sends them on the start itself because its callback already
+/// holds complete arguments). History replay knows the stored
+/// arguments upfront and sends the rich start directly.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallStart {
@@ -586,43 +667,58 @@ pub struct ToolCallStart {
     /// Adapter-minted tool-call id (`tc-<12 hex>`, upstream
     /// `make_tool_call_id` shape).
     pub tool_call_id: String,
-    /// Display title. The observer seam fires the start before
-    /// argument fragments arrive, so the title is the bare tool
-    /// name in this subset (upstream prefixes a per-tool preview).
+    /// Display title (`<tool_name>: <preview>`, bare name when the
+    /// arguments yield no preview).
     pub title: String,
     /// ACP tool kind (see [`tool_kind_for`]).
     pub kind: &'static str,
     /// Always `"pending"` at start.
     pub status: &'static str,
-    /// Parsed raw arguments, when already known complete.
+    /// Start content blocks, when the tool has start content
+    /// (upstream `_START_CONTENT_BUILDERS` / polished args echo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Vec<ToolCallContent>>,
+    /// File locations when the arguments carry a `path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locations: Option<Vec<ToolCallLocation>>,
+    /// Parsed raw arguments (unknown tools only, upstream).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_input: Option<Value>,
 }
 
-/// One `tool_call_update` update (ACP `ToolCallProgress` subset):
-/// the closing update for a started tool call. `content` carries
-/// the observer preview text (the agent loop's short single-run
-/// preview, not the full tool output — a named subset gap);
-/// `rawOutput` is never sent because this seam has no full output.
+/// One `tool_call_update` update (ACP `ToolCallProgress`): the
+/// `in_progress` richness update once arguments are complete, or
+/// the closing `completed`/`failed` update. Closing content and
+/// `rawOutput` follow upstream `build_tool_complete` (see
+/// `crate::tool_render`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallUpdate {
     /// Discriminator, always `"tool_call_update"`.
     pub session_update: &'static str,
-    /// Id of the started call this closes.
+    /// Id of the started call this updates.
     pub tool_call_id: String,
-    /// `"completed"` or `"failed"` (executor verdict).
+    /// `"in_progress"`, `"completed"`, or `"failed"`.
     pub status: &'static str,
+    /// Display title (in-progress richness update only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// ACP tool kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
-    /// Result preview as one text content block, when non-empty.
+    /// Formatted result (closing) or start content (in-progress).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<Vec<TextContent>>,
-    /// Parsed raw arguments object accumulated for this call, when
-    /// they parsed as a JSON object.
+    pub content: Option<Vec<ToolCallContent>>,
+    /// File locations (in-progress richness update only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locations: Option<Vec<ToolCallLocation>>,
+    /// Parsed raw arguments (in-progress update, unknown tools).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_input: Option<Value>,
+    /// Raw result text (closing update, unpolished unstructured
+    /// tools only — upstream suppression rule).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<Value>,
 }
 
 /// The slash commands this ACP server handles locally in its prompt

@@ -15,9 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::config::{PLATFORM, TelegramConfig};
-use crate::parse::{
-    envelope_error, parse_envelope_value, receipt_from_send_result, update_id, update_to_inbound,
-};
+use crate::parse::{parse_envelope_value, receipt_from_send_result, update_id, update_to_inbound};
 use crate::webhook::handle_webhook_payload;
 
 /// Bounded channel between the polling task and `next_inbound`.
@@ -127,6 +125,152 @@ fn caption_clamped(caption: Option<&str>) -> Option<String> {
     caption.map(|c| c.chars().take(1024).collect())
 }
 
+/// Percent-decode `%HH` escapes lossily, so a bot token hidden
+/// behind percent-encoding in provider detail is detectable.
+fn percent_decode_lossy(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_percent_escape(text: &str) -> bool {
+    text.as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+}
+
+/// Scrub credential-shaped URL tokens inside provider detail:
+/// percent-encoded path/query bytes or a `user:pass@` path shape
+/// replace the whole token with `scheme://***`; authority userinfo
+/// becomes `***@host`; any query/fragment is dropped. Benign URLs
+/// (including a plain `@` in a path segment) pass unchanged.
+fn scrub_url_tokens(text: &str) -> String {
+    let mut out = text.to_owned();
+    let mut search_from = 0;
+    while search_from < out.len() {
+        let Some(rel) = out[search_from..].find("://") else {
+            break;
+        };
+        let at = search_from + rel;
+        let mut scheme_start = at;
+        while scheme_start > 0 {
+            let prev = out[..scheme_start]
+                .chars()
+                .next_back()
+                .expect("non-empty prefix");
+            if prev.is_ascii_alphanumeric() || matches!(prev, '+' | '-' | '.') {
+                scheme_start -= prev.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let rest_from = at + 3;
+        let token_end = out[rest_from..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .map(|i| rest_from + i)
+            .unwrap_or(out.len());
+        let url = &out[scheme_start..token_end];
+        let replacement = scrub_one_url(url);
+        if replacement == url {
+            search_from = token_end;
+            continue;
+        }
+        out = format!(
+            "{}{}{}",
+            &out[..scheme_start],
+            replacement,
+            &out[token_end..]
+        );
+        search_from = scheme_start + 3;
+    }
+    out
+}
+
+fn scrub_one_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, after) = rest.split_at(authority_end);
+    if has_percent_escape(after) {
+        return format!("{scheme}://***");
+    }
+    let path_end = after.find(['?', '#']).unwrap_or(after.len());
+    let (path, _query) = after.split_at(path_end);
+    if path.split('/').any(|seg| {
+        seg.split_once('@')
+            .is_some_and(|(before_at, _)| before_at.contains(':'))
+    }) {
+        return format!("{scheme}://***");
+    }
+    let host_part = match authority.find('@') {
+        Some(at) => format!("***{}", &authority[at..]),
+        None => authority.to_owned(),
+    };
+    format!("{scheme}://{host_part}{path}")
+}
+
+/// Build the platform error for a failed Bot API envelope without
+/// relaying credential material the provider echoed back. When the
+/// (scrubbed) detail would still expose the bot token — raw or
+/// percent-encoded — or URL-shaped credential material that the
+/// generic scrub cannot prove clean, only the typed HTTP status
+/// code is emitted. Benign descriptions pass through unchanged.
+fn provider_error(env: &crate::parse::Envelope, token: &str) -> AdapterError {
+    let code_only = || match env.error_code {
+        Some(code) => AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message: format!("HTTP {code}"),
+        },
+        None => AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message: "unknown provider error".to_owned(),
+        },
+    };
+    let Some(desc) = &env.description else {
+        return code_only();
+    };
+    if !token.is_empty() && percent_decode_lossy(desc).contains(token) {
+        return code_only();
+    }
+    let scrubbed = scrub_url_tokens(&desc.replace(token, "***"));
+    if !token.is_empty() && percent_decode_lossy(&scrubbed).contains(token) {
+        return code_only();
+    }
+    match env.error_code {
+        Some(code) => AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message: format!("HTTP {code}: {scrubbed}"),
+        },
+        None => AdapterError::Platform {
+            platform: PLATFORM.to_owned(),
+            message: scrubbed,
+        },
+    }
+}
+
 /// `chat_id` as the Bot API expects it: integer when numeric.
 fn chat_id_json(chat_id: &str) -> Value {
     match chat_id.parse::<i64>() {
@@ -186,6 +330,9 @@ impl TelegramAdapter {
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
+            // The bot token rides in the URL path; never follow a
+            // redirect with it to a different origin.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AdapterError::Unavailable(format!("http client build failed: {e}")))?;
         let (tx, rx) = mpsc::channel(INBOX_CAPACITY);
@@ -319,6 +466,15 @@ impl TelegramAdapter {
                     message: format!("transport error calling {method}: {kind}"),
                 }
             })?;
+        if resp.status().is_redirection() {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: format!(
+                    "redirect refused calling {method}: HTTP {}",
+                    resp.status().as_u16()
+                ),
+            });
+        }
         let body = resp.text().await.map_err(|_| AdapterError::Platform {
             platform: PLATFORM.to_owned(),
             message: format!("reading {method} response failed"),
@@ -365,7 +521,7 @@ impl TelegramAdapter {
                         tokio::time::sleep(nap).await;
                         continue;
                     }
-                    return Err(envelope_error(&envelope));
+                    return Err(provider_error(&envelope, &self.shared.config.token));
                 }
             }
         }
@@ -402,6 +558,15 @@ impl TelegramAdapter {
                     message: format!("transport error calling {method}: {kind}"),
                 }
             })?;
+        if resp.status().is_redirection() {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: format!(
+                    "redirect refused calling {method}: HTTP {}",
+                    resp.status().as_u16()
+                ),
+            });
+        }
         let body = resp.text().await.map_err(|_| AdapterError::Platform {
             platform: PLATFORM.to_owned(),
             message: format!("reading {method} response failed"),
@@ -467,7 +632,7 @@ impl TelegramAdapter {
                         tokio::time::sleep(nap).await;
                         continue;
                     }
-                    return Err(envelope_error(&envelope));
+                    return Err(provider_error(&envelope, &self.shared.config.token));
                 }
             }
         }
@@ -617,7 +782,7 @@ impl TelegramAdapter {
                         tokio::time::sleep(nap).await;
                         continue;
                     }
-                    return Err(envelope_error(&envelope));
+                    return Err(provider_error(&envelope, &self.shared.config.token));
                 }
             }
         }
@@ -998,6 +1163,72 @@ mod tests {
         )
         .expect("exact fit allowed");
         assert_eq!(wait, Duration::from_secs(3));
+    }
+
+    fn pct_encode(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| format!("%{b:02X}"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    fn envelope_with_description(description: &str) -> crate::parse::Envelope {
+        crate::parse::Envelope {
+            result: None,
+            error_code: Some(400),
+            description: Some(description.to_owned()),
+            retry_after: None,
+        }
+    }
+
+    #[test]
+    fn provider_error_never_relays_encoded_token_or_url_credentials() {
+        let token = "123456:dummy-token-for-tests";
+        let encoded = pct_encode(token);
+        // Percent-encoded token inside a provider-echoed URL.
+        let env = envelope_with_description(&format!(
+            "Bad Request: https://api.example.com/bot{encoded}/sendMessage failed"
+        ));
+        let err = provider_error(&env, token);
+        let text = err.to_string();
+        assert!(!text.contains(token), "{text}");
+        assert!(!text.contains(&encoded), "{text}");
+        assert!(!text.contains("dummy-token-for-tests"), "{text}");
+        assert!(text.contains("400"), "{text}");
+        // Bare percent-encoded token as the whole description: code only.
+        let env = envelope_with_description(&encoded);
+        let text = provider_error(&env, token).to_string();
+        assert!(!text.contains(&encoded), "{text}");
+        assert!(!text.contains(token), "{text}");
+        assert!(text.contains("HTTP 400"), "{text}");
+        // Proxy userinfo in the echoed URL.
+        let env =
+            envelope_with_description("Bad Request: via https://proxyuser:hunter2@up.example/send");
+        let text = provider_error(&env, token).to_string();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("proxyuser"), "{text}");
+        // Raw token echoed back.
+        let env = envelope_with_description(&format!("Bad Request: token {token} rejected"));
+        let text = provider_error(&env, token).to_string();
+        assert!(!text.contains(token), "{text}");
+        assert!(!text.contains("dummy-token-for-tests"), "{text}");
+    }
+
+    #[test]
+    fn provider_error_keeps_benign_description() {
+        let env = envelope_with_description("Bad Request: chat not found");
+        let text = provider_error(&env, "123456:dummy-token-for-tests").to_string();
+        assert!(text.contains("400"), "{text}");
+        assert!(text.contains("chat not found"), "{text}");
+        let no_desc = crate::parse::Envelope {
+            result: None,
+            error_code: Some(403),
+            description: None,
+            retry_after: None,
+        };
+        let text = provider_error(&no_desc, "123456:dummy-token-for-tests").to_string();
+        assert!(text.contains("HTTP 403"), "{text}");
     }
 
     #[test]

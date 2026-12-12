@@ -978,9 +978,27 @@ fn refuse(cmd: &str, verb: &str, reason: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn refuse_bare(cmd: &str, verbs: &str) -> ExitCode {
-    eprintln!("hermes {cmd}: a subcommand is required ({verbs}). Nothing was changed.");
-    ExitCode::from(2)
+/// Print the clap help for one head (or nested sub-head) and
+/// exit with `code` (upstream bare-head behaviour: help is
+/// printed and no work is performed).
+fn print_head_help(path: &[&str], code: ExitCode) -> ExitCode {
+    use clap::CommandFactory;
+    fn find_sub<'a>(cmd: &'a mut clap::Command, path: &[&str]) -> &'a mut clap::Command {
+        match path.split_first() {
+            None => cmd,
+            Some((seg, rest)) => {
+                if cmd.find_subcommand(seg).is_none() {
+                    return cmd;
+                }
+                let next = cmd.find_subcommand_mut(seg).expect("checked above");
+                find_sub(next, rest)
+            }
+        }
+    }
+    let mut cmd = crate::Cli::command();
+    let _ = find_sub(&mut cmd, path).print_help();
+    println!();
+    code
 }
 
 const VAULT_REASON: &str = "the encrypted autofill credential vault (agent.vault_store: kinds, origins, handles, key file/keychain) has no Rust backing store in this build (hermes-browser's vault module confines profile paths only, and the browser_vault fill surface is refused by name)";
@@ -992,11 +1010,16 @@ const CONNECTORS_REASON: &str = "hosted Nous Portal connector accounts have no R
 const COMPUTER_USE_REASON: &str = "cua-driver install/status/doctor, TCC permission grants, and the Bot Desktop screen runtime are not ported in this build (hermes-browser speaks the CUA wire protocol to an already-running driver only)";
 const PETS_REASON: &str = "the petdex pet store, gallery manifest, and renderer are not ported in this build (no Rust surface reads `display.pet.*`)";
 const PLUGINS_REASON: &str = "plugin catalog/registry management is not wired in this build (provider plugins are not loaded by this build)";
+const PLUGINS_TOGGLE_REASON: &str = "the interactive plugin toggle (bare `hermes plugins`) is not available in this build (interactive toggle unavailable; use a named verb such as `hermes plugins list`)";
+const PLUGINS_PACK_BARE_REASON: &str =
+    "usage: `hermes plugins pack {install|export|show}` — a pack sub-verb is required";
 
 fn refusal_reason(cmd: &str, verb: &str) -> &'static str {
     match (cmd, verb) {
         ("browser", "close-profile") => BROWSER_CLOSE_REASON,
         ("browser", "export-signins") => BROWSER_EXPORT_REASON,
+        ("plugins", "toggle") => PLUGINS_TOGGLE_REASON,
+        ("plugins", "pack") => PLUGINS_PACK_BARE_REASON,
         ("vault", _) => VAULT_REASON,
         ("secrets", _) => SECRETS_REASON,
         ("egress", _) => EGRESS_REASON,
@@ -1027,7 +1050,7 @@ pub(crate) enum VaultCommand {
     /// Save a login, card or address ahead of time
     Add {
         /// Item kind (login|payment|address)
-        #[arg(long)]
+        #[arg(long, value_parser = ["login", "payment", "address"])]
         kind: Option<String>,
     },
     /// List vault items (metadata only, never values)
@@ -1040,7 +1063,7 @@ pub(crate) enum VaultCommand {
     /// Show detected password managers
     Sources {
         /// Stop using a detected manager
-        #[arg(long)]
+        #[arg(long, conflicts_with = "enable")]
         disable: Option<String>,
         /// Undo --disable
         #[arg(long)]
@@ -1062,16 +1085,18 @@ pub(crate) enum VaultKeyCommand {
     /// Move the vault key to the OS keychain or back to vault.key
     Migrate {
         /// Destination for the key (keychain|file)
-        #[arg(long)]
+        #[arg(long, value_parser = ["keychain", "file"])]
         to: String,
     },
 }
 
 /// `hermes vault` — refused by name (no encrypted vault store).
+/// Bare `hermes vault` runs the list handler upstream
+/// (`vault.py` `vault_command`), so it refuses as `vault list`.
 pub(crate) fn run_vault(_profile: &str, args: VaultArgs) -> ExitCode {
     match vault_verb(&args) {
         Some(verb) => refuse("vault", verb, VAULT_REASON),
-        None => refuse_bare("vault", "add, list, rm, sources, key"),
+        None => refuse("vault", "list", VAULT_REASON),
     }
 }
 
@@ -1214,10 +1239,11 @@ pub(crate) enum OnewordCommand {
 }
 
 /// `hermes secrets` — refused by name (no external-manager wiring).
+/// Bare `hermes secrets` prints help and exits 0 upstream.
 pub(crate) fn run_secrets(_profile: &str, args: SecretsArgs) -> ExitCode {
     match secrets_verb(&args) {
         Some(verb) => refuse("secrets", &verb, SECRETS_REASON),
-        None => refuse_bare("secrets", "bitwarden ..., onepassword ..."),
+        None => print_head_help(&["secrets"], ExitCode::SUCCESS),
     }
 }
 
@@ -1273,7 +1299,7 @@ pub(crate) enum EgressCommand {
     /// Interactive wizard: install + CA + mint tokens + write config
     Setup {
         /// Override the tunnel port
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65534))]
         tunnel_port: Option<u16>,
         /// Treat secrets as managed by Bitwarden
         #[arg(long)]
@@ -1285,7 +1311,7 @@ pub(crate) enum EgressCommand {
         #[arg(long)]
         rotate_tokens: bool,
         /// If a daemon is already running, restart it afterwards
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_restart")]
         restart: bool,
         /// Do not restart a running daemon after setup
         #[arg(long)]
@@ -1312,13 +1338,11 @@ pub(crate) enum EgressCommand {
 }
 
 /// `hermes egress` — refused by name (no iron-proxy in this build).
+/// Bare `hermes egress` prints help and exits 0 upstream.
 pub(crate) fn run_egress(_profile: &str, args: EgressArgs) -> ExitCode {
     match egress_verb(&args) {
         Some(verb) => refuse("egress", verb, EGRESS_REASON),
-        None => refuse_bare(
-            "egress",
-            "install, setup, start, stop, restart, reload, status, disable, config",
-        ),
+        None => print_head_help(&["egress"], ExitCode::SUCCESS),
     }
 }
 
@@ -1371,7 +1395,8 @@ pub(crate) fn run_browser(_profile: &str, args: BrowserArgs) -> ExitCode {
         Some(BrowserCommand::ExportSignins { .. }) => {
             refuse("browser", "export-signins", BROWSER_EXPORT_REASON)
         }
-        None => refuse_bare("browser", "close-profile, export-signins"),
+        // Bare `hermes browser` prints help and exits 2 upstream.
+        None => print_head_help(&["browser"], ExitCode::from(2)),
     }
 }
 
@@ -1435,10 +1460,12 @@ pub(crate) enum ConnectorsCommand {
 }
 
 /// `hermes connectors` — refused by name (no portal client).
+/// Bare `hermes connectors` defaults to list upstream, so it
+/// refuses as `connectors list`.
 pub(crate) fn run_connectors(_profile: &str, args: ConnectorsArgs) -> ExitCode {
     match connectors_verb(&args) {
         Some(verb) => refuse("connectors", verb, CONNECTORS_REASON),
-        None => refuse_bare("connectors", "list, accounts, connect, rename, disconnect"),
+        None => refuse("connectors", "list", CONNECTORS_REASON),
     }
 }
 
@@ -1541,13 +1568,22 @@ pub(crate) enum ComputerUseScreenCommand {
 }
 
 /// `hermes computer-use` — refused by name (no cua-driver runtime).
+/// Bare `computer-use`, bare `permissions`, and bare `screen`
+/// print help and exit 0 upstream.
 pub(crate) fn run_computer_use(_profile: &str, args: ComputerUseArgs) -> ExitCode {
+    match &args.command {
+        None => return print_head_help(&["computer-use"], ExitCode::SUCCESS),
+        Some(ComputerUseCommand::Permissions(inner)) if inner.command.is_none() => {
+            return print_head_help(&["computer-use", "permissions"], ExitCode::SUCCESS);
+        }
+        Some(ComputerUseCommand::Screen(inner)) if inner.command.is_none() => {
+            return print_head_help(&["computer-use", "screen"], ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
     match computer_use_verb(&args) {
         Some(verb) => refuse("computer-use", &verb, COMPUTER_USE_REASON),
-        None => refuse_bare(
-            "computer-use",
-            "install, status, doctor, permissions ..., screen ...",
-        ),
+        None => print_head_help(&["computer-use"], ExitCode::SUCCESS),
     }
 }
 
@@ -1598,7 +1634,7 @@ pub(crate) enum PetsCommand {
         installed: bool,
         /// Max rows (0 = all)
         #[arg(long)]
-        limit: Option<u32>,
+        limit: Option<i64>,
     },
     /// Install a pet from the gallery
     Install {
@@ -1620,6 +1656,21 @@ pub(crate) enum PetsCommand {
     Show {
         /// Pet slug (default: active)
         slug: Option<String>,
+        /// Single state: idle/run/review/failed/wave/jump
+        #[arg(long)]
+        state: Option<String>,
+        /// Cycle through all states
+        #[arg(long)]
+        cycle: bool,
+        /// Play once instead of looping
+        #[arg(long)]
+        once: bool,
+        /// Override render mode (kitty/iterm/sixel/unicode/auto)
+        #[arg(long)]
+        mode: Option<String>,
+        /// Override scale (0 = config)
+        #[arg(long)]
+        scale: Option<f64>,
     },
     /// Disable the pet display
     Off,
@@ -1638,13 +1689,11 @@ pub(crate) enum PetsCommand {
 }
 
 /// `hermes pets` — refused by name (no petdex store/renderer).
+/// Bare `hermes pets` prints help and exits 0 upstream.
 pub(crate) fn run_pets(_profile: &str, args: PetsArgs) -> ExitCode {
     match pets_verb(&args) {
         Some(verb) => refuse("pets", verb, PETS_REASON),
-        None => refuse_bare(
-            "pets",
-            "list, install, select, show, off, scale, remove, doctor",
-        ),
+        None => print_head_help(&["pets"], ExitCode::SUCCESS),
     }
 }
 
@@ -1664,12 +1713,37 @@ fn pets_verb(args: &PetsArgs) -> Option<&'static str> {
 
 // --- plugins -----------------------------------------------------------------
 
-/// Trailing verb arguments for `hermes plugins <verb> ...` (values
-/// are ignored: every verb refuses by name before acting).
+/// `hermes plugins pack` arguments (upstream nested sub-verbs).
 #[derive(Args, Debug)]
-pub(crate) struct PluginVerbArgs {
-    #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
-    pub args: Vec<String>,
+pub(crate) struct PluginPackArgs {
+    #[command(subcommand)]
+    pub command: Option<PluginPackCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum PluginPackCommand {
+    /// Review and install a pack from a file path or https URL
+    Install {
+        /// Path to a hermes-pack.yaml file, or an https:// URL
+        source: String,
+        /// Reinstall plugins that already exist
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+    /// Emit a pack YAML for the current install on stdout
+    Export {
+        /// Only include plugins currently in plugins.enabled
+        #[arg(long = "enabled-only")]
+        enabled_only: bool,
+        /// Pack name to embed in the exported YAML
+        #[arg(long, default_value = "my-hermes-pack")]
+        name: String,
+    },
+    /// Dry-run: parse and display a pack without installing
+    Show {
+        /// Path to a hermes-pack.yaml file, or an https:// URL
+        source: String,
+    },
 }
 
 /// `hermes plugins` arguments (all refused; see module docs).
@@ -1682,82 +1756,219 @@ pub(crate) struct PluginsArgs {
 #[derive(Subcommand, Debug)]
 pub(crate) enum PluginsCommand {
     /// Install a plugin from the curated catalog, a Git URL, or owner/repo
-    Install(PluginVerbArgs),
+    Install {
+        /// Plugin catalog entry name, Git URL, or owner/repo shorthand
+        identifier: String,
+        /// Reinstall over an existing plugin
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// Install exactly one immutable 40-character Git commit SHA
+        #[arg(long = "ref", value_name = "COMMIT_SHA")]
+        ref_: Option<String>,
+        /// Bypass the catalog removed-plugin blocklist check
+        #[arg(long = "allow-removed")]
+        allow_removed: bool,
+        /// Download without dependency consent and leave disabled
+        #[arg(long = "no-deps", conflicts_with = "yes_deps")]
+        no_deps: bool,
+        /// Answer the dependency consent question yourself
+        #[arg(long = "yes-deps")]
+        yes_deps: bool,
+        /// Auto-enable the plugin after install
+        #[arg(long, conflicts_with = "no_enable")]
+        enable: bool,
+        /// Install disabled (skip confirmation prompt)
+        #[arg(long = "no-enable")]
+        no_enable: bool,
+    },
     /// Search the curated Hermes plugin catalog
-    Search(PluginVerbArgs),
+    Search {
+        /// Query matched against entry names, descriptions and tools
+        term: Option<String>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List every curated plugin catalog entry
-    Browse(PluginVerbArgs),
+    Browse,
     /// Validate a plugin directory for catalog admission
-    Validate(PluginVerbArgs),
+    Validate {
+        /// Path to the plugin directory
+        path: String,
+        /// Install declared Python dependencies before the probe
+        #[arg(long = "install-deps")]
+        install_deps: bool,
+        /// Plugin-catalog entry being admitted
+        #[arg(long = "catalog-entry", value_name = "ENTRY_YAML")]
+        catalog_entry: Option<String>,
+        /// Print machine-readable JSON (for CI)
+        #[arg(long)]
+        json: bool,
+    },
     /// Update an installed plugin
-    Update(PluginVerbArgs),
+    Update {
+        /// Plugin name to update (default: list every plugin with an update)
+        name: Option<String>,
+        /// With no name: update everything without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Apply even when the security scan returns a caution verdict
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
     /// Show or set unattended plugin updates
     #[command(name = "auto-update", visible_alias = "autoupdate")]
-    AutoUpdate(PluginVerbArgs),
+    AutoUpdate {
+        /// Omit to show the current setting
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
     /// Adopt a self-cloned plugin dir into provenance tracking
-    Adopt(PluginVerbArgs),
+    Adopt {
+        /// Self-cloned plugin directory name
+        name: String,
+    },
     /// Confirm a changed plugin update_url into the saved tag
-    TrustUpdateUrl(PluginVerbArgs),
-    /// Check a plugin (upstream alias-bearing verb)
-    Check(PluginVerbArgs),
+    TrustUpdateUrl {
+        /// Plugin name
+        name: String,
+    },
+    /// Check whether installed plugins have updates (read-only)
+    #[command(name = "check-updates", visible_alias = "check")]
+    Check {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove an installed plugin
     #[command(visible_aliases = ["rm", "uninstall"])]
-    Remove(PluginVerbArgs),
+    Remove {
+        /// Plugin directory name to remove
+        name: String,
+    },
     /// List installed plugins
     #[command(visible_alias = "ls")]
-    List(PluginVerbArgs),
+    List {
+        /// Show only enabled plugins
+        #[arg(long)]
+        enabled: bool,
+        /// Show only user-installed plugins
+        #[arg(long)]
+        user: bool,
+        /// Hide bundled plugins
+        #[arg(long = "no-bundled")]
+        no_bundled: bool,
+        /// Print compact plain-text output instead of a table
+        #[arg(long)]
+        plain: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Enable a disabled plugin
-    Enable(PluginVerbArgs),
+    Enable {
+        /// Plugin name to enable
+        name: String,
+        /// Grant permission to replace built-in tools
+        #[arg(
+            long = "allow-tool-override",
+            conflicts_with = "no_allow_tool_override"
+        )]
+        allow_tool_override: bool,
+        /// Enable without granting built-in tool override
+        #[arg(long = "no-allow-tool-override")]
+        no_allow_tool_override: bool,
+    },
     /// Disable a plugin without removing it
-    Disable(PluginVerbArgs),
+    Disable {
+        /// Plugin name to disable
+        name: String,
+    },
     /// Show declared vs granted capabilities per plugin
-    Capabilities(PluginVerbArgs),
-    /// Plugin idle/update housekeeping
-    Idle(PluginVerbArgs),
+    Capabilities {
+        /// Plugin id to inspect (omit to list all)
+        name: Option<String>,
+    },
+    /// List plugin idle tasks or pause/resume one
+    #[command(name = "idle-tasks", visible_alias = "idle")]
+    Idle {
+        /// Plugin id (required with --pause/--resume)
+        name: Option<String>,
+        /// Stop running TASK until resumed
+        #[arg(long, value_name = "TASK", conflicts_with = "resume")]
+        pause: Option<String>,
+        /// Resume a paused TASK
+        #[arg(long, value_name = "TASK")]
+        resume: Option<String>,
+    },
     /// Validate a plugin with the real runtime contracts
-    Doctor(PluginVerbArgs),
+    Doctor {
+        /// Plugin path or installed plugin id (default: current directory)
+        target: Option<String>,
+        /// Exit non-zero when validation reports an error
+        #[arg(long)]
+        ci: bool,
+    },
     /// Declarative, shareable plugin sets (hermes-pack.yaml)
-    Pack(PluginVerbArgs),
+    Pack(PluginPackArgs),
     /// Show details for a single plugin
     #[command(visible_alias = "info")]
-    Show(PluginVerbArgs),
+    Show {
+        /// Plugin name or key to show
+        name: String,
+    },
     /// View and edit a plugin's settings
     #[command(visible_aliases = ["configure", "settings"])]
-    Config(PluginVerbArgs),
+    Config {
+        /// Plugin name or key to configure
+        name: String,
+    },
 }
 
 /// `hermes plugins` — refused by name (no plugin registry here).
+/// Bare `hermes plugins` is the interactive toggle upstream, so
+/// it refuses by name (interactive toggle unavailable). Bare
+/// `pack` is a usage refusal upstream, named here at exit 1.
 pub(crate) fn run_plugins(_profile: &str, args: PluginsArgs) -> ExitCode {
+    match &args.command {
+        None => return refuse("plugins", "toggle", PLUGINS_TOGGLE_REASON),
+        Some(PluginsCommand::Pack(pack)) if pack.command.is_none() => {
+            return refuse("plugins", "pack", PLUGINS_PACK_BARE_REASON);
+        }
+        _ => {}
+    }
     match plugins_verb(&args) {
-        Some(verb) => refuse("plugins", verb, PLUGINS_REASON),
-        None => refuse_bare(
-            "plugins",
-            "list, install, search, browse, validate, update, enable, disable, remove, show, doctor, ...",
-        ),
+        Some(verb) => refuse("plugins", verb, refusal_reason("plugins", verb)),
+        None => refuse("plugins", "toggle", PLUGINS_TOGGLE_REASON),
     }
 }
 
 fn plugins_verb(args: &PluginsArgs) -> Option<&'static str> {
     match &args.command {
-        Some(PluginsCommand::Install(_)) => Some("install"),
-        Some(PluginsCommand::Search(_)) => Some("search"),
-        Some(PluginsCommand::Browse(_)) => Some("browse"),
-        Some(PluginsCommand::Validate(_)) => Some("validate"),
-        Some(PluginsCommand::Update(_)) => Some("update"),
-        Some(PluginsCommand::AutoUpdate(_)) => Some("auto-update"),
-        Some(PluginsCommand::Adopt(_)) => Some("adopt"),
-        Some(PluginsCommand::TrustUpdateUrl(_)) => Some("trust-update-url"),
-        Some(PluginsCommand::Check(_)) => Some("check"),
-        Some(PluginsCommand::Remove(_)) => Some("remove"),
-        Some(PluginsCommand::List(_)) => Some("list"),
-        Some(PluginsCommand::Enable(_)) => Some("enable"),
-        Some(PluginsCommand::Disable(_)) => Some("disable"),
-        Some(PluginsCommand::Capabilities(_)) => Some("capabilities"),
-        Some(PluginsCommand::Idle(_)) => Some("idle"),
-        Some(PluginsCommand::Doctor(_)) => Some("doctor"),
-        Some(PluginsCommand::Pack(_)) => Some("pack"),
-        Some(PluginsCommand::Show(_)) => Some("show"),
-        Some(PluginsCommand::Config(_)) => Some("config"),
+        Some(PluginsCommand::Install { .. }) => Some("install"),
+        Some(PluginsCommand::Search { .. }) => Some("search"),
+        Some(PluginsCommand::Browse) => Some("browse"),
+        Some(PluginsCommand::Validate { .. }) => Some("validate"),
+        Some(PluginsCommand::Update { .. }) => Some("update"),
+        Some(PluginsCommand::AutoUpdate { .. }) => Some("auto-update"),
+        Some(PluginsCommand::Adopt { .. }) => Some("adopt"),
+        Some(PluginsCommand::TrustUpdateUrl { .. }) => Some("trust-update-url"),
+        Some(PluginsCommand::Check { .. }) => Some("check-updates"),
+        Some(PluginsCommand::Remove { .. }) => Some("remove"),
+        Some(PluginsCommand::List { .. }) => Some("list"),
+        Some(PluginsCommand::Enable { .. }) => Some("enable"),
+        Some(PluginsCommand::Disable { .. }) => Some("disable"),
+        Some(PluginsCommand::Capabilities { .. }) => Some("capabilities"),
+        Some(PluginsCommand::Idle { .. }) => Some("idle-tasks"),
+        Some(PluginsCommand::Doctor { .. }) => Some("doctor"),
+        Some(PluginsCommand::Pack(pack)) => match &pack.command {
+            Some(PluginPackCommand::Install { .. }) => Some("pack install"),
+            Some(PluginPackCommand::Export { .. }) => Some("pack export"),
+            Some(PluginPackCommand::Show { .. }) => Some("pack show"),
+            None => Some("pack"),
+        },
+        Some(PluginsCommand::Show { .. }) => Some("show"),
+        Some(PluginsCommand::Config { .. }) => Some("config"),
         None => None,
     }
 }
@@ -2089,15 +2300,18 @@ mod tests {
             ("plugins", "auto-update"),
             ("plugins", "adopt"),
             ("plugins", "trust-update-url"),
-            ("plugins", "check"),
+            ("plugins", "check-updates"),
             ("plugins", "remove"),
             ("plugins", "list"),
             ("plugins", "enable"),
             ("plugins", "disable"),
             ("plugins", "capabilities"),
-            ("plugins", "idle"),
+            ("plugins", "idle-tasks"),
             ("plugins", "doctor"),
             ("plugins", "pack"),
+            ("plugins", "pack install"),
+            ("plugins", "pack export"),
+            ("plugins", "pack show"),
             ("plugins", "show"),
             ("plugins", "config"),
         ];
@@ -2118,7 +2332,7 @@ mod tests {
 
     #[test]
     fn refusal_runners_exit_codes() {
-        // Named verbs exit 1; a bare family head is a usage refusal (2).
+        // Named verbs exit 1; bare vault defaults to list upstream.
         assert_eq!(
             run_vault(
                 "default",
@@ -2130,7 +2344,7 @@ mod tests {
         );
         assert_eq!(
             run_vault("default", VaultArgs { command: None }),
-            ExitCode::from(2)
+            ExitCode::FAILURE
         );
         assert_eq!(
             run_egress(
@@ -2172,7 +2386,13 @@ mod tests {
             run_plugins(
                 "default",
                 PluginsArgs {
-                    command: Some(PluginsCommand::List(PluginVerbArgs { args: vec![] }))
+                    command: Some(PluginsCommand::List {
+                        enabled: false,
+                        user: false,
+                        no_bundled: false,
+                        plain: false,
+                        json: false,
+                    })
                 }
             ),
             ExitCode::FAILURE
@@ -2241,5 +2461,316 @@ mod tests {
             ),
             ExitCode::FAILURE
         );
+    }
+
+    #[test]
+    fn bare_head_exit_matrix() {
+        // Help exits (0): secrets, egress, pets, computer-use + nested.
+        assert_eq!(
+            run_secrets("default", SecretsArgs { command: None }),
+            ExitCode::SUCCESS,
+            "bare secrets prints help and exits 0"
+        );
+        assert_eq!(
+            run_egress("default", EgressArgs { command: None }),
+            ExitCode::SUCCESS,
+            "bare egress prints help and exits 0"
+        );
+        assert_eq!(
+            run_pets("default", PetsArgs { command: None }),
+            ExitCode::SUCCESS,
+            "bare pets prints help and exits 0"
+        );
+        assert_eq!(
+            run_computer_use("default", ComputerUseArgs { command: None }),
+            ExitCode::SUCCESS,
+            "bare computer-use prints help and exits 0"
+        );
+        assert_eq!(
+            run_computer_use(
+                "default",
+                ComputerUseArgs {
+                    command: Some(ComputerUseCommand::Permissions(
+                        ComputerUsePermissionsArgs { command: None }
+                    ))
+                }
+            ),
+            ExitCode::SUCCESS,
+            "bare permissions prints help and exits 0"
+        );
+        assert_eq!(
+            run_computer_use(
+                "default",
+                ComputerUseArgs {
+                    command: Some(ComputerUseCommand::Screen(ComputerUseScreenArgs {
+                        command: None
+                    }))
+                }
+            ),
+            ExitCode::SUCCESS,
+            "bare screen prints help and exits 0"
+        );
+        // Browser bare prints help and exits 2 upstream.
+        assert_eq!(
+            run_browser("default", BrowserArgs { command: None }),
+            ExitCode::from(2),
+            "bare browser prints help and exits 2"
+        );
+        // Default-verb bare heads refuse by name at exit 1.
+        assert_eq!(
+            run_vault("default", VaultArgs { command: None }),
+            ExitCode::FAILURE,
+            "bare vault refuses as vault list"
+        );
+        assert_eq!(
+            run_connectors("default", ConnectorsArgs { command: None }),
+            ExitCode::FAILURE,
+            "bare connectors refuses as connectors list"
+        );
+        assert_eq!(
+            run_plugins("default", PluginsArgs { command: None }),
+            ExitCode::FAILURE,
+            "bare plugins refuses as interactive toggle"
+        );
+        assert_eq!(
+            run_plugins(
+                "default",
+                PluginsArgs {
+                    command: Some(PluginsCommand::Pack(PluginPackArgs { command: None }))
+                }
+            ),
+            ExitCode::FAILURE,
+            "bare pack refuses by name"
+        );
+        let toggle = tails_refusal("plugins", "toggle");
+        assert!(toggle.contains("interactive"), "{toggle}");
+        assert!(toggle.contains("toggle"), "{toggle}");
+        let pack = tails_refusal("plugins", "pack");
+        assert!(pack.contains("pack {install|export|show}"), "{pack}");
+    }
+
+    #[test]
+    fn tails_parse_valid_pets_plugins_vault_egress() {
+        use clap::Parser as _;
+        for argv in [
+            vec![
+                "hermes", "pets", "show", "boba", "--state", "idle", "--cycle", "--once", "--mode",
+                "kitty", "--scale", "1.5",
+            ],
+            vec!["hermes", "pets", "list", "--limit=-5"],
+            vec!["hermes", "plugins", "check-updates"],
+            vec!["hermes", "plugins", "check", "--json"],
+            vec!["hermes", "plugins", "idle-tasks"],
+            vec!["hermes", "plugins", "idle", "myplug", "--pause", "task1"],
+            vec![
+                "hermes",
+                "plugins",
+                "pack",
+                "install",
+                "pack.yaml",
+                "--force",
+            ],
+            vec!["hermes", "plugins", "pack", "export", "--enabled-only"],
+            vec!["hermes", "plugins", "pack", "show", "pack.yaml"],
+            vec!["hermes", "plugins", "install", "myplug", "--ref", "abc123"],
+            vec!["hermes", "plugins", "auto-update", "on"],
+            vec!["hermes", "vault", "add", "--kind", "login"],
+            vec!["hermes", "vault", "key", "migrate", "--to", "keychain"],
+            vec!["hermes", "vault", "sources", "--disable", "onepassword"],
+            vec!["hermes", "egress", "setup", "--tunnel-port", "8080"],
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(&argv).is_ok(),
+                "valid argv must parse: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tails_parse_invalid_exit2() {
+        use clap::Parser as _;
+        for argv in [
+            vec!["hermes", "vault", "add", "--kind", "bogus"],
+            vec!["hermes", "vault", "key", "migrate", "--to", "bogus"],
+            vec!["hermes", "vault", "key", "migrate"],
+            vec![
+                "hermes",
+                "vault",
+                "sources",
+                "--disable",
+                "onepassword",
+                "--enable",
+                "onepassword",
+            ],
+            vec!["hermes", "egress", "setup", "--restart", "--no-restart"],
+            vec!["hermes", "egress", "setup", "--tunnel-port", "0"],
+            vec!["hermes", "egress", "setup", "--tunnel-port", "65535"],
+            vec![
+                "hermes",
+                "plugins",
+                "install",
+                "myplug",
+                "--no-deps",
+                "--yes-deps",
+            ],
+            vec![
+                "hermes",
+                "plugins",
+                "install",
+                "myplug",
+                "--enable",
+                "--no-enable",
+            ],
+            vec![
+                "hermes",
+                "plugins",
+                "enable",
+                "myplug",
+                "--allow-tool-override",
+                "--no-allow-tool-override",
+            ],
+            vec![
+                "hermes",
+                "plugins",
+                "idle-tasks",
+                "--pause",
+                "t1",
+                "--resume",
+                "t1",
+            ],
+            vec!["hermes", "plugins", "auto-update", "bogus"],
+            vec!["hermes", "plugins", "install"],
+            vec!["hermes", "plugins", "browse", "extra"],
+            vec!["hermes", "plugins", "pack", "install"],
+            vec!["hermes", "pets", "show", "--scale", "not-a-number"],
+        ] {
+            let err =
+                crate::Cli::try_parse_from(&argv).expect_err("invalid argv must be a clap error");
+            assert_eq!(err.exit_code(), 2, "clap exit 2 for {argv:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn tails_valid_args_still_refuse_by_name() {
+        assert_eq!(
+            run_plugins(
+                "default",
+                PluginsArgs {
+                    command: Some(PluginsCommand::Check { json: true })
+                }
+            ),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_plugins(
+                "default",
+                PluginsArgs {
+                    command: Some(PluginsCommand::Idle {
+                        name: None,
+                        pause: None,
+                        resume: None,
+                    })
+                }
+            ),
+            ExitCode::FAILURE
+        );
+        for pack_cmd in [
+            PluginPackCommand::Install {
+                source: "pack.yaml".into(),
+                force: false,
+            },
+            PluginPackCommand::Export {
+                enabled_only: false,
+                name: "my-hermes-pack".into(),
+            },
+            PluginPackCommand::Show {
+                source: "pack.yaml".into(),
+            },
+        ] {
+            assert_eq!(
+                run_plugins(
+                    "default",
+                    PluginsArgs {
+                        command: Some(PluginsCommand::Pack(PluginPackArgs {
+                            command: Some(pack_cmd)
+                        }))
+                    }
+                ),
+                ExitCode::FAILURE,
+                "valid pack sub-verb refuses by name"
+            );
+        }
+        assert_eq!(
+            run_pets(
+                "default",
+                PetsArgs {
+                    command: Some(PetsCommand::Show {
+                        slug: Some("boba".into()),
+                        state: Some("idle".into()),
+                        cycle: true,
+                        once: true,
+                        mode: Some("kitty".into()),
+                        scale: Some(1.5),
+                    })
+                }
+            ),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn tails_refusal_text_never_contains_secret_values() {
+        let secret = "tok-secret-abcdef123456";
+        // Runners with secret-bearing args still refuse by name, and
+        // the refusal lines (the only text they emit) carry no values.
+        assert_eq!(
+            run_secrets(
+                "default",
+                SecretsArgs {
+                    command: Some(SecretsCommand::Bitwarden(BitwardenArgs {
+                        command: Some(BitwardenCommand::Token {
+                            access_token: Some(secret.into()),
+                            no_verify: false,
+                        })
+                    }))
+                }
+            ),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_plugins(
+                "default",
+                PluginsArgs {
+                    command: Some(PluginsCommand::Install {
+                        identifier: secret.into(),
+                        force: false,
+                        ref_: None,
+                        allow_removed: false,
+                        no_deps: false,
+                        yes_deps: false,
+                        enable: false,
+                        no_enable: false,
+                    })
+                }
+            ),
+            ExitCode::FAILURE
+        );
+        for (cmd, verb) in [
+            ("secrets", "bitwarden token"),
+            ("secrets", "onepassword token"),
+            ("egress", "status"),
+            ("egress", "setup"),
+            ("vault", "key migrate"),
+            ("vault", "add"),
+            ("plugins", "install"),
+            ("plugins", "check-updates"),
+            ("plugins", "pack install"),
+            ("browser", "export-signins"),
+            ("pets", "show"),
+        ] {
+            let line = tails_refusal(cmd, verb);
+            assert!(!line.contains(secret), "secret leaked in {line}");
+            assert!(!line.contains("tok-secret"), "secret leaked in {line}");
+        }
     }
 }
