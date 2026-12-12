@@ -53,6 +53,7 @@ use reedline::{DefaultPrompt, Reedline, Signal};
 use tokio::sync::mpsc;
 
 mod approval;
+mod backup_zip;
 mod cli_tails_a;
 #[allow(dead_code)]
 mod cli_tails_b;
@@ -4119,35 +4120,77 @@ struct AuthAddArgs {
     ca_bundle: Option<String>,
 }
 
-/// `hermes backup` over hermes-skills curator snapshots
-/// (`snapshot_skills` / `list_snapshots` / `rollback_snapshot` —
-/// the same functions the TUI `/curator backup` path uses).
-/// Bare `hermes backup` lists snapshots. The upstream top-level
-/// zip flags (`-o`/`--quick`/`--routines-paused`) have no backing
-/// operation here and refuse by name.
+/// Non-negative `--keep` count (Python `_non_negative_keep`):
+/// a negative keep would prune the newest archives instead of
+/// the oldest; `0` keeps everything.
+fn parse_non_negative_keep(value: &str) -> Result<usize, String> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        value
+            .parse::<usize>()
+            .map_err(|_| "must be a non-negative integer (0 keeps everything)".to_owned())
+    } else {
+        Err("must be a non-negative integer (0 keeps everything)".to_owned())
+    }
+}
+
+/// `hermes backup`: with no subcommand, a whole-profile zip
+/// backup (Python parity: bare `hermes backup` writes
+/// `hermes-backup-<timestamp>.zip`), or with `--quick` a
+/// `state-snapshots/` state snapshot. The `create`/`list`/
+/// `restore` subcommands keep operating on hermes-skills
+/// curator snapshots (`snapshot_skills` / `list_snapshots` /
+/// `rollback_snapshot` — the same functions the TUI
+/// `/curator backup` path uses); explicit `backup list` still
+/// lists those snapshots. `--routines-paused` refuses before
+/// any scan in this build (phase A), and `--label` is valid
+/// only with `--quick`.
 #[derive(Args, Debug)]
 struct BackupArgs {
     #[command(subcommand)]
     command: Option<BackupCommand>,
-    /// Output zip path (not available in this build: refused)
+    /// Output zip path or directory (default:
+    /// `~/hermes-backup-<timestamp>.zip`)
     #[arg(
         short = 'o',
         long = "output",
         value_name = "PATH",
-        help = "output zip path (refused in this build)"
+        help = "output zip path or directory (default: ~/hermes-backup-<timestamp>.zip)"
     )]
     output: Option<String>,
-    /// Quick state-only snapshot (not available in this build: refused)
+    /// Quick snapshot: only critical state files (config,
+    /// state.db, .env, auth, cron)
     #[arg(
         short = 'q',
         long = "quick",
-        help = "quick snapshot (refused in this build)"
+        help = "quick snapshot: only critical state files (config, state.db, .env, auth, cron)"
     )]
     quick: bool,
-    /// Pause restored routines (not available in this build: refused)
+    /// Label for the snapshot (only used with --quick)
+    #[arg(
+        short = 'l',
+        long = "label",
+        value_name = "TEXT",
+        help = "label for the snapshot (only used with --quick)"
+    )]
+    label: Option<String>,
+    /// After a full backup, delete older hermes-backup-*.zip
+    /// files in the output directory beyond the newest N
+    /// (default 3; 0 keeps everything; quick snapshots always
+    /// keep the newest 20)
+    #[arg(
+        short = 'k',
+        long = "keep",
+        value_name = "N",
+        value_parser = parse_non_negative_keep,
+        help = "after a full backup, delete older hermes-backup-*.zip files beyond the newest N (default 3; 0 keeps everything)"
+    )]
+    keep: Option<usize>,
+    /// Every scheduled job in the archive is paused so the
+    /// agent it is restored on never runs a routine this
+    /// machine also runs (refused in this build, phase A)
     #[arg(
         long = "routines-paused",
-        help = "pause restored routines (refused in this build)"
+        help = "every scheduled job in the archive is paused (refused in this build)"
     )]
     routines_paused: bool,
 }
@@ -8132,6 +8175,110 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
         hermes_agent::unregister_child(&ctx.session_id);
         result
     }
+
+    /// Phase-1 spawn stamps from this turn's CURRENT resolution:
+    /// the model `ctx.model` is this turn's evaluated model (the
+    /// child shares the parent context clone), the provider is the
+    /// wire the chat transport would resolve right now
+    /// (`chat_wire_for_at`: explicit override > model prefix >
+    /// configured `model.provider` > inference — the same tiers
+    /// `make_transport_with_provider` applies), and the endpoint
+    /// digest is sha256 of the base URL that constructor resolves
+    /// (see [`delegate_endpoint_digest`]). `goal`/`context` stay
+    /// `None`: only the spawn caller knows the task text.
+    fn delegate_stamps(&self) -> Option<hermes_cron::store::DelegationStamps> {
+        let configured = config_model_provider_at(&self.ctx.profile_home);
+        let wire = hermes_agent::turn_factory::chat_wire_for_at(
+            self.overrides.provider.as_deref(),
+            configured.as_deref(),
+            &self.ctx.model,
+        )
+        .ok()?;
+        let digest = delegate_endpoint_digest(&self.ctx, wire);
+        let route_json = serde_json::json!({
+            "wire": wire.label(),
+            "provider": wire.label(),
+            "model": self.ctx.model,
+            "endpoint_sha256": digest,
+            "explicit_provider": self.overrides.provider.is_some(),
+        })
+        .to_string();
+        Some(hermes_cron::store::DelegationStamps {
+            goal: None,
+            context: None,
+            toolsets: self.overrides.toolsets.clone(),
+            model: Some(self.ctx.model.clone()),
+            provider: Some(wire.label().to_owned()),
+            endpoint_sha256: Some(digest),
+            route_json: Some(route_json),
+            cwd: std::env::current_dir()
+                .ok()
+                .map(|dir| dir.to_string_lossy().into_owned()),
+        })
+    }
+
+    /// Transcript probe for `continue` (upstream
+    /// `continuation._conversation`): a load failure reads as an
+    /// empty transcript, so the caller refuses by name instead of
+    /// resuming a conversation it cannot see.
+    async fn delegate_transcript_nonempty(&self, child_session_id: &str) -> Option<bool> {
+        match self
+            .ctx
+            .store
+            .load_messages(&SessionId::new(child_session_id.to_owned()))
+            .await
+        {
+            Ok(messages) => Some(!messages.is_empty()),
+            Err(_) => Some(false),
+        }
+    }
+
+    /// Endpoint digest for one stamped provider/model through
+    /// this turn's current profile resolution (upstream
+    /// `endpoint_identity` re-resolution at continue). Only the
+    /// digest leaves this function — never the URL.
+    fn delegate_endpoint_sha256(&self, provider: &str, model: &str) -> Option<String> {
+        let wire = judge_wire_for(provider, model)?;
+        Some(delegate_endpoint_digest(&self.ctx, wire))
+    }
+
+    /// Continued turn with stamped overrides applied (upstream
+    /// `continuation._start` rebuild): stamped model replaces the
+    /// cloned context's model, stamped provider/toolsets replace
+    /// the registration-time overrides, and a still-existing
+    /// stamped cwd becomes the continued child's gate workspace.
+    /// (The terminal tool's base directory is built inside the
+    /// turn-factory registry builder, outside this seam; the
+    /// stamped cwd is carried here and applied to the one
+    /// workspace field this context owns.)
+    fn delegate_replay_turn(
+        &self,
+        child_session_id: &str,
+        replay: &hermes_cron::delegate::DelegateReplayOverrides,
+    ) -> Option<Arc<dyn hermes_cron::TurnFn>> {
+        let mut ctx = tui::clone_context(&self.ctx);
+        if let Some(model) = &replay.model {
+            ctx.model = model.clone();
+        }
+        if let Some(cwd) = &replay.cwd {
+            let dir = PathBuf::from(cwd);
+            if dir.is_dir() {
+                ctx.gate_workspace = Some(dir);
+            }
+        }
+        let mut overrides = self.overrides.clone();
+        if replay.provider.is_some() {
+            overrides.provider = replay.provider.clone();
+        }
+        overrides.toolsets = replay.toolsets.clone();
+        Some(Arc::new(ContextDelegateTurnFn {
+            ctx,
+            depth: self.depth,
+            overrides,
+            unattended: self.unattended,
+            session_id: Some(child_session_id.to_owned()),
+        }))
+    }
 }
 
 /// Per-task factory for delegate child turns: mints the child turn
@@ -8167,6 +8314,102 @@ fn delegate_turn_fn_for(
                 session_id: Some(session_id),
             }) as Arc<dyn hermes_cron::TurnFn>
         }))
+    }
+}
+
+/// sha256 hex digest of the base URL the chat transport
+/// resolves for `wire` under `ctx` — the exact resolution
+/// `make_transport_with_provider` performs at construction
+/// (`turn_factory.rs`): the Anthropic wire takes the configured
+/// `model.base_url` as its aux base, then `resolve_judge_base`
+/// applies aux > env (`HERMES_LLM_BASE_URL`, OpenAI wire only) >
+/// config > provider default. Only the digest is returned; the
+/// base URL (which may carry a key) never leaves this function
+/// (upstream `resumable.endpoint_identity`).
+fn delegate_endpoint_digest(ctx: &ChatContext, wire: JudgeWire) -> String {
+    let aux_base = match wire {
+        JudgeWire::Anthropic => {
+            hermes_agent::turn_factory::config_base_url_at(&ctx.profile_home).unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    let base_url = resolve_judge_base(wire, &aux_base, &ctx.profile_home, &ctx.secrets);
+    hermes_cron::delegate::sha256_hex(base_url.as_bytes())
+}
+
+/// Expand toolset names to leaf names (composites expanded through
+/// their `includes`, `all`/`*` to every defined toolset), order-
+/// preserving and de-duplicated. Unknown and legacy-alias names
+/// pass through as themselves: `wrap_toolset_filter` resolves (or
+/// ignores) them exactly as it would the unexpanded name.
+fn expand_delegate_toolset_names(names: &[String]) -> Vec<String> {
+    fn expand_one(
+        name: &str,
+        visited: &mut std::collections::HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if !visited.insert(name.to_owned()) {
+            return;
+        }
+        if name == "all" || name == "*" {
+            for def in legacy_tools::TOOLSET_DEFS {
+                expand_one(def.name, visited, out);
+            }
+            return;
+        }
+        match legacy_tools::toolset_def(name) {
+            Some(def) => {
+                // A composite contributes its own direct tools
+                // (its name stays a leaf) AND its includes — the
+                // `resolve_toolset` union, at name grain.
+                if !def.tools.is_empty() && !out.iter().any(|existing| existing == name) {
+                    out.push(name.to_owned());
+                }
+                for included in def.includes {
+                    expand_one(included, visited, out);
+                }
+            }
+            None => {
+                if !out.iter().any(|existing| existing == name) {
+                    out.push(name.to_owned());
+                }
+            }
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for name in names {
+        expand_one(name.trim(), &mut visited, &mut out);
+    }
+    out
+}
+
+/// Stamped toolsets intersected with the parent's CURRENT expanded
+/// toolsets (upstream `_resolve_child_toolsets`: a continued child
+/// keeps its own toolsets, but never gains tools the parent no
+/// longer has). `None` on either side means "inherit" on that
+/// side: unstamped children inherit the current parent set,
+/// stamped children keep their set whole when the parent is
+/// unrestricted. Both-sides-present intersects at leaf-name level
+/// (composites expanded on both sides first).
+fn intersect_delegate_toolsets(
+    stamped: Option<&[String]>,
+    current: Option<&[String]>,
+) -> Option<Vec<String>> {
+    match (stamped, current) {
+        (None, None) => None,
+        (None, Some(current)) => Some(current.to_vec()),
+        (Some(stamped), None) => Some(stamped.to_vec()),
+        (Some(stamped), Some(current)) => {
+            let current_expanded: std::collections::HashSet<String> =
+                expand_delegate_toolset_names(current).into_iter().collect();
+            Some(
+                expand_delegate_toolset_names(stamped)
+                    .into_iter()
+                    .filter(|name| current_expanded.contains(name))
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -8370,10 +8613,20 @@ fn delegate_records_readonly(
         .with_connection(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, prompt, parent_session, state, result_text, error, \
-                        created_ts, started_ts, finished_ts, child_session_id FROM delegations \
+                        created_ts, started_ts, finished_ts, child_session_id, goal, \
+                        context, toolsets_json, model, provider, endpoint_sha256, \
+                        route_json, cwd, claim_owner FROM delegations \
                         ORDER BY created_ts DESC, id DESC",
             )?;
             let mapped = stmt.query_map([], |row| {
+                // Read-only mirror of hermes-cron's row decoder
+                // (stamp columns included so ownership/claim reads
+                // see the same record the writer store would return;
+                // a database predating the stamp columns errors here
+                // exactly as the old select did for child_session_id).
+                let toolsets: Option<Vec<String>> = row
+                    .get::<_, Option<String>>(12)?
+                    .and_then(|json| serde_json::from_str(&json).ok());
                 Ok(hermes_cron::DelegationRecord {
                     id: row.get(0)?,
                     prompt: row.get(1)?,
@@ -8385,6 +8638,15 @@ fn delegate_records_readonly(
                     started_ts: row.get(7)?,
                     finished_ts: row.get(8)?,
                     child_session_id: row.get(9)?,
+                    goal: row.get(10)?,
+                    context: row.get(11)?,
+                    toolsets,
+                    model: row.get(13)?,
+                    provider: row.get(14)?,
+                    endpoint_sha256: row.get(15)?,
+                    route_json: row.get(16)?,
+                    cwd: row.get(17)?,
+                    claim_owner: row.get(18)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -8591,7 +8853,11 @@ fn delegate_list_payload(
         if !only.is_empty() && row.id != only {
             continue;
         }
-        let goal: String = row.prompt.chars().take(200).collect();
+        // Stamped goal wins over the flattened turn prompt (a
+        // continued row's prompt is its follow-up message, not
+        // the original goal).
+        let goal_source = row.goal.as_deref().unwrap_or(&row.prompt);
+        let goal: String = goal_source.chars().take(200).collect();
         let since = row.started_ts.unwrap_or(row.created_ts);
         entries.push(serde_json::json!({
             "subagent_id": row.id,
@@ -8753,12 +9019,47 @@ fn delegate_steer_payload(
 
 /// `action='continue'`: rebuild the finished child in its
 /// stamped session (upstream `continuation.py`
-/// `continue_subagent` from `_resume_spec`) and run `message` as
-/// its next instruction. The resumed turn loads the child's
-/// persisted transcript (same session id), so context carries.
-/// A new delegation row is minted for the resumed run, stamped
-/// with the same child session id. Unknown / still-running /
-/// unstamped children refuse by name; nothing runs.
+/// `continue_subagent`) and run `message` as its next instruction
+/// — phase-1 replay from the durable stamps:
+///
+/// 1. CAS-claim the finished row FIRST (`claim_continue`): exactly
+///    one continue wins; a loser gets a named refusal. Every
+///    pre-run refusal below releases the claim, leaving the
+///    resume spec unconsumed for a retry.
+/// 2. Ownership: the stamped `parent_session` must equal this
+///    conversation exactly (phase 1 keeps exact-parent addressing;
+///    ancestor-lineage ownership arrives with phase-2
+///    subagent-id addressing). A live child gets the steer-pointer
+///    refusal.
+/// 3. Transcript: a probed-empty saved transcript refuses by name
+///    (upstream `_start`); a seam that cannot probe keeps the
+///    legacy path.
+/// 4. Endpoint: the stamped provider/endpoint digest is compared
+///    against current resolution — for an explicitly stamped
+///    provider, re-resolved for that provider; for an inherited
+///    route, against the parent's current provider/digest (the
+///    parent-switched case). A mismatch refuses by name (provider
+///    slug only, never a URL or digest value) with the
+///    spawn-a-new-task fix.
+/// 5. Replay turn: stamped model/provider with toolsets =
+///    stamped ∩ current parent expanded, cwd = stamped dir when
+///    it still exists else the process cwd — built per call
+///    through the seam's replay turn, not the registration-time
+///    cloned factory.
+///
+/// System prompt: the agent loop's `seed_system_once` skips
+/// seeding when messages already exist, so with a non-empty
+/// transcript the history simply continues (`message` is the only
+/// new user turn) and the stamped goal/context are NOT re-seeded —
+/// upstream parity: the rebuilt system prompt comes from the
+/// original goal only on the empty-transcript edge, which step 3
+/// refuses here, so the stamps' live roles are endpoint/toolset/
+/// model/cwd replay and record-keeping. A new delegation row is
+/// minted for the resumed run, stamped with the same child
+/// session and the carried stamps. The wait stays synchronous
+/// (600 s) in this build: no background dispatch handle exists to
+/// deliver a detached result into, so no `background` parameter
+/// is offered.
 async fn delegate_continue_payload(
     profile_home: &Path,
     parent_session: &str,
@@ -8774,60 +9075,174 @@ async fn delegate_continue_payload(
         Ok(message) => message,
         Err(payload) => return payload,
     };
-    // Row + resume spec read on the read-only path; the
-    // writer executor opens only for the resumed spawn below.
-    let row = match delegate_owned_row(profile_home, parent_session, cell, &sid) {
-        Ok(row) => row,
-        Err(e) => return delegate_action_error(e),
-    };
-    let Some(row) = row else {
-        return delegate_action_error(format!(
-            "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
-             (unknown id, not yours, or no longer retained). Spawn a new task instead."
-        ));
-    };
-    if !row.state.is_terminal() {
-        return delegate_action_error(format!(
-            "Subagent '{sid}' is still running (state '{}'): action='continue' applies only \
-             to finished children; steer the live child with action='steer' or stop it \
-             first (action='stop').",
-            row.state.as_str()
-        ));
-    }
-    let Some(child_session_id) = row.child_session_id.clone() else {
-        return delegate_action_error(format!(
-            "action='continue' refused for '{sid}': its delegation row carries no \
-             stamped child session id, so the child cannot be resumed in its own \
-             conversation. Minting a fresh session would fake continuity — refused. \
-             Spawn a new task with action='spawn' instead. Nothing was run."
-        ));
-    };
-    let spec = hermes_cron::DelegateResumeSpec {
-        delegation_id: row.id.clone(),
-        child_session_id,
-        parent_session: row.parent_session.clone(),
-        prompt: row.prompt.clone(),
-        state: row.state,
-    };
     let runner = match delegate_runner_for(profile_home, cell) {
         Ok(runner) => runner,
         Err(e) => return delegate_action_error(e),
     };
+    // Resume spec from the writer store (the claim below needs
+    // the writer anyway; the read-only path cannot claim).
+    let spec = match runner.resume_spec(&sid) {
+        Ok(Some(spec)) => spec,
+        Ok(None) => {
+            return delegate_action_error(format!(
+                "action='continue' refused for '{sid}': its delegation row carries no \
+                 stamped child session id, so the child cannot be resumed in its own \
+                 conversation. Minting a fresh session would fake continuity — refused. \
+                 Spawn a new task with action='spawn' instead. Nothing was run."
+            ));
+        }
+        Err(hermes_cron::CronError::NotFound(_)) => {
+            return delegate_action_error(format!(
+                "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
+                 (unknown id, not yours, or no longer retained). Spawn a new task instead."
+            ));
+        }
+        Err(e) => return delegate_action_error(e.to_string()),
+    };
+    // Claim FIRST (upstream `resumable.claim`): one guarded UPDATE
+    // on the terminal row. The token is minted per call and never
+    // printed.
+    let claim_token = delegate_child_session_id();
+    let claimed = match runner.claim_continue(&sid, &claim_token) {
+        Ok(claimed) => claimed,
+        Err(e) => {
+            return delegate_action_error(format!(
+                "action='continue' refused for '{sid}': could not claim the finished \
+                 child for continuation: {e}. Nothing was run."
+            ));
+        }
+    };
+    if !claimed {
+        if !spec.state.is_terminal() {
+            return delegate_action_error(format!(
+                "Subagent '{sid}' is still running (state '{}'): action='continue' applies only \
+                 to finished children; steer the live child with action='steer' or stop it \
+                 first (action='stop').",
+                spec.state.as_str()
+            ));
+        }
+        return delegate_action_error(format!(
+            "Subagent '{sid}' is already being continued: another continue holds its \
+             claim, so this conversation cannot run twice at once. Try again shortly; \
+             if this persists, spawn a new task."
+        ));
+    }
+    // From here the claim is held: every refusal releases it.
+    let release_claim = |runner: &hermes_cron::DelegateRunner| {
+        let _ = runner.release_claim(&sid, &claim_token);
+    };
+    if spec.parent_session.as_deref() != Some(parent_session) {
+        release_claim(&runner);
+        return delegate_action_error(format!(
+            "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
+             (unknown id, not yours, or no longer retained). Spawn a new task instead."
+        ));
+    }
     let Some(factory) = delegate_turn.clone() else {
+        release_claim(&runner);
         return delegate_tool_error(format!(
             "delegate_task is unavailable at this nesting depth (max depth {MAX_DELEGATE_DEPTH}); tasks not run, nothing changed"
         ));
+    };
+    let probe = factory(spec.child_session_id.clone());
+    if probe
+        .delegate_transcript_nonempty(&spec.child_session_id)
+        .await
+        == Some(false)
+    {
+        release_claim(&runner);
+        return delegate_action_error(format!(
+            "Subagent '{sid}' has no saved transcript to continue from. \
+             Spawn a new task instead."
+        ));
+    }
+    // Endpoint check (upstream `spawn.py` expect_endpoint refusal).
+    // Only stamped rows are comparable; legacy rows and seams that
+    // cannot probe skip it honestly.
+    let current_stamps = probe.delegate_stamps();
+    if let Some(stamped_digest) = &spec.endpoint_sha256 {
+        let explicit_provider = spec
+            .route_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|value| value.get("explicit_provider").cloned())
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let mismatch = if explicit_provider {
+            match (&spec.provider, &spec.model) {
+                (Some(provider), Some(model)) => probe
+                    .delegate_endpoint_sha256(provider, model)
+                    .is_some_and(|digest| &digest != stamped_digest),
+                _ => false,
+            }
+        } else {
+            current_stamps.as_ref().is_some_and(|current| {
+                (spec.provider.is_some()
+                    && current.provider.is_some()
+                    && current.provider != spec.provider)
+                    || (current.endpoint_sha256.is_some()
+                        && current.endpoint_sha256.as_deref() != Some(stamped_digest.as_str()))
+            })
+        };
+        if mismatch {
+            release_claim(&runner);
+            return delegate_action_error(format!(
+                "Subagent '{sid}' ran on provider '{}', and its route now resolves to a \
+                 different provider or endpoint (the parent switched since), so its \
+                 conversation cannot continue on the same backend. \
+                 Spawn a new task instead.",
+                spec.provider.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+    let replay_toolsets = intersect_delegate_toolsets(
+        spec.toolsets.as_deref(),
+        current_stamps
+            .as_ref()
+            .and_then(|current| current.toolsets.as_deref()),
+    );
+    let restored_cwd = spec
+        .cwd
+        .clone()
+        .filter(|cwd| Path::new(cwd).is_dir())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|dir| dir.to_string_lossy().into_owned())
+        });
+    let replay = hermes_cron::delegate::DelegateReplayOverrides {
+        model: spec.model.clone(),
+        provider: spec.provider.clone(),
+        toolsets: replay_toolsets.clone(),
+        cwd: restored_cwd,
+    };
+    let turn = probe
+        .delegate_replay_turn(&spec.child_session_id, &replay)
+        .unwrap_or_else(|| factory(spec.child_session_id.clone()));
+    // The resumed row carries the same stamps forward (its own
+    // later continue replays them), with the intersected toolsets
+    // the replay actually runs under.
+    let resumed_stamps = hermes_cron::store::DelegationStamps {
+        goal: spec.goal.clone().or_else(|| Some(spec.prompt.clone())),
+        context: spec.context.clone(),
+        toolsets: replay_toolsets,
+        model: spec.model.clone(),
+        provider: spec.provider.clone(),
+        endpoint_sha256: spec.endpoint_sha256.clone(),
+        route_json: spec.route_json.clone(),
+        cwd: spec.cwd.clone(),
     };
     let request = hermes_cron::DelegateRequest {
         id: None,
         prompt: message,
         parent_session: Some(parent_session.to_owned()),
         child_session_id: Some(spec.child_session_id.clone()),
+        stamps: Some(resumed_stamps),
     };
-    let turn = factory(spec.child_session_id.clone());
     let new_id = match runner.spawn(request, turn) {
         Ok(id) => id,
         Err(e) => {
+            release_claim(&runner);
             return delegate_action_error(format!(
                 "action='continue' refused for '{sid}': resumed spawn failed: {e}. \
                  The finished child was not resumed."
@@ -8870,12 +9285,20 @@ async fn delegate_continue_payload(
                     delegate_drop_runner_if_idle(cell);
                 }
             }
+            // The resumed run has spawned and settled: hand the
+            // original row's claim back so it can be continued
+            // again later (a double-continue during the run above
+            // was refused by the held claim).
+            release_claim(&runner);
             payload
         }
-        Err(e) => delegate_action_error(format!(
-            "action='continue' for '{sid}': resumed delegation {new_id} result \
-             unavailable: {e}"
-        )),
+        Err(e) => {
+            release_claim(&runner);
+            delegate_action_error(format!(
+                "action='continue' for '{sid}': resumed delegation {new_id} result \
+                 unavailable: {e}"
+            ))
+        }
     }
 }
 
@@ -9018,13 +9441,24 @@ async fn delegate_tool_payload(
         // reaches the live child under this id, continue resumes
         // it. The per-task turn runs in exactly this session.
         let child_session_id = delegate_child_session_id();
+        let turn = factory(child_session_id.clone());
+        // Phase-1 stamps: goal/context kept separately (the
+        // flattened prompt above stays the turn text), plus the
+        // effective resolution the child turn runs under, probed
+        // from the turn seam itself (registration-cloned factory
+        // turns report their context's model/provider/endpoint;
+        // legacy seams report nothing and only goal/context land).
+        let mut stamps = turn.delegate_stamps().unwrap_or_default();
+        stamps.goal = Some(goal.clone());
+        stamps.context = Some(context.clone());
         let request = hermes_cron::DelegateRequest {
             id: None,
             prompt,
             parent_session: Some(parent_session.to_owned()),
             child_session_id: Some(child_session_id.clone()),
+            stamps: Some(stamps),
         };
-        match runner.spawn(request, factory(child_session_id)) {
+        match runner.spawn(request, turn) {
             Ok(id) => spawned.push((index, goal.clone(), id)),
             Err(e) => failures.push(serde_json::json!({
                 "index": index,
@@ -17376,26 +17810,37 @@ fn backup_list_lines(skills_root: &Path) -> Vec<String> {
 }
 
 fn run_backup_at_home(home: &Path, args: BackupArgs) -> ExitCode {
-    if args.output.is_some() || args.quick || args.routines_paused {
+    // Phase A: paused-routine backups are not wired yet; refuse
+    // before any lock, scan, or write.
+    if args.routines_paused {
         eprintln!(
-            "{}",
-            longtail_unavailable(
-                "backup",
-                "create",
-                "whole-home zip export is not wired into this CLI in this build (use `hermes backup create` for a skills-tree snapshot)",
-            )
+            "error: --routines-paused is not available in this build (phase A: paused-routine backups are not wired yet). Nothing was changed."
         );
         return ExitCode::FAILURE;
     }
+    // `--label` names a quick snapshot only; refuse before any
+    // lock, scan, or write.
+    if args.label.is_some() && !args.quick {
+        eprintln!("error: --label is only valid with --quick. Nothing was changed.");
+        return ExitCode::FAILURE;
+    }
     let skills_root = home.join("skills");
+    let zip_flags = backup_zip_flags_present(&args);
     match args.command {
-        None | Some(BackupCommand::List) => {
+        None => run_backup_zip_or_quick(home, &args),
+        Some(BackupCommand::List) => {
+            if zip_flags {
+                return backup_zip_flags_refused();
+            }
             for line in backup_list_lines(&skills_root) {
                 println!("{line}");
             }
             ExitCode::SUCCESS
         }
         Some(BackupCommand::Create(create)) => {
+            if zip_flags {
+                return backup_zip_flags_refused();
+            }
             let reason = create.label.unwrap_or_else(|| "manual".to_owned());
             let keep = create.keep.unwrap_or(hermes_skills::DEFAULT_BACKUP_KEEP);
             match hermes_skills::snapshot_skills(&skills_root, &reason, keep, longtail_now_epoch())
@@ -17425,6 +17870,9 @@ fn run_backup_at_home(home: &Path, args: BackupArgs) -> ExitCode {
             }
         }
         Some(BackupCommand::Restore(restore)) => {
+            if zip_flags {
+                return backup_zip_flags_refused();
+            }
             if !restore.yes {
                 eprintln!(
                     "Usage: hermes backup restore [--yes] [snapshot-id] (restore replaces the live skills tree after taking a safety snapshot). Nothing was changed."
@@ -17452,6 +17900,141 @@ fn run_backup_at_home(home: &Path, args: BackupArgs) -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+    }
+}
+
+/// True when any whole-home zip flag was given alongside a
+/// skills subcommand (they cannot be combined).
+fn backup_zip_flags_present(args: &BackupArgs) -> bool {
+    args.output.is_some() || args.quick || args.label.is_some() || args.keep.is_some()
+}
+
+fn backup_zip_flags_refused() -> ExitCode {
+    eprintln!(
+        "error: backup zip options (-o/--quick/--label/--keep) cannot be combined with a backup subcommand (create/list/restore). Nothing was changed."
+    );
+    ExitCode::FAILURE
+}
+
+/// Whole-home zip / quick snapshot at the selected profile home
+/// (Python `run_backup` / `run_quick_backup`): missing home
+/// fails before the destination parent is created, lock
+/// contention exits 2 naming the holder lock file, and any
+/// archive failure exits 1 with the partial discarded.
+fn run_backup_zip_or_quick(home: &Path, args: &BackupArgs) -> ExitCode {
+    if !home.is_dir() {
+        eprintln!(
+            "Error: Hermes home directory not found at {}",
+            home.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let _lock = match backup_zip::acquire_backup_lock(home) {
+        Ok(guard) => guard,
+        Err(backup_zip::BackupLockError::Contended(path)) => {
+            eprintln!(
+                "Error: another Hermes backup is already running (lock file {})",
+                path.display()
+            );
+            return ExitCode::from(2);
+        }
+        Err(backup_zip::BackupLockError::Io(message)) => {
+            eprintln!("Error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.quick {
+        return match backup_zip::run_quick_snapshot(
+            home,
+            args.label.as_deref(),
+            longtail_now_epoch(),
+        ) {
+            Ok(outcome) => {
+                for failed in &outcome.failed_dbs {
+                    println!("  Snapshot: SQLite safe copy FAILED for {failed}");
+                }
+                match &outcome.snap_id {
+                    Some(snap_id) => {
+                        println!("State snapshot created: {snap_id}");
+                        println!(
+                            "  {} snapshot(s) stored in {}/state-snapshots/",
+                            outcome.snapshot_count,
+                            home.display()
+                        );
+                        if outcome.pruned > 0 {
+                            println!("  Pruned {} older snapshot(s).", outcome.pruned);
+                        }
+                    }
+                    None => println!("No state files found to snapshot."),
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: cannot create state snapshot: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let out_path = match backup_zip::resolve_backup_output_path(
+        args.output.as_deref(),
+        longtail_now_epoch(),
+        home,
+    ) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("Scanning {} ...", home.display());
+    let keep = args.keep.unwrap_or(3);
+    match backup_zip::run_full_backup(home, &out_path, keep) {
+        Ok(backup_zip::FullOutcome::Empty { .. }) => {
+            println!("No files to back up.");
+            ExitCode::SUCCESS
+        }
+        Ok(backup_zip::FullOutcome::Created(report)) => {
+            println!("Backup complete: {}", report.dest.display());
+            println!("  Files:       {}", report.files);
+            println!(
+                "  Original:    {}",
+                backup_zip::format_bytes(report.original_bytes)
+            );
+            println!(
+                "  Compressed:  {}",
+                backup_zip::format_bytes(report.compressed_bytes)
+            );
+            println!("  Time:        {:.1}s", report.elapsed_secs);
+            if !report.skipped_dirs.is_empty() {
+                println!("\n  Excluded directories:");
+                for dir in report.skipped_dirs.iter().take(10) {
+                    println!("    {dir}/");
+                }
+                if report.skipped_dirs.len() > 10 {
+                    println!("    ... and {} more", report.skipped_dirs.len() - 10);
+                }
+            }
+            let dest_name = report
+                .dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            println!("\nRestore with: hermes import {dest_name}");
+            println!(
+                "  Note: external memory-provider files stored outside the profile home are not included in this archive."
+            );
+            if report.pruned > 0 {
+                println!(
+                    "  Pruned {} older hermes-backup-*.zip (keeping {keep}).",
+                    report.pruned
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Backup failed: {e}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -24064,6 +24647,597 @@ mod tests {
         );
     }
 
+    /// Controllable phase-1 probe seam (mirrors the Python
+    /// scripted-model continue cases): reports a mutable "current
+    /// resolution" (stamps provider/endpoint/toolsets), a mutable
+    /// transcript verdict, and records every replay override set
+    /// the continue path builds. `run_turn` optionally blocks on a
+    /// gate so double-continue races are deterministic.
+    #[derive(Clone)]
+    struct ProbeControl {
+        stamps: Arc<std::sync::Mutex<Option<hermes_cron::store::DelegationStamps>>>,
+        transcript: Arc<std::sync::Mutex<Option<bool>>>,
+        replays:
+            Arc<std::sync::Mutex<Vec<(String, hermes_cron::delegate::DelegateReplayOverrides)>>>,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        gate: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    }
+
+    impl ProbeControl {
+        fn new(stamps: hermes_cron::store::DelegationStamps) -> Self {
+            Self {
+                stamps: Arc::new(std::sync::Mutex::new(Some(stamps))),
+                transcript: Arc::new(std::sync::Mutex::new(Some(true))),
+                replays: Arc::new(std::sync::Mutex::new(Vec::new())),
+                prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
+                gate: Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+        fn set_stamps(&self, stamps: hermes_cron::store::DelegationStamps) {
+            *self.stamps.lock().expect("stamps lock") = Some(stamps);
+        }
+        fn set_transcript(&self, nonempty: bool) {
+            *self.transcript.lock().expect("transcript lock") = Some(nonempty);
+        }
+    }
+
+    struct ProbeTurn {
+        control: ProbeControl,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_cron::TurnFn for ProbeTurn {
+        async fn run_turn(
+            &self,
+            prompt: &str,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<String, String> {
+            self.control
+                .prompts
+                .lock()
+                .expect("prompts lock")
+                .push(prompt.to_owned());
+            let gate = self.control.gate.lock().expect("gate lock").clone();
+            if let Some(gate) = gate {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("delegate cancelled before completion".to_owned()),
+                    _ = gate.notified() => {}
+                }
+            }
+            Ok(format!("done: {prompt}"))
+        }
+
+        fn delegate_stamps(&self) -> Option<hermes_cron::store::DelegationStamps> {
+            self.control.stamps.lock().expect("stamps lock").clone()
+        }
+
+        async fn delegate_transcript_nonempty(&self, _child_session_id: &str) -> Option<bool> {
+            *self.control.transcript.lock().expect("transcript lock")
+        }
+
+        fn delegate_endpoint_sha256(&self, _provider: &str, _model: &str) -> Option<String> {
+            self.control
+                .stamps
+                .lock()
+                .expect("stamps lock")
+                .as_ref()
+                .and_then(|stamps| stamps.endpoint_sha256.clone())
+        }
+
+        fn delegate_replay_turn(
+            &self,
+            child_session_id: &str,
+            replay: &hermes_cron::delegate::DelegateReplayOverrides,
+        ) -> Option<Arc<dyn hermes_cron::TurnFn>> {
+            self.control
+                .replays
+                .lock()
+                .expect("replays lock")
+                .push((child_session_id.to_owned(), replay.clone()));
+            Some(Arc::new(ProbeTurn {
+                control: self.control.clone(),
+            }))
+        }
+    }
+
+    fn probe_stamps(
+        provider: &str,
+        digest: &str,
+        toolsets: Option<Vec<String>>,
+    ) -> hermes_cron::store::DelegationStamps {
+        hermes_cron::store::DelegationStamps {
+            goal: None,
+            context: None,
+            toolsets,
+            model: Some("parent-model".to_owned()),
+            provider: Some(provider.to_owned()),
+            endpoint_sha256: Some(digest.to_owned()),
+            route_json: Some(
+                serde_json::json!({
+                    "wire": provider,
+                    "provider": provider,
+                    "model": "parent-model",
+                    "endpoint_sha256": digest,
+                    "explicit_provider": false,
+                })
+                .to_string(),
+            ),
+            cwd: Some("/nonexistent-probe-cwd".to_owned()),
+        }
+    }
+
+    fn probe_registry(
+        home: &Path,
+        parent_session: &str,
+        control: ProbeControl,
+    ) -> Arc<hermes_tools::HermesToolRegistry> {
+        let registry = Arc::new(hermes_tools::HermesToolRegistry::with_base_dir(home));
+        register_delegate_tool(
+            &registry,
+            home,
+            parent_session,
+            Some(Arc::new(move |_sid: String| {
+                Arc::new(ProbeTurn {
+                    control: control.clone(),
+                }) as Arc<dyn hermes_cron::TurnFn>
+            })),
+        )
+        .expect("register delegate probe");
+        registry
+    }
+
+    async fn probe_dispatch(
+        registry: &hermes_tools::HermesToolRegistry,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        use hermes_contracts::ToolRegistry as _;
+        let out = registry
+            .dispatch(hermes_contracts::ToolCall {
+                name: "delegate_task".to_owned(),
+                arguments,
+            })
+            .await
+            .expect("dispatch");
+        tool_payload(&out)
+    }
+
+    /// Row reads go through the read-only door: a probe registry's
+    /// cached runner may hold the cron.db writer flock, and a
+    /// direct writer open would block behind it.
+    fn probe_rows(home: &Path) -> Vec<hermes_cron::DelegationRecord> {
+        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        delegate_records_readonly(home, &cell).expect("readonly rows")
+    }
+
+    fn probe_row(home: &Path, id: &str) -> hermes_cron::DelegationRecord {
+        probe_rows(home)
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("row")
+    }
+
+    fn probe_row_count(home: &Path) -> usize {
+        probe_rows(home).len()
+    }
+
+    /// Spawn through the probe registry and return the delegation id
+    /// (the synchronous wait already settled the row).
+    async fn probe_spawn(
+        registry: &hermes_tools::HermesToolRegistry,
+        goal: &str,
+        context: &str,
+    ) -> String {
+        let mut task = serde_json::json!({"goal": goal});
+        if !context.is_empty() {
+            task["context"] = serde_json::json!(context);
+        }
+        let out = probe_dispatch(registry, serde_json::json!({"tasks": [task]})).await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["results"][0]["state"], "done", "{out}");
+        out["results"][0]["delegation_id"]
+            .as_str()
+            .expect("delegation id")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_provider_switch_refuses_then_retry_after_restore_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest_a = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let digest_b = hermes_cron::delegate::sha256_hex(b"https://second.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest_a, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "write the parser", "repo at /src").await;
+        // Spawn stamps: goal/context separate from the flattened
+        // prompt, plus the probed resolution.
+        let row = probe_row(home, &sid);
+        assert_eq!(row.goal.as_deref(), Some("write the parser"));
+        assert_eq!(row.context.as_deref(), Some("repo at /src"));
+        assert_eq!(row.prompt, "write the parser\n\nContext:\nrepo at /src");
+        assert_eq!(row.model.as_deref(), Some("parent-model"));
+        assert_eq!(row.provider.as_deref(), Some("openai"));
+        assert_eq!(row.endpoint_sha256.as_deref(), Some(digest_a.as_str()));
+        assert_eq!(row.claim_owner, None);
+        // Parent switched provider since: continue refuses by name
+        // and leaves the spec unconsumed (claim released, no new row).
+        control.set_stamps(probe_stamps("anthropic", &digest_b, None));
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "more",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        let error = out["error"].as_str().expect("error");
+        assert!(error.contains("openai"), "names stamped provider: {error}");
+        assert!(error.contains("Spawn a new task"), "{error}");
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+        // Restore the original resolution: retry succeeds.
+        control.set_stamps(probe_stamps("openai", &digest_a, None));
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "now add tests",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["state"], "done", "{out}");
+        assert!(
+            out["summary"]
+                .as_str()
+                .expect("summary")
+                .contains("now add tests"),
+            "{out}"
+        );
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim cleared");
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_endpoint_digest_mismatch_refuses_and_url_never_stored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let spawn_url = "https://spawn.invalid/v1";
+        let digest = hermes_cron::delegate::sha256_hex(spawn_url.as_bytes());
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "write the parser", "").await;
+        let row = probe_row(home, &sid);
+        let stored = row.endpoint_sha256.clone().expect("digest stamped");
+        assert_eq!(stored.len(), 64, "digest is 64 hex chars: {stored}");
+        assert!(stored.chars().all(|c| c.is_ascii_hexdigit()), "{stored}");
+        let dump = format!("{row:?}");
+        assert!(!dump.contains("spawn.invalid"), "raw URL leaked: {dump}");
+        assert!(!dump.contains("https://"), "raw URL leaked: {dump}");
+        // Same provider, changed base URL between spawn and
+        // continue: the digest no longer matches and continue
+        // refuses, naming the provider only.
+        let other = hermes_cron::delegate::sha256_hex(b"https://other.invalid/v1");
+        control.set_stamps(probe_stamps("openai", &other, None));
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "more",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        let error = out["error"].as_str().expect("error");
+        assert!(error.contains("openai"), "{error}");
+        assert!(error.contains("Spawn a new task"), "{error}");
+        assert!(!error.contains(&stored), "digest value leaked: {error}");
+        assert!(!error.contains("spawn.invalid"), "URL leaked: {error}");
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_stamped_toolsets_intersect_current_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps(
+            "openai",
+            &digest,
+            Some(vec!["file".to_owned(), "terminal".to_owned()]),
+        ));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "write the parser", "").await;
+        assert_eq!(
+            probe_row(home, &sid).toolsets,
+            Some(vec!["file".to_owned(), "terminal".to_owned()]),
+            "effective toolsets stamped at spawn"
+        );
+        // The parent's toolsets narrowed since spawn; the stamped
+        // model/provider survive, the toolsets intersect.
+        control.set_stamps(probe_stamps(
+            "openai",
+            &digest,
+            Some(vec!["file".to_owned()]),
+        ));
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "more",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        let replays = control.replays.lock().expect("replays lock");
+        let (_, replay) = replays.last().expect("replay recorded");
+        assert_eq!(replay.model.as_deref(), Some("parent-model"));
+        assert_eq!(replay.provider.as_deref(), Some("openai"));
+        assert_eq!(
+            replay.toolsets,
+            Some(vec!["file".to_owned()]),
+            "stamped toolsets intersected with current parent"
+        );
+        drop(replays);
+        // The resumed row carries the intersected toolsets forward.
+        let resumed_id = out["new_subagent_id"].as_str().expect("new id");
+        assert_eq!(
+            probe_row(home, resumed_id).toolsets,
+            Some(vec!["file".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_double_continue_single_claim_wins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "write the parser", "").await;
+        // Gate the resumed run so the winner holds its claim while
+        // the loser arrives.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *control.gate.lock().expect("gate lock") = Some(gate.clone());
+        let args = serde_json::json!({
+            "action": "continue", "subagent_id": sid, "message": "follow up",
+        });
+        let first = {
+            let registry = registry.clone();
+            let args = args.clone();
+            tokio::spawn(async move { probe_dispatch(&registry, args).await })
+        };
+        let second = {
+            let registry = registry.clone();
+            tokio::spawn(async move { probe_dispatch(&registry, args).await })
+        };
+        // Exactly one finishes while the gate is closed: the loser.
+        let mut loser_finished = false;
+        for _ in 0..200 {
+            if first.is_finished() || second.is_finished() {
+                loser_finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(loser_finished, "one continue refused while the other runs");
+        // The winner reaches its gated run (exactly one follow-up
+        // prompt reaches a turn; poll for it — the loser can finish
+        // before the winner's turn starts).
+        let mut follow_ups = 0;
+        for _ in 0..200 {
+            follow_ups = control
+                .prompts
+                .lock()
+                .expect("prompts lock")
+                .iter()
+                .filter(|prompt| *prompt == "follow up")
+                .count();
+            if follow_ups == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(follow_ups, 1, "exactly one continued run started");
+        gate.notify_one();
+        let out_first = first.await.expect("first task");
+        let out_second = second.await.expect("second task");
+        let outs = [&out_first, &out_second];
+        let successes = outs.iter().filter(|out| out["success"] == true).count();
+        assert_eq!(successes, 1, "exactly one claim wins and runs");
+        let loser = outs
+            .iter()
+            .find(|out| out["success"] == false)
+            .expect("one named refusal");
+        assert!(
+            loser["error"]
+                .as_str()
+                .expect("error")
+                .contains("already being continued"),
+            "{loser}"
+        );
+        // Spawn row + exactly one resumed row; claim cleared.
+        assert_eq!(probe_row_count(home), 2);
+        assert_eq!(probe_row(home, &sid).claim_owner, None);
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_restart_reopens_stores_and_continues_on_transcript() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let child_session;
+        let sid;
+        {
+            let registry = probe_registry(home, "parent-session", control.clone());
+            sid = probe_spawn(&registry, "write the parser", "repo at /src").await;
+            child_session = probe_row(home, &sid)
+                .child_session_id
+                .clone()
+                .expect("child session");
+        }
+        // Registry dropped (runner + writer store released): a
+        // fresh registry over the same TempDir profile continues
+        // from the durable stamps + transcript verdict.
+        let control2 = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry2 = probe_registry(home, "parent-session", control2);
+        let out = probe_dispatch(
+            &registry2,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "after restart",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["child_session_id"], child_session.as_str(), "{out}");
+        assert_eq!(out["state"], "done", "{out}");
+        let resumed_id = out["new_subagent_id"].as_str().expect("new id");
+        let resumed = probe_row(home, resumed_id);
+        assert_eq!(
+            resumed.child_session_id.as_deref(),
+            Some(child_session.as_str())
+        );
+        assert_eq!(resumed.goal.as_deref(), Some("write the parser"));
+        assert_eq!(resumed.provider.as_deref(), Some("openai"));
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_empty_transcript_refuses_and_releases_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "write the parser", "").await;
+        control.set_transcript(false);
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "more",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("no saved transcript"),
+            "{out}"
+        );
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+        // Spec unconsumed: once a transcript exists, retry runs.
+        control.set_transcript(true);
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "more",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_non_owner_refused_and_claim_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "write the parser", "").await;
+        let foreign = probe_registry(home, "other-session", control.clone());
+        let out = probe_dispatch(
+            &foreign,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "more",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("No finished subagent"),
+            "{out}"
+        );
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+        // Release the foreign registry's writer runner before the
+        // owner reopens the store through its own cell.
+        drop(foreign);
+        // The owner can still continue afterwards.
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "mine",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], true, "{out}");
+    }
+
+    #[test]
+    fn delegate_child_stamps_resolve_provider_and_endpoint_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: openai\n  base_url: \"https://cfg.invalid/v1\"\n",
+        )
+        .expect("write config");
+        std::fs::write(
+            home.join(".env"),
+            "HERMES_LLM_BASE_URL=https://env.invalid/v1\n",
+        )
+        .expect("write env");
+        let ctx = seed_test_context(home);
+        // Inherited route: configured provider, and the endpoint
+        // is the digest of the exact base `resolve_judge_base`
+        // picks for the OpenAI wire (env layer over config) — the
+        // same input `make_transport_with_provider` digests.
+        let factory =
+            delegate_turn_fn_for(&ctx, 0, &ChatOverrides::default(), false).expect("factory");
+        let turn = factory("delegate-stamps-test".to_owned());
+        let stamps = turn.delegate_stamps().expect("production stamps");
+        assert_eq!(stamps.provider.as_deref(), Some("openai"));
+        assert_eq!(stamps.model.as_deref(), Some(ctx.model.as_str()));
+        let expected_base = resolve_judge_base(JudgeWire::OpenAi, "", home, &ctx.secrets);
+        let expected_digest = hermes_cron::delegate::sha256_hex(expected_base.as_bytes());
+        assert_eq!(
+            stamps.endpoint_sha256.as_deref(),
+            Some(expected_digest.as_str())
+        );
+        let route = stamps.route_json.clone().expect("route json");
+        assert!(!route.contains("invalid"), "route leaks the URL: {route}");
+        assert!(!route.contains("http"), "route leaks the URL: {route}");
+        // Explicit provider override: stamped route marks it
+        // explicit, and the Anthropic wire digest comes from the
+        // configured base (its aux-base rule).
+        let overrides = ChatOverrides {
+            provider: Some("anthropic".to_owned()),
+            ..ChatOverrides::default()
+        };
+        let factory = delegate_turn_fn_for(&ctx, 0, &overrides, false).expect("factory");
+        let turn = factory("delegate-stamps-test".to_owned());
+        let stamps = turn.delegate_stamps().expect("production stamps");
+        assert_eq!(stamps.provider.as_deref(), Some("anthropic"));
+        let anthropic_base =
+            hermes_agent::turn_factory::config_base_url_at(home).expect("configured base");
+        assert_eq!(
+            stamps.endpoint_sha256.as_deref(),
+            Some(hermes_cron::delegate::sha256_hex(anthropic_base.as_bytes()).as_str())
+        );
+        // Endpoint re-resolution for the stamped provider agrees.
+        assert_eq!(
+            turn.delegate_endpoint_sha256("anthropic", &ctx.model)
+                .as_deref(),
+            stamps.endpoint_sha256.as_deref()
+        );
+    }
+
     #[test]
     fn delegate_list_does_not_cache_writer_lock() {
         // Hexe #5 M6 lockfile probe: a bare list/status on an
@@ -24161,6 +25335,7 @@ mod tests {
                     prompt: "long task".to_owned(),
                     parent_session: Some("parent-session".to_owned()),
                     child_session_id: Some("delegate-settle-test".to_owned()),
+                    stamps: None,
                 },
                 Arc::new(SettleBlockingTurn),
             )
@@ -24254,6 +25429,7 @@ mod tests {
                     prompt: "stubborn task".to_owned(),
                     parent_session: Some("parent-session".to_owned()),
                     child_session_id: Some(session.to_owned()),
+                    stamps: None,
                 },
                 Arc::new(StubbornTurn {
                     session_id: session.to_owned(),
@@ -26573,6 +27749,8 @@ mod tests {
                     })),
                     output: None,
                     quick: false,
+                    label: None,
+                    keep: None,
                     routines_paused: false,
                 }
             ),
@@ -26597,6 +27775,8 @@ mod tests {
                 })),
                 output: None,
                 quick: false,
+                label: None,
+                keep: None,
                 routines_paused: false,
             },
         );
@@ -26614,6 +27794,8 @@ mod tests {
                 })),
                 output: None,
                 quick: false,
+                label: None,
+                keep: None,
                 routines_paused: false,
             },
         );
@@ -26637,6 +27819,8 @@ mod tests {
                 })),
                 output: None,
                 quick: false,
+                label: None,
+                keep: None,
                 routines_paused: false,
             },
         );
@@ -26647,18 +27831,91 @@ mod tests {
             "bad id changed nothing"
         );
 
-        // Upstream zip flags refuse by name, nothing created.
+        // Bare `hermes backup` (no subcommand) is now a whole-home
+        // zip (upstream parity; previously it listed skills
+        // snapshots — explicit `backup list` still does). The
+        // skills tree is untouched by a backup.
+        let zip_dest = home.join("whole-home.zip");
         let code = run_backup_at_home(
             home,
             BackupArgs {
                 command: None,
-                output: Some("out.zip".to_owned()),
+                output: Some(zip_dest.display().to_string()),
                 quick: false,
+                label: None,
+                keep: None,
                 routines_paused: false,
             },
         );
-        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(code, ExitCode::SUCCESS, "bare backup writes a zip");
+        assert!(zip_dest.is_file(), "zip written under temp home");
         assert_eq!(longtail_snapshot_tree(&skills), before);
+
+        // `--label` without `--quick` refuses before any write:
+        // no zip is created and the skills tree is unchanged.
+        let labelled_zip = home.join("labelled.zip");
+        let code = run_backup_at_home(
+            home,
+            BackupArgs {
+                command: None,
+                output: Some(labelled_zip.display().to_string()),
+                quick: false,
+                label: Some("nope".to_owned()),
+                keep: None,
+                routines_paused: false,
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE, "label without --quick refuses");
+        assert!(!labelled_zip.exists(), "label refusal created nothing");
+        assert_eq!(longtail_snapshot_tree(&skills), before);
+
+        // Phase A `--routines-paused` refuses before scanning:
+        // no zip is created and the skills tree is unchanged.
+        let paused_zip = home.join("paused.zip");
+        let code = run_backup_at_home(
+            home,
+            BackupArgs {
+                command: None,
+                output: Some(paused_zip.display().to_string()),
+                quick: false,
+                label: None,
+                keep: None,
+                routines_paused: true,
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE, "phase-A routines-paused refuses");
+        assert!(!paused_zip.exists(), "routines refusal created nothing");
+        assert_eq!(longtail_snapshot_tree(&skills), before);
+    }
+
+    #[test]
+    fn backup_missing_home_fails_before_creating_dest_parent() {
+        // Keep-count parser: non-negative only, 0 allowed (Python
+        // `_non_negative_keep`).
+        assert_eq!(parse_non_negative_keep("0"), Ok(0));
+        assert_eq!(parse_non_negative_keep("3"), Ok(3));
+        assert!(parse_non_negative_keep("-1").is_err());
+        assert!(parse_non_negative_keep("x").is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_home = dir.path().join("no-such-home");
+        let dest = dir.path().join("nested").join("out.zip");
+        let code = run_backup_at_home(
+            &missing_home,
+            BackupArgs {
+                command: None,
+                output: Some(dest.display().to_string()),
+                quick: false,
+                label: None,
+                keep: None,
+                routines_paused: false,
+            },
+        );
+        assert_eq!(code, ExitCode::FAILURE, "missing home fails");
+        assert!(
+            !dir.path().join("nested").exists(),
+            "destination parent must not be created for a missing home"
+        );
     }
 
     #[test]

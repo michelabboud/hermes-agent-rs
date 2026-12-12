@@ -104,7 +104,16 @@ CREATE TABLE IF NOT EXISTS delegations (
     error         TEXT,
     created_ts    INTEGER NOT NULL,
     started_ts    INTEGER,
-    finished_ts   INTEGER
+    finished_ts   INTEGER,
+    goal          TEXT,
+    context       TEXT,
+    toolsets_json TEXT,
+    model         TEXT,
+    provider      TEXT,
+    endpoint_sha256 TEXT,
+    route_json    TEXT,
+    cwd           TEXT,
+    claim_owner   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_delegations_state ON delegations (state, created_ts);
 ";
@@ -912,6 +921,33 @@ impl CronStore {
             )?;
             if present == 0 {
                 tx.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {column} {ddl}"))?;
+            }
+        }
+        // Idempotent migration for the delegation resume stamps
+        // (phase-1 `continue` rebuild data: goal/context, effective
+        // toolsets, model/provider, endpoint digest, route, cwd,
+        // and the CAS claim owner). CREATE TABLE IF NOT EXISTS does
+        // not retrofit existing tables; legacy rows keep NULL stamps
+        // and continue falls back to its pre-stamp behavior for them.
+        for column in [
+            "child_session_id",
+            "goal",
+            "context",
+            "toolsets_json",
+            "model",
+            "provider",
+            "endpoint_sha256",
+            "route_json",
+            "cwd",
+            "claim_owner",
+        ] {
+            let present: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('delegations') WHERE name = ?1",
+                params![column],
+                |row| row.get(0),
+            )?;
+            if present == 0 {
+                tx.execute_batch(&format!("ALTER TABLE delegations ADD COLUMN {column} TEXT"))?;
             }
         }
         tx.commit()?;
@@ -2252,7 +2288,9 @@ impl CronStore {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT id, prompt, parent_session, state, result_text, error, \
-             created_ts, started_ts, finished_ts, child_session_id FROM delegations WHERE id = ?1",
+             created_ts, started_ts, finished_ts, child_session_id, goal, context, \
+             toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
+             claim_owner FROM delegations WHERE id = ?1",
             params![id],
             delegation_from_row,
         )
@@ -2265,7 +2303,9 @@ impl CronStore {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, prompt, parent_session, state, result_text, error, \
-             created_ts, started_ts, finished_ts, child_session_id FROM delegations \
+             created_ts, started_ts, finished_ts, child_session_id, goal, context, \
+             toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
+             claim_owner FROM delegations \
              ORDER BY created_ts DESC, id DESC",
         )?;
         let rows = stmt
@@ -2319,6 +2359,84 @@ impl CronStore {
         )?;
         Ok(changed == 1)
     }
+
+    /// Stamp the phase-1 resume data on a delegation row (upstream
+    /// `resumable._spec` + `spawn.py` `_delegate_resume` stamps): the
+    /// child's original goal/context kept separately from the
+    /// flattened turn prompt, the EFFECTIVE toolset names applied to
+    /// the child, the model/provider it ran on, the endpoint digest
+    /// (sha256 hex of the resolved base URL — the URL and any key it
+    /// might carry are NEVER stored), the route JSON, and the cwd at
+    /// spawn. `None` fields leave the stored value untouched
+    /// (`COALESCE`), so a later partial stamp cannot erase an
+    /// earlier one. `false` when no delegation row matches `id`.
+    pub fn set_delegation_stamps(&self, id: &str, stamps: &DelegationStamps) -> CronResult<bool> {
+        let toolsets_json = match &stamps.toolsets {
+            Some(toolsets) => Some(serde_json::to_string(toolsets).map_err(|e| {
+                CronError::InvalidState(
+                    "delegation stamps".into(),
+                    format!("toolsets do not encode: {e}"),
+                )
+            })?),
+            None => None,
+        };
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE delegations SET \
+             goal = COALESCE(?2, goal), \
+             context = COALESCE(?3, context), \
+             toolsets_json = COALESCE(?4, toolsets_json), \
+             model = COALESCE(?5, model), \
+             provider = COALESCE(?6, provider), \
+             endpoint_sha256 = COALESCE(?7, endpoint_sha256), \
+             route_json = COALESCE(?8, route_json), \
+             cwd = COALESCE(?9, cwd) \
+             WHERE id = ?1",
+            params![
+                id,
+                stamps.goal,
+                stamps.context,
+                toolsets_json,
+                stamps.model,
+                stamps.provider,
+                stamps.endpoint_sha256,
+                stamps.route_json,
+                stamps.cwd,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// CAS-claim a finished delegation for `continue` (upstream
+    /// `resumable.claim`: one guarded UPDATE, so two continues
+    /// never run one conversation twice). Wins only on a terminal
+    /// row holding no claim; the winner alone may later release or
+    /// clear it. `false` when the row is missing, non-terminal, or
+    /// already claimed.
+    pub fn claim_delegation_continue(&self, id: &str, token: &str) -> CronResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE delegations SET claim_owner = ?2 \
+             WHERE id = ?1 AND state IN ('done', 'failed', 'cancelled') \
+             AND claim_owner IS NULL",
+            params![id, token],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Hand a continue claim back (upstream `resumable.release`):
+    /// clears `claim_owner` only when `token` still owns it, leaving
+    /// the resume spec unconsumed for a later retry. `false` when
+    /// the row is missing or held by another token.
+    pub fn release_delegation_claim(&self, id: &str, token: &str) -> CronResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE delegations SET claim_owner = NULL \
+             WHERE id = ?1 AND claim_owner = ?2",
+            params![id, token],
+        )?;
+        Ok(changed == 1)
+    }
 }
 
 /// Delegation lifecycle state (persisted in the `delegations.state` column).
@@ -2357,6 +2475,34 @@ impl DelegationState {
     }
 }
 
+/// Phase-1 resume stamps for one delegation (see
+/// [`CronStore::set_delegation_stamps`]). Every field is optional;
+/// `None` means "not stamped" and never overwrites a stored value.
+/// `endpoint_sha256` holds ONLY the sha256 hex digest of the
+/// resolved base URL — never the URL or any key it might carry
+/// (upstream `resumable.endpoint_identity`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DelegationStamps {
+    /// The child's original goal, kept separate from the flattened
+    /// turn prompt in `prompt`.
+    pub goal: Option<String>,
+    /// The child's original context, when the task carried one.
+    pub context: Option<String>,
+    /// Effective toolset names applied to the child at spawn
+    /// (after resolution), decoded from `toolsets_json`.
+    pub toolsets: Option<Vec<String>>,
+    /// Model the child ran on.
+    pub model: Option<String>,
+    /// Resolved provider slug the child ran on.
+    pub provider: Option<String>,
+    /// sha256 hex digest (64 chars) of the resolved base URL.
+    pub endpoint_sha256: Option<String>,
+    /// Route JSON (wire/provider/model/digest) for rebuild checks.
+    pub route_json: Option<String>,
+    /// Working directory at spawn.
+    pub cwd: Option<String>,
+}
+
 /// One persisted delegation row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DelegationRecord {
@@ -2372,6 +2518,19 @@ pub struct DelegationRecord {
     pub created_ts: i64,
     pub started_ts: Option<i64>,
     pub finished_ts: Option<i64>,
+    /// Phase-1 resume stamps (see [`DelegationStamps`]); all `None`
+    /// on rows predating the stamp columns.
+    pub goal: Option<String>,
+    pub context: Option<String>,
+    pub toolsets: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub endpoint_sha256: Option<String>,
+    pub route_json: Option<String>,
+    pub cwd: Option<String>,
+    /// Live `continue` claim owner token; `Some` only between a
+    /// winning claim and its release/clear.
+    pub claim_owner: Option<String>,
 }
 
 /// Settle EVERY `claimed` attempt row of one job as `failed` with
@@ -2417,6 +2576,11 @@ fn fail_all_claimed_attempts(
 }
 
 fn delegation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationRecord> {
+    // A malformed toolsets_json (hand-edited row) reads as unstamped
+    // rather than failing every delegation read.
+    let toolsets: Option<Vec<String>> = row
+        .get::<_, Option<String>>(12)?
+        .and_then(|json| serde_json::from_str(&json).ok());
     Ok(DelegationRecord {
         id: row.get(0)?,
         prompt: row.get(1)?,
@@ -2428,6 +2592,15 @@ fn delegation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationRe
         started_ts: row.get(7)?,
         finished_ts: row.get(8)?,
         child_session_id: row.get(9)?,
+        goal: row.get(10)?,
+        context: row.get(11)?,
+        toolsets,
+        model: row.get(13)?,
+        provider: row.get(14)?,
+        endpoint_sha256: row.get(15)?,
+        route_json: row.get(16)?,
+        cwd: row.get(17)?,
+        claim_owner: row.get(18)?,
     })
 }
 
@@ -2987,5 +3160,216 @@ mod tests {
         assert!(store.create_job(&bad, &at(T0)).is_err());
         bad.workdir = Some("/nonexistent/hermes-cron-test-dir".to_owned());
         assert!(store.create_job(&bad, &at(T0)).is_err());
+    }
+
+    const TEST_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn stamped_delegation() -> DelegationStamps {
+        DelegationStamps {
+            goal: Some("write the parser".to_owned()),
+            context: Some("repo at /src".to_owned()),
+            toolsets: Some(vec!["file".to_owned(), "terminal".to_owned()]),
+            model: Some("parent-model".to_owned()),
+            provider: Some("openai".to_owned()),
+            endpoint_sha256: Some(TEST_DIGEST.to_owned()),
+            route_json: Some(
+                "{\"wire\":\"openai\",\"provider\":\"openai\",\"model\":\"parent-model\"}"
+                    .to_owned(),
+            ),
+            cwd: Some("/src".to_owned()),
+        }
+    }
+
+    #[test]
+    fn delegation_stamps_roundtrip_and_survive_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cron.db");
+        {
+            let store = CronStore::open(&db).expect("open");
+            let created = store
+                .create_delegation(
+                    "d-stamps",
+                    "flattened turn prompt",
+                    Some("parent-1"),
+                    &at(T0),
+                )
+                .expect("create");
+            // Fresh rows carry no stamps and no claim.
+            assert_eq!(created.goal, None);
+            assert_eq!(created.toolsets, None);
+            assert_eq!(created.claim_owner, None);
+            assert!(
+                store
+                    .set_delegation_stamps("d-stamps", &stamped_delegation())
+                    .expect("stamp"),
+                "known row stamps"
+            );
+            assert!(
+                !store
+                    .set_delegation_stamps("nope", &stamped_delegation())
+                    .expect("stamp unknown"),
+                "unknown row does not stamp"
+            );
+            let row = store.get_delegation("d-stamps").expect("get").expect("row");
+            assert_eq!(row.goal.as_deref(), Some("write the parser"));
+            assert_eq!(row.context.as_deref(), Some("repo at /src"));
+            assert_eq!(
+                row.toolsets,
+                Some(vec!["file".to_owned(), "terminal".to_owned()])
+            );
+            assert_eq!(row.model.as_deref(), Some("parent-model"));
+            assert_eq!(row.provider.as_deref(), Some("openai"));
+            assert_eq!(row.endpoint_sha256.as_deref(), Some(TEST_DIGEST));
+            assert_eq!(row.cwd.as_deref(), Some("/src"));
+            // The digest column holds 64 hex chars only — the raw
+            // endpoint it was derived from appears nowhere in the row.
+            let dump = format!("{row:?}");
+            assert!(!dump.contains("http"), "row dump leaks a URL: {dump}");
+            assert_eq!(TEST_DIGEST.len(), 64);
+            assert!(TEST_DIGEST.chars().all(|c| c.is_ascii_hexdigit()));
+            // A partial re-stamp leaves unstated fields untouched.
+            let partial = DelegationStamps {
+                model: Some("other-model".to_owned()),
+                ..DelegationStamps::default()
+            };
+            assert!(
+                store
+                    .set_delegation_stamps("d-stamps", &partial)
+                    .expect("restamp")
+            );
+            let row = store.get_delegation("d-stamps").expect("get").expect("row");
+            assert_eq!(row.model.as_deref(), Some("other-model"));
+            assert_eq!(row.goal.as_deref(), Some("write the parser"));
+            assert_eq!(row.endpoint_sha256.as_deref(), Some(TEST_DIGEST));
+        }
+        // True durability: reopen the same file and read stamps back.
+        let store = CronStore::open(&db).expect("reopen");
+        let row = store.get_delegation("d-stamps").expect("get").expect("row");
+        assert_eq!(row.goal.as_deref(), Some("write the parser"));
+        assert_eq!(row.context.as_deref(), Some("repo at /src"));
+        assert_eq!(
+            row.toolsets,
+            Some(vec!["file".to_owned(), "terminal".to_owned()])
+        );
+        assert_eq!(row.provider.as_deref(), Some("openai"));
+        assert_eq!(row.model.as_deref(), Some("other-model"));
+    }
+
+    #[test]
+    fn delegation_continue_claim_is_single_winner_and_token_fenced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        store
+            .create_delegation("d-claim", "prompt", Some("parent-1"), &at(T0))
+            .expect("create");
+        // Non-terminal rows cannot be claimed.
+        assert!(
+            !store
+                .claim_delegation_continue("d-claim", "tok-a")
+                .expect("claim pending"),
+            "pending row refuses the claim"
+        );
+        assert!(
+            store
+                .transition_delegation(
+                    "d-claim",
+                    DelegationState::Pending,
+                    DelegationState::Done,
+                    Some("result"),
+                    None,
+                    &at(T0 + 1),
+                )
+                .expect("finish"),
+        );
+        assert!(
+            store
+                .claim_delegation_continue("d-claim", "tok-a")
+                .expect("claim a")
+        );
+        // Exactly one claim wins; the loser sees false, never a row change.
+        assert!(
+            !store
+                .claim_delegation_continue("d-claim", "tok-b")
+                .expect("claim b"),
+            "second claim loses"
+        );
+        // Release is token-fenced: a stranger cannot hand the claim back.
+        assert!(
+            !store
+                .release_delegation_claim("d-claim", "tok-b")
+                .expect("release b"),
+            "non-owner release refused"
+        );
+        let row = store.get_delegation("d-claim").expect("get").expect("row");
+        assert_eq!(row.claim_owner.as_deref(), Some("tok-a"));
+        // Owner release leaves the spec unconsumed: a fresh claim wins.
+        assert!(
+            store
+                .release_delegation_claim("d-claim", "tok-a")
+                .expect("release a")
+        );
+        assert!(
+            store
+                .claim_delegation_continue("d-claim", "tok-b")
+                .expect("reclaim")
+        );
+        assert!(
+            store
+                .release_delegation_claim("d-claim", "tok-b")
+                .expect("release b2")
+        );
+        // Unknown ids claim and release false.
+        assert!(
+            !store
+                .claim_delegation_continue("nope", "tok")
+                .expect("claim nope")
+        );
+        assert!(
+            !store
+                .release_delegation_claim("nope", "tok")
+                .expect("release nope")
+        );
+    }
+
+    #[test]
+    fn legacy_delegations_table_gains_stamp_columns_on_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cron.db");
+        // A pre-stamp database: delegations without the phase-1
+        // columns (and without child_session_id), one finished row.
+        {
+            let conn = Connection::open(&db).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE delegations (\
+                     id TEXT PRIMARY KEY, prompt TEXT NOT NULL, parent_session TEXT, \
+                     state TEXT NOT NULL, result_text TEXT, error TEXT, \
+                     created_ts INTEGER NOT NULL, started_ts INTEGER, finished_ts INTEGER);\
+                 INSERT INTO delegations (id, prompt, parent_session, state, created_ts) \
+                     VALUES ('d-legacy', 'old prompt', 'parent-1', 'done', 100);",
+            )
+            .expect("seed legacy table");
+        }
+        let store = CronStore::open(&db).expect("open migrates");
+        let row = store.get_delegation("d-legacy").expect("get").expect("row");
+        assert_eq!(row.prompt, "old prompt");
+        assert_eq!(row.state, DelegationState::Done);
+        assert_eq!(row.child_session_id, None);
+        assert_eq!(row.goal, None);
+        assert_eq!(row.endpoint_sha256, None);
+        assert_eq!(row.claim_owner, None);
+        // The migrated row accepts stamps and a claim.
+        assert!(
+            store
+                .set_delegation_stamps("d-legacy", &stamped_delegation())
+                .expect("stamp")
+        );
+        assert!(
+            store
+                .claim_delegation_continue("d-legacy", "tok")
+                .expect("claim")
+        );
+        let row = store.get_delegation("d-legacy").expect("get").expect("row");
+        assert_eq!(row.goal.as_deref(), Some("write the parser"));
+        assert_eq!(row.claim_owner.as_deref(), Some("tok"));
     }
 }

@@ -19840,20 +19840,6 @@ fn write_stored_zip(
     Ok(out)
 }
 
-fn zip_u16(bytes: &[u8], at: usize) -> Result<u16, String> {
-    bytes
-        .get(at..at + 2)
-        .map(|s| u16::from_le_bytes([s[0], s[1]]))
-        .ok_or_else(|| "truncated zip archive".to_owned())
-}
-
-fn zip_u32(bytes: &[u8], at: usize) -> Result<u32, String> {
-    bytes
-        .get(at..at + 4)
-        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-        .ok_or_else(|| "truncated zip archive".to_owned())
-}
-
 /// Validate one zip member name for restore: relative POSIX path,
 /// no anchors, no `..`, no backslashes.
 fn validate_zip_member_name(name: &str) -> Result<(), String> {
@@ -19871,79 +19857,65 @@ fn validate_zip_member_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Read a stored-format zip archive. Deflated members (what
-/// upstream Python writes) are refused with an explicit notice —
-/// never silently mis-read. CRC and sizes are verified per
-/// member; names pass [`validate_zip_member_name`].
+/// Read a backup zip archive via `ZipArchive`: stored and
+/// deflated members (what upstream Python and `hermes backup`
+/// write) are accepted; any other compression method is refused
+/// by name. Names pass [`validate_zip_member_name`], symlink
+/// members are refused, and each member's CRC and size are
+/// verified (the zip reader checks CRC at end of stream; the
+/// explicit CRC-32 comparison here keeps the refusal wording
+/// stable). The caller enforces the archive-size cap.
 fn read_stored_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    const CENTRAL_SIG: u32 = 0x0201_4B50;
-    const LOCAL_SIG: u32 = 0x0403_4B50;
-    const EOCD_SIG: u32 = 0x0605_4B50;
-    // Locate the End Of Central Directory record from the tail.
-    let tail_start = bytes.len().saturating_sub(65_557);
-    let mut eocd: Option<usize> = None;
-    let mut at = bytes.len();
-    while at > tail_start {
-        at -= 1;
-        if zip_u32(bytes, at) == Ok(EOCD_SIG) {
-            eocd = Some(at);
-            break;
-        }
-    }
-    let eocd = eocd.ok_or_else(|| "not a zip archive (no end-of-directory record)".to_owned())?;
-    let count = zip_u16(bytes, eocd + 10)? as usize;
-    let cd_size = zip_u32(bytes, eocd + 12)? as usize;
-    let cd_offset = zip_u32(bytes, eocd + 16)? as usize;
-    if cd_offset
-        .checked_add(cd_size)
-        .is_none_or(|end| end > bytes.len())
-    {
-        return Err("corrupt zip archive (central directory out of bounds)".to_owned());
-    }
+    use std::io::Read as _;
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|e| format!("not a readable zip archive: {e}"))?;
     let mut entries = Vec::new();
-    let mut cursor = cd_offset;
-    for _ in 0..count {
-        if zip_u32(bytes, cursor)? != CENTRAL_SIG {
-            return Err("corrupt zip archive (bad central directory entry)".to_owned());
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| format!("corrupt zip archive (entry {index}): {e}"))?;
+        let name = entry
+            .name()
+            .map_err(|e| format!("corrupt zip entry {index} (bad name): {e}"))?
+            .into_owned();
+        // Directory records carry no data; validation below would
+        // reject their trailing slash, so skip them explicitly.
+        if entry.is_dir() {
+            continue;
         }
-        let method = zip_u16(bytes, cursor + 10)?;
-        let crc = zip_u32(bytes, cursor + 16)?;
-        let comp_size = zip_u32(bytes, cursor + 20)? as usize;
-        let uncomp_size = zip_u32(bytes, cursor + 24)? as usize;
-        let name_len = zip_u16(bytes, cursor + 28)? as usize;
-        let extra_len = zip_u16(bytes, cursor + 30)? as usize;
-        let comment_len = zip_u16(bytes, cursor + 32)? as usize;
-        let local_offset = zip_u32(bytes, cursor + 42)? as usize;
-        let name_start = cursor + 46;
-        let name_bytes = bytes
-            .get(name_start..name_start + name_len)
-            .ok_or_else(|| "truncated zip archive".to_owned())?;
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
         validate_zip_member_name(&name)?;
-        if method != 0 {
+        if entry.is_symlink() {
             return Err(format!(
-                "backup entry '{name}' uses compression method {method}; only stored (uncompressed) backups can be imported in this build"
+                "backup entry '{name}' is a symlink; refusing to import it"
             ));
         }
-        if comp_size != uncomp_size {
-            return Err(format!("corrupt zip entry '{name}' (stored size mismatch)"));
+        match entry.compression() {
+            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated => {}
+            other => {
+                return Err(format!(
+                    "backup entry '{name}' uses unsupported compression method {other}; only stored and deflated backups can be imported"
+                ));
+            }
         }
-        if zip_u32(bytes, local_offset)? != LOCAL_SIG {
-            return Err(format!("corrupt zip entry '{name}' (bad local header)"));
+        let expected_crc = entry.crc32();
+        let expected_size = entry.size();
+        let mut data = Vec::new();
+        entry
+            .read_to_end(&mut data)
+            .map_err(|e| format!("backup entry '{name}' failed to read (corrupt archive): {e}"))?;
+        if data.len() as u64 != expected_size {
+            return Err(format!(
+                "corrupt zip entry '{name}' (size mismatch: read {} bytes, header says {expected_size})",
+                data.len()
+            ));
         }
-        let local_name_len = zip_u16(bytes, local_offset + 26)? as usize;
-        let local_extra_len = zip_u16(bytes, local_offset + 28)? as usize;
-        let data_start = local_offset + 30 + local_name_len + local_extra_len;
-        let data = bytes
-            .get(data_start..data_start + comp_size)
-            .ok_or_else(|| format!("truncated zip entry '{name}'"))?;
-        if crc32_ieee(data) != crc {
+        if crc32_ieee(&data) != expected_crc {
             return Err(format!(
                 "backup entry '{name}' failed its CRC check; nothing was restored"
             ));
         }
-        entries.push((name, data.to_vec()));
-        cursor = name_start + name_len + extra_len + comment_len;
+        entries.push((name, data));
     }
     Ok(entries)
 }
@@ -20033,7 +20005,7 @@ fn backup_zip_sync(
     Ok((dest, entries.len()))
 }
 
-/// `/backup import`: validate a stored-format backup zip and
+/// `/backup import`: validate a backup zip (stored or deflated) and
 /// restore it into a fresh staging directory under
 /// `<profile>/backups/restored-<ts>/`. Live profile files are
 /// NEVER overwritten by import (the holder may be open on
@@ -28814,7 +28786,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_zip_roundtrip_crc_traversal_and_deflated_refused() {
+    fn backup_zip_roundtrip_crc_traversal_and_deflated() {
         // CRC known vector: crc32("123456789") = 0xCBF43926.
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
         let entries = vec![
@@ -28836,7 +28808,25 @@ mod tests {
         assert!(validate_zip_member_name("/abs/path").is_err());
         assert!(validate_zip_member_name("a\\b").is_err());
         assert!(validate_zip_member_name("ok/path.txt").is_ok());
-        // Deflated member (crafted method 8) refused explicitly.
+        // Real deflated members (what upstream Python writes and
+        // `hermes backup` now writes) import with contents intact.
+        {
+            use std::io::Write as _;
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(6));
+            writer.start_file("config.yaml", options).expect("entry");
+            writer.write_all(b"name: deflated\n").expect("content");
+            let deflated_bytes = writer.finish().expect("finish").into_inner();
+            let back = read_stored_zip(&deflated_bytes).expect("deflated unzip");
+            assert_eq!(
+                back,
+                vec![("config.yaml".to_owned(), b"name: deflated\n".to_vec())]
+            );
+        }
+        // A fake deflated member (method patched onto stored
+        // bytes) is refused: the payload does not inflate.
         let mut deflated =
             write_stored_zip(&[("config.yaml".to_owned(), b"x".to_vec())], time, date)
                 .expect("zip");
@@ -28848,8 +28838,8 @@ mod tests {
             .position(|w| w == [0x50, 0x4B, 0x01, 0x02])
             .expect("central");
         deflated[central_at + 10] = 8;
-        let err = read_stored_zip(&deflated).expect_err("deflated refused");
-        assert!(err.contains("compression method 8"), "{err}");
+        let err = read_stored_zip(&deflated).expect_err("fake deflated refused");
+        assert!(err.contains("config.yaml"), "{err}");
         // DOS clamp: epoch 0 -> 1980-01-01.
         let (time0, date0) = zip_dos_datetime(0);
         assert_eq!(date0 & 0x1F, 1);

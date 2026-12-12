@@ -667,6 +667,86 @@ pub fn export_snapshot(
     })
 }
 
+/// WAL-safe snapshot of any SQLite database file `src` into a fresh
+/// owner-only staged file `dst`, via SQLite's online backup API from
+/// a read-only source connection (the Python `_safe_copy_db` shape,
+/// `hermes_cli/backup_sqlite.py`). The whole-home backup path
+/// (`hermes backup`) snapshots every `*.db` member this way — never
+/// a raw copy of the live file plus its `-wal`/`-shm` sidecars —
+/// streaming the staged copy into the archive and deleting it after.
+///
+/// Unlike [`export_snapshot`] this takes no holder and no writer
+/// lease: the caller owns path discipline (the source must already
+/// be inside the selected Rust profile home; this helper only
+/// refuses the Python live database path itself). Databases named
+/// as another component's store are snapshotted too — a profile
+/// backup covers every `*.db` it collects. `dst` must not exist; it
+/// is created `0600` on Unix before SQLite writes its first byte
+/// and removed (with sidecars) on any failure. Returns the staged
+/// file size in bytes.
+pub fn snapshot_db_readonly(src: &Path, dst: &Path) -> PortabilityResult<u64> {
+    if is_python_live_db_path(src) {
+        return Err(PortabilityError::RefusedPath {
+            path: src.to_path_buf(),
+            reason: "path is the Python live database; Rust owns its own profile DB and imports into it instead",
+        });
+    }
+    let snapshot = || -> PortabilityResult<u64> {
+        // Reject non-databases up front: the backup API would fail
+        // mid-copy, and an explicit header check names the file.
+        // A zero-byte file is a valid empty database to SQLite.
+        let mut header = [0u8; 16];
+        {
+            use std::io::Read as _;
+            let mut file = fs::File::open(src)?;
+            let read = file.read(&mut header)?;
+            if read == 16 && &header != b"SQLite format 3\0" {
+                return Err(PortabilityError::InvalidSnapshot {
+                    path: src.to_path_buf(),
+                    reason: "not a SQLite database (bad header)".to_owned(),
+                });
+            }
+            if read != 0 && read != 16 {
+                return Err(PortabilityError::InvalidSnapshot {
+                    path: src.to_path_buf(),
+                    reason: "not a SQLite database (truncated header)".to_owned(),
+                });
+            }
+        }
+        // Create the staged inode owner-only (and exclusively)
+        // before SQLite writes to it, mirroring Python's
+        // `O_CREAT|O_EXCL, 0600` staging create.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(dst)?;
+        let src_conn = Connection::open_with_flags(
+            src,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        src_conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let mut dst_conn = Connection::open(dst)?;
+        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+        backup.run_to_completion(256, std::time::Duration::from_millis(100), None)?;
+        drop(backup);
+        drop(dst_conn);
+        drop(src_conn);
+        sync_file(dst)?;
+        Ok(fs::metadata(dst)?.len())
+    };
+    match snapshot() {
+        Ok(size) => Ok(size),
+        Err(err) => {
+            remove_db_files(dst);
+            Err(err)
+        }
+    }
+}
+
 /// Snapshot one session and its whole descendant subtree to a fresh
 /// owned database at `output_path`: the session rows (parents before
 /// children), their referenced `system_prompts`, and every message

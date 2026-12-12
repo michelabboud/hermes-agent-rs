@@ -1355,18 +1355,144 @@ impl Transport for CodexRefreshingTransport {
     }
 }
 
+use hermes_providers::{
+    AttemptOutcome, CooldownKind, CredentialStatus, FailureOutcome, PoolEntryState, PoolStrategy,
+};
+use std::collections::{BTreeMap, HashMap};
+
 /// One `auth.json` `credential_pool` entry resolved for transport
-/// construction. `label` is the entry id/source (never the
-/// secret); `secret` is the pooled credential; `base_url` is the
-/// entry's own endpoint override when present.
+/// construction, carrying the full persisted pool state Python's
+/// `PooledCredential` drives selection/cooldowns from
+/// (`credential_pool.py:212`). `label` is the entry id/source
+/// (never the secret); `secret` is the pooled credential;
+/// `base_url` is the entry's own endpoint override when present.
+/// `row_index` indexes the entry's row in the profile's
+/// `auth.json` `credential_pool[<slug>]` array (`None` for an
+/// env-seeded entry that exists only in memory this turn), which
+/// is how locked persistence finds its row again without ever
+/// writing a secret.
 struct PoolCredential {
     label: String,
     secret: String,
     base_url: Option<String>,
+    id: String,
+    source: String,
+    priority: i64,
+    request_count: u64,
+    status: CredentialStatus,
+    last_status_at: Option<f64>,
+    last_error_code: Option<u16>,
+    last_error_reason: Option<String>,
+    last_error_message: Option<String>,
+    last_error_reset_at: Option<f64>,
+    failure_reason: Option<String>,
+    cooldown_kind: Option<CooldownKind>,
+    transient_strikes: Option<u32>,
+    transient_at: Option<f64>,
+    model_cooldowns: BTreeMap<String, f64>,
+    model_cooldown_kinds: BTreeMap<String, CooldownKind>,
+    row_index: Option<usize>,
+}
+
+impl std::fmt::Debug for PoolCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolCredential")
+            .field("label", &self.label)
+            .field("secret", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .field("id", &self.id)
+            .field("source", &self.source)
+            .field("priority", &self.priority)
+            .field("request_count", &self.request_count)
+            .field("status", &self.status.as_str())
+            .field("row_index", &self.row_index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PoolCredential {
+    /// Python `_is_manual_source` (`credential_pool.py:369`):
+    /// `manual` or `manual:<kind>` (trimmed, lowercased).
+    fn is_manual(&self) -> bool {
+        let source = self.source.trim().to_ascii_lowercase();
+        source == "manual" || source.starts_with("manual:")
+    }
+
+    /// Project this credential's persisted state into the pure
+    /// pool logic's [`PoolEntryState`] (no secret material crosses;
+    /// `fingerprint` is the caller-assigned same-secret group key).
+    fn state(&self, fingerprint: Option<String>) -> PoolEntryState {
+        let mut state = PoolEntryState::new(self.id.clone(), self.priority);
+        state.secret_fingerprint = fingerprint;
+        state.request_count = self.request_count;
+        state.status = self.status;
+        state.last_status_at = self.last_status_at;
+        state.last_error_code = self.last_error_code;
+        state.last_error_reason = self.last_error_reason.clone();
+        state.last_error_message = self.last_error_message.clone();
+        state.last_error_reset_at = self.last_error_reset_at;
+        state.failure_reason = self.failure_reason.clone();
+        state.cooldown_kind = self.cooldown_kind;
+        state.transient_strikes = self.transient_strikes;
+        state.transient_at = self.transient_at;
+        state.model_cooldowns.clone_from(&self.model_cooldowns);
+        state
+            .model_cooldown_kinds
+            .clone_from(&self.model_cooldown_kinds);
+        state
+    }
+
+    /// Write pure-logic state fields back onto this credential
+    /// (secret, label, base URL, and row identity never change).
+    fn apply_state(&mut self, state: &PoolEntryState) {
+        self.priority = state.priority;
+        self.request_count = state.request_count;
+        self.status = state.status;
+        self.last_status_at = state.last_status_at;
+        self.last_error_code = state.last_error_code;
+        self.last_error_reason.clone_from(&state.last_error_reason);
+        self.last_error_message
+            .clone_from(&state.last_error_message);
+        self.last_error_reset_at = state.last_error_reset_at;
+        self.failure_reason.clone_from(&state.failure_reason);
+        self.cooldown_kind = state.cooldown_kind;
+        self.transient_strikes = state.transient_strikes;
+        self.transient_at = state.transient_at;
+        self.model_cooldowns.clone_from(&state.model_cooldowns);
+        self.model_cooldown_kinds
+            .clone_from(&state.model_cooldown_kinds);
+    }
+}
+
+/// Caller-side same-secret group keys for `credentials`, in
+/// parallel: entries sharing a non-empty secret share a key
+/// (`pool-secret-group-<n>` by first-seen order), so pure-logic
+/// failure marking finds siblings without the state ever holding
+/// secret material. Secret-less entries get no key (they mark
+/// only themselves).
+fn pool_secret_fingerprints(credentials: &[PoolCredential]) -> Vec<Option<String>> {
+    let mut groups: HashMap<&str, String> = HashMap::new();
+    credentials
+        .iter()
+        .map(|credential| {
+            if credential.secret.is_empty() {
+                return None;
+            }
+            let group = groups.len();
+            Some(
+                groups
+                    .entry(credential.secret.as_str())
+                    .or_insert_with(|| format!("pool-secret-group-{group}"))
+                    .clone(),
+            )
+        })
+        .collect()
 }
 
 /// Credential-pool entries for `provider_slug` (`openai` /
-/// `anthropic`) from the profile's `auth.json`, in file order.
+/// `anthropic`) from the profile's `auth.json`, in priority
+/// order (anthropic: manual-first re-ranked, then env-seeded
+/// candidates appended by [`pool_candidates_at`]).
 /// Upstream stores every pooled credential — OAuth access tokens
 /// and manual API keys alike — in the entry's `access_token`
 /// field (`api_key` is read as a fallback spelling). Entries
@@ -1384,31 +1510,871 @@ fn pool_credentials_at(profile_home: &Path, provider_slug: &str) -> Vec<PoolCred
     else {
         return Vec::new();
     };
-    let text_of = |entry: &serde_json::Value, fields: &[&str]| -> Option<String> {
-        // Blank preferred spelling falls through to the next field
-        // (a blank `access_token` must not mask a usable `api_key`).
-        fields.iter().find_map(|f| {
-            entry
-                .get(*f)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })
-    };
     let mut out = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
-        let Some(secret) = text_of(entry, &["access_token", "api_key"]) else {
+        if !entry.is_object() {
             continue;
-        };
-        let label = text_of(entry, &["id", "source"]).unwrap_or_else(|| format!("pool-{index}"));
+        }
+        let source = pool_text_of(entry, &["source"]).unwrap_or_else(|| "manual".to_owned());
+        let secret = pool_text_of(entry, &["access_token", "api_key"]);
+        // Secret-less rows cannot rung; `env:` reference rows are
+        // the exception (hydrated later from the named variable).
+        match &secret {
+            Some(_) => {}
+            None if source.starts_with("env:") => {}
+            None => continue,
+        }
+        let id_from = pool_text_of(entry, &["id"]);
+        let label = id_from
+            .clone()
+            .or_else(|| pool_text_of(entry, &["source"]))
+            .unwrap_or_else(|| format!("pool-{index}"));
+        let model_cooldowns: BTreeMap<String, f64> = entry
+            .get("model_cooldowns")
+            .and_then(serde_json::Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(model, until)| until.as_f64().map(|u| (model.clone(), u)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let model_cooldown_kinds: BTreeMap<String, CooldownKind> = entry
+            .get("model_cooldown_kinds")
+            .and_then(serde_json::Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(model, kind)| {
+                        kind.as_str()
+                            .and_then(|k| CooldownKind::parse(Some(k)))
+                            .map(|k| (model.clone(), k))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         out.push(PoolCredential {
             label,
-            secret,
-            base_url: text_of(entry, &["base_url", "inference_base_url"]),
+            secret: secret.unwrap_or_default(),
+            base_url: pool_text_of(entry, &["base_url", "inference_base_url"]),
+            id: id_from.unwrap_or_else(|| format!("{provider_slug}-row-{index}")),
+            source,
+            priority: entry
+                .get("priority")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+            request_count: entry
+                .get("request_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            status: match entry.get("last_status").and_then(serde_json::Value::as_str) {
+                Some("exhausted") => CredentialStatus::Exhausted,
+                Some("dead") => CredentialStatus::Dead,
+                _ => CredentialStatus::Ok,
+            },
+            last_status_at: pool_timestamp_of(entry.get("last_status_at")),
+            last_error_code: entry
+                .get("last_error_code")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok()),
+            last_error_reason: pool_text_of(entry, &["last_error_reason"]),
+            last_error_message: pool_text_of(entry, &["last_error_message"]),
+            last_error_reset_at: pool_timestamp_of(entry.get("last_error_reset_at")),
+            failure_reason: pool_text_of(entry, &["failure_reason"]),
+            cooldown_kind: CooldownKind::parse(
+                entry
+                    .get("cooldown_kind")
+                    .and_then(serde_json::Value::as_str),
+            ),
+            transient_strikes: entry
+                .get("transient_strikes")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok()),
+            transient_at: pool_timestamp_of(entry.get("transient_at")),
+            model_cooldowns,
+            model_cooldown_kinds,
+            row_index: Some(index),
         });
     }
+    sort_pool_credentials(provider_slug, &mut out);
     out
+}
+
+/// Trimmed non-empty string field from a pool row (blank preferred
+/// spelling falls through to the next field, so a blank
+/// `access_token` must not mask a usable `api_key`).
+fn pool_text_of(entry: &serde_json::Value, fields: &[&str]) -> Option<String> {
+    fields.iter().find_map(|f| {
+        entry
+            .get(*f)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+/// Epoch-seconds field: a JSON number, a numeric string, or an
+/// ISO-8601 UTC string (Python rows may carry either spelling).
+fn pool_timestamp_of(value: Option<&serde_json::Value>) -> Option<f64> {
+    match value {
+        Some(serde_json::Value::Number(number)) => number.as_f64(),
+        Some(serde_json::Value::String(text)) => {
+            let trimmed = text.trim();
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .or_else(|| parse_iso_utc(trimmed))
+        }
+        _ => None,
+    }
+}
+
+/// Days-from-civil (Howard Hinnant's algorithm), the inverse of
+/// the arithmetic in [`iso_from_unix_local`].
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parse `YYYY-MM-DDTHH:MM:SS(.frac)?(Z|offset)?` to epoch seconds.
+fn parse_iso_utc(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
+    let year = digits(0..4)?;
+    let month = digits(5..7)? as u32;
+    let day = digits(8..10)? as u32;
+    let hour = digits(11..13)?;
+    let minute = digits(14..16)?;
+    let second = digits(17..19)?;
+    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60
+    {
+        return None;
+    }
+    let mut rest = text.get(19..).unwrap_or("");
+    let mut fraction = 0.0f64;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let len = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        if len > 0 {
+            fraction = after_dot[..len].parse::<f64>().ok()? / 10f64.powi(len as i32);
+        }
+        rest = &after_dot[len..];
+    }
+    let offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.len() >= 6
+        && rest.as_bytes().get(3) == Some(&b':')
+    {
+        let sign: i64 = if rest.starts_with('-') { -1 } else { 1 };
+        let off_hour: i64 = rest.get(1..3)?.parse().ok()?;
+        let off_min: i64 = rest.get(4..6)?.parse().ok()?;
+        sign * (off_hour * 3600 + off_min * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    Some((days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs) as f64 + fraction)
+}
+
+/// Python `_ANTHROPIC_SOURCE_RANK` (`credential_pool.py:2290`):
+/// seeded-source precedence for the anthropic priority re-rank.
+fn anthropic_source_rank(source: &str) -> usize {
+    match source.trim() {
+        "env:ANTHROPIC_TOKEN" => 0,
+        "env:CLAUDE_CODE_OAUTH_TOKEN" => 1,
+        "hermes_pkce" => 2,
+        "claude_code" => 3,
+        "env:ANTHROPIC_API_KEY" => 4,
+        _ => 5,
+    }
+}
+
+/// Order pool credentials by priority (stable), applying the
+/// anthropic manual-first re-rank (`_normalize_pool_priorities`,
+/// `credential_pool.py:2297`) for the anthropic slug: manual
+/// sources first by priority, then seeded sources by
+/// (`_ANTHROPIC_SOURCE_RANK`, priority, label), renumbered
+/// `0..n-1`. Other slugs keep stored priorities (file order on
+/// ties, as before).
+fn sort_pool_credentials(provider_slug: &str, credentials: &mut [PoolCredential]) {
+    if provider_slug == "anthropic" {
+        let mut order: Vec<usize> = (0..credentials.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (left, right) = (&credentials[a], &credentials[b]);
+            match (left.is_manual(), right.is_manual()) {
+                (true, true) => left.priority.cmp(&right.priority),
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (false, false) => (
+                    anthropic_source_rank(&left.source),
+                    left.priority,
+                    &left.label,
+                )
+                    .cmp(&(
+                        anthropic_source_rank(&right.source),
+                        right.priority,
+                        &right.label,
+                    )),
+            }
+        });
+        for (priority, &index) in order.iter().enumerate() {
+            credentials[index].priority = priority as i64;
+        }
+    }
+    credentials.sort_by_key(|credential| credential.priority);
+}
+
+/// Configured pool selection strategy for `provider_slug` from
+/// the raw profile config `credential_pool_strategies[<slug>]`
+/// (Python `get_pool_strategy`, `credential_pool.py:532`): the
+/// wire slug (`openai` / `anthropic`) is the key; absent, empty,
+/// or unsupported values fall back to fill-first (the pure parse
+/// in `hermes-providers`). Custom-provider pool keys
+/// (`custom:<name>`) are not constructed by the supported wires,
+/// so they never reach this reader.
+fn pool_strategy_at(profile_home: &Path, provider_slug: &str) -> PoolStrategy {
+    let configured = raw_profile_config_at(profile_home).and_then(|raw| {
+        raw.get("credential_pool_strategies")?
+            .get(provider_slug)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    });
+    PoolStrategy::parse(configured.as_deref())
+}
+
+/// Env-seeded pool candidates for `wire`: one `env:<VAR>` entry
+/// per set key variable (wire alias order; anthropic follows
+/// Python's seed order `credential_pool.py:2678`, including
+/// numbered `VAR_2`/`VAR_3` siblings while they resolve, as in
+/// `_env_key_var_candidates`). Each new entry takes the next
+/// priority after the disk rows (`_next_priority`,
+/// `_upsert_entry`), so env keys compete by priority instead of
+/// the old unconditional first rung; the anthropic re-rank in
+/// [`sort_pool_credentials`] then applies. Entries exist only in
+/// memory (`row_index: None`): their secrets are never written
+/// to `auth.json`.
+fn env_seeded_credentials(
+    wire: JudgeWire,
+    secrets: &ProfileSecrets,
+    disk: &[PoolCredential],
+) -> Vec<PoolCredential> {
+    let base_vars: &[&str] = match wire {
+        JudgeWire::OpenAi => &JUDGE_OPENAI_KEY_ENVS,
+        JudgeWire::Anthropic => &[
+            "ANTHROPIC_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+        ],
+        JudgeWire::Codex => &[],
+    };
+    let resolved = |name: &str| -> Option<String> {
+        secrets
+            .get(name)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let mut next_priority = disk
+        .iter()
+        .map(|c| c.priority)
+        .max()
+        .map_or(0, |max| max + 1);
+    let mut out = Vec::new();
+    for base in base_vars {
+        let mut name = (*base).to_owned();
+        while let Some(secret) = resolved(&name) {
+            let source = format!("env:{name}");
+            out.push(PoolCredential {
+                label: source.clone(),
+                secret,
+                base_url: None,
+                id: source.clone(),
+                source,
+                priority: next_priority,
+                request_count: 0,
+                status: CredentialStatus::Ok,
+                last_status_at: None,
+                last_error_code: None,
+                last_error_reason: None,
+                last_error_message: None,
+                last_error_reset_at: None,
+                failure_reason: None,
+                cooldown_kind: None,
+                transient_strikes: None,
+                transient_at: None,
+                model_cooldowns: BTreeMap::new(),
+                model_cooldown_kinds: BTreeMap::new(),
+                row_index: None,
+            });
+            next_priority += 1;
+            // Numbered siblings (`VAR_2`, `VAR_3`, ...) continue
+            // the sequence until the first that does not resolve.
+            let suffix = name.rsplit('_').next().and_then(|s| s.parse::<u64>().ok());
+            name = match suffix {
+                Some(n) => format!(
+                    "{}_{}",
+                    name.rsplit_once('_').map(|(head, _)| head).unwrap_or(&name),
+                    n + 1
+                ),
+                None => format!("{name}_2"),
+            };
+        }
+    }
+    out
+}
+
+/// All pool candidates for a turn on `wire`: disk rows (with
+/// `env:` reference rows hydrated from the secrets snapshot,
+/// Python-style re-hydration on load) plus env-seeded entries,
+/// ordered per [`sort_pool_credentials`]. Secret-less rows that
+/// could not hydrate drop out (they cannot rung or mark).
+fn pool_candidates_at(
+    profile_home: &Path,
+    provider_slug: &str,
+    wire: JudgeWire,
+    secrets: &ProfileSecrets,
+) -> Vec<PoolCredential> {
+    let mut disk = pool_credentials_at(profile_home, provider_slug);
+    for credential in &mut disk {
+        if credential.secret.is_empty()
+            && let Some(var) = credential.source.strip_prefix("env:")
+            && let Some(secret) = secrets
+                .get(var.trim())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        {
+            credential.secret = secret.to_owned();
+        }
+    }
+    let seeded = env_seeded_credentials(wire, secrets, &disk);
+    let mut candidates: Vec<PoolCredential> = disk
+        .into_iter()
+        .chain(seeded)
+        .filter(|c| !c.secret.is_empty())
+        .collect();
+    sort_pool_credentials(provider_slug, &mut candidates);
+    candidates
+}
+
+/// Prepared primary pool for one turn: credentials and their
+/// parallel pure-logic states (expired benches already cleared
+/// into both), plus the state indices the configured strategy
+/// would try first, in order. `ordered` includes same-secret
+/// sibling states; rung construction dedups by secret (see
+/// [`rung_indices_in_order`]) while marking still sees every
+/// sibling.
+struct PreparedPool {
+    credentials: Vec<PoolCredential>,
+    states: Vec<PoolEntryState>,
+    ordered: Vec<usize>,
+    cleared: bool,
+}
+
+/// Project `credentials` to pure states, clear expired benches
+/// at `now` (the sole-credential flag is pool-wide: at most one
+/// non-DEAD entry), write cleared fields back, and order the
+/// available entries by `strategy` for `model`.
+fn prepare_pool(
+    credentials: Vec<PoolCredential>,
+    strategy: PoolStrategy,
+    model: Option<&str>,
+    now: f64,
+) -> PreparedPool {
+    let fingerprints = pool_secret_fingerprints(&credentials);
+    let mut states: Vec<PoolEntryState> = credentials
+        .iter()
+        .zip(fingerprints)
+        .map(|(credential, fingerprint)| credential.state(fingerprint))
+        .collect();
+    let sole = hermes_providers::is_sole_credential(&states);
+    let mut credentials = credentials;
+    let mut cleared = false;
+    for (index, state) in states.iter_mut().enumerate() {
+        if state.clear_if_expired(now, sole) {
+            credentials[index].apply_state(state);
+            cleared = true;
+        }
+    }
+    let ordered = hermes_providers::ordered_indices(&states, now, model, strategy);
+    PreparedPool {
+        credentials,
+        states,
+        ordered,
+        cleared,
+    }
+}
+
+/// State indices that become rungs, in strategy order: the first
+/// (lowest-priority-ordered) entry per distinct secret. Siblings
+/// sharing a secret stay in `PreparedPool::states` for marking
+/// and persistence but are not rung twice.
+fn rung_indices_in_order(prepared: &PreparedPool) -> Vec<usize> {
+    let mut seen: HashSet<String> = HashSet::new();
+    prepared
+        .ordered
+        .iter()
+        .copied()
+        .filter(|&index| seen.insert(prepared.credentials[index].secret.clone()))
+        .collect()
+}
+
+/// Finite f64 as a JSON value, else null (a non-finite epoch is a
+/// corrupt row, never written back as a value).
+fn pool_number_or_null(value: Option<f64>) -> serde_json::Value {
+    match value.filter(|v| v.is_finite()) {
+        Some(v) => serde_json::json!(v),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn pool_string_or_null(value: Option<&str>) -> serde_json::Value {
+    match value {
+        Some(v) => serde_json::Value::String(v.to_owned()),
+        None => serde_json::Value::Null,
+    }
+}
+
+/// Write one pure-logic state's persisted fields onto its
+/// `auth.json` pool row in place: known pool fields only, every
+/// other field on the row (secrets, plugin metadata, unknown
+/// keys) is left byte-for-byte as parsed.
+fn pool_row_from_state(
+    row: &mut serde_json::Map<String, serde_json::Value>,
+    state: &PoolEntryState,
+) {
+    row.insert(
+        "priority".to_owned(),
+        serde_json::Value::Number(state.priority.into()),
+    );
+    row.insert(
+        "request_count".to_owned(),
+        serde_json::Value::Number(state.request_count.into()),
+    );
+    row.insert(
+        "last_status".to_owned(),
+        serde_json::Value::String(state.status.as_str().to_owned()),
+    );
+    row.insert(
+        "last_status_at".to_owned(),
+        pool_number_or_null(state.last_status_at),
+    );
+    row.insert(
+        "last_error_code".to_owned(),
+        match state.last_error_code {
+            Some(code) => serde_json::Value::Number(code.into()),
+            None => serde_json::Value::Null,
+        },
+    );
+    row.insert(
+        "last_error_reason".to_owned(),
+        pool_string_or_null(state.last_error_reason.as_deref()),
+    );
+    row.insert(
+        "last_error_message".to_owned(),
+        pool_string_or_null(state.last_error_message.as_deref()),
+    );
+    row.insert(
+        "last_error_reset_at".to_owned(),
+        pool_number_or_null(state.last_error_reset_at),
+    );
+    row.insert(
+        "failure_reason".to_owned(),
+        pool_string_or_null(state.failure_reason.as_deref()),
+    );
+    row.insert(
+        "cooldown_kind".to_owned(),
+        match state.cooldown_kind {
+            Some(kind) => serde_json::Value::String(kind.as_str().to_owned()),
+            None => serde_json::Value::Null,
+        },
+    );
+    row.insert(
+        "transient_strikes".to_owned(),
+        match state.transient_strikes {
+            Some(n) => serde_json::Value::Number(n.into()),
+            None => serde_json::Value::Null,
+        },
+    );
+    row.insert(
+        "transient_at".to_owned(),
+        pool_number_or_null(state.transient_at),
+    );
+    if state.model_cooldowns.is_empty() {
+        row.remove("model_cooldowns");
+    } else {
+        row.insert(
+            "model_cooldowns".to_owned(),
+            serde_json::Value::Object(
+                state
+                    .model_cooldowns
+                    .iter()
+                    .filter(|(_, until)| until.is_finite())
+                    .map(|(model, until)| (model.clone(), serde_json::json!(*until)))
+                    .collect(),
+            ),
+        );
+    }
+    if state.model_cooldown_kinds.is_empty() {
+        row.remove("model_cooldown_kinds");
+    } else {
+        row.insert(
+            "model_cooldown_kinds".to_owned(),
+            serde_json::Value::Object(
+                state
+                    .model_cooldown_kinds
+                    .iter()
+                    .map(|(model, kind)| (model.clone(), serde_json::json!(kind.as_str())))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+/// Persist `states` (matched to `auth.json` rows by `row_identities`:
+/// state id -> `credential_pool[provider_slug]` row index) back to
+/// the profile's own `auth.json` — the selected Rust profile home
+/// only, never a Python root or sibling profile.
+///
+/// Write contract (reused, not reinvented): the daemon's
+/// `update_auth_store` (`dashboard_api_oauth.rs:1075`) is a bare
+/// load-mutate-tmp+rename with NO lock, and it lives in
+/// `hermes-daemon`, which this crate cannot depend on (module
+/// doc). So this mirrors turn_factory's existing
+/// `persist_codex_tokens` read-modify-write shape but serializes
+/// it on the shared `hermes-config` flock
+/// ([`hermes_config::ConfigWriteLock`], `<home>/config.yaml.lock`)
+/// plus that crate's mode-preserving atomic write — never an
+/// unlocked parallel write. The lock is held only across
+/// re-read/mutate/write of this one file; callers snapshot states
+/// first and release any in-process lock before calling, so the
+/// ordering is always: in-process state lock (released) -> file
+/// flock -> atomic rename. Env-seeded entries (`row_index: None`)
+/// are skipped: no row is created for them and no env secret is
+/// ever written into a pool row. Unknown row fields survive
+/// because the whole store is re-read and only known pool fields
+/// on matched rows are mutated.
+fn persist_pool_states(
+    profile_home: &Path,
+    provider_slug: &str,
+    states: &[PoolEntryState],
+    row_identities: &HashMap<String, Option<usize>>,
+) -> std::io::Result<()> {
+    let has_disk_row = states
+        .iter()
+        .any(|state| row_identities.get(&state.id).copied().flatten().is_some());
+    if !has_disk_row {
+        return Ok(());
+    }
+    let _lock = hermes_config::ConfigWriteLock::acquire(profile_home)
+        .map_err(|e| std::io::Error::other(format!("pool persistence lock: {e}")))?;
+    let auth_path = profile_home.join("auth.json");
+    let mut store: serde_json::Value = std::fs::read_to_string(&auth_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(
+            || serde_json::json!({ "version": 1, "providers": {}, "credential_pool": {} }),
+        );
+    let Some(rows) = store
+        .get_mut("credential_pool")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|pool| pool.get_mut(provider_slug))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for state in states {
+        let Some(Some(row_index)) = row_identities.get(&state.id) else {
+            continue;
+        };
+        if let Some(row) = rows
+            .get_mut(*row_index)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            pool_row_from_state(row, state);
+        }
+    }
+    let text = serde_json::to_string_pretty(&store).unwrap_or_else(|_| "{}".to_owned());
+    hermes_config::atomic_write_config_file(&auth_path, text.as_bytes())
+        .map_err(|e| std::io::Error::other(format!("pool persistence write: {e}")))
+}
+
+/// Best-effort pool persistence with a names-only stderr notice on
+/// failure (never a credential value): a failed counter/marking
+/// write must surface, but it must not fail a turn already served.
+fn persist_pool_states_best_effort(
+    profile_home: &Path,
+    provider_slug: &str,
+    states: &[PoolEntryState],
+    row_identities: &HashMap<String, Option<usize>>,
+) {
+    if let Err(error) = persist_pool_states(profile_home, provider_slug, states, row_identities) {
+        eprintln!(
+            "notice: credential pool state for {provider_slug} was not persisted to {}: {error}",
+            profile_home.join("auth.json").display()
+        );
+    }
+}
+
+/// Whether a turn model scopes a failure to that model only
+/// (Python `_is_model_scoped_failure`,
+/// `credential_pool_model_cooldowns.py:233`, with the signals
+/// `AttemptRecord` carries): a model-entitlement or usage-window
+/// verdict always scopes; an anthropic 429 scopes unless it is a
+/// billing verdict. Account-wide plan windows cannot be told
+/// apart from per-model throttles at this layer (the record
+/// carries no window signal), so every anthropic 429 scopes —
+/// matching the generic-429 half of the Python rule.
+fn pool_failure_is_model_scoped(
+    provider_slug: &str,
+    status_code: Option<u16>,
+    failure_reason: &str,
+) -> bool {
+    if failure_reason == "model_entitlement" || failure_reason == "usage_window" {
+        return true;
+    }
+    provider_slug == "anthropic"
+        && status_code == Some(429)
+        && failure_reason != "billing"
+        && failure_reason != "billing_unverified"
+}
+
+/// Whether a recorded rung failure should bench its credential:
+/// every advance (the pool moved on because this credential
+/// failed) marks; a stop on the final rung marks only for
+/// rotation-shaped reasons (never for prompt/context refusals
+/// that say nothing about the credential).
+fn pool_failure_marks(
+    reason: hermes_providers::FailoverReason,
+    advanced: bool,
+    is_last_rung: bool,
+) -> bool {
+    use hermes_providers::FailoverReason::*;
+    if advanced {
+        return true;
+    }
+    is_last_rung
+        && matches!(
+            reason,
+            Auth | AuthPermanent
+                | Billing
+                | RateLimit
+                | UpstreamRateLimit
+                | UpstreamBlocked
+                | RegionBlocked
+                | ProviderPolicyBlocked
+                | Overloaded
+                | ServerError
+                | Timeout
+                | ModelNotFound
+                | ModelEntitlement
+                | Unknown
+        )
+}
+
+/// Live serving state for one constructed primary pool ladder:
+/// the pure states (mutex-guarded), their `auth.json` row
+/// identities, and the state id behind each primary rung in rung
+/// order. Recording happens on SERVE (first request through the
+/// transport), never on construction — a peeked/constructed-only
+/// transport counts nothing, mirroring Python `choose` vs
+/// `commit` (`credential_pool_selection.py:466`).
+struct PoolServingState {
+    profile_home: PathBuf,
+    slug: String,
+    model: String,
+    strategy: PoolStrategy,
+    states: std::sync::Mutex<Vec<PoolEntryState>>,
+    row_identities: HashMap<String, Option<usize>>,
+    rung_state_ids: Vec<String>,
+}
+
+impl PoolServingState {
+    fn persist_snapshot(&self, states: &[PoolEntryState]) {
+        persist_pool_states_best_effort(
+            &self.profile_home,
+            &self.slug,
+            states,
+            &self.row_identities,
+        );
+    }
+
+    /// Record the starting rung's pick (count++ every strategy;
+    /// round-robin renumber) and persist when the pure logic says
+    /// persistence is needed. Called at serve time, before the
+    /// request runs; the state lock is released before the file
+    /// flock is taken (see [`persist_pool_states`]).
+    fn record_starting_pick(&self) {
+        let snapshot = {
+            let mut states = self
+                .states
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(start_id) = self.rung_state_ids.first() else {
+                return;
+            };
+            let Some(picked) = states.iter().position(|state| &state.id == start_id) else {
+                return;
+            };
+            let now = now_unix_secs() as f64;
+            let available_len =
+                hermes_providers::available_indices(&states, now, Some(&self.model)).len();
+            let needs = hermes_providers::record_pick(
+                &mut states,
+                picked,
+                available_len,
+                self.strategy,
+                true,
+            );
+            if !needs {
+                return;
+            }
+            states.clone()
+        };
+        self.persist_snapshot(&snapshot);
+    }
+
+    /// Mark every bench-worthy failure among `attempts[from..]`
+    /// (credential-wide, plus same-secret siblings via the pure
+    /// fingerprint grouping; model-scoped where
+    /// [`pool_failure_is_model_scoped`] says so) and persist the
+    /// markings immediately under the auth-store lock, so another
+    /// process constructing a turn right after sees the bench.
+    /// Lock ordering: the state mutex is released before the
+    /// file flock (snapshot pattern in [`persist_pool_states`]);
+    /// turn construction never holds either lock while reading.
+    fn mark_attempts(
+        &self,
+        attempts: &[hermes_providers::AttemptRecord],
+        from: usize,
+        total_rungs: usize,
+    ) {
+        if from >= attempts.len() {
+            return;
+        }
+        let snapshot: Vec<PoolEntryState> = {
+            let mut states = self
+                .states
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let now = now_unix_secs() as f64;
+            let mut marked = false;
+            for attempt in &attempts[from..] {
+                let (reason, status_code, advanced) = match &attempt.outcome {
+                    AttemptOutcome::Advanced {
+                        reason,
+                        status_code,
+                    } => (*reason, *status_code, true),
+                    AttemptOutcome::Stopped {
+                        reason,
+                        status_code,
+                    } => (*reason, *status_code, false),
+                    AttemptOutcome::Success => continue,
+                };
+                if attempt.rung_index >= self.rung_state_ids.len() {
+                    continue;
+                }
+                if !pool_failure_marks(reason, advanced, attempt.rung_index + 1 == total_rungs) {
+                    continue;
+                }
+                let target_id = &self.rung_state_ids[attempt.rung_index];
+                let Some(target) = states.iter().position(|state| &state.id == target_id) else {
+                    continue;
+                };
+                // `AttemptRecord` carries only the classifier
+                // reason + HTTP status (provider reason text and
+                // reset headers do not cross the pool boundary),
+                // so the outcome is built from exactly those —
+                // redacted by construction, nothing to scrub.
+                let outcome = FailureOutcome {
+                    status_code,
+                    reason: None,
+                    message: None,
+                    reset_at: None,
+                    account_window_open: false,
+                    failure_reason: Some(reason.as_str().to_owned()),
+                };
+                if pool_failure_is_model_scoped(
+                    &self.slug,
+                    status_code,
+                    outcome.failure_reason.as_deref().unwrap_or(""),
+                ) {
+                    hermes_providers::mark_model_cooldown(
+                        &mut states,
+                        target,
+                        &self.model,
+                        &outcome,
+                        now,
+                    );
+                } else {
+                    hermes_providers::mark_failure(&mut states, target, &outcome, now);
+                }
+                marked = true;
+            }
+            if !marked {
+                return;
+            }
+            states.clone()
+        };
+        self.persist_snapshot(&snapshot);
+    }
+}
+
+/// Primary pool ladder wrapper: records the starting pick on
+/// serve and marks bench-worthy rung failures afterwards.
+/// Fallback rungs past the primary prefix are untouched (their
+/// attempts carry rung indices beyond `rung_state_ids`).
+struct PoolRecordingTransport {
+    inner: Arc<hermes_providers::PoolTransport>,
+    serving: Arc<PoolServingState>,
+}
+
+impl PoolRecordingTransport {
+    fn before_serve(&self) {
+        self.serving.record_starting_pick();
+    }
+
+    fn after_serve(&self, attempts_before: usize) {
+        let attempts = self.inner.attempts();
+        self.serving
+            .mark_attempts(&attempts, attempts_before, self.inner.len());
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for PoolRecordingTransport {
+    async fn complete(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<NormalizedResponse, TransportError> {
+        self.before_serve();
+        let attempts_before = self.inner.attempts().len();
+        let result = self.inner.complete(req).await;
+        self.after_serve(attempts_before);
+        result
+    }
+
+    async fn stream(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.before_serve();
+        let attempts_before = self.inner.attempts().len();
+        let result = self.inner.stream(req).await;
+        self.after_serve(attempts_before);
+        result
+    }
 }
 
 /// One usable `fallback_providers` / legacy `fallback_model`
@@ -1707,7 +2673,27 @@ fn append_fallback_rungs(
             }
         }
         if wire != JudgeWire::Codex {
-            for credential in pool_credentials_at(profile_home, slug) {
+            // Fallback pool rungs honor the same availability as
+            // the primary ladder (DEAD / unexpired bench /
+            // model-cooled for this entry's model never rung);
+            // expired benches read available here and are cleared
+            // + persisted by the primary preparation when the
+            // slug is also the primary's.
+            let pool_now = now_unix_secs() as f64;
+            let pool_rows = pool_credentials_at(profile_home, slug);
+            let fingerprints = pool_secret_fingerprints(&pool_rows);
+            let pool_states: Vec<PoolEntryState> = pool_rows
+                .iter()
+                .zip(fingerprints)
+                .map(|(credential, fingerprint)| credential.state(fingerprint))
+                .collect();
+            let pool_sole = hermes_providers::is_sole_credential(&pool_states);
+            for (credential, state) in pool_rows.into_iter().zip(pool_states.iter()) {
+                if credential.secret.is_empty()
+                    || !state.is_available_at(pool_now, pool_sole, Some(&entry.model))
+                {
+                    continue;
+                }
                 if resolved_key.as_deref() == Some(credential.secret.as_str()) {
                     continue;
                 }
@@ -1767,9 +2753,11 @@ fn append_fallback_rungs(
 /// byte-identical requests. When the profile's `auth.json`
 /// credential pool holds entries for the wire's provider, the
 /// transport is the providers crate's fallback ladder
-/// ([`hermes_providers::PoolTransport`]): the env-resolved key
-/// first, then each distinct pooled credential, advancing on
-/// classified auth/rate-limit/provider errors. The ladder is
+/// ([`hermes_providers::PoolTransport`]): pool candidates
+/// (disk rows plus env-seeded entries) ordered by the configured
+/// pool strategy, one rung per distinct secret, advancing on
+/// classified auth/rate-limit/provider errors; serves record
+/// picks and bench failures back to `auth.json` under lock. The ladder is
 /// then extended with the configured `fallback_providers`
 /// chain (cross-provider rungs in order; see
 /// [`make_transport_with_provider`]). Without any key
@@ -1836,6 +2824,11 @@ pub fn make_transport_with_provider(
     // their effective model, fallback rungs their entry model.
     let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
     let primary_missing: String;
+    // Serving state for the primary credential-pool ladder, set
+    // only on the pooled (non-Codex) path when at least one rung
+    // survived availability filtering. Codex keeps its explicit
+    // single-rung exclusion from pooled ladders.
+    let mut primary_serving: Option<Arc<PoolServingState>> = None;
     if wire == JudgeWire::Codex {
         match codex_oauth_key(profile_home) {
             Some(key) => {
@@ -1873,30 +2866,37 @@ pub fn make_transport_with_provider(
             ),
             JudgeWire::Codex => unreachable!("codex handled above"),
         };
-        // Rung ladder (label, secret, base): the env-resolved
-        // primary key first — today's single-key rung — then each
-        // distinct pooled credential in `auth.json` file order. A
-        // pool entry duplicating the primary (or an earlier rung)
-        // is not rung twice. With no env key but a non-empty
-        // pool, the pool alone rungs up; with neither, the
-        // missing-key refusal fires exactly as before (unless a
-        // configured fallback entry can still rung).
-        let primary_key = resolve_judge_key(wire, "", profile_home, secrets);
-        let pool = pool_credentials_at(profile_home, slug);
-        let mut rungs: Vec<(Option<String>, String, String)> = Vec::new();
-        if let Some(key) = &primary_key {
-            rungs.push((None, key.clone(), base_url.clone()));
+        // Primary credential-pool ladder: disk rows plus
+        // env-seeded `env:<VAR>` entries compete by priority
+        // under the configured strategy (see
+        // [`pool_candidates_at`] / [`prepare_pool`]). DEAD rows,
+        // unexpired benches, and entries model-cooled for this
+        // turn's model never rung; expired benches clear here
+        // and persist. The env key no longer rungs unconditionally
+        // first — it rungs at its seeded priority (a manual
+        // priority-0 row beats it). With candidates but none
+        // available, the missing-key refusal fires exactly as
+        // before (unless a configured fallback entry can rung).
+        let strategy = pool_strategy_at(profile_home, slug);
+        let candidates = pool_candidates_at(profile_home, slug, wire, secrets);
+        let prepared = prepare_pool(candidates, strategy, Some(model), now_unix_secs() as f64);
+        if prepared.cleared {
+            persist_pool_states_best_effort(
+                profile_home,
+                slug,
+                &prepared.states,
+                &prepared
+                    .credentials
+                    .iter()
+                    .map(|c| (c.id.clone(), c.row_index))
+                    .collect::<HashMap<_, _>>(),
+            );
         }
-        for credential in &pool {
-            if primary_key.as_deref() == Some(credential.secret.as_str()) {
-                continue;
-            }
-            if rungs
-                .iter()
-                .any(|(_, secret, _)| secret == &credential.secret)
-            {
-                continue;
-            }
+        let rung_indices = rung_indices_in_order(&prepared);
+        let mut rungs: Vec<(Option<String>, String, String)> = Vec::new();
+        let mut rung_state_ids: Vec<String> = Vec::new();
+        for &index in &rung_indices {
+            let credential = &prepared.credentials[index];
             rungs.push((
                 Some(credential.label.clone()),
                 credential.secret.clone(),
@@ -1905,12 +2905,28 @@ pub fn make_transport_with_provider(
                     .clone()
                     .unwrap_or_else(|| base_url.clone()),
             ));
+            rung_state_ids.push(credential.id.clone());
         }
         primary_missing = if rungs.is_empty() {
             missing_key()
         } else {
             String::new()
         };
+        if !rung_state_ids.is_empty() {
+            primary_serving = Some(Arc::new(PoolServingState {
+                profile_home: profile_home.to_path_buf(),
+                slug: slug.to_owned(),
+                model: model.to_owned(),
+                strategy,
+                states: std::sync::Mutex::new(prepared.states.clone()),
+                row_identities: prepared
+                    .credentials
+                    .iter()
+                    .map(|c| (c.id.clone(), c.row_index))
+                    .collect(),
+                rung_state_ids,
+            }));
+        }
         for (label, secret, rung_base) in rungs {
             seen.insert((
                 slug.to_owned(),
@@ -1938,6 +2954,19 @@ pub fn make_transport_with_provider(
     }
     if entries.is_empty() {
         return Err(primary_missing);
+    }
+    if let Some(serving) = primary_serving {
+        // Pooled primary ladder (even a single rung): always run
+        // through `PoolTransport` so serves record picks and
+        // failures mark benches. A single-rung pool reports its
+        // failure as `Stopped` and returns the same (sanitized)
+        // error the bare transport would have.
+        let pool =
+            hermes_providers::PoolTransport::new(entries).map_err(|error| error.to_string())?;
+        return Ok(Arc::new(PoolRecordingTransport {
+            inner: Arc::new(pool),
+            serving,
+        }));
     }
     if entries.len() == 1 {
         return Ok(entries.into_iter().next().expect("one rung").transport);
@@ -5011,10 +6040,17 @@ mod tests {
         .expect("write auth.json");
         let pool = pool_credentials_at(dir.path(), "anthropic");
         assert_eq!(pool.len(), 2);
-        assert_eq!(pool[0].label, "k1");
-        assert_eq!(pool[0].secret, "pool-secret-1");
-        assert_eq!(pool[1].label, "manual:api_key");
-        assert_eq!(pool[1].secret, "pool-secret-2");
+        // Anthropic manual-first re-rank (`_normalize_pool_priorities`):
+        // the manual row precedes the seeded `device_code` row and
+        // priorities renumber to 0..n-1.
+        assert_eq!(pool[0].label, "manual:api_key");
+        assert_eq!(pool[0].secret, "pool-secret-2");
+        assert_eq!(pool[0].priority, 0);
+        assert_eq!(pool[1].label, "k1");
+        assert_eq!(pool[1].secret, "pool-secret-1");
+        assert_eq!(pool[1].priority, 1);
+        assert_eq!(pool[1].request_count, 0);
+        assert_eq!(pool[1].status, CredentialStatus::Ok);
         assert!(pool_credentials_at(dir.path(), "openai").is_empty());
         let bare = tempfile::tempdir().expect("tempdir");
         assert!(pool_credentials_at(bare.path(), "anthropic").is_empty());
@@ -5045,6 +6081,678 @@ mod tests {
         let secrets = ProfileSecrets::load(&env, dir.path(), None);
         assert!(make_transport("anthropic/claude-x", dir.path(), &secrets).is_ok());
         assert!(make_transport("claude-sonnet-4-5", dir.path(), &secrets).is_ok());
+    }
+
+    fn write_pool_auth(home: &Path, slug: &str, rows: serde_json::Value) {
+        let store = serde_json::json!({
+            "version": 1,
+            "providers": {},
+            "credential_pool": { slug: rows },
+        });
+        std::fs::write(
+            home.join("auth.json"),
+            serde_json::to_string(&store).expect("serialize auth fixture"),
+        )
+        .expect("write auth.json");
+    }
+
+    fn read_pool_rows(home: &Path, slug: &str) -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(home.join("auth.json")).expect("read auth.json");
+        let store: serde_json::Value = serde_json::from_str(&text).expect("parse auth.json");
+        store[slug].as_array().cloned().unwrap_or_else(|| {
+            store["credential_pool"][slug]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
+    fn pool_row_by_id(rows: &[serde_json::Value], id: &str) -> serde_json::Value {
+        rows.iter()
+            .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("pool row {id} present"))
+            .clone()
+    }
+
+    /// Build a recording pool transport over scripted fakes, one
+    /// fake per rung (in rung order), mirroring construction.
+    fn recording_transport_for_test(
+        home: &Path,
+        slug: &str,
+        model: &str,
+        strategy: PoolStrategy,
+        prepared: &PreparedPool,
+        transports: Vec<Arc<dyn Transport>>,
+    ) -> PoolRecordingTransport {
+        let rung_indices = rung_indices_in_order(prepared);
+        assert_eq!(rung_indices.len(), transports.len(), "one fake per rung");
+        let entries: Vec<hermes_providers::PoolEntry> = rung_indices
+            .iter()
+            .zip(transports)
+            .map(|(&index, transport)| {
+                hermes_providers::PoolEntry::new(slug, transport)
+                    .with_credential_label(prepared.credentials[index].label.clone())
+            })
+            .collect();
+        PoolRecordingTransport {
+            inner: Arc::new(hermes_providers::PoolTransport::new(entries).expect("pool builds")),
+            serving: Arc::new(PoolServingState {
+                profile_home: home.to_path_buf(),
+                slug: slug.to_owned(),
+                model: model.to_owned(),
+                strategy,
+                states: std::sync::Mutex::new(prepared.states.clone()),
+                row_identities: prepared
+                    .credentials
+                    .iter()
+                    .map(|c| (c.id.clone(), c.row_index))
+                    .collect(),
+                rung_state_ids: rung_indices
+                    .iter()
+                    .map(|&index| prepared.credentials[index].id.clone())
+                    .collect(),
+            }),
+        }
+    }
+
+    fn fake_complete_ok() -> Arc<dyn Transport> {
+        Arc::new(hermes_llm::FakeTransport::from_responses(vec![
+            hermes_llm::NormalizedResponse::text("ok"),
+        ]))
+    }
+
+    fn fake_complete_err(message: &str) -> Arc<dyn Transport> {
+        Arc::new(hermes_llm::FakeTransport::from_steps(vec![
+            hermes_llm::FakeStep::Error(TransportError::Provider(message.to_owned())),
+        ])) as Arc<dyn Transport>
+    }
+
+    fn pool_request(model: &str) -> NormalizedRequest {
+        NormalizedRequest::new(
+            model,
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+        )
+    }
+
+    #[test]
+    fn pool_strategy_reads_nested_config_with_fill_first_fallback() {
+        // Probe: `raw_profile_config_at` surfaces the nested
+        // `credential_pool_strategies` map (Python `get_pool_strategy`).
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "credential_pool_strategies:\n  anthropic: least_used\n  openai: Round_Robin\n  broken: nonsense_value\n",
+        )
+        .expect("write config");
+        let raw = raw_profile_config_at(dir.path()).expect("raw config parses");
+        assert_eq!(raw["credential_pool_strategies"]["anthropic"], "least_used");
+        assert_eq!(raw["credential_pool_strategies"]["openai"], "Round_Robin");
+        assert_eq!(
+            pool_strategy_at(dir.path(), "anthropic"),
+            PoolStrategy::LeastUsed
+        );
+        assert_eq!(
+            pool_strategy_at(dir.path(), "openai"),
+            PoolStrategy::RoundRobin
+        );
+        // Unsupported/absent values fall back to fill-first.
+        assert_eq!(
+            pool_strategy_at(dir.path(), "broken"),
+            PoolStrategy::FillFirst
+        );
+        assert_eq!(
+            pool_strategy_at(dir.path(), "openai-codex"),
+            PoolStrategy::FillFirst
+        );
+        let bare = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            pool_strategy_at(bare.path(), "anthropic"),
+            PoolStrategy::FillFirst
+        );
+    }
+
+    #[test]
+    fn fill_first_orders_by_priority_not_file_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "c", "priority": 2, "access_token": "key-c"},
+                {"id": "a", "priority": 0, "access_token": "key-a"},
+                {"id": "b", "priority": 1, "access_token": "key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let labels: Vec<&str> = candidates.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["a", "b", "c"]);
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("gpt-4o"), 1000.0);
+        let ordered_ids: Vec<&str> = prepared
+            .ordered
+            .iter()
+            .map(|&i| prepared.credentials[i].id.as_str())
+            .collect();
+        assert_eq!(ordered_ids, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn anthropic_manual_beats_env_and_same_secret_dedups_to_lowest_priority() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "m1", "source": "manual:api_key", "priority": 7, "access_token": "manual-secret"},
+            ]),
+        );
+        let secrets = secrets_with(&[("ANTHROPIC_API_KEY", "env-secret")], dir.path());
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("claude-x"),
+            1000.0,
+        );
+        assert_eq!(prepared.credentials[prepared.ordered[0]].id, "m1");
+        assert_eq!(prepared.credentials[prepared.ordered[0]].priority, 0);
+        let rungs = rung_indices_in_order(&prepared);
+        assert_eq!(rungs.len(), 2, "manual + distinct env secret both rung");
+
+        // Identical secret: the env twin dedups away, keeping the
+        // lowest-priority (manual) rung.
+        let secrets = secrets_with(&[("ANTHROPIC_API_KEY", "manual-secret")], dir.path());
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("claude-x"),
+            1000.0,
+        );
+        let rungs = rung_indices_in_order(&prepared);
+        assert_eq!(rungs.len(), 1);
+        assert_eq!(prepared.credentials[rungs[0]].id, "m1");
+
+        // Anthropic seeded rank: env:ANTHROPIC_TOKEN before
+        // env:ANTHROPIC_API_KEY when no manual rows exist.
+        let bare = tempfile::tempdir().expect("tempdir");
+        let secrets = secrets_with(
+            &[
+                ("ANTHROPIC_API_KEY", "key-one"),
+                ("ANTHROPIC_TOKEN", "token-one"),
+            ],
+            bare.path(),
+        );
+        let candidates =
+            pool_candidates_at(bare.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let sources: Vec<&str> = candidates.iter().map(|c| c.source.as_str()).collect();
+        assert_eq!(sources, ["env:ANTHROPIC_TOKEN", "env:ANTHROPIC_API_KEY"]);
+    }
+
+    #[tokio::test]
+    async fn least_used_persists_counts_across_turns() {
+        // Each turn reconstructs the transport from `auth.json`:
+        // the persisted request counters steer the next pick.
+        let (base, captured) = fake_openai_server("least-used reply");
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\ncredential_pool_strategies:\n  openai: least_used\n",
+        )
+        .expect("write config");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "request_count": 0, "access_token": "least-key-a", "base_url": base},
+                {"id": "b", "priority": 1, "request_count": 0, "access_token": "least-key-b", "base_url": base},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let serve_turn = |dir: PathBuf, secrets: ProfileSecrets| async move {
+            let transport =
+                make_transport("gpt-4o", &dir, &secrets).expect("turn transport builds");
+            transport
+                .complete(&pool_request("gpt-4o"))
+                .await
+                .expect("loopback rung answers");
+        };
+        // Turn 1: tie at 0, priority picks `a`; count persists.
+        serve_turn(dir.path().to_path_buf(), secrets_with(&[], dir.path())).await;
+        let rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(pool_row_by_id(&rows, "a")["request_count"], 1);
+        assert_eq!(pool_row_by_id(&rows, "b")["request_count"], 0);
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|r| r.contains("least-key-a")),
+            "first turn served by a"
+        );
+        // Turn 2: `b` is least used now.
+        serve_turn(dir.path().to_path_buf(), secrets_with(&[], dir.path())).await;
+        let rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(pool_row_by_id(&rows, "a")["request_count"], 1);
+        assert_eq!(pool_row_by_id(&rows, "b")["request_count"], 1);
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|r| r.contains("least-key-b")),
+            "second turn served by b"
+        );
+        // Turn 3: tie at 1, priority picks `a` again.
+        serve_turn(dir.path().to_path_buf(), secrets_with(&[], dir.path())).await;
+        let rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(pool_row_by_id(&rows, "a")["request_count"], 2);
+        assert_eq!(pool_row_by_id(&rows, "b")["request_count"], 1);
+        let _ = &secrets;
+    }
+
+    #[test]
+    fn random_orders_only_available_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "dead", "priority": 0, "last_status": "dead", "access_token": "key-dead"},
+                {"id": "bench", "priority": 1, "last_status": "exhausted", "last_status_at": 900.0, "last_error_code": 429, "access_token": "key-bench"},
+                {"id": "a", "priority": 2, "access_token": "key-a"},
+                {"id": "b", "priority": 3, "access_token": "key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        for _ in 0..25 {
+            let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+            let prepared = prepare_pool(candidates, PoolStrategy::Random, Some("gpt-4o"), 1000.0);
+            let mut ids: Vec<&str> = prepared
+                .ordered
+                .iter()
+                .map(|&i| prepared.credentials[i].id.as_str())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["a", "b"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn round_robin_renumbers_and_persists_priorities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "request_count": 0, "access_token": "rr-key-a"},
+                {"id": "b", "priority": 1, "request_count": 0, "access_token": "rr-key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::RoundRobin, Some("gpt-4o"), 1000.0);
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::RoundRobin,
+            &prepared,
+            vec![fake_complete_ok(), fake_complete_ok()],
+        );
+        transport
+            .complete(&pool_request("gpt-4o"))
+            .await
+            .expect("first rung answers");
+        let rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(
+            pool_row_by_id(&rows, "a")["priority"],
+            1,
+            "picked entry moved to the end"
+        );
+        assert_eq!(pool_row_by_id(&rows, "b")["priority"], 0);
+        assert_eq!(pool_row_by_id(&rows, "a")["request_count"], 1);
+        assert_eq!(pool_row_by_id(&rows, "b")["request_count"], 0);
+    }
+
+    #[test]
+    fn exhausted_skipped_then_clears_after_expiry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "last_status": "exhausted", "last_status_at": 1000.0, "last_error_code": 429, "access_token": "key-a"},
+                {"id": "b", "priority": 1, "access_token": "key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        // Unexpired bench (429 TTL 3600): skipped at t=1000.
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("gpt-4o"), 1000.0);
+        assert!(!prepared.cleared);
+        assert_eq!(prepared.ordered.len(), 1);
+        assert_eq!(prepared.credentials[prepared.ordered[0]].id, "b");
+        // After expiry: cleared to healthy and available again.
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("gpt-4o"),
+            1000.0 + 3601.0,
+        );
+        assert!(prepared.cleared);
+        assert_eq!(prepared.ordered.len(), 2);
+        assert_eq!(prepared.states[0].status, CredentialStatus::Ok);
+        assert_eq!(prepared.states[0].last_error_code, None);
+        assert_eq!(prepared.states[0].last_status_at, None);
+    }
+
+    #[test]
+    fn construction_persists_expired_clear_to_auth_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let past = now_unix_secs() as f64 - 7200.0;
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "last_status": "exhausted", "last_status_at": past, "last_error_code": 429, "access_token": "key-a"},
+                {"id": "b", "priority": 1, "access_token": "key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        assert!(make_transport("gpt-4o", dir.path(), &secrets).is_ok());
+        let rows = read_pool_rows(dir.path(), "openai");
+        let row_a = pool_row_by_id(&rows, "a");
+        assert_eq!(row_a["last_status"], "ok");
+        assert!(
+            row_a["last_error_code"].is_null(),
+            "cleared error code persists as null"
+        );
+        assert!(
+            row_a["last_status_at"].is_null(),
+            "cleared status time persists as null"
+        );
+    }
+
+    #[test]
+    fn dead_rows_never_reenter_and_dead_only_pool_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "dead", "priority": 0, "last_status": "dead", "last_status_at": 10.0, "access_token": "key-dead"},
+                {"id": "ok", "priority": 1, "access_token": "key-ok"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("gpt-4o"),
+            9_999_999.0,
+        );
+        assert_eq!(prepared.ordered.len(), 1);
+        assert_eq!(prepared.credentials[prepared.ordered[0]].id, "ok");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "dead", "priority": 0, "last_status": "dead", "access_token": "key-dead"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let err = make_transport("gpt-4o", dir.path(), &secrets)
+            .err()
+            .expect("dead-only pool must refuse like a missing key");
+        assert!(err.contains("OPENAI_API_KEY"), "{err}");
+    }
+
+    #[test]
+    fn model_cooled_entry_skipped_for_that_model_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "access_token": "key-a", "model_cooldowns": {"model-x": 5000.0}, "model_cooldown_kinds": {"model-x": "window"}},
+                {"id": "b", "priority": 1, "access_token": "key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("model-x"), 1000.0);
+        assert_eq!(prepared.ordered.len(), 1);
+        assert_eq!(prepared.credentials[prepared.ordered[0]].id, "b");
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("model-y"), 1000.0);
+        assert_eq!(prepared.ordered.len(), 2);
+        assert_eq!(prepared.credentials[prepared.ordered[0]].id, "a");
+    }
+
+    #[tokio::test]
+    async fn same_secret_siblings_marked_together_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a1", "priority": 0, "access_token": "sibling-secret"},
+                {"id": "a2", "priority": 1, "access_token": "sibling-secret"},
+                {"id": "b", "priority": 2, "access_token": "other-secret"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("gpt-4o"), 1000.0);
+        // One rung per distinct secret: a1, then b (a2 is a sibling).
+        assert_eq!(rung_indices_in_order(&prepared).len(), 2);
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![fake_complete_err("HTTP 500: boom"), fake_complete_ok()],
+        );
+        let response = transport
+            .complete(&pool_request("gpt-4o"))
+            .await
+            .expect("b answers after a1 fails");
+        assert_eq!(response.text, "ok");
+        let rows = read_pool_rows(dir.path(), "openai");
+        for id in ["a1", "a2"] {
+            let row = pool_row_by_id(&rows, id);
+            assert_eq!(row["last_status"], "exhausted", "{id} benched");
+            assert_eq!(row["last_error_code"], 500, "{id} failure persisted");
+        }
+        assert_eq!(pool_row_by_id(&rows, "b")["last_status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn anthropic_429_marks_model_cooldown_not_credential() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "access_token": "key-a"},
+                {"id": "b", "priority": 1, "access_token": "key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("claude-x"),
+            1000.0,
+        );
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "anthropic",
+            "claude-x",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![
+                fake_complete_err("HTTP 429: rate limit exceeded"),
+                fake_complete_ok(),
+            ],
+        );
+        transport
+            .complete(&pool_request("claude-x"))
+            .await
+            .expect("b answers after a throttles");
+        let rows = read_pool_rows(dir.path(), "anthropic");
+        let row_a = pool_row_by_id(&rows, "a");
+        assert_eq!(
+            row_a["last_status"], "ok",
+            "credential itself stays healthy"
+        );
+        let until = row_a["model_cooldowns"]["claude-x"]
+            .as_f64()
+            .expect("model cooldown recorded for the turn model");
+        assert!(
+            until > now_unix_secs() as f64,
+            "cooldown lies in the future"
+        );
+    }
+
+    #[test]
+    fn peek_construction_does_not_count_or_renumber() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "request_count": 3, "access_token": "key-a"},
+                {"id": "b", "priority": 1, "request_count": 7, "access_token": "key-b"},
+            ]),
+        );
+        let secrets = secrets_with(&[], dir.path());
+        // Construction alone (a peek) must not record a pick.
+        let _transport = make_transport("gpt-4o", dir.path(), &secrets).expect("transport builds");
+        let rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(pool_row_by_id(&rows, "a")["request_count"], 3);
+        assert_eq!(pool_row_by_id(&rows, "b")["request_count"], 7);
+        assert_eq!(pool_row_by_id(&rows, "a")["priority"], 0);
+
+        // A recording transport dropped without serving also
+        // counts nothing.
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        let prepared = prepare_pool(candidates, PoolStrategy::RoundRobin, Some("gpt-4o"), 1000.0);
+        drop(recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::RoundRobin,
+            &prepared,
+            vec![fake_complete_ok(), fake_complete_ok()],
+        ));
+        let rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(pool_row_by_id(&rows, "a")["request_count"], 3);
+        assert_eq!(pool_row_by_id(&rows, "a")["priority"], 0);
+        assert_eq!(pool_row_by_id(&rows, "b")["priority"], 1);
+    }
+
+    #[tokio::test]
+    async fn persistence_round_trip_preserves_unknown_fields_and_env_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_pool_auth(
+            dir.path(),
+            "openai",
+            serde_json::json!([
+                {"id": "envrow", "source": "env:OPENAI_API_KEY", "priority": 0, "request_count": 5, "secret_source": "dotenv", "custom_plugin_field": {"nested": true}},
+                {"id": "manual1", "source": "manual:api_key", "priority": 1, "access_token": "roundtrip-key", "another_unknown": "keep-me"},
+            ]),
+        );
+        let secrets = secrets_with(&[("OPENAI_API_KEY", "env-secret-value-xyz")], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        // Hydrated env row + manual row rung; the seeded env twin
+        // dedups by secret behind the hydrated row.
+        let prepared = prepare_pool(candidates, PoolStrategy::FillFirst, Some("gpt-4o"), 1000.0);
+        assert_eq!(rung_indices_in_order(&prepared).len(), 2);
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![fake_complete_ok(), fake_complete_ok()],
+        );
+        transport
+            .complete(&pool_request("gpt-4o"))
+            .await
+            .expect("serves");
+        let text = std::fs::read_to_string(dir.path().join("auth.json")).expect("read auth.json");
+        assert!(
+            !text.contains("env-secret-value-xyz"),
+            "env secret never written to a pool row"
+        );
+        let rows = read_pool_rows(dir.path(), "openai");
+        let env_row = pool_row_by_id(&rows, "envrow");
+        assert_eq!(env_row["request_count"], 6, "starting rung counted");
+        assert_eq!(env_row["secret_source"], "dotenv");
+        assert_eq!(env_row["custom_plugin_field"]["nested"], true);
+        assert!(
+            env_row.get("access_token").is_none(),
+            "no secret materialized on the env row"
+        );
+        let manual = pool_row_by_id(&rows, "manual1");
+        assert_eq!(manual["access_token"], "roundtrip-key");
+        assert_eq!(manual["another_unknown"], "keep-me");
+    }
+
+    #[test]
+    fn iso_timestamps_parse_and_round_trip() {
+        // 1700000000 == 2023-11-14T22:13:20Z (known epoch).
+        assert_eq!(parse_iso_utc("2023-11-14T22:13:20Z"), Some(1_700_000_000.0));
+        assert_eq!(
+            parse_iso_utc("2023-11-14T22:13:20.5Z"),
+            Some(1_700_000_000.5)
+        );
+        assert_eq!(
+            parse_iso_utc(&iso_from_unix_local(1_700_000_000)),
+            Some(1_700_000_000.0)
+        );
+        assert_eq!(parse_iso_utc("not-a-date"), None);
+        assert_eq!(
+            pool_timestamp_of(Some(&serde_json::json!(42.5))),
+            Some(42.5)
+        );
+    }
+
+    #[test]
+    fn env_only_pool_and_blank_alias_seeding_preserved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Env-only: a single seeded candidate, no auth.json needed.
+        let secrets = secrets_with(&[("OPENAI_API_KEY", "env-key")], dir.path());
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].source, "env:OPENAI_API_KEY");
+        assert_eq!(candidates[0].priority, 0);
+        assert!(make_transport("gpt-4o", dir.path(), &secrets).is_ok());
+        // Blank preferred alias falls through (no masking), as before.
+        let secrets = secrets_with(
+            &[
+                ("OPENAI_API_KEY", "  "),
+                ("HERMES_LLM_API_KEY", "second-key"),
+            ],
+            dir.path(),
+        );
+        let candidates = pool_candidates_at(dir.path(), "openai", JudgeWire::OpenAi, &secrets);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].source, "env:HERMES_LLM_API_KEY");
+        assert_eq!(candidates[0].secret, "second-key");
     }
 
     #[test]

@@ -20,8 +20,13 @@ use std::time::Duration;
 use jiff::ZonedDateTime as Zoned;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{CronStore, DelegationRecord, DelegationState};
+use crate::store::{CronStore, DelegationRecord, DelegationStamps, DelegationState};
 use crate::{CronError, CronResult};
+
+/// Re-exported so callers reaching this crate through
+/// `hermes_cron::delegate::` find the stamp type the runner
+/// persists (the crate root re-export list is owned elsewhere).
+pub use crate::store::DelegationStamps as DelegateStamps;
 
 /// One unit of delegated work handed to [`DelegateRunner::spawn`].
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +46,15 @@ pub struct DelegateRequest {
     /// a later stamp is still possible via
     /// [`DelegateRunner::record_child_session`].
     pub child_session_id: Option<String>,
+    /// Phase-1 resume stamps persisted on the row at spawn (goal/
+    /// context separately from the flattened `prompt`, effective
+    /// toolsets, model/provider, endpoint digest, route, cwd —
+    /// upstream `_delegate_resume`/`_spec` stamps). Applied inside
+    /// [`DelegateRunner::spawn`] before the task starts, exactly
+    /// like `child_session_id`; a stamp failure refuses the spawn
+    /// and settles the row cancelled. `None` leaves the stamp
+    /// columns NULL (legacy behavior).
+    pub stamps: Option<DelegationStamps>,
 }
 
 impl DelegateRequest {
@@ -51,12 +65,19 @@ impl DelegateRequest {
             prompt: prompt.into(),
             parent_session: None,
             child_session_id: None,
+            stamps: None,
         }
     }
 
     /// Builder: stamp the child session id persisted at spawn.
     pub fn with_child_session(mut self, child_session_id: impl Into<String>) -> Self {
         self.child_session_id = Some(child_session_id.into());
+        self
+    }
+
+    /// Builder: stamp the phase-1 resume stamps persisted at spawn.
+    pub fn with_stamps(mut self, stamps: DelegationStamps) -> Self {
+        self.stamps = Some(stamps);
         self
     }
 }
@@ -86,13 +107,13 @@ impl From<&DelegationRecord> for DelegateResult {
 }
 
 /// What a `continue` needs to rebuild a finished child in its own
-/// session: the persisted child session id plus the original prompt
-/// and parentage. Upstream `_resume_spec` also carries route,
-/// toolsets, and model from the child's build stamps; this store
-/// persists none of those (the child ran over a clone of the
-/// parent's context), so the continue caller rebuilds route/toolsets/
-/// model from its current profile context and reuses only the
-/// session id + transcript held by the store. `None` from
+/// session: the persisted child session id plus the phase-1 stamps
+/// (upstream `_resume_spec`/`resumable._spec`: goal/context the
+/// system prompt came from, effective toolsets, model, provider,
+/// endpoint digest, route, cwd). Rows predating the stamp columns
+/// carry `None` stamps; the continue caller then falls back to its
+/// current profile context for route/toolsets/model (legacy
+/// behavior) and skips the endpoint check. `None` from
 /// [`DelegateRunner::resume_spec`] (known delegation, no child
 /// session ever stamped) means the child cannot be resumed — the
 /// caller refuses `continue` by name instead of minting a fresh
@@ -105,20 +126,102 @@ pub struct DelegateResumeSpec {
     pub child_session_id: String,
     /// Parent session the delegation was spawned from, when known.
     pub parent_session: Option<String>,
-    /// The child's original prompt.
+    /// The child's original (flattened) prompt.
     pub prompt: String,
     /// Lifecycle state at read time (continue applies to finished
     /// children; a live child is steered/stopped, not continued).
     pub state: DelegationState,
+    /// Stamped original goal (kept separate from `prompt`).
+    pub goal: Option<String>,
+    /// Stamped original context, when the task carried one.
+    pub context: Option<String>,
+    /// Stamped effective toolset names applied to the child.
+    pub toolsets: Option<Vec<String>>,
+    /// Stamped model the child ran on.
+    pub model: Option<String>,
+    /// Stamped resolved provider slug.
+    pub provider: Option<String>,
+    /// Stamped sha256 hex digest ONLY of the resolved base URL
+    /// (never the URL or any key — upstream `endpoint_identity`).
+    pub endpoint_sha256: Option<String>,
+    /// Stamped route JSON (wire/provider/model/digest).
+    pub route_json: Option<String>,
+    /// Stamped cwd at spawn.
+    pub cwd: Option<String>,
+    /// Live continue-claim owner at read time (`Some` only while a
+    /// continue holds the claim).
+    pub claim_owner: Option<String>,
+}
+
+/// Overrides a `continue` hands the replay turn factory (upstream
+/// `continuation._start` rebuild: stamped model/toolsets, endpoint
+/// re-resolved for the stamped provider, stamped cwd). `None`
+/// fields mean "fall back to the factory's current resolution" —
+/// for toolsets that is the intersect-with-current result computed
+/// by the caller, never a silent widening past the stamped set
+/// when a stamp exists.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DelegateReplayOverrides {
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub toolsets: Option<Vec<String>>,
+    pub cwd: Option<String>,
 }
 
 /// The injected child-turn seam. Wave 3 implements this over the agent
 /// loop; tests use fakes. Implementations must observe `cancel` promptly —
 /// the runner fences their late result either way.
+///
+/// Phase-1 `continue` replay probes (all defaulted: a turn that
+/// cannot answer its current resolution honestly — test fakes,
+/// legacy seams — returns `None` and the caller runs its legacy
+/// continue path for that check instead of fabricating data):
+/// [`TurnFn::delegate_stamps`] reports the resolution a NEW child
+/// built by this turn would run on right now (its current
+/// provider/endpoint/toolsets — upstream `_build_children` route
+/// stamps); [`TurnFn::delegate_transcript_nonempty`] reports
+/// whether the child's saved transcript exists to continue from
+/// (upstream `_conversation`); [`TurnFn::delegate_endpoint_sha256`]
+/// resolves the endpoint digest for one stamped provider/model
+/// (upstream `endpoint_identity` re-resolution);
+/// [`TurnFn::delegate_replay_turn`] builds the continued turn with
+/// stamped overrides applied (upstream `rebuild`).
 #[async_trait::async_trait]
 pub trait TurnFn: Send + Sync {
     /// Run one child turn to completion text, or fallible error text.
     async fn run_turn(&self, prompt: &str, cancel: CancellationToken) -> Result<String, String>;
+
+    /// Current-resolution stamps for a child this turn would spawn
+    /// now. `goal`/`context` stay `None` here — only the spawn
+    /// caller knows the task text and fills them before stamping.
+    fn delegate_stamps(&self) -> Option<DelegationStamps> {
+        None
+    }
+
+    /// Whether `child_session_id` holds a non-empty saved
+    /// transcript. `None` = this seam cannot probe (legacy path).
+    async fn delegate_transcript_nonempty(&self, _child_session_id: &str) -> Option<bool> {
+        None
+    }
+
+    /// sha256 hex digest of the base URL `provider`/`model`
+    /// resolves to through this turn's current profile resolution.
+    /// The URL itself is never returned. `None` when this seam
+    /// cannot resolve honestly.
+    fn delegate_endpoint_sha256(&self, _provider: &str, _model: &str) -> Option<String> {
+        None
+    }
+
+    /// Build the continued turn for `child_session_id` with
+    /// `replay` overrides applied, or `None` to run the plain
+    /// factory turn (legacy seam).
+    fn delegate_replay_turn(
+        &self,
+        _child_session_id: &str,
+        _replay: &DelegateReplayOverrides,
+    ) -> Option<Arc<dyn TurnFn>> {
+        None
+    }
 }
 
 /// Background delegation registry + runner over one [`CronStore`].
@@ -172,6 +275,22 @@ impl DelegateRunner {
                 return Err(err);
             }
         }
+        if let Some(stamps) = &request.stamps {
+            // Phase-1 resume stamps land before the task spawns,
+            // under the same refuse-and-settle contract as the
+            // child-session stamp above.
+            if let Err(err) = self.store.set_delegation_stamps(&id, stamps) {
+                let _ = self.store.transition_delegation(
+                    &id,
+                    DelegationState::Pending,
+                    DelegationState::Cancelled,
+                    None,
+                    Some(&format!("delegation stamps failed at spawn: {err}")),
+                    &Zoned::now(),
+                );
+                return Err(err);
+            }
+        }
         let token = CancellationToken::new();
         self.tokens
             .lock()
@@ -195,6 +314,23 @@ impl DelegateRunner {
             .set_delegation_child_session(id, child_session_id)
     }
 
+    /// CAS-claim a finished delegation for `continue` under
+    /// `token` (upstream `resumable.claim`): exactly one caller
+    /// wins `true`; the winner holds the claim until it releases
+    /// it (a pre-run refusal) or clears it after the resumed run
+    /// spawns and settles — both via [`Self::release_claim`].
+    pub fn claim_continue(&self, id: &str, token: &str) -> CronResult<bool> {
+        self.store.claim_delegation_continue(id, token)
+    }
+
+    /// Release a `continue` claim held under `token` (upstream
+    /// `resumable.release`): `true` iff the token still owned it.
+    /// Every pre-run `continue` refusal releases through here,
+    /// leaving the resume spec unconsumed for a later retry.
+    pub fn release_claim(&self, id: &str, token: &str) -> CronResult<bool> {
+        self.store.release_delegation_claim(id, token)
+    }
+
     /// Resume spec for a `continue` of this delegation: `Ok(None)`
     /// when the delegation is known but no child session was ever
     /// stamped (cannot honestly resume), `Err(NotFound)` for an
@@ -213,6 +349,15 @@ impl DelegateRunner {
                 parent_session: record.parent_session.clone(),
                 prompt: record.prompt.clone(),
                 state: record.state,
+                goal: record.goal.clone(),
+                context: record.context.clone(),
+                toolsets: record.toolsets.clone(),
+                model: record.model.clone(),
+                provider: record.provider.clone(),
+                endpoint_sha256: record.endpoint_sha256.clone(),
+                route_json: record.route_json.clone(),
+                cwd: record.cwd.clone(),
+                claim_owner: record.claim_owner.clone(),
             }))
     }
 
@@ -342,6 +487,95 @@ async fn run_delegation(
             );
         }
     }
+}
+
+/// sha256 hex digest of `bytes` (upstream `endpoint_identity`:
+/// `hashlib.sha256(base_url.encode()).hexdigest()`).
+///
+/// Hand-rolled because this crate owns no sha2 dependency edge
+/// (adding one is outside the phase-1 owned files) and the digest
+/// is only ever compared for equality against a digest computed
+/// the same way. Correctness is pinned below against the FIPS
+/// 180-4 test vectors. The raw input (a base URL that may carry a
+/// key in its query or userinfo) is never stored or printed by
+/// callers — only this digest is.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    // Padding: append 0x80, zeros to 56 mod 64, then the bit length.
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let mut padded: Vec<u8> = Vec::with_capacity(bytes.len() + 72);
+    padded.extend_from_slice(bytes);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state = [
+            state[0].wrapping_add(a),
+            state[1].wrapping_add(b),
+            state[2].wrapping_add(c),
+            state[3].wrapping_add(d),
+            state[4].wrapping_add(e),
+            state[5].wrapping_add(f),
+            state[6].wrapping_add(g),
+            state[7].wrapping_add(h),
+        ];
+    }
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
 }
 
 #[cfg(test)]
@@ -477,5 +711,108 @@ mod tests {
         assert_eq!(result.state, DelegationState::Cancelled);
         assert!(!runner.interrupt(&id).unwrap(), "already terminal");
         assert!(!runner.interrupt("nope").unwrap(), "unknown id");
+    }
+
+    #[test]
+    fn sha256_hex_matches_fips_vectors() {
+        // FIPS 180-4 examples: empty, "abc", and the 56-byte
+        // two-block message (exercises the padding boundary).
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let digest = sha256_hex(b"https://spawn.invalid/v1");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(digest, sha256_hex(b"https://other.invalid/v1"));
+    }
+
+    #[tokio::test]
+    async fn continue_claim_single_winner_and_release_allows_retry() {
+        let (_dir, _store, runner) = setup();
+        let id = runner
+            .spawn(DelegateRequest::new("claim me"), Arc::new(EchoTurn))
+            .unwrap();
+        let result = runner.wait(&id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(result.state, DelegationState::Done);
+        assert!(
+            runner.claim_continue(&id, "tok-a").unwrap(),
+            "first claim wins"
+        );
+        assert!(
+            !runner.claim_continue(&id, "tok-b").unwrap(),
+            "exactly one claim wins"
+        );
+        assert!(
+            !runner.release_claim(&id, "tok-b").unwrap(),
+            "non-owner cannot release"
+        );
+        assert!(
+            runner.release_claim(&id, "tok-a").unwrap(),
+            "owner releases"
+        );
+        // Released: the spec is unconsumed and a retry claims again.
+        assert!(runner.claim_continue(&id, "tok-b").unwrap(), "retry claims");
+        assert!(runner.release_claim(&id, "tok-b").unwrap());
+        // Unknown and non-terminal rows never claim.
+        assert!(!runner.claim_continue("nope", "tok").unwrap());
+    }
+
+    #[tokio::test]
+    async fn spawn_stamps_roundtrip_through_resume_spec() {
+        let (_dir, store, runner) = setup();
+        let stamps = DelegationStamps {
+            goal: Some("write the parser".to_owned()),
+            context: Some("repo at /src".to_owned()),
+            toolsets: Some(vec!["file".to_owned()]),
+            model: Some("parent-model".to_owned()),
+            provider: Some("openai".to_owned()),
+            endpoint_sha256: Some(sha256_hex(b"https://spawn.invalid/v1")),
+            route_json: Some("{\"wire\":\"openai\"}".to_owned()),
+            cwd: Some("/src".to_owned()),
+        };
+        let request = DelegateRequest::new("write the parser\n\nContext:\nrepo at /src")
+            .with_child_session("delegate-stamped")
+            .with_stamps(stamps.clone());
+        let id = runner.spawn(request, Arc::new(EchoTurn)).unwrap();
+        let result = runner.wait(&id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(result.state, DelegationState::Done);
+        let row = store.get_delegation(&id).unwrap().unwrap();
+        assert_eq!(row.goal.as_deref(), Some("write the parser"));
+        assert_eq!(row.context.as_deref(), Some("repo at /src"));
+        assert!(
+            row.endpoint_sha256
+                .as_deref()
+                .is_some_and(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit())),
+            "digest only, got {:?}",
+            row.endpoint_sha256
+        );
+        let dump = format!("{row:?}");
+        assert!(
+            !dump.contains("spawn.invalid"),
+            "raw endpoint must never appear in the stored row: {dump}"
+        );
+        let spec = runner.resume_spec(&id).unwrap().expect("resume spec");
+        assert_eq!(spec.goal.as_deref(), Some("write the parser"));
+        assert_eq!(spec.context.as_deref(), Some("repo at /src"));
+        assert_eq!(spec.toolsets, Some(vec!["file".to_owned()]));
+        assert_eq!(spec.model.as_deref(), Some("parent-model"));
+        assert_eq!(spec.provider.as_deref(), Some("openai"));
+        assert_eq!(spec.endpoint_sha256, stamps.endpoint_sha256);
+        assert_eq!(spec.route_json, stamps.route_json);
+        assert_eq!(spec.cwd.as_deref(), Some("/src"));
+        assert_eq!(spec.claim_owner, None);
+        // The spec surfaces a live claim while one is held.
+        assert!(runner.claim_continue(&id, "tok").unwrap());
+        let spec = runner.resume_spec(&id).unwrap().expect("resume spec");
+        assert_eq!(spec.claim_owner.as_deref(), Some("tok"));
     }
 }
