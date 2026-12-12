@@ -49,8 +49,15 @@
 //!   the configured Hermes timezone; none is wired here).
 //! - `subscribed` in `kanban_create`'s reply is always `false`:
 //!   notify subscriptions are not in the Rust kernel yet.
-//! - `kanban_heartbeat` extends the lease by status alone (see
-//!   `KanbanDb::heartbeat_task`).
+//! - `kanban_heartbeat` extends the lease by status alone only on
+//!   the orchestrator path (see `KanbanDb::heartbeat_task`); a
+//!   granted worker must present its claim lock.
+//! - Handoff `artifacts` are copied into the task's durable
+//!   attachment store before any state change (missing, oversized,
+//!   or non-file sources refuse by name with no state change);
+//!   dry-runs validate without copying. `kanban_complete` /
+//!   `kanban_block` `force=true` is the explicit operator override
+//!   of the live-claim fence, refused for granted workers.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -738,6 +745,10 @@ pub fn kanban_complete_spec() -> ToolSpec {
                 "dry_run",
                 json!({"type": "boolean", "description": "Optional dry-run (Rust extension beyond upstream tools): validate the completion against every kernel gate and report would_complete without persisting anything. Default false.", "default": false}),
             ),
+            (
+                "force",
+                json!({"type": "boolean", "description": "Optional operator override (no worker grant only): complete even though another run holds a live claim. Audited on the completion event. A dispatcher worker must never set this — it proves ownership with its run id instead. Default false.", "default": false}),
+            ),
         ]),
         &[],
     )
@@ -763,6 +774,10 @@ pub fn kanban_block_spec() -> ToolSpec {
             (
                 "dry_run",
                 json!({"type": "boolean", "description": "Optional dry-run (Rust extension beyond upstream tools): validate the block transition and report the landed status/effective kind without persisting anything. Default false.", "default": false}),
+            ),
+            (
+                "force",
+                json!({"type": "boolean", "description": "Optional operator override (no worker grant only): block even though another run holds a live claim, clearing that claim. Audited as operator_force on the block event. A dispatcher worker must never set this — it proves ownership with its run id instead. Default false.", "default": false}),
             ),
         ]),
         &["reason"],
@@ -1319,9 +1334,140 @@ fn list_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     })
 }
 
+/// Persist declared handoff artifacts into the task's durable
+/// attachment store (`kanban/attachments/<task_id>/`) BEFORE any
+/// state change, returning the durable paths. Scratch sources are
+/// copied (size-capped, collision-free, canonical-parent confined)
+/// and registered as attachments; a source already inside the
+/// task's store is recorded as-is. With `persist == false`
+/// (dry-run) sources are only validated. Any failure removes
+/// copies made by this call and refuses by name — the caller must
+/// not change state.
+fn persist_handoff_artifacts(
+    ctx: &KanbanCtx,
+    tool: &str,
+    tid: &str,
+    artifacts: &[String],
+    persist: bool,
+) -> Result<Vec<String>, String> {
+    if tid.is_empty() || tid.contains('/') || tid.contains('\\') || tid == "." || tid == ".." {
+        return Err(format!(
+            "{tool} could not preserve the declared artifacts: invalid task id \
+             {tid:?} for the artifact store. Your task is still in-flight; fix \
+             the task id and retry {tool} with the same handoff."
+        ));
+    }
+    let refuse = |detail: String| {
+        format!(
+            "{tool} could not preserve the declared artifacts: {detail}. \
+             Your task is still in-flight and its scratch workspace was kept. \
+             Fix the artifact path or storage error, then retry {tool} with \
+             the same handoff."
+        )
+    };
+    let dest_dir = ctx.attachments_root().join(tid);
+    // Dry-run validates sources only and never writes, so the
+    // store directory need not exist there.
+    let canon_dir: PathBuf = if persist {
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| refuse(format!("cannot create artifact store {dest_dir:?} ({e})")))?;
+        dest_dir
+            .canonicalize()
+            .map_err(|e| refuse(format!("artifact store {dest_dir:?} is unavailable ({e})")))?
+    } else {
+        dest_dir.clone()
+    };
+    let mut created: Vec<PathBuf> = Vec::new();
+    let run = |created: &mut Vec<PathBuf>| -> Result<Vec<String>, String> {
+        let mut durable: Vec<String> = Vec::new();
+        for path in artifacts {
+            let src = Path::new(path);
+            let canon_src = src
+                .canonicalize()
+                .map_err(|_| refuse(format!("artifact {path} does not exist")))?;
+            let meta = std::fs::metadata(&canon_src)
+                .map_err(|e| refuse(format!("artifact {path} cannot be read ({e})")))?;
+            if !meta.is_file() {
+                return Err(refuse(format!("artifact {path} is not a file")));
+            }
+            if meta.len() > KANBAN_ATTACHMENT_MAX_BYTES as u64 {
+                return Err(refuse(format!(
+                    "artifact {path} exceeds {} MB limit",
+                    KANBAN_ATTACHMENT_MAX_BYTES / (1024 * 1024)
+                )));
+            }
+            if !persist || canon_src.starts_with(&canon_dir) {
+                durable.push(canon_src.to_string_lossy().into_owned());
+                continue;
+            }
+            let leaf = canon_src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("artifact");
+            let safe_name = safe_attachment_name(leaf)?;
+            let dest = collision_free_path(&dest_dir, &safe_name);
+            let copied = std::fs::copy(&canon_src, &dest)
+                .map_err(|e| refuse(format!("artifact {path} could not be copied ({e})")))?;
+            if copied != meta.len() {
+                let _ = std::fs::remove_file(&dest);
+                return Err(refuse(format!(
+                    "artifact {path} copy was truncated ({copied} of {} bytes)",
+                    meta.len()
+                )));
+            }
+            let canon_dest = dest.canonicalize().unwrap_or_else(|_| dest.clone());
+            if canon_dest.parent() != Some(canon_dir.as_path()) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(refuse(format!(
+                    "artifact {path} escaped the task artifact store"
+                )));
+            }
+            created.push(dest.clone());
+            let stored_name = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&safe_name)
+                .to_string();
+            ctx.db
+                .store_attachment(
+                    tid,
+                    &hermes_kanban::StoreAttachment {
+                        filename: &stored_name,
+                        stored_path: &canon_dest.to_string_lossy(),
+                        content_type: None,
+                        size: meta.len() as i64,
+                        uploaded_by: Some("agent"),
+                    },
+                    ctx.now(),
+                )
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&dest);
+                    refuse(format!("artifact {path} could not be registered ({e})"))
+                })?;
+            durable.push(canon_dest.to_string_lossy().into_owned());
+        }
+        Ok(durable)
+    };
+    match run(&mut created) {
+        Ok(durable) => Ok(durable),
+        Err(m) => {
+            for copy in &created {
+                let _ = std::fs::remove_file(copy);
+            }
+            Err(m)
+        }
+    }
+}
+
 /// Shared artifacts pre-check for complete/review handoffs: merged
-/// metadata plus existence of every declared artifact path.
-fn handoff_metadata(tool: &str, args: &Map<String, Value>) -> Result<Option<Value>, Value> {
+/// metadata plus durable copies of every declared artifact path.
+fn handoff_metadata(
+    ctx: &KanbanCtx,
+    tool: &str,
+    tid: &str,
+    args: &Map<String, Value>,
+    persist: bool,
+) -> Result<Option<Value>, Value> {
     let mut metadata = match args.get("metadata") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.clone()),
@@ -1335,17 +1481,9 @@ fn handoff_metadata(tool: &str, args: &Map<String, Value>) -> Result<Option<Valu
     let artifacts =
         coerce_str_list(args.get("artifacts"), "artifacts", "file paths", true).map_err(err)?;
     if let Some(artifacts) = artifacts.filter(|a| !a.is_empty()) {
-        for path in &artifacts {
-            if !Path::new(path).exists() {
-                return Err(err(format!(
-                    "{tool} could not preserve the declared artifacts: \
-                     artifact {path} does not exist. Your task is still in-flight \
-                     and its scratch workspace was kept. Fix the artifact path or \
-                     storage error, then retry {tool} with the same handoff."
-                )));
-            }
-        }
-        metadata = Some(merge_artifacts(metadata, &artifacts).map_err(err)?);
+        let durable =
+            persist_handoff_artifacts(ctx, tool, tid, &artifacts, persist).map_err(err)?;
+        metadata = Some(merge_artifacts(metadata, &durable).map_err(err)?);
     }
     Ok(metadata)
 }
@@ -1360,6 +1498,7 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         "artifacts",
         "board",
         "dry_run",
+        "force",
     ];
     if let Err(m) = check_unknown("kanban_complete", args, &allowed, &allowed) {
         return err(m);
@@ -1375,6 +1514,24 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         Ok(v) => v,
         Err(m) => return err(m),
     };
+    // `force` is the explicit operator override of the live-claim
+    // fence; a granted worker proves ownership with its run id and
+    // must never force past another run's claim.
+    let force = match parse_bool_arg(args, "force") {
+        Ok(b) => b,
+        Err(m) => return err(m),
+    };
+    if force && ctx.worker_identity().is_some() {
+        return err(
+            "kanban_complete: force is an operator override for sessions without a \
+             worker grant; this worker proves ownership with its run id. \
+             Nothing changed.",
+        );
+    }
+    let dry_run = match parse_bool_arg(args, "dry_run") {
+        Ok(b) => b,
+        Err(m) => return err(m),
+    };
     let summary = redact_opt(match args.get("summary") {
         Some(v) => truthy_text(v),
         None => None,
@@ -1386,7 +1543,7 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if summary.is_none() && result.is_none() {
         return err("provide at least one of: summary (preferred), result");
     }
-    let metadata = match handoff_metadata("kanban_complete", args) {
+    let metadata = match handoff_metadata(ctx, "kanban_complete", &tid, args, !dry_run) {
         Ok(m) => m,
         Err(v) => return v,
     };
@@ -1425,12 +1582,8 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         result,
         summary,
         expected_run_id,
-        force: false,
+        force,
         observed_pr_head_sha: None,
-    };
-    let dry_run = match parse_bool_arg(args, "dry_run") {
-        Ok(b) => b,
-        Err(m) => return err(m),
     };
     if dry_run {
         return match ctx.db.dry_run_complete_task(&tid, &opts, ctx.now()) {
@@ -1451,8 +1604,9 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     {
         Err(hermes_kanban::KanbanError::LiveClaim { .. }) => err(format!(
             "kanban_complete refused: task {tid} is running under a live claim; \
-             pass expected_run_id or force. Nothing changed. Wait for the worker \
-             to finish, or an operator can run `hermes kanban complete --force {tid}`."
+             the owning worker completes with its run id. Nothing changed. \
+             Wait for the worker to finish, or an operator (no worker grant) \
+             can retry with force=true."
         )),
         Err(hermes_kanban::KanbanError::EmptyCompletion { .. }) => err(format!(
             "kanban_complete blocked: task {tid} has no completion evidence \
@@ -1504,7 +1658,7 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
 }
 
 fn block_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
-    let allowed = ["task_id", "reason", "kind", "board", "dry_run"];
+    let allowed = ["task_id", "reason", "kind", "board", "dry_run", "force"];
     if let Err(m) = check_unknown("kanban_block", args, &allowed, &allowed) {
         return err(m);
     }
@@ -1519,6 +1673,21 @@ fn block_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         Ok(v) => v,
         Err(m) => return err(m),
     };
+    // `force` is the explicit operator override of the live-claim
+    // fence (audited in the kernel); a granted worker proves
+    // ownership with its run id and must never force past another
+    // run's claim.
+    let force = match parse_bool_arg(args, "force") {
+        Ok(b) => b,
+        Err(m) => return err(m),
+    };
+    if force && ctx.worker_identity().is_some() {
+        return err(
+            "kanban_block: force is an operator override for sessions without a \
+             worker grant; this worker proves ownership with its run id. \
+             Nothing changed.",
+        );
+    }
     let reason = match require_text(
         args,
         "reason",
@@ -1563,7 +1732,10 @@ fn block_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         Err(m) => return err(m),
     };
     if dry_run {
-        return match ctx.db.dry_run_block_task(&tid, kind, expected_run_id) {
+        return match ctx
+            .db
+            .dry_run_block_task(&tid, kind, expected_run_id, force, ctx.now())
+        {
             Ok(report) => json!({
                 "ok": true,
                 "dry_run": true,
@@ -1577,10 +1749,24 @@ fn block_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
             Err(e) => kernel_err("kanban_block", &e),
         };
     }
-    match ctx
-        .db
-        .block_task(&tid, kind, Some(&reason), expected_run_id, ctx.now())
-    {
+    let force_actor = if force {
+        Some(ctx.identity.as_str())
+    } else {
+        None
+    };
+    match ctx.db.block_task_with_force(
+        &tid,
+        kind,
+        Some(&reason),
+        expected_run_id,
+        force_actor,
+        ctx.now(),
+    ) {
+        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => err(format!(
+            "kanban_block refused: task {tid} is running under a live claim owned \
+             by another run. Nothing changed. Wait for the worker to finish, or \
+             an operator can retry with force=true."
+        )),
         Err(e) => kernel_err("kanban_block", &e),
         Ok(false) => err(format!(
             "could not block {tid} (unknown id or not in running/ready)"
@@ -1967,7 +2153,7 @@ fn request_review_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         Ok(s) => redact(&s),
         Err(m) => return err(m),
     };
-    let metadata = match handoff_metadata("kanban_request_review", args) {
+    let metadata = match handoff_metadata(ctx, "kanban_request_review", &tid, args, true) {
         Ok(m) => m,
         Err(v) => return v,
     };
@@ -2043,6 +2229,17 @@ fn heartbeat_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     };
     if let Err(m) = worker_scope(ctx, "kanban_heartbeat", &tid) {
         return err(m);
+    }
+    // A granted worker without claim-lock proof must not extend a
+    // lease by status alone: a stale worker could keep a
+    // replacement's claim alive (or mask its loss).
+    if let Some(worker) = ctx.worker_identity()
+        && worker.claim_lock.is_none()
+    {
+        return err(format!(
+            "kanban_heartbeat refused: this worker grant carries no claim lock, \
+             so it cannot prove it still owns the lease on {tid}. Nothing changed."
+        ));
     }
     let note = match args.get("note") {
         None | Some(Value::Null) => None,
@@ -2287,8 +2484,16 @@ fn split_url(url: &str) -> Option<(String, String, String)> {
 /// SSRF guard for `kanban_attach_url` (upstream `is_safe_url`
 /// subset): http/https only, no userinfo, metadata hostnames
 /// refused, and every resolved address (or a public IP literal)
-/// must be public. Pure shape failures never touch DNS.
-async fn validate_attach_url(ctx: &KanbanCtx, url: &str) -> Result<(), String> {
+/// must be public. Pure shape failures never touch DNS. On
+/// success returns the validated `(host, SocketAddr)` pinning
+/// pairs for `execute_pinned_limited`, so the dial uses exactly
+/// the addresses this guard checked instead of re-resolving the
+/// hostname (check/connect gap). Error strings carry only the
+/// scrubbed URL (no userinfo / credential-shaped components).
+async fn validate_attach_url(
+    ctx: &KanbanCtx,
+    url: &str,
+) -> Result<Vec<(String, std::net::SocketAddr)>, String> {
     let scheme_rest = url.split_once("://").map(|(s, r)| (s.to_lowercase(), r));
     let Some((scheme, _)) = scheme_rest else {
         return Err(format!(
@@ -2312,12 +2517,25 @@ async fn validate_attach_url(ctx: &KanbanCtx, url: &str) -> Result<(), String> {
         ));
     }
     let blocked = |ctx_url: &str| {
-        format!("URL blocked by SSRF protection (private/internal address): {ctx_url}")
+        format!(
+            "URL blocked by SSRF protection (private/internal address): {}",
+            crate::web_extract::scrub_url_for_display(ctx_url)
+        )
     };
+    let port = crate::web_extract::url_explicit_port(url).unwrap_or(if scheme == "https" {
+        443
+    } else {
+        80
+    });
     let host: String = if let Some(bracketed) = authority.strip_prefix('[') {
         let h = bracketed.split(']').next().unwrap_or("");
         match h.parse::<std::net::Ipv6Addr>() {
-            Ok(ip) if is_public_ip(std::net::IpAddr::V6(ip)) => return Ok(()),
+            Ok(ip) if is_public_ip(std::net::IpAddr::V6(ip)) => {
+                return Ok(vec![(
+                    h.to_ascii_lowercase(),
+                    std::net::SocketAddr::new(std::net::IpAddr::V6(ip), port),
+                )]);
+            }
             _ => return Err(blocked(url)),
         }
     } else {
@@ -2334,7 +2552,10 @@ async fn validate_attach_url(ctx: &KanbanCtx, url: &str) -> Result<(), String> {
     }
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         return if is_public_ip(std::net::IpAddr::V4(ip)) {
-            Ok(())
+            Ok(vec![(
+                host.to_ascii_lowercase(),
+                std::net::SocketAddr::new(std::net::IpAddr::V4(ip), port),
+            )])
         } else {
             Err(blocked(url))
         };
@@ -2342,17 +2563,21 @@ async fn validate_attach_url(ctx: &KanbanCtx, url: &str) -> Result<(), String> {
     let addrs: Vec<std::net::IpAddr> = match &ctx.resolver {
         Some(resolver) => resolver(host.clone()).await?,
         None => {
-            let port = if scheme == "https" { 443 } else { 80 };
-            match tokio::net::lookup_host((host.as_str(), port)).await {
+            let lookup_port = if scheme == "https" { 443 } else { 80 };
+            match tokio::net::lookup_host((host.as_str(), lookup_port)).await {
                 Ok(iter) => iter.map(|a| a.ip()).collect(),
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(crate::web_extract::scrub_text_urls(&e.to_string())),
             }
         }
     };
     if addrs.is_empty() || !addrs.iter().all(|ip| is_public_ip(*ip)) {
         return Err(blocked(url));
     }
-    Ok(())
+    let pinned_host = host.to_ascii_lowercase();
+    Ok(addrs
+        .into_iter()
+        .map(|ip| (pinned_host.clone(), std::net::SocketAddr::new(ip, port)))
+        .collect())
 }
 
 /// Resolve a redirect `Location` against the current URL (absolute
@@ -2390,25 +2615,26 @@ async fn download_attach_url(
 ) -> Result<(Vec<u8>, Option<String>), String> {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(ATTACH_URL_TIMEOUT_SECS);
+    let display_url = crate::web_extract::scrub_url_for_display(url);
     let mut current = url.to_string();
     for hop in 0..=MAX_ATTACH_URL_REDIRECTS {
         let budget = deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| {
-                format!("kanban_attach_url: failed to fetch {url}: timed out after {ATTACH_URL_TIMEOUT_SECS}s")
+                format!("kanban_attach_url: failed to fetch {display_url}: timed out after {ATTACH_URL_TIMEOUT_SECS}s")
             })?;
-        tokio::time::timeout(budget, validate_attach_url(ctx, &current))
+        let resolutions = tokio::time::timeout(budget, validate_attach_url(ctx, &current))
             .await
             .map_err(|_| {
-                format!("kanban_attach_url: failed to fetch {url}: timed out after {ATTACH_URL_TIMEOUT_SECS}s")
+                format!("kanban_attach_url: failed to fetch {display_url}: timed out after {ATTACH_URL_TIMEOUT_SECS}s")
             })?
             .map_err(|e| format!("kanban_attach_url: {e}"))?;
         let budget = deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| {
-                format!("kanban_attach_url: failed to fetch {url}: timed out after {ATTACH_URL_TIMEOUT_SECS}s")
+                format!("kanban_attach_url: failed to fetch {display_url}: timed out after {ATTACH_URL_TIMEOUT_SECS}s")
             })?;
         let req = HttpRequest {
             method: "GET".into(),
@@ -2418,11 +2644,12 @@ async fn download_attach_url(
         };
         let resp = tokio::time::timeout(
             budget,
-            ctx.http.execute_limited(&req, KANBAN_ATTACHMENT_MAX_BYTES),
+            ctx.http
+                .execute_pinned_limited(&req, resolutions, KANBAN_ATTACHMENT_MAX_BYTES),
         )
         .await
         .map_err(|_| {
-            format!("kanban_attach_url: failed to fetch {url}: timed out after {ATTACH_URL_TIMEOUT_SECS}s")
+            format!("kanban_attach_url: failed to fetch {display_url}: timed out after {ATTACH_URL_TIMEOUT_SECS}s")
         })?
         .map_err(|e| {
             let text = e.to_string();
@@ -2432,7 +2659,10 @@ async fn download_attach_url(
                     KANBAN_ATTACHMENT_MAX_BYTES / (1024 * 1024)
                 )
             } else {
-                format!("kanban_attach_url: failed to fetch {url}: {e}")
+                format!(
+                    "kanban_attach_url: failed to fetch {display_url}: {}",
+                    crate::web_extract::scrub_text_urls(&e.to_string())
+                )
             }
         })?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
@@ -2441,7 +2671,8 @@ async fn download_attach_url(
             }
             let Some(location) = resp.header("location") else {
                 return Err(format!(
-                    "kanban_attach_url: redirect without Location header from {current}"
+                    "kanban_attach_url: redirect without Location header from {}",
+                    crate::web_extract::scrub_url_for_display(&current)
                 ));
             };
             current = resolve_redirect(&current, location);
@@ -2449,7 +2680,7 @@ async fn download_attach_url(
         }
         if !(200..300).contains(&resp.status) {
             return Err(format!(
-                "kanban_attach_url: failed to fetch {url}: HTTP {}",
+                "kanban_attach_url: failed to fetch {display_url}: HTTP {}",
                 resp.status
             ));
         }
@@ -2460,8 +2691,137 @@ async fn download_attach_url(
         return Ok((resp.body, content_type));
     }
     Err(format!(
-        "kanban_attach_url: too many redirects fetching {url}"
+        "kanban_attach_url: too many redirects fetching {display_url}"
     ))
+}
+
+#[cfg(test)]
+mod attach_url_pinning_tests {
+    use super::*;
+    use hermes_media::transport::HttpResponse;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// Queued-response fake recording pinned resolutions; never
+    /// dials (the guard runs for real against the injected
+    /// resolver).
+    struct FakeHttp {
+        pinned: Arc<Mutex<Vec<hermes_media::transport::PinnedResolutions>>>,
+        responses: Mutex<VecDeque<HttpResponse>>,
+    }
+
+    impl FakeHttp {
+        fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                pinned: Arc::new(Mutex::new(Vec::new())),
+                responses: Mutex::new(responses.into()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for FakeHttp {
+        async fn execute_pinned(
+            &self,
+            _req: &HttpRequest,
+            resolutions: hermes_media::transport::PinnedResolutions,
+        ) -> hermes_media::Result<HttpResponse> {
+            self.pinned.lock().unwrap().push(resolutions);
+            self.responses.lock().unwrap().pop_front().ok_or_else(|| {
+                hermes_media::MediaError::Transport {
+                    provider: "fake".into(),
+                    detail: "no queued response".into(),
+                }
+            })
+        }
+
+        async fn execute(&self, _req: &HttpRequest) -> hermes_media::Result<HttpResponse> {
+            unreachable!("attach path must use the pinned API")
+        }
+    }
+
+    fn ctx_for(fake: &Arc<FakeHttp>, dir: &tempfile::TempDir) -> KanbanCtx {
+        KanbanCtx {
+            db: Arc::new(KanbanDb::open(&dir.path().join("kanban.db")).expect("open db")),
+            profile_home: dir.path().to_path_buf(),
+            identity: "worker-a".to_string(),
+            http: fake.clone(),
+            resolver: Some(Arc::new(|_host: String| {
+                Box::pin(
+                    async move { Ok(vec!["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]) },
+                )
+            })),
+            worker_identity_resolver: None,
+        }
+    }
+
+    fn redirect_to(location: &str) -> HttpResponse {
+        HttpResponse {
+            status: 302,
+            headers: vec![("location".into(), location.to_string())],
+            body: vec![],
+        }
+    }
+
+    /// Regression (M4): every hop is dialed with the
+    /// guard-validated addresses pinned, and a redirect chain
+    /// ending in HTTP failure reports only the scrubbed URL.
+    #[tokio::test]
+    async fn attach_pins_each_hop_and_scrubs_error_urls() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let opaque = "opaquevalue1234567890xyz";
+        let fake = FakeHttp::new(vec![
+            redirect_to(&format!("https://cdn.example.test/final.bin?t={opaque}")),
+            HttpResponse {
+                status: 500,
+                headers: vec![],
+                body: vec![],
+            },
+        ]);
+        let ctx = ctx_for(&fake, &dir);
+        let err = download_attach_url(&ctx, &format!("http://example.test/start?token={opaque}"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 500"), "{err}");
+        assert!(!err.contains(opaque), "token must not be echoed: {err}");
+        let pinned = fake.pinned.lock().unwrap().clone();
+        assert_eq!(
+            pinned,
+            vec![
+                vec![(
+                    "example.test".to_string(),
+                    "93.184.216.34:80".parse::<std::net::SocketAddr>().unwrap()
+                )],
+                vec![(
+                    "cdn.example.test".to_string(),
+                    "93.184.216.34:443".parse::<std::net::SocketAddr>().unwrap()
+                )],
+            ],
+            "each hop must pin its guard-validated addresses"
+        );
+    }
+
+    /// Regression (M4): a private redirect target is refused by
+    /// the guard before any pinned dial to it, and the refusal
+    /// carries only the scrubbed URL.
+    #[tokio::test]
+    async fn attach_redirect_to_private_refused_with_scrubbed_url() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let fake = FakeHttp::new(vec![redirect_to(
+            "http://169.254.169.254/latest/meta-data?token=opaquevalue1234567890xyz",
+        )]);
+        let ctx = ctx_for(&fake, &dir);
+        let err = download_attach_url(&ctx, "http://example.test/start")
+            .await
+            .unwrap_err();
+        assert!(err.contains("SSRF protection"), "{err}");
+        assert!(!err.contains("opaquevalue1234567890xyz"), "{err}");
+        assert_eq!(
+            fake.pinned.lock().unwrap().len(),
+            1,
+            "only the first (public) hop may be dialed"
+        );
+    }
 }
 
 /// Percent-decode a URL path leaf (upstream `unquote`; `+` stays).
@@ -2511,10 +2871,11 @@ async fn attach_url_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value
     let filename = match arg_string(args, "filename").or_else(|| arg_string(args, "title")) {
         Some(f) if !f.trim().is_empty() => f,
         _ => {
-            let path = url
+            let clean_url = crate::web_extract::scrub_url_for_display(&url);
+            let path = clean_url
                 .split(['?', '#'])
                 .next()
-                .unwrap_or(&url)
+                .unwrap_or(&clean_url)
                 .split_once("://")
                 .map(|(_, rest)| rest.find('/').map(|i| &rest[i..]).unwrap_or(""))
                 .unwrap_or("");
@@ -2615,7 +2976,22 @@ fn create_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     };
     // Project link: resolve against this profile's own
     // `projects.db` (read-only). An unknown id/slug refuses by
-    // name — upstream silently drops the link instead.
+    // name — upstream silently drops the link instead. An
+    // explicitly empty `project` means "no project" upstream and
+    // would silently mask a `project_id` alias; refuse that
+    // conflict by name instead of filing in the wrong workspace.
+    let project_blank = matches!(
+        args.get("project"),
+        Some(Value::String(s)) if s.trim().is_empty()
+    );
+    if project_blank && let Some(project_id) = arg_string(args, "project_id") {
+        return err(format!(
+            "kanban_create: conflicting project arguments: project=\"\" means \
+             no project, but project_id={project_id:?} was also given. Pass \
+             only one of project/project_id, or set project to the project \
+             slug or id. Nothing created."
+        ));
+    }
     let project_name = if args.contains_key("project") {
         arg_string(args, "project")
     } else {
@@ -3846,5 +4222,304 @@ mod tests {
                 .contains("/.worktrees/"),
             "{created}"
         );
+    }
+
+    /// Claim `tid` for a fresh run with a live worker pid; returns
+    /// (run_id, claim_lock).
+    fn claim_live(home: &Path, tid: &str, lock: &str, ttl: i64, now: i64) -> (i64, String) {
+        let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+        let claim = db
+            .claim_task(tid, Some(lock), ttl, None, now)
+            .expect("claim")
+            .expect("claimed");
+        assert!(
+            db.record_worker_pid(tid, Some(claim.run_id), Some(lock), 4242)
+                .expect("record pid")
+        );
+        (claim.run_id, claim.claim_lock)
+    }
+
+    #[tokio::test]
+    async fn stale_worker_cannot_complete_or_block_replacement_claim() {
+        let dir = TempDir::new().expect("tempdir");
+        let home = dir.path().join("profiles").join("worker-a");
+        std::fs::create_dir_all(&home).expect("profile home");
+        let grant: Arc<std::sync::Mutex<Option<KanbanWorkerIdentity>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let registry = HermesToolRegistry::new();
+        {
+            let grant = grant.clone();
+            registry
+                .register_kanban_tools_with_identity(
+                    &home,
+                    Arc::new(move || grant.lock().expect("grant").clone()),
+                )
+                .expect("register");
+        }
+        let tid = create_task(&registry, "Taken over task").await;
+        let now = hermes_kanban::now_unix();
+        // First worker claims (short lease), then the lease expires
+        // and a replacement worker claims the same task.
+        let (stale_run, _stale_lock) = claim_live(&home, &tid, "lock-stale", 1, now);
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let reclaimed = db
+                .release_expired_leases(2, now + 10)
+                .expect("release expired");
+            assert!(reclaimed.contains(&tid), "{reclaimed:?}");
+        }
+        let (live_run, live_lock) = claim_live(&home, &tid, "lock-live", 900, now + 10);
+
+        // The stale worker (previous run id) is refused everywhere.
+        *grant.lock().expect("grant") = Some(KanbanWorkerIdentity {
+            task_id: tid.clone(),
+            run_id: Some(stale_run),
+            claim_lock: Some("lock-stale".to_string()),
+        });
+        let completed = call(
+            &registry,
+            "kanban_complete",
+            json!({"summary": "stale finish"}),
+        )
+        .await;
+        // Refused: the CAS loses to the replacement run (the board
+        // surfaces the reclaim reason stamped on the task).
+        assert!(
+            err_text(&completed).contains("claim lease expired"),
+            "{completed}"
+        );
+        let blocked = call(
+            &registry,
+            "kanban_block",
+            json!({"reason": "stale block", "kind": "needs_input"}),
+        )
+        .await;
+        assert!(err_text(&blocked).contains("could not block"), "{blocked}");
+        let forced = call(
+            &registry,
+            "kanban_complete",
+            json!({"summary": "stale forced", "force": true}),
+        )
+        .await;
+        assert!(
+            err_text(&forced).contains("force is an operator"),
+            "{forced}"
+        );
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let task = db.get_task(&tid).expect("get").expect("present");
+            assert_eq!(task.status.as_str(), "running");
+            assert_eq!(task.current_run_id, Some(live_run));
+        }
+
+        // Heartbeat without claim-lock proof fails closed.
+        *grant.lock().expect("grant") = Some(KanbanWorkerIdentity {
+            task_id: tid.clone(),
+            run_id: Some(live_run),
+            claim_lock: None,
+        });
+        let beat = call(&registry, "kanban_heartbeat", json!({})).await;
+        assert!(
+            err_text(&beat).contains("cannot prove it still owns"),
+            "{beat}"
+        );
+
+        // The replacement worker completes its own live claim.
+        *grant.lock().expect("grant") = Some(KanbanWorkerIdentity {
+            task_id: tid.clone(),
+            run_id: Some(live_run),
+            claim_lock: Some(live_lock),
+        });
+        let done = ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"summary": "replacement finished"}),
+            )
+            .await,
+        );
+        assert_eq!(done["task_id"], json!(tid));
+    }
+
+    #[tokio::test]
+    async fn operator_force_is_explicit_for_live_claim_block_and_complete() {
+        let (_dir, home, registry) = setup();
+        let now = hermes_kanban::now_unix();
+
+        // Block: silent None refuses a live claim; force=true is the
+        // explicit, audited operator override.
+        let tid = create_task(&registry, "Operator blocked").await;
+        let (run_id, _lock) = claim_live(&home, &tid, "lock-op", 900, now);
+        let refused = call(
+            &registry,
+            "kanban_block",
+            json!({"task_id": tid, "reason": "stop", "kind": "needs_input"}),
+        )
+        .await;
+        assert!(err_text(&refused).contains("live claim"), "{refused}");
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_block",
+                json!({"task_id": tid, "reason": "stop", "kind": "needs_input", "force": true}),
+            )
+            .await,
+        );
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let task = db.get_task(&tid).expect("get").expect("present");
+            assert_eq!(task.status.as_str(), "blocked");
+            let payloads: Vec<String> = db
+                .list_events(&tid)
+                .expect("events")
+                .into_iter()
+                .filter(|e| e.kind == "blocked")
+                .filter_map(|e| e.payload)
+                .collect();
+            assert!(
+                payloads
+                    .iter()
+                    .any(|p| p.contains("operator_force") && p.contains(&run_id.to_string())),
+                "{payloads:?}"
+            );
+        }
+
+        // Complete: same explicit-force shape.
+        let tid2 = create_task(&registry, "Operator completed").await;
+        claim_live(&home, &tid2, "lock-op2", 900, now);
+        let refused = call(
+            &registry,
+            "kanban_complete",
+            json!({"task_id": tid2, "summary": "operator finish"}),
+        )
+        .await;
+        assert!(err_text(&refused).contains("live claim"), "{refused}");
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"task_id": tid2, "summary": "operator finish", "force": true}),
+            )
+            .await,
+        );
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            assert_eq!(
+                db.get_task(&tid2)
+                    .expect("get")
+                    .expect("present")
+                    .status
+                    .as_str(),
+                "done"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_artifacts_copied_durably_missing_refuses_without_state_change() {
+        let (_dir, home, registry) = setup();
+        let scratch_dir = TempDir::new().expect("scratch");
+        let scratch = scratch_dir.path().join("report.txt");
+        std::fs::write(&scratch, b"deliverable-bytes").expect("scratch write");
+
+        // Missing artifact: named refusal, no state change.
+        let tid = create_task(&registry, "Artifact task").await;
+        let missing = scratch_dir.path().join("nope.txt");
+        let refused = call(
+            &registry,
+            "kanban_complete",
+            json!({"task_id": tid, "summary": "done", "artifacts": [missing.to_string_lossy()]}),
+        )
+        .await;
+        assert!(
+            err_text(&refused).contains("could not preserve"),
+            "{refused}"
+        );
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let task = db.get_task(&tid).expect("get").expect("present");
+            assert_ne!(task.status.as_str(), "done", "state must not change");
+            assert!(
+                db.list_attachments(&tid).expect("attachments").is_empty(),
+                "refused handoff must not register artifacts"
+            );
+        }
+
+        // Existing scratch artifact: copied into the durable store
+        // before completion, so deleting the scratch keeps the bytes.
+        let done = ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"task_id": tid, "summary": "done", "artifacts": [scratch.to_string_lossy()]}),
+            )
+            .await,
+        );
+        assert_eq!(done["task_id"], json!(tid));
+        let durable_dir = home.join("kanban").join("attachments").join(&tid);
+        let durable = durable_dir.join("report.txt");
+        assert_eq!(
+            std::fs::read(&durable).expect("durable copy"),
+            b"deliverable-bytes"
+        );
+        std::fs::remove_file(&scratch).expect("remove scratch");
+        assert_eq!(
+            std::fs::read(&durable).expect("copy survives scratch cleanup"),
+            b"deliverable-bytes"
+        );
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let atts = db.list_attachments(&tid).expect("attachments");
+            assert_eq!(atts.len(), 1);
+            assert_eq!(atts[0].filename, "report.txt");
+        }
+
+        // Dry-run validates artifacts without copying anything.
+        let tid2 = create_task(&registry, "Dry artifact task").await;
+        let scratch2 = scratch_dir.path().join("dry.txt");
+        std::fs::write(&scratch2, b"dry-bytes").expect("scratch2 write");
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"task_id": tid2, "summary": "done", "artifacts": [scratch2.to_string_lossy()], "dry_run": true}),
+            )
+            .await,
+        );
+        assert!(
+            !home
+                .join("kanban")
+                .join("attachments")
+                .join(&tid2)
+                .join("dry.txt")
+                .exists(),
+            "dry-run must not persist artifacts"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_project_with_project_id_conflicts_by_name() {
+        let (_dir, _home, registry) = setup();
+        let conflict = call(
+            &registry,
+            "kanban_create",
+            json!({"title": "Conflict", "assignee": "worker-a", "project": "", "project_id": "proj-1"}),
+        )
+        .await;
+        assert!(
+            err_text(&conflict).contains("conflicting project arguments"),
+            "{conflict}"
+        );
+
+        // Empty project alone still means "no project" (upstream).
+        let plain = ok_payload(
+            &call(
+                &registry,
+                "kanban_create",
+                json!({"title": "Plain", "assignee": "worker-a", "project": ""}),
+            )
+            .await,
+        );
+        assert_eq!(plain["project_id"], Value::Null);
     }
 }

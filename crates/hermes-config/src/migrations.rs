@@ -5,8 +5,13 @@
 //! private clone; a step's queued effects run only after *every* due step
 //! has succeeded, and [`migrate_config_file`] writes the document back at
 //! most once (atomic tempfile rewrite in the same directory, previous
-//! bytes backed up to `<file>.bak-v<from_version>` first). A failing step
-//! aborts the whole pass: no document is returned and no file is touched.
+//! bytes backed up to `<file>.bak-v<from_version>` first). The whole
+//! pass — initial read through publication — runs under the shared
+//! [`ConfigWriteLock`](crate::ConfigWriteLock), and the backup is taken
+//! BEFORE any queued effect runs (validate → backup → effects →
+//! publish); a publish failure restores the original bytes or names
+//! the backup holding them. A failing step aborts the whole pass: no
+//! document is returned and no file is touched.
 //! (Python instead commits the steps before the failure and re-runs from
 //! the failed one next start; the all-or-nothing rule here is the task's
 //! stated semantics and tests pin it.)
@@ -57,12 +62,14 @@
 //! comments are lost on rewrite (hermes-yaml limitation; `.bak-v<N>`
 //! preserves the original bytes).
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::{CURRENT_CONFIG_VERSION, ConfigError, ConfigMigration, check_migration_supported};
+use crate::{
+    CURRENT_CONFIG_VERSION, ConfigError, ConfigMigration, ConfigWriteLock,
+    check_migration_supported,
+};
 
 /// A deferred side effect queued by a migration step. Run by the caller
 /// (see [`run_migration_effects`]) after all steps succeed and before any
@@ -215,67 +222,116 @@ fn kind_of(v: &Value) -> &'static str {
     }
 }
 
+/// No-op outcome for a missing config file (reads as current).
+fn missing_file_outcome() -> MigrateFileOutcome {
+    MigrateFileOutcome {
+        from_version: CURRENT_CONFIG_VERSION,
+        to_version: CURRENT_CONFIG_VERSION,
+        applied_steps: Vec::new(),
+        wrote: false,
+        backup_path: None,
+        warnings: Vec::new(),
+    }
+}
+
+/// The home directory whose `config.yaml.lock` serializes config
+/// writers for `path` (its parent, or `.` for a bare filename).
+fn config_home_for(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Missing-file probe before locking: a missing config is a no-op
+/// that creates nothing (no lock file, no directory), exactly as
+/// before; any other stat error is an `Err` untouched.
+fn missing_file_probe(path: &Path) -> Result<bool, ConfigError> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(ConfigError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        }),
+    }
+}
+
+/// Read `path` under an already-held lock; a file that vanished
+/// after the probe reads as missing (no-op), never an error.
+fn read_locked(path: &Path) -> Result<Option<String>, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ConfigError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        }),
+    }
+}
+
 /// Migrate the config file at `path` in place (effects-before-commit).
 ///
-/// Missing file: no-op outcome (`wrote: false`, versions current) — a
-/// missing config reads as current in Python and is never created here.
+/// The shared [`ConfigWriteLock`] is held from the initial read
+/// through publication, so no cooperating writer can interleave
+/// between our read and our atomic rewrite (or slip a different
+/// document under the backup). Missing file: no-op outcome
+/// (`wrote: false`, versions current) — a missing config reads as
+/// current in Python and is never created here (the probe runs
+/// before locking, so the no-op path creates no lock file either).
 /// Refused stamps (below floor, above current) and parse/non-mapping
 /// errors return `Err` with the file byte-for-byte untouched.
 pub fn migrate_config_file(path: &Path) -> Result<MigrateFileOutcome, ConfigError> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MigrateFileOutcome {
-                from_version: CURRENT_CONFIG_VERSION,
-                to_version: CURRENT_CONFIG_VERSION,
-                applied_steps: Vec::new(),
-                wrote: false,
-                backup_path: None,
-                warnings: Vec::new(),
-            });
-        }
-        Err(e) => {
-            return Err(ConfigError::Io {
-                path: path.display().to_string(),
-                message: e.to_string(),
-            });
-        }
+    if missing_file_probe(path)? {
+        return Ok(missing_file_outcome());
+    }
+    let _lock = ConfigWriteLock::acquire(&config_home_for(path))?;
+    let Some(raw) = read_locked(path)? else {
+        return Ok(missing_file_outcome());
     };
     let options = MigrationOptions {
         grandfathered_plugins: scan_installed_plugins(path.parent().unwrap_or(Path::new("."))),
         template_seeded_cache_ttl: template_seeded_cache_ttl(&raw),
     };
     let steps = default_migration_steps(&options);
-    migrate_config_file_with_steps(path, &steps)
+    migrate_config_file_locked(path, &steps, &raw)
 }
 
 /// [`migrate_config_file`] over caller-supplied steps (the seam tests use
 /// to inject a failing step and prove the file stays untouched). Steps
-/// carry their own [`MigrationOptions`] at construction time.
+/// carry their own [`MigrationOptions`] at construction time. Takes the
+/// same [`ConfigWriteLock`] as [`migrate_config_file`] (from the
+/// initial read through publication).
 pub fn migrate_config_file_with_steps(
     path: &Path,
     steps: &[Box<dyn ConfigMigration>],
 ) -> Result<MigrateFileOutcome, ConfigError> {
-    let original_text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MigrateFileOutcome {
-                from_version: CURRENT_CONFIG_VERSION,
-                to_version: CURRENT_CONFIG_VERSION,
-                applied_steps: Vec::new(),
-                wrote: false,
-                backup_path: None,
-                warnings: Vec::new(),
-            });
-        }
-        Err(e) => {
-            return Err(ConfigError::Io {
-                path: path.display().to_string(),
-                message: e.to_string(),
-            });
-        }
+    if missing_file_probe(path)? {
+        return Ok(missing_file_outcome());
+    }
+    let _lock = ConfigWriteLock::acquire(&config_home_for(path))?;
+    let Some(original_text) = read_locked(path)? else {
+        return Ok(missing_file_outcome());
     };
-    let document = hermes_yaml::parse_yaml_to_value(&original_text)?;
+    migrate_config_file_locked(path, steps, &original_text)
+}
+
+/// Validate → backup → effects → publish, entirely under the
+/// caller's [`ConfigWriteLock`]: the pure ladder runs on a clone
+/// (a failing step touches nothing and runs no effect); the exact
+/// original bytes are backed up BEFORE any queued effect runs;
+/// effects then run (failures warn only, per Python semantics);
+/// the migrated document is published with one atomic rewrite.
+/// A publish failure restores the original bytes from the backup
+/// when the file no longer holds them, and the returned error
+/// names the outcome (restored, or the backup holding the only
+/// copy of the original) — never a silent partial state.
+fn migrate_config_file_locked(
+    path: &Path,
+    steps: &[Box<dyn ConfigMigration>],
+    original_text: &str,
+) -> Result<MigrateFileOutcome, ConfigError> {
+    let document = hermes_yaml::parse_yaml_to_value(original_text)?;
     if !document.is_object() && !document.is_null() {
         return Err(ConfigError::InvalidShape {
             message: format!(
@@ -284,17 +340,46 @@ pub fn migrate_config_file_with_steps(
             ),
         });
     }
-    // Gate before any step or effect: refused stamps never write.
+    // Gate before any step, backup, or effect: refused stamps never write.
     let from_version = check_migration_supported(&document)?;
     let options = MigrationOptions::default();
     let report = run_migrations(&document, steps, &options)?;
     debug_assert_eq!(report.from_version, from_version);
 
-    // Effects run before the single commit; failures only warn.
+    let changed = report.document != document;
+
+    // Render the replacement before any effect runs, so publication
+    // below is a single atomic rename with no fallible prep left.
+    let rendered = if changed {
+        Some(hermes_yaml::emit_yaml(&report.document)?)
+    } else {
+        None
+    };
+
+    // Backup of the exact original bytes BEFORE effects run (only
+    // when a publication will follow — an unchanged document
+    // writes nothing and needs no backup).
+    let backup_path = if changed {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.yaml".to_string());
+        let backup_path = dir.join(format!("{file_name}.bak-v{}", report.from_version));
+        std::fs::write(&backup_path, original_text).map_err(|e| ConfigError::Io {
+            path: backup_path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        Some(backup_path)
+    } else {
+        None
+    };
+
+    // Effects run after the backup and before the single commit;
+    // failures only warn.
     let warnings = run_migration_effects(report.effects);
 
-    let changed = report.document != document;
-    if !changed {
+    let Some(text) = rendered else {
         return Ok(MigrateFileOutcome {
             from_version: report.from_version,
             to_version: report.to_version,
@@ -303,52 +388,48 @@ pub fn migrate_config_file_with_steps(
             backup_path: None,
             warnings,
         });
-    }
+    };
 
-    // Backup of the exact original bytes, then atomic rewrite in-dir.
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.yaml".to_string());
-    let backup_path = dir.join(format!("{file_name}.bak-v{}", report.from_version));
-    std::fs::write(&backup_path, &original_text).map_err(|e| ConfigError::Io {
-        path: backup_path.display().to_string(),
-        message: e.to_string(),
-    })?;
-
-    let text = hermes_yaml::emit_yaml(&report.document)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| ConfigError::Io {
-        path: dir.display().to_string(),
-        message: e.to_string(),
-    })?;
-    tmp.write_all(text.as_bytes())
-        .map_err(|e| ConfigError::Io {
-            path: dir.display().to_string(),
-            message: e.to_string(),
-        })?;
-    tmp.as_file().sync_all().map_err(|e| ConfigError::Io {
-        path: dir.display().to_string(),
-        message: e.to_string(),
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tmp
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600));
+    // Publish atomically (same-directory temp, mode from birth,
+    // fsync, rename). On failure the rename either never happened
+    // (original intact) or left the file diverged — restore the
+    // original bytes and name the outcome either way.
+    if let Err(publish_err) = crate::atomic_write_config_file(path, text.as_bytes()) {
+        let backup_display = backup_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<none>".to_owned());
+        let current = std::fs::read_to_string(path).ok();
+        let restored = current.as_deref() == Some(original_text)
+            || crate::atomic_write_config_file(path, original_text.as_bytes()).is_ok();
+        let state = if restored {
+            "original bytes restored from backup; the file holds the pre-migration document"
+        } else {
+            "restore FAILED; the backup holds the only copy of the pre-migration document"
+        };
+        let warnings_note = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; effect warnings already incurred: {}",
+                warnings.join("; ")
+            )
+        };
+        return Err(ConfigError::Io {
+            path: path.display().to_string(),
+            message: format!(
+                "config migration publish failed: {publish_err}; backup at \
+                 {backup_display}; {state}{warnings_note}"
+            ),
+        });
     }
-    tmp.persist(path).map_err(|e| ConfigError::Io {
-        path: path.display().to_string(),
-        message: e.error.to_string(),
-    })?;
 
     Ok(MigrateFileOutcome {
         from_version: report.from_version,
         to_version: report.to_version,
         applied_steps: report.applied_steps,
         wrote: true,
-        backup_path: Some(backup_path),
+        backup_path,
         warnings,
     })
 }
@@ -1563,6 +1644,107 @@ mod tests {
         assert!(matches!(err, ConfigError::MigrationFailed { .. }));
         assert!(!marker.exists(), "effect ran despite later failure");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    /// Succeeding step whose effect records whether the backup
+    /// already existed (with the original bytes) when it ran.
+    struct EffectObservesBackupStep {
+        observed: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+        backup_path: PathBuf,
+        expected_original: String,
+    }
+
+    impl ConfigMigration for EffectObservesBackupStep {
+        fn source_version(&self) -> u32 {
+            30
+        }
+        fn target_version(&self) -> u32 {
+            31
+        }
+        fn apply(&self, config: &mut Value) -> Result<(), ConfigError> {
+            config
+                .as_object_mut()
+                .expect("mapping")
+                .insert("touched".into(), json!(true));
+            Ok(())
+        }
+        fn apply_with_effects(
+            &self,
+            config: &mut Value,
+            effects: &mut Vec<MigrationEffect>,
+        ) -> Result<(), ConfigError> {
+            self.apply(config)?;
+            let observed = self.observed.clone();
+            let backup_path = self.backup_path.clone();
+            let expected = self.expected_original.clone();
+            effects.push(Box::new(move || {
+                let seen = std::fs::read_to_string(&backup_path)
+                    .map(|text| text == expected)
+                    .unwrap_or(false);
+                *observed.lock().expect("observed lock") = Some(seen);
+                Ok(())
+            }));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn file_migration_backs_up_before_effects_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        let original = "_config_version: 30\nkeep: 1\n";
+        std::fs::write(&path, original).unwrap();
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let steps: Vec<Box<dyn ConfigMigration>> = vec![Box::new(EffectObservesBackupStep {
+            observed: observed.clone(),
+            backup_path: dir.path().join("config.yaml.bak-v30"),
+            expected_original: original.to_owned(),
+        })];
+        let outcome = migrate_config_file_with_steps(&path, &steps).unwrap();
+        assert!(outcome.wrote);
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(true),
+            "backup with original bytes must exist before effects run"
+        );
+        let doc =
+            hermes_yaml::parse_yaml_to_value(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["touched"], json!(true));
+        assert_eq!(doc["keep"], json!(1));
+    }
+
+    #[test]
+    fn file_migration_refuses_while_write_lock_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        let original = "_config_version: 30\n";
+        std::fs::write(&path, original).unwrap();
+        let _held = crate::ConfigWriteLock::acquire(dir.path()).expect("hold lock");
+        let err = migrate_config_file_with_steps(&path, &[]).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("locked by another writer"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        drop(_held);
+        // After release the same call proceeds (no steps due: no-op).
+        let outcome = migrate_config_file_with_steps(&path, &[]).unwrap();
+        assert!(!outcome.wrote);
+    }
+
+    #[test]
+    fn file_migration_missing_file_creates_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        let outcome = migrate_config_file(&path).unwrap();
+        assert!(!outcome.wrote);
+        assert_eq!(outcome.to_version, CURRENT_CONFIG_VERSION);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "missing-file no-op created: {entries:?}"
+        );
     }
 
     #[test]

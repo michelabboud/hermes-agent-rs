@@ -1335,18 +1335,38 @@ pub fn estop_is_engaged(profile_home: &Path) -> bool {
         })
 }
 
-/// Reason recorded in the sentinel, when readable JSON.
+/// Candidate sentinel paths that currently exist, primary first
+/// (upstream `_candidate_sentinel_paths` filtered by existence).
+pub fn estop_present_paths(profile_home: &Path) -> Vec<PathBuf> {
+    estop_sentinel_paths(profile_home)
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect()
+}
+
+/// Reason recorded in the sentinel, when readable JSON. Mirrors
+/// upstream `get_state` precedence: candidates in order (primary,
+/// then fleet root); the first candidate that parses as a JSON
+/// object decides (its `reason`, possibly absent); an unreadable
+/// or unparseable candidate does not stop the scan — the next
+/// candidate is tried, exactly as upstream's suppressed-parse
+/// loop continues past a corrupt primary to the fleet root.
 pub fn estop_reason(profile_home: &Path) -> Option<String> {
     for path in estop_sentinel_paths(profile_home) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-                && let Some(reason) = value.get("reason").and_then(serde_json::Value::as_str)
-                && !reason.is_empty()
-            {
-                return Some(reason.to_owned());
-            }
-            return None;
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if !value.is_object() {
+            continue;
         }
+        return value
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned);
     }
     None
 }
@@ -1363,7 +1383,14 @@ pub fn estop_paused_notice(profile_home: &Path) -> String {
 }
 
 /// Engage the emergency stop: write the JSON sentinel (reason +
-/// engaged_at) to every candidate, touching on write failure.
+/// engaged_at) to the PRIMARY (profile-home) sentinel only —
+/// upstream `engage` parity. Reads honor both candidates, so a
+/// fleet-root sentinel written by an operator still pauses every
+/// profile, but pausing one named profile never creates or
+/// updates the fleet-root sentinel (which would stop sibling
+/// profiles). On write failure the primary is touched empty so
+/// the pause still engages fail-safe; `Err` is returned only when
+/// neither the JSON write nor the empty touch landed.
 pub fn estop_engage(profile_home: &Path, reason: &str) -> Result<(), String> {
     let engaged_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1373,22 +1400,19 @@ pub fn estop_engage(profile_home: &Path, reason: &str) -> Result<(), String> {
         "{{\n  \"reason\": {},\n  \"engaged_at\": {engaged_at}\n}}\n",
         serde_json::to_string(reason).unwrap_or_else(|_| "\"\"".to_owned())
     );
-    let mut first_err: Option<String> = None;
-    for path in estop_sentinel_paths(profile_home) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(e) = std::fs::write(&path, &body) {
-            // Still mark engaged with an empty sentinel.
-            let _ = std::fs::write(&path, "");
-            if first_err.is_none() {
-                first_err = Some(e.to_string());
-            }
-        }
+    let path = profile_home.join(ESTOP_SENTINEL_NAME);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    match std::fs::write(&path, &body) {
+        Ok(()) => Ok(()),
+        Err(write_err) => match std::fs::write(&path, "") {
+            Ok(()) => Ok(()),
+            Err(_) => Err(format!(
+                "cannot write ESTOP sentinel at {}: {write_err}",
+                path.display()
+            )),
+        },
     }
 }
 
@@ -1591,6 +1615,67 @@ mod tests {
             locked_terminal_refusal_at("rm notes.txt", &cwd, &snapshot).is_some(),
             "normalized workdir into the locked skill must refuse"
         );
+    }
+
+    #[test]
+    fn estop_engage_writes_primary_only_and_reads_fleet_root() {
+        // Upstream parity (agent/estop.py): engage writes only the
+        // profile sentinel; reads honor the fleet root too, so a
+        // named-profile pause must not stop sibling profiles.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let profile = root.join("profiles").join("alice");
+        std::fs::create_dir_all(&profile).expect("profile dir");
+        estop_engage(&profile, "alice halt").expect("engage");
+        assert!(
+            profile.join(ESTOP_SENTINEL_NAME).exists(),
+            "primary written"
+        );
+        assert!(
+            !root.join(ESTOP_SENTINEL_NAME).exists(),
+            "fleet-root sentinel must NOT be written by a profile pause"
+        );
+        assert!(estop_is_engaged(&profile));
+        assert_eq!(estop_reason(&profile).as_deref(), Some("alice halt"));
+        // Fleet-root-only sentinel still engages + reasons the profile.
+        let other = root.join("profiles").join("bob");
+        std::fs::create_dir_all(&other).expect("other profile dir");
+        assert!(!estop_is_engaged(&other));
+        std::fs::write(
+            root.join(ESTOP_SENTINEL_NAME),
+            "{\"reason\": \"fleet halt\"}\n",
+        )
+        .expect("root sentinel");
+        assert!(estop_is_engaged(&other), "root sentinel pauses profiles");
+        assert_eq!(estop_reason(&other).as_deref(), Some("fleet halt"));
+        // Primary precedence: alice's own reason wins over the root's.
+        assert_eq!(estop_reason(&profile).as_deref(), Some("alice halt"));
+        // Disengage lifts visible sentinels everywhere.
+        assert!(estop_disengage(&profile));
+        assert!(!estop_is_engaged(&profile));
+        assert!(!estop_is_engaged(&other));
+    }
+
+    #[test]
+    fn estop_reason_skips_corrupt_primary_to_fleet_root() {
+        // Upstream get_state: an unparseable primary does not stop
+        // the scan; the fleet root's reason is reported.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let profile = root.join("profiles").join("alice");
+        std::fs::create_dir_all(&profile).expect("profile dir");
+        std::fs::write(profile.join(ESTOP_SENTINEL_NAME), "not json").expect("corrupt primary");
+        std::fs::write(
+            root.join(ESTOP_SENTINEL_NAME),
+            "{\"reason\": \"fleet halt\"}\n",
+        )
+        .expect("root sentinel");
+        assert_eq!(estop_reason(&profile).as_deref(), Some("fleet halt"));
+        // A parseable primary object without a reason decides (None).
+        std::fs::write(profile.join(ESTOP_SENTINEL_NAME), "{}\n").expect("empty object primary");
+        assert_eq!(estop_reason(&profile), None);
+        let present = estop_present_paths(&profile);
+        assert_eq!(present.len(), 2, "both candidates present: {present:?}");
     }
 
     #[test]

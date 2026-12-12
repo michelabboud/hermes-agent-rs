@@ -59,6 +59,13 @@ pub const BROWSER_EXEC_DEFAULT_TIMEOUT_SECS: u64 = 300;
 /// Maximum accepted per-call `timeout_s` (upstream `_MAX_TIMEOUT_S`).
 pub const BROWSER_EXEC_MAX_TIMEOUT_SECS: u64 = 1800;
 
+/// Tool-level cap on screenshot base64 payload characters (H6 /
+/// W2-4): screenshots over this size are refused by name instead
+/// of entering the model context unbounded. A truncated payload
+/// is never returned — truncated base64 would decode to a
+/// corrupt image presented as success.
+pub const BROWSER_SCREENSHOT_MAX_BASE64_CHARS: usize = 8 * 1024 * 1024;
+
 /// Resolved configuration for the browser tools. The integration
 /// stage resolves the CDP endpoint (local supervisor endpoint,
 /// operator `/browser connect` URL, or cloud CDP URL) into
@@ -103,6 +110,32 @@ impl BrowserExecConfig {
 /// + `code` + `error` is both machine- and model-readable.
 fn err_payload(code: &str, message: impl Into<String>) -> Value {
     json!({ "success": false, "code": code, "error": message.into() })
+}
+
+/// Named refusal for a screenshot payload over
+/// [`BROWSER_SCREENSHOT_MAX_BASE64_CHARS`]. Carries lengths only,
+/// never payload bytes.
+fn screenshot_too_large_payload(tool: &str, actual_chars: usize) -> Value {
+    err_payload(
+        "screenshot_too_large",
+        format!(
+            "{tool}: screenshot refused: base64 payload is {actual_chars} chars, \
+             over the {BROWSER_SCREENSHOT_MAX_BASE64_CHARS}-char tool cap. \
+             Re-capture a smaller viewport; no partial image was returned."
+        ),
+    )
+}
+
+/// Success payload for the `screenshot` action, or the named
+/// over-cap refusal. The payload string is moved only under cap.
+fn screenshot_payload(data: String) -> Value {
+    if data.len() > BROWSER_SCREENSHOT_MAX_BASE64_CHARS {
+        return screenshot_too_large_payload(BROWSER_EXEC_NAME, data.len());
+    }
+    json!({
+        "success": true, "action": "screenshot",
+        "format": "png", "screenshot_base64": data,
+    })
 }
 
 fn no_endpoint_payload(tool: &str) -> Value {
@@ -260,10 +293,7 @@ async fn run_browser_action(config: &BrowserExecConfig, args: &Value) -> Value {
                 Err(e) => err_payload("cdp_error", e.to_string()),
             },
             "screenshot" => match client.screenshot_png_b64().await {
-                Ok(data) => json!({
-                    "success": true, "action": "screenshot",
-                    "format": "png", "screenshot_base64": data,
-                }),
+                Ok(data) => screenshot_payload(data),
                 Err(e) => err_payload("cdp_error", e.to_string()),
             },
             "click" => {
@@ -335,9 +365,19 @@ async fn run_browser_cdp(config: &BrowserExecConfig, args: &Value) -> Value {
         client.call_page(&method, params).await
     };
     match tokio::time::timeout(timeout, work).await {
-        Ok(Ok(result)) => json!({
-            "success": true, "method": method, "result": result,
-        }),
+        Ok(Ok(result)) => {
+            // The same tool-level screenshot cap applies when a
+            // screenshot arrives through raw CDP (H6 / W2-4).
+            if method == "Page.captureScreenshot"
+                && let Some(data) = result.get("data").and_then(Value::as_str)
+                && data.len() > BROWSER_SCREENSHOT_MAX_BASE64_CHARS
+            {
+                return screenshot_too_large_payload(BROWSER_CDP_NAME, data.len());
+            }
+            json!({
+                "success": true, "method": method, "result": result,
+            })
+        }
         Ok(Err(e)) => err_payload("cdp_error", e.to_string()),
         Err(_) => err_payload(
             "browser_exec_timeout",
@@ -388,7 +428,8 @@ pub fn browser_exec_spec() -> ToolSpec {
              and, unless configured, private targets are refused), \
              `eval` needs `expression`, `click`/`fill_input` need \
              `selector` (`fill_input` also `text`), `text` returns the \
-             page's visible text, `screenshot` returns PNG base64. \
+             page's visible text, `screenshot` returns PNG base64 \
+             (refused by name over {BROWSER_SCREENSHOT_MAX_BASE64_CHARS} base64 chars). \
              Each call attaches to the configured CDP endpoint's first \
              page. Unsupported actions and the upstream Python `code` \
              parameter return named errors listing the supported set.",
@@ -770,6 +811,42 @@ mod tests {
         assert_eq!(
             out["content"]["result"]["product"], "FakeChrome/1.0",
             "{out}"
+        );
+
+        // Small screenshots still pass through raw CDP under cap.
+        let out = dispatch(
+            &registry,
+            BROWSER_CDP_NAME,
+            json!({ "method": "Page.captureScreenshot", "params": {"format": "png"} }),
+        )
+        .await;
+        assert_eq!(out["content"]["success"], true, "{out}");
+        assert_eq!(out["content"]["result"]["data"], "aGVsbG8=", "{out}");
+    }
+
+    #[test]
+    fn screenshot_over_cap_is_named_refusal_without_payload() {
+        // Under cap: the unchanged success shape.
+        let small = screenshot_payload("aGVsbG8=".to_owned());
+        assert_eq!(small["success"], true, "{small}");
+        assert_eq!(small["screenshot_base64"], "aGVsbG8=", "{small}");
+
+        // Over cap: named refusal carrying lengths only — no
+        // payload bytes reach the result (absence proof: the
+        // serialized refusal contains no run of the payload).
+        let big = "A".repeat(BROWSER_SCREENSHOT_MAX_BASE64_CHARS + 1);
+        let refused = screenshot_payload(big);
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["code"], "screenshot_too_large", "{refused}");
+        assert!(refused.get("screenshot_base64").is_none(), "{refused}");
+        let error = refused["error"].as_str().expect("error text");
+        assert!(
+            error.contains(&BROWSER_SCREENSHOT_MAX_BASE64_CHARS.to_string()),
+            "error names the cap: {error}"
+        );
+        assert!(
+            !refused.to_string().contains(&"A".repeat(1024)),
+            "refusal must not carry payload bytes"
         );
     }
 

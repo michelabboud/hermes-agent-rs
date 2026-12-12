@@ -34,16 +34,27 @@
 //! is never inherited wholesale. Handlers take that resolved config
 //! and read no secret-bearing environment themselves.
 //!
-//! Lifecycle: registration connects each enabled stdio server,
-//! performs the handshake, and registers one tool per listed tool.
-//! A call that finds the server dead respawns it once (spawn +
-//! handshake) and proceeds — the pre-call case upstream proves
-//! replay-safe (`_call_tool_racing_stdio_death`,
-//! `tools/mcp/handlers.py:511-560`). Death mid-call, a timeout, or a
-//! failed respawn returns a named error payload for that call;
-//! never a silent retry of a possibly partially executed tool, and
-//! never fake success. Dropping the last handler (e.g. dropping the
-//! registry) kills the spawned server.
+//! Lifecycle: registration is lazy — it stores each enabled
+//! server's resolved config and registers one placeholder proxy
+//! tool per server (`mcp__<server>__call`), spawning nothing, so
+//! an unreachable or slow server cannot block turn startup. The
+//! first call to a server's proxy connects, handshakes, and
+//! lists its tools under the client lock; the server's real
+//! tools then register atomically (a sanitized-name collision
+//! registers none of them and names the collision), and the
+//! proxy call itself lists the discovered tools or invokes one
+//! by raw name. A call that finds the server dead respawns it
+//! once (spawn + handshake) and proceeds — the pre-call case
+//! upstream proves replay-safe
+//! (`_call_tool_racing_stdio_death`, `tools/mcp/handlers.py:511-560`).
+//! Death mid-call, a timeout, or a failed respawn returns a
+//! named error payload for that call; never a silent retry of a
+//! possibly partially executed tool, and never fake success.
+//! Dropping the last handler (e.g. dropping the registry) kills
+//! the spawned server. Reader lines, the pending-message queue,
+//! pipe writes, and structured results are all bounded during
+//! I/O (see the `MAX_*` constants); oversize server output is a
+//! named error and the connection respawns on the next call.
 //!
 //! Named unsupported surface: HTTP/SSE transports and OAuth (a
 //! config selecting them fails registration by name), server-
@@ -52,17 +63,20 @@
 //! resources/prompts utility tools, OSV preflight and managed-
 //! launcher PATH rewriting from upstream `transport.py`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use hermes_contracts::{ContractsError, ContractsResult, ToolSpec};
+use hermes_contracts::{ContractsError, ContractsResult, ToolRegistry as _, ToolSpec};
 use serde_json::{Value, json};
 
-use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
+use crate::registry::{
+    HermesToolRegistry, RegisteredTool, RegistrationOptions, ToolHandler, handler_fn,
+    register_many_atomic,
+};
 use crate::spill::{sha256_hex, truncate_head_tail};
 
 /// MCP protocol version offered in `initialize` (upstream
@@ -82,6 +96,26 @@ const NAME_MAX_CHARS: usize = 64;
 const NAME_HASH_CHARS: usize = 8;
 /// Truncation bound for server-supplied error text in payloads.
 const ERROR_TEXT_MAX_CHARS: usize = 500;
+/// Bound on one NDJSON line from a server, enforced during the
+/// read. Sized above the worst-case escaped rendering of a
+/// max-size (2,000,000-char) text result (~12 MiB of `\uXXXX`);
+/// a longer line is a named protocol failure and the connection
+/// respawns on the next call.
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Bound on parsed messages queued by the reader thread while a
+/// call is outstanding; the reader blocks (backpressure) past it
+/// instead of buffering without limit.
+const MAX_PENDING_MESSAGES: usize = 128;
+/// Bound on one `structuredContent` value, by serialized JSON
+/// bytes. Oversize structured content is a named error (never
+/// truncated — a truncated JSON value would be a lie); text
+/// results keep the upstream 2,000,000-char head/tail cap.
+const MAX_STRUCTURED_CONTENT_BYTES: usize = 1_000_000;
+/// Raw tool name of the lazy per-server proxy placeholder
+/// registered at registration time (`mcp__<server>__call`). A
+/// server listing a tool that sanitizes to the same prefixed
+/// name collides with the placeholder and registers nothing.
+const LAZY_PROXY_RAW_NAME: &str = "call";
 
 /// Resolved stdio configuration for one MCP server, built by the
 /// integration stage from profile config (`mcp_servers` entries:
@@ -306,17 +340,70 @@ fn resolve_program(command: &str, env: &BTreeMap<String, String>) -> String {
     expanded
 }
 
-/// Truncate server-supplied error text for payloads (upstream
-/// `_sanitize_error` redacts credentials before display,
-/// `tools/mcp/models.py:191-194`; this subset bounds the text —
-/// credential redaction stays with the integration stage's
-/// resolved config, which never puts secrets in server replies).
+fn bearer_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)(bearer)\s+\S+").expect("bearer pattern compiles"))
+}
+
+fn secret_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            concat!(
+                r"(?P<prefix>(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\s*[:=]\s*)\S+",
+                r"|(?P<jwt>[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+                r"|(?P<known>\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]+|AKIA[A-Z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{10,}))",
+                r"|(?P<run>[A-Za-z0-9+/=_-]{32,})",
+            ),
+        )
+        .expect("secret pattern compiles")
+    })
+}
+
+/// Whether a long `[A-Za-z0-9+/=_-]` run is token-shaped (both
+/// letters and digits present) rather than an ordinary long word.
+fn is_token_shaped(run: &str) -> bool {
+    run.len() >= 32
+        && run.bytes().any(|b| b.is_ascii_digit())
+        && run.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Scrub credential-shaped substrings from server-supplied text
+/// before it reaches a payload (upstream `_sanitize_error`,
+/// `tools/mcp/models.py:191-194`): `Bearer <token>`, `key=value`
+/// credential assignments, known token prefixes (`sk-`, `ghp_`,
+/// `AKIA`, …), JWT-shaped triples, and long token-shaped runs
+/// all become `[REDACTED]`. Ordinary prose without those shapes
+/// is preserved.
+fn redact_secrets(text: &str) -> String {
+    let after_bearer = bearer_regex().replace_all(text, "${1} [REDACTED]");
+    secret_regex()
+        .replace_all(&after_bearer, |caps: &regex::Captures| {
+            if let Some(prefix) = caps.name("prefix") {
+                format!("{}[REDACTED]", prefix.as_str())
+            } else if caps.name("jwt").is_some() || caps.name("known").is_some() {
+                "[REDACTED]".to_string()
+            } else {
+                let run = caps.name("run").expect("run branch").as_str();
+                if is_token_shaped(run) {
+                    "[REDACTED]".to_string()
+                } else {
+                    run.to_string()
+                }
+            }
+        })
+        .into_owned()
+}
+
+/// Bound server-supplied error text for payloads: credential
+/// patterns scrubbed first (see [`redact_secrets`]), then the
+/// result bounded to [`ERROR_TEXT_MAX_CHARS`] chars.
 fn short_error(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= ERROR_TEXT_MAX_CHARS {
-        return trimmed.to_string();
+    let redacted = redact_secrets(text.trim());
+    if redacted.chars().count() <= ERROR_TEXT_MAX_CHARS {
+        return redacted;
     }
-    let head: String = trimmed.chars().take(ERROR_TEXT_MAX_CHARS).collect();
+    let head: String = redacted.chars().take(ERROR_TEXT_MAX_CHARS).collect();
     format!("{head}…")
 }
 
@@ -338,7 +425,7 @@ enum RpcFailure {
 struct Conn {
     server_name: String,
     child: Option<Child>,
-    writer: Option<BufWriter<ChildStdin>>,
+    writer: Option<Arc<Mutex<BufWriter<ChildStdin>>>>,
     rx: Receiver<Result<Value, String>>,
     next_id: u64,
 }
@@ -349,22 +436,55 @@ impl Conn {
         json!(self.next_id)
     }
 
-    fn write_message(&mut self, value: &Value) -> Result<(), RpcFailure> {
+    /// Write one message bounded by `deadline`: the blocking
+    /// pipe write runs on its own thread and the caller waits at
+    /// most the remaining budget, so a server that never reads
+    /// its stdin cannot hold a call past its deadline on the
+    /// write side either. On timeout the caller kills the
+    /// connection, which breaks the pipe and frees the writer
+    /// thread with an error.
+    fn write_message(&mut self, value: &Value, deadline: Instant) -> Result<(), RpcFailure> {
         let writer = self
             .writer
-            .as_mut()
+            .clone()
             .ok_or_else(|| RpcFailure::Died("stdin writer missing".to_string()))?;
         let line = value.to_string();
-        writer
-            .write_all(line.as_bytes())
-            .and_then(|()| writer.write_all(b"\n"))
-            .and_then(|()| writer.flush())
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RpcFailure::Timeout);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::Builder::new()
+            .name(format!("mcp-writer-{}", self.server_name))
+            .spawn(move || {
+                let result = match writer.lock() {
+                    Ok(mut w) => w
+                        .write_all(line.as_bytes())
+                        .and_then(|()| w.write_all(b"\n"))
+                        .and_then(|()| w.flush())
+                        .map_err(|e| e.to_string()),
+                    Err(_) => Err("mcp stdin writer lock poisoned".to_string()),
+                };
+                let _ = tx.send(result);
+            })
             .map_err(|e| {
                 RpcFailure::Died(format!(
-                    "writing to mcp server '{}' stdin failed: {e}",
+                    "mcp server '{}' failed to start writer thread: {e}",
                     self.server_name
                 ))
-            })
+            })?;
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(detail)) => Err(RpcFailure::Died(format!(
+                "writing to mcp server '{}' stdin failed: {detail}",
+                self.server_name
+            ))),
+            Err(RecvTimeoutError::Timeout) => Err(RpcFailure::Timeout),
+            Err(_) => Err(RpcFailure::Died(format!(
+                "writing to mcp server '{}' stdin failed: writer thread vanished",
+                self.server_name
+            ))),
+        }
     }
 
     /// Send one request and await its matching response before
@@ -380,12 +500,15 @@ impl Conn {
         deadline: Instant,
     ) -> Result<Value, RpcFailure> {
         let id = self.alloc_id();
-        self.write_message(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))?;
+        self.write_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }),
+            deadline,
+        )?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -398,11 +521,14 @@ impl Conn {
                             let refusal = format!(
                                 "client does not support server-initiated request '{server_method}'"
                             );
-                            let _ = self.write_message(&json!({
-                                "jsonrpc": "2.0",
-                                "id": request_id,
-                                "error": {"code": -32601, "message": refusal},
-                            }));
+                            let _ = self.write_message(
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {"code": -32601, "message": refusal},
+                                }),
+                                deadline,
+                            );
                         }
                         continue;
                     }
@@ -439,6 +565,59 @@ impl Conn {
     }
 }
 
+/// Read one NDJSON line, stopping accumulation the moment more
+/// than `cap` bytes arrive without a newline: the bound is
+/// enforced during the read. `Ok(None)` is clean EOF; `Err`
+/// carries the named failure (oversize line or I/O error).
+/// A final unterminated line at EOF is returned whole.
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    cap: usize,
+    server_name: &str,
+) -> Result<Option<String>, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let (take_n, has_newline, is_eof) = match reader.fill_buf() {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    (0, false, true)
+                } else {
+                    let upto = chunk
+                        .iter()
+                        .position(|b| *b == b'\n')
+                        .map(|p| p + 1)
+                        .unwrap_or(chunk.len());
+                    let has_newline = chunk[upto - 1] == b'\n';
+                    buf.extend_from_slice(&chunk[..upto]);
+                    (upto, has_newline, false)
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "reading mcp server '{server_name}' stdout failed: {e}"
+                ));
+            }
+        };
+        reader.consume(take_n);
+        if is_eof {
+            return Ok(if buf.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            });
+        }
+        if buf.len() > cap {
+            return Err(format!(
+                "mcp server '{server_name}' emitted a line exceeding the \
+                 {cap}-byte cap; connection reset"
+            ));
+        }
+        if has_newline {
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+    }
+}
+
 /// Close stdin (the server sees EOF), kill, and reap the child.
 /// After SIGKILL the direct child cannot linger; a grandchild
 /// holding the pipes keeps only the detached reader thread, which
@@ -465,13 +644,18 @@ struct SpawnSpec {
 struct ClientState {
     conn: Option<Conn>,
     dead_reason: Option<String>,
+    /// Tools discovered by the first successful `tools/list`;
+    /// `None` until lazy discovery runs. A failed discovery
+    /// (connect or list) leaves this unset so the next call
+    /// retries discovery from scratch.
+    discovered: Option<Vec<ListedTool>>,
 }
 
 /// One MCP server's client. The blocking core runs on
-/// `spawn_blocking` threads from the async handlers; registration
-/// runs it inline. `Drop` kills the spawned server, so dropping
-/// the registry (its handlers hold the last `Arc`) leaves no
-/// orphan processes.
+/// `spawn_blocking` threads from the async handlers (registration
+/// itself spawns nothing — discovery is lazy, on first call).
+/// `Drop` kills the spawned server, so dropping the registry
+/// (its handlers hold the last `Arc`) leaves no orphan processes.
 struct McpClient {
     spec: SpawnSpec,
     state: Mutex<ClientState>,
@@ -494,6 +678,7 @@ impl McpClient {
             state: Mutex::new(ClientState {
                 conn: None,
                 dead_reason: None,
+                discovered: None,
             }),
         }
     }
@@ -501,9 +686,10 @@ impl McpClient {
     /// Spawn the server and run the `initialize` handshake:
     /// `initialize` request at protocol [`MCP_PROTOCOL_VERSION`]
     /// with empty capabilities, then `notifications/initialized`.
-    /// Any failure kills the half-started child and returns a
-    /// named error.
-    fn connect(&self) -> Result<Conn, String> {
+    /// The handshake shares the caller's `deadline` (set at call
+    /// start), writes included. Any failure kills the
+    /// half-started child and returns a named error.
+    fn connect(&self, deadline: Instant) -> Result<Conn, String> {
         let name = &self.spec.name;
         let env = build_child_env(&self.spec.env);
         let program = resolve_program(&self.spec.command, &env);
@@ -526,18 +712,16 @@ impl McpClient {
             .stdout
             .take()
             .ok_or_else(|| format!("mcp server '{name}' stdout missing after spawn"))?;
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Value, String>>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Value, String>>(MAX_PENDING_MESSAGES);
         let reader_name = name.clone();
         std::thread::Builder::new()
             .name(format!("mcp-reader-{reader_name}"))
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
-                let mut line = String::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
+                    match read_line_capped(&mut reader, MAX_LINE_BYTES, &reader_name) {
+                        Ok(None) => break,
+                        Ok(Some(line)) => {
                             let trimmed = line.trim();
                             if trimmed.is_empty() {
                                 continue;
@@ -549,6 +733,14 @@ impl McpClient {
                                 break;
                             }
                         }
+                        Err(detail) => {
+                            // Oversize line / read failure: deliver
+                            // the named error once, then stop — the
+                            // stream position is unrecoverable and
+                            // the caller resets the connection.
+                            let _ = tx.send(Err(detail));
+                            break;
+                        }
                     }
                 }
             })
@@ -556,11 +748,10 @@ impl McpClient {
         let mut conn = Conn {
             server_name: name.clone(),
             child: Some(child),
-            writer: Some(BufWriter::new(stdin)),
+            writer: Some(Arc::new(Mutex::new(BufWriter::new(stdin)))),
             rx,
             next_id: 0,
         };
-        let deadline = Instant::now() + self.spec.timeout;
         let handshake = conn
             .exchange(
                 "initialize",
@@ -576,10 +767,13 @@ impl McpClient {
             )
             .and_then(|result| {
                 if result.is_object() {
-                    conn.write_message(&json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/initialized",
-                    }))
+                    conn.write_message(
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/initialized",
+                        }),
+                        deadline,
+                    )
                 } else {
                     Err(RpcFailure::Message(format!(
                         "mcp server '{name}' initialize returned a non-object result: {}",
@@ -611,11 +805,16 @@ impl McpClient {
 
     /// Return the live connection, respawning once when none exists
     /// (first use, or lazy respawn after a death on an earlier
-    /// call). A failed respawn is a named error carrying the
-    /// previous death reason when one is known; it never loops.
-    fn ensure_conn<'a>(&self, state: &'a mut ClientState) -> Result<&'a mut Conn, String> {
+    /// call) under the caller's `deadline`. A failed respawn is a
+    /// named error carrying the previous death reason when one is
+    /// known; it never loops, and the next call simply retries.
+    fn ensure_conn<'a>(
+        &self,
+        state: &'a mut ClientState,
+        deadline: Instant,
+    ) -> Result<&'a mut Conn, String> {
         if state.conn.is_none() {
-            match self.connect() {
+            match self.connect(deadline) {
                 Ok(conn) => {
                     state.conn = Some(conn);
                     state.dead_reason = None;
@@ -646,13 +845,15 @@ impl McpClient {
     }
 
     /// `tools/list` across all pages (cursor pagination, capped at
-    /// [`MAX_LIST_PAGES`]). Connects lazily on first use.
-    fn list_blocking(&self) -> Result<Vec<ListedTool>, String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| format!("mcp server '{}' lock poisoned", self.spec.name))?;
-        let conn = self.ensure_conn(&mut state)?;
+    /// [`MAX_LIST_PAGES`]) under the caller's `deadline` — connect,
+    /// handshake, every page, and every write share the one
+    /// call-start budget. Caller holds the state lock.
+    fn list_blocking_locked(
+        &self,
+        state: &mut ClientState,
+        deadline: Instant,
+    ) -> Result<Vec<ListedTool>, String> {
+        let conn = self.ensure_conn(state, deadline)?;
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
         for _page in 0..MAX_LIST_PAGES {
@@ -660,7 +861,6 @@ impl McpClient {
                 Some(next) => json!({"cursor": next}),
                 None => json!({}),
             };
-            let deadline = Instant::now() + self.spec.timeout;
             let result = match conn.exchange("tools/list", params, deadline) {
                 Ok(result) => result,
                 Err(RpcFailure::Message(detail)) => return Err(detail),
@@ -669,7 +869,7 @@ impl McpClient {
                         "mcp server '{}' died during tools/list: {detail}",
                         self.spec.name
                     );
-                    Self::forget_conn(&mut state, message.clone());
+                    Self::forget_conn(state, message.clone());
                     return Err(message);
                 }
                 Err(RpcFailure::Timeout) => {
@@ -677,7 +877,7 @@ impl McpClient {
                         "mcp server '{}' tools/list timed out after {:?}",
                         self.spec.name, self.spec.timeout
                     );
-                    Self::forget_conn(&mut state, message.clone());
+                    Self::forget_conn(state, message.clone());
                     return Err(message);
                 }
             };
@@ -720,19 +920,31 @@ impl McpClient {
         ))
     }
 
+    /// One `tools/call` with a deadline taken at call start, so
+    /// a lazy (re)connect + handshake shares the same budget as
+    /// the write and the wait for the reply.
+    fn call_blocking(&self, raw_tool: &str, arguments: &Value) -> Result<Value, String> {
+        let deadline = Instant::now() + self.spec.timeout;
+        self.call_blocking_deadline(raw_tool, arguments, deadline)
+    }
+
     /// One `tools/call`. Death mid-call and timeouts kill the
     /// connection and return named errors (the call is never
     /// silently replayed); the next call respawns lazily via
     /// [`Self::ensure_conn`]. Success renders through
     /// [`render_call_result`]; an `isError` result is a named error
     /// carrying the server's text.
-    fn call_blocking(&self, raw_tool: &str, arguments: &Value) -> Result<Value, String> {
+    fn call_blocking_deadline(
+        &self,
+        raw_tool: &str,
+        arguments: &Value,
+        deadline: Instant,
+    ) -> Result<Value, String> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| format!("mcp server '{}' lock poisoned", self.spec.name))?;
-        let conn = self.ensure_conn(&mut state)?;
-        let deadline = Instant::now() + self.spec.timeout;
+        let conn = self.ensure_conn(&mut state, deadline)?;
         let outcome = conn.exchange(
             "tools/call",
             json!({"name": raw_tool, "arguments": arguments}),
@@ -766,6 +978,135 @@ impl McpClient {
                 Err(message)
             }
         }
+    }
+
+    /// Lazy discovery, under the caller's state lock: connect +
+    /// handshake + `tools/list` on first use, then register the
+    /// server's real tools atomically. Any collision (duplicate
+    /// sanitized names within the listing, a name colliding with
+    /// the lazy proxy placeholder, or a name another registration
+    /// already owns) registers none of this server's tools and
+    /// returns a named error listing the collision; the next call
+    /// retries discovery. Success caches the listing.
+    fn ensure_discovered_locked(
+        self: &Arc<Self>,
+        state: &mut ClientState,
+        deadline: Instant,
+        tools_map: &Arc<RwLock<HashMap<String, RegisteredTool>>>,
+    ) -> Result<Vec<ListedTool>, String> {
+        if let Some(found) = &state.discovered {
+            return Ok(found.clone());
+        }
+        let listed = self.list_blocking_locked(state, deadline)?;
+        let mut items: Vec<(ToolSpec, ToolHandler, RegistrationOptions)> =
+            Vec::with_capacity(listed.len());
+        for tool in &listed {
+            let spec = ToolSpec {
+                name: mcp_prefixed_tool_name(&self.spec.name, &tool.raw_name),
+                description: tool
+                    .description
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        format!("MCP tool {} from {}", tool.raw_name, self.spec.name)
+                    }),
+                parameters: normalize_mcp_schema(&tool.schema),
+            };
+            items.push((
+                spec,
+                mcp_tool_handler(Arc::clone(self), tool.raw_name.clone()),
+                RegistrationOptions {
+                    parallel_safe: tool.read_only_hint,
+                },
+            ));
+        }
+        if let Err(error) = register_many_atomic(tools_map, items) {
+            let message = format!(
+                "mcp server '{}' tool name collision: {error}; \
+                 no tools from this server were registered",
+                self.spec.name
+            );
+            Self::forget_conn(state, message.clone());
+            return Err(message);
+        }
+        state.discovered = Some(listed.clone());
+        Ok(listed)
+    }
+
+    /// One call to the lazy proxy placeholder. The deadline
+    /// starts here, at call entry, and covers discovery
+    /// (connect + handshake + list + writes) and any proxied
+    /// invocation. With no `tool` argument the call discovers
+    /// and returns the server's tool list; with `tool` +
+    /// `arguments` it invokes that raw tool through the same
+    /// connection discovery just established.
+    fn proxy_blocking(
+        self: &Arc<Self>,
+        args: &Value,
+        tools_map: &Weak<RwLock<HashMap<String, RegisteredTool>>>,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + self.spec.timeout;
+        let discovered = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| format!("mcp server '{}' lock poisoned", self.spec.name))?;
+            if state.discovered.is_some() {
+                state.discovered.clone().expect("checked above")
+            } else {
+                let Some(map) = tools_map.upgrade() else {
+                    return Err(format!(
+                        "mcp server '{}' registry is gone; cannot register discovered tools",
+                        self.spec.name
+                    ));
+                };
+                self.ensure_discovered_locked(&mut state, deadline, &map)?
+            }
+        };
+        let Some(tool_arg) = args.get("tool").filter(|v| !v.is_null()) else {
+            return Ok(json!({
+                "server": self.spec.name,
+                "tools": discovered
+                    .iter()
+                    .map(|tool| json!({
+                        "name": tool.raw_name,
+                        "prefixed_name": mcp_prefixed_tool_name(&self.spec.name, &tool.raw_name),
+                        "description": tool.description,
+                        "inputSchema": tool.schema,
+                        "readOnlyHint": tool.read_only_hint,
+                    }))
+                    .collect::<Vec<_>>(),
+            }));
+        };
+        let Some(raw_tool) = tool_arg.as_str() else {
+            return Err(format!(
+                "mcp server '{}' proxy: 'tool' must be a string naming a discovered tool",
+                self.spec.name
+            ));
+        };
+        if !discovered.iter().any(|tool| tool.raw_name == raw_tool) {
+            let names: Vec<&str> = discovered
+                .iter()
+                .map(|tool| tool.raw_name.as_str())
+                .collect();
+            return Err(format!(
+                "mcp server '{}' has no tool '{raw_tool}'; discovered tools: {}",
+                self.spec.name,
+                if names.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    names.join(", ")
+                }
+            ));
+        }
+        let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        if !arguments.is_object() {
+            return Err(format!(
+                "mcp server '{}' proxy: 'arguments' must be an object",
+                self.spec.name
+            ));
+        }
+        self.call_blocking_deadline(raw_tool, &arguments, deadline)
     }
 }
 
@@ -873,11 +1214,47 @@ fn render_call_result(result: &Value) -> Result<Value, String> {
             structured = None;
         }
     }
+    if let Some(candidate) = &structured {
+        let serialized_len = candidate.to_string().len();
+        if serialized_len > MAX_STRUCTURED_CONTENT_BYTES {
+            return Err(format!(
+                "mcp structuredContent exceeds the {MAX_STRUCTURED_CONTENT_BYTES}-byte \
+                 cap ({serialized_len} bytes); refusing oversized structured content"
+            ));
+        }
+    }
     Ok(match (any_usable, structured) {
         (true, Some(value)) => json!({"result": text, "structuredContent": value}),
         (false, Some(value)) if text.is_empty() => json!({"result": value}),
         (false, Some(value)) => json!({"result": text, "structuredContent": value}),
         _ => json!({"result": text}),
+    })
+}
+
+/// Build the registry handler for the lazy per-server proxy
+/// placeholder. The map is held weakly (see
+/// [`HermesToolRegistry::shared_tools_weak`]) so the handler
+/// stored in the map cannot keep the registry alive in a cycle.
+fn mcp_proxy_handler(
+    client: Arc<McpClient>,
+    tools_map: Weak<RwLock<HashMap<String, RegisteredTool>>>,
+    placeholder_name: String,
+) -> ToolHandler {
+    handler_fn(move |args: Value| {
+        let client = client.clone();
+        let tools_map = tools_map.clone();
+        let label = placeholder_name.clone();
+        async move {
+            let outcome =
+                tokio::task::spawn_blocking(move || client.proxy_blocking(&args, &tools_map)).await;
+            Ok(match outcome {
+                Ok(Ok(payload)) => payload,
+                Ok(Err(message)) => json!({"error": message}),
+                Err(join_error) => {
+                    json!({"error": format!("mcp tool '{label}' worker failed: {join_error}")})
+                }
+            })
+        }
     })
 }
 
@@ -905,22 +1282,29 @@ fn mcp_tool_handler(client: Arc<McpClient>, raw_tool: String) -> ToolHandler {
 }
 
 impl HermesToolRegistry {
-    /// Connect every enabled stdio server in `servers` (spawn +
-    /// `initialize` handshake + `tools/list`) and register one tool
-    /// per listed tool under `mcp__<server>__<tool>` names. An
-    /// empty or config-less list registers nothing and succeeds.
+    /// Lazily register every enabled stdio server in `servers`:
+    /// store its resolved config and register one placeholder
+    /// proxy tool per server (`mcp__<server>__call`) without
+    /// spawning anything, so discovery can never block turn
+    /// startup. The first proxy call connects, handshakes, and
+    /// lists the server's tools; the real tools then register
+    /// under `mcp__<server>__<tool>` names (atomically — a
+    /// sanitized-name collision registers none of that server's
+    /// tools and the proxy call returns the named collision).
+    /// An empty or config-less list registers nothing and
+    /// succeeds.
     ///
     /// Failure contract (never silent): empty or duplicate server
-    /// names fail fast with [`ContractsError::InvalidInput`] before
-    /// anything is spawned. A server that selects HTTP/SSE, has no
-    /// command, has a non-positive timeout, fails to spawn, dies
-    /// during the handshake, or fails `tools/list` contributes a
-    /// named failure: healthy servers still register, and the
-    /// returned [`ContractsError::Backend`] names every failed
-    /// server and cause. Each handler closes over its server's
-    /// client, so a later death is a named error payload at
-    /// dispatch with lazy respawn on the next call; dropping this
-    /// registry kills every spawned server.
+    /// names fail fast with [`ContractsError::InvalidInput`]
+    /// before anything is registered. A server that selects
+    /// HTTP/SSE, has no command, has a non-positive timeout, or
+    /// whose placeholder name collides with an existing tool
+    /// contributes a named failure: healthy servers still
+    /// register, and the returned [`ContractsError::Backend`]
+    /// names every failed server and cause. Spawn/handshake/list
+    /// failures are deferred to the first call (a named error
+    /// payload, retried on the next call); dropping this registry
+    /// kills every spawned server.
     pub fn register_mcp_tools(&self, servers: Vec<McpServerConfig>) -> ContractsResult<()> {
         let mut seen: HashSet<&str> = HashSet::new();
         for server in &servers {
@@ -976,37 +1360,58 @@ impl HermesToolRegistry {
                 env: config.env.clone(),
                 timeout: config.timeout,
             }));
-            match client.list_blocking() {
-                Ok(listed) => {
-                    for tool in listed {
-                        let spec = ToolSpec {
-                            name: mcp_prefixed_tool_name(&config.name, &tool.raw_name),
-                            description: tool
-                                .description
-                                .clone()
-                                .filter(|d| !d.trim().is_empty())
-                                .unwrap_or_else(|| {
-                                    format!("MCP tool {} from {}", tool.raw_name, config.name)
-                                }),
-                            parameters: normalize_mcp_schema(&tool.schema),
-                        };
-                        self.register_with_handler_opts(
-                            spec,
-                            mcp_tool_handler(client.clone(), tool.raw_name.clone()),
-                            RegistrationOptions {
-                                parallel_safe: tool.read_only_hint,
-                            },
-                        )?;
-                    }
-                }
-                Err(detail) => failures.push(detail),
+            let placeholder_name = mcp_prefixed_tool_name(&config.name, LAZY_PROXY_RAW_NAME);
+            if self.describe(&placeholder_name).is_some() {
+                failures.push(format!(
+                    "mcp server '{}' tool name collision: lazy proxy tool \
+                     '{placeholder_name}' is already registered; no tools \
+                     from this server were registered",
+                    config.name
+                ));
+                continue;
+            }
+            let spec = ToolSpec {
+                name: placeholder_name.clone(),
+                description: format!(
+                    "MCP server '{}' (lazy, connects on first use): call with \
+                     no arguments to connect and list this server's tools — \
+                     its real tools then register as mcp__* tools; or call \
+                     with a tool name and arguments to invoke that tool \
+                     through this proxy.",
+                    config.name
+                ),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "tool": {
+                            "type": "string",
+                            "description": "Raw MCP tool name to invoke; omit to list discovered tools."
+                        },
+                        "arguments": {
+                            "type": "object",
+                            "description": "Arguments object forwarded to the invoked tool."
+                        }
+                    },
+                    "required": []
+                }),
+            };
+            match self.register_with_handler_opts(
+                spec,
+                mcp_proxy_handler(client, self.shared_tools_weak(), placeholder_name),
+                RegistrationOptions::default(),
+            ) {
+                Ok(()) => {}
+                Err(error) => failures.push(format!(
+                    "mcp server '{}' lazy registration failed: {error}",
+                    config.name
+                )),
             }
         }
         if failures.is_empty() {
             Ok(())
         } else {
             Err(ContractsError::Backend(format!(
-                "mcp server(s) failed to start: {}",
+                "mcp server(s) failed to register: {}",
                 failures.join("; ")
             )))
         }
@@ -1059,7 +1464,22 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "structured", "description": "Return structured content",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "bigline", "description": "Return one oversized line",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "bigstructured", "description": "Return oversized structured content",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "secretfail", "description": "Fail with credential-shaped text",
+     "inputSchema": {"type": "object", "properties": {}}},
 ]
+if len(sys.argv) > 3 and sys.argv[3] == "collide":
+    TOOLS = [
+        {"name": "a-b", "description": "Collide one",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "a.b", "description": "Collide two",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "call", "description": "Collides with the lazy proxy placeholder",
+         "inputSchema": {"type": "object", "properties": {}}},
+    ]
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -1115,6 +1535,18 @@ for line in sys.stdin:
                 "content": [{"type": "text", "text": "done"}],
                 "structuredContent": {"answer": 42},
                 "isError": False}})
+        elif name == "bigline":
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result("x" * 17_000_000)})
+        elif name == "bigstructured":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": "done"}],
+                "structuredContent": {"blob": "y" * 1_100_000},
+                "isError": False}})
+        elif name == "secretfail":
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result(
+                "auth failed token=sk-secretTokenValue1234567890 "
+                "Bearer abcdefghijklmnopqrstuvwxyz0123456789 end",
+                is_error=True)})
         else:
             send({"jsonrpc": "2.0", "id": mid, "result": text_result("ok:" + str(name))})
     elif mid is not None:
@@ -1176,6 +1608,18 @@ for line in sys.stdin:
             .expect("dispatch returns an envelope")
     }
 
+    /// Drive lazy discovery: call the server's proxy placeholder
+    /// with no arguments, which connects + lists and registers
+    /// the server's real tools.
+    async fn discover(registry: &HermesToolRegistry, server: &str) {
+        let out = call(registry, &format!("mcp__{server}__call"), json!({})).await;
+        assert_eq!(
+            out.get("is_error"),
+            Some(&Value::Bool(false)),
+            "lazy discovery via proxy must succeed: {out}"
+        );
+    }
+
     fn assert_error_contains(envelope: &Value, needle: &str) {
         assert_eq!(
             envelope.get("is_error"),
@@ -1214,10 +1658,26 @@ for line in sys.stdin:
         let registry = HermesToolRegistry::new();
         registry
             .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
-            .expect("fake server registers");
+            .expect("fake server registers lazily");
+        // Lazy: only the proxy placeholder exists until first use;
+        // no server process has been spawned by registration.
+        assert!(
+            registry.describe("mcp__fake__call").is_some(),
+            "proxy placeholder registered at registration time"
+        );
+        assert!(
+            registry.describe("mcp__fake__echo").is_none(),
+            "real tools register on first use, not at registration: {:?}",
+            registry
+                .list()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>()
+        );
+        discover(&registry, "fake").await;
         let spec = registry
             .describe("mcp__fake__echo")
-            .expect("echo tool registered under prefixed name");
+            .expect("echo tool registered under prefixed name after discovery");
         assert_eq!(spec.description, "Echo the text argument");
         assert_eq!(spec.parameters["required"], json!(["text"]));
 
@@ -1227,6 +1687,24 @@ for line in sys.stdin:
             envelope.to_string().contains("echo:hello"),
             "echo roundtrip failed: {envelope}"
         );
+        // The proxy itself can invoke by raw name in the same turn.
+        let envelope = call(
+            &registry,
+            "mcp__fake__call",
+            json!({"tool": "echo", "arguments": {"text": "via-proxy"}}),
+        )
+        .await;
+        assert!(
+            envelope.to_string().contains("echo:via-proxy"),
+            "proxy invocation failed: {envelope}"
+        );
+        let envelope = call(
+            &registry,
+            "mcp__fake__call",
+            json!({"tool": "nope", "arguments": {}}),
+        )
+        .await;
+        assert_error_contains(&envelope, "has no tool 'nope'");
     }
 
     #[tokio::test]
@@ -1236,6 +1714,7 @@ for line in sys.stdin:
         registry
             .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
             .expect("register");
+        discover(&registry, "fake").await;
         let first_pid = read_pid(&env);
 
         let crashed = call(&registry, "mcp__fake__crash", json!({})).await;
@@ -1258,6 +1737,7 @@ for line in sys.stdin:
         registry
             .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
             .expect("register");
+        discover(&registry, "fake").await;
 
         let died = call(&registry, "mcp__fake__dieflag", json!({})).await;
         assert_error_contains(&died, "died during tool 'dieflag' call");
@@ -1276,6 +1756,7 @@ for line in sys.stdin:
         registry
             .register_mcp_tools(vec![fake_config(&env, "fake", 1)])
             .expect("register");
+        discover(&registry, "fake").await;
         let envelope = call(&registry, "mcp__fake__slow", json!({})).await;
         assert_error_contains(&envelope, "timed out");
         assert_error_contains(&envelope, "slow");
@@ -1296,6 +1777,7 @@ for line in sys.stdin:
         }
         let registry = HermesToolRegistry::new();
         registry.register_mcp_tools(vec![config]).expect("register");
+        discover(&registry, "fake").await;
         let envelope = call(&registry, "mcp__fake__envprobe", json!({})).await;
         unsafe {
             std::env::remove_var("MCP_PROBE");
@@ -1321,6 +1803,7 @@ for line in sys.stdin:
         registry
             .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
             .expect("register");
+        discover(&registry, "fake").await;
         assert!(
             registry.describe("mcp__fake__weird_name_tool").is_some(),
             "sanitized name must be registered: {:?}",
@@ -1344,6 +1827,7 @@ for line in sys.stdin:
         registry
             .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
             .expect("register");
+        discover(&registry, "fake").await;
 
         let image = call(&registry, "mcp__fake__image", json!({})).await;
         let body = image.to_string();
@@ -1391,17 +1875,60 @@ for line in sys.stdin:
         assert!(registry.list().is_empty(), "nothing registered");
     }
 
-    #[test]
-    fn missing_binary_is_named_startup_error() {
+    #[tokio::test]
+    async fn missing_binary_registers_lazily_and_first_call_names_error() {
         let registry = HermesToolRegistry::new();
         let config = McpServerConfig::new("ghost", "/nonexistent/mcp-binary-xyz-123");
-        let error = registry
+        // Lazy registration: stores the config and returns
+        // promptly without spawning — an unreachable server must
+        // not block turn startup.
+        let started = Instant::now();
+        registry
             .register_mcp_tools(vec![config])
-            .expect_err("missing binary must fail startup");
+            .expect("lazy registration must not spawn or fail");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "registration must return promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            registry.describe("mcp__ghost__call").is_some(),
+            "only the proxy placeholder is registered before first use"
+        );
+        // First call: discovery attempts the spawn and returns a
+        // named error payload (never fake success).
+        let envelope = call(&registry, "mcp__ghost__call", json!({})).await;
+        assert_error_contains(&envelope, "ghost");
+        assert_error_contains(&envelope, "spawn");
+        assert!(
+            registry.describe("mcp__ghost__echo").is_none(),
+            "no real tools registered for an unreachable server"
+        );
+    }
+
+    #[test]
+    fn placeholder_name_collision_is_named_registration_error() {
+        let registry = HermesToolRegistry::new();
+        // "a-b" and "a.b" sanitize to the same placeholder name.
+        let error = registry
+            .register_mcp_tools(vec![
+                McpServerConfig::new("a-b", "/nonexistent/mcp-binary-xyz-123"),
+                McpServerConfig::new("a.b", "/nonexistent/mcp-binary-xyz-123"),
+            ])
+            .expect_err("colliding placeholder names must be refused");
         let message = error.to_string();
-        assert!(message.contains("ghost"), "names the server: {message}");
-        assert!(message.contains("spawn"), "names the cause: {message}");
-        assert!(registry.list().is_empty(), "nothing registered");
+        assert!(
+            message.contains("collision"),
+            "names the collision: {message}"
+        );
+        assert!(
+            message.contains("mcp__a_b__call"),
+            "lists the colliding name: {message}"
+        );
+        // The healthy first registration stands; the colliding
+        // server contributed nothing.
+        let names: Vec<String> = registry.list().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["mcp__a_b__call".to_string()]);
     }
 
     #[test]
@@ -1419,6 +1946,138 @@ for line in sys.stdin:
         );
     }
 
+    #[tokio::test]
+    async fn oversized_line_is_refused_and_next_call_respawns() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("register");
+        discover(&registry, "fake").await;
+        let first_pid = read_pid(&env);
+
+        let envelope = call(&registry, "mcp__fake__bigline", json!({})).await;
+        assert_error_contains(&envelope, "exceeding the");
+        assert_error_contains(&envelope, "byte cap");
+
+        // The connection was reset; the next call respawns a
+        // fresh server process and succeeds.
+        let envelope = call(&registry, "mcp__fake__echo", json!({"text": "back"})).await;
+        assert!(
+            envelope.to_string().contains("echo:back"),
+            "respawned server must answer: {envelope}"
+        );
+        assert_ne!(read_pid(&env), first_pid, "respawn must be a new process");
+    }
+
+    #[tokio::test]
+    async fn oversized_structured_content_is_named_error_not_dumped() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("register");
+        discover(&registry, "fake").await;
+        let envelope = call(&registry, "mcp__fake__bigstructured", json!({})).await;
+        assert_error_contains(&envelope, "structuredContent exceeds");
+        let body = envelope.to_string();
+        assert!(
+            !body.contains(&"y".repeat(1000)),
+            "oversized structured content must not be dumped"
+        );
+        assert!(
+            body.len() < 5000,
+            "error payload stays bounded: {} bytes",
+            body.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn server_error_text_is_redacted_of_credentials() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
+            .expect("register");
+        discover(&registry, "fake").await;
+        let envelope = call(&registry, "mcp__fake__secretfail", json!({})).await;
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(true)),
+            "secretfail must surface as an error: {envelope}"
+        );
+        let body = envelope.to_string();
+        assert!(
+            !body.contains("secretTokenValue"),
+            "credential value must be scrubbed: {body}"
+        );
+        assert!(
+            !body.contains("abcdefghijklmnopqrstuvwxyz0123"),
+            "bearer token must be scrubbed: {body}"
+        );
+        assert!(body.contains("[REDACTED]"), "redaction marked: {body}");
+        assert!(body.contains("auth failed"), "context kept: {body}");
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_credential_shapes_and_keeps_prose() {
+        let out = redact_secrets(
+            "auth failed token=sk-secretTokenValue1234567890 \
+             Bearer abcdefghijklmnopqrstuvwxyz0123456789 end",
+        );
+        assert!(!out.contains("secretTokenValue"), "{out}");
+        assert!(!out.contains("abcdefghijklmnopqrstuvwxyz0123"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+        assert!(out.contains("auth failed"), "{out}");
+
+        let auth = redact_secrets("Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789");
+        assert!(!auth.contains("abcdefghijklmnopqrstuvwxyz0123"), "{auth}");
+
+        let jwt = redact_secrets(
+            "bad jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
+             eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AA3v3zPermm5M",
+        );
+        assert!(!jwt.contains("eyJhbGci"), "{jwt}");
+
+        let run = redact_secrets("blob a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4 done");
+        assert!(!run.contains("a1b2c3d4e5f6"), "{run}");
+
+        assert_eq!(
+            redact_secrets("tool 'echo' timed out after 300s"),
+            "tool 'echo' timed out after 300s"
+        );
+        let word = "a".repeat(40);
+        assert_eq!(
+            redact_secrets(&format!("word {word} end")),
+            format!("word {word} end")
+        );
+    }
+
+    #[tokio::test]
+    async fn sanitized_name_collision_registers_none_of_server_tools() {
+        let env = fake_env();
+        let mut config = fake_config(&env, "collider", 10);
+        config.args.push("collide".to_string());
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![config])
+            .expect("lazy registration succeeds; collision is named at discovery");
+        let envelope = call(&registry, "mcp__collider__call", json!({})).await;
+        assert_error_contains(&envelope, "collision");
+        assert_error_contains(&envelope, "mcp__collider__a_b");
+        assert_error_contains(&envelope, "mcp__collider__call");
+        assert!(
+            registry.describe("mcp__collider__a_b").is_none(),
+            "colliding tools must not be registered"
+        );
+        let names: Vec<String> = registry.list().into_iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            vec!["mcp__collider__call".to_string()],
+            "only the proxy placeholder from this server may exist"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn dropping_registry_kills_spawned_server() {
@@ -1427,6 +2086,7 @@ for line in sys.stdin:
         registry
             .register_mcp_tools(vec![fake_config(&env, "fake", 10)])
             .expect("register");
+        discover(&registry, "fake").await;
         let _ = call(&registry, "mcp__fake__echo", json!({"text": "hi"})).await;
         let pid = read_pid(&env);
         assert!(

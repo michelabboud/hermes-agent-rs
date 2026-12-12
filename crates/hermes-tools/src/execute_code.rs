@@ -18,9 +18,15 @@
 //! "exit_code": int, "stdout": "...", "stderr": "..."}`.
 //! Lines without the sentinel are stray fd-level writes from
 //! user code (`os.write(1, ...)`) and are appended to that
-//! call's stdout. Per-call timeouts and oversized streams kill
-//! the worker (timeout poison); the next call respawns a fresh
-//! kernel and state is lost — reported honestly, never hidden.
+//! call's stdout. Caps are enforced during I/O, not after it:
+//! the protocol line reader stops accumulating past
+//! [`MAX_STREAM_BYTES`] bytes, stray accumulation is checked
+//! per line, and the per-call deadline starts at call entry so
+//! the stdin write competes for the same budget as the read.
+//! Per-call timeouts and oversized streams kill the worker's
+//! whole process group (timeout poison); the next call
+//! respawns a fresh kernel and state is lost — reported
+//! honestly, never hidden.
 //! `reset=true` kills the worker before the call. When the
 //! persistent spawn itself fails, one fresh one-shot subprocess
 //! serves that single call; if that cannot launch either (e.g.
@@ -37,7 +43,7 @@ use std::time::Duration;
 
 use hermes_contracts::{ContractsResult, ToolSpec};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
@@ -50,7 +56,9 @@ pub const EXECUTE_CODE_MAX_OUTPUT_CHARS: usize = 50_000;
 /// Marker for capped output.
 pub const EXECUTE_CODE_TRUNCATION_MARKER: &str = "… [truncated]";
 /// Bound on one response-line / accumulated stream while a call
-/// is in flight; past this the worker is killed as poisoned.
+/// is in flight, enforced during the read (accumulation stops
+/// the byte the bound is crossed); past this the worker's
+/// process group is killed as poisoned.
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 /// Sentinel prefix marking a protocol response line.
 const RESULT_SENTINEL: &str = "\u{1}HERMES-EXEC-RESULT\u{1}";
@@ -167,6 +175,11 @@ impl ExecuteCodeKernel {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        // The worker leads its own process group so a timeout or
+        // oversize kill takes any grandchildren user code spawned
+        // (holding the pipes) with it, not just the interpreter.
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command.spawn().map_err(|e| {
             format!(
                 "execute_code: failed to launch {}: {e} (python3 is required; no code was run)",
@@ -190,15 +203,17 @@ impl ExecuteCodeKernel {
 
     /// Kill (if any) and forget the current worker.
     async fn drop_worker(worker: &Mutex<Option<Worker>>) {
-        let taken = worker.lock().await.take();
-        if let Some(mut w) = taken {
-            let _ = w.child.kill().await;
-            let _ = w.child.wait().await;
+        if let Some(w) = worker.lock().await.take() {
+            kill_worker(w).await;
         }
     }
 
-    /// Execute one call against the persistent kernel.
+    /// Execute one call against the persistent kernel. The
+    /// per-call deadline starts here, at call entry: spawn, the
+    /// stdin write, and the stdout read all compete for the same
+    /// timeout budget.
     pub async fn execute(&self, args: &Value) -> Value {
+        let deadline = tokio::time::Instant::now() + self.config.timeout;
         let code = match extract_code(args) {
             Ok(code) => code,
             Err(payload) => return payload,
@@ -219,89 +234,133 @@ impl ExecuteCodeKernel {
                 }
             }
         }
-        let worker = slot.as_mut().expect("worker just ensured");
         let id = self.next_id.load(std::sync::atomic::Ordering::SeqCst);
         self.next_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let request = json!({"id": id, "code": code}).to_string() + "\n";
-        if worker.stdin.write_all(request.as_bytes()).await.is_err()
-            || worker.stdin.flush().await.is_err()
-        {
-            let detail = worker_death_detail(&mut worker.child).await;
-            *slot = None;
-            return serde_json::json!({
-                "success": false,
-                "status": "error",
-                "error": format!(
-                    "execute_code kernel died before accepting the call{detail}; \
-                     persistent state is lost and the next call starts a fresh kernel"
-                ),
-                "output": "",
-                "stderr": "",
-                "exit_code": null,
-            });
+        // Write phase, bounded by the same call deadline: a worker
+        // that never reads stdin (hung, busy) must not hold the
+        // call past the timeout on this side of the pipe either.
+        enum WritePhase {
+            Ok,
+            Timeout,
+            Failed(String),
         }
+        let write_phase = {
+            let worker = slot.as_mut().expect("worker just ensured");
+            let write = async {
+                match worker.stdin.write_all(request.as_bytes()).await {
+                    Ok(()) => worker.stdin.flush().await,
+                    Err(e) => Err(e),
+                }
+            };
+            match tokio::time::timeout_at(deadline, write).await {
+                Err(_) => WritePhase::Timeout,
+                Ok(Err(_)) => {
+                    let detail = worker_death_detail(&mut worker.child).await;
+                    WritePhase::Failed(detail)
+                }
+                Ok(Ok(())) => WritePhase::Ok,
+            }
+        };
         let timeout = self.config.timeout;
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut stray = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let read = tokio::time::timeout_at(deadline, worker.stdout.read_line(&mut line)).await;
-            match read {
-                Err(_) => {
-                    // Timeout poison: kill now, respawn next call.
-                    *slot = None;
-                    return serde_json::json!({
-                        "success": false,
-                        "status": "timeout",
-                        "error": format!(
-                            "execute_code timed out after {}s; the kernel was killed \
-                             and the next call starts a fresh kernel (state lost)",
-                            timeout.as_secs()
-                        ),
-                        "output": "",
-                        "stderr": "",
-                        "exit_code": null,
-                    });
+        match write_phase {
+            WritePhase::Timeout => {
+                if let Some(w) = slot.take() {
+                    kill_worker(w).await;
                 }
-                Ok(Err(_e)) => {
-                    let detail = worker_death_detail(&mut worker.child).await;
-                    *slot = None;
-                    return kernel_died_payload(&detail, &stray, &self.config);
+                return timeout_payload(timeout, "while sending the request to the kernel; ");
+            }
+            WritePhase::Failed(detail) => {
+                if let Some(w) = slot.take() {
+                    kill_worker(w).await;
                 }
-                Ok(Ok(0)) => {
-                    let detail = worker_death_detail(&mut worker.child).await;
-                    *slot = None;
-                    return kernel_died_payload(&detail, &stray, &self.config);
-                }
-                Ok(Ok(_)) => {
-                    if line.len() > MAX_STREAM_BYTES || stray.len() > MAX_STREAM_BYTES {
-                        *slot = None;
-                        return serde_json::json!({
-                            "success": false,
-                            "status": "error",
-                            "error": "execute_code output exceeded the in-flight stream \
-                                      bound; the kernel was killed and the next call \
-                                      starts a fresh kernel (state lost)",
-                            "output": cap_output(&stray, self.config.max_output_chars),
-                            "stderr": "",
-                            "exit_code": null,
-                        });
+                return serde_json::json!({
+                    "success": false,
+                    "status": "error",
+                    "error": format!(
+                        "execute_code kernel died before accepting the call{detail}; \
+                         persistent state is lost and the next call starts a fresh kernel"
+                    ),
+                    "output": "",
+                    "stderr": "",
+                    "exit_code": null,
+                });
+            }
+            WritePhase::Ok => {}
+        }
+        // Read phase: the protocol line reader enforces the stream
+        // bound while reading, and stray output is checked per
+        // line, so an oversized stream is stopped mid-flight
+        // instead of after full accumulation.
+        enum ReadPhase {
+            Response(Value, String),
+            Timeout,
+            Oversize(String),
+            Died(String, String),
+        }
+        let read_phase = {
+            let worker = slot.as_mut().expect("worker just ensured");
+            let mut stray = String::new();
+            loop {
+                match read_line_capped(&mut worker.stdout, MAX_STREAM_BYTES, deadline).await {
+                    LineRead::Timeout => break ReadPhase::Timeout,
+                    LineRead::Oversize => break ReadPhase::Oversize(stray),
+                    LineRead::Io | LineRead::Eof => {
+                        let detail = worker_death_detail(&mut worker.child).await;
+                        break ReadPhase::Died(detail, stray);
                     }
-                    let Some(rest) = line.strip_prefix(RESULT_SENTINEL) else {
-                        stray.push_str(&line);
-                        continue;
-                    };
-                    let resp: Value = match serde_json::from_str::<Value>(rest.trim_end()) {
-                        Ok(value) if value.get("id").and_then(Value::as_u64) == Some(id) => value,
-                        _ => {
+                    LineRead::Line(line) => {
+                        if stray.len() + line.len() > MAX_STREAM_BYTES {
+                            break ReadPhase::Oversize(stray);
+                        }
+                        let Some(rest) = line.strip_prefix(RESULT_SENTINEL) else {
                             stray.push_str(&line);
                             continue;
+                        };
+                        match serde_json::from_str::<Value>(rest.trim_end()) {
+                            Ok(value) if value.get("id").and_then(Value::as_u64) == Some(id) => {
+                                break ReadPhase::Response(value, stray);
+                            }
+                            _ => {
+                                stray.push_str(&line);
+                                continue;
+                            }
                         }
-                    };
-                    return result_payload(&resp, &stray, &self.config);
+                    }
                 }
+            }
+        };
+        match read_phase {
+            ReadPhase::Response(resp, stray) => result_payload(&resp, &stray, &self.config),
+            ReadPhase::Timeout => {
+                // Timeout poison: kill the process group now,
+                // respawn next call.
+                if let Some(w) = slot.take() {
+                    kill_worker(w).await;
+                }
+                timeout_payload(timeout, "")
+            }
+            ReadPhase::Oversize(stray) => {
+                if let Some(w) = slot.take() {
+                    kill_worker(w).await;
+                }
+                serde_json::json!({
+                    "success": false,
+                    "status": "error",
+                    "error": "execute_code output exceeded the in-flight stream \
+                              bound; the kernel was killed and the next call \
+                              starts a fresh kernel (state lost)",
+                    "output": cap_output(&stray, self.config.max_output_chars),
+                    "stderr": "",
+                    "exit_code": null,
+                })
+            }
+            ReadPhase::Died(detail, stray) => {
+                if let Some(w) = slot.take() {
+                    kill_worker(w).await;
+                }
+                kernel_died_payload(&detail, &stray, &self.config)
             }
         }
     }
@@ -317,7 +376,7 @@ impl ExecuteCodeKernel {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let child = match command.spawn() {
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
                 return execute_code_tool_error(format!(
@@ -325,12 +384,24 @@ impl ExecuteCodeKernel {
                 ));
             }
         };
-        match tokio::time::timeout(self.config.timeout, child.wait_with_output()).await {
-            Ok(Ok(output)) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                let exit_code = output.status.code();
-                if output.status.success() {
+        // Bounded reads: each stream is capped at
+        // MAX_STREAM_BYTES + 1 while reading (the +1 distinguishes
+        // "at the cap" from "over it" upstream of the head/tail
+        // display cap), never accumulated without bound.
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let run = async move {
+            let stdout_fut = read_capped(stdout_pipe);
+            let stderr_fut = read_capped(stderr_pipe);
+            let (status, stdout, stderr) = tokio::join!(child.wait(), stdout_fut, stderr_fut);
+            (status, stdout, stderr)
+        };
+        match tokio::time::timeout(self.config.timeout, run).await {
+            Ok((Ok(status), stdout_bytes, stderr_bytes)) => {
+                let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+                let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+                let exit_code = status.code();
+                if status.success() {
                     serde_json::json!({
                         "success": true,
                         "status": "success",
@@ -348,7 +419,7 @@ impl ExecuteCodeKernel {
                     })
                 }
             }
-            Ok(Err(e)) => execute_code_tool_error(format!(
+            Ok((Err(e), _, _)) => execute_code_tool_error(format!(
                 "execute_code: python3 did not run to completion: {e}"
             )),
             Err(_) => serde_json::json!({
@@ -366,7 +437,134 @@ impl ExecuteCodeKernel {
     }
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// SIGKILL the worker's whole process group (the worker is its
+/// leader via `process_group(0)`), so grandchildren spawned by
+/// user code cannot linger holding the pipes past a timeout.
+fn kill_process_group(child: &Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: pid is our spawned child's pid; -pid targets its
+        // process group. A raced exit just makes kill a no-op ESRCH.
+        unsafe {
+            kill(-(pid as i32), 9);
+        }
+    }
+}
+
+/// Kill the worker's process group, then the worker itself, and reap it.
+async fn kill_worker(mut worker: Worker) {
+    kill_process_group(&worker.child);
+    let _ = worker.child.kill().await;
+    let _ = worker.child.wait().await;
+}
+
+fn timeout_payload(timeout: Duration, phase_detail: &str) -> Value {
+    serde_json::json!({
+        "success": false,
+        "status": "timeout",
+        "error": format!(
+            "execute_code timed out after {}s {phase_detail}; the kernel was killed \
+             and the next call starts a fresh kernel (state lost)",
+            timeout.as_secs()
+        ),
+        "output": "",
+        "stderr": "",
+        "exit_code": null,
+    })
+}
+
+/// Outcome of one bounded protocol-line read.
+enum LineRead {
+    /// One full line (newline included when present); a final
+    /// partial line at EOF also lands here, mirroring `read_line`.
+    Line(String),
+    /// Clean EOF with nothing buffered.
+    Eof,
+    /// The `cap` bound was crossed before a newline arrived.
+    Oversize,
+    /// The call deadline passed mid-read.
+    Timeout,
+    /// I/O error or invalid UTF-8 (as `read_line` reported).
+    Io,
+}
+
+/// Read one line from the worker's stdout, stopping accumulation
+/// the moment more than `cap` bytes arrive without a newline —
+/// the bound is enforced during the read, not after a full line
+/// has been buffered.
+async fn read_line_capped(
+    reader: &mut BufReader<ChildStdout>,
+    cap: usize,
+    deadline: tokio::time::Instant,
+) -> LineRead {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let filled = tokio::time::timeout_at(deadline, reader.fill_buf()).await;
+        let (take_n, has_newline, is_eof) = match filled {
+            Err(_) => return LineRead::Timeout,
+            Ok(Err(_)) => return LineRead::Io,
+            Ok(Ok(chunk)) => {
+                if chunk.is_empty() {
+                    (0, false, true)
+                } else {
+                    let upto = chunk
+                        .iter()
+                        .position(|b| *b == b'\n')
+                        .map(|p| p + 1)
+                        .unwrap_or(chunk.len());
+                    let has_newline = chunk[upto - 1] == b'\n';
+                    buf.extend_from_slice(&chunk[..upto]);
+                    (upto, has_newline, false)
+                }
+            }
+        };
+        reader.consume(take_n);
+        if is_eof {
+            return if buf.is_empty() {
+                LineRead::Eof
+            } else {
+                match String::from_utf8(buf) {
+                    Ok(line) => LineRead::Line(line),
+                    Err(_) => LineRead::Io,
+                }
+            };
+        }
+        if buf.len() > cap {
+            return LineRead::Oversize;
+        }
+        if has_newline {
+            return match String::from_utf8(buf) {
+                Ok(line) => LineRead::Line(line),
+                Err(_) => LineRead::Io,
+            };
+        }
+    }
+}
+
+/// Read a stream to EOF keeping at most `MAX_STREAM_BYTES + 1`
+/// bytes; the reader stops there instead of accumulating the
+/// rest (the child is then dealt with by the caller's timeout /
+/// exit handling).
+async fn read_capped<R>(reader: Option<R>) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(reader) = reader else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let mut limited = reader.take((MAX_STREAM_BYTES + 1) as u64);
+    let _ = limited.read_to_end(&mut buf).await;
+    buf
+}
+
 async fn worker_death_detail(child: &mut Child) -> String {
+    kill_process_group(child);
     let _ = child.kill().await;
     match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
         Ok(Ok(status)) => format!(" (kernel exit status: {status})"),
@@ -756,6 +954,81 @@ mod tests {
         assert!(
             content["output"].as_str().expect("output").contains("10"),
             "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_output_mid_stream_kills_worker_and_respawns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kernel = kernel_in(dir.path(), 30);
+        let out = kernel.execute(&json!({"code": "marker = 1"})).await;
+        assert_eq!(out["success"], true, "{out}");
+        // One response line far past the 8 MiB in-flight bound:
+        // the reader must stop mid-stream, kill the kernel, and
+        // never hand back the unbounded accumulation.
+        let out = kernel
+            .execute(&json!({"code": "print('x' * 9_000_000)"}))
+            .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["status"], "error", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("exceeded the in-flight stream bound"),
+            "{out}"
+        );
+        let output = out["output"].as_str().expect("output");
+        assert!(
+            output.chars().count() <= EXECUTE_CODE_MAX_OUTPUT_CHARS,
+            "returned output must stay capped, got {} chars",
+            output.chars().count()
+        );
+        // Kernel was poisoned: fresh state (marker lost), still functional.
+        let out = kernel.execute(&json!({"code": "print(marker)"})).await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["stderr"]
+                .as_str()
+                .expect("stderr")
+                .contains("NameError"),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_phase_is_inside_the_call_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A "python" that never reads stdin: the >64KiB pipe buffer
+        // fills during the request write and blocks there. The
+        // deadline starts at call entry, so the call must time
+        // out (and kill the worker) instead of hanging on write.
+        let script = dir.path().join("fake-python");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("write fake python");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake python");
+        let mut config = ExecuteCodeConfig::new(dir.path());
+        config.python = script.to_string_lossy().into_owned();
+        config.timeout = Duration::from_secs(1);
+        let kernel = ExecuteCodeKernel::new(config);
+        let huge_code = format!("# {}\nprint(1)", "a".repeat(500_000));
+        let started = std::time::Instant::now();
+        let out = kernel.execute(&json!({"code": huge_code})).await;
+        let elapsed = started.elapsed();
+        assert_eq!(out["status"], "timeout", "{out}");
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("timed out after 1s"),
+            "{out}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "write phase must be deadline-bounded, took {elapsed:?}"
         );
     }
 }

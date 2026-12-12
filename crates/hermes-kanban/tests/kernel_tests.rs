@@ -1614,7 +1614,13 @@ fn dry_run_create_complete_block_promote_persist_nothing() {
 
     // Dry block previews the dependency re-kind; task stays running.
     let blocked = db
-        .dry_run_block_task(&parent.id, Some(BlockKind::Dependency), Some(claim.run_id))
+        .dry_run_block_task(
+            &parent.id,
+            Some(BlockKind::Dependency),
+            Some(claim.run_id),
+            false,
+            T0 + 2,
+        )
         .expect("dry block");
     assert!(blocked.would_block, "{blocked:?}");
     assert_eq!(blocked.effective_kind, Some(BlockKind::NeedsInput));
@@ -1794,4 +1800,117 @@ fn swarm_graph_blackboard_and_idempotent_replay() {
     let replay = db.create_swarm(&make_spec(), T0 + 2).expect("replay");
     assert_eq!(replay, created);
     assert_eq!(db.list_tasks(None, None).expect("list").len(), 5);
+}
+
+#[test]
+fn block_cannot_clear_replacement_live_claim_without_force() {
+    let (_dir, db, _path) = open_temp();
+    let task = db.create_task(&spec("fenced block"), T0).expect("create");
+    let c1 = db
+        .claim_task(&task.id, Some("w1"), 600, None, T0)
+        .expect("c1")
+        .expect("won");
+    assert!(
+        db.record_worker_pid(&task.id, Some(c1.run_id), Some("w1"), 4242)
+            .expect("pid")
+    );
+    // Owner blocks its own live claim by run id.
+    let owned = db.create_task(&spec("owned block"), T0).expect("create2");
+    let co = db
+        .claim_task(&owned.id, Some("w1"), 600, None, T0)
+        .expect("co")
+        .expect("won");
+    assert!(
+        db.record_worker_pid(&owned.id, Some(co.run_id), Some("w1"), 4243)
+            .expect("pid")
+    );
+    assert!(
+        db.block_task(
+            &owned.id,
+            Some(BlockKind::NeedsInput),
+            Some("mine"),
+            Some(co.run_id),
+            T0 + 1
+        )
+        .expect("owner block")
+    );
+
+    // Stale/operator `None` must not clear the live claim.
+    let err = db
+        .block_task(
+            &task.id,
+            Some(BlockKind::NeedsInput),
+            Some("stale"),
+            None,
+            T0 + 1,
+        )
+        .expect_err("None block must refuse a live claim");
+    assert!(
+        matches!(err, KanbanError::LiveClaim { .. }),
+        "expected LiveClaim, got {err:?}"
+    );
+    let loaded = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(loaded.status, TaskStatus::Running);
+    assert_eq!(loaded.current_run_id, Some(c1.run_id));
+
+    // A mismatched run id CAS-misses without clearing.
+    assert!(
+        !db.block_task(
+            &task.id,
+            Some(BlockKind::NeedsInput),
+            Some("stale"),
+            Some(c1.run_id + 999),
+            T0 + 2
+        )
+        .expect("mismatch block")
+    );
+    assert_eq!(
+        db.get_task(&task.id).expect("get").expect("present").status,
+        TaskStatus::Running
+    );
+
+    // Dry-run previews the same fence.
+    let dry = db
+        .dry_run_block_task(&task.id, Some(BlockKind::NeedsInput), None, false, T0 + 3)
+        .expect("dry");
+    assert!(!dry.would_block, "{dry:?}");
+    assert!(
+        dry.reason
+            .as_deref()
+            .expect("reason")
+            .contains("live claim"),
+        "{dry:?}"
+    );
+
+    // Explicit operator force clears it and audits the override.
+    assert!(
+        db.block_task_with_force(
+            &task.id,
+            Some(BlockKind::NeedsInput),
+            Some("operator stop"),
+            None,
+            Some("operator-1"),
+            T0 + 4
+        )
+        .expect("forced block")
+    );
+    let loaded = db.get_task(&task.id).expect("get").expect("present");
+    assert_eq!(loaded.status, TaskStatus::Blocked);
+    let event = db
+        .list_events(&task.id)
+        .expect("events")
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "blocked")
+        .expect("blocked event");
+    let payload: serde_json::Value =
+        serde_json::from_str(event.payload.as_deref().expect("payload")).expect("json");
+    assert_eq!(
+        payload["operator_force"]["actor"],
+        serde_json::json!("operator-1")
+    );
+    assert_eq!(
+        payload["operator_force"]["cleared_run_id"],
+        serde_json::json!(c1.run_id)
+    );
 }

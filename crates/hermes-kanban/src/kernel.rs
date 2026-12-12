@@ -1941,6 +1941,9 @@ impl crate::db::KanbanDb {
                 "result_len": result.as_ref().map(|r| r.len()).unwrap_or(0),
                 "summary": summary_value,
             });
+            if force {
+                event_payload["forced"] = json!(true);
+            }
             if let Some(meta) = metadata.as_ref() {
                 event_payload["metadata"] = meta.clone();
             }
@@ -2146,6 +2149,25 @@ impl crate::db::KanbanDb {
         expected_run_id: Option<i64>,
         now: i64,
     ) -> KanbanResult<bool> {
+        self.block_task_with_force(task_id, kind, reason, expected_run_id, None, now)
+    }
+
+    /// [`Self::block_task`] with an explicit operator-force path:
+    /// `force_actor` names the operator overriding a live claim
+    /// owned by another run (audited as `operator_force` on the
+    /// block event). Without it, clearing a live claim with no
+    /// matching `expected_run_id` is [`KanbanError::LiveClaim`] —
+    /// a stale worker must never clear its replacement's claim by
+    /// passing `None`.
+    pub fn block_task_with_force(
+        &self,
+        task_id: &str,
+        kind: Option<BlockKind>,
+        reason: Option<&str>,
+        expected_run_id: Option<i64>,
+        force_actor: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
         self.write_txn(|tx| {
             let Some(cur) = load_task(tx, task_id)? else {
                 return Ok(false);
@@ -2183,6 +2205,18 @@ impl crate::db::KanbanDb {
             if cur.status != TaskStatus::Running && cur.status != TaskStatus::Ready {
                 return Ok(false);
             }
+            // Live-claim fence: `None` must not silently clear a
+            // live claim owned by another run. A matching
+            // `expected_run_id` proves ownership; `force_actor`
+            // is the explicit operator override (audited below).
+            let live = claim_is_live(&cur, now);
+            if live && expected_run_id.is_none() && force_actor.is_none() {
+                return Err(KanbanError::LiveClaim {
+                    task_id: task_id.to_string(),
+                });
+            }
+            let forced = force_actor.is_some() && live && expected_run_id != cur.current_run_id;
+            let cas_expected = if forced { None } else { expected_run_id };
             let source_status = if cur.status == TaskStatus::Running {
                 retry_status_for_run(tx, task_id, cur.current_run_id)?
             } else {
@@ -2202,14 +2236,17 @@ impl crate::db::KanbanDb {
                 cur.block_kind,
                 cur.block_recurrences,
             );
-            let payload = if rekind {
-                let mut p = payload;
-                p["requested_kind"] = json!("dependency");
-                p["rekind_reason"] = json!("no_open_parent");
-                p
-            } else {
-                payload
-            };
+            let mut payload = payload;
+            if rekind {
+                payload["requested_kind"] = json!("dependency");
+                payload["rekind_reason"] = json!("no_open_parent");
+            }
+            if forced {
+                payload["operator_force"] = json!({
+                    "actor": force_actor,
+                    "cleared_run_id": cur.current_run_id,
+                });
+            }
             let (set_kind, set_rec): (Option<String>, Option<i64>) = match effective_kind {
                 Some(BlockKind::Dependency) => {
                     (Some(BlockKind::Dependency.as_str().to_string()), None)
@@ -2234,7 +2271,7 @@ impl crate::db::KanbanDb {
                     set_kind,
                     set_rec,
                     task_id,
-                    expected_run_id
+                    cas_expected
                 ],
             )?;
             if n != 1 {
@@ -2741,6 +2778,8 @@ impl crate::db::KanbanDb {
         task_id: &str,
         kind: Option<BlockKind>,
         expected_run_id: Option<i64>,
+        force: bool,
+        now: i64,
     ) -> KanbanResult<DryBlockReport> {
         let refuse = |reason: String| DryBlockReport {
             would_block: false,
@@ -2788,11 +2827,18 @@ impl crate::db::KanbanDb {
                 cur.status.as_str()
             )));
         }
-        if let Some(expected_run) = expected_run_id
+        if !force
+            && let Some(expected_run) = expected_run_id
             && cur.current_run_id != Some(expected_run)
         {
             return Ok(refuse(
                 "expected_run_id does not match the task's current run".to_string(),
+            ));
+        }
+        if expected_run_id.is_none() && !force && claim_is_live(&cur, now) {
+            return Ok(refuse(
+                "task is running under a live claim; pass expected_run_id or operator force"
+                    .to_string(),
             ));
         }
         let source_status = if cur.status == TaskStatus::Running {

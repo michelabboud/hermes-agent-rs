@@ -1899,9 +1899,12 @@ macro_rules! delete_sessions_loop {
 /// are skipped and `deleted` reports rows actually removed. The
 /// Rust session list does not collapse compression chains (every
 /// row is listed), so exactly the requested ids are deleted —
-/// no chain expansion. There is no live-turn guard ledger in
-/// this build's store door (the single-session delete above has
-/// none either), so `skipped_active` is always empty.
+/// no chain expansion. Active sessions are fenced into
+/// `skipped_active` (real ids): a row is active when it has not
+/// ended and its last activity is inside the sidebar live window
+/// (see the handler), or whenever any turn is in flight (the
+/// daemon state carries only a global inflight counter, never
+/// session ids, so no requested row can then be proven inactive).
 pub async fn bulk_delete_sessions(
     State(state): State<DashboardState>,
     Json(body): Json<Value>,
@@ -1938,15 +1941,55 @@ pub async fn bulk_delete_sessions(
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
+    let fence_while_inflight = state.inflight() > 0;
     let result = holder.with_connection(|conn| {
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let work = (|| -> Result<usize, hermes_store::StoreError> {
-            Ok(delete_sessions_loop!(conn, &ids))
+        let work = (|| -> Result<(usize, Vec<String>), hermes_store::StoreError> {
+            // Partition inside the transaction (M8 fence): a row is
+            // active when it has not ended and its last activity
+            // (latest active message, else `started_at`) is within
+            // the sidebar's 300s live window — the same predicate
+            // `sidebar_row_json` reports as `is_active`. While any
+            // turn is in flight, fence every existing row (above).
+            // Unknown ids are neither deleted nor skipped.
+            let now = now_unix_s() as f64;
+            let mut deletable: Vec<String> = Vec::new();
+            let mut skipped_active: Vec<String> = Vec::new();
+            for id in &ids {
+                let row: Option<(Option<f64>, Option<f64>)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT ended_at, \
+                         COALESCE((SELECT MAX(timestamp) FROM messages \
+                                   WHERE messages.session_id = sessions.id AND active = 1), \
+                                  started_at) \
+                         FROM sessions WHERE id = ?1",
+                    )?;
+                    let mut rows = stmt.query_map([id], |row| {
+                        Ok((row.get::<_, Option<f64>>(0)?, row.get::<_, Option<f64>>(1)?))
+                    })?;
+                    let found = rows.next().transpose()?;
+                    drop(rows);
+                    drop(stmt);
+                    found
+                };
+                let Some((ended_at, last_active)) = row else {
+                    continue;
+                };
+                let active = fence_while_inflight
+                    || (ended_at.is_none() && last_active.is_some_and(|ts| now - ts < 300.0));
+                if active {
+                    skipped_active.push(id.clone());
+                } else {
+                    deletable.push(id.clone());
+                }
+            }
+            let deleted = delete_sessions_loop!(conn, &deletable);
+            Ok((deleted, skipped_active))
         })();
         match work {
-            Ok(deleted) => {
+            Ok(v) => {
                 conn.execute_batch("COMMIT")?;
-                Ok(deleted)
+                Ok(v)
             }
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -1955,9 +1998,12 @@ pub async fn bulk_delete_sessions(
         }
     });
     match result {
-        Ok(deleted) => {
-            Json(json!({ "ok": true, "deleted": deleted, "skipped_active": [] })).into_response()
-        }
+        Ok((deleted, skipped_active)) => Json(json!({
+            "ok": true,
+            "deleted": deleted,
+            "skipped_active": skipped_active,
+        }))
+        .into_response(),
         Err(e) => server_err(format!("bulk-delete sessions: {e}")),
     }
 }
@@ -5244,6 +5290,82 @@ mod tests {
         assert!(remaining.contains(&"arch".to_owned()), "{remaining:?}");
         assert!(remaining.contains(&"keep".to_owned()), "{remaining:?}");
         assert!(!remaining.iter().any(|id| id == "e1"), "{remaining:?}");
+    }
+
+    /// Regression (M8): bulk delete fences active sessions into
+    /// `skipped_active` with real ids. Active = unended with last
+    /// activity inside the 300s live window; while any turn is
+    /// inflight every existing row is fenced. Unknown ids appear
+    /// in neither list.
+    #[tokio::test]
+    async fn session_bulk_delete_skips_active_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("live", "tui"), ("ended", "tui"), ("stale-open", "tui")],
+            &[
+                ("live", "user", "hello live"),
+                ("stale-open", "user", "hello stale"),
+            ],
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs_f64();
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
+                .expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE messages SET timestamp = ?1 WHERE session_id = 'live'",
+                        [now],
+                    )?;
+                    conn.execute(
+                        "UPDATE sessions SET ended_at = ?1 WHERE id = 'ended'",
+                        [now - 10.0],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed activity");
+        }
+        let resp = bulk_delete_sessions(
+            State(state.clone()),
+            Json(json!({ "ids": ["live", "ended", "stale-open", "ghost"] })),
+        )
+        .await;
+        let status = resp.status();
+        let body = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], 2, "{body}");
+        assert_eq!(body["skipped_active"], json!(["live"]), "{body}");
+        assert_eq!(
+            store_session_ids(dir.path()),
+            vec!["live".to_owned()],
+            "only the active session survives"
+        );
+        // Inflight fence: end the session so the DB predicate alone
+        // would allow deletion; while a turn is in flight it must
+        // still be fenced (global counter, no per-session ids).
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
+                .expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute("UPDATE sessions SET ended_at = ?1 WHERE id = 'live'", [now])?;
+                    Ok(())
+                })
+                .expect("end live session");
+        }
+        state.note_received();
+        let resp =
+            bulk_delete_sessions(State(state.clone()), Json(json!({ "ids": ["live"] }))).await;
+        let body = body_json(resp).await;
+        assert_eq!(body["deleted"], 0, "{body}");
+        assert_eq!(body["skipped_active"], json!(["live"]), "{body}");
+        state.note_completed();
+        assert!(store_session_ids(dir.path()).contains(&"live".to_owned()));
     }
 
     #[tokio::test]

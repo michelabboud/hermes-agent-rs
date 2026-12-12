@@ -50,12 +50,25 @@
 //!   `_parse_chat_messages` (`:714-735`) and the content
 //!   normalization in `api_server.py:362-500`.
 //! - Session continuity: `X-Hermes-Session-Id` (explicit ids echo
-//!   back verbatim; header-less turns derive `api-<sha256[:16]>`
-//!   from system prompt + first user message, `api_server.py:876-888`)
-//!   and `X-Hermes-Session-Key` (`api_server.py:1653-1672`). Both
-//!   headers REQUIRE a configured API key (403 otherwise, upstream
-//!   `:904-911` and `:1660-1666`); ids are capped at 256 chars
-//!   (`api_server.py:1595`).
+//!   back verbatim) and `X-Hermes-Session-Key`
+//!   (`api_server.py:1653-1672`). Both headers REQUIRE a configured
+//!   API key (403 otherwise, upstream `:904-911` and `:1660-1666`);
+//!   ids are capped at 256 chars (`api_server.py:1595`). Header-less
+//!   turns do NOT reuse upstream's bare
+//!   `api-<sha256(system + first_user)[:16]>` derivation
+//!   (`api_server.py:876-888`) on their own: two independent clients
+//!   with the same opening would otherwise share one persisted
+//!   transcript (Hexe #5 H2). The derived key binds the caller
+//!   principal scope (a fingerprint of the configured API key, or
+//!   the loopback-trust principal when no key is configured) and a
+//!   per-request nonce, so independent requests never share history.
+//!   Continuity exists only where the client asked for it: an
+//!   explicit session id, or a declared session key (which seeds the
+//!   derivation stably within that caller's scope). Explicit
+//!   continuations resolve to a principal-scoped store key (see
+//!   [`scoped_store_session_id`]), so another principal presenting
+//!   the same raw id lands on its own empty transcript, never the
+//!   owner's.
 //! - Runs: `api_server_runs.py:805-938` (202 admission body
 //!   `:587-593`, input parsing `:755-765`, history validation
 //!   `:540-549`), pollable status built by `_set_run_status`
@@ -77,10 +90,11 @@
 //! run approval/steer/clarify/resolve-unknown, profile-prefix
 //! routing (`/p/<profile>/...`), room grants, and durable
 //! (cross-process) run/idempotency stores — runs and idempotency
-//! records live in memory for this process only. Chat-completion
-//! Idempotency-Key replay is likewise not implemented here
-//! (upstream gates it on session-authority state this layer does
-//! not own); run idempotency IS implemented in memory below.
+//! records live in memory for this process only, under the named
+//! retention caps below (oldest terminal runs and oldest
+//! idempotency entries evict first). Chat `Idempotency-Key` IS
+//! honored in memory (same key + same fingerprint replays, same
+//! key + different fingerprint is a 409), mirroring runs.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -113,10 +127,24 @@ pub const UNWIRED_TURN_DETAIL: &str = "agent turns are not wired on this listene
 /// header values (upstream `_MAX_SESSION_HEADER_LEN`).
 pub const MAX_SESSION_HEADER_LEN: usize = 256;
 
-// Run-event fanout is unbounded in-memory (upstream caps each
-// subscriber at 256 and drops slow ones); records are retained
-// for this process's lifetime, so a dropped subscriber never
-// loses replay — see `RunRecord::subscribe`.
+/// Retained run records (in-memory idempotency/run stores).
+/// Past the cap, the oldest terminal run evicts first; a live
+/// oldest run is skipped so eviction never drops an active turn.
+pub const MAX_RETAINED_RUNS: usize = 512;
+/// Retained `/v1/runs` idempotency entries; oldest evicts first.
+pub const MAX_RUN_IDEMPOTENCY_ENTRIES: usize = 1024;
+/// Retained chat-completions idempotency entries; oldest first.
+pub const MAX_CHAT_IDEMPOTENCY_ENTRIES: usize = 1024;
+/// Per-run SSE replay backlog (upstream `_RunStream.BACKLOG_LIMIT`).
+pub const MAX_RUN_EVENT_BACKLOG: usize = 1000;
+/// Per-subscriber SSE queue (upstream `_RunStream.SUBSCRIBER_QUEUE_LIMIT`):
+/// a subscriber that falls this far behind is detached (its sender
+/// is dropped); the retained backlog still replays on reconnect.
+pub const RUN_SUBSCRIBER_QUEUE_LIMIT: usize = 256;
+/// Starter-to-router turn-event channel capacity: a starter that
+/// publishes faster than the router drains blocks at this bound
+/// instead of growing memory without limit.
+pub const TURN_EVENT_QUEUE_LIMIT: usize = 256;
 
 /// Token counts for one turn, as reported by the starter. The
 /// integration starter over `run_unattended_turn_cancellable`
@@ -206,6 +234,15 @@ pub struct TurnRequest {
     pub session_key: Option<String>,
     /// Client-requested advertised model id, if any.
     pub model: Option<String>,
+    /// Caller principal scope: a SHA-256 fingerprint (never the
+    /// credential itself) of the profile + expected API key this
+    /// listener authenticated, mirroring upstream
+    /// `_run_idempotency_scope` (`api_server_runs.py:457-465`); the
+    /// empty-key loopback listener uses a fixed local principal.
+    /// Starters MUST bind persisted transcripts to this scope (see
+    /// [`scoped_store_session_id`]) so one principal's explicit
+    /// continuation never loads another principal's history.
+    pub principal_scope: String,
 }
 
 impl TurnRequest {
@@ -403,7 +440,7 @@ pub trait RunStarter: Send + Sync {
     async fn execute_turn(
         &self,
         request: TurnRequest,
-        events: mpsc::UnboundedSender<TurnEvent>,
+        events: mpsc::Sender<TurnEvent>,
         cancel: CancelFlag,
     ) -> Result<TurnOutcome, String>;
 
@@ -427,7 +464,7 @@ impl RunStarter for UnwiredTurnStarter {
     async fn execute_turn(
         &self,
         _request: TurnRequest,
-        _events: mpsc::UnboundedSender<TurnEvent>,
+        _events: mpsc::Sender<TurnEvent>,
         _cancel: CancelFlag,
     ) -> Result<TurnOutcome, String> {
         Err(UNWIRED_TURN_DETAIL.to_owned())
@@ -573,8 +610,28 @@ pub struct ApiServerState {
     /// stage supplies one; omitted from the body when `None`.
     pub version: Option<String>,
     runs: Arc<Mutex<HashMap<String, Arc<RunRecord>>>>,
+    runs_order: Arc<Mutex<VecDeque<String>>>,
     idempotency: Arc<Mutex<HashMap<String, (String, String)>>>,
+    idempotency_order: Arc<Mutex<VecDeque<String>>>,
+    chat_idempotency: Arc<Mutex<HashMap<String, ChatIdempotencyEntry>>>,
+    chat_idempotency_order: Arc<Mutex<VecDeque<String>>>,
     next_id: Arc<AtomicU64>,
+}
+
+/// Cached non-streaming wire response for chat idempotency replay:
+/// HTTP status, flattened headers, body.
+type CachedChatResponse = (u16, Vec<(String, String)>, Value);
+
+/// One retained chat-completions idempotency response (in-memory;
+/// bounded by [`MAX_CHAT_IDEMPOTENCY_ENTRIES`]). `response` is the
+/// non-streaming wire replay (status, headers, body); `outcome` is
+/// the streaming replay source. Only starter-produced outcomes are
+/// stored — a starter `Err` (500) is never cached, so a retry runs.
+#[derive(Clone)]
+struct ChatIdempotencyEntry {
+    fingerprint: String,
+    response: Option<CachedChatResponse>,
+    outcome: Option<TurnOutcome>,
 }
 
 impl ApiServerState {
@@ -588,7 +645,11 @@ impl ApiServerState {
             model_aliases: Vec::new(),
             version: None,
             runs: Arc::new(Mutex::new(HashMap::new())),
+            runs_order: Arc::new(Mutex::new(VecDeque::new())),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
+            idempotency_order: Arc::new(Mutex::new(VecDeque::new())),
+            chat_idempotency: Arc::new(Mutex::new(HashMap::new())),
+            chat_idempotency_order: Arc::new(Mutex::new(VecDeque::new())),
             next_id: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -667,8 +728,150 @@ impl ApiServerState {
         }
     }
 
+    /// Caller principal scope for every authenticated route on
+    /// this listener (upstream `_run_idempotency_scope`,
+    /// `api_server_runs.py:457-465`): SHA-256 of the profile name
+    /// (`default` — this build serves no profile prefixes) and the
+    /// expected API key, or the fixed loopback principal when no
+    /// key is configured. The credential itself never leaves this
+    /// hash.
+    pub fn principal_scope(&self) -> String {
+        let key_part = if self.api_key.is_empty() {
+            "unauthenticated-loopback"
+        } else {
+            self.api_key.as_str()
+        };
+        let digest = Sha256::digest(format!("default\0{key_part}").as_bytes());
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     fn get_run(&self, run_id: &str) -> Option<Arc<RunRecord>> {
         self.runs.lock().expect("runs lock").get(run_id).cloned()
+    }
+
+    /// Register a run record and evict past [`MAX_RETAINED_RUNS`]:
+    /// oldest terminal runs go first (live runs are never evicted;
+    /// if every retained run is live the map temporarily exceeds
+    /// the cap rather than dropping an active turn).
+    #[cfg(test)]
+    fn insert_run(&self, record: Arc<RunRecord>) {
+        let run_id = record.run_id.clone();
+        {
+            let mut runs = self.runs.lock().expect("runs lock");
+            runs.insert(run_id.clone(), record);
+        }
+        self.runs_order
+            .lock()
+            .expect("runs order lock")
+            .push_back(run_id.clone());
+        self.evict_runs();
+    }
+
+    fn evict_runs(&self) {
+        loop {
+            let victim = {
+                let runs = self.runs.lock().expect("runs lock");
+                if runs.len() <= MAX_RETAINED_RUNS {
+                    break;
+                }
+                let order = self.runs_order.lock().expect("runs order lock");
+                order
+                    .iter()
+                    .find(|id| runs.get(*id).is_some_and(|existing| existing.is_terminal()))
+                    .cloned()
+            };
+            let Some(victim) = victim else { break };
+            self.runs.lock().expect("runs lock").remove(&victim);
+            let mut order = self.runs_order.lock().expect("runs order lock");
+            if let Some(pos) = order.iter().position(|id| *id == victim) {
+                order.remove(pos);
+            }
+        }
+    }
+
+    /// Record one run-idempotency reservation, evicting oldest
+    /// entries past [`MAX_RUN_IDEMPOTENCY_ENTRIES`].
+    #[cfg(test)]
+    fn insert_run_idempotency(&self, scoped_key: String, fingerprint: String, run_id: String) {
+        {
+            let mut idem = self.idempotency.lock().expect("idempotency lock");
+            idem.insert(scoped_key.clone(), (fingerprint, run_id));
+        }
+        self.idempotency_order
+            .lock()
+            .expect("idempotency order lock")
+            .push_back(scoped_key.clone());
+        self.evict_run_idempotency();
+    }
+
+    fn evict_run_idempotency(&self) {
+        loop {
+            let victim = {
+                let idem = self.idempotency.lock().expect("idempotency lock");
+                if idem.len() <= MAX_RUN_IDEMPOTENCY_ENTRIES {
+                    break;
+                }
+                self.idempotency_order
+                    .lock()
+                    .expect("idempotency order lock")
+                    .front()
+                    .cloned()
+            };
+            let Some(victim) = victim else { break };
+            self.idempotency
+                .lock()
+                .expect("idempotency lock")
+                .remove(&victim);
+            let mut order = self
+                .idempotency_order
+                .lock()
+                .expect("idempotency order lock");
+            if order.front() == Some(&victim) {
+                order.pop_front();
+            } else if let Some(pos) = order.iter().position(|id| *id == victim) {
+                order.remove(pos);
+            }
+        }
+    }
+
+    /// Store one completed chat-idempotency response, evicting
+    /// oldest entries past [`MAX_CHAT_IDEMPOTENCY_ENTRIES`].
+    fn insert_chat_idempotency(&self, scoped_key: String, entry: ChatIdempotencyEntry) {
+        {
+            let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+            cache.insert(scoped_key.clone(), entry);
+        }
+        self.chat_idempotency_order
+            .lock()
+            .expect("chat idempotency order lock")
+            .push_back(scoped_key.clone());
+        loop {
+            let victim = {
+                let cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+                if cache.len() <= MAX_CHAT_IDEMPOTENCY_ENTRIES {
+                    break;
+                }
+                self.chat_idempotency_order
+                    .lock()
+                    .expect("chat idempotency order lock")
+                    .front()
+                    .cloned()
+            };
+            let Some(victim) = victim else { break };
+            self.chat_idempotency
+                .lock()
+                .expect("chat idempotency lock")
+                .remove(&victim);
+            let mut order = self
+                .chat_idempotency_order
+                .lock()
+                .expect("chat idempotency order lock");
+            if order.front() == Some(&victim) {
+                order.pop_front();
+            } else if let Some(pos) = order.iter().position(|id| *id == victim) {
+                order.remove(pos);
+            }
+        }
     }
 
     /// Mint an upstream-shaped id: `chatcmpl-` + 29 hex chars or
@@ -724,6 +927,49 @@ fn now_unix() -> u64 {
 /// first_user)[:16]>`, constant across one conversation's turns.
 pub fn derive_chat_session_id(system_prompt: Option<&str>, first_user_message: &str) -> String {
     let seed = format!("{}\n{first_user_message}", system_prompt.unwrap_or(""));
+    let digest = Sha256::digest(seed.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("api-{}", &hex[..16])
+}
+
+/// Principal-scoped store session key a starter must persist
+/// under: `api-owner:<fingerprint16>:<raw session_id>`. The same
+/// raw explicit id presented by another principal resolves to a
+/// different store row, so its transcript load starts empty
+/// instead of reading the owner's history. The fingerprint is a
+/// hash prefix, never credential material. The `api-owner:` prefix
+/// is the binding marker `hermes-agent` stamps as the session's
+/// `session_key` owner on first ensure.
+pub fn scoped_store_session_id(principal_scope: &str, session_id: &str) -> String {
+    let fingerprint: String = principal_scope.chars().take(16).collect();
+    format!("api-owner:{fingerprint}:{session_id}")
+}
+
+/// Header-less chat session derivation (the H2 fix): binds the
+/// caller principal scope and, unless the client declared
+/// continuity via `X-Hermes-Session-Key`, a fresh per-request
+/// nonce — two independent requests with identical system prompt
+/// and first user message never derive the same session, while a
+/// declared session key keeps upstream's stable mapping within
+/// that caller's scope. Explicit `X-Hermes-Session-Id` clients
+/// never reach this function (their id echoes verbatim and the
+/// starter scopes it with [`scoped_store_session_id`]).
+fn derive_scoped_chat_session_id(
+    state: &ApiServerState,
+    principal_scope: &str,
+    system_prompt: Option<&str>,
+    first_user_message: &str,
+    session_key: Option<&str>,
+) -> String {
+    let mut seed = format!(
+        "{principal_scope}\0{}\0{}\n{first_user_message}",
+        session_key.unwrap_or(""),
+        system_prompt.unwrap_or("")
+    );
+    if session_key.is_none() {
+        seed.push('\0');
+        seed.push_str(&state.mint_id("", 16));
+    }
     let digest = Sha256::digest(seed.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("api-{}", &hex[..16])
@@ -1061,8 +1307,9 @@ struct RunInner {
     usage: Option<TurnUsage>,
     error: Option<String>,
     last_event: Option<String>,
-    events: Vec<crate::api::RunEvent>,
-    senders: Vec<mpsc::UnboundedSender<crate::api::RunEvent>>,
+    events: VecDeque<crate::api::RunEvent>,
+    next_seq: u64,
+    senders: Vec<mpsc::Sender<crate::api::RunEvent>>,
     cancel: CancelFlag,
 }
 
@@ -1082,7 +1329,8 @@ impl RunRecord {
                 usage: None,
                 error: None,
                 last_event: None,
-                events: Vec::new(),
+                events: VecDeque::new(),
+                next_seq: 0,
                 senders: Vec::new(),
                 cancel: CancelFlag::new(),
             }),
@@ -1114,18 +1362,25 @@ impl RunRecord {
             map.extend(extra);
         }
         let mut inner = self.inner.lock().expect("run lock");
-        let seq = inner.events.len() as u64 + 1;
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
         let event = crate::api::RunEvent {
             seq,
             kind: kind.to_owned(),
             data,
         };
-        inner.events.push(event.clone());
+        inner.events.push_back(event.clone());
+        while inner.events.len() > MAX_RUN_EVENT_BACKLOG {
+            inner.events.pop_front();
+        }
         inner.last_event = Some(kind.to_owned());
         inner.updated_at = now_unix_secs();
+        // Bounded fanout: a subscriber 256 events behind is
+        // detached (sender dropped); it can reconnect and replay
+        // from the retained backlog instead of growing memory.
         inner
             .senders
-            .retain(|sender| sender.send(event.clone()).is_ok());
+            .retain(|sender| sender.try_send(event.clone()).is_ok());
     }
 
     /// Map one starter event onto the runs stream (upstream kinds:
@@ -1270,12 +1525,12 @@ impl RunRecord {
         &self,
     ) -> (
         Vec<crate::api::RunEvent>,
-        mpsc::UnboundedReceiver<crate::api::RunEvent>,
+        mpsc::Receiver<crate::api::RunEvent>,
     ) {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(RUN_SUBSCRIBER_QUEUE_LIMIT);
         let mut inner = self.inner.lock().expect("run lock");
         inner.senders.push(sender);
-        (inner.events.clone(), receiver)
+        (inner.events.iter().cloned().collect(), receiver)
     }
 }
 
@@ -1301,7 +1556,7 @@ async fn drive_run(starter: Arc<dyn RunStarter>, record: Arc<RunRecord>, request
         });
         return;
     }
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<TurnEvent>();
+    let (events_tx, mut events_rx) = mpsc::channel::<TurnEvent>(TURN_EVENT_QUEUE_LIMIT);
     let handle =
         tokio::spawn(async move { starter.execute_turn(request, events_tx, cancel).await });
     while let Some(event) = events_rx.recv().await {
@@ -1321,10 +1576,10 @@ fn spawn_turn(
     request: TurnRequest,
     cancel: CancelFlag,
 ) -> (
-    mpsc::UnboundedReceiver<TurnEvent>,
+    mpsc::Receiver<TurnEvent>,
     tokio::task::JoinHandle<Result<TurnOutcome, String>>,
 ) {
-    let (events_tx, events_rx) = mpsc::unbounded_channel::<TurnEvent>();
+    let (events_tx, events_rx) = mpsc::channel::<TurnEvent>(TURN_EVENT_QUEUE_LIMIT);
     let handle =
         tokio::spawn(async move { starter.execute_turn(request, events_tx, cancel).await });
     (events_rx, handle)
@@ -1468,7 +1723,11 @@ impl Drop for CancelGuard {
 }
 
 struct ChatStreamState {
-    rx: Option<mpsc::UnboundedReceiver<TurnEvent>>,
+    rx: Option<mpsc::Receiver<TurnEvent>>,
+    /// Chat-idempotency insertion on successful completion:
+    /// (state, scoped key, fingerprint). `None` for unkeyed or
+    /// replayed streams.
+    idem_insert: Option<(ApiServerState, String, String)>,
     handle: Option<tokio::task::JoinHandle<Result<TurnOutcome, String>>>,
     completion_id: String,
     model: String,
@@ -1515,14 +1774,24 @@ async fn chat_completions_inner(
     }
     let session_key = parse_session_key(&state, &headers)?;
     let provided_session_id = parse_provided_session_id(&state, &headers)?;
+    let principal_scope = state.principal_scope();
     let first_user_text = parsed
         .conversation
         .iter()
         .find(|(role, _)| role == "user")
         .map(|(_, content)| content.text.as_str())
         .unwrap_or("");
+    // H2: header-less turns derive a principal-bound key with a
+    // per-request nonce (stable only under a declared session
+    // key), so independent clients never share a transcript.
     let session_id = provided_session_id.clone().unwrap_or_else(|| {
-        derive_chat_session_id(parsed.system_prompt.as_deref(), first_user_text)
+        derive_scoped_chat_session_id(
+            &state,
+            &principal_scope,
+            parsed.system_prompt.as_deref(),
+            first_user_text,
+            session_key.as_deref(),
+        )
     });
     let requested_model = parsed_body
         .get("model")
@@ -1551,6 +1820,59 @@ async fn chat_completions_inner(
             });
         }
     }
+    // Chat idempotency (in-memory, mirroring runs): the
+    // fingerprint covers the accepted normalized request —
+    // system, history, user text, final image URLs, session
+    // addressing, model, and stream mode — but never the
+    // nonce-derived session id, or a faithful retry could never
+    // replay. Scoped by principal + logical route + client key.
+    let idempotency_key = parse_idempotency_key(&headers)?;
+    let chat_fingerprint = {
+        let base = fingerprint_parts(
+            &last.text,
+            &history,
+            &image_urls,
+            provided_session_id.as_deref().unwrap_or(""),
+            session_key.as_deref(),
+            &model,
+        );
+        let seed = json!({
+            "system": parsed.system_prompt,
+            "stream": stream,
+            "base": base,
+        });
+        let digest = Sha256::digest(seed.to_string().as_bytes());
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let chat_idem_scoped = idempotency_key
+        .as_ref()
+        .map(|key| format!("chat\0{principal_scope}\0{key}"));
+    let chat_replay: Option<ChatIdempotencyEntry> = match &chat_idem_scoped {
+        Some(scoped) => {
+            let cache = state
+                .chat_idempotency
+                .lock()
+                .expect("chat idempotency lock");
+            match cache.get(scoped) {
+                Some(entry) if entry.fingerprint == chat_fingerprint => Some(entry.clone()),
+                Some(_) => {
+                    return Err(error_response(
+                        StatusCode::CONFLICT,
+                        "Idempotency-Key was already used with a different request payload",
+                        "invalid_request_error",
+                        None,
+                        Some("idempotency_key_conflict"),
+                    ));
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+
     let request = TurnRequest {
         system_prompt: parsed.system_prompt.clone(),
         user_message: last.text.clone(),
@@ -1560,11 +1882,13 @@ async fn chat_completions_inner(
         history_from_session: provided_session_id.is_some(),
         session_key: session_key.clone(),
         model: requested_model,
+        principal_scope: principal_scope.clone(),
     };
 
     // The unwired default refuses by name before anything runs,
-    // on both the streaming and non-streaming paths.
-    if state.starter.is_unwired() {
+    // on both the streaming and non-streaming paths. A cached
+    // replay is served first: it was produced by a wired starter.
+    if chat_replay.is_none() && state.starter.is_unwired() {
         return Err(unwired_refusal());
     }
 
@@ -1573,9 +1897,37 @@ async fn chat_completions_inner(
 
     if stream {
         let cancel = CancelFlag::new();
-        let (rx, handle) = spawn_turn(state.starter.clone(), request, cancel.clone());
+        // Idempotent replay: synthesize the same SSE sequence from
+        // the cached outcome (role chunk, fallback content, finish
+        // chunk) without running the starter again.
+        let (rx, handle, idem_insert) = match &chat_replay {
+            Some(entry) => {
+                let outcome = entry.outcome.clone().unwrap_or(TurnOutcome {
+                    text: String::new(),
+                    usage: TurnUsage::default(),
+                    completed: false,
+                    partial: false,
+                    failed: true,
+                    interrupted: false,
+                    turn_exit_reason: None,
+                    session_id: None,
+                    error_message: Some("no cached outcome for replayed request".to_owned()),
+                });
+                let (_tx, rx) = mpsc::channel::<TurnEvent>(1);
+                let handle = tokio::spawn(async move { Ok::<TurnOutcome, String>(outcome) });
+                (rx, handle, None)
+            }
+            None => {
+                let (rx, handle) = spawn_turn(state.starter.clone(), request, cancel.clone());
+                let insert = chat_idem_scoped
+                    .clone()
+                    .map(|scoped| (state.clone(), scoped, chat_fingerprint.clone()));
+                (rx, handle, insert)
+            }
+        };
         let stream_state = ChatStreamState {
             rx: Some(rx),
+            idem_insert,
             handle: Some(handle),
             completion_id: completion_id.clone(),
             model: model.clone(),
@@ -1776,6 +2128,18 @@ async fn chat_completions_inner(
                         {
                             st.fallback_text = Some(finished.outcome.text.clone());
                         }
+                        if finished.starter_error.is_none()
+                            && let Some((idem_state, scoped, fingerprint)) = st.idem_insert.take()
+                        {
+                            idem_state.insert_chat_idempotency(
+                                scoped,
+                                ChatIdempotencyEntry {
+                                    fingerprint,
+                                    response: None,
+                                    outcome: Some(finished.outcome.clone()),
+                                },
+                            );
+                        }
                         st.finished = Some(finished);
                         // Loop: emit fallback, then finish, then DONE.
                     }
@@ -1795,10 +2159,25 @@ async fn chat_completions_inner(
         return Ok(response);
     }
 
+    // Idempotent replay (non-streaming): return the cached wire
+    // response verbatim plus the replay marker; the starter does
+    // not run again.
+    if let Some(entry) = &chat_replay
+        && let Some((status, cached_headers, cached_body)) = &entry.response
+    {
+        let mut replay_headers = HeaderMap::new();
+        for (name, value) in cached_headers {
+            insert_header(&mut replay_headers, name, value);
+        }
+        insert_header(&mut replay_headers, "idempotency-replayed", "true");
+        let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return Ok(json_response(status, replay_headers, cached_body.clone()));
+    }
+
     // Non-streaming: await the turn directly, draining (and
     // discarding) its events so the starter never blocks on a
     // full channel nobody reads.
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<TurnEvent>();
+    let (events_tx, mut events_rx) = mpsc::channel::<TurnEvent>(TURN_EVENT_QUEUE_LIMIT);
     let drain = tokio::spawn(async move { while events_rx.recv().await.is_some() {} });
     let outcome = state
         .starter
@@ -1836,6 +2215,20 @@ async fn chat_completions_inner(
             "x-hermes-partial",
             if outcome.partial { "true" } else { "false" },
         );
+        if let Some(scoped) = &chat_idem_scoped {
+            state.insert_chat_idempotency(
+                scoped.clone(),
+                ChatIdempotencyEntry {
+                    fingerprint: chat_fingerprint.clone(),
+                    response: Some((
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        headers_to_pairs(&response_headers),
+                        body.clone(),
+                    )),
+                    outcome: Some(outcome.clone()),
+                },
+            );
+        }
         return Ok(json_response(
             StatusCode::BAD_GATEWAY,
             response_headers,
@@ -1868,7 +2261,29 @@ async fn chat_completions_inner(
             insert_header(&mut response_headers, "x-hermes-error", &truncated);
         }
     }
+    if let Some(scoped) = &chat_idem_scoped {
+        state.insert_chat_idempotency(
+            scoped.clone(),
+            ChatIdempotencyEntry {
+                fingerprint: chat_fingerprint.clone(),
+                response: Some((
+                    StatusCode::OK.as_u16(),
+                    headers_to_pairs(&response_headers),
+                    body.clone(),
+                )),
+                outcome: Some(outcome.clone()),
+            },
+        );
+    }
     Ok(json_response(StatusCode::OK, response_headers, body))
+}
+
+/// Flatten response headers for idempotency replay storage.
+fn headers_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_owned()))
+        .collect()
 }
 
 async fn chat_completions(
@@ -1909,16 +2324,21 @@ fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError
 fn fingerprint_parts(
     user_message: &str,
     history: &[ChatMessageInput],
+    image_urls: &[String],
     session_id: &str,
     session_key: Option<&str>,
     model: &str,
 ) -> String {
+    // Includes the final image URLs: a changed image under the
+    // same idempotency key is a different request, never a replay
+    // of the original admission.
     let seed = json!({
         "input": user_message,
         "history": history
             .iter()
             .map(|m| json!({ "role": m.role, "content": m.content }))
             .collect::<Vec<_>>(),
+        "image_urls": image_urls,
         "session_id": session_id,
         "session_key": session_key,
         "model": model,
@@ -2076,19 +2496,26 @@ async fn create_run_inner(
 
     let run_id = state.mint_id("run_", 32);
     let session_id = body_session_id.clone().unwrap_or_else(|| run_id.clone());
+    let principal_scope = state.principal_scope();
     // Fingerprint excludes the minted run id (the fallback
-    // session), or a faithful retry could never replay.
+    // session), or a faithful retry could never replay; it
+    // includes the final image URLs and the principal scope.
     let fingerprint = fingerprint_parts(
         &user_message,
         &history,
+        &image_urls,
         body_session_id.as_deref().unwrap_or(""),
         session_key.as_deref(),
         &model,
     );
+    let run_idem_scoped = idempotency_key
+        .as_ref()
+        .map(|key| format!("run\0{principal_scope}\0{key}"));
 
     // Idempotent replay/conflict is decided before spawning; the
     // reservation is recorded under the same lock acquisition
     // that registers the run, so a raced retry cannot double-run.
+    // Retention eviction runs after the locks drop.
     let record = Arc::new(RunRecord::new(
         run_id.clone(),
         session_id.clone(),
@@ -2098,7 +2525,7 @@ async fn create_run_inner(
     {
         let mut runs = state.runs.lock().expect("runs lock");
         let mut idem = state.idempotency.lock().expect("idempotency lock");
-        if let Some(key) = &idempotency_key {
+        if let Some(key) = &run_idem_scoped {
             if let Some((original_fingerprint, original_run_id)) = idem.get(key) {
                 if *original_fingerprint != fingerprint {
                     return Err(error_response(
@@ -2124,9 +2551,21 @@ async fn create_run_inner(
                 ));
             }
             idem.insert(key.clone(), (fingerprint, run_id.clone()));
+            state
+                .idempotency_order
+                .lock()
+                .expect("idempotency order lock")
+                .push_back(key.clone());
         }
         runs.insert(run_id.clone(), record.clone());
+        state
+            .runs_order
+            .lock()
+            .expect("runs order lock")
+            .push_back(run_id.clone());
     }
+    state.evict_runs();
+    state.evict_run_idempotency();
 
     let request = TurnRequest {
         system_prompt: None,
@@ -2137,6 +2576,7 @@ async fn create_run_inner(
         history_from_session: body_session_id.is_some(),
         session_key: session_key.clone(),
         model: requested_model,
+        principal_scope,
     };
     tokio::spawn(drive_run(state.starter.clone(), record, request));
 
@@ -2411,7 +2851,7 @@ mod tests {
         async fn execute_turn(
             &self,
             request: TurnRequest,
-            events: mpsc::UnboundedSender<TurnEvent>,
+            events: mpsc::Sender<TurnEvent>,
             cancel: CancelFlag,
         ) -> Result<TurnOutcome, String> {
             self.seen.lock().expect("seen lock").push(request.clone());
@@ -2461,7 +2901,7 @@ mod tests {
                     if cancel.is_cancelled() {
                         break;
                     }
-                    let _ = events.send(event);
+                    let _ = events.send(event).await;
                 }
             }
             if prompt.contains("partialme") {
@@ -2936,7 +3376,10 @@ mod tests {
             .expect("session key without key");
         assert_eq!(session_key_resp.status(), reqwest::StatusCode::FORBIDDEN);
 
-        // Header-less calls derive one stable session id per open.
+        // Header-less calls derive an isolated session id per
+        // independent request (Hexe #5 H2 supersedes upstream's
+        // stable bare derivation, which shared one transcript
+        // across every client with the same opening).
         let mut derived_ids = Vec::new();
         for _ in 0..2 {
             let resp = client
@@ -2953,7 +3396,7 @@ mod tests {
                     .to_owned(),
             );
         }
-        assert_eq!(derived_ids[0], derived_ids[1], "derived id is stable");
+        assert_ne!(derived_ids[0], derived_ids[1], "derived ids are isolated");
         assert!(derived_ids[0].starts_with("api-"), "{}", derived_ids[0]);
         server.abort();
 
@@ -3353,6 +3796,7 @@ mod tests {
             history_from_session: false,
             session_key: None,
             model: None,
+            principal_scope: "test-principal".to_owned(),
         };
         let flat = request.prompt_text();
         assert!(flat.contains("sys"), "{flat}");
@@ -3366,5 +3810,307 @@ mod tests {
         // Unwired starter refuses by name and records nothing runable.
         let starter = UnwiredTurnStarter;
         assert!(starter.is_unwired());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn independent_identical_first_messages_get_isolated_sessions() {
+        // H2 regression: two independent header-less requests with
+        // byte-identical system prompt + first user message must
+        // never derive the same session (no shared transcript).
+        let starter = ScriptedTurnStarter::new();
+        let seen = starter.seen.clone();
+        let (base, server) = bind_state(keyed_state(starter)).await;
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({
+            "messages": [
+                { "role": "system", "content": "Be helpful." },
+                { "role": "user", "content": "identical opening" }
+            ]
+        });
+        let mut session_headers = Vec::new();
+        for _ in 0..2 {
+            let resp = client
+                .post(format!("{base}/v1/chat/completions"))
+                .header("authorization", bearer())
+                .json(&body)
+                .send()
+                .await
+                .expect("chat request");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            session_headers.push(
+                resp.headers()["x-hermes-session-id"]
+                    .to_str()
+                    .expect("session header")
+                    .to_owned(),
+            );
+            let _: Value = resp.json().await.expect("chat json");
+        }
+        assert_ne!(
+            session_headers[0], session_headers[1],
+            "independent requests must not share a derived session: {session_headers:?}"
+        );
+        let seen = seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0].session_id, seen[1].session_id);
+        assert!(!seen[0].history_from_session && !seen[1].history_from_session);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_continuation_is_scoped_to_calling_principal() {
+        // H2 regression: the same raw explicit session id from two
+        // principals (two listeners, two API keys, one shared
+        // starter/store seam) resolves to different scoped store
+        // keys, so the second principal loads an empty transcript;
+        // the owning principal's continuation resolves identically.
+        let starter = ScriptedTurnStarter::new();
+        let seen = starter.seen.clone();
+        let key_a = "principal-a-key-0123456789";
+        let key_b = "principal-b-key-0123456789";
+        let state_a = ApiServerState::new(starter.clone(), key_a, "hermes-test");
+        let state_b = ApiServerState::new(starter.clone(), key_b, "hermes-test");
+        let (base_a, server_a) = bind_state(state_a).await;
+        let (base_b, server_b) = bind_state(state_b).await;
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "continue please" }]
+        });
+        for (base, key) in [(&base_a, key_a), (&base_b, key_b), (&base_a, key_a)] {
+            let resp = client
+                .post(format!("{base}/v1/chat/completions"))
+                .header("authorization", format!("Bearer {key}"))
+                .header("x-hermes-session-id", "shared-raw-id")
+                .json(&body)
+                .send()
+                .await
+                .expect("chat request");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            // The raw client id still echoes verbatim.
+            assert_eq!(resp.headers()["x-hermes-session-id"], "shared-raw-id");
+            let _: Value = resp.json().await.expect("chat json");
+        }
+        let seen = seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 3);
+        assert_ne!(seen[0].principal_scope, seen[1].principal_scope);
+        assert_eq!(seen[0].principal_scope, seen[2].principal_scope);
+        let scoped =
+            |req: &TurnRequest| scoped_store_session_id(&req.principal_scope, &req.session_id);
+        assert_ne!(
+            scoped(&seen[0]),
+            scoped(&seen[1]),
+            "other principal is isolated"
+        );
+        assert_eq!(
+            scoped(&seen[0]),
+            scoped(&seen[2]),
+            "owner continuation binds"
+        );
+        assert!(seen.iter().all(|req| req.history_from_session));
+        server_a.abort();
+        server_b.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declared_session_key_keeps_stable_derived_session() {
+        // Explicit continuity survives the H2 fix: a declared
+        // session key seeds a stable derivation within the caller.
+        let starter = ScriptedTurnStarter::new();
+        let seen = starter.seen.clone();
+        let (base, server) = bind_state(keyed_state(starter)).await;
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "same opening" }]
+        });
+        for _ in 0..2 {
+            let resp = client
+                .post(format!("{base}/v1/chat/completions"))
+                .header("authorization", bearer())
+                .header("x-hermes-session-key", "chan-9")
+                .json(&body)
+                .send()
+                .await
+                .expect("chat request");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let _: Value = resp.json().await.expect("chat json");
+        }
+        let seen = seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].session_id, seen[1].session_id);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_idempotency_replays_and_conflicts() {
+        let starter = ScriptedTurnStarter::new();
+        let seen = starter.seen.clone();
+        let (base, server) = bind_state(keyed_state(starter)).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/chat/completions");
+        let body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "idem hello" }]
+        });
+        let first = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-1")
+            .json(&body)
+            .send()
+            .await
+            .expect("first chat");
+        assert_eq!(first.status(), reqwest::StatusCode::OK);
+        let first_body: Value = first.json().await.expect("first json");
+
+        let replay = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-1")
+            .json(&body)
+            .send()
+            .await
+            .expect("replay chat");
+        assert_eq!(replay.status(), reqwest::StatusCode::OK);
+        assert_eq!(replay.headers()["idempotency-replayed"], "true");
+        let replay_body: Value = replay.json().await.expect("replay json");
+        assert_eq!(replay_body, first_body, "replayed response is verbatim");
+        assert_eq!(
+            seen.lock().expect("seen lock").len(),
+            1,
+            "starter ran exactly once"
+        );
+
+        let conflict = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-1")
+            .json(&serde_json::json!({
+                "messages": [{ "role": "user", "content": "different hello" }]
+            }))
+            .send()
+            .await
+            .expect("conflict chat");
+        assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+        let conflict_body: Value = conflict.json().await.expect("conflict json");
+        assert_eq!(conflict_body["error"]["code"], "idempotency_key_conflict");
+        assert_eq!(seen.lock().expect("seen lock").len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_idempotency_fingerprint_includes_image_urls() {
+        let starter = ScriptedTurnStarter::new();
+        let (base, server) = bind_state(keyed_state(starter)).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/runs");
+        let run_body = |image: &str| {
+            serde_json::json!({
+                "input": [{
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "look" },
+                        { "type": "image_url", "image_url": { "url": image } }
+                    ]
+                }]
+            })
+        };
+        let first = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "run-key-img")
+            .json(&run_body("https://example.invalid/a.png"))
+            .send()
+            .await
+            .expect("first run");
+        assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
+        let first_body: Value = first.json().await.expect("first json");
+
+        let replay = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "run-key-img")
+            .json(&run_body("https://example.invalid/a.png"))
+            .send()
+            .await
+            .expect("replay run");
+        assert_eq!(replay.status(), reqwest::StatusCode::ACCEPTED);
+        let replay_body: Value = replay.json().await.expect("replay json");
+        assert_eq!(replay_body["run_id"], first_body["run_id"]);
+        assert_eq!(replay_body["replayed"], true);
+
+        let conflict = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "run-key-img")
+            .json(&run_body("https://example.invalid/b.png"))
+            .send()
+            .await
+            .expect("conflict run");
+        assert_eq!(
+            conflict.status(),
+            reqwest::StatusCode::CONFLICT,
+            "a changed final image URL must not replay the original admission"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn retention_caps_evict_oldest_terminal_runs_and_entries() {
+        let state = ApiServerState::new(ScriptedTurnStarter::new(), TEST_KEY, "hermes-test");
+        for i in 0..(MAX_RETAINED_RUNS + 5) {
+            let record = Arc::new(RunRecord::new(
+                format!("run_old_{i}"),
+                "sess".to_owned(),
+                None,
+                "hermes-test".to_owned(),
+            ));
+            record.set_status("completed");
+            state.insert_run(record);
+        }
+        let runs = state.runs.lock().expect("runs lock");
+        assert_eq!(runs.len(), MAX_RETAINED_RUNS);
+        assert!(!runs.contains_key("run_old_0"), "oldest evicted");
+        assert!(
+            runs.contains_key(&format!("run_old_{}", MAX_RETAINED_RUNS + 4)),
+            "newest retained"
+        );
+        drop(runs);
+        for i in 0..(MAX_RUN_IDEMPOTENCY_ENTRIES + 3) {
+            state.insert_run_idempotency(
+                format!("run\0scope\0key-{i}"),
+                "fp".to_owned(),
+                format!("run_{i}"),
+            );
+        }
+        let idem = state.idempotency.lock().expect("idempotency lock");
+        assert_eq!(idem.len(), MAX_RUN_IDEMPOTENCY_ENTRIES);
+    }
+
+    #[test]
+    fn run_event_backlog_and_subscriber_queue_are_bounded() {
+        let record = Arc::new(RunRecord::new(
+            "run_bounded".to_owned(),
+            "sess".to_owned(),
+            None,
+            "hermes-test".to_owned(),
+        ));
+        let (_replay, mut receiver) = record.subscribe();
+        for i in 0..(MAX_RUN_EVENT_BACKLOG + 5) {
+            record.publish("message.delta", json!({ "delta": i.to_string() }));
+        }
+        let inner = record.inner.lock().expect("run lock");
+        assert_eq!(inner.events.len(), MAX_RUN_EVENT_BACKLOG);
+        let seqs: Vec<u64> = inner.events.iter().map(|e| e.seq).collect();
+        assert!(
+            seqs.windows(2).all(|w| w[1] == w[0] + 1),
+            "seq stays monotonic across backlog eviction"
+        );
+        // The undrained subscriber was detached at the 256 bound
+        // instead of accumulating without limit.
+        assert!(inner.senders.is_empty(), "slow subscriber detached");
+        drop(inner);
+        let mut drained = 0;
+        while receiver.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, RUN_SUBSCRIBER_QUEUE_LIMIT);
     }
 }

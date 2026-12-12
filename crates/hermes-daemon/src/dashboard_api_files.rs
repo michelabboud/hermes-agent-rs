@@ -873,7 +873,11 @@ pub async fn upload_stream(
 /// `uploads/` dir as `web-<random>-<safe-name>` (0600 file, 0700
 /// dir), never at a client-chosen path. Cap is upstream
 /// `WEBAPP_ATTACHMENT_MAX_BYTES` (16 MiB); over-cap bytes abort
-/// the stage and remove the partial file. No `staged_upload`
+/// the stage and remove the partial file. The `uploads/` dir is
+/// canonicalized under the canonical profile home and refused when
+/// it resolves outside it; exactly one `file` part is accepted (a
+/// second removes the staged first file); the reported `size` is
+/// the staged file's actual size. No `staged_upload`
 /// descriptor is returned: this build has no install identity,
 /// which upstream also treats as the legacy path-only flow.
 /// A named profile whose home is missing is a 404 (an upload
@@ -979,16 +983,46 @@ pub async fn chat_file_upload(
     if named.is_some() && !home.is_dir() {
         return not_found("Profile home is unavailable");
     }
-    let uploads = home.join("uploads");
-    let existed_before = uploads.is_dir();
-    if let Err(e) = std::fs::create_dir_all(&uploads) {
-        return server_err(format!("Could not create upload directory: {e}"));
-    }
-    #[cfg(unix)]
-    if !existed_before {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&uploads, std::fs::Permissions::from_mode(0o700));
-    }
+    // Confine staging to the canonical profile home (M8): an
+    // existing `uploads` entry is canonicalized and refused when it
+    // resolves outside the home, so a symlinked `uploads` dir cannot
+    // redirect staged files (and the stale-prune) elsewhere. Writes
+    // and pruning use the canonical directory. `canonical_root`
+    // creates a missing home (default profile only here; named
+    // profiles already 404'd above when their home is absent).
+    let canonical_home = match canonical_root(&state, profile.as_deref()) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let uploads_candidate = canonical_home.join("uploads");
+    let uploads = if uploads_candidate.exists() {
+        let canonical_uploads = match uploads_candidate.canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                return server_err(format!("Could not resolve upload directory: {e}"));
+            }
+        };
+        if !canonical_uploads.starts_with(&canonical_home) {
+            return forbidden("Upload directory is outside the profile home");
+        }
+        if !canonical_uploads.is_dir() {
+            return server_err("Upload path is not a directory");
+        }
+        canonical_uploads
+    } else {
+        if let Err(e) = std::fs::create_dir_all(&uploads_candidate) {
+            return server_err(format!("Could not create upload directory: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(
+                &uploads_candidate,
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        uploads_candidate
+    };
     prune_stale_chat_uploads(&uploads);
 
     // Stream the single `file` field into a fresh staged file;
@@ -1013,6 +1047,16 @@ pub async fn chat_file_upload(
             let mut field = field;
             while let Ok(Some(_)) = field.chunk().await {}
             continue;
+        }
+        // Exactly one `file` part is accepted (M8): a second one
+        // removes the already-staged first file (no orphan) and
+        // refuses the whole upload.
+        if target.is_some() {
+            drop(handle.take());
+            if let Some(path) = target.take() {
+                let _ = std::fs::remove_file(&path);
+            }
+            return bad("expected exactly one file");
         }
         let filename = field
             .file_name()
@@ -1092,7 +1136,16 @@ pub async fn chat_file_upload(
         let _ = std::fs::remove_file(&path);
         return not_found("Profile was deleted during upload");
     }
-    Json(json!({ "ok": true, "path": path.display().to_string(), "size": total })).into_response()
+    // Report the staged file's actual size only (M8), never a
+    // running total across parts.
+    let size = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata.len(),
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return server_err(format!("Could not stage file: {e}"));
+        }
+    };
+    Json(json!({ "ok": true, "path": path.display().to_string(), "size": size })).into_response()
 }
 
 /// `POST /api/files/mkdir` — JSON `{path}`.
@@ -3882,6 +3935,96 @@ mod tests {
         // for both reqwest and raw-socket clients. That stack
         // limitation is named for the integration stage; the cap
         // check in the handler mirrors upload_stream's pattern.
+    }
+
+    async fn spawn_upload_server(state: DashboardState) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback ephemeral");
+        let addr = listener.local_addr().expect("addr");
+        let app = routes().with_state(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    /// Regression (M8): a second `file` part is a named 400 and the
+    /// staged first file is removed — no orphan remains in uploads.
+    #[tokio::test]
+    async fn chat_file_upload_second_file_refused_and_first_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let addr = spawn_upload_server(state).await;
+        let client = reqwest::Client::new();
+        let boundary = "----hermes-upload-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"one.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nfirst\r\n--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"two.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nsecond\r\n--{boundary}--\r\n"
+        );
+        let resp = client
+            .post(format!("http://{addr}/api/chat/file-upload"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .expect("upload post");
+        let status = resp.status();
+        let payload: Value = resp.json().await.expect("json");
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{payload}");
+        let detail = payload["detail"].as_str().expect("named detail");
+        assert!(detail.contains("exactly one file"), "{detail}");
+        let uploads = dir.path().join("uploads");
+        let leftovers: Vec<_> = std::fs::read_dir(&uploads).expect("uploads dir").collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staged orphan may remain after the refusal"
+        );
+    }
+
+    /// Regression (M8): a symlinked `uploads/` dir resolving outside
+    /// the profile home is refused (403) and nothing is staged at
+    /// the outside target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chat_file_upload_symlinked_uploads_escaping_home_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("uploads"))
+            .expect("symlink uploads");
+        let state = test_state(dir.path());
+        let addr = spawn_upload_server(state).await;
+        let client = reqwest::Client::new();
+        let boundary = "----hermes-upload-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nstaged-bytes\r\n--{boundary}--\r\n"
+        );
+        let resp = client
+            .post(format!("http://{addr}/api/chat/file-upload"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .expect("upload post");
+        let status = resp.status();
+        let payload: Value = resp.json().await.expect("json");
+        assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{payload}");
+        let staged_outside: Vec<_> = std::fs::read_dir(outside.path())
+            .expect("outside dir")
+            .collect();
+        assert!(
+            staged_outside.is_empty(),
+            "nothing may be staged outside the profile home"
+        );
     }
 
     fn git_cli_available() -> bool {

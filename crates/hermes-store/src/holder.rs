@@ -20,11 +20,15 @@
 //! tier after 2 s), bounded by a time-based patience budget — 20 s
 //! routine, 60 s for transcript writes.
 //!
-//! The version-gated *data* migration ladder (v16/v18/v20/v22/v25/
-//! v33–v35 row backfills plus the bounded `message_uid` backfill and
-//! the v29/v30 trigram-exclusion gate) runs inside the same init
-//! transaction, each step gated on the stored version exactly as in
-//! Python `_run_data_migrations`. Migration failures are fail-closed
+//! The version-gated *data* migration ladder (v16/v18/v20/v22/v23/
+//! v25/v29/v30/v33–v35 row backfills plus the bounded `message_uid`
+//! backfill and the v29/v30 trigram-exclusion gate) runs inside the
+//! same init transaction, each step gated on the stored version
+//! exactly as in Python `_run_data_migrations`. Stores already
+//! stamped at the current version by an older build lack the
+//! `schema_repairs_applied` marker, so their first open here runs
+//! the whole ladder once as a repair pass and stamps the marker in
+//! the same transaction. Migration failures are fail-closed
 //! here (unlike Python's best-effort swallowing): the transaction
 //! rolls back and the database stays at its prior version, so the
 //! version is never stamped past a backfill that did not land. FTS
@@ -57,6 +61,19 @@ const FTS_STORAGE_VERSION_KEY: &str = "fts_storage_version";
 const FTS_REBUILD_MARKERS: [&str; 2] = ["fts_rebuild_high_water", "fts_rebuild_progress"];
 /// Provenance/backfill markers a fresh Python store stamps alongside v35.
 const FRESH_META_KEYS: [&str; 2] = ["message_uid_backfill", "legacy_refusal_repair"];
+/// `state_meta` key listing the data-repair ids this build has applied
+/// (see [`REPAIR_STEP_IDS`]). Stores stamped v35 by older builds lack
+/// it, so their absence is the signal to run one restored-backfills
+/// repair pass on open; its presence means the pass already landed
+/// and is never re-run (the ladder steps are idempotent, but re-running
+/// them on every open would still rewrite rows newer code touched).
+const SCHEMA_REPAIRS_MARKER_KEY: &str = "schema_repairs_applied";
+/// Data-repair ids the marker lists: every version-gated row backfill
+/// in the ladder. v29/v30 share one trigram step but keep both ids,
+/// matching the versions that introduced them.
+const REPAIR_STEP_IDS: [&str; 11] = [
+    "v16", "v18", "v20", "v22", "v23", "v25", "v29", "v30", "v33", "v34", "v35",
+];
 /// `model_config` marker stamp on a fork child naming its parent session
 /// (the `$._branched_from` key the empty-sweep SQL reads).
 const BRANCHED_FROM_KEY: &str = "_branched_from";
@@ -1641,6 +1658,10 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
                     [key],
                 )?;
             }
+            // Born current: every repair is vacuously applied, so the
+            // marker lands with the creation stamp and the repair pass
+            // below never runs for this store.
+            stamp_schema_repairs_marker(tx)?;
         }
         Some(found) if found > SCHEMA_VERSION => {
             return Err(StoreError::UnsupportedVersion { found });
@@ -1663,14 +1684,39 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
             advance_message_uid_backfill(tx)?;
             if fts5_available && fts_migrations_complete {
                 tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
+                // The ladder just landed every repair this store was
+                // missing, so stamp the marker with the version bump
+                // in this same transaction: a crash before commit
+                // rolls both back and the next open re-runs the ladder.
+                stamp_schema_repairs_marker(tx)?;
             }
         }
         Some(_) => {
             // Already current: Python still runs the bounded
             // message_uid backfill on every open until its done
             // marker lands (stores stamped to v35 by older builds
-            // that skipped the ladder converge here).
-            advance_message_uid_backfill(tx)?;
+            // that skipped the ladder converge here). Stores stamped
+            // v35 before this build existed also lack the repairs
+            // marker: run the full ladder once (every step forced,
+            // all idempotent) and stamp the marker in the same
+            // transaction, gated on FTS5/trigram completion exactly
+            // like the version bump above — an incomplete pass leaves
+            // the marker absent so the next open retries it.
+            if !schema_repairs_marker_present(tx)? {
+                let fts_migrations_complete = run_data_migrations(
+                    tx,
+                    db_path,
+                    0,
+                    fts5_available,
+                    &mut trigram_rebuild_needed,
+                )?;
+                advance_message_uid_backfill(tx)?;
+                if fts5_available && fts_migrations_complete {
+                    stamp_schema_repairs_marker(tx)?;
+                }
+            } else {
+                advance_message_uid_backfill(tx)?;
+            }
         }
     }
 
@@ -1678,13 +1724,29 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
 
     if fts5_available {
         tx.execute_batch(FTS_SQL)?;
+        // Whether the trigram triggers already exist decides, after
+        // creation below, whether the index needs a rebuild: a store
+        // whose trigram creation previously failed on a missing
+        // tokenizer has the view but no vtable/triggers, so the open
+        // that finally creates them must also rebuild or historical
+        // rows stay unindexed (upstream `_init_fts` measures missing
+        // triggers before ensure and rebuilds when creation lands).
+        let trigram_trigger_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' \
+             AND name IN ('messages_fts_trigram_insert', \
+                          'messages_fts_trigram_delete', \
+                          'messages_fts_trigram_update')",
+            [],
+            |row| row.get(0),
+        )?;
+        let trigram_triggers_missing = trigram_trigger_count < 3;
         // Trigram is optional: a missing tokenizer disables only that index.
-        match tx.execute_batch(FTS_TRIGRAM_SQL) {
-            Ok(()) => {}
-            Err(err) if err.to_string().contains("no such tokenizer: trigram") => {}
+        let trigram_created = match tx.execute_batch(FTS_TRIGRAM_SQL) {
+            Ok(()) => true,
+            Err(err) if err.to_string().contains("no such tokenizer: trigram") => false,
             Err(err) => return Err(err.into()),
-        }
-        if trigram_rebuild_needed {
+        };
+        if trigram_created && (trigram_rebuild_needed || trigram_triggers_missing) {
             // v29/v30: purge historical rows the new source-filtered
             // view excludes (cron/subagent/tool/delegate rows indexed
             // by older view/trigger definitions) by rebuilding from
@@ -1787,12 +1849,19 @@ const SESSION_MODEL_USAGE_V20_SEED_SQL: &str = r##"INSERT OR IGNORE INTO session
                                  + COALESCE(cache_write_tokens, 0)
                                  + COALESCE(reasoning_tokens, 0) > 0"##;
 
-/// JSON truthiness as Python evaluates it for the v18 flag fields.
+/// JSON truthiness as Python evaluates it for the v18 flag fields
+/// (`1 if entry.get("expiry_finalized") or entry.get("memory_flushed")
+/// else 0`): booleans by value, numbers by nonzero, strings and
+/// containers by nonemptiness, null/missing false. Numeric `0` and
+/// `""` therefore do NOT read as true.
 fn json_truthy(value: Option<&serde_json::Value>) -> bool {
     match value {
         Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
         Some(serde_json::Value::Null) | None => false,
-        Some(_) => true,
     }
 }
 
@@ -1834,12 +1903,15 @@ fn backfill_gateway_metadata_from_sessions_json(
         let Some(entry_obj) = entry.as_object() else {
             continue;
         };
-        let Some(session_id) = entry_obj.get("session_id").and_then(|v| v.as_str()) else {
-            continue;
+        // Python: `if not session_id: continue` then `str(session_id)`
+        // — a numeric id is its decimal text, falsy values skip.
+        let session_id: String = match entry_obj.get("session_id") {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(serde_json::Value::Number(n)) if json_truthy(entry_obj.get("session_id")) => {
+                n.to_string()
+            }
+            _ => continue,
         };
-        if session_id.is_empty() {
-            continue;
-        }
         let origin = entry_obj.get("origin");
         let origin_obj = origin.and_then(|v| v.as_object());
         let origin_json = origin_obj.map(|o| serde_json::Value::Object(o.clone()).to_string());
@@ -1849,6 +1921,16 @@ fn backfill_gateway_metadata_from_sessions_json(
         ) -> Option<&'a str> {
             obj.get(name).and_then(|v| v.as_str())
         }
+        // Python: `entry.get("session_key") or key` — an empty (or
+        // otherwise falsy) session_key falls back to the mapping key
+        // instead of being preserved as-is.
+        let session_key: String = match entry_obj.get("session_key") {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(serde_json::Value::Number(n)) if json_truthy(entry_obj.get("session_key")) => {
+                n.to_string()
+            }
+            _ => key.clone(),
+        };
         tx.execute(
             "UPDATE sessions \
              SET session_key = COALESCE(session_key, ?1), \
@@ -1863,7 +1945,7 @@ fn backfill_gateway_metadata_from_sessions_json(
                  END \
              WHERE id = ?8",
             rusqlite::params![
-                text_field(entry_obj, "session_key").unwrap_or(key.as_str()),
+                session_key,
                 origin_obj.and_then(|o| text_field(o, "chat_id")),
                 text_field(entry_obj, "chat_type"),
                 origin_obj.and_then(|o| text_field(o, "thread_id")),
@@ -2046,6 +2128,16 @@ fn sha256_hex(data: &[u8]) -> String {
 
 /// Text form of a JSON-extracted marker value (markers are stored
 /// as strings; numbers stringify as Python would compare them).
+/// Nonempty STRING marker value (upstream v35 worker-id evidence:
+/// `isinstance(i, str) and i`). Numbers, booleans, and null are not
+/// evidence.
+fn string_worker_id(value: &rusqlite::types::Value) -> Option<String> {
+    match value {
+        rusqlite::types::Value::Text(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
 fn marker_text(value: rusqlite::types::Value) -> Option<String> {
     match value {
         rusqlite::types::Value::Text(s) => Some(s),
@@ -2103,10 +2195,16 @@ fn first_segments_not_marked_with_their_parent(
     let mut flagged = Vec::new();
     for (id, parent_id, named, subagent, parent_subagent) in rows {
         let named_text = named.and_then(marker_text).unwrap_or_default();
-        let sub_text = subagent.and_then(marker_text).unwrap_or_default();
-        let parent_sub_text = parent_subagent.and_then(marker_text).unwrap_or_default();
-        let different_workers =
-            sub_text != parent_sub_text && !sub_text.is_empty() && !parent_sub_text.is_empty();
+        // Worker-id evidence requires nonempty STRING ids (upstream
+        // `all(isinstance(i, str) and i ...)`): numeric ids never
+        // count, so two different numbers prove nothing.
+        let different_workers = match (
+            subagent.as_ref().and_then(string_worker_id),
+            parent_subagent.as_ref().and_then(string_worker_id),
+        ) {
+            (Some(own), Some(parent_own)) => own != parent_own,
+            _ => false,
+        };
         let names_parent_segment = tx
             .query_row(
                 &segment_of_sql,
@@ -2120,6 +2218,120 @@ fn first_segments_not_marked_with_their_parent(
         }
     }
     Ok(flagged)
+}
+
+/// Whether the repairs marker ([`SCHEMA_REPAIRS_MARKER_KEY`]) is
+/// present. Presence is the repaired signal; the stamped value lists
+/// the repair ids applied for inspectability.
+fn schema_repairs_marker_present(tx: &Transaction<'_>) -> StoreResult<bool> {
+    let present: Option<String> = tx
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            [SCHEMA_REPAIRS_MARKER_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(present.is_some())
+}
+
+/// Stamp the repairs marker listing every repair id, inside `tx` so
+/// it lands or rolls back with the repairs it records.
+fn stamp_schema_repairs_marker(tx: &Transaction<'_>) -> StoreResult<()> {
+    set_meta_on_tx(tx, SCHEMA_REPAIRS_MARKER_KEY, &REPAIR_STEP_IDS.join(","))
+}
+
+/// Older-release `messages_fts` definitions (upstream
+/// `FTS_VTABLE_LAYOUTS["messages_fts"]` minus the current entry):
+/// external-content over `messages` (single-column), the v11 inline
+/// single-column form, and external-content over `messages` with the
+/// tool columns. The current entry reads `messages_fts_src`.
+const LEGACY_BASE_FTS_LAYOUTS: [&str; 3] = [
+    "CREATE VIRTUAL TABLE messages_fts USING fts5(content,content=messages,content_rowid=id)",
+    "CREATE VIRTUAL TABLE messages_fts USING fts5(content)",
+    "CREATE VIRTUAL TABLE messages_fts USING fts5(content,tool_name,tool_calls,content='messages',content_rowid='id')",
+];
+/// Older-release `messages_fts_trigram` definitions (upstream
+/// registry minus the current entry, which drops `tool_calls`).
+const LEGACY_TRIGRAM_FTS_LAYOUTS: [&str; 3] = [
+    "CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content,content=messages,content_rowid=id,tokenize='trigram')",
+    "CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content,tokenize='trigram')",
+    "CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content,tool_name,tool_calls,content='messages_fts_trigram_src',content_rowid='id',tokenize='trigram')",
+];
+
+/// `sqlite_master.sql` in the form upstream `_stored_form` compares:
+/// whitespace collapsed with none kept around parentheses and commas,
+/// and the object name unquoted (an ALTER RENAME round trip stores it
+/// quoted without changing the layout).
+fn stored_fts_form(sql: &str) -> String {
+    let collapsed = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut compact = String::with_capacity(collapsed.len());
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == ' ' {
+            let tight = matches!(compact.chars().last(), Some('(' | ')' | ','))
+                || matches!(chars.get(index + 1), Some('(' | ')' | ','));
+            if tight {
+                continue;
+            }
+        }
+        compact.push(*ch);
+    }
+    if let Some(rest) = compact.strip_prefix("CREATE VIRTUAL TABLE \"")
+        && let Some(end) = rest.find('"')
+    {
+        compact = format!("CREATE VIRTUAL TABLE {}{}", &rest[..end], &rest[end + 1..]);
+    }
+    compact
+}
+
+/// FTS tables on an older release's definition that only the opt-in
+/// optimize-storage transition replaces (upstream `fts_layout_drift`):
+/// BOTH indexes are checked against the layout registry, absent
+/// tables are not drift, and a base index still reading `messages`
+/// instead of `messages_fts_src` is not drift either because the
+/// open-time realign owns it. Returns the drifting table names.
+fn fts_layout_drift_tables(tx: &Transaction<'_>) -> StoreResult<Vec<&'static str>> {
+    let rows: Vec<(String, Option<String>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('messages_fts', 'messages_fts_trigram')",
+        )?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row?);
+        }
+        collected
+    };
+    let mut drift = Vec::new();
+    for (name, sql) in rows {
+        let stored = stored_fts_form(sql.as_deref().unwrap_or_default());
+        let older = if name == "messages_fts" {
+            LEGACY_BASE_FTS_LAYOUTS.contains(&stored.as_str()) || !stored.contains("tool_name")
+        } else {
+            LEGACY_TRIGRAM_FTS_LAYOUTS.contains(&stored.as_str())
+                || stored.to_lowercase().contains("tool_calls")
+        };
+        if !older {
+            continue;
+        }
+        // Base index realigned on open (external-content over the raw
+        // messages table): never opt-in work.
+        if name == "messages_fts"
+            && stored.contains("tool_name")
+            && !stored.contains("messages_fts_src")
+        {
+            continue;
+        }
+        drift.push(if name == "messages_fts" {
+            "messages_fts"
+        } else {
+            "messages_fts_trigram"
+        });
+    }
+    Ok(drift)
 }
 
 /// Set one `state_meta` key inside `tx` (upsert).
@@ -2136,12 +2348,14 @@ fn set_meta_on_tx(tx: &Transaction<'_>, key: &str, value: &str) -> StoreResult<(
 /// returns `(complete, rebuild_needed)`. Legacy-inline indexes and
 /// trigram tables still projecting `tool_calls` stay opt-in (the
 /// `optimize-storage` transition owns them); an absent trigram
-/// table is created (and rebuilt here) by the FTS ensure step; a
-/// present current one has its triggers/view dropped so the ensure
-/// step recreates the source-filtered forms, and the caller
+/// table is complete as-is — the FTS ensure step owns its creation
+/// and rebuilds it there when creation lands (see `init_schema`);
+/// a present current one has its triggers/view dropped so the
+/// ensure step recreates the source-filtered forms, and the caller
 /// rebuilds from the new view (purging historically indexed
-/// excluded rows). An uninspectable trigram tokenizer holds the
-/// version stamp back (`complete = false`) for the next open.
+/// excluded rows). An uninspectable trigram tokenizer (present
+/// table, probe fails) holds the version stamp back
+/// (`complete = false`) for the next open.
 fn plan_trigram_migration(tx: &Transaction<'_>) -> StoreResult<(bool, bool)> {
     let base_sql: Option<String> = tx
         .query_row(
@@ -2188,7 +2402,12 @@ fn plan_trigram_migration(tx: &Transaction<'_>) -> StoreResult<(bool, bool)> {
             if detail.contains("no such tokenizer: trigram") {
                 Ok((false, false))
             } else if detail.contains("no such table") {
-                Ok((true, true))
+                // Absent: complete here (upstream returns the probe
+                // result as-is); the ensure step creates the table
+                // and rebuilds only when that creation lands, so a
+                // missing tokenizer disables the index without a
+                // doomed rebuild attempt.
+                Ok((true, false))
             } else {
                 Err(migration_error("v29/v30", err.to_string()))
             }
@@ -2245,25 +2464,18 @@ fn run_data_migrations(
     if current_version < 22 {
         migrate_v22_session_model_usage(tx)?;
     }
-    if current_version < 23 && fts5_available {
+    if current_version < 23
+        && fts5_available
+        && !fts_layout_drift_tables(tx)
+            .map_err(|e| migration_error("v23", e.to_string()))?
+            .is_empty()
+    {
         // v23 is opt-in (no automatic FTS rewrite, as in Python):
         // record that the storage optimization is available when
-        // the stored layout is not the current external-content one.
-        let base_sql: Option<String> = tx
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
-                [],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        let layout_current = base_sql
-            .as_deref()
-            .is_some_and(|sql| sql.contains("messages_fts_src"));
-        if !layout_current {
-            set_meta_on_tx(tx, "fts_optimize_available", "1")
-                .map_err(|e| migration_error("v23", e.to_string()))?;
-        }
+        // either FTS index still sits on an older layout (upstream
+        // `_db_needs_fts_storage_upgrade` = `fts_layout_drift`).
+        set_meta_on_tx(tx, "fts_optimize_available", "1")
+            .map_err(|e| migration_error("v23", e.to_string()))?;
     }
     if current_version < 25 {
         dedupe_legacy_system_prompts(tx)?;
@@ -2793,5 +3005,351 @@ mod tests {
             })
             .expect("version row");
         assert_eq!(version, 17, "refused step leaves version unchanged");
+    }
+
+    /// Read one `state_meta` value (or `None` when absent).
+    fn read_meta(conn: &Connection, key: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .expect("meta query")
+    }
+
+    #[test]
+    fn already_stamped_v35_store_runs_restored_backfills_once() {
+        // A store stamped v35 by an older build has the version but
+        // none of the restored backfills and no repairs marker.
+        // First open under this build must run the ladder as a repair
+        // pass and stamp the marker; the second open must skip it.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "DELETE FROM state_meta WHERE key = 'schema_repairs_applied';\
+             INSERT INTO sessions (id, source, started_at, model, input_tokens, system_prompt) \
+             VALUES ('repair-parent', 'cli', 100.0, 'm1', 10, 'PERSONA-TEXT');\
+             INSERT INTO sessions (id, source, started_at, parent_session_id) \
+             VALUES ('repair-child', 'subagent', 101.0, 'repair-parent');\
+             INSERT INTO sessions (id, source, started_at) \
+             VALUES ('repair-gateway', 'gateway', 102.0);",
+        )
+        .expect("seed pre-repair rows");
+        drop(raw);
+        std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions dir");
+        std::fs::write(
+            dir.path().join("sessions").join("sessions.json"),
+            "{\"agent:main:telegram:dm:999\": {\"session_id\": \"repair-gateway\", \
+             \"session_key\": \"\", \"expiry_finalized\": 0, \"memory_flushed\": \"\"}}",
+        )
+        .expect("sessions.json");
+
+        let holder = StoreHolder::open_own_db(&path).expect("repair open");
+        assert_eq!(holder.schema_version().expect("version"), SCHEMA_VERSION);
+        holder
+            .with_connection(|conn| {
+                let child_config: Option<String> = conn.query_row(
+                    "SELECT model_config FROM sessions WHERE id = 'repair-child'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let config: serde_json::Value =
+                    serde_json::from_str(child_config.as_deref().expect("child config"))
+                        .expect("child config parses");
+                assert_eq!(config["_delegate_from"], "repair-parent", "v16/v33 tag");
+
+                let usage_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_model_usage \
+                     WHERE session_id = 'repair-parent' AND task = '' AND input_tokens = 10",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(usage_rows, 1, "v20 usage seed");
+
+                let prompt: Option<String> = conn.query_row(
+                    "SELECT system_prompt FROM sessions WHERE id = 'repair-parent'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(prompt, None, "v25 clears inline prompt");
+
+                // v18: empty session_key fell back to the mapping key;
+                // numeric 0 / empty-string flags did not finalize.
+                let (session_key, expiry): (Option<String>, Option<i64>) = conn.query_row(
+                    "SELECT session_key, expiry_finalized FROM sessions \
+                     WHERE id = 'repair-gateway'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(
+                    session_key.as_deref(),
+                    Some("agent:main:telegram:dm:999"),
+                    "v18 empty session_key falls back to mapping key"
+                );
+                assert_ne!(expiry, Some(1), "v18 0/empty flags stay unfinalized");
+
+                let marker =
+                    read_meta(conn, "schema_repairs_applied").expect("repair marker stamped");
+                assert!(marker.contains("v16") && marker.contains("v18"), "{marker}");
+                assert!(marker.contains("v35"), "{marker}");
+                Ok(())
+            })
+            .expect("repair assertions");
+        drop(holder);
+
+        // Marker prevents re-run: nulling the backfilled key is not
+        // refilled from sessions.json on the next open.
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute(
+            "UPDATE sessions SET session_key = NULL WHERE id = 'repair-gateway'",
+            [],
+        )
+        .expect("null backfilled key");
+        drop(raw);
+        let holder = StoreHolder::open_own_db(&path).expect("second open");
+        holder
+            .with_connection(|conn| {
+                let session_key: Option<String> = conn.query_row(
+                    "SELECT session_key FROM sessions WHERE id = 'repair-gateway'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(session_key, None, "marker skips the repair pass");
+                Ok(())
+            })
+            .expect("second open assertions");
+    }
+
+    #[test]
+    fn v18_predicates_match_python_truthiness_and_key_fallback() {
+        // Python: `entry.get("expiry_finalized") or entry.get(
+        // "memory_flushed")` — numeric 0, "", false and null are
+        // false; `entry.get("session_key") or key` — empty falls
+        // back to the mapping key.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "UPDATE schema_version SET version = 17;\
+             INSERT INTO sessions (id, source, started_at) VALUES ('s-zero', 'gateway', 1.0);\
+             INSERT INTO sessions (id, source, started_at) VALUES ('s-empty', 'gateway', 1.0);\
+             INSERT INTO sessions (id, source, started_at) VALUES ('s-false', 'gateway', 1.0);\
+             INSERT INTO sessions (id, source, started_at) VALUES ('s-true', 'gateway', 1.0);\
+             INSERT INTO sessions (id, source, started_at) VALUES ('s-num', 'gateway', 1.0);\
+             INSERT INTO sessions (id, source, started_at) VALUES ('777', 'gateway', 1.0);",
+        )
+        .expect("seed v17 rows");
+        drop(raw);
+        std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions dir");
+        std::fs::write(
+            dir.path().join("sessions").join("sessions.json"),
+            "{\"key-zero\": {\"session_id\": \"s-zero\", \"session_key\": \"\", \
+             \"expiry_finalized\": 0},\
+             \"key-empty\": {\"session_id\": \"s-empty\", \"session_key\": \"explicit-1\", \
+             \"expiry_finalized\": \"\"},\
+             \"key-false\": {\"session_id\": \"s-false\", \"expiry_finalized\": false, \
+             \"memory_flushed\": false},\
+             \"key-true\": {\"session_id\": \"s-true\", \"expiry_finalized\": true},\
+             \"key-num\": {\"session_id\": \"s-num\", \"session_key\": 123, \
+             \"expiry_finalized\": 1},\
+             \"key-777\": {\"session_id\": 777, \"expiry_finalized\": true}}",
+        )
+        .expect("sessions.json");
+
+        let holder = StoreHolder::open_own_db(&path).expect("v18 ladder open");
+        holder
+            .with_connection(|conn| {
+                let row = |id: &str| -> (Option<String>, Option<i64>) {
+                    conn.query_row(
+                        "SELECT session_key, expiry_finalized FROM sessions WHERE id = ?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("session row")
+                };
+                assert_eq!(row("s-zero"), (Some("key-zero".into()), Some(0)));
+                assert_eq!(row("s-empty"), (Some("explicit-1".into()), Some(0)));
+                assert_eq!(row("s-false"), (Some("key-false".into()), Some(0)));
+                assert_eq!(row("s-true"), (Some("key-true".into()), Some(1)));
+                assert_eq!(row("s-num"), (Some("123".into()), Some(1)));
+                assert_eq!(row("777"), (Some("key-777".into()), Some(1)));
+                Ok(())
+            })
+            .expect("v18 assertions");
+    }
+
+    /// Seed a v22 store whose two FTS vtables carry the given DDL.
+    fn v23_seeded_store(base_ddl: &str, trigram_ddl: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(&format!(
+            "UPDATE schema_version SET version = 22;\
+             DELETE FROM state_meta WHERE key IN \
+                 ('fts_optimize_available', 'schema_repairs_applied');\
+             DROP TABLE IF EXISTS messages_fts;\
+             DROP TABLE IF EXISTS messages_fts_trigram;\
+             {base_ddl};\
+             {trigram_ddl};"
+        ))
+        .expect("seed v23 layouts");
+        drop(raw);
+        (dir, path)
+    }
+
+    #[test]
+    fn v23_checks_both_index_layouts_and_the_realign_exclusion() {
+        const BASE_CURRENT: &str = "CREATE VIRTUAL TABLE messages_fts USING fts5(content,tool_name,tool_calls,content='messages_fts_src',content_rowid='id')";
+        const BASE_LEGACY_INLINE: &str = "CREATE VIRTUAL TABLE messages_fts USING fts5(content)";
+        const BASE_OVER_MESSAGES: &str = "CREATE VIRTUAL TABLE messages_fts USING fts5(content,tool_name,tool_calls,content='messages',content_rowid='id')";
+        const TRIGRAM_CURRENT: &str = "CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content,tool_name,content='messages_fts_trigram_src',content_rowid='id',tokenize='trigram')";
+        const TRIGRAM_LEGACY_TOOL_CALLS: &str = "CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content,tool_name,tool_calls,content='messages_fts_trigram_src',content_rowid='id',tokenize='trigram')";
+
+        let optimize_flag = |path: &Path| -> Option<String> {
+            let holder = StoreHolder::open_own_db(path).expect("v23 ladder open");
+            assert_eq!(holder.schema_version().expect("version"), SCHEMA_VERSION);
+            holder
+                .with_connection(|conn| Ok(read_meta(conn, "fts_optimize_available")))
+                .expect("read flag")
+        };
+
+        // Trigram-only legacy layout: base is current, so a
+        // base-table substring check would miss the drift.
+        let (_dir, path) = v23_seeded_store(BASE_CURRENT, TRIGRAM_LEGACY_TOOL_CALLS);
+        assert_eq!(optimize_flag(&path).as_deref(), Some("1"), "trigram drift");
+
+        // Base-only legacy inline layout.
+        let (_dir, path) = v23_seeded_store(BASE_LEGACY_INLINE, TRIGRAM_CURRENT);
+        assert_eq!(optimize_flag(&path).as_deref(), Some("1"), "base drift");
+
+        // Base over the raw messages table is realigned on open, not
+        // opt-in work: no flag despite the missing src view pointer.
+        let (_dir, path) = v23_seeded_store(BASE_OVER_MESSAGES, TRIGRAM_CURRENT);
+        assert_eq!(optimize_flag(&path), None, "realigned base is not drift");
+
+        // Both current: no flag.
+        let (_dir, path) = v23_seeded_store(BASE_CURRENT, TRIGRAM_CURRENT);
+        assert_eq!(optimize_flag(&path), None, "current layouts");
+    }
+
+    #[test]
+    fn v35_worker_evidence_requires_nonempty_string_ids() {
+        // Upstream: different worker ids count only when both are
+        // nonempty strings. Numeric ids (111 vs 222) prove nothing;
+        // different strings rebind; a missing parent id proves
+        // nothing.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute("UPDATE schema_version SET version = 34", [])
+            .expect("downgrade stamp");
+        let seed = |id: &str, parent: Option<&str>, config: &str| {
+            raw.execute(
+                "INSERT INTO sessions (id, source, started_at, parent_session_id, model_config) \
+                 VALUES (?1, 'subagent', 1.0, ?2, ?3)",
+                rusqlite::params![id, parent, config],
+            )
+            .expect("seed session");
+        };
+        seed("parent-numeric", None, "{\"_subagent_id\": 111}");
+        seed(
+            "child-numeric",
+            Some("parent-numeric"),
+            "{\"_delegate_from\": \"someone-else\", \"_subagent_id\": 222}",
+        );
+        seed("parent-string", None, "{\"_subagent_id\": \"worker-a\"}");
+        seed(
+            "child-string",
+            Some("parent-string"),
+            "{\"_delegate_from\": \"someone-else\", \"_subagent_id\": \"worker-b\"}",
+        );
+        seed("parent-bare", None, "{}");
+        seed(
+            "child-bare",
+            Some("parent-bare"),
+            "{\"_delegate_from\": \"someone-else\", \"_subagent_id\": \"worker-c\"}",
+        );
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("v35 ladder open");
+        holder
+            .with_connection(|conn| {
+                let marker = |id: &str| -> String {
+                    let config: String = conn
+                        .query_row(
+                            "SELECT model_config FROM sessions WHERE id = ?1",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .expect("config row");
+                    let value: serde_json::Value =
+                        serde_json::from_str(&config).expect("config parses");
+                    value["_delegate_from"]
+                        .as_str()
+                        .expect("marker is a string")
+                        .to_owned()
+                };
+                assert_eq!(marker("child-numeric"), "someone-else", "numeric ids");
+                assert_eq!(marker("child-string"), "parent-string", "string ids");
+                assert_eq!(marker("child-bare"), "someone-else", "missing parent id");
+                Ok(())
+            })
+            .expect("v35 assertions");
+    }
+
+    #[test]
+    fn v29_v30_absent_trigram_is_created_and_rebuilt_on_open() {
+        // Absent trigram (no table/triggers/view) at v29: the ladder
+        // reports complete without a rebuild; the ensure step creates
+        // the index and rebuilds it because its triggers were missing.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "UPDATE schema_version SET version = 29;\
+             INSERT INTO sessions (id, source, started_at) \
+             VALUES ('tri-sess', 'cli', 1.0);\
+             INSERT INTO messages (session_id, role, content, timestamp) \
+             VALUES ('tri-sess', 'user', 'hello trigram world', 1.0);\
+             DROP TRIGGER messages_fts_trigram_insert;\
+             DROP TRIGGER messages_fts_trigram_delete;\
+             DROP TRIGGER messages_fts_trigram_update;\
+             DROP VIEW messages_fts_trigram_src;\
+             DROP TABLE messages_fts_trigram;",
+        )
+        .expect("seed absent trigram");
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("v29 ladder open");
+        assert_eq!(holder.schema_version().expect("version"), SCHEMA_VERSION);
+        holder
+            .with_connection(|conn| {
+                let hits: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM messages_fts_trigram \
+                     WHERE messages_fts_trigram MATCH 'trigram'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(hits, 1, "historical row rebuilt into trigram");
+                Ok(())
+            })
+            .expect("trigram assertions");
     }
 }

@@ -405,18 +405,45 @@ fn canonical_provider(raw: &str) -> Result<String, (u8, String)> {
     }
 }
 
-/// Effective model string after `--model`/`--provider` folding:
-/// mirrors `config_model_at` (a non-OpenAI provider prefixes an
-/// unqualified model; `openai`/`auto` never do).
+/// Known-wire head of an explicitly qualified model
+/// (`anthropic/…`, `claude/…`, `openai-codex/…`, `codex/…`,
+/// `openai/…`) — the same set `explicit_prefix_wire` routes on in
+/// the turn factory. Returns the lowercased head and the remainder.
+fn known_wire_head(model: &str) -> Option<(String, &str)> {
+    let (head, rest) = model.trim().split_once('/')?;
+    let head = head.trim().to_ascii_lowercase();
+    match head.as_str() {
+        "anthropic" | "claude" | "openai-codex" | "codex" | "openai" => Some((head, rest)),
+        _ => None,
+    }
+}
+
+/// Effective model string after `--model`/`--provider` folding.
+/// An explicit provider must survive folding even when the model
+/// is already qualified: on the TUI surface the folded name is the
+/// only routing signal, so a stale qualification would silently
+/// override `--provider` (e.g. `--provider anthropic --model
+/// openai/gpt-4o`, or explicit `openai` over an
+/// `anthropic/…` base). A known-wire head is therefore stripped
+/// and the model re-qualified under the explicit provider; bare
+/// models under `openai` stay bare (they route OpenAI by default)
+/// and `auto` abstains, leaving the model untouched (mirrors
+/// `config_model_at`).
 fn folded_model(base: &str, model: Option<&str>, provider: Option<&str>) -> String {
     let effective = model.unwrap_or(base);
+    let Some(provider) = provider else {
+        return effective.to_owned();
+    };
     match provider {
-        Some(provider)
-            if provider != "auto" && provider != "openai" && !effective.contains('/') =>
-        {
-            format!("{provider}/{effective}")
+        "auto" => effective.to_owned(),
+        "openai" => match known_wire_head(effective) {
+            Some((head, rest)) if head != "openai" => format!("openai/{rest}"),
+            _ => effective.to_owned(),
+        },
+        _ => {
+            let bare = known_wire_head(effective).map_or(effective, |(_, rest)| rest);
+            format!("{provider}/{bare}")
         }
-        _ => effective.to_owned(),
     }
 }
 
@@ -1349,25 +1376,28 @@ fn lexical_word_count(token: &str) -> usize {
 }
 
 /// Whether an unknown leading word is an attempted (unavailable)
-/// command rather than a legacy bare prompt. Legacy flags
-/// (`-q`/`--oneshot`/`--list-tools`/…) mean prompt intent and
-/// always route legacy. A quoted head (`"hello wide world"` as
-/// one literal argument) is prompt intent too: command names
-/// are never quoted phrases. Otherwise ANY unquoted head that
-/// is not a known command refuses by name, regardless of word
-/// count: an unrecognized multiword argv must never fall through
-/// to the prompt paths and be sent to the model as a query
-/// (bare prompts stay available explicitly via
-/// `-q`/`--query`/`--oneshot`). `positional_count` is the
-/// LEXICAL word count across the positional tokens (see
-/// [`lexical_word_count`]), not the argv slot count; it only
-/// distinguishes "no words at all" here.
+/// command rather than a legacy bare prompt. Only actual
+/// query-carrying flags (`-q`/`--query`/`-z`/`--oneshot`/
+/// `--message`) mean prompt intent and always route legacy;
+/// modifier flags alone (`--verbose`, `--model`, `--yolo`, …)
+/// do NOT admit an unknown multiword argv as a prompt. A
+/// quoted head (`"hello wide world"` as one literal argument)
+/// is prompt intent too: command names are never quoted
+/// phrases, and explicit shell quoting is deliberate intent.
+/// Otherwise ANY unquoted head that is not a known command
+/// refuses by name, regardless of word count: an unrecognized
+/// multiword argv must never fall through to the prompt paths
+/// and be sent to the model as a query (bare prompts stay
+/// available explicitly via `-q`/`--query`/`--oneshot`).
+/// `positional_count` is the LEXICAL word count across the
+/// positional tokens (see [`lexical_word_count`]), not the argv
+/// slot count; it only distinguishes "no words at all" here.
 fn unknown_head_is_unavailable(
     head: &str,
     positional_count: usize,
-    legacy_flags_present: bool,
+    query_intent_present: bool,
 ) -> bool {
-    if legacy_flags_present || positional_count == 0 {
+    if query_intent_present || positional_count == 0 {
         return false;
     }
     let trimmed = head.trim();
@@ -1383,13 +1413,22 @@ fn unknown_head_is_unavailable(
 }
 
 /// Tokens captured by the external-subcommand catch-all: see
-/// [`unknown_head_is_unavailable`].
-fn unknown_tokens_are_unavailable(tokens: &[String], legacy_flags_present: bool) -> bool {
+/// [`unknown_head_is_unavailable`]. `query_intent_present`
+/// must reflect only actual query-carrying flags
+/// (`-q`/`--query`/`-z`/`--oneshot`/`--message`), never
+/// modifier flags alone.
+fn unknown_tokens_are_unavailable(tokens: &[String], query_intent_present: bool) -> bool {
     let lexical_count = tokens.iter().map(|t| lexical_word_count(t)).sum();
     tokens
         .first()
-        .is_some_and(|head| unknown_head_is_unavailable(head, lexical_count, legacy_flags_present))
+        .is_some_and(|head| unknown_head_is_unavailable(head, lexical_count, query_intent_present))
 }
+
+/// The query-carrying legacy flags: the ONLY flags whose
+/// presence admits an unknown head as a legacy prompt. Every
+/// other legacy flag (`--model`, `--verbose`, `--yolo`, …) is
+/// a modifier and never admits on its own (Hexe #5 M1).
+const QUERY_CARRYING_FLAGS: &[&str] = &["-q", "--query", "-z", "--oneshot", "--message"];
 
 /// The one honest line for an unknown top-level command.
 fn unknown_command_notice(head: &str) -> String {
@@ -1519,31 +1558,78 @@ const LEGACY_PROMPT_BOOL_FLAGS: &[&str] = &[
     "--no-restore-cwd",
 ];
 
-/// Pre-scan raw argv for an unknown-command attempt and return
-/// its head word when it should be refused honestly. Needed
-/// alongside the clap external subcommand because the variadic
-/// `prompt` positional wins over `external_subcommand` for bare
-/// words in clap, so command attempts would otherwise be sent to
-/// the model as legacy prompts. `--help` anywhere, `--`, unknown
-/// flags, and known subcommands defer to clap untouched.
-fn prescan_unknown_command(raw: &[String]) -> Option<String> {
-    let mut head: Option<String> = None;
-    let mut positional_count = 0usize;
-    let mut legacy_flags = false;
+/// Token-role scan of raw argv shared by
+/// [`prescan_unknown_command`] and [`tails_a_invocation`] (one
+/// parser, Hexe #5 M1): profile flags are exactly
+/// `-p`/`--profile` (separate, `=`-joined, or `-pVALUE`
+/// attached value) and count only in head position, BEFORE
+/// the subcommand word; after the head the same spellings are
+/// the subcommand's own tokens and are never stripped or
+/// treated as values here. Legacy value flags consume their
+/// following value token (unless `=`-joined) in any position,
+/// so option values are never mistaken for the head or for
+/// positional words; `--` (like `-h`/`--help`) in flag
+/// position defers the whole scan to clap.
+struct ArgRoleScan {
+    /// Index of the first positional (head) token, if any.
+    head_idx: Option<usize>,
+    /// The head token itself.
+    head: Option<String>,
+    /// Lexical word count across positional tokens (values of
+    /// recognized flags excluded).
+    positional_lexical: usize,
+    /// A query-carrying flag (`QUERY_CARRYING_FLAGS`, separate,
+    /// `=`-joined, or attached `-qVALUE`/`-zVALUE`) appeared
+    /// in flag position anywhere.
+    query_intent: bool,
+    /// A query-carrying flag appeared BEFORE the head.
+    query_before_head: bool,
+    /// `--`/`-h`/`--help` or an unknown flag appeared before
+    /// the head: defer to clap untouched.
+    leading_deferred: bool,
+    /// A deferral (`--`/help anywhere, or an unknown flag
+    /// before the head / under a known head) requires the
+    /// prescan to return `None`.
+    deferred: bool,
+    /// An unknown flag after an unknown head forced evaluation
+    /// of that head during the scan (see
+    /// [`unknown_head_is_unavailable`]).
+    early_refuse: Option<String>,
+}
+
+fn scan_arg_roles(raw: &[String]) -> ArgRoleScan {
+    let mut scan = ArgRoleScan {
+        head_idx: None,
+        head: None,
+        positional_lexical: 0,
+        query_intent: false,
+        query_before_head: false,
+        leading_deferred: false,
+        deferred: false,
+        early_refuse: None,
+    };
     let mut i = 0;
     while i < raw.len() {
         let token = &raw[i];
+        let before_head = scan.head_idx.is_none();
         if token == "--" || token == "-h" || token == "--help" {
-            return None;
+            scan.deferred = true;
+            if before_head {
+                scan.leading_deferred = true;
+            }
+            break;
         }
         let flag = token.split('=').next().unwrap_or(token.as_str());
-        if LEGACY_PROMPT_BOOL_FLAGS.contains(&flag) {
-            legacy_flags = true;
-            i += 1;
+        // Profile selection: head position only (see struct doc).
+        if before_head && (flag == "-p" || flag == "--profile") {
+            i += if token.contains('=') { 1 } else { 2 };
             continue;
         }
-        if flag == "-p" || flag == "--profile" {
-            i += if token.contains('=') { 1 } else { 2 };
+        if before_head
+            && !token.starts_with("--")
+            && token.strip_prefix("-p").is_some_and(|v| !v.is_empty())
+        {
+            i += 1;
             continue;
         }
         if flag == "-c" || flag == "--continue" {
@@ -1557,43 +1643,98 @@ fn prescan_unknown_command(raw: &[String]) -> Option<String> {
             i += if next_is_value { 2 } else { 1 };
             continue;
         }
+        if LEGACY_PROMPT_BOOL_FLAGS.contains(&flag) {
+            // Modifier only: never query intent on its own.
+            i += 1;
+            continue;
+        }
         if LEGACY_PROMPT_VALUE_FLAGS.contains(&flag) {
-            legacy_flags = true;
+            if QUERY_CARRYING_FLAGS.contains(&flag) {
+                scan.query_intent = true;
+                if before_head {
+                    scan.query_before_head = true;
+                }
+            }
             i += if token.contains('=') { 1 } else { 2 };
             continue;
         }
+        // Attached short query forms (`-qVALUE`, `-zVALUE`).
+        if !token.starts_with("--")
+            && token.len() > 2
+            && (token.starts_with("-q") || token.starts_with("-z"))
+        {
+            scan.query_intent = true;
+            if before_head {
+                scan.query_before_head = true;
+            }
+            i += 1;
+            continue;
+        }
         if token.starts_with('-') && token.len() > 1 {
-            // Attached short profile (`-pcoder`): skip its value.
-            if !token.starts_with("--") && token.strip_prefix("-p").is_some_and(|v| !v.is_empty()) {
-                i += 1;
-                continue;
+            // Unknown flag. Before any positional, or under a
+            // known command, let clap answer as before. AFTER
+            // an unknown head (`bogus --to x`) the head must be
+            // evaluated now instead of deferring it to the
+            // prompt paths.
+            if before_head {
+                scan.leading_deferred = true;
+                scan.deferred = true;
+                break;
             }
-            // An unknown flag AFTER an unknown head (`send --to x`)
-            // must not defer the head to clap/the prompt paths:
-            // evaluate the head now. Before any positional, or
-            // under a known command, let clap answer as before.
-            if let Some(head_word) = &head
-                && !KNOWN_TOP_LEVEL_COMMANDS.contains(&head_word.to_lowercase().as_str())
-                && unknown_head_is_unavailable(head_word, positional_count, legacy_flags)
+            let head_word = scan.head.clone().unwrap_or_default();
+            if !KNOWN_TOP_LEVEL_COMMANDS.contains(&head_word.to_lowercase().as_str())
+                && unknown_head_is_unavailable(
+                    &head_word,
+                    scan.positional_lexical,
+                    scan.query_intent,
+                )
             {
-                return Some(head_word.clone());
+                scan.early_refuse = Some(head_word);
+            } else {
+                scan.deferred = true;
             }
-            return None;
+            break;
         }
         // Lexical words, not argv slots: one quoted argument
         // holding a whole sentence is a prompt, not a bare
         // command word (see `lexical_word_count`).
-        positional_count += lexical_word_count(token);
-        if head.is_none() {
-            head = Some(token.clone());
+        if before_head {
+            scan.head_idx = Some(i);
+            scan.head = Some(token.clone());
         }
+        scan.positional_lexical += lexical_word_count(token);
         i += 1;
     }
-    let head = head?;
+    scan
+}
+
+/// Pre-scan raw argv for an unknown-command attempt and return
+/// its head word when it should be refused honestly. Needed
+/// alongside the clap external subcommand because the variadic
+/// `prompt` positional wins over `external_subcommand` for bare
+/// words in clap, so command attempts would otherwise be sent to
+/// the model as legacy prompts. `--help` anywhere, `--`, unknown
+/// flags, and known subcommands defer to clap untouched. Only
+/// query-carrying flags admit an unknown head as a prompt;
+/// legacy modifiers (`--verbose`, `--model`, …) never do.
+fn prescan_unknown_command(raw: &[String]) -> Option<String> {
+    // `--tui` present: `main`'s merged tui/prompt intent
+    // resolution owns the refusal (exit 2 by name) — defer.
+    if raw.iter().any(|token| token == "--tui") {
+        return None;
+    }
+    let scan = scan_arg_roles(raw);
+    if scan.deferred {
+        return None;
+    }
+    if let Some(head) = scan.early_refuse {
+        return Some(head);
+    }
+    let head = scan.head?;
     if KNOWN_TOP_LEVEL_COMMANDS.contains(&head.to_lowercase().as_str()) {
         return None;
     }
-    unknown_head_is_unavailable(&head, positional_count, legacy_flags).then_some(head)
+    unknown_head_is_unavailable(&head, scan.positional_lexical, scan.query_intent).then_some(head)
 }
 
 /// Sub-verbs each implemented subcommand family accepts (clap
@@ -1881,36 +2022,31 @@ fn unknown_subverb_notice(phrase: &str) -> String {
 /// untouched; `-p`/`--profile` and legacy value flags consume
 /// their values so the first two positional words are the
 /// command and verb slots.
-/// Wave 11.3 tails-A raw invocation: locate the head word (skipping
-/// `-p`/`--profile` selections) and return it with the remaining argv
-/// (profile selections stripped) when the head is one of the
-/// delivered raw-argv verbs (`send`, `fallback`, `worktree`, bare
-/// `migrate`, `lsp`, or `config migrate`). `--help`/`--` before the
-/// head, other leading flags, and non-owned heads (including other
-/// `config` sub-verbs) return `None` so the existing clap/prescan
-/// flow owns them unchanged.
+/// Wave 11.3 tails-A raw invocation: locate the head word via
+/// the shared [`scan_arg_roles`] parser (head-position
+/// `-p`/`--profile` selections and leading legacy flags are
+/// consumed as global tokens) and return it with the remaining
+/// argv verbatim when the head is one of the delivered
+/// raw-argv verbs (`send`, `fallback`, `worktree`, bare
+/// `migrate`, `lsp`, or `config migrate`). `--help`/`--`
+/// before the head, a query-carrying flag before the head
+/// (prompt intent, not a command claim), unknown leading
+/// flags, and non-owned heads (including other `config`
+/// sub-verbs) return `None` so the existing clap/prescan flow
+/// owns them unchanged.
 fn tails_a_invocation(raw: &[String]) -> Option<(String, Vec<String>)> {
-    let mut i = 0;
-    let head_idx = loop {
-        let token = raw.get(i)?;
-        if token == "--" || token == "-h" || token == "--help" {
-            return None;
-        }
-        if token == "-p" || token == "--profile" {
-            i += 2;
-            continue;
-        }
-        if token.starts_with("--profile=")
-            || (!token.starts_with("--") && token.strip_prefix("-p").is_some_and(|v| !v.is_empty()))
-        {
-            i += 1;
-            continue;
-        }
-        if token.starts_with('-') && token.len() > 1 {
-            return None;
-        }
-        break i;
-    };
+    // One shared token-role parser (see [`scan_arg_roles`]):
+    // only profile flags in head position (before the head
+    // word) are stripped. Everything after the head word is
+    // the subcommand's own argv, passed through verbatim —
+    // including `-p`/`--profile` spellings that are option
+    // values or subcommand flags there, and a `--`
+    // terminator, which stops any head-position stripping.
+    let scan = scan_arg_roles(raw);
+    if scan.leading_deferred || scan.query_before_head {
+        return None;
+    }
+    let head_idx = scan.head_idx?;
     let head = raw[head_idx].to_ascii_lowercase();
     if !matches!(
         head.as_str(),
@@ -1918,23 +2054,7 @@ fn tails_a_invocation(raw: &[String]) -> Option<(String, Vec<String>)> {
     ) {
         return None;
     }
-    let mut rest: Vec<String> = Vec::new();
-    let mut j = head_idx + 1;
-    while j < raw.len() {
-        let token = &raw[j];
-        if token == "-p" || token == "--profile" {
-            j += 2;
-            continue;
-        }
-        if token.starts_with("--profile=")
-            || (!token.starts_with("--") && token.strip_prefix("-p").is_some_and(|v| !v.is_empty()))
-        {
-            j += 1;
-            continue;
-        }
-        rest.push(token.clone());
-        j += 1;
-    }
+    let rest: Vec<String> = raw[head_idx + 1..].to_vec();
     if head == "config"
         && !rest
             .first()
@@ -4811,6 +4931,38 @@ fn build_chat_context(
     resolver: &HomeResolver<ProcessEnv>,
     profile: &str,
 ) -> Result<ChatContext, String> {
+    build_chat_context_preflight(resolver, profile, None)
+}
+
+/// Transport-credential preflight for attended one-shot paths
+/// (Hexe #5 R6): validate credentials BEFORE the state DB
+/// opens, mirroring the unattended refusal ordering (missing
+/// key errors before any store work). Interactive surfaces
+/// that already fail soft (TUI first-run setup, ACP terminal
+/// auth advertisement) pass `None` and keep their flow; only
+/// paths that would fail fast on the missing key at turn time
+/// preflight here.
+enum ChatTransportPreflight {
+    /// Standard chat transport (`chat_transport_for`): the
+    /// effective model is the caller's model override when
+    /// present, else the resolved chat model; provider is the
+    /// caller's `--provider` override when present.
+    Standard {
+        model_override: Option<String>,
+        provider_override: Option<String>,
+    },
+    /// Legacy single-query runner: its transport is the
+    /// OpenAI wire keyed by the resolved env/profile key, a
+    /// `--api-key` flag, or a forced `--base-url` (exactly
+    /// `legacy_transport`'s admission rule).
+    LegacyOpenAi { flag_key: bool, flag_base_url: bool },
+}
+
+fn build_chat_context_preflight<E: hermes_home::EnvSource>(
+    resolver: &HomeResolver<E>,
+    profile: &str,
+    preflight: Option<ChatTransportPreflight>,
+) -> Result<ChatContext, String> {
     // Default-profile home resolution lands on ~/.hermes, the Python
     // install home, whose state.db the store rightly refuses to open.
     // Degrade gracefully: keep Rust data in the sibling ~/.hermes-rs
@@ -4837,6 +4989,41 @@ fn build_chat_context(
     let context_length =
         resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
     let skills_roots = skills_roots_for_paths(&paths);
+    // Attended one-shot preflight (R6): the same missing-key
+    // refusal the turn would hit later, but BEFORE the state
+    // DB opens — nothing is created or touched on refusal.
+    if let Some(preflight) = &preflight {
+        match preflight {
+            ChatTransportPreflight::Standard {
+                model_override,
+                provider_override,
+            } => {
+                let effective_model = model_override.as_deref().unwrap_or(model.as_str());
+                make_transport_with_provider(
+                    effective_model,
+                    &paths.profile_home,
+                    &secrets,
+                    provider_override.as_deref(),
+                )?;
+            }
+            ChatTransportPreflight::LegacyOpenAi {
+                flag_key,
+                flag_base_url,
+            } => {
+                if !flag_key
+                    && !flag_base_url
+                    && resolve_judge_key(JudgeWire::OpenAi, "", &paths.profile_home, &secrets)
+                        .is_none()
+                {
+                    return Err(format!(
+                        "no LLM API key configured: pass --api-key or set OPENAI_API_KEY \
+                         (or HERMES_LLM_API_KEY) in {} or your shell environment",
+                        paths.profile_home.join(".env").display()
+                    ));
+                }
+            }
+        }
+    }
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
     let (gate_registry, gate_workspace) =
         gate_registry_for_workspace(&paths.profile_home, Some(&secrets));
@@ -7807,8 +7994,8 @@ fn register_delegate_tool(
              its own session with delegate_task, clarify, memory, and cronjob_manage withheld, \
              at depth 1 of 1 (children cannot delegate further). This build runs tasks \
              synchronously: the call waits for each child (up to 600s per task) and returns its \
-             final text inline; a task still running at the wait is reported with its \
-             delegation id. Live control via action: 'list'/'status' returns this conversation's \
+             final text inline; a task still running at the wait is cancelled (kill confirmed, \
+             or named as a zombie if unconfirmed) and reported with its delegation id. Live control via action: 'list'/'status' returns this conversation's \
              delegations (subagent_id, goal, state); 'stop' with subagent_id cancels a \
              pending/running child; 'steer' queues a course correction into a live child, delivered at its next iteration boundary; 'continue' resumes a finished child in its own session with a follow-up message."
                 .to_owned(),
@@ -7837,13 +8024,15 @@ fn register_delegate_tool(
             "required": []
         }),
     };
-    // One shared runner per registry: its cancellation-token map is
-    // what makes action='stop' real for children this registry
-    // spawned (a per-call runner would lose the token). All store
-    // access goes through this runner (a second `CronStore::open`
-    // would block on the exclusive writer flock), and the cell is
-    // released once no delegation is live (see
-    // `delegate_drop_runner_if_idle`).
+    // One shared executor runner per registry: its
+    // cancellation-token map is what makes action='stop' real
+    // for children this registry spawned (a per-call runner
+    // would lose the token), and the cell is released once no
+    // delegation is live (see `delegate_drop_runner_if_idle`).
+    // Read paths (`list`/`status`/`steer` row checks) do NOT go
+    // through this runner when it is uncached — they use
+    // `delegate_records_readonly`, which never opens or caches
+    // the writer store just to read (Hexe #5 M6).
     let runner_cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
         Arc::new(std::sync::Mutex::new(None));
     let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
@@ -7908,17 +8097,63 @@ fn delegate_not_live_error(sid: &str) -> serde_json::Value {
     ))
 }
 
+/// The cached executor runner, if one is already open in this
+/// process — peeking only, never opening a new store.
+fn delegate_cached_runner(
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+) -> Option<Arc<hermes_cron::DelegateRunner>> {
+    cell.lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(Arc::clone))
+}
+
+/// Read delegation records WITHOUT taking (or caching) the
+/// `cron.db` writer lock on the read path (Hexe #5 M6):
+/// a cached executor reuses its already-open store; otherwise
+/// the store opens short-lived (list, then drop before
+/// returning) and is never cached in the runner cell, so a
+/// bare `list`/`status` cannot starve cron writers. A missing
+/// `cron.db` reads as zero records and creates nothing.
+///
+/// Integration swap point: once `hermes-cron` grows a true
+/// read-only open (`CronStore::open_read_only`: sqlite
+/// `mode=ro`, no flock, no schema init), the uncached branch
+/// below becomes that one call — no flock at all, including
+/// while another process holds the writer.
+fn delegate_records_readonly(
+    profile_home: &Path,
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+) -> Result<Vec<hermes_cron::DelegationRecord>, String> {
+    if let Some(runner) = delegate_cached_runner(cell) {
+        return runner
+            .list_records()
+            .map_err(|e| format!("delegate_task: cannot read delegations: {e}"));
+    }
+    let db_path = profile_home.join("cron.db");
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let store = hermes_cron::CronStore::open(&db_path)
+        .map_err(|e| format!("delegate_task: cannot open delegation store: {e}"))?;
+    let rows = store
+        .list_delegations()
+        .map_err(|e| format!("delegate_task: cannot list delegations: {e}"))?;
+    drop(store);
+    Ok(rows)
+}
+
 /// This conversation's owned delegation row for `sid`, if any
 /// (ownership = persisted `parent_session`, upstream registry.py
-/// `_owns_subagent_record` durable-lineage tier).
+/// `_owns_subagent_record` durable-lineage tier). Read through
+/// [`delegate_records_readonly`] — never opens/caches a writer
+/// just to look a row up.
 fn delegate_owned_row(
-    runner: &hermes_cron::DelegateRunner,
+    profile_home: &Path,
     parent_session: &str,
+    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
     sid: &str,
 ) -> Result<Option<hermes_cron::DelegationRecord>, String> {
-    Ok(runner
-        .list_records()
-        .map_err(|e| format!("delegate_task: cannot read delegation '{sid}': {e}"))?
+    Ok(delegate_records_readonly(profile_home, cell)?
         .into_iter()
         .find(|row| row.id == sid && row.parent_session.as_deref() == Some(parent_session)))
 }
@@ -7943,6 +8178,79 @@ fn delegate_drop_runner_if_idle(
         .unwrap_or(false);
     if !any_live {
         *slot = None;
+    }
+}
+
+/// Grace for a timed-out child to confirm its exit after the
+/// cancel fires (cooperative children stop at their next
+/// iteration boundary, normally far inside this window).
+const DELEGATE_TIMEOUT_CONFIRM_GRACE_SECS: u64 = 5;
+
+/// Settle a child still non-terminal at the synchronous-wait
+/// timeout (Hexe #5 M6 slot occupancy): request cancellation
+/// (CAS to `cancelled` + fire the token), then confirm —
+/// row-terminal AND, when the child session is registered,
+/// no longer live in the child registry. Returns the settled
+/// state and an honest detail: kill-confirmed (slot releasable
+/// via `delegate_drop_runner_if_idle`) or a named zombie
+/// (slot stays occupied until the child exits). Never spins
+/// forever: every wait is bounded by `grace`.
+async fn delegate_settle_after_timeout(
+    runner: &hermes_cron::DelegateRunner,
+    id: &str,
+    grace: Duration,
+) -> (hermes_cron::DelegationState, String) {
+    let _ = runner.cancel(id);
+    match runner.wait(id, grace).await {
+        Ok(result) if result.state.is_terminal() => {
+            if let Some(child_session) = &result.child_session_id
+                && hermes_agent::child_registry().is_live(child_session)
+            {
+                let deadline = Instant::now() + grace;
+                while hermes_agent::child_registry().is_live(child_session)
+                    && Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if hermes_agent::child_registry().is_live(child_session) {
+                    return (
+                        result.state,
+                        format!(
+                            "timed out after the synchronous wait: cancel requested and \
+                             the row is '{}', but the child task is still live (zombie, \
+                             session '{child_session}'); the delegation slot stays \
+                             occupied until it exits",
+                            result.state.as_str()
+                        ),
+                    );
+                }
+            }
+            (
+                result.state,
+                format!(
+                    "timed out after the synchronous wait: cancel requested and \
+                     confirmed (state '{}'); the delegation slot was released",
+                    result.state.as_str()
+                ),
+            )
+        }
+        Ok(result) => (
+            result.state,
+            format!(
+                "timed out after the synchronous wait: cancel requested but the \
+                 child is unconfirmed (zombie, state '{}'); the delegation slot \
+                 stays occupied until it exits or this process ends",
+                result.state.as_str()
+            ),
+        ),
+        Err(e) => (
+            hermes_cron::DelegationState::Running,
+            format!(
+                "timed out after the synchronous wait: cancel requested but \
+                 confirmation failed ({e}); treating the child as zombie \
+                 (state 'running') — the delegation slot stays occupied"
+            ),
+        ),
     }
 }
 
@@ -7993,15 +8301,11 @@ fn delegate_list_payload(
     action: &str,
     args: &serde_json::Value,
 ) -> serde_json::Value {
-    let runner = match delegate_runner_for(profile_home, cell) {
-        Ok(runner) => runner,
-        Err(e) => return delegate_action_error(e),
-    };
-    let rows = match runner.list_records() {
+    // Read-only path (M6): never opens or caches the writer
+    // store just to list — see `delegate_records_readonly`.
+    let rows = match delegate_records_readonly(profile_home, cell) {
         Ok(rows) => rows,
-        Err(e) => {
-            return delegate_action_error(format!("delegate_task: cannot list delegations: {e}"));
-        }
+        Err(e) => return delegate_action_error(e),
     };
     let only = args
         .get("subagent_id")
@@ -8063,11 +8367,10 @@ fn delegate_stop_payload(
         Ok(sid) => sid,
         Err(payload) => return payload,
     };
-    let runner = match delegate_runner_for(profile_home, cell) {
-        Ok(runner) => runner,
-        Err(e) => return delegate_action_error(e),
-    };
-    let row = match delegate_owned_row(&runner, parent_session, &sid) {
+    // Ownership/state read stays on the read-only path; the
+    // writer executor opens only when a live row must actually
+    // be cancelled (its token map is what stop fires).
+    let row = match delegate_owned_row(profile_home, parent_session, cell, &sid) {
         Ok(row) => row,
         Err(e) => return delegate_action_error(e),
     };
@@ -8081,6 +8384,10 @@ fn delegate_stop_payload(
             row.state.as_str()
         ));
     }
+    let runner = match delegate_runner_for(profile_home, cell) {
+        Ok(runner) => runner,
+        Err(e) => return delegate_action_error(e),
+    };
     match runner.cancel(&sid) {
         Ok(true) => serde_json::json!({
             "success": true,
@@ -8118,11 +8425,9 @@ fn delegate_steer_payload(
         Ok(message) => message,
         Err(payload) => return payload,
     };
-    let runner = match delegate_runner_for(profile_home, cell) {
-        Ok(runner) => runner,
-        Err(e) => return delegate_action_error(e),
-    };
-    let row = match delegate_owned_row(&runner, parent_session, &sid) {
+    // Steer is a registry push, not a DB write: the row read
+    // stays on the read-only path and no writer opens.
+    let row = match delegate_owned_row(profile_home, parent_session, cell, &sid) {
         Ok(row) => row,
         Err(e) => return delegate_action_error(e),
     };
@@ -8199,11 +8504,9 @@ async fn delegate_continue_payload(
         Ok(message) => message,
         Err(payload) => return payload,
     };
-    let runner = match delegate_runner_for(profile_home, cell) {
-        Ok(runner) => runner,
-        Err(e) => return delegate_action_error(e),
-    };
-    let row = match delegate_owned_row(&runner, parent_session, &sid) {
+    // Row + resume spec read on the read-only path; the
+    // writer executor opens only for the resumed spawn below.
+    let row = match delegate_owned_row(profile_home, parent_session, cell, &sid) {
         Ok(row) => row,
         Err(e) => return delegate_action_error(e),
     };
@@ -8221,22 +8524,24 @@ async fn delegate_continue_payload(
             row.state.as_str()
         ));
     }
-    let spec = match runner.resume_spec(&sid) {
-        Ok(Some(spec)) => spec,
-        Ok(None) => {
-            return delegate_action_error(format!(
-                "action='continue' refused for '{sid}': its delegation row carries no \
-                 stamped child session id, so the child cannot be resumed in its own \
-                 conversation. Minting a fresh session would fake continuity — refused. \
-                 Spawn a new task with action='spawn' instead. Nothing was run."
-            ));
-        }
-        Err(e) => {
-            return delegate_action_error(format!(
-                "action='continue' refused for '{sid}': cannot read its resume spec: {e}. \
-                 Nothing was run."
-            ));
-        }
+    let Some(child_session_id) = row.child_session_id.clone() else {
+        return delegate_action_error(format!(
+            "action='continue' refused for '{sid}': its delegation row carries no \
+             stamped child session id, so the child cannot be resumed in its own \
+             conversation. Minting a fresh session would fake continuity — refused. \
+             Spawn a new task with action='spawn' instead. Nothing was run."
+        ));
+    };
+    let spec = hermes_cron::DelegateResumeSpec {
+        delegation_id: row.id.clone(),
+        child_session_id,
+        parent_session: row.parent_session.clone(),
+        prompt: row.prompt.clone(),
+        state: row.state,
+    };
+    let runner = match delegate_runner_for(profile_home, cell) {
+        Ok(runner) => runner,
+        Err(e) => return delegate_action_error(e),
     };
     let Some(factory) = delegate_turn.clone() else {
         return delegate_tool_error(format!(
@@ -8280,10 +8585,20 @@ async fn delegate_continue_payload(
                 payload["error"] = serde_json::json!(error);
             }
             if !result.state.is_terminal() {
-                payload["detail"] = serde_json::json!(format!(
-                    "resumed child still running after the {DELEGATE_TASK_TIMEOUT_SECS}s \
-                     synchronous wait; delegation {new_id} continues in the background                      (cron.db delegations table). Poll with action='list'."
-                ));
+                // Timed-out slot (M6): cancel + confirm, or
+                // name the zombie — never leave it silently
+                // occupying the runner slot.
+                let (state, detail) = delegate_settle_after_timeout(
+                    &runner,
+                    &new_id,
+                    Duration::from_secs(DELEGATE_TIMEOUT_CONFIRM_GRACE_SECS),
+                )
+                .await;
+                payload["state"] = serde_json::json!(state.as_str());
+                payload["detail"] = serde_json::json!(detail);
+                if state.is_terminal() {
+                    delegate_drop_runner_if_idle(cell);
+                }
             }
             payload
         }
@@ -8468,9 +8783,17 @@ async fn delegate_tool_payload(
                     entry["error"] = serde_json::json!(error);
                 }
                 if !result.state.is_terminal() {
-                    entry["detail"] = serde_json::json!(format!(
-                        "still running after the {DELEGATE_TASK_TIMEOUT_SECS}s synchronous wait in this build; delegation {id} continues in the background (cron.db delegations table)"
-                    ));
+                    // Timed-out slot (M6): cancel + confirm, or
+                    // name the zombie — never leave it silently
+                    // occupying the runner slot.
+                    let (state, detail) = delegate_settle_after_timeout(
+                        &runner,
+                        &id,
+                        Duration::from_secs(DELEGATE_TIMEOUT_CONFIRM_GRACE_SECS),
+                    )
+                    .await;
+                    entry["state"] = serde_json::json!(state.as_str());
+                    entry["detail"] = serde_json::json!(detail);
                 }
                 results.push(entry);
             }
@@ -10173,6 +10496,74 @@ fn doctor_env_malformed_line(text: &str) -> Option<usize> {
     None
 }
 
+/// Counter uniquifying doctor probe names within a process.
+static DOCTOR_PROBE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Create doctor's owned writable-probe file inside `home`
+/// (existing directory only — callers never create `home`
+/// itself): unique name from pid + time-nanos + counter,
+/// `create_new` semantics, retrying on collision with a fresh
+/// name. A pre-existing file is never removed or truncated;
+/// the caller removes only the path returned here.
+fn doctor_create_owned_probe(home: &Path) -> std::io::Result<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let counter = DOCTOR_PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mix = (nanos ^ u128::from(counter).rotate_left(32) ^ u128::from(pid) << 64) as u64;
+        let probe = home.join(format!(".doctor-writable-probe-{pid}-{mix:x}-{counter}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(_) => return Ok(probe),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "doctor writable probe: name collision after retries",
+    ))
+}
+
+/// Short kind label for a writer-lock probe failure (named in
+/// the FAIL detail; never a PASS on an unclassified error).
+fn doctor_lock_error_kind(err: &hermes_cron::CronError) -> &'static str {
+    match err {
+        hermes_cron::CronError::Io(e) => match e.kind() {
+            std::io::ErrorKind::WouldBlock => "would-block",
+            std::io::ErrorKind::PermissionDenied => "permission-denied",
+            std::io::ErrorKind::NotFound => "not-found",
+            std::io::ErrorKind::AlreadyExists => "already-exists",
+            _ => "io",
+        },
+        hermes_cron::CronError::Sqlite(_) => "sqlite",
+        hermes_cron::CronError::InvalidState(_, _) => "invalid-state",
+        hermes_cron::CronError::NotFound(_) => "not-found",
+        _ => "error",
+    }
+}
+
+/// Whether a writer-lock probe error is flock contention (the
+/// lock is held by a live writer): `try_acquire_writer_lock`
+/// maps `WouldBlock` to `InvalidState` naming the holder, and
+/// any raw `WouldBlock` io error counts too. Every other error
+/// is a real probe failure, never contention.
+fn doctor_lock_is_contention(err: &hermes_cron::CronError) -> bool {
+    match err {
+        hermes_cron::CronError::InvalidState(_, detail) => {
+            detail.contains("is held by another process")
+        }
+        hermes_cron::CronError::Io(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+        _ => false,
+    }
+}
+
 /// Real bare-`doctor` checks within this build's scope: profile
 /// home exists/writable, own `state.db` opens guard-respecting
 /// (read-only door), `config.yaml` parses, `.env` parses, writer
@@ -10207,14 +10598,12 @@ fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
             format!("{} exists but is not a directory", home.display()),
         ));
     } else {
-        let probe = home.join(".doctor-writable-probe");
-        let _ = std::fs::remove_file(&probe);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-        {
-            Ok(_) => {
+        // Owned-temp probe (Hexe #5 M2): a unique name created
+        // with `create_new`; a pre-existing file at any guessed
+        // name is never removed — only the file this call
+        // created is cleaned up.
+        match doctor_create_owned_probe(home) {
+            Ok(probe) => {
                 let _ = std::fs::remove_file(&probe);
                 checks.push(check(
                     "profile_home",
@@ -10364,17 +10753,28 @@ fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
                 DoctorVerdict::Pass,
                 "writer lock free".to_owned(),
             )),
-            Err(_) => {
+            Err(e) if doctor_lock_is_contention(&e) => {
                 let holder = std::fs::read_to_string(&lock_path).ok().and_then(|text| {
                     text.split_whitespace()
                         .next()
                         .and_then(|t| t.parse::<u32>().ok())
                 });
                 let detail = match holder {
-                    Some(pid) => format!("writer lock held by pid {pid}"),
-                    None => "writer lock held (holder pid not recorded)".to_owned(),
+                    Some(pid) => {
+                        format!("writer lock held by pid {pid} (contention, not a failure)")
+                    }
+                    None => "writer lock held (holder pid not recorded; contention, not a failure)"
+                        .to_owned(),
                 };
                 checks.push(check("writer_lock", DoctorVerdict::Pass, detail));
+            }
+            Err(e) => {
+                let kind = doctor_lock_error_kind(&e);
+                checks.push(check(
+                    "writer_lock",
+                    DoctorVerdict::Fail,
+                    format!("writer lock probe failed ({kind}): {e}; lock state unknown"),
+                ));
             }
         }
     }
@@ -10643,33 +11043,204 @@ fn doctor_fix(paths: &EffectivePaths) -> bool {
     ok
 }
 
+/// Scrub credential material from a live-probe error line
+/// (Hexe #5 M2): replace every known secret value, strip URL
+/// userinfo (`user:pass@`) and query/fragment from any
+/// `scheme://` URL, and redact `key=value` pairs under
+/// credential-shaped parameter names — transport errors can
+/// embed credential-bearing request URLs verbatim. Truncation
+/// happens AFTER scrubbing (caller's job) so a secret straddling
+/// the old 200-char cut can never leak partial or survive whole.
+fn doctor_scrub_live_error(text: &str, secret_values: &[String]) -> String {
+    let mut out = text.to_owned();
+    for secret in secret_values {
+        let secret = secret.trim();
+        if !secret.is_empty() {
+            out = out.replace(secret, "***");
+        }
+    }
+    out = doctor_scrub_urls(&out);
+    doctor_scrub_credential_params(&out)
+}
+
+/// Strip userinfo and query/fragment from every `scheme://`
+/// URL in `text`, keeping scheme, host, and path.
+fn doctor_scrub_urls(text: &str) -> String {
+    doctor_scrub_urls_scan(text)
+}
+
+/// Straightforward URL scrub scan (see [`doctor_scrub_urls`]).
+fn doctor_scrub_urls_scan(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if text[i..].starts_with("://") {
+            out.push_str("://");
+            i += 3;
+            // Authority: up to '/', '?', '#', whitespace, quote.
+            let auth_start = i;
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '"' || c == '\'' {
+                    break;
+                }
+                i += 1;
+            }
+            let authority = &text[auth_start..i];
+            let host = match authority.rfind('@') {
+                Some(at) => &authority[at + 1..],
+                None => authority,
+            };
+            out.push_str(host);
+            // Path: keep up to '?' or '#'.
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c == '?' || c == '#' {
+                    // Drop query/fragment to its delimiter.
+                    while i < bytes.len() {
+                        let d = bytes[i] as char;
+                        if d.is_whitespace() || d == '"' || d == '\'' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    break;
+                }
+                if c.is_whitespace() || c == '"' || c == '\'' {
+                    break;
+                }
+                // Push one UTF-8 char.
+                let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                out.push_str(&text[i..i + ch_len]);
+                i += ch_len;
+            }
+            continue;
+        }
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Redact `name=value` pairs whose name is credential-shaped
+/// (api_key/token/secret/password/authorization, any case),
+/// value running to whitespace, `&`, or a quote.
+fn doctor_scrub_credential_params(text: &str) -> String {
+    const NAMES: &[&str] = &[
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "authorization",
+        "auth",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let mut matched: Option<usize> = None;
+        for name in NAMES {
+            if lower[i..].starts_with(name) {
+                let after = i + name.len();
+                let rest = &text[after..];
+                let trimmed = rest.trim_start_matches([' ', '\t']);
+                if let Some(stripped) = trimmed.strip_prefix(['=', ':']) {
+                    // Preserve name + separator as written.
+                    let sep_len = text.len() - stripped.len() - i;
+                    out.push_str(&text[i..i + sep_len]);
+                    out.push_str("***");
+                    let value_end = stripped
+                        .find(|c: char| c.is_whitespace() || c == '&' || c == '"' || c == '\'')
+                        .map(|v| i + sep_len + v)
+                        .unwrap_or(text.len());
+                    i = value_end;
+                    matched = Some(1);
+                    break;
+                }
+            }
+        }
+        if matched.is_none() {
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
 /// `doctor --live`: one bounded real probe of the configured
 /// provider endpoint (a minimal completion through the same
 /// transport chat uses). Prints one honest line per outcome and
-/// never prints key material. Returns false only when a probe
-/// was attempted and failed; an unconfigured provider is a
-/// skipped line, not a failure.
+/// never prints key material. Constructor failures (wire does
+/// not resolve, transport cannot build) are typed FAILs with
+/// their kind — never SKIP (Hexe #5 M2); transport errors are
+/// scrubbed of credential URLs before display. Returns false
+/// whenever the probe was attempted and failed.
 async fn doctor_live(paths: &EffectivePaths) -> bool {
     let home = &paths.profile_home;
     // Same secret snapshot as the chat context build: without it
     // a key that lives only in the profile `.env` reads as
     // "not configured" here while chat would find it.
     let secrets = ProfileSecrets::load_from_process_env(home, paths.python_root.as_deref());
+    // Known secret values for error scrubbing (names only are
+    // ever resolved here; values never leave this function).
+    let secret_values: Vec<String> = [
+        "OPENAI_API_KEY",
+        "HERMES_LLM_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .iter()
+    .filter_map(|key| secrets.get(key).map(str::to_owned))
+    .collect();
+    let scrub = |text: &str| -> String {
+        doctor_scrub_live_error(text, &secret_values)
+            .chars()
+            .take(200)
+            .collect()
+    };
     let model = resolve_chat_model(home, paths.python_root.as_deref(), &secrets);
     let configured = config_model_provider_at(home);
     let wire = match chat_wire_for(configured.as_deref(), &model) {
         Ok(wire) => wire,
         Err(e) => {
-            println!("live probe: skipped: {e}");
-            return true;
+            println!("live probe: FAILED (wire) for model {model}: {}", scrub(&e));
+            return false;
         }
     };
     let label = wire.label();
     let transport = match chat_transport_for_probe(&model, home, &secrets) {
         Ok(t) => t,
         Err(e) => {
-            println!("live probe: {label} (model {model}) not configured: {e}; skipped");
-            return true;
+            let kind = if e.contains("no LLM API key configured")
+                || e.contains("no Anthropic API key configured")
+                || e.contains("no Codex OAuth token configured")
+            {
+                "missing-credentials"
+            } else {
+                "construction"
+            };
+            if kind == "missing-credentials" {
+                // Nothing configured to probe: honest SKIP, not a
+                // FAIL — the probe was never attempted (Hexe #5 M2
+                // targets wire/construction failures).
+                println!(
+                    "live probe: not configured (model {model}): no credentials configured — skipped"
+                );
+                return true;
+            }
+            println!(
+                "live probe: {label} (model {model}) FAILED (transport: {kind}): {}",
+                scrub(&e)
+            );
+            return false;
         }
     };
     let mut request = hermes_llm::NormalizedRequest::new(
@@ -10684,13 +11255,13 @@ async fn doctor_live(paths: &EffectivePaths) -> bool {
             true
         }
         Ok(Err(e)) => {
-            let detail: String = e.to_string().chars().take(200).collect();
-            println!("live probe: {label} (model {model}) FAILED: {detail}");
+            let detail = scrub(&e.to_string());
+            println!("live probe: {label} (model {model}) FAILED (transport): {detail}");
             false
         }
         Err(_) => {
             println!(
-                "live probe: {label} (model {model}) FAILED: timed out after {DOCTOR_LIVE_TIMEOUT_SECS}s"
+                "live probe: {label} (model {model}) FAILED (timeout): timed out after {DOCTOR_LIVE_TIMEOUT_SECS}s"
             );
             false
         }
@@ -11425,8 +11996,33 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    // Argument validation precedes credential preflight: an
+    // unknown toolset is the exit-2 Python contract even when no
+    // key is configured (`--enabled-toolsets` names are not part
+    // of `validate_chat_flags`, which covers `--toolsets`).
+    for name in filters
+        .enabled
+        .iter()
+        .flatten()
+        .chain(filters.disabled.iter().flatten())
+    {
+        if !legacy_tools::is_known_toolset(name) {
+            eprintln!("Unknown toolset: {name}. Nothing was changed.");
+            return ExitCode::from(2);
+        }
+    }
     let resolver = HomeResolver::<ProcessEnv>::process();
-    let mut ctx = match build_chat_context(&resolver, profile) {
+    // Attended one-shot (R6): refuse a missing legacy key
+    // before the state DB opens, exactly as `legacy_transport`
+    // would refuse it after the open today.
+    let mut ctx = match build_chat_context_preflight(
+        &resolver,
+        profile,
+        Some(ChatTransportPreflight::LegacyOpenAi {
+            flag_key: opts.api_key.is_some(),
+            flag_base_url: opts.base_url.is_some(),
+        }),
+    ) {
         Ok(ctx) => ctx,
         Err(e) => {
             eprintln!("error: {e}");
@@ -14398,7 +14994,17 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
     };
     let short: String = job.id.chars().take(8).collect();
     let resolver = HomeResolver::<ProcessEnv>::process();
-    let ctx = match build_chat_context(&resolver, profile) {
+    // Manual run executes one turn immediately (R6): preflight
+    // credentials before the state DB opens, as the unattended
+    // path already refuses missing credentials up front.
+    let ctx = match build_chat_context_preflight(
+        &resolver,
+        profile,
+        Some(ChatTransportPreflight::Standard {
+            model_override: None,
+            provider_override: None,
+        }),
+    ) {
         Ok(ctx) => ctx,
         Err(e) => {
             eprintln!("error: {e}");
@@ -17816,28 +18422,18 @@ async fn main() -> ExitCode {
     if let Some(Command::Unknown(tokens)) =
         cli.command.take_if(|c| matches!(c, Command::Unknown(_)))
     {
-        let legacy_flags_present = cli.oneshot.is_some()
-            || cli.query.is_some()
-            || cli.list_tools
-            || cli.model.is_some()
-            || cli.provider.is_some()
-            || cli.reasoning.is_some()
-            || cli.toolsets.is_some()
-            || !cli.skills.is_empty()
-            || cli.yolo
-            || cli.resume.is_some()
-            || cli.continue_last.is_some()
-            || cli.tui
-            || cli.cli_flag
-            || cli.api_key.is_some()
-            || cli.base_url.is_some()
-            || cli.enabled_toolsets.is_some()
-            || cli.disabled_toolsets.is_some()
-            || cli.save_trajectories
-            || cli.save_sample
-            || cli.verbose
-            || !cli.prompt.is_empty();
-        if unknown_tokens_are_unavailable(&tokens, legacy_flags_present) {
+        // Admission requires an actual query-carrying flag
+        // (`-q`/`--query`/`-z`/`--oneshot`/`--message`, the
+        // last three all landing in `oneshot`); modifier flags
+        // alone (`--verbose`, `--model`, …) never admit an
+        // unknown multiword argv as a prompt (Hexe #5 M1,
+        // mirroring `prescan_unknown_command`).
+        let query_intent_present = cli.oneshot.is_some() || cli.query.is_some();
+        // `--tui` with bare prompt words is the named tui/prompt
+        // combination refusal (exit 2 below), not an unknown
+        // command: fold the words into the prompt so the merged
+        // intent resolution sees them.
+        if unknown_tokens_are_unavailable(&tokens, query_intent_present) && !cli.tui {
             let head = tokens.first().cloned().unwrap_or_default();
             eprintln!("{}", unknown_command_notice(&head));
             return ExitCode::FAILURE;
@@ -18075,7 +18671,19 @@ async fn main() -> ExitCode {
                     None => None,
                 };
                 let resolver = HomeResolver::<ProcessEnv>::process();
-                let mut ctx = match build_chat_context(&resolver, &profile) {
+                // Attended one-shot preflight (R6): a prompt
+                // that will run this call (oneshot/query/
+                // positional) validates transport credentials
+                // before the state DB opens; the bare REPL
+                // keeps the interactive flow unchanged.
+                let will_run_prompt = oneshot_prompt.is_some()
+                    || raw_flags.query.is_some()
+                    || !chat.prompt.is_empty();
+                let preflight = will_run_prompt.then(|| ChatTransportPreflight::Standard {
+                    model_override: resolved_flags.model_override.clone(),
+                    provider_override: resolved_flags.provider.clone(),
+                });
+                let mut ctx = match build_chat_context_preflight(&resolver, &profile, preflight) {
                     Ok(ctx) => ctx,
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -19232,6 +19840,115 @@ mod tests {
         assert_eq!(verdict("writer_lock"), DoctorVerdict::Pass);
     }
 
+    #[test]
+    fn doctor_probe_never_removes_preexisting_file() {
+        // Hexe #5 M2: the old fixed-name probe deleted a
+        // pre-existing `.doctor-writable-probe` before creating
+        // its own. The owned-temp probe must preserve it, clean
+        // up only its own file, and leave no residue.
+        let base = tempfile::tempdir().expect("tempdir");
+        let home = base.path().to_path_buf();
+        let legacy_probe = home.join(".doctor-writable-probe");
+        std::fs::write(&legacy_probe, b"keep me").expect("seed pre-existing probe");
+        let paths = EffectivePaths {
+            root: home.clone(),
+            config: home.join("config.yaml"),
+            state_db: home.join("state.db"),
+            profile_home: home.clone(),
+            python_root: None,
+        };
+        let checks = doctor_checks(&paths);
+        let home_check = checks
+            .iter()
+            .find(|c| c.name == "profile_home")
+            .expect("profile_home check");
+        assert_eq!(home_check.verdict, DoctorVerdict::Pass);
+        assert_eq!(
+            std::fs::read(&legacy_probe).expect("pre-existing probe survives"),
+            b"keep me",
+            "pre-existing probe file must never be removed"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&home)
+            .expect("home dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".doctor-writable-probe-"))
+            .collect();
+        assert!(leftovers.is_empty(), "own probe cleaned up: {leftovers:?}");
+    }
+
+    #[test]
+    fn doctor_writer_lock_classifies_errors() {
+        // Contention (flock held) is PASS-occupied-named; every
+        // other probe error is FAIL-named — never a false PASS.
+        let contention = hermes_cron::CronError::InvalidState(
+            "cron writer lock for /tmp/x/state.db".to_owned(),
+            "writer lock /tmp/x/state.db.writer.lock is held by another process \
+             (held by pid 4242); close that Hermes process or wait for it to exit, then retry"
+                .to_owned(),
+        );
+        assert!(doctor_lock_is_contention(&contention));
+        let would_block = hermes_cron::CronError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "locked",
+        ));
+        assert!(doctor_lock_is_contention(&would_block));
+        assert_eq!(doctor_lock_error_kind(&would_block), "would-block");
+        let denied = hermes_cron::CronError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert!(!doctor_lock_is_contention(&denied));
+        assert_eq!(doctor_lock_error_kind(&denied), "permission-denied");
+    }
+
+    #[test]
+    fn doctor_writer_lock_fails_on_probe_io_error() {
+        // A lock path that cannot even be opened (here: a
+        // directory where the lock file belongs) FAILs named;
+        // the old blanket `Err(_) => PASS` reported it free.
+        let base = tempfile::tempdir().expect("tempdir");
+        let home = base.path().to_path_buf();
+        std::fs::create_dir(home.join("state.db.writer.lock")).expect("lock dir");
+        let paths = EffectivePaths {
+            root: home.clone(),
+            config: home.join("config.yaml"),
+            state_db: home.join("state.db"),
+            profile_home: home.clone(),
+            python_root: None,
+        };
+        let checks = doctor_checks(&paths);
+        let lock_check = checks
+            .iter()
+            .find(|c| c.name == "writer_lock")
+            .expect("writer_lock check");
+        assert_eq!(lock_check.verdict, DoctorVerdict::Fail);
+        assert!(
+            lock_check.detail.contains("probe failed"),
+            "FAIL names the probe failure: {}",
+            lock_check.detail
+        );
+    }
+
+    #[test]
+    fn doctor_live_error_scrub_removes_credentials() {
+        // Prove absence: userinfo, query secrets, named params,
+        // and raw secret values never survive the scrub.
+        let secret = "sk-fake-secret-value-1234567890";
+        let text = format!(
+            "POST https://user:hunter2pass@api.example.com/v1/chat?api_key={secret}&x=1 \
+             failed: Authorization: Bearer {secret} token={secret}"
+        );
+        let out = doctor_scrub_live_error(&text, &[secret.to_owned()]);
+        assert!(!out.contains(secret), "secret value leaked: {out}");
+        assert!(!out.contains("hunter2pass"), "userinfo leaked: {out}");
+        assert!(!out.contains("user:"), "userinfo name leaked: {out}");
+        assert!(!out.contains("api_key="), "query param leaked: {out}");
+        assert!(!out.contains("x=1"), "query tail leaked: {out}");
+        assert!(out.contains("api.example.com"), "host kept: {out}");
+        assert!(out.contains("/v1/chat"), "path kept: {out}");
+    }
+
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
     }
@@ -19601,6 +20318,73 @@ mod tests {
         // A quoted upstream command name is still prompt text,
         // while the same bare words keep refusing above.
         assert_eq!(prescan_unknown_command(&words(&["\"skills\""])), None);
+    }
+
+    #[test]
+    fn prescan_modifiers_never_admit_unknown_argv() {
+        // Hexe #5 M1: legacy MODIFIER flags alone (`--verbose`,
+        // `--model`, `--yolo`, …) must not admit an unknown
+        // multiword argv as a prompt — even after a valid
+        // profile selector. Only query-carrying flags admit.
+        let words = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for argv in [
+            words(&["--verbose", "bogus", "words"]),
+            words(&["bogus", "words", "--verbose"]),
+            words(&["--model", "gpt-x", "bogus", "words"]),
+            words(&["bogus", "--model", "gpt-x"]),
+            words(&["--yolo", "hello", "wide"]),
+            words(&["-p", "coder", "--verbose", "bogus", "words"]),
+            words(&["-p", "coder", "bogus", "--model", "gpt-x"]),
+            words(&["--profile=coder", "--verbose", "bogus", "words"]),
+            words(&["-pcoder", "bogus", "words"]),
+            words(&["--verbose", "-p", "coder", "bogus", "words"]),
+            words(&["bogus", "words", "--bogus-flag"]),
+        ] {
+            let head = argv
+                .iter()
+                .find(|t| !t.starts_with('-') && **t != "coder" && **t != "gpt-x")
+                .expect("head word");
+            assert_eq!(
+                prescan_unknown_command(&argv).as_deref(),
+                Some(head.as_str()),
+                "modifier-only argv {argv:?} must refuse"
+            );
+        }
+        // Query-carrying flags still admit (explicit prompt intent).
+        for argv in [
+            words(&["-q", "hello"]),
+            words(&["--query", "hello", "there"]),
+            words(&["--query=hello", "bogus", "words"]),
+            words(&["--oneshot", "hi"]),
+            words(&["--oneshot=hi", "bogus", "words"]),
+            words(&["-z", "hi"]),
+            words(&["--message", "hi"]),
+            words(&["-qhello", "bogus"]),
+            words(&["bogus", "words", "-q", "hello"]),
+            words(&["--verbose", "-q", "hello"]),
+            words(&["-p", "coder", "-q", "hello"]),
+        ] {
+            assert_eq!(
+                prescan_unknown_command(&argv),
+                None,
+                "query-carrying argv {argv:?} must admit"
+            );
+        }
+        // `--` still defers to clap untouched.
+        assert_eq!(
+            prescan_unknown_command(&words(&["--", "bogus", "words"])),
+            None
+        );
+        assert_eq!(
+            prescan_unknown_command(&words(&["-p", "coder", "--", "bogus"])),
+            None
+        );
+        // Literal-quoted single-token prompts remain admitted
+        // (explicit shell quoting = intent).
+        assert_eq!(
+            prescan_unknown_command(&words(&["--verbose", "\"hello wide world\""])),
+            None
+        );
     }
 
     #[test]
@@ -20187,6 +20971,82 @@ mod tests {
         "ANTHROPIC_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
     ];
+
+    #[test]
+    fn chat_preflight_refuses_missing_key_before_store_open() {
+        // Hexe #5 R6 ordering: an attended one-shot context
+        // build with no usable credential fails with the
+        // missing-key error BEFORE the state DB is opened
+        // (no state.db created), for both the standard and
+        // legacy preflights; the interactive no-preflight
+        // build still opens the store.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        std::fs::write(home.join("config.yaml"), "model:\n  default: gpt-4o-mini\n")
+            .expect("config");
+        let env = ScopedEnv::cleared(&TRANSPORT_ENV_KEYS);
+        let resolver = HomeResolver::new(FakeEnv {
+            home: PathBuf::from("/home/tester"),
+            hermes_home: Some(home.to_string_lossy().into_owned()),
+        });
+        let state_db = home.join("state.db");
+        // Standard preflight refuses before DB open.
+        let err = build_chat_context_preflight(
+            &resolver,
+            "default",
+            Some(ChatTransportPreflight::Standard {
+                model_override: None,
+                provider_override: None,
+            }),
+        )
+        .err()
+        .expect("missing key must refuse");
+        assert!(err.contains("OPENAI_API_KEY"), "names the key: {err}");
+        assert!(
+            !state_db.exists(),
+            "state.db must not be created on refusal"
+        );
+        // Legacy preflight refuses identically (no flag key/base).
+        let err = build_chat_context_preflight(
+            &resolver,
+            "default",
+            Some(ChatTransportPreflight::LegacyOpenAi {
+                flag_key: false,
+                flag_base_url: false,
+            }),
+        )
+        .err()
+        .expect("legacy missing key must refuse");
+        assert!(err.contains("OPENAI_API_KEY"), "names the key: {err}");
+        assert!(
+            !state_db.exists(),
+            "state.db must not be created on refusal"
+        );
+        // A flag-forced base URL satisfies the legacy rule
+        // (mirrors `legacy_transport` admission) and opens.
+        let ctx = build_chat_context_preflight(
+            &resolver,
+            "default",
+            Some(ChatTransportPreflight::LegacyOpenAi {
+                flag_key: false,
+                flag_base_url: true,
+            }),
+        )
+        .expect("forced base url admits legacy preflight");
+        assert!(state_db.exists(), "admitted build opens the store");
+        drop(ctx);
+        // Positive standard path: env key present opens.
+        env.set("HERMES_LLM_API_KEY", "test-preflight-key");
+        let _ctx = build_chat_context_preflight(
+            &resolver,
+            "default",
+            Some(ChatTransportPreflight::Standard {
+                model_override: None,
+                provider_override: None,
+            }),
+        )
+        .expect("key present admits standard preflight");
+    }
 
     #[test]
     fn make_transport_routes_wires_and_names_missing_keys() {
@@ -20842,10 +21702,18 @@ mod tests {
         assert!(!estop_is_engaged(&profile));
         estop_engage(&profile, "test halt").expect("engage");
         assert!(estop_is_engaged(&profile));
-        assert!(dir.path().join("ESTOP").exists());
+        // Writers engage the primary sentinel only (upstream parity, hexe #5 M10);
+        // the fleet-root sentinel is read-side only.
+        assert!(!dir.path().join("ESTOP").exists());
         assert_eq!(estop_reason(&profile).as_deref(), Some("test halt"));
         estop_disengage(&profile);
         assert!(!estop_is_engaged(&profile));
+        // A manually placed fleet-root sentinel still engages every profile.
+        std::fs::write(dir.path().join("ESTOP"), "{\"reason\": \"fleet halt\"}\n")
+            .expect("root sentinel");
+        assert!(estop_is_engaged(&profile));
+        assert_eq!(estop_reason(&profile).as_deref(), Some("fleet halt"));
+        std::fs::remove_file(dir.path().join("ESTOP")).expect("root sentinel off");
         // Empty sentinel still counts as engaged.
         std::fs::write(profile.join("ESTOP"), "").expect("touch");
         assert!(estop_is_engaged(&profile));
@@ -22756,6 +23624,146 @@ mod tests {
     }
 
     #[test]
+    fn delegate_list_does_not_cache_writer_lock() {
+        // Hexe #5 M6 lockfile probe: a bare list/status on an
+        // uncached runner cell must not leave the cron.db
+        // writer lock held (the old path cached the writer
+        // store in the cell indefinitely). After the list
+        // returns, the writer lock is immediately acquirable.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Seed one persisted delegation for this conversation.
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("seed store");
+            store
+                .create_delegation(
+                    "seeded-1",
+                    "seeded task",
+                    Some("parent-session"),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .expect("seed delegation");
+        }
+        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let rows = delegate_records_readonly(home, &cell).expect("readonly list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "seeded-1");
+        // The cell stayed empty: list cached no runner/writer.
+        assert!(
+            delegate_cached_runner(&cell).is_none(),
+            "list must not cache an executor runner"
+        );
+        // Lockfile probe: writer lock free immediately after.
+        let guard = hermes_cron::try_acquire_writer_lock(&home.join("cron.db"))
+            .expect("writer lock free after readonly list");
+        drop(guard);
+        // The tool-level list payload agrees (and also caches
+        // nothing).
+        let payload = delegate_list_payload(
+            home,
+            "parent-session",
+            &cell,
+            "list",
+            &serde_json::json!({}),
+        );
+        assert_eq!(payload["success"], true, "{payload}");
+        assert_eq!(payload["count"], 1, "{payload}");
+        assert!(delegate_cached_runner(&cell).is_none());
+        let guard = hermes_cron::try_acquire_writer_lock(&home.join("cron.db"))
+            .expect("writer lock free after list payload");
+        drop(guard);
+        // Missing cron.db reads as empty and creates nothing.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let rows = delegate_records_readonly(empty_dir.path(), &cell).expect("missing db list");
+        assert!(rows.is_empty());
+        assert!(
+            !empty_dir.path().join("cron.db").exists(),
+            "readonly list on a fresh home creates nothing"
+        );
+    }
+
+    /// Cooperative blocking turn for the timeout-settle test:
+    /// blocks until its cancellation token fires.
+    struct SettleBlockingTurn;
+
+    #[async_trait::async_trait]
+    impl hermes_cron::TurnFn for SettleBlockingTurn {
+        async fn run_turn(
+            &self,
+            _prompt: &str,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<String, String> {
+            tokio::select! {
+                _ = cancel.cancelled() => Err("delegate cancelled before completion".to_owned()),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => Ok("never".to_owned()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_settle_after_timeout_confirms_kill_and_releases_slot() {
+        // Hexe #5 M6 slot occupancy: a child still running at
+        // the synchronous-wait timeout is cancelled and the
+        // kill confirmed (row terminal + cooperative child
+        // exited), after which the runner slot — and its
+        // writer lock — release instead of staying occupied.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let runner = delegate_runner_for(home, &cell).expect("runner");
+        let id = runner
+            .spawn(
+                hermes_cron::DelegateRequest {
+                    id: None,
+                    prompt: "long task".to_owned(),
+                    parent_session: Some("parent-session".to_owned()),
+                    child_session_id: Some("delegate-settle-test".to_owned()),
+                },
+                Arc::new(SettleBlockingTurn),
+            )
+            .expect("spawn");
+        // Let the child reach running.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = runner.result(&id).expect("result").state;
+            if state == hermes_cron::DelegationState::Running {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child never ran (state {state:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (state, detail) =
+            delegate_settle_after_timeout(&runner, &id, Duration::from_secs(5)).await;
+        assert_eq!(state, hermes_cron::DelegationState::Cancelled, "{detail}");
+        assert!(detail.contains("confirmed"), "{detail}");
+        assert!(detail.contains("slot was released"), "{detail}");
+        // Slot release: idle-drop clears the cell and the
+        // executor task's exit frees the writer flock (bounded
+        // poll for the task's store clone to drop).
+        delegate_drop_runner_if_idle(&cell);
+        assert!(
+            delegate_cached_runner(&cell).is_none(),
+            "cell slot released"
+        );
+        drop(runner);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match hermes_cron::try_acquire_writer_lock(&home.join("cron.db")) {
+                Ok(_guard) => break,
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("writer lock never released after settle: {e}"),
+            }
+        }
+    }
+
+    #[test]
     fn kanban_promote_and_dispatch_dry_runs_do_not_mutate() {
         // B6-9 task 1: promote --dry-run validates via the kernel
         // dry op and dispatch --dry-run previews via the kernel
@@ -23183,7 +24191,7 @@ mod tests {
     }
 
     #[test]
-    fn folded_model_prefixes_only_non_openai_providers() {
+    fn folded_model_encodes_explicit_provider() {
         assert_eq!(
             folded_model("gpt-4o-mini", None, Some("anthropic")),
             "anthropic/gpt-4o-mini"
@@ -23196,9 +24204,32 @@ mod tests {
             folded_model("gpt-4o-mini", None, Some("auto")),
             "gpt-4o-mini"
         );
+        // An explicit provider wins over an already-qualified model:
+        // the old qualification must not silently override it (the
+        // TUI surface routes on the folded name alone).
         assert_eq!(
             folded_model("gpt-4o-mini", Some("openai/gpt-4o"), Some("anthropic")),
+            "anthropic/gpt-4o"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", Some("anthropic/claude-x"), Some("openai")),
+            "openai/claude-x"
+        );
+        assert_eq!(
+            folded_model("anthropic/claude-x", None, Some("openai")),
+            "openai/claude-x"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", Some("openai/gpt-4o"), Some("openai")),
             "openai/gpt-4o"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", Some("codex/gpt-x"), Some("anthropic")),
+            "anthropic/gpt-x"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", Some("anthropic/claude-x"), Some("auto")),
+            "anthropic/claude-x"
         );
         assert_eq!(
             folded_model("gpt-4o-mini", Some("sonnet"), Some("anthropic")),
@@ -23890,6 +24921,50 @@ mod tests {
             Some("hooks bogus")
         );
         assert_eq!(prescan_unknown_subverb(&argv(&["hooks", "doctor"])), None);
+        // Hexe #5 M1 token roles: profile stripping happens
+        // ONLY in head position. After the head, `-p` spellings
+        // are the subcommand's own tokens (option values or
+        // flags) and pass through verbatim.
+        assert_eq!(
+            tails_a_invocation(&argv(&["send", "--to", "-p", "telegram:123", "hi"])),
+            Some((
+                "send".to_owned(),
+                argv(&["--to", "-p", "telegram:123", "hi"])
+            ))
+        );
+        assert_eq!(
+            tails_a_invocation(&argv(&["send", "-p", "coder", "hi"])),
+            Some(("send".to_owned(), argv(&["-p", "coder", "hi"])))
+        );
+        // `--` stops head-position stripping: everything after
+        // the head (including the terminator) is verbatim.
+        assert_eq!(
+            tails_a_invocation(&argv(&["send", "--", "-p", "x"])),
+            Some(("send".to_owned(), argv(&["--", "-p", "x"])))
+        );
+        assert_eq!(tails_a_invocation(&argv(&["--", "send", "hi"])), None);
+        // Head-position profile forms strip exactly their value.
+        for prefix in [
+            argv(&["-p", "coder"]),
+            argv(&["--profile", "coder"]),
+            argv(&["--profile=coder"]),
+            argv(&["-pcoder"]),
+        ] {
+            let mut full = prefix;
+            full.extend(argv(&["send", "hi"]));
+            assert_eq!(
+                tails_a_invocation(&full),
+                Some(("send".to_owned(), argv(&["hi"]))),
+                "{full:?} must strip only the head-position profile"
+            );
+        }
+        // A query-carrying flag before the head is prompt
+        // intent, never a tails-A command claim.
+        assert_eq!(tails_a_invocation(&argv(&["-q", "hi", "send"])), None);
+        assert_eq!(
+            tails_a_invocation(&argv(&["--oneshot", "hi", "send"])),
+            None
+        );
     }
 
     #[test]

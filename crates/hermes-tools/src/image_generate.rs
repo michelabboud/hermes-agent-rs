@@ -115,6 +115,9 @@ pub struct ImageGenToolConfig {
     pub poll_interval: Duration,
     /// FAL queue poll budget (tests shrink).
     pub max_polls: usize,
+    /// DNS resolver for untrusted source/result URLs; `None` uses the
+    /// system resolver ([`crate::url_guard::validate_public_https_url`]).
+    pub dns_resolver: Option<Arc<crate::url_guard::DnsResolver>>,
 }
 
 impl ImageGenToolConfig {
@@ -133,6 +136,7 @@ impl ImageGenToolConfig {
             profile_home,
             poll_interval: FAL_POLL_INTERVAL,
             max_polls: FAL_MAX_POLLS,
+            dns_resolver: None,
         }
     }
 }
@@ -489,8 +493,12 @@ fn map_media_error(error: &MediaError) -> (&'static str, String) {
     }
 }
 
-/// Cache dir must sit (lexically, no `..`) under the profile home.
-pub(crate) fn validate_cache_confined(
+/// Cache dir must sit under the profile home, checked lexically first
+/// (absolute, no `..`) and then by canonical containment: the nearest
+/// existing ancestor of `cache_dir` is canonicalised (symlinks
+/// resolved) and the result must still lie under the canonical profile
+/// home, so a symlinked cache escape is refused instead of followed.
+pub(crate) async fn validate_cache_confined(
     profile_home: &Path,
     cache_dir: &Path,
 ) -> std::result::Result<(), String> {
@@ -513,6 +521,67 @@ pub(crate) fn validate_cache_confined(
         return Err(format!(
             "image cache dir {} is outside profile home {}",
             cache_dir.display(),
+            profile_home.display()
+        ));
+    }
+    let canonical_home = tokio::fs::canonicalize(profile_home)
+        .await
+        .map_err(|e| format!("profile home {} unavailable: {e}", profile_home.display()))?;
+    // Nearest existing ancestor resolves every symlink planted in the
+    // existing prefix; the non-existing remainder is plain names.
+    let mut ancestor = cache_dir.to_path_buf();
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    while !ancestor.exists() {
+        match ancestor.file_name() {
+            Some(name) => {
+                remainder.push(name.to_os_string());
+                ancestor.pop();
+            }
+            None => {
+                return Err(format!(
+                    "image cache dir {} has no existing ancestor",
+                    cache_dir.display()
+                ));
+            }
+        }
+    }
+    let mut resolved = tokio::fs::canonicalize(&ancestor)
+        .await
+        .map_err(|e| format!("image cache dir {} unavailable: {e}", cache_dir.display()))?;
+    for name in remainder.iter().rev() {
+        resolved.push(name);
+    }
+    if !resolved.starts_with(&canonical_home) {
+        return Err(format!(
+            "image cache dir {} resolves outside profile home {}",
+            cache_dir.display(),
+            profile_home.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Create `dir` and verify its canonical form stays under the canonical
+/// profile home. Guards the write itself (a pre-planted symlinked
+/// `generated/…` subdir escapes even when the cache root is clean):
+/// on escape the error is returned before any byte is written.
+pub(crate) async fn ensure_dir_confined(
+    profile_home: &Path,
+    dir: &Path,
+) -> std::result::Result<(), String> {
+    let canonical_home = tokio::fs::canonicalize(profile_home)
+        .await
+        .map_err(|e| format!("profile home {} unavailable: {e}", profile_home.display()))?;
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| format!("could not create cache dir {}: {e}", dir.display()))?;
+    let canonical_dir = tokio::fs::canonicalize(dir)
+        .await
+        .map_err(|e| format!("cache dir {} unavailable: {e}", dir.display()))?;
+    if !canonical_dir.starts_with(&canonical_home) {
+        return Err(format!(
+            "cache dir {} resolves outside profile home {}",
+            dir.display(),
             profile_home.display()
         ));
     }
@@ -602,20 +671,22 @@ pub(crate) fn safe_prefix(provider: &str, model: &str, fallback: &str) -> String
     }
 }
 
-fn download_url_acceptable(url: &str) -> bool {
-    let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    if rest.is_empty() || rest.contains(char::is_whitespace) || rest.contains('@') {
-        return false;
+/// Validate one provider-returned download hop with the SSRF guard:
+/// https only, no userinfo, no IP literals, no localhost/metadata
+/// hosts, and every resolved address public. `resolver` overrides the
+/// system DNS seam in tests; `None` uses the system resolver.
+async fn download_hop_acceptable(
+    url: &str,
+    resolver: Option<&crate::url_guard::DnsResolver>,
+) -> bool {
+    match resolver {
+        Some(resolver) => crate::url_guard::validate_public_https_url_with(url, resolver)
+            .await
+            .is_ok(),
+        None => crate::url_guard::validate_public_https_url(url)
+            .await
+            .is_ok(),
     }
-    let host = rest.split('/').next().unwrap_or("");
-    let host_no_port = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    !(host_no_port.eq_ignore_ascii_case("169.254.169.254")
-        || host_no_port.eq_ignore_ascii_case("metadata.google.internal"))
 }
 
 fn resolve_redirect(current: &str, location: &str) -> String {
@@ -684,18 +755,21 @@ fn extension_for(kind: &str, content_type: Option<&str>, url: &str) -> String {
 }
 
 /// Best-effort delivery download (upstream `save_url` best-effort cache):
-/// manual redirects with per-hop scheme/host validation, size-capped.
-/// `None` on any failure — callers fall back to the bare URL.
+/// manual redirects with per-hop public-address validation (https,
+/// no credentials, no private/metadata resolutions), size-capped, and
+/// never carrying provider credentials. `None` on any failure —
+/// callers fall back to the bare URL and nothing is fetched.
 pub(crate) async fn download_best_effort(
     transport: &dyn HttpTransport,
     url: &str,
     cap: usize,
     timeout: Duration,
     kind: &str,
+    resolver: Option<&crate::url_guard::DnsResolver>,
 ) -> Option<(Vec<u8>, String)> {
     let mut current = url.to_string();
     for hop in 0..=IMAGE_MAX_REDIRECTS {
-        if !download_url_acceptable(&current) {
+        if !download_hop_acceptable(&current, resolver).await {
             return None;
         }
         let req = HttpRequest {
@@ -759,7 +833,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         Ok(pair) => pair,
         Err(envelope) => return envelope,
     };
-    if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir) {
+    if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir).await {
         return image_error(&message, "io_error", provider, "", &prompt, aspect);
     }
     let base = if endpoint.base_url.trim().is_empty() {
@@ -806,12 +880,16 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             client.generate(&request).await
         }
         "openai" => {
-            let client = match OpenAiImageClient::new(
+            let openai_client = OpenAiImageClient::new(
                 &base,
                 key,
                 configured_model.unwrap_or_default(),
                 config.transport.clone(),
-            ) {
+            );
+            let client = match openai_client.map(|c| match &config.dns_resolver {
+                Some(resolver) => c.with_source_resolver(resolver.clone()),
+                None => c,
+            }) {
                 Ok(c) => c,
                 Err(e) => {
                     let (et, msg) = map_media_error(&e);
@@ -845,6 +923,16 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
     let image_ref: String = match &result.image {
         ImageOutput::Bytes(bytes) => {
             let dir = config.cache_dir.join(GENERATED_IMAGE_KIND);
+            if let Err(message) = ensure_dir_confined(&config.profile_home, &dir).await {
+                return image_error(
+                    &format!("Could not save image to cache: {message}"),
+                    "io_error",
+                    provider,
+                    &result.model,
+                    &prompt,
+                    aspect,
+                );
+            }
             let prefix = safe_prefix(provider, &result.model, "image");
             match save_bytes(&dir, &prefix, "png", bytes) {
                 Ok(path) => path.to_string_lossy().into_owned(),
@@ -868,15 +956,23 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
                 hermes_media::image_gen::IMAGE_DOWNLOAD_MAX_BYTES,
                 IMAGE_DOWNLOAD_TIMEOUT,
                 "image",
+                config.dns_resolver.as_deref(),
             )
             .await;
             match downloaded {
                 Some((bytes, ext)) => {
                     let dir = config.cache_dir.join(GENERATED_IMAGE_KIND);
-                    let prefix = safe_prefix(provider, &result.model, "image");
-                    match save_bytes(&dir, &prefix, &ext, &bytes) {
-                        Ok(path) => path.to_string_lossy().into_owned(),
-                        Err(_) => url.clone(),
+                    if ensure_dir_confined(&config.profile_home, &dir)
+                        .await
+                        .is_err()
+                    {
+                        url.clone()
+                    } else {
+                        let prefix = safe_prefix(provider, &result.model, "image");
+                        match save_bytes(&dir, &prefix, &ext, &bytes) {
+                            Ok(path) => path.to_string_lossy().into_owned(),
+                            Err(_) => url.clone(),
+                        }
                     }
                 }
                 None => url.clone(),
@@ -986,6 +1082,16 @@ mod tests {
         )
     }
 
+    fn public_resolver() -> Arc<crate::url_guard::DnsResolver> {
+        Arc::new(|_host: String| {
+            Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
+        })
+    }
+
+    fn private_resolver() -> Arc<crate::url_guard::DnsResolver> {
+        Arc::new(|_host: String| Box::pin(async move { Ok(vec!["10.0.0.5".parse().unwrap()]) }))
+    }
+
     fn config(
         transport: Arc<ScriptedTransport>,
         profile: &Path,
@@ -999,6 +1105,7 @@ mod tests {
             profile_home: profile.to_path_buf(),
             poll_interval: Duration::ZERO,
             max_polls: 5,
+            dns_resolver: Some(public_resolver()),
         }
     }
 
@@ -1251,6 +1358,155 @@ mod tests {
             .unwrap();
         assert_eq!(out["error_type"], "io_error", "{out}");
         assert!(fake.captured().is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_refuses_private_metadata_and_credentialed_urls() {
+        let fake = ScriptedTransport::new(vec![]);
+        let private = private_resolver();
+        let public = public_resolver();
+        for (url, resolver) in [
+            ("https://cdn.example.test/a.png", &private),
+            ("https://169.254.169.254/latest/meta-data/a.png", &public),
+            ("https://user:hunter2@cdn.example.test/a.png", &public),
+            ("http://cdn.example.test/a.png", &public),
+            ("https://127.0.0.1/a.png", &public),
+        ] {
+            let got = download_best_effort(
+                &*fake,
+                url,
+                IMAGE_SOURCE_MAX_BYTES,
+                Duration::from_secs(5),
+                "image",
+                Some(resolver.as_ref()),
+            )
+            .await;
+            assert!(got.is_none(), "{url} must be refused");
+        }
+        assert!(
+            fake.captured().is_empty(),
+            "refused URLs must never be fetched: {:?}",
+            fake.captured()
+        );
+    }
+
+    #[tokio::test]
+    async fn private_result_url_falls_back_to_bare_url_without_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"images":[{"url":"https://cdn.example.test/a.png","width":8,"height":8}]}),
+            ),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "fal".to_string(),
+            endpoint("fal-key", "https://queue.example.test"),
+        );
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.dns_resolver = Some(private_resolver());
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(
+            out["image"], "https://cdn.example.test/a.png",
+            "privately-resolved result must fall back to the bare URL: {out}"
+        );
+        assert_eq!(
+            fake.captured().len(),
+            3,
+            "no download request may be sent: {:?}",
+            fake.captured()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_cache_escape_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), profile.join("cache")).unwrap();
+
+        // Canonical containment refuses the symlinked cache root.
+        let err = validate_cache_confined(&profile, &profile.join("cache"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("resolves outside"), "{err}");
+
+        // Handler level: b64 bytes must not be written through the
+        // symlink; the call is an io_error and nothing lands outside.
+        let fake = ScriptedTransport::new(vec![json_resp(
+            200,
+            json!({"data":[{"b64_json": encode_base64(b"DIB64")}]}),
+        )]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "deepinfra".to_string(),
+            ProviderEndpoint {
+                api_key: Some("di-key".into()),
+                base_url: "https://api.deepinfra.test/v1/openai".into(),
+                model: Some("vendor/img".into()),
+            },
+        );
+        let mut cfg = config(fake, &profile, providers);
+        cfg.default_provider = Some("deepinfra".into());
+        let out = image_generate_handler(cfg)(json!({"prompt": "cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "io_error", "{out}");
+        let leaked = outside.path().join("generated/images");
+        let escaped = if leaked.exists() {
+            std::fs::read_dir(&leaked).map(|d| d.count()).unwrap_or(0)
+        } else {
+            0
+        };
+        assert_eq!(escaped, 0, "no file may escape through the symlink");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_generated_subdir_refused_at_write() {
+        // Cache root itself is clean; only the generated/images leaf is
+        // a planted symlink. Containment must be re-checked at write time.
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let images = profile.join("cache/generated/images");
+        std::fs::create_dir_all(images.parent().unwrap()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &images).unwrap();
+
+        let fake = ScriptedTransport::new(vec![json_resp(
+            200,
+            json!({"data":[{"b64_json": encode_base64(b"DIB64")}]}),
+        )]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "deepinfra".to_string(),
+            ProviderEndpoint {
+                api_key: Some("di-key".into()),
+                base_url: "https://api.deepinfra.test/v1/openai".into(),
+                model: Some("vendor/img".into()),
+            },
+        );
+        let mut cfg = config(fake, &profile, providers);
+        cfg.default_provider = Some("deepinfra".into());
+        let out = image_generate_handler(cfg)(json!({"prompt": "cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "io_error", "{out}");
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "no file may escape through the symlinked leaf"
+        );
     }
 
     #[test]

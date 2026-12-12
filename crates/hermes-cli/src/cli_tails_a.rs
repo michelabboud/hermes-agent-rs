@@ -863,6 +863,59 @@ fn resolve_send_plan(
     })
 }
 
+/// Error-kind string for a `reqwest` failure, identical to the
+/// hermes-telegram adapter's mapping (`adapter.rs` `post_once` /
+/// `post_multipart_once`). The raw `reqwest` error is never
+/// interpolated: its `Display` embeds the request URL, which for
+/// Telegram contains the bot token in the path (`/bot<token>/…`)
+/// and for any platform may carry userinfo credentials from a
+/// configured API base.
+fn send_transport_kind(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect failure"
+    } else if e.is_request() {
+        "request failure"
+    } else {
+        "transport failure"
+    }
+}
+
+/// Defense-in-depth scrub for send error text before display
+/// (stderr and JSON alike): remove every occurrence of the
+/// configured platform token (regex-free substring replacement)
+/// and strip URL userinfo (`scheme://userinfo@host` becomes
+/// `scheme://***@host`). Provider-supplied detail (Telegram
+/// `description`, Discord `message`, Slack `error`) passes
+/// through here so a server echoing a credential cannot leak it.
+fn scrub_send_error(text: &str, token: &str) -> String {
+    let mut out = if token.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(token, "***")
+    };
+    let mut search_from = 0;
+    while search_from < out.len() {
+        let Some(rel) = out[search_from..].find("://") else {
+            break;
+        };
+        let scheme_end = search_from + rel + 3;
+        let rest = &out[scheme_end..];
+        let boundary = rest
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        match rest[..boundary].find('@') {
+            Some(at) => {
+                out = format!("{}***{}", &out[..scheme_end], &out[scheme_end + at..]);
+                search_from = scheme_end + 3;
+            }
+            None => search_from = scheme_end,
+        }
+    }
+    out
+}
+
 async fn deliver_send(plan: &SendPlan, secrets: &ProfileSecrets) -> Result<String, String> {
     let base = secrets
         .get(plan.platform.base_env)
@@ -879,23 +932,25 @@ async fn deliver_send(plan: &SendPlan, secrets: &ProfileSecrets) -> Result<Strin
                 body["message_thread_id"] = json!(n);
             }
             let url = format!("{base}/bot{}/sendMessage", plan.token);
-            let resp = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("telegram send request failed: {e}"))?;
+            let resp = client.post(&url).json(&body).send().await.map_err(|e| {
+                format!("telegram send request failed: {}", send_transport_kind(&e))
+            })?;
             let status = resp.status();
-            let value: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("telegram send response unreadable: {e}"))?;
+            let value: Value = resp.json().await.map_err(|e| {
+                format!(
+                    "telegram send response unreadable: {}",
+                    send_transport_kind(&e)
+                )
+            })?;
             if !status.is_success() || value.get("ok").and_then(Value::as_bool) != Some(true) {
                 let desc = value
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown telegram error");
-                return Err(format!("telegram send failed ({status}): {desc}"));
+                return Err(scrub_send_error(
+                    &format!("telegram send failed ({status}): {desc}"),
+                    &plan.token,
+                ));
             }
             Ok(value
                 .get("result")
@@ -912,18 +967,23 @@ async fn deliver_send(plan: &SendPlan, secrets: &ProfileSecrets) -> Result<Strin
                 .json(&json!({"content": plan.text}))
                 .send()
                 .await
-                .map_err(|e| format!("discord send request failed: {e}"))?;
+                .map_err(|e| format!("discord send request failed: {}", send_transport_kind(&e)))?;
             let status = resp.status();
-            let value: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("discord send response unreadable: {e}"))?;
+            let value: Value = resp.json().await.map_err(|e| {
+                format!(
+                    "discord send response unreadable: {}",
+                    send_transport_kind(&e)
+                )
+            })?;
             if !status.is_success() {
                 let msg = value
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown discord error");
-                return Err(format!("discord send failed ({status}): {msg}"));
+                return Err(scrub_send_error(
+                    &format!("discord send failed ({status}): {msg}"),
+                    &plan.token,
+                ));
             }
             Ok(value
                 .get("id")
@@ -943,18 +1003,23 @@ async fn deliver_send(plan: &SendPlan, secrets: &ProfileSecrets) -> Result<Strin
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| format!("slack send request failed: {e}"))?;
+                .map_err(|e| format!("slack send request failed: {}", send_transport_kind(&e)))?;
             let status = resp.status();
-            let value: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("slack send response unreadable: {e}"))?;
+            let value: Value = resp.json().await.map_err(|e| {
+                format!(
+                    "slack send response unreadable: {}",
+                    send_transport_kind(&e)
+                )
+            })?;
             if !status.is_success() || value.get("ok").and_then(Value::as_bool) != Some(true) {
                 let err = value
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown slack error");
-                return Err(format!("slack send failed ({status}): {err}"));
+                return Err(scrub_send_error(
+                    &format!("slack send failed ({status}): {err}"),
+                    &plan.token,
+                ));
             }
             Ok(value
                 .get("ts")
@@ -1230,6 +1295,9 @@ async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> Exi
             ok()
         }
         Err(e) => {
+            // Defense in depth at the display boundary: applies to
+            // both stderr and JSON mode output.
+            let e = scrub_send_error(&e, &plan.token);
             if as_json {
                 println!("{}", json!({"error": e}));
             } else {
@@ -2266,6 +2334,143 @@ mod tests {
             "{request}"
         );
         assert!(request.contains("deploy ok"), "{request}");
+    }
+
+    fn closed_loopback_addr() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").to_string()
+    }
+
+    #[test]
+    fn scrub_send_error_removes_token_and_url_userinfo() {
+        let scrubbed = scrub_send_error(
+            "failed https://user:hunter2@api.example.com/bot123456:test-token-do-not-print/sendMessage token=123456:test-token-do-not-print",
+            "123456:test-token-do-not-print",
+        );
+        assert!(
+            !scrubbed.contains("123456:test-token-do-not-print"),
+            "{scrubbed}"
+        );
+        assert!(!scrubbed.contains("hunter2"), "{scrubbed}");
+        assert!(!scrubbed.contains("user:"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("https://***@api.example.com/bot***"),
+            "{scrubbed}"
+        );
+        // An '@' in the path (not userinfo) is left alone.
+        let path_at = scrub_send_error("https://api.example.com/path@x", "tok");
+        assert_eq!(path_at, "https://api.example.com/path@x");
+    }
+
+    #[tokio::test]
+    async fn telegram_send_to_closed_port_error_contains_no_token() {
+        let home = seeded_home();
+        let api_base = format!("http://{}", closed_loopback_addr());
+        let secrets = secrets_for(home.path(), &[("TELEGRAM_API_BASE", &api_base)]);
+        let plan = resolve_send_plan("telegram:-100123", "deploy ok", home.path(), &secrets)
+            .expect("plan");
+        let err = deliver_send(&plan, &secrets)
+            .await
+            .expect_err("closed port must fail");
+        // This string is what run_send prints to stderr and, in
+        // --json mode, into {"error": ...}; both must be clean.
+        assert!(!err.contains("123456:test-token-do-not-print"), "{err}");
+        assert!(!err.contains("test-token-do-not-print"), "{err}");
+        assert!(!err.contains("/bot"), "{err}");
+        assert!(err.contains("telegram send request failed:"), "{err}");
+        assert!(err.contains("connect failure"), "{err}");
+        let scrubbed = scrub_send_error(&err, &plan.token);
+        assert_eq!(scrubbed, err);
+    }
+
+    #[tokio::test]
+    async fn discord_and_slack_closed_port_errors_contain_no_credentials() {
+        for (platform, env_body, base_env, target) in [
+            (
+                "discord",
+                "DISCORD_BOT_TOKEN=discord-secret-token\nDISCORD_HOME_CHANNEL=123\n",
+                "DISCORD_API_BASE",
+                "discord:123",
+            ),
+            (
+                "slack",
+                "SLACK_BOT_TOKEN=slack-secret-token\nSLACK_HOME_CHANNEL=C123\n",
+                "SLACK_API_BASE",
+                "slack:C123",
+            ),
+        ] {
+            let home = tempfile::TempDir::new().expect("tempdir");
+            std::fs::write(home.path().join(".env"), env_body).expect("env");
+            // Userinfo in the configured base must not leak either.
+            let api_base = format!("http://baseuser:basepass-secret@{}", closed_loopback_addr());
+            let secrets = secrets_for(home.path(), &[(base_env, &api_base)]);
+            let plan = resolve_send_plan(target, "deploy ok", home.path(), &secrets).expect("plan");
+            let err = deliver_send(&plan, &secrets)
+                .await
+                .expect_err("closed port must fail");
+            assert!(!err.contains(&plan.token), "{platform}: {err}");
+            assert!(!err.contains("basepass-secret"), "{platform}: {err}");
+            assert!(!err.contains("baseuser"), "{platform}: {err}");
+            assert!(!err.contains('@'), "{platform}: {err}");
+            assert!(err.contains("connect failure"), "{platform}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_provider_error_detail_is_scrubbed_of_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let mut got = String::new();
+            loop {
+                let n = stream.read(&mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if got.contains("\r\n\r\n") {
+                    let head_end = got.find("\r\n\r\n").expect("head") + 4;
+                    let len: usize = got[..head_end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    if got.len() >= head_end + len {
+                        break;
+                    }
+                }
+            }
+            let body =
+                r#"{"ok":false,"description":"unauthorized bot123456:test-token-do-not-print"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write");
+        });
+        let home = seeded_home();
+        let api_base = format!("http://{addr}");
+        let secrets = secrets_for(home.path(), &[("TELEGRAM_API_BASE", &api_base)]);
+        let plan = resolve_send_plan("telegram:-100123", "deploy ok", home.path(), &secrets)
+            .expect("plan");
+        let err = deliver_send(&plan, &secrets)
+            .await
+            .expect_err("401 must fail");
+        drop(server);
+        assert!(!err.contains("test-token-do-not-print"), "{err}");
+        assert!(!err.contains("123456:test-token-do-not-print"), "{err}");
+        assert!(
+            err.contains("telegram send failed (401 Unauthorized)"),
+            "{err}"
+        );
+        assert!(err.contains("unauthorized bot***"), "{err}");
     }
 
     #[test]

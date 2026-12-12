@@ -10,7 +10,9 @@
 //! which names that refusal instead of silently falling back).
 
 use crate::error::{MediaError, Result};
-use crate::image_gen::{FAL_POLL_INTERVAL, FAL_VIDEO_MAX_POLLS, fal_submit_and_wait};
+use crate::image_gen::{
+    FAL_POLL_INTERVAL, FAL_VIDEO_MAX_POLLS, FAL_VIDEO_POLL_DEADLINE, fal_submit_and_wait,
+};
 use crate::transport::{HttpTransport, validate_base_url};
 use crate::video::{
     VideoCapabilities, VideoGenProvider, VideoGenRequest, VideoGenResult, resolve_video_aspect,
@@ -649,6 +651,7 @@ pub struct FalVideoClient {
     configured_family: Option<String>,
     poll_interval: Duration,
     max_polls: usize,
+    poll_deadline: Duration,
     transport: std::sync::Arc<dyn HttpTransport>,
 }
 
@@ -666,6 +669,7 @@ impl FalVideoClient {
             configured_family,
             poll_interval: FAL_POLL_INTERVAL,
             max_polls: FAL_VIDEO_MAX_POLLS,
+            poll_deadline: FAL_VIDEO_POLL_DEADLINE,
             transport,
         })
     }
@@ -674,6 +678,12 @@ impl FalVideoClient {
     pub fn with_poll(mut self, interval: Duration, max_polls: usize) -> Self {
         self.poll_interval = interval;
         self.max_polls = max_polls;
+        self
+    }
+
+    /// Wall-clock poll deadline across sleeps and I/O (tests shrink).
+    pub fn with_poll_deadline(mut self, deadline: Duration) -> Self {
+        self.poll_deadline = deadline;
         self
     }
 
@@ -690,6 +700,7 @@ impl FalVideoClient {
             payload,
             self.poll_interval,
             self.max_polls,
+            self.poll_deadline,
             "fal",
         )
         .await?;

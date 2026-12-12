@@ -11,6 +11,8 @@
 //! configured endpoint (loopback/LAN relays included, mirroring the Python
 //! trusted-origin rule).
 
+use std::net::SocketAddr;
+
 use crate::error::{MediaError, Result};
 
 /// One file/text part of a multipart request body.
@@ -134,10 +136,52 @@ impl HttpResponse {
 /// `Policy::none()` for exactly that reason, and callers needing
 /// automatic redirects must opt in explicitly via
 /// [`ReqwestTransport::with_redirect_policy`].
+/// Caller-validated `(host, SocketAddr)` pinning pairs for
+/// [`HttpTransport::execute_pinned`].
+pub type PinnedResolutions = Vec<(String, SocketAddr)>;
+
+/// Check a buffered response against a byte cap (shared by the
+/// trait-default limited paths).
+fn check_body_cap(resp: HttpResponse, max_body_bytes: usize) -> Result<HttpResponse> {
+    if resp.body.len() > max_body_bytes {
+        return Err(MediaError::Transport {
+            provider: "http".into(),
+            detail: format!(
+                "response body {} bytes exceeds {max_body_bytes} byte cap",
+                resp.body.len()
+            ),
+        });
+    }
+    Ok(resp)
+}
+
 #[async_trait::async_trait]
 pub trait HttpTransport: Send + Sync {
     /// Execute one request and return the normalized response.
     async fn execute(&self, req: &HttpRequest) -> Result<HttpResponse>;
+
+    /// Execute one request pinned to caller-validated addresses:
+    /// `resolutions` maps a URL host name (no port) to the socket
+    /// addresses the caller already validated (e.g. through an SSRF
+    /// guard), so the connection cannot be re-resolved to a different
+    /// address than the one that was checked (DNS-rebinding gap).
+    /// The request URL keeps its original host name, preserving the
+    /// `Host` header and TLS SNI/certificate verification against
+    /// that name. Hosts absent from `resolutions` resolve normally.
+    ///
+    /// The default implementation ignores `resolutions` and runs
+    /// [`execute`](Self::execute) — correct for fakes and for
+    /// transports whose connections the caller does not pin.
+    /// [`ReqwestTransport`] overrides this with per-host resolve
+    /// overrides on a freshly built client.
+    async fn execute_pinned(
+        &self,
+        req: &HttpRequest,
+        resolutions: PinnedResolutions,
+    ) -> Result<HttpResponse> {
+        let _ = resolutions;
+        self.execute(req).await
+    }
 
     /// Execute one request, refusing a response body larger than
     /// `max_body_bytes`.
@@ -155,16 +199,22 @@ pub trait HttpTransport: Send + Sync {
         max_body_bytes: usize,
     ) -> Result<HttpResponse> {
         let resp = self.execute(req).await?;
-        if resp.body.len() > max_body_bytes {
-            return Err(MediaError::Transport {
-                provider: "http".into(),
-                detail: format!(
-                    "response body {} bytes exceeds {max_body_bytes} byte cap",
-                    resp.body.len()
-                ),
-            });
-        }
-        Ok(resp)
+        check_body_cap(resp, max_body_bytes)
+    }
+
+    /// Pinned variant of [`execute_limited`](Self::execute_limited):
+    /// same default body-cap check over
+    /// [`execute_pinned`](Self::execute_pinned); [`ReqwestTransport`]
+    /// overrides it with the streaming capped read over the pinned
+    /// client.
+    async fn execute_pinned_limited(
+        &self,
+        req: &HttpRequest,
+        resolutions: PinnedResolutions,
+        max_body_bytes: usize,
+    ) -> Result<HttpResponse> {
+        let resp = self.execute_pinned(req, resolutions).await?;
+        check_body_cap(resp, max_body_bytes)
     }
 }
 
@@ -268,9 +318,45 @@ mod live {
         /// integrator). The client's own redirect policy applies; a
         /// client that follows redirects must not be used where the
         /// caller revalidates hops itself or sends cross-origin
-        /// credentials.
+        /// credentials. Pinned execution on any transport builds a
+        /// fresh default client with `Policy::none()` (a custom
+        /// client's TLS/timeout settings cannot be replayed);
+        /// integrators needing both must override the pinned
+        /// methods themselves.
         pub fn with_client(client: reqwest::Client) -> Self {
             Self { client }
+        }
+
+        /// Fresh client carrying per-host resolve overrides for the
+        /// caller-validated `resolutions`, always with
+        /// `Policy::none()`: pinned execution is the
+        /// manual-redirect callers' path (a reqwest 0.13 `Policy`
+        /// is not cloneable, and following redirects on a pinned
+        /// client would defeat per-hop revalidation anyway).
+        /// Reqwest's resolve semantics keep the
+        /// URL's host name (and URL port) for the `Host` header and
+        /// TLS SNI/verification while dialing the pinned address —
+        /// the hostname is never re-resolved. Built per pinned call:
+        /// overrides differ per hop, and guarded fetches are
+        /// low-volume; connection pooling across hops is the cost.
+        fn pinned_client(&self, resolutions: &PinnedResolutions) -> Result<reqwest::Client> {
+            let mut by_host: std::collections::BTreeMap<String, Vec<SocketAddr>> =
+                std::collections::BTreeMap::new();
+            for (host, addr) in resolutions {
+                by_host
+                    .entry(host.to_ascii_lowercase())
+                    .or_default()
+                    .push(*addr);
+            }
+            let mut builder =
+                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            for (host, addrs) in &by_host {
+                builder = builder.resolve_to_addrs(host, addrs);
+            }
+            builder.build().map_err(|e| MediaError::Transport {
+                provider: "http".into(),
+                detail: Self::error_kind(&e),
+            })
         }
 
         /// Error text for a reqwest failure: kind/status only, never
@@ -301,11 +387,14 @@ mod live {
             }
         }
 
-        fn request_builder(&self, req: &HttpRequest) -> Result<reqwest::RequestBuilder> {
+        fn request_builder(
+            client: &reqwest::Client,
+            req: &HttpRequest,
+        ) -> Result<reqwest::RequestBuilder> {
             let provider = "http";
             let mut builder = match req.method.as_str() {
-                "GET" => self.client.get(&req.url),
-                "POST" => self.client.post(&req.url),
+                "GET" => client.get(&req.url),
+                "POST" => client.post(&req.url),
                 other => {
                     return Err(MediaError::Transport {
                         provider: provider.into(),
@@ -347,55 +436,25 @@ mod live {
             };
             Ok(builder)
         }
-    }
 
-    #[async_trait::async_trait]
-    impl HttpTransport for ReqwestTransport {
-        async fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
-            let provider = "http";
-            let builder = self.request_builder(req)?;
-            let resp = builder.send().await.map_err(|e| MediaError::Transport {
-                provider: provider.into(),
-                detail: Self::error_kind(&e),
-            })?;
-            let status = resp.status().as_u16();
-            let headers: Vec<(String, String)> = resp
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect();
-            let body = resp.bytes().await.map_err(|e| MediaError::Transport {
-                provider: provider.into(),
-                detail: Self::error_kind(&e),
-            })?;
-            Ok(HttpResponse {
-                status,
-                headers,
-                body: body.to_vec(),
-            })
-        }
-
-        /// Streaming capped read: a declared `content-length` over the
-        /// cap is refused before the body is read, and otherwise
-        /// chunks are accumulated only while they fit — reading stops
-        /// the moment the cap is exceeded, so a hostile or broken
-        /// endpoint cannot make this transport buffer unboundedly
-        /// before the caller checks the length.
-        ///
+        /// Send over `client` and read the body. With `max` set, a
+        /// declared `content-length` over the cap is refused before
+        /// the body is read and chunks accumulate only while they
+        /// fit — reading stops the moment the cap is exceeded, so a
+        /// hostile or broken endpoint cannot make this transport
+        /// buffer unboundedly before the caller checks the length.
         /// Residual: the cap counts the bytes reqwest hands to the
-        /// chunk loop. With this crate's default features reqwest
-        /// does not transparently decode gzip/brotli, so wire bytes
-        /// are what counts; a caller-supplied client built with a
-        /// decoding feature counts decoded bytes instead. Either way
-        /// retained memory is bounded by the cap, but decompression
-        /// CPU before the cap trips is not separately bounded.
-        async fn execute_limited(
-            &self,
+        /// chunk loop (wire bytes without a decoding feature). Either
+        /// way retained memory is bounded by the cap, but
+        /// decompression CPU before the cap trips is not separately
+        /// bounded.
+        async fn send(
+            client: &reqwest::Client,
             req: &HttpRequest,
-            max_body_bytes: usize,
+            max_body_bytes: Option<usize>,
         ) -> Result<HttpResponse> {
             let provider = "http";
-            let builder = self.request_builder(req)?;
+            let builder = Self::request_builder(client, req)?;
             let mut resp = builder.send().await.map_err(|e| MediaError::Transport {
                 provider: provider.into(),
                 detail: Self::error_kind(&e),
@@ -406,10 +465,10 @@ mod live {
                 .iter()
                 .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
-            if let Some(declared) = resp.content_length()
-                && declared > max_body_bytes as u64
+            if let (Some(cap), Some(declared)) = (max_body_bytes, resp.content_length())
+                && declared > cap as u64
             {
-                return Err(Self::cap_error(max_body_bytes));
+                return Err(Self::cap_error(cap));
             }
             let mut body: Vec<u8> = Vec::new();
             loop {
@@ -418,8 +477,10 @@ mod live {
                     detail: Self::error_kind(&e),
                 })?;
                 let Some(chunk) = chunk else { break };
-                if body.len() + chunk.len() > max_body_bytes {
-                    return Err(Self::cap_error(max_body_bytes));
+                if let Some(cap) = max_body_bytes
+                    && body.len() + chunk.len() > cap
+                {
+                    return Err(Self::cap_error(cap));
                 }
                 body.extend_from_slice(&chunk);
             }
@@ -428,6 +489,41 @@ mod live {
                 headers,
                 body,
             })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for ReqwestTransport {
+        async fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
+            Self::send(&self.client, req, None).await
+        }
+
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            resolutions: PinnedResolutions,
+        ) -> Result<HttpResponse> {
+            let client = self.pinned_client(&resolutions)?;
+            Self::send(&client, req, None).await
+        }
+
+        /// Streaming capped read (see [`Self::send`]).
+        async fn execute_limited(
+            &self,
+            req: &HttpRequest,
+            max_body_bytes: usize,
+        ) -> Result<HttpResponse> {
+            Self::send(&self.client, req, Some(max_body_bytes)).await
+        }
+
+        async fn execute_pinned_limited(
+            &self,
+            req: &HttpRequest,
+            resolutions: PinnedResolutions,
+            max_body_bytes: usize,
+        ) -> Result<HttpResponse> {
+            let client = self.pinned_client(&resolutions)?;
+            Self::send(&client, req, Some(max_body_bytes)).await
         }
     }
 }
@@ -444,6 +540,9 @@ pub(crate) mod fake {
     /// capturing every request for assertions.
     pub struct FakeTransport {
         pub requests: Arc<Mutex<Vec<HttpRequest>>>,
+        /// Pinned resolutions seen per pinned call, for assertions
+        /// that callers pin guard-validated addresses.
+        pub pinned: Arc<Mutex<Vec<PinnedResolutions>>>,
         responses: Mutex<std::collections::VecDeque<HttpResponse>>,
     }
 
@@ -451,6 +550,7 @@ pub(crate) mod fake {
         pub fn new(responses: Vec<HttpResponse>) -> Self {
             Self {
                 requests: Arc::new(Mutex::new(Vec::new())),
+                pinned: Arc::new(Mutex::new(Vec::new())),
                 responses: Mutex::new(responses.into()),
             }
         }
@@ -481,6 +581,18 @@ pub(crate) mod fake {
 
     #[async_trait::async_trait]
     impl HttpTransport for FakeTransport {
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            resolutions: PinnedResolutions,
+        ) -> Result<HttpResponse> {
+            self.pinned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(resolutions);
+            self.execute(req).await
+        }
+
         async fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
             self.requests
                 .lock()
@@ -650,6 +762,103 @@ mod tests {
             *requests.lock().unwrap(),
             1,
             "redirect must not be followed"
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_pinned_defaults_to_execute_and_records_resolutions() {
+        // The trait-default pinned path (fakes, unpinned transports)
+        // must behave exactly like execute, and the fake must record
+        // the resolutions callers pinned.
+        let fake = fake::FakeTransport::new(vec![fake::FakeTransport::bytes_response(
+            200,
+            b"ok".to_vec(),
+        )]);
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: "https://example.test/x".into(),
+            headers: vec![],
+            body: HttpBody::Empty,
+        };
+        let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let resp = fake
+            .execute_pinned_limited(&req, vec![("example.test".to_string(), addr)], 100)
+            .await
+            .unwrap();
+        assert_eq!(resp.body, b"ok");
+        assert_eq!(
+            fake.pinned.lock().unwrap().clone(),
+            vec![vec![("example.test".to_string(), addr)]]
+        );
+        assert_eq!(fake.captured().len(), 1);
+    }
+
+    /// One-shot loopback server capturing the request head; returns
+    /// (base port, captured-head receiver).
+    #[cfg(feature = "live-http")]
+    fn one_shot_capture_server() -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+            let _ = stream.flush();
+        });
+        (port, rx)
+    }
+
+    #[cfg(feature = "live-http")]
+    #[tokio::test]
+    async fn live_pinned_resolve_dials_pinned_addr_with_original_host() {
+        // Regression (M4/W2-2): execute_pinned must dial the pinned
+        // loopback address for a host name that does not resolve
+        // publicly, while the Host header keeps the original name.
+        // Before the pinning API the URL host was re-resolved by
+        // reqwest (the check/connect gap).
+        use super::ReqwestTransport;
+        let (port, captured) = one_shot_capture_server();
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: format!("http://pinned.example.test:{port}/x"),
+            headers: vec![],
+            body: HttpBody::Empty,
+        };
+        let resp = ReqwestTransport::new()
+            .execute_pinned_limited(
+                &req,
+                vec![(
+                    "pinned.example.test".to_string(),
+                    SocketAddr::from(([127, 0, 0, 1], port)),
+                )],
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        let head = captured
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server saw a request");
+        let host_line = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+            .expect("Host header present");
+        assert!(
+            host_line.contains("pinned.example.test"),
+            "Host header must keep the original name: {host_line:?}"
+        );
+        assert!(
+            !host_line.contains("127.0.0.1"),
+            "Host header must not become the pinned IP: {host_line:?}"
         );
     }
 }

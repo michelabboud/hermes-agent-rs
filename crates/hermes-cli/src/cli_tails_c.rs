@@ -64,13 +64,26 @@ pub(crate) fn run_resume(profile: &str) -> ExitCode {
 
 /// Engage the emergency stop (idempotent; re-engaging updates the
 /// reason). Returns the printed lines without printing them.
+/// The engage writes the primary (profile) sentinel only
+/// (upstream parity); the report reflects the EFFECTIVE state
+/// after the attempt — both candidate sentinels are re-checked,
+/// so a failed primary write that still leaves a present
+/// sentinel reports paused (naming the failure), and only a
+/// post-op state with no sentinel present surfaces as an error.
 pub(crate) fn pause_lines_at_home(
     home: &Path,
     reason: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    use hermes_agent::policy::{ESTOP_SENTINEL_NAME, estop_engage, estop_is_engaged, estop_reason};
+    use hermes_agent::policy::{estop_engage, estop_is_engaged, estop_present_paths, estop_reason};
     let already = estop_is_engaged(home);
-    estop_engage(home, reason.unwrap_or(""))?;
+    let engage_result = estop_engage(home, reason.unwrap_or(""));
+    let present = estop_present_paths(home);
+    if present.is_empty() {
+        return Err(match engage_result {
+            Err(e) => e,
+            Ok(()) => "ESTOP sentinel not present after engage".to_owned(),
+        });
+    }
     let shown_reason = estop_reason(home);
     let verb = if already {
         "Still paused"
@@ -81,9 +94,20 @@ pub(crate) fn pause_lines_at_home(
         .as_deref()
         .map(|r| format!(" — reason: {r}"))
         .unwrap_or_default();
+    let present_display = present
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sentinel_line = match &engage_result {
+        Err(e) => format!(
+            "    sentinel: {present_display} (primary write failed: {e}; pause is engaged via a present sentinel)"
+        ),
+        Ok(()) => format!("    sentinel: {present_display}"),
+    };
     Ok(vec![
         format!("{verb}{detail}"),
-        format!("    sentinel: {}", home.join(ESTOP_SENTINEL_NAME).display()),
+        sentinel_line,
         "    Cron dispatch, kanban dispatch, and new gateway turns (messaging and interactive"
             .into(),
         "    CLI, TUI and Desktop turns alike) are on hold. In-flight work keeps running.".into(),
@@ -108,10 +132,33 @@ pub(crate) fn run_pause_at_home(home: &Path, reason: Option<&str>) -> ExitCode {
 }
 
 /// Lift the emergency stop everywhere it is visible; returns the
-/// printed lines without printing them.
+/// printed lines without printing them. The report reflects the
+/// EFFECTIVE state after the attempt: "resumed" is claimed only
+/// when no candidate sentinel (primary or fleet root) remains —
+/// a partial removal that leaves the fleet-root sentinel in
+/// place reports still-paused, naming what remains (upstream
+/// reads engage on ANY candidate, so a remainder keeps dispatch
+/// paused).
 pub(crate) fn resume_lines_at_home(home: &Path) -> Vec<String> {
-    use hermes_agent::policy::{ESTOP_SENTINEL_NAME, estop_disengage};
-    if estop_disengage(home) {
+    use hermes_agent::policy::{
+        ESTOP_SENTINEL_NAME, estop_disengage, estop_is_engaged, estop_present_paths,
+    };
+    let was_engaged = estop_is_engaged(home);
+    let removed = estop_disengage(home);
+    let remaining = estop_present_paths(home);
+    if !remaining.is_empty() {
+        let remaining_display = remaining
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return vec![
+            format!("Hermes is still paused — sentinel remains at {remaining_display}."),
+            "    Dispatch has NOT resumed. Remove the remaining sentinel (or fix its".into(),
+            "    permissions) and run `hermes resume` again.".into(),
+        ];
+    }
+    if removed || was_engaged {
         vec!["Hermes resumed — dispatch picks up on the next tick.".into()]
     } else {
         vec![format!(
@@ -122,11 +169,18 @@ pub(crate) fn resume_lines_at_home(home: &Path) -> Vec<String> {
 }
 
 /// Lift the stop at one profile home and print the notice.
+/// Exits FAILURE when a sentinel remains engaged after the
+/// attempt, so a partial removal never reports success.
 pub(crate) fn run_resume_at_home(home: &Path) -> ExitCode {
+    use hermes_agent::policy::estop_is_engaged;
     for line in resume_lines_at_home(home) {
         println!("{line}");
     }
-    ExitCode::SUCCESS
+    if estop_is_engaged(home) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,6 +1810,63 @@ mod tests {
         assert!(!estop_is_engaged(home));
         let lines = resume_lines_at_home(home);
         assert!(lines[0].starts_with("Hermes is not paused"), "{lines:?}");
+    }
+
+    #[test]
+    fn pause_writes_primary_only_not_fleet_root() {
+        // Upstream engage parity: pausing a named profile writes
+        // only that profile's sentinel — the fleet root (and thus
+        // sibling profiles) is untouched.
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let home = root.join("profiles").join("alice");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        let lines = pause_lines_at_home(&home, Some("alice halt")).expect("engage");
+        assert!(lines[0].starts_with("Hermes paused"), "{lines:?}");
+        assert!(home.join("ESTOP").exists(), "primary sentinel written");
+        assert!(
+            !root.join("ESTOP").exists(),
+            "fleet-root sentinel must NOT be written"
+        );
+        assert!(estop_is_engaged(&home));
+        let lines = resume_lines_at_home(&home);
+        assert!(lines[0].starts_with("Hermes resumed"), "{lines:?}");
+        assert!(!estop_is_engaged(&home));
+    }
+
+    #[test]
+    fn resume_reports_still_paused_when_a_sentinel_remains() {
+        // Partial failure: the fleet-root sentinel cannot be
+        // removed (here it is a directory, so remove_file fails)
+        // while the primary removal succeeds. Resume must report
+        // the effective still-paused state and exit FAILURE —
+        // never claim dispatch resumed.
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let home = root.join("profiles").join("alice");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        pause_lines_at_home(&home, Some("halt")).expect("engage");
+        std::fs::create_dir(root.join("ESTOP")).expect("root ESTOP dir blocks removal");
+        assert!(estop_is_engaged(&home));
+        let lines = resume_lines_at_home(&home);
+        assert!(
+            lines[0].starts_with("Hermes is still paused"),
+            "partial removal must not claim resumed: {lines:?}"
+        );
+        assert!(
+            !home.join("ESTOP").exists(),
+            "primary was removed by the partial disengage"
+        );
+        assert_eq!(
+            run_resume_at_home(&home),
+            ExitCode::FAILURE,
+            "still-engaged resume exits FAILURE"
+        );
+        // Clearing the blocker lets a later resume succeed honestly.
+        std::fs::remove_dir(root.join("ESTOP")).expect("clear blocker");
+        let lines = resume_lines_at_home(&home);
+        assert!(lines[0].starts_with("Hermes is not paused"), "{lines:?}");
+        assert_eq!(run_resume_at_home(&home), ExitCode::SUCCESS);
     }
 
     #[test]

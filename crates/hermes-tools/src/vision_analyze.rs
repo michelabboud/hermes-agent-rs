@@ -302,6 +302,15 @@ async fn download_image(config: &VisionToolConfig, url: &str) -> Result<Vec<u8>,
     };
     let mut current_url = url.to_string();
     for hop in 0..=VISION_MAX_REDIRECTS {
+        // Per-hop secret scan (shared with web_extract): a redirect
+        // to a credential-shaped URL is refused before it is
+        // fetched, and the refusal never echoes the URL.
+        if crate::web_extract::url_carries_secret(&current_url) {
+            return Err(
+                "image download refused: URL contains what appears to be an API key or token"
+                    .to_string(),
+            );
+        }
         let budget = remaining(deadline).ok_or_else(timeout_message)?;
         let guarded: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
@@ -312,9 +321,18 @@ async fn download_image(config: &VisionToolConfig, url: &str) -> Result<Vec<u8>,
             )),
             None => Box::pin(crate::url_guard::validate_public_https_url(&current_url)),
         };
-        tokio::time::timeout(budget, guarded)
+        let host = tokio::time::timeout(budget, guarded)
             .await
             .map_err(|_| timeout_message())??;
+        // Pin the validated connection address (same seam and
+        // public-address rule as web_extract) so the dial cannot
+        // re-resolve to an address the guard never saw.
+        let resolutions = crate::web_extract::pinned_resolutions_for(
+            &current_url,
+            &host,
+            config.dns_resolver.as_ref(),
+        )
+        .await?;
         let budget = remaining(deadline).ok_or_else(timeout_message)?;
         let req = HttpRequest {
             method: "GET".into(),
@@ -327,13 +345,15 @@ async fn download_image(config: &VisionToolConfig, url: &str) -> Result<Vec<u8>,
         };
         let resp = tokio::time::timeout(
             budget,
-            config
-                .download_transport
-                .execute_limited(&req, VISION_MAX_DOWNLOAD_BYTES),
+            config.download_transport.execute_pinned_limited(
+                &req,
+                resolutions,
+                VISION_MAX_DOWNLOAD_BYTES,
+            ),
         )
         .await
         .map_err(|_| timeout_message())?
-        .map_err(|e| format!("image download failed: {e}"))?;
+        .map_err(|e| crate::web_extract::scrub_text_urls(&format!("image download failed: {e}")))?;
         if is_redirect_status(resp.status) {
             if hop >= VISION_MAX_REDIRECTS {
                 return Err(format!(
@@ -521,6 +541,7 @@ mod tests {
     /// a 302 is returned to the caller for manual hop handling.
     struct FakeHttp {
         requests: Arc<Mutex<Vec<HttpRequest>>>,
+        pinned: Arc<Mutex<Vec<hermes_media::transport::PinnedResolutions>>>,
         responses: Mutex<VecDeque<HttpResponse>>,
     }
 
@@ -528,6 +549,7 @@ mod tests {
         fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
             Arc::new(Self {
                 requests: Arc::new(Mutex::new(Vec::new())),
+                pinned: Arc::new(Mutex::new(Vec::new())),
                 responses: Mutex::new(responses.into()),
             })
         }
@@ -539,10 +561,22 @@ mod tests {
                 .map(|r| r.url.clone())
                 .collect()
         }
+        fn pinned_calls(&self) -> Vec<hermes_media::transport::PinnedResolutions> {
+            self.pinned.lock().unwrap().clone()
+        }
     }
 
     #[async_trait::async_trait]
     impl HttpTransport for FakeHttp {
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            resolutions: hermes_media::transport::PinnedResolutions,
+        ) -> MediaResult<HttpResponse> {
+            self.pinned.lock().unwrap().push(resolutions);
+            self.execute(req).await
+        }
+
         async fn execute(&self, req: &HttpRequest) -> MediaResult<HttpResponse> {
             self.requests.lock().unwrap().push(req.clone());
             self.responses
@@ -683,6 +717,80 @@ mod tests {
         assert!(
             err.contains(&VISION_MAX_DOWNLOAD_BYTES.to_string()),
             "{err}"
+        );
+    }
+
+    /// Regression (M4/W2-2): a redirect to a credential-shaped URL
+    /// is refused per hop and never fetched or echoed — before the
+    /// fix the vision path had no secret scan at any hop.
+    #[tokio::test]
+    async fn vision_redirect_to_credentialed_url_refused() {
+        let secret = format!("ghp_{}", "1234567890abcdef0123");
+        let location = format!("https://images.example.test/steal?t={secret}");
+        let fake = FakeHttp::new(vec![redirect_to(&location)]);
+        let config = config_for(&fake);
+        let err = download_image(&config, "https://images.example.test/dog.png")
+            .await
+            .unwrap_err();
+        assert!(err.contains("API key or token"), "{err}");
+        assert!(!err.contains(&secret), "secret must not be echoed: {err}");
+        assert_eq!(
+            fake.captured_urls(),
+            ["https://images.example.test/dog.png"],
+            "credentialed hop must never be requested"
+        );
+    }
+
+    /// Regression (M4): the download pins guard-validated
+    /// addresses; a rebind flipping the pin-source resolution to a
+    /// private address is refused before the transport is called.
+    #[tokio::test]
+    async fn vision_pins_validated_addresses_and_refuses_rebind() {
+        // Happy pin: transport receives the validated set.
+        let fake = FakeHttp::new(vec![ok_body(b"png-bytes".to_vec())]);
+        let config = config_for(&fake);
+        let bytes = download_image(&config, "https://images.example.test/dog.png")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"png-bytes");
+        assert_eq!(
+            fake.pinned_calls(),
+            vec![vec![(
+                "images.example.test".to_string(),
+                "93.184.216.34:443".parse::<std::net::SocketAddr>().unwrap()
+            )]]
+        );
+
+        // Rebind: guard resolution public, pin-source resolution
+        // private -> refused, transport untouched.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let mut config2 = VisionToolConfig::new(
+            Arc::new(hermes_llm::FakeTransport::new()),
+            "vision-model",
+            vec![],
+            fake.clone(),
+        );
+        config2.dns_resolver = Some(Arc::new(move |_host: String| {
+            let counter = counter.clone();
+            Box::pin(async move {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Ok(vec!["93.184.216.34".parse::<IpAddr>().unwrap()])
+                } else {
+                    Ok(vec!["192.168.1.9".parse::<IpAddr>().unwrap()])
+                }
+            })
+        }));
+        let fake2 = FakeHttp::new(vec![ok_body(b"png-bytes".to_vec())]);
+        config2.download_transport = fake2.clone();
+        let err = download_image(&config2, "https://images.example.test/dog.png")
+            .await
+            .unwrap_err();
+        assert!(err.contains("private or internal"), "{err}");
+        assert!(
+            fake2.captured_urls().is_empty() && fake2.pinned_calls().is_empty(),
+            "rebound download must never reach the transport"
         );
     }
 

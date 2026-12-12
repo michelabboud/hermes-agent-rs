@@ -210,6 +210,42 @@ fn api_server_gate(
     })
 }
 
+/// Public error for a failed unattended turn (Hexe #5 H2/M7):
+/// turn-factory `Err` strings can carry profile paths, store paths,
+/// and provider detail, so they never cross the HTTP boundary
+/// verbatim. The daemon log records only the detail length; the
+/// client gets this typed generic refusal instead.
+fn public_starter_error(detail: &str) -> String {
+    if detail == hermes_gateway::api_server::UNWIRED_TURN_DETAIL {
+        return detail.to_owned();
+    }
+    eprintln!(
+        "hermes-agent gateway: api_server turn starter error scrubbed before \
+         returning to API client (detail_len={})",
+        detail.len()
+    );
+    "agent turn failed to start or complete; internal detail is not exposed to \
+     API clients (see daemon logs)"
+        .to_owned()
+}
+
+/// Sanitize a machine exit reason for the wire: reason codes are
+/// short `[a-z0-9_]` tokens (some carry a `(n)` suffix); anything
+/// path- or URL-shaped is replaced by a generic incomplete marker.
+fn public_exit_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    let safe = !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '(' | ')'));
+    if safe {
+        trimmed.to_owned()
+    } else {
+        "incomplete".to_owned()
+    }
+}
+
 /// Real [`hermes_gateway::api_server::RunStarter`] over the turn
 /// factory's unattended runner: one real deny-prompt-gated agent turn
 /// per HTTP turn, in the default profile, under source `api_server`.
@@ -233,7 +269,7 @@ impl hermes_gateway::api_server::RunStarter for TurnFactoryApiStarter {
     async fn execute_turn(
         &self,
         request: hermes_gateway::api_server::TurnRequest,
-        _events: tokio::sync::mpsc::UnboundedSender<hermes_gateway::api_server::TurnEvent>,
+        _events: tokio::sync::mpsc::Sender<hermes_gateway::api_server::TurnEvent>,
         cancel: hermes_gateway::api_server::CancelFlag,
     ) -> Result<hermes_gateway::api_server::TurnOutcome, String> {
         use hermes_gateway::api_server::{TurnOutcome, TurnUsage};
@@ -268,13 +304,21 @@ impl hermes_gateway::api_server::RunStarter for TurnFactoryApiStarter {
                 token.cancel();
             })
         };
+        // H2 binding: the persisted transcript lives under the
+        // principal-scoped store key, never the raw client id, so
+        // an explicit continuation loads history only when the
+        // caller principal matches the session's owner scope.
+        let store_session_id = hermes_gateway::api_server::scoped_store_session_id(
+            &request.principal_scope,
+            &request.session_id,
+        );
         let result = hermes_agent::turn_factory::run_unattended_turn_cancellable(
             &self.home,
             "default",
             self.python_root.as_deref(),
             &secrets,
             &roots,
-            &request.session_id,
+            &store_session_id,
             &prompt,
             "api_server",
             token,
@@ -287,7 +331,7 @@ impl hermes_gateway::api_server::RunStarter for TurnFactoryApiStarter {
                 let interrupted = outcome.interrupted;
                 let partial = !completed && !interrupted && !outcome.text.is_empty();
                 let failed = !completed && !interrupted && !partial;
-                let reason = outcome.turn_exit_reason.trim().to_owned();
+                let reason = public_exit_reason(&outcome.turn_exit_reason);
                 Ok(TurnOutcome {
                     text: outcome.text,
                     usage: TurnUsage::default(),
@@ -295,7 +339,8 @@ impl hermes_gateway::api_server::RunStarter for TurnFactoryApiStarter {
                     partial,
                     failed,
                     interrupted,
-                    turn_exit_reason: (!reason.is_empty()).then_some(reason.clone()),
+                    turn_exit_reason: (!outcome.turn_exit_reason.trim().is_empty())
+                        .then_some(reason.clone()),
                     session_id: Some(request.session_id.clone()),
                     error_message: if completed {
                         None
@@ -313,7 +358,7 @@ impl hermes_gateway::api_server::RunStarter for TurnFactoryApiStarter {
                     },
                 })
             }
-            Err(e) => Err(e),
+            Err(e) => Err(public_starter_error(&e)),
         }
     }
 }
@@ -1267,6 +1312,44 @@ mod tests {
         Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(
             Vec::<(String, String)>::new(),
         ))
+    }
+
+    #[test]
+    fn starter_errors_are_scrubbed_before_reaching_api_clients() {
+        // Hexe #5 M7: turn-factory detail carrying a profile path
+        // or a provider credential must never surface verbatim.
+        let secret_detail = "open failed for /home/testuser/.hermes/profiles/default/state.db: \
+             provider rejected [REDACTED]";
+        let public = public_starter_error(secret_detail);
+        assert!(!public.contains("/home/testuser"), "{public}");
+        assert!(!public.contains("state.db"), "{public}");
+        assert!(!public.contains("sk-live-secret-value"), "{public}");
+        assert!(public.contains("not exposed to API clients"), "{public}");
+        // The honest unwired refusal passes through by name.
+        assert_eq!(
+            public_starter_error(hermes_gateway::api_server::UNWIRED_TURN_DETAIL),
+            hermes_gateway::api_server::UNWIRED_TURN_DETAIL
+        );
+        // Exit reasons: codes pass, path-shaped values do not.
+        assert_eq!(public_exit_reason("budget_exhausted"), "budget_exhausted");
+        assert_eq!(
+            public_exit_reason("/home/testuser/.hermes/state.db"),
+            "incomplete"
+        );
+        assert_eq!(public_exit_reason(""), "incomplete");
+    }
+
+    #[test]
+    fn store_session_keys_are_principal_scoped() {
+        let scope_a = "a".repeat(64);
+        let scope_b = "b".repeat(64);
+        let a1 = hermes_gateway::api_server::scoped_store_session_id(&scope_a, "sess-1");
+        let a2 = hermes_gateway::api_server::scoped_store_session_id(&scope_a, "sess-1");
+        let b1 = hermes_gateway::api_server::scoped_store_session_id(&scope_b, "sess-1");
+        assert_eq!(a1, a2, "owner continuation binds to the same store key");
+        assert_ne!(a1, b1, "another principal lands on an isolated store key");
+        assert!(a1.starts_with("api-owner:"), "{a1}");
+        assert!(!a1.contains(&scope_a), "only a hash prefix is persisted");
     }
 
     #[test]

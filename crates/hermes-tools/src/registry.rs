@@ -40,7 +40,7 @@ where
     Arc::new(move |args: Value| Box::pin(f(args)))
 }
 
-struct RegisteredTool {
+pub(crate) struct RegisteredTool {
     spec: ToolSpec,
     handler: Option<ToolHandler>,
     /// Whether calls to this tool may run inside a parallel segment
@@ -62,9 +62,16 @@ pub struct RegistrationOptions {
 /// The contracts trait's `register` carries no handler (the trait is the
 /// cycle-free shape shared with the agent loop); use
 /// [`HermesToolRegistry::register_with_handler`] to bind the callable.
-/// Trait-`register` replaces the spec and preserves any existing handler.
+/// Binding a handler to an already-registered name is refused with
+/// [`ContractsError::InvalidInput`] and never silently replaces the
+/// existing tool: a shadowed earlier registration is a wiring bug the
+/// caller must see, not absorb. The trait `register` keeps the
+/// contracts trait's register-(or-replace) spec semantics (its
+/// handler, when one is bound, is preserved); production builders
+/// register through the handler path, so duplicate builder tools
+/// surface as errors at build time instead of shadowing.
 pub struct HermesToolRegistry {
-    tools: RwLock<HashMap<String, RegisteredTool>>,
+    tools: Arc<RwLock<HashMap<String, RegisteredTool>>>,
     base_dir: PathBuf,
     /// Caller-provided result-spill configuration applied by the batch
     /// executors (`execute_concurrent` / `execute_segmented` /
@@ -91,7 +98,7 @@ impl HermesToolRegistry {
     /// An empty registry resolving relative tool paths under `base_dir`.
     pub fn with_base_dir(base_dir: impl Into<PathBuf>) -> Self {
         Self {
-            tools: RwLock::new(HashMap::new()),
+            tools: Arc::new(RwLock::new(HashMap::new())),
             base_dir: base_dir.into(),
             spill_config: None,
         }
@@ -124,13 +131,13 @@ impl HermesToolRegistry {
         &self.base_dir
     }
 
-    /// Register (or replace) a tool together with its handler.
+    /// Register a tool together with its handler.
     ///
-    /// Replaces any existing registration of the same name, mirroring the
-    /// contracts "register (or replace)" semantics and Python's
-    /// same-name/same-toolset overwrite. The contracts `ToolSpec` carries
-    /// no toolset, so Python's cross-toolset shadow rejection cannot be
-    /// expressed yet; toolset tracking is Wave 2.
+    /// Registering a name that is already taken returns
+    /// [`ContractsError::InvalidInput`] and leaves the existing
+    /// registration untouched — duplicate registration is a wiring
+    /// bug (for example two sanitized MCP names colliding), and
+    /// silently replacing the earlier tool would hide it.
     pub fn register_with_handler(
         &self,
         spec: ToolSpec,
@@ -139,8 +146,10 @@ impl HermesToolRegistry {
         self.register_with_handler_opts(spec, handler, RegistrationOptions::default())
     }
 
-    /// Register (or replace) a tool with explicit [`RegistrationOptions`]
+    /// Register a tool with explicit [`RegistrationOptions`]
     /// (currently the `parallel_safe` segment-planner flag).
+    /// Duplicate names are refused as in
+    /// [`Self::register_with_handler`].
     pub fn register_with_handler_opts(
         &self,
         spec: ToolSpec,
@@ -149,6 +158,12 @@ impl HermesToolRegistry {
     ) -> ContractsResult<()> {
         let spec = validate_and_normalize_spec(spec)?;
         let mut tools = self.tools.write().map_err(poisoned)?;
+        if tools.contains_key(&spec.name) {
+            return Err(ContractsError::InvalidInput(format!(
+                "tool '{}' is already registered; duplicate registration refused",
+                spec.name
+            )));
+        }
         tools.insert(
             spec.name.clone(),
             RegisteredTool {
@@ -158,6 +173,23 @@ impl HermesToolRegistry {
             },
         );
         Ok(())
+    }
+
+    /// Shared handle to the live tool map, for handlers that must
+    /// register further tools after registration returns (lazy MCP
+    /// discovery registers a server's real tools on first use).
+    /// Writes through the handle take the same lock and the same
+    /// duplicate/collision rules as [`Self::register_with_handler`];
+    /// see [`register_many_atomic`]. Weak form of the handle: an
+    /// `Arc` clone inside a handler stored in the map itself would cycle
+    /// (map → handler → map) and keep the map — and everything it
+    /// owns — alive after the registry is dropped. Handlers hold
+    /// the weak form and upgrade per use; dispatch only runs while
+    /// the registry is alive, so the upgrade succeeds then.
+    pub(crate) fn shared_tools_weak(
+        &self,
+    ) -> std::sync::Weak<RwLock<HashMap<String, RegisteredTool>>> {
+        Arc::downgrade(&self.tools)
     }
 
     /// Whether `name` (legacy aliases canonicalized) registered as
@@ -256,6 +288,49 @@ pub async fn execute_sequential(registry: &dyn ToolRegistry, calls: Vec<ToolCall
 
 fn poisoned<T>(_: T) -> ContractsError {
     ContractsError::Backend("tool registry lock poisoned".to_string())
+}
+
+/// Insert a batch of tools into `tools_map` atomically: every spec
+/// is validated and every name is checked against both the batch
+/// itself and the current map before anything is inserted. Any
+/// collision (duplicate within the batch, or a name already
+/// registered) refuses the whole batch with
+/// [`ContractsError::InvalidInput`] listing the colliding names —
+/// a partial registration would leave a toolset half-wired.
+pub(crate) fn register_many_atomic(
+    tools_map: &Arc<RwLock<HashMap<String, RegisteredTool>>>,
+    items: Vec<(ToolSpec, ToolHandler, RegistrationOptions)>,
+) -> ContractsResult<()> {
+    let mut validated: Vec<(ToolSpec, ToolHandler, RegistrationOptions)> =
+        Vec::with_capacity(items.len());
+    for (spec, handler, options) in items {
+        validated.push((validate_and_normalize_spec(spec)?, handler, options));
+    }
+    let mut tools = tools_map.write().map_err(poisoned)?;
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut collisions: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (spec, _, _) in &validated {
+        if !seen.insert(spec.name.as_str()) || tools.contains_key(&spec.name) {
+            collisions.insert(spec.name.clone());
+        }
+    }
+    if !collisions.is_empty() {
+        return Err(ContractsError::InvalidInput(format!(
+            "tool name collision(s): {}; no tools from this batch were registered",
+            collisions.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    for (spec, handler, options) in validated {
+        tools.insert(
+            spec.name.clone(),
+            RegisteredTool {
+                spec,
+                handler: Some(handler),
+                parallel_safe: options.parallel_safe,
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Validate a spec at registration, mirroring Python `register`: the name
@@ -503,7 +578,9 @@ fn stamp_unknown_warning(envelope_value: &mut Value, spec_name: &str, check: &Ar
 #[async_trait::async_trait]
 impl ToolRegistry for HermesToolRegistry {
     /// Register (or replace) a spec, preserving any handler already bound
-    /// under that name. Use `register_with_handler` to bind a callable.
+    /// under that name — the contracts trait's register-(or-replace)
+    /// semantics. Use `register_with_handler` to bind a callable;
+    /// that path refuses duplicates (see `register_with_handler_opts`).
     fn register(&self, spec: ToolSpec) -> ContractsResult<()> {
         let spec = validate_and_normalize_spec(spec)?;
         let mut tools = self.tools.write().map_err(poisoned)?;
@@ -654,6 +731,34 @@ mod tests {
         bad_params.parameters = json!(["not", "an", "object"]);
         let err = registry.register(bad_params).unwrap_err();
         assert!(err.to_string().contains("must be an object"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_registration_is_refused_and_original_preserved() {
+        let registry = HermesToolRegistry::new();
+        let handler = || handler_fn(|_args: Value| async move { Ok(json!({"content": "ran"})) });
+        registry
+            .register_with_handler(spec("dup"), handler())
+            .expect("first registration");
+        let err = registry
+            .register_with_handler(spec("dup"), handler())
+            .expect_err("duplicate registration must be refused");
+        assert!(
+            matches!(err, ContractsError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("dup"),
+            "error names the tool: {err}"
+        );
+        // The original registration is untouched, not replaced.
+        assert_eq!(
+            registry.describe("dup").expect("spec").description,
+            "tool dup"
+        );
+        registry
+            .register(spec("fresh"))
+            .expect("new name registers");
     }
 
     #[test]

@@ -38,7 +38,7 @@ use hermes_media::video_gen::{
 use serde_json::{Value, json};
 
 use crate::image_generate::{
-    ProviderEndpoint, download_best_effort, inline_local_sources, safe_prefix,
+    ProviderEndpoint, download_best_effort, ensure_dir_confined, inline_local_sources, safe_prefix,
     validate_cache_confined,
 };
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
@@ -70,6 +70,9 @@ pub struct VideoGenToolConfig {
     pub poll_interval: Duration,
     /// FAL queue poll budget (tests shrink).
     pub max_polls: usize,
+    /// DNS resolver for provider-returned result URLs; `None` uses the
+    /// system resolver ([`crate::url_guard::validate_public_https_url`]).
+    pub dns_resolver: Option<Arc<crate::url_guard::DnsResolver>>,
 }
 
 impl VideoGenToolConfig {
@@ -88,6 +91,7 @@ impl VideoGenToolConfig {
             profile_home,
             poll_interval: FAL_POLL_INTERVAL,
             max_polls: FAL_VIDEO_MAX_POLLS,
+            dns_resolver: None,
         }
     }
 }
@@ -467,7 +471,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
             &aspect_raw,
         );
     }
-    if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir) {
+    if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir).await {
         return video_error(&message, "io_error", "fal", "", &prompt, &aspect_raw);
     }
     let base = if endpoint.base_url.trim().is_empty() {
@@ -515,15 +519,23 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
         VIDEO_DOWNLOAD_MAX_BYTES,
         VIDEO_DOWNLOAD_TIMEOUT,
         "video",
+        config.dns_resolver.as_deref(),
     )
     .await
     {
         Some((bytes, ext)) => {
             let dir = config.cache_dir.join(GENERATED_VIDEO_KIND);
-            let prefix = safe_prefix("fal", &result.model, "video");
-            match save_bytes(&dir, &prefix, &ext, &bytes) {
-                Ok(path) => path.to_string_lossy().into_owned(),
-                Err(_) => result.video.clone(),
+            if ensure_dir_confined(&config.profile_home, &dir)
+                .await
+                .is_err()
+            {
+                result.video.clone()
+            } else {
+                let prefix = safe_prefix("fal", &result.model, "video");
+                match save_bytes(&dir, &prefix, &ext, &bytes) {
+                    Ok(path) => path.to_string_lossy().into_owned(),
+                    Err(_) => result.video.clone(),
+                }
             }
         }
         None => result.video.clone(),
@@ -634,6 +646,9 @@ mod tests {
             profile_home: profile.to_path_buf(),
             poll_interval: Duration::ZERO,
             max_polls: 5,
+            dns_resolver: Some(Arc::new(|_host: String| {
+                Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
+            })),
         }
     }
 

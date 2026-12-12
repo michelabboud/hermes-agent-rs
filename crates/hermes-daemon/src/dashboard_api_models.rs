@@ -315,6 +315,45 @@ fn aux_known_slots(config: &Value) -> BTreeSet<String> {
     known
 }
 
+/// Validate one slot assignment without writing anything. The
+/// batch handler runs this over every entry before applying any, so
+/// a rejected later entry leaves no earlier entry's `.env` write
+/// (or config change) behind. Checks mirror `apply_aux_entry`.
+fn validate_aux_entry(entry: &Value, known: &BTreeSet<String>) -> ApiResult<()> {
+    let task = str_of(entry, "task");
+    if task.is_empty() {
+        return Err(bad("missing auxiliary task"));
+    }
+    if !known.contains(&task) {
+        return Err(bad(format!("unknown auxiliary task: {task}")));
+    }
+    if str_of(entry, "provider").is_empty() {
+        return Err(bad("provider required for auxiliary"));
+    }
+    if let Some(effort_value) = entry.get("reasoning_effort") {
+        match effort_value {
+            Value::Null => {}
+            Value::String(s) if s.trim().is_empty() => {}
+            Value::String(s) => {
+                let lowered = s.trim().to_ascii_lowercase();
+                if !REASONING_EFFORTS.contains(&lowered.as_str()) {
+                    return Err(bad(format!(
+                        "reasoning_effort must be one of: {}",
+                        REASONING_EFFORTS.join(", ")
+                    )));
+                }
+            }
+            _ => return Err(bad("reasoning_effort must be a string or null")),
+        }
+    }
+    if let Some(key_value) = entry.get("api_key")
+        && key_value.as_str().is_none()
+    {
+        return Err(bad("api_key must be a string"));
+    }
+    Ok(())
+}
+
 /// Apply one slot assignment onto `aux` (mutable `auxiliary` object).
 /// `entry` fields: task, provider, model, base_url, reasoning_effort?, api_key?
 fn apply_aux_entry(
@@ -505,6 +544,22 @@ pub async fn put_auxiliary(
     }
     if entries.is_empty() {
         return bad("no auxiliary assignments supplied");
+    }
+    // Validate the whole batch before any write (M8):
+    // `apply_aux_entry` persists `api_key` to `.env` as it goes, so
+    // applying entries one by one would leave an earlier key
+    // persisted when a later entry is rejected. The config flock
+    // above stays held across validation and application.
+    for entry in &entries {
+        if !entry.is_object() {
+            return bad("auxiliary assignment must be an object");
+        }
+        if str_of(entry, "task") == "__reset__" {
+            continue;
+        }
+        if let Err(e) = validate_aux_entry(entry, &known) {
+            return e;
+        }
     }
     for entry in &entries {
         if !entry.is_object() {
@@ -2797,6 +2852,68 @@ mod tests {
         assert!(
             env_text.contains("HERMES_AUX_VISION_API_KEY=aux-secret-key-1"),
             ".env carries the key: {env_text}"
+        );
+    }
+
+    /// Regression (M8): a partially invalid auxiliary batch writes
+    /// nothing. The first entry carries an `api_key` (persisted to
+    /// `.env` on apply); when a later entry is rejected the whole
+    /// batch must leave `.env` and `config.yaml` byte-identical.
+    #[tokio::test]
+    async fn aux_put_invalid_batch_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-x\n",
+        )
+        .expect("seed config");
+        std::fs::write(dir.path().join(".env"), "EXISTING=keep-me\n").expect("seed env");
+        let env_before = std::fs::read(dir.path().join(".env")).expect(".env before");
+        let config_before = std::fs::read(dir.path().join("config.yaml")).expect("config before");
+        let state = test_state(dir.path());
+        let first = json!({
+            "task": "vision", "provider": "anthropic", "model": "claude-x",
+            "api_key": "batch-test-key-must-not-persist",
+        });
+        // Unknown task second: allowlist rejection of the batch.
+        let resp = put_auxiliary(
+            State(state.clone()),
+            uri("/api/model/auxiliary"),
+            Json(json!({ "tasks": [
+                first.clone(),
+                { "task": "nope", "provider": "x", "model": "y" },
+            ] })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = body_json(resp).await;
+        assert!(
+            std::fs::read(dir.path().join(".env")).expect(".env after") == env_before,
+            ".env must be unchanged after a rejected batch"
+        );
+        assert!(
+            std::fs::read(dir.path().join("config.yaml")).expect("config after") == config_before,
+            "config must be unchanged after a rejected batch"
+        );
+        // Invalid reasoning_effort second: value rejection of the batch.
+        let resp = put_auxiliary(
+            State(state.clone()),
+            uri("/api/model/auxiliary"),
+            Json(json!({ "tasks": [
+                first,
+                { "task": "mcp", "provider": "auto", "model": "", "reasoning_effort": "bogus" },
+            ] })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = body_json(resp).await;
+        assert!(
+            std::fs::read(dir.path().join(".env")).expect(".env after 2") == env_before,
+            ".env must be unchanged after a rejected batch"
+        );
+        assert!(
+            std::fs::read(dir.path().join("config.yaml")).expect("config after 2") == config_before,
+            "config must be unchanged after a rejected batch"
         );
     }
 

@@ -383,6 +383,21 @@ impl Agent {
         self.cancel.clone()
     }
 
+    /// Owner-scope fingerprint bound into an API-scoped session id
+    /// (`api-owner:<fingerprint16>:<raw>`; see
+    /// `hermes_gateway::api_server::scoped_store_session_id`). The
+    /// fingerprint is a hash prefix of the caller principal scope,
+    /// never credential material. Non-API session ids carry no
+    /// owner scope and load exactly as before.
+    fn scoped_owner_fingerprint(session_id: &SessionId) -> Option<&str> {
+        let rest = session_id.as_str().strip_prefix("api-owner:")?;
+        let (fingerprint, remainder) = rest.split_once(':')?;
+        if fingerprint.is_empty() || remainder.is_empty() {
+            return None;
+        }
+        Some(fingerprint)
+    }
+
     /// Cancel any in-flight turn at its next boundary check.
     pub fn interrupt(&self) {
         self.cancel.cancel();
@@ -427,6 +442,16 @@ impl Agent {
         let persisted_text = persisted_user_text(user_message, images);
         // Persist-before-execute fence: session row + user message are
         // durable before the first model call below.
+        // Owner binding (Hexe #5 H2): a principal-scoped API
+        // session stamps its owner fingerprint as the session_key
+        // on first ensure (the store keeps the first non-null
+        // value), so the persisted row records which principal
+        // scope owns this transcript. The transcript load below
+        // reads only this scoped session_id's rows — a caller
+        // whose principal scope differs resolves to a different
+        // scoped id and never loads this history.
+        let owner_session_key = Self::scoped_owner_fingerprint(session_id)
+            .map(|fingerprint| format!("api-owner:{fingerprint}"));
         self.session
             .ensure_session(EnsureSessionRequest {
                 session_id: session_id.clone(),
@@ -434,7 +459,7 @@ impl Agent {
                 parent_session_id: None,
                 model: Some(self.config.model.clone()),
                 user_id: None,
-                session_key: None,
+                session_key: owner_session_key,
             })
             .await?;
         self.session
@@ -1539,5 +1564,32 @@ mod tests {
         );
         assert_eq!(persisted_user_text("cap", &[]), "cap");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_owner_fingerprint_parses_only_api_scoped_ids() {
+        assert_eq!(
+            Agent::scoped_owner_fingerprint(&SessionId::new("api-owner:0123456789abcdef:sess-1")),
+            Some("0123456789abcdef")
+        );
+        // Non-API sessions carry no owner scope.
+        assert_eq!(
+            Agent::scoped_owner_fingerprint(&SessionId::new("cli-sess")),
+            None
+        );
+        assert_eq!(
+            Agent::scoped_owner_fingerprint(&SessionId::new("api-0123456789abcdef")),
+            None
+        );
+        // Malformed scoped ids (empty fingerprint or raw remainder)
+        // bind no owner rather than a partial scope.
+        assert_eq!(
+            Agent::scoped_owner_fingerprint(&SessionId::new("api-owner::sess")),
+            None
+        );
+        assert_eq!(
+            Agent::scoped_owner_fingerprint(&SessionId::new("api-owner:abc:")),
+            None
+        );
     }
 }

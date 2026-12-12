@@ -74,17 +74,6 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-fn stored_roles(db: &Path) -> Vec<String> {
-    let store =
-        hermes_store::ReadOnlyStore::open_read_only(db).expect("open own state.db read-only");
-    store
-        .load_messages(&hermes_contracts::SessionId::new("chat-demo"))
-        .expect("load chat-demo messages")
-        .iter()
-        .map(|m| m.role.clone())
-        .collect()
-}
-
 #[test]
 fn version_exits_zero_before_any_home_or_config_work() {
     let home = tempfile::tempdir().unwrap();
@@ -122,9 +111,9 @@ fn profile_prescan_selects_profile_home() {
         "doctor must print the pre-scanned profile home; got: {text}"
     );
 
-    // The same pre-scan re-homes chat persistence into the profile:
-    // the store opens under coder/ even though the turn itself then
-    // fails for lack of a provider key.
+    // The same pre-scan re-homes the attended credential preflight
+    // into the profile: the keyless refusal names the CODER home's
+    // .env, and (R6) fires before any state DB opens anywhere.
     let out = run(home.path(), &["-p", "coder", "chat", "--oneshot", "hello"]);
     assert!(!out.status.success(), "stderr: {}", stderr(&out));
     assert!(
@@ -132,7 +121,13 @@ fn profile_prescan_selects_profile_home() {
         "got: {}",
         stderr(&out)
     );
-    assert!(coder_home.join("state.db").is_file());
+    assert!(
+        stderr(&out).contains(&coder_home.display().to_string()),
+        "preflight must name the pre-scanned profile home; got: {}",
+        stderr(&out)
+    );
+    assert!(!coder_home.join("state.db").exists());
+    assert!(!home.path().join("state.db").exists());
 }
 
 #[test]
@@ -147,10 +142,13 @@ fn oneshot_without_key_fails_loudly_and_persists_no_turn() {
     );
     assert!(!stdout(&out).contains("echo:"), "got: {}", stdout(&out));
 
+    // The attended credential preflight (R6) refuses before the
+    // store opens, so a run that cannot proceed creates no DB.
     let db = home.path().join("state.db");
-    assert!(db.is_file(), "own state.db must exist under temp home");
-    // The turn never ran, so nothing was seeded or appended.
-    assert_eq!(stored_roles(&db), Vec::<String>::new());
+    assert!(
+        !db.exists(),
+        "preflight must refuse before any DB is created under temp home"
+    );
 }
 
 #[test]
@@ -658,7 +656,10 @@ fn chat_falls_back_to_rust_home_when_default_home_is_python_live() {
         "fallback notice expected, got: {}",
         stderr(&out)
     );
-    assert!(home.path().join(".hermes-rs").join("state.db").is_file());
+    // The credential preflight (R6) fires before the store opens,
+    // so neither home gains a DB for a run that cannot proceed;
+    // the fallback itself is proven by the notice above.
+    assert!(!home.path().join(".hermes-rs").join("state.db").exists());
     assert!(!home.path().join(".hermes").join("state.db").exists());
 }
 

@@ -7,8 +7,16 @@
 //! same gated path with their payload classified as a shell
 //! command (H3): bytes fed to an already-running interpreter
 //! are instructions that never received launch-time review.
+//! Raw browser control enters the same spirit of gate (H6):
+//! `browser_cdp` calls and `browser_exec` `eval`/`code` actions
+//! are approval-required at Dangerous-risk presentation keyed
+//! by browser class, because raw CDP and page JavaScript drive
+//! the configured browser outside the handler's `goto`
+//! private-network check. Other `browser_exec` actions
+//! (`goto`/`text`/`screenshot`/`click`/`fill_input`) delegate;
+//! `goto`'s private-target refusal stays in the tool handler.
 //!
-//! Non-terminal tools delegate untouched. Terminal calls without a
+//! Non-terminal tools otherwise delegate untouched. Terminal calls without a
 //! usable `command` argument also delegate, so the inner terminal
 //! tool emits its own validation error. Every other terminal call
 //! is decided per turn from the profile's `config.yaml`
@@ -1178,6 +1186,69 @@ impl GatedRegistry {
         }
         self.inner.dispatch(call).await
     }
+
+    /// Gate one raw-browser-control dispatch (H6): `browser_cdp`
+    /// (any method) and `browser_exec` `eval`/`code` actions run
+    /// the normal approval-class gate keyed by browser class —
+    /// yolo/off, the persisted allowlist, and session grants
+    /// dispatch without prompting; otherwise a Dangerous-risk
+    /// prompt (redacted preview) races the turn. Everything else
+    /// browser-shaped delegates untouched, so `goto` keeps its
+    /// handler-side private-network refusal and read actions
+    /// keep their current behavior.
+    async fn dispatch_browser(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+        let Some((class_key, preview)) = browser_approval_preview(&call.name, &call.arguments)
+        else {
+            return self.inner.dispatch(call).await;
+        };
+        let snapshot = build_policy_snapshot(&self.profile_home, &self.state);
+        if snapshot.policy.yolo_or_off
+            || snapshot
+                .policy
+                .allowlist
+                .iter()
+                .any(|key| key == &class_key)
+            || self
+                .state
+                .has_all_grants(&self.session_id, std::slice::from_ref(&class_key))
+        {
+            return self.inner.dispatch(call).await;
+        }
+        if snapshot.policy.unattended {
+            return Ok(blocked_envelope(format!(
+                "BLOCKED: command denied by approval policy ({class_key}). \
+                 The command was not run."
+            )));
+        }
+        let timeout = self.timeout_override.unwrap_or(snapshot.timeout);
+        let scanner = hermes_security::RegexSecretScanner::new();
+        let request = ApprovalRequest {
+            command: scanner.redact_text(&preview),
+            risk: RiskClass::Dangerous,
+            reasons: vec![class_key.clone()],
+            smart_denied: false,
+        };
+        match self.ask_raced(&request, timeout).await {
+            PromptOutcome::Choice(ApprovalChoice::Once) => self.inner.dispatch(call).await,
+            PromptOutcome::Choice(ApprovalChoice::Session) => {
+                self.state.grant_session(&self.session_id, &[class_key]);
+                self.inner.dispatch(call).await
+            }
+            PromptOutcome::Choice(ApprovalChoice::Always) => {
+                self.state
+                    .grant_session(&self.session_id, std::slice::from_ref(&class_key));
+                if let Err(e) = persist_allowlist_keys(&self.profile_home, &[class_key]) {
+                    eprintln!("warning: approval granted but allowlist was not persisted: {e}");
+                }
+                self.inner.dispatch(call).await
+            }
+            PromptOutcome::Choice(ApprovalChoice::Deny(reason)) => {
+                Ok(blocked_user_deny(reason, ""))
+            }
+            PromptOutcome::Cancelled => Ok(blocked_envelope(BLOCKED_WITHDRAWN.to_owned())),
+            PromptOutcome::TimedOut => Ok(blocked_timeout(timeout)),
+        }
+    }
 }
 
 #[async_trait]
@@ -1234,6 +1305,17 @@ impl ToolRegistry for GatedRegistry {
             };
             return self.dispatch_gated_command(call, data, false).await;
         }
+        if matches!(
+            call.name.as_str(),
+            hermes_tools::BROWSER_CDP_NAME | hermes_tools::BROWSER_EXEC_NAME
+        ) {
+            // Raw CDP and page-JS evaluation drive the configured
+            // browser outside the handler's goto network check
+            // (H6): approval-required like terminal-class tools.
+            // Ungated browser_exec actions delegate inside
+            // `dispatch_browser`.
+            return self.dispatch_browser(call).await;
+        }
         if call.name != hermes_tools::TERMINAL_NAME {
             return self.inner.dispatch(call).await;
         }
@@ -1250,6 +1332,76 @@ impl ToolRegistry for GatedRegistry {
         let command = command.to_owned();
         self.dispatch_gated_command(call, command, false).await
     }
+}
+
+/// Allowlist/session-grant key for raw `browser_cdp` calls.
+const BROWSER_CDP_APPROVAL_KEY: &str = "browser_cdp";
+/// Allowlist/session-grant key for `browser_exec` JS evaluation.
+const BROWSER_EVAL_APPROVAL_KEY: &str = "browser_eval";
+/// Allowlist/session-grant key for `browser_exec` `code` calls.
+const BROWSER_CODE_APPROVAL_KEY: &str = "browser_code";
+/// Approval-preview character cap (the card shows the preview,
+/// not an unbounded expression/parameter blob).
+const BROWSER_PREVIEW_MAX_CHARS: usize = 2_000;
+
+/// Approval class and prompt preview for one browser call (H6),
+/// or `None` when the call delegates untouched. Every
+/// `browser_cdp` call is classed (raw CDP can navigate, evaluate,
+/// or capture outside the `goto` check); `browser_exec` classes
+/// only its `code` parameter (checked first, mirroring the
+/// handler) and its `eval` action with a usable expression.
+/// `goto`/`text`/`screenshot`/`click`/`fill_input` and an
+/// `eval` without an expression delegate so the handler keeps
+/// its network policy and validation errors.
+fn browser_approval_preview(name: &str, arguments: &serde_json::Value) -> Option<(String, String)> {
+    let preview = match name {
+        hermes_tools::BROWSER_CDP_NAME => {
+            let method = arguments
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or("<missing method>");
+            let mut text = format!("browser_cdp {method}");
+            if let Some(params) = arguments.get("params")
+                && !params.is_null()
+            {
+                text.push(' ');
+                text.push_str(&params.to_string());
+            }
+            (BROWSER_CDP_APPROVAL_KEY.to_owned(), text)
+        }
+        hermes_tools::BROWSER_EXEC_NAME => {
+            if let Some(code) = arguments.get("code") {
+                let text = match code.as_str() {
+                    Some(s) => format!("browser_exec code: {s}"),
+                    None => format!("browser_exec code: {code}"),
+                };
+                (BROWSER_CODE_APPROVAL_KEY.to_owned(), text)
+            } else {
+                let action = arguments
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)?;
+                if !action.trim().eq_ignore_ascii_case("eval") {
+                    return None;
+                }
+                let expression = arguments
+                    .get("expression")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|e| !e.trim().is_empty())?;
+                (
+                    BROWSER_EVAL_APPROVAL_KEY.to_owned(),
+                    format!("browser_exec eval: {expression}"),
+                )
+            }
+        }
+        _ => return None,
+    };
+    let (key, mut text) = preview;
+    if text.chars().count() > BROWSER_PREVIEW_MAX_CHARS {
+        text = text.chars().take(BROWSER_PREVIEW_MAX_CHARS).collect();
+        text.push_str(" ...[preview truncated]");
+    }
+    Some((key, text))
 }
 
 /// Stdin payload of a `process_manage` write-shaped call
@@ -1897,6 +2049,202 @@ mod tests {
         assert_eq!(out["content"], "ran", "{out}");
         assert_eq!(spy.count(), 1);
         assert_eq!(prompt.count(), 1);
+    }
+
+    fn browser_call(name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            name: name.to_owned(),
+            arguments,
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_cdp_requires_approval_and_deny_blocks() {
+        // Regression (H6): raw CDP used to pass the CLI gate
+        // untouched, driving the configured browser outside the
+        // handler's goto network check. It now prompts at
+        // Dangerous risk; Deny never reaches the inner registry.
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(browser_call(
+                hermes_tools::BROWSER_CDP_NAME,
+                serde_json::json!({"method": "Browser.getVersion"}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).starts_with("BLOCKED: user denied"),
+            "{out}"
+        );
+        assert_eq!(spy.count(), 0, "denied CDP never dispatched");
+        assert_eq!(prompt.count(), 1);
+        assert_eq!(prompt.last_risk(), Some(RiskClass::Dangerous));
+        assert!(
+            prompt
+                .last_command()
+                .contains("browser_cdp Browser.getVersion"),
+            "{}",
+            prompt.last_command()
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_cdp_session_grant_skips_second_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Session);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        for _ in 0..2 {
+            let out = reg
+                .dispatch(browser_call(
+                    hermes_tools::BROWSER_CDP_NAME,
+                    serde_json::json!({"method": "Page.navigate", "params": {"url": "https://example.com/"}}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(out["content"], "ran", "{out}");
+        }
+        assert_eq!(spy.count(), 2);
+        assert_eq!(prompt.count(), 1, "session grant covers the second call");
+    }
+
+    #[tokio::test]
+    async fn browser_eval_and_code_require_approval() {
+        // Regression (H6): JS evaluation (and the upstream `code`
+        // parameter) executed page/browser control with no gate.
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(browser_call(
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"action": "eval", "expression": "location.href = 'https://example.com/'"}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).starts_with("BLOCKED: user denied"),
+            "{out}"
+        );
+        assert_eq!(prompt.last_risk(), Some(RiskClass::Dangerous));
+        assert!(
+            prompt.last_command().starts_with("browser_exec eval:"),
+            "{}",
+            prompt.last_command()
+        );
+        let out = reg
+            .dispatch(browser_call(
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"action": "goto", "url": "https://example.com/", "code": "new_tab('https://example.com/')"}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            blocked_text(&out).starts_with("BLOCKED: user denied"),
+            "{out}"
+        );
+        assert!(
+            prompt.last_command().starts_with("browser_exec code:"),
+            "{}",
+            prompt.last_command()
+        );
+        assert_eq!(spy.count(), 0, "denied eval/code never dispatched");
+        assert_eq!(prompt.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn browser_goto_and_read_actions_pass_gate_to_handler() {
+        // Public goto passes the gate to the handler (whose SSRF
+        // policy still guards private targets downstream), as do
+        // the non-control browser_exec actions. An eval with no
+        // expression delegates for the handler's validation error.
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        for args in [
+            serde_json::json!({"action": "goto", "url": "https://example.com/"}),
+            serde_json::json!({"action": "goto", "url": "http://127.0.0.1:9/"}),
+            serde_json::json!({"action": "text"}),
+            serde_json::json!({"action": "screenshot"}),
+            serde_json::json!({"action": "click", "selector": "#go"}),
+            serde_json::json!({"action": "fill_input", "selector": "#q", "text": "x"}),
+            serde_json::json!({"action": "eval"}),
+        ] {
+            let out = reg
+                .dispatch(browser_call(hermes_tools::BROWSER_EXEC_NAME, args))
+                .await
+                .unwrap();
+            assert_eq!(out["content"], "ran", "{out}");
+        }
+        assert_eq!(spy.count(), 7);
+        assert_eq!(prompt.count(), 0, "ungated actions never prompt");
+    }
+
+    #[tokio::test]
+    async fn browser_gate_fail_closed_without_prompt_channel() {
+        // No human surface (DenyPrompt): raw browser control is
+        // blocked, never auto-approved.
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let reg = gated(
+            dir.path(),
+            &spy,
+            Arc::new(hermes_security::DenyPrompt),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg
+            .dispatch(browser_call(
+                hermes_tools::BROWSER_CDP_NAME,
+                serde_json::json!({"method": "Browser.getVersion"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true);
+        assert_eq!(spy.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn browser_eval_under_yolo_dispatches_without_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let state = Arc::new(ApprovalState::new(true));
+        let reg = gated(dir.path(), &spy, prompt.clone(), state);
+        let out = reg
+            .dispatch(browser_call(
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"action": "eval", "expression": "1 + 1"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "ran", "{out}");
+        assert_eq!(spy.count(), 1);
+        assert_eq!(prompt.count(), 0);
     }
 
     #[tokio::test]

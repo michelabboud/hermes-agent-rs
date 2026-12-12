@@ -13,7 +13,8 @@
 
 use crate::error::{MediaError, Result};
 use crate::transport::{
-    HttpBody, HttpRequest, HttpTransport, MultipartPart, auth_header, join_url, validate_base_url,
+    HttpBody, HttpRequest, HttpTransport, MultipartPart, PinnedResolutions, auth_header, join_url,
+    validate_base_url,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -334,6 +335,15 @@ pub const FAL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 pub const FAL_MAX_POLLS: usize = 300;
 /// FAL video poll budget: 450 polls at 2s = 900s (upstream OpenAI-compat deadline).
 pub const FAL_VIDEO_MAX_POLLS: usize = 450;
+/// FAL image queue wall-clock deadline across submit, sleeps, and poll
+/// I/O (matches the 300x2s upstream budget). The attempt cap alone does
+/// not bound wall time when poll I/O is slow.
+pub const FAL_POLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+/// FAL video queue wall-clock deadline (matches the 450x2s budget).
+pub const FAL_VIDEO_POLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(900);
+/// HTTPS hosts always approved for authenticated FAL queue requests, in
+/// addition to the operator-configured base host.
+pub const FAL_APPROVED_HOSTS: [&str; 2] = ["queue.fal.run", "fal.run"];
 /// Inlined source budget in data-URL chars (upstream `_FAL_INLINE_BUDGET`).
 pub const FAL_INLINE_BUDGET: usize = 3_500_000;
 /// Delivery-image download cap (upstream `save_url_image` max_bytes).
@@ -359,6 +369,226 @@ pub fn size_for_openai(aspect: &str) -> &'static str {
         "landscape" => "1536x1024",
         "portrait" => "1024x1536",
         _ => "1024x1024",
+    }
+}
+
+/// DNS resolution seam for untrusted fetch URLs: host name in, resolved
+/// addresses out. Mirrors `hermes-tools` `url_guard::DnsResolver` (this
+/// crate cannot depend on `hermes-tools`); tests inject fixed answers.
+pub type HostResolver = dyn Fn(
+        String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<Vec<std::net::IpAddr>, String>>
+                + Send,
+        >,
+    > + Send
+    + Sync;
+
+/// System resolver: blocking `to_socket_addrs` on the blocking pool.
+pub fn system_host_resolver() -> std::sync::Arc<HostResolver> {
+    std::sync::Arc::new(|host: String| {
+        Box::pin(async move {
+            use std::net::ToSocketAddrs as _;
+            tokio::task::spawn_blocking(move || {
+                (host.as_str(), 443u16)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.map(|a| a.ip()).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("dns worker failed: {e}"))?
+        })
+    })
+}
+
+/// Whether `ip` is a globally routable public address. Mirrors the
+/// `hermes-tools` `url_guard` range list (loopback, private, link-local,
+/// CGNAT, multicast, documentation, benchmarking, reserved refused).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (18..=19).contains(&b))
+                || a >= 240)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff && {
+                    let embedded = std::net::Ipv4Addr::from([
+                        (seg[6] >> 8) as u8,
+                        (seg[6] & 0xff) as u8,
+                        (seg[7] >> 8) as u8,
+                        (seg[7] & 0xff) as u8,
+                    ]);
+                    !is_public_ip(std::net::IpAddr::V4(embedded))
+                })
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020)
+                || (seg[0] & 0xffc0) == 0xfec0)
+        }
+    }
+}
+
+/// Host-only form of [`validate_public_fetch_url_pinned`].
+pub async fn validate_public_fetch_url(url: &str, resolver: &HostResolver) -> Result<String> {
+    Ok(validate_public_fetch_url_pinned(url, resolver).await?.0)
+}
+
+/// Validate an untrusted fetch URL before any request is sent: https
+/// only, no userinfo, no IP-literal host, no localhost/metadata
+/// hostname, and every resolved address public. Error details never
+/// echo the URL or any userinfo in it. Returns the lowercase host,
+/// the validated addresses, and the URL's explicit port (443 when
+/// absent) so the caller can pin the fetch to exactly the addresses
+/// that were validated ([`HttpTransport::execute_pinned_limited`]) —
+/// validating and then letting the transport re-resolve the host
+/// would reopen the DNS-rebinding gap between check and connect.
+pub async fn validate_public_fetch_url_pinned(
+    url: &str,
+    resolver: &HostResolver,
+) -> Result<(String, Vec<std::net::IpAddr>, u16)> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        MediaError::InvalidArgument(if url.starts_with("http://") {
+            "source URL must use https (http is refused)".into()
+        } else {
+            "source URL must be an https URL".into()
+        })
+    })?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(MediaError::InvalidArgument("source URL has no host".into()));
+    }
+    if authority.contains('@') {
+        return Err(MediaError::InvalidArgument(
+            "source URL must not contain userinfo".into(),
+        ));
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let host = bracketed.split(']').next().unwrap_or("");
+        return Err(MediaError::InvalidArgument(
+            if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                "source URL host is an IP literal; named public hosts only".into()
+            } else {
+                "source URL host is malformed".into()
+            },
+        ));
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        return Err(MediaError::InvalidArgument(
+            "source URL host is empty or malformed".into(),
+        ));
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Err(MediaError::InvalidArgument(
+            "source URL host is an IP literal; named public hosts only".into(),
+        ));
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return Err(MediaError::InvalidArgument(
+            "source URL host is loopback and is refused".into(),
+        ));
+    }
+    if host == "metadata.google.internal" || host == "metadata.goog" {
+        return Err(MediaError::InvalidArgument(
+            "source URL host is a metadata endpoint and is refused".into(),
+        ));
+    }
+    let addrs = resolver(host.clone()).await.map_err(|e| {
+        MediaError::InvalidArgument(format!("source URL host {host:?} did not resolve: {e}"))
+    })?;
+    if addrs.is_empty() {
+        return Err(MediaError::InvalidArgument(format!(
+            "source URL host {host:?} did not resolve"
+        )));
+    }
+    for ip in &addrs {
+        if !is_public_ip(*ip) {
+            return Err(MediaError::InvalidArgument(format!(
+                "source URL host {host:?} resolves to a non-public address ({ip}) and is refused"
+            )));
+        }
+    }
+    let port = authority
+        .split(':')
+        .nth(1)
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(443);
+    Ok((host, addrs, port))
+}
+
+/// Lowercase host of an https base URL (`None` when unparseable).
+fn https_host_of(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    Some(host)
+}
+
+/// Approved hosts for authenticated FAL queue follow-up URLs: the
+/// configured base host plus [`FAL_APPROVED_HOSTS`].
+fn fal_approved_hosts(base_url: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = FAL_APPROVED_HOSTS.iter().map(|h| h.to_string()).collect();
+    if let Some(host) = https_host_of(base_url)
+        && !hosts.contains(&host)
+    {
+        hosts.push(host);
+    }
+    hosts
+}
+
+/// Refuse a provider-supplied queue URL that is not https on an
+/// approved FAL origin. Named error; the URL itself is never echoed
+/// (it may carry userinfo).
+fn validate_fal_queue_url(
+    url: &str,
+    approved: &[String],
+    provider: &str,
+    what: &str,
+) -> Result<()> {
+    let ok = https_host_of(url).is_some_and(|h| approved.contains(&h));
+    if ok {
+        Ok(())
+    } else {
+        Err(MediaError::invalid_response(
+            provider,
+            format!("{what} is not on an approved fal origin; refusing to send credentials"),
+        ))
     }
 }
 
@@ -391,8 +621,10 @@ pub(crate) async fn fal_submit_and_wait(
     payload: serde_json::Value,
     poll_interval: std::time::Duration,
     max_polls: usize,
+    poll_deadline: std::time::Duration,
     provider: &str,
 ) -> Result<(serde_json::Value, String)> {
+    let started = std::time::Instant::now();
     let submit = HttpRequest {
         method: "POST".into(),
         url: join_url(base_url, endpoint),
@@ -427,10 +659,27 @@ pub(crate) async fn fal_submit_and_wait(
             MediaError::invalid_response(provider, "submit response missing response_url")
         })?
         .to_string();
+    // Authenticated follow-ups stay on approved fal origins: the
+    // configured base host plus queue.fal.run/fal.run. A foreign
+    // status/response URL is a named refusal before any credentialed
+    // request to it is made.
+    let approved = fal_approved_hosts(base_url);
+    validate_fal_queue_url(&status_url, &approved, provider, "status_url")?;
+    validate_fal_queue_url(&response_url, &approved, provider, "response_url")?;
     let mut completed = false;
     for _ in 0..max_polls {
+        let remaining = poll_deadline.checked_sub(started.elapsed());
+        let Some(remaining) = remaining.filter(|r| !r.is_zero()) else {
+            return Err(MediaError::invalid_response(
+                provider,
+                format!(
+                    "fal job exceeded poll deadline of {}s (endpoint {endpoint})",
+                    poll_deadline.as_secs()
+                ),
+            ));
+        };
         if !poll_interval.is_zero() {
-            tokio::time::sleep(poll_interval).await;
+            tokio::time::sleep(poll_interval.min(remaining)).await;
         }
         let poll = HttpRequest {
             method: "GET".into(),
@@ -981,6 +1230,7 @@ pub struct FalImageClient {
     configured_model: Option<String>,
     poll_interval: std::time::Duration,
     max_polls: usize,
+    poll_deadline: std::time::Duration,
     transport: std::sync::Arc<dyn HttpTransport>,
 }
 
@@ -998,6 +1248,7 @@ impl FalImageClient {
             configured_model,
             poll_interval: FAL_POLL_INTERVAL,
             max_polls: FAL_MAX_POLLS,
+            poll_deadline: FAL_POLL_DEADLINE,
             transport,
         })
     }
@@ -1006,6 +1257,12 @@ impl FalImageClient {
     pub fn with_poll(mut self, interval: std::time::Duration, max_polls: usize) -> Self {
         self.poll_interval = interval;
         self.max_polls = max_polls;
+        self
+    }
+
+    /// Wall-clock poll deadline across sleeps and I/O (tests shrink).
+    pub fn with_poll_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.poll_deadline = deadline;
         self
     }
 
@@ -1022,6 +1279,7 @@ impl FalImageClient {
             payload,
             self.poll_interval,
             self.max_polls,
+            self.poll_deadline,
             "fal",
         )
         .await?;
@@ -1322,11 +1580,14 @@ pub fn resolve_openai_image_tier(id: &str) -> (String, Option<String>, String) {
     }
 }
 
-/// Load one edit source to `(bytes, filename)`: `data:` decoded, http(s)
-/// fetched through the injected transport under the download cap.
+/// Load one edit source to `(bytes, filename)`: `data:` decoded, https
+/// fetched through the injected transport under the download cap after
+/// public-address validation (credentials, IP literals, metadata and
+/// privately-resolved hosts are refused before any fetch).
 async fn load_edit_source(
     transport: &dyn HttpTransport,
     source: &str,
+    resolver: &HostResolver,
 ) -> Result<(Vec<u8>, String)> {
     if let Some(rest) = source.strip_prefix("data:") {
         let (header, b64) = rest
@@ -1343,6 +1604,15 @@ async fn load_edit_source(
         return Ok((bytes, format!("image.{ext}")));
     }
     if source.starts_with("https://") || source.starts_with("http://") {
+        // Pin the fetch to the addresses validation just approved:
+        // the transport dials them for the URL's original host name
+        // instead of re-resolving, so a DNS answer flipped between
+        // the public-address check and the connect is never dialed.
+        let (host, addrs, port) = validate_public_fetch_url_pinned(source, resolver).await?;
+        let resolutions: PinnedResolutions = addrs
+            .into_iter()
+            .map(|ip| (host.clone(), std::net::SocketAddr::new(ip, port)))
+            .collect();
         let req = HttpRequest {
             method: "GET".into(),
             url: source.to_string(),
@@ -1350,7 +1620,7 @@ async fn load_edit_source(
             body: HttpBody::Empty,
         };
         let resp = transport
-            .execute_limited(&req, IMAGE_DOWNLOAD_MAX_BYTES)
+            .execute_pinned_limited(&req, resolutions, IMAGE_DOWNLOAD_MAX_BYTES)
             .await?;
         resp.require_success("openai")?;
         let name = source
@@ -1377,6 +1647,7 @@ pub struct OpenAiImageClient {
     base_url: String,
     api_key: Option<String>,
     default_tier: String,
+    source_resolver: std::sync::Arc<HostResolver>,
     transport: std::sync::Arc<dyn HttpTransport>,
 }
 
@@ -1392,8 +1663,15 @@ impl OpenAiImageClient {
             base_url: validate_base_url(base_url)?,
             api_key,
             default_tier: default_tier.into(),
+            source_resolver: system_host_resolver(),
             transport,
         })
+    }
+
+    /// Resolver for untrusted edit-source URLs (tests inject answers).
+    pub fn with_source_resolver(mut self, resolver: std::sync::Arc<HostResolver>) -> Self {
+        self.source_resolver = resolver;
+        self
     }
 }
 
@@ -1461,7 +1739,12 @@ impl ImageGenProvider for OpenAiImageClient {
             }
             let multi = sources.len() > 1;
             for source in &sources {
-                let (bytes, filename) = load_edit_source(self.transport.as_ref(), source).await?;
+                let (bytes, filename) = load_edit_source(
+                    self.transport.as_ref(),
+                    source,
+                    self.source_resolver.as_ref(),
+                )
+                .await?;
                 let ctype = filename
                     .rsplit('.')
                     .next()
@@ -1942,6 +2225,329 @@ mod tests {
         assert!(
             matches!(r, Err(MediaError::InvalidResponse{ref detail,..}) if detail.contains("OOM")),
             "got {r:?}"
+        );
+    }
+
+    fn fal_submit_urls(status_url: &str, response_url: &str) -> crate::transport::HttpResponse {
+        FakeTransport::json_response(
+            200,
+            serde_json::json!({
+                "request_id": "req-1",
+                "status_url": status_url,
+                "response_url": response_url,
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn fal_foreign_status_and_response_urls_refused_without_credentials() {
+        // Foreign status_url: refused before any follow-up request, so
+        // the fal secret is never sent to the foreign origin.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![fal_submit_urls(
+            "https://evil.example.test/status/req-1",
+            "https://queue.example.test/result/req-1",
+        )]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("fal-secret".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5);
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidResponse{ref detail,..}) if detail.contains("approved fal origin")),
+            "got {r:?}"
+        );
+        let captured = fake.captured();
+        assert_eq!(
+            captured.len(),
+            1,
+            "only the submit may be sent: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|req| !req.url.contains("evil.example.test")),
+            "foreign origin must never be contacted: {captured:?}"
+        );
+        assert!(
+            !format!("{r:?}").contains("fal-secret"),
+            "error must not leak the key: {r:?}"
+        );
+
+        // Foreign response_url with approved status_url: same refusal
+        // after COMPLETED, still no credentialed foreign request.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            fal_submit_urls(
+                "https://queue.example.test/status/req-1",
+                "https://evil.example.test/result/req-1",
+            ),
+            FakeTransport::json_response(200, serde_json::json!({"status":"COMPLETED"})),
+        ]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("fal-secret".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5);
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidResponse{ref detail,..}) if detail.contains("approved fal origin")),
+            "got {r:?}"
+        );
+        assert!(
+            fake.captured()
+                .iter()
+                .all(|req| !req.url.contains("evil.example.test")),
+            "foreign origin must never be contacted: {:?}",
+            fake.captured()
+        );
+
+        // http (non-TLS) queue URL on the approved host is refused too.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![fal_submit_urls(
+            "http://queue.example.test/status/req-1",
+            "https://queue.example.test/result/req-1",
+        )]));
+        let client = FalImageClient::new(
+            "https://queue.example.test",
+            Some("fal-secret".into()),
+            None,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_poll(std::time::Duration::ZERO, 5);
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidResponse{ref detail,..}) if detail.contains("approved fal origin")),
+            "got {r:?}"
+        );
+        assert_eq!(fake.captured().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fal_poll_deadline_expiry_is_named() {
+        // Wall-clock deadline fires long before the attempt budget:
+        // interval sleeps plus instant polls still expire by time.
+        let mut responses = vec![fal_submit("IN_QUEUE")];
+        for _ in 0..64 {
+            responses.push(FakeTransport::json_response(
+                200,
+                serde_json::json!({"status":"IN_PROGRESS"}),
+            ));
+        }
+        let fake = std::sync::Arc::new(FakeTransport::new(responses));
+        let client =
+            FalImageClient::new("https://queue.example.test", Some("k".into()), None, fake)
+                .unwrap()
+                .with_poll(std::time::Duration::from_millis(10), 1000)
+                .with_poll_deadline(std::time::Duration::from_millis(35));
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidResponse{ref detail,..}) if detail.contains("exceeded poll deadline")),
+            "got {r:?}"
+        );
+    }
+
+    fn resolver_returning(ip: &str) -> std::sync::Arc<HostResolver> {
+        let ip: std::net::IpAddr = ip.parse().unwrap();
+        std::sync::Arc::new(move |_host: String| Box::pin(async move { Ok(vec![ip]) }))
+    }
+
+    #[tokio::test]
+    async fn openai_edit_source_private_and_credentialed_refused_pre_fetch() {
+        // Privately-resolved source host: refused, nothing fetched and
+        // nothing uploaded to the edits endpoint.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![]));
+        let client = OpenAiImageClient::new(
+            "https://api.openai.test/v1",
+            Some("oa-secret".into()),
+            OPENAI_DEFAULT_IMAGE_MODEL,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_source_resolver(resolver_returning("127.0.0.1"));
+        let r = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                image_url: Some("https://internal.example.test/x.png".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(r, Err(MediaError::InvalidArgument(ref m)) if m.contains("non-public")),
+            "got {r:?}"
+        );
+        assert!(fake.captured().is_empty(), "refusal must precede fetch");
+
+        // Credentials, metadata, IP-literal, loopback and http sources
+        // are refused on shape alone (public resolver never consulted
+        // for the outcome) and never reach the transport or errors.
+        for source in [
+            "https://user:hunter2@images.example.test/x.png",
+            "https://169.254.169.254/latest/meta-data/x.png",
+            "https://metadata.google.internal/x.png",
+            "https://10.0.0.5/x.png",
+            "https://localhost/x.png",
+            "http://images.example.test/x.png",
+        ] {
+            let fake = std::sync::Arc::new(FakeTransport::new(vec![]));
+            let client = OpenAiImageClient::new(
+                "https://api.openai.test/v1",
+                Some("oa-secret".into()),
+                OPENAI_DEFAULT_IMAGE_MODEL,
+                fake.clone(),
+            )
+            .unwrap()
+            .with_source_resolver(resolver_returning("93.184.216.34"));
+            let r = client
+                .generate(&ImageGenRequest {
+                    prompt: "p".into(),
+                    image_url: Some(source.into()),
+                    ..Default::default()
+                })
+                .await;
+            assert!(r.is_err(), "{source} must be refused, got {r:?}");
+            assert!(fake.captured().is_empty(), "{source} reached transport");
+            assert!(
+                !format!("{r:?}").contains("hunter2") && !format!("{r:?}").contains("oa-secret"),
+                "error for {source} leaks credentials: {r:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_edit_source_public_host_fetched_without_auth() {
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(200, b"SRCBYTES".to_vec()),
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"data":[{"b64_json": BASE64.encode(b"OUT")}]}),
+            ),
+        ]));
+        let client = OpenAiImageClient::new(
+            "https://api.openai.test/v1",
+            Some("oa-secret".into()),
+            OPENAI_DEFAULT_IMAGE_MODEL,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_source_resolver(resolver_returning("93.184.216.34"));
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                image_url: Some("https://images.example.test/x.png".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.image, ImageOutput::Bytes(b"OUT".to_vec()));
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].url, "https://images.example.test/x.png");
+        assert!(
+            captured[0].headers.is_empty(),
+            "source fetch must carry no credentials: {:?}",
+            captured[0].headers
+        );
+        match &captured[1].body {
+            HttpBody::Multipart(parts) => {
+                assert!(
+                    parts.iter().any(|p| p.data == b"SRCBYTES".to_vec()),
+                    "fetched bytes must upload to edits"
+                );
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_edit_source_fetches_via_pinned_validated_addresses() {
+        // Hexe #5 H1 / M4 adoption: the untrusted edit-source fetch
+        // must dial the exact addresses validation approved (single
+        // resolution, pinned per call) — a DNS answer that flips
+        // between validation and connect must never be dialed.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: std::sync::Arc<HostResolver> = {
+            let calls = calls.clone();
+            std::sync::Arc::new(move |_host: String| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(vec!["93.184.216.34".parse::<std::net::IpAddr>().unwrap()])
+                })
+            })
+        };
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(200, b"SRCBYTES".to_vec()),
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"data":[{"b64_json": BASE64.encode(b"OUT")}]}),
+            ),
+        ]));
+        let client = OpenAiImageClient::new(
+            "https://api.openai.test/v1",
+            Some("oa-secret".into()),
+            OPENAI_DEFAULT_IMAGE_MODEL,
+            fake.clone(),
+        )
+        .unwrap()
+        .with_source_resolver(counting);
+        let out = client
+            .generate(&ImageGenRequest {
+                prompt: "p".into(),
+                image_url: Some("https://images.example.test:8443/x.png".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.image, ImageOutput::Bytes(b"OUT".to_vec()));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "source host must resolve exactly once (validation is the pin source)"
+        );
+        let pinned = fake
+            .pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(
+            pinned,
+            vec![vec![(
+                "images.example.test".to_string(),
+                "93.184.216.34:8443"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+            )]],
+            "edit-source fetch must execute pinned to the validated address"
+        );
+        assert!(
+            !format!("{pinned:?}").contains("oa-secret"),
+            "provider credential must never ride the source fetch"
         );
     }
 

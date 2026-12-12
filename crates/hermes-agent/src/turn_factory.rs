@@ -15,6 +15,7 @@
 //! mirroring `hermes-daemon`'s `iso_from_unix` instead of calling
 //! it.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,9 +31,9 @@ use hermes_tools::HermesToolRegistry;
 /// `agent.max_turns` from one home's `config.yaml` (positive only;
 /// missing/invalid keeps the chat path unbounded).
 pub fn config_max_turns_at(home: &Path) -> Option<usize> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    value
+    let values = profile_config_values_at(home)?;
+    values
+        .merged
         .get("agent")?
         .get("max_turns")?
         .as_u64()
@@ -43,33 +44,105 @@ pub fn config_max_turns_at(home: &Path) -> Option<usize> {
 /// `cron.catch_up_missed` from one home's `config.yaml` (nested
 /// `cron:` map or flat dotted key; bool only). `None` = unset, so
 /// callers keep the Python default (`true`); a per-job `catch_up`
-/// override still wins over this global at claim time.
+/// override still wins over this global at claim time. Explicitness
+/// is preserved: the merged upstream default (`true`) never
+/// masquerades as a file-explicit setting here.
 pub fn config_catch_up_missed_at(home: &Path) -> Option<bool> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    if let Some(flag) = value
+    let values = profile_config_values_at(home)?;
+    if let Some(flag) = values
+        .raw
         .get("cron")
         .and_then(|cron| cron.get("catch_up_missed"))
         .and_then(|v| v.as_bool())
     {
         return Some(flag);
     }
-    value.get("cron.catch_up_missed").and_then(|v| v.as_bool())
+    values
+        .raw
+        .get("cron.catch_up_missed")
+        .and_then(|v| v.as_bool())
+}
+
+/// One home's `config.yaml` as raw file values plus the merged view
+/// (upstream `DEFAULT_CONFIG` deep-merged underneath, then
+/// `${VAR}` / `${env:VAR}` references in string values expanded).
+/// Keeping both views in one reader is what lets precedence chains
+/// distinguish "the file set this" from "the defaults supplied
+/// this" (explicitness), instead of the merged defaults masking
+/// file-explicit legacy keys. Reads only — the file is never
+/// rewritten, and expansion happens in memory. `None` when the
+/// file is missing, unparseable, or not a mapping.
+struct ProfileConfigValues {
+    raw: serde_json::Value,
+    merged: serde_json::Value,
+}
+
+fn raw_profile_config_at(home: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
+    hermes_yaml::parse_yaml_to_value(&text).ok()
+}
+
+/// Env-expansion lookup for the secrets-less readers, mirroring
+/// the file backend's order (`hermes-config` `FileConfigStore`):
+/// the profile `.env` layer first (parsed with this crate's
+/// literal [`parse_profile_dotenv`], never the interpolating
+/// dotenvy parser), then the process environment.
+fn env_expansion_lookup_at(home: &Path) -> impl Fn(&str) -> Option<String> {
+    let dotenv = std::fs::read_to_string(home.join(".env"))
+        .map(|text| parse_profile_dotenv(&text))
+        .unwrap_or_default();
+    move |name: &str| {
+        dotenv
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var(name).ok())
+    }
+}
+
+fn profile_config_values_with_lookup_at(
+    home: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<ProfileConfigValues> {
+    let raw = raw_profile_config_at(home)?;
+    if !raw.is_object() {
+        return None;
+    }
+    let merged =
+        hermes_config::expand_env_refs(&hermes_config::merge_with_defaults_under(&raw), lookup);
+    Some(ProfileConfigValues { raw, merged })
+}
+
+fn profile_config_values_at(home: &Path) -> Option<ProfileConfigValues> {
+    let lookup = env_expansion_lookup_at(home);
+    profile_config_values_with_lookup_at(home, &lookup)
+}
+
+/// [`profile_config_values_at`] with a [`ProfileSecrets`] snapshot
+/// as the expansion source (profile-scoped resolution: snapshot
+/// first — its load already applied the captured-env-over-`.env`
+/// precedence — then the process env for names the snapshot does
+/// not carry, e.g. uncaptured variables referenced from config).
+fn profile_config_values_with_secrets_at(
+    home: &Path,
+    secrets: &ProfileSecrets,
+) -> Option<ProfileConfigValues> {
+    profile_config_values_with_lookup_at(home, &|name: &str| {
+        secrets
+            .get(name)
+            .map(str::to_owned)
+            .or_else(|| std::env::var(name).ok())
+    })
 }
 
 /// One home's parsed `config.yaml` with upstream `DEFAULT_CONFIG`
 /// deep-merged underneath the file values (Python `load_config`
-/// semantics): file values win, missing keys keep their upstream
-/// defaults, and the file itself is never rewritten on read.
-/// `None` when the file is missing, unparseable, or not a mapping —
-/// the pre-merge readers' behavior for those shapes.
+/// semantics) and `${VAR}` references expanded (see
+/// [`ProfileConfigValues`]): file values win, missing keys keep
+/// their upstream defaults, and the file itself is never rewritten
+/// on read. `None` when the file is missing, unparseable, or not
+/// a mapping — the pre-merge readers' behavior for those shapes.
 fn merged_profile_config_at(home: &Path) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    if !value.is_object() {
-        return None;
-    }
-    Some(hermes_config::merge_with_defaults_under(&value))
+    profile_config_values_at(home).map(|values| values.merged)
 }
 
 /// `model.base_url` from one home's `config.yaml` (trimmed,
@@ -115,9 +188,8 @@ pub const VALID_REASONING_EFFORTS: &[&str] = &[
 ];
 
 pub fn config_reasoning_effort_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    match value.get("agent")?.get("reasoning_effort")? {
+    let values = profile_config_values_at(home)?;
+    match values.merged.get("agent")?.get("reasoning_effort")? {
         serde_json::Value::Bool(false) => Some("none".to_owned()),
         serde_json::Value::String(s) => {
             let word = s.trim().to_lowercase();
@@ -130,9 +202,13 @@ pub fn config_reasoning_effort_at(home: &Path) -> Option<String> {
 }
 
 pub fn config_service_tier_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    let tier = value.get("agent")?.get("service_tier")?.as_str()?.trim();
+    let values = profile_config_values_at(home)?;
+    let tier = values
+        .merged
+        .get("agent")?
+        .get("service_tier")?
+        .as_str()?
+        .trim();
     matches!(tier, "priority" | "ultrafast").then(|| tier.to_owned())
 }
 
@@ -413,9 +489,8 @@ fn parse_profile_dotenv_value(raw: &str) -> Option<String> {
 /// `config.yaml`; `provider/model` kept whole unless the provider
 /// is OpenAI (the only wire this binary speaks).
 pub fn config_model_at(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join("config.yaml")).ok()?;
-    let value = hermes_yaml::parse_yaml_to_value(&text).ok()?;
-    let model = value.get("model")?;
+    let values = profile_config_values_at(home)?;
+    let model = values.merged.get("model")?;
     match model {
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
@@ -487,10 +562,13 @@ pub const JUDGE_ANTHROPIC_KEY_ENVS: [&str; 3] = [
 pub const JUDGE_OPENAI_KEY_ENVS: [&str; 2] = ["OPENAI_API_KEY", "HERMES_LLM_API_KEY"];
 
 /// Wire a judge provider name routes to. `auto`/empty infers from
-/// the resolved judge model (aux model else chat model): a
-/// `claude*` bare name or `anthropic/` prefix routes Anthropic,
-/// everything else OpenAI chat. Codex is never inferred (`gpt-*`
-/// names overlap the chat wire). Unknown providers route nowhere.
+/// the resolved judge model (aux model else chat model) through
+/// the same inference the chat path uses
+/// ([`chat_wire_for_model`]): `anthropic/` prefix or bare
+/// `claude*` routes Anthropic, an explicit `openai-codex/` or
+/// `codex/` prefix routes Codex (a plain `gpt-*` name never
+/// infers Codex — it overlaps the chat wire), everything else
+/// OpenAI chat. Unknown providers route nowhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JudgeWire {
     OpenAi,
@@ -513,15 +591,7 @@ pub fn judge_wire_for(provider: &str, resolved_model: &str) -> Option<JudgeWire>
         "anthropic" | "claude" => Some(JudgeWire::Anthropic),
         "openai-codex" | "codex" => Some(JudgeWire::Codex),
         "openai" => Some(JudgeWire::OpenAi),
-        "" | "auto" => {
-            let lower = resolved_model.to_lowercase();
-            let bare = lower.rsplit('/').next().unwrap_or(&lower);
-            if lower.starts_with("anthropic/") || bare.starts_with("claude") {
-                Some(JudgeWire::Anthropic)
-            } else {
-                Some(JudgeWire::OpenAi)
-            }
-        }
+        "" | "auto" => Some(chat_wire_for_model(resolved_model)),
         _ => None,
     }
 }
@@ -621,14 +691,32 @@ pub fn chat_wire_for(configured_provider: Option<&str>, model: &str) -> Result<J
     chat_wire_for_at(None, configured_provider, model)
 }
 
-/// Effective provider slug for model listing: the configured
-/// `model.provider` when set and not `auto`, else the model-name
-/// prefix (`anthropic/...`, `openai-codex/...`, any other
-/// `slug/...`), else bare-`claude*` infers `anthropic`, else
-/// `openai`. Unlike [`chat_wire_for`] an unknown named provider
-/// is passed through as its slug so listing can answer honestly
-/// (no live catalog) instead of erroring.
-pub fn effective_model_provider_at(home: &Path, model: &str) -> String {
+/// Canonical slug for a known-wire explicit model prefix
+/// (`anthropic/...`, `claude/...`, `openai-codex/...`, `codex/...`,
+/// `openai/...`), via the same [`explicit_prefix_wire`] the chat
+/// route uses. `None` for bare names and unknown heads.
+fn explicit_known_prefix_slug(model: &str) -> Option<&'static str> {
+    match explicit_prefix_wire(model) {
+        Some(JudgeWire::Anthropic) => Some("anthropic"),
+        Some(JudgeWire::Codex) => Some("openai-codex"),
+        Some(JudgeWire::OpenAi) => Some("openai"),
+        None => None,
+    }
+}
+
+/// Resolved-route provider slug shared by chat listing: the same
+/// precedence the chat route applies ([`chat_wire_for_at`], tiers
+/// 2–4) — an explicit known-wire model prefix beats the
+/// configured `model.provider`, which beats bare-model inference.
+/// Listing-only fallthroughs keep their old honest shapes: an
+/// unknown named configured provider passes through as its slug,
+/// an unknown `slug/...` prefix passes through as the slug, bare
+/// `claude*` infers `anthropic`, else `openai`. Unlike
+/// [`chat_wire_for`] nothing here errors.
+pub fn resolved_route_provider_at(home: &Path, model: &str) -> String {
+    if let Some(slug) = explicit_known_prefix_slug(model) {
+        return slug.to_owned();
+    }
     if let Some(provider) = config_model_provider_at(home) {
         let slug = provider.trim().to_lowercase();
         if !slug.is_empty() && slug != "auto" {
@@ -646,6 +734,12 @@ pub fn effective_model_provider_at(home: &Path, model: &str) -> String {
         return "anthropic".to_owned();
     }
     "openai".to_owned()
+}
+
+/// Effective provider slug for model listing (see
+/// [`resolved_route_provider_at`]).
+pub fn effective_model_provider_at(home: &Path, model: &str) -> String {
+    resolved_route_provider_at(home, model)
 }
 
 /// Model listing for one home's effective provider: resolves the
@@ -700,9 +794,17 @@ pub fn model_listing_for_provider_at(
 }
 
 pub fn judge_env_key(envs: &[&str], secrets: &ProfileSecrets) -> Option<String> {
-    envs.iter()
-        .find_map(|name| secrets.get(name).map(str::to_owned))
-        .filter(|k| !k.trim().is_empty())
+    // A blank preferred alias falls through to the next alias: a
+    // set-but-empty `OPENAI_API_KEY` must not mask a usable
+    // `HERMES_LLM_API_KEY` (each candidate is trimmed and skipped
+    // when empty, instead of filtering only after the first hit).
+    envs.iter().find_map(|name| {
+        secrets
+            .get(name)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+    })
 }
 
 /// Codex judge key: the profile's own `auth.json`
@@ -930,11 +1032,14 @@ pub fn read_codex_refresh_token(profile_home: &Path) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let state = value.get("providers")?.get("openai-codex")?;
     fn pick(o: &serde_json::Value) -> Option<String> {
-        ["refresh_token", "refreshToken"]
-            .iter()
-            .find_map(|f| o.get(*f).and_then(serde_json::Value::as_str))
-            .filter(|t| !t.trim().is_empty())
-            .map(str::to_owned)
+        // Blank preferred spelling falls through to the next one.
+        ["refresh_token", "refreshToken"].iter().find_map(|f| {
+            o.get(*f)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToOwned::to_owned)
+        })
     }
     pick(state).or_else(|| state.get("tokens").and_then(pick))
 }
@@ -1280,12 +1385,16 @@ fn pool_credentials_at(profile_home: &Path, provider_slug: &str) -> Vec<PoolCred
         return Vec::new();
     };
     let text_of = |entry: &serde_json::Value, fields: &[&str]| -> Option<String> {
-        fields
-            .iter()
-            .find_map(|f| entry.get(*f).and_then(serde_json::Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        // Blank preferred spelling falls through to the next field
+        // (a blank `access_token` must not mask a usable `api_key`).
+        fields.iter().find_map(|f| {
+            entry
+                .get(*f)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
     };
     let mut out = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -1300,6 +1409,294 @@ fn pool_credentials_at(profile_home: &Path, provider_slug: &str) -> Vec<PoolCred
         });
     }
     out
+}
+
+/// One usable `fallback_providers` / legacy `fallback_model`
+/// entry (upstream `fallback_config.get_fallback_chain` shape:
+/// `{provider, model, base_url?, api_key?, key_env?}`). Field
+/// values are routing inputs only — `api_key` (when an entry
+/// carries one inline) lives here solely to build that rung's
+/// transport and never appears in errors, notices, or Debug.
+#[derive(Clone)]
+struct FallbackChainEntry {
+    provider: String,
+    model: String,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    key_env: Option<String>,
+}
+
+impl std::fmt::Debug for FallbackChainEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackChainEntry")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("key_env", &self.key_env)
+            .finish()
+    }
+}
+
+fn wire_slug(wire: JudgeWire) -> &'static str {
+    match wire {
+        JudgeWire::OpenAi => "openai",
+        JudgeWire::Anthropic => "anthropic",
+        JudgeWire::Codex => "openai-codex",
+    }
+}
+
+/// Per-(profile, message) dedup for unusable-fallback-entry
+/// notices: transport construction runs per turn, so the same
+/// skipped set must not spam stderr every turn (upstream warns
+/// once per distinct dropped-set fingerprint).
+static FALLBACK_SKIPPED_NOTICES: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn notice_fallback_skipped(profile_home: &Path, skipped: &[String]) {
+    // Names providers/models and reasons only — never base URLs
+    // or credential values.
+    let joined = skipped.join("; ");
+    let key = format!("{}: {joined}", profile_home.display());
+    let seen = FALLBACK_SKIPPED_NOTICES.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    let fresh = seen
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key);
+    if fresh {
+        eprintln!(
+            "notice: fallback_providers entries not usable for {}: {joined}",
+            profile_home.display()
+        );
+    }
+}
+
+/// Effective fallback chain from the raw profile config
+/// (upstream `get_fallback_chain` order): usable
+/// `fallback_providers` entries in order, then usable legacy
+/// `fallback_model` entries not duplicating an earlier
+/// (provider, model, base_url) identity. Blank entries declare
+/// nothing; malformed ones return a location-and-reason-only
+/// description (never entry values). String fields expand
+/// `${VAR}` references through the secrets snapshot first, then
+/// the process env.
+fn fallback_chain_at(
+    home: &Path,
+    secrets: &ProfileSecrets,
+) -> (Vec<FallbackChainEntry>, Vec<String>) {
+    let Some(raw) = raw_profile_config_at(home) else {
+        return (Vec::new(), Vec::new());
+    };
+    let lookup = |name: &str| {
+        secrets
+            .get(name)
+            .map(str::to_owned)
+            .or_else(|| std::env::var(name).ok())
+    };
+    let expand = |s: &str| hermes_config::expand_env_in_str(s, &lookup);
+    let text = |obj: &serde_json::Value, key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(|s| expand(s).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let normalize_provider = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
+        // Legacy pre-rename ids (upstream fallback_config.py).
+        "opencode-zen" | "zen" => "opencode".to_owned(),
+        other => other.to_owned(),
+    };
+    let mut chain: Vec<FallbackChainEntry> = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for key in ["fallback_providers", "fallback_model"] {
+        let Some(raw_entries) = raw.get(key) else {
+            continue;
+        };
+        let declared: Vec<(String, &serde_json::Value)> = match raw_entries {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| {
+                    !matches!(v, serde_json::Value::Null)
+                        && !(v.is_object() && v.as_object().is_some_and(|m| m.is_empty()))
+                        && !v.as_str().is_some_and(|s| s.trim().is_empty())
+                })
+                .map(|(i, v)| (format!("{key}[{i}]"), v))
+                .collect(),
+            serde_json::Value::Null => Vec::new(),
+            other => {
+                let blank = (other.is_object() && other.as_object().is_some_and(|m| m.is_empty()))
+                    || other.as_str().is_some_and(|s| s.trim().is_empty());
+                if blank {
+                    Vec::new()
+                } else {
+                    vec![(key.to_owned(), other)]
+                }
+            }
+        };
+        for (where_, entry) in declared {
+            if !entry.is_object() {
+                let kind = if entry.is_string() {
+                    "a string"
+                } else {
+                    "a non-mapping"
+                };
+                dropped.push(format!(
+                    "{where_}: {kind}, not a {{provider, model}} mapping"
+                ));
+                continue;
+            }
+            let (provider, model) = match (text(entry, "provider"), text(entry, "model")) {
+                (Some(provider), Some(model)) => (provider, model),
+                (provider, model) => {
+                    let missing: Vec<&str> = [("provider", provider), ("model", model)]
+                        .into_iter()
+                        .filter(|(_, v)| v.is_none())
+                        .map(|(name, _)| name)
+                        .collect();
+                    dropped.push(format!("{where_}: missing {}", missing.join(" and ")));
+                    continue;
+                }
+            };
+            let base_url = text(entry, "base_url").map(|b| b.trim_end_matches('/').to_owned());
+            let identity = (
+                normalize_provider(&provider),
+                model.trim().to_lowercase(),
+                base_url
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_lowercase(),
+            );
+            if !seen.insert(identity) {
+                continue;
+            }
+            chain.push(FallbackChainEntry {
+                provider,
+                model,
+                base_url,
+                api_key: text(entry, "api_key"),
+                key_env: text(entry, "key_env").or_else(|| text(entry, "api_key_env")),
+            });
+        }
+    }
+    (chain, dropped)
+}
+
+/// Append one rung per usable fallback-chain entry (plus that
+/// provider's pooled credentials, non-Codex only) to the primary
+/// ladder: each entry resolves its own wire, credential (inline
+/// `api_key`, else `key_env` through the secrets snapshot, else
+/// the wire's env resolution), and endpoint (entry `base_url`
+/// wins). The pool advances across rungs on fallback-eligible
+/// verdicts and sanitizes the error it finally returns
+/// (`hermes_providers::PoolTransport`). Entries this build
+/// cannot use (unsupported provider, no credential) are named
+/// once in a deduped stderr notice — never silently dropped,
+/// never with credential or endpoint values.
+fn append_fallback_rungs(
+    entries: &mut Vec<hermes_providers::PoolEntry>,
+    seen: &mut HashSet<(String, String, String, String)>,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+) {
+    let (chain, mut skipped) = fallback_chain_at(profile_home, secrets);
+    for entry in &chain {
+        let wire = match named_chat_wire(Some(&entry.provider)) {
+            Ok(Some(wire)) => wire,
+            Ok(None) => {
+                skipped.push(format!(
+                    "{}/{}: provider does not name a supported wire",
+                    entry.provider, entry.model
+                ));
+                continue;
+            }
+            Err(_) => {
+                skipped.push(format!(
+                    "{}/{}: provider not available in this build \
+                     (supported: openai, anthropic, openai-codex)",
+                    entry.provider, entry.model
+                ));
+                continue;
+            }
+        };
+        let slug = wire_slug(wire);
+        let base_for = |pool_base: Option<String>| -> String {
+            entry
+                .base_url
+                .clone()
+                .or(pool_base)
+                .unwrap_or_else(|| match wire {
+                    JudgeWire::Anthropic => resolve_judge_base(
+                        wire,
+                        &config_base_url_at(profile_home).unwrap_or_default(),
+                        profile_home,
+                        secrets,
+                    ),
+                    _ => resolve_judge_base(wire, "", profile_home, secrets),
+                })
+        };
+        let resolved_key = entry
+            .api_key
+            .clone()
+            .or_else(|| {
+                entry.key_env.as_deref().and_then(|name| {
+                    secrets
+                        .get(name)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            })
+            .or_else(|| resolve_judge_key(wire, "", profile_home, secrets));
+        let mut candidates: Vec<(Option<String>, String, String)> = Vec::new();
+        if let Some(key) = &resolved_key {
+            candidates.push((None, key.clone(), base_for(None)));
+        }
+        if wire != JudgeWire::Codex {
+            for credential in pool_credentials_at(profile_home, slug) {
+                if resolved_key.as_deref() == Some(credential.secret.as_str()) {
+                    continue;
+                }
+                if candidates
+                    .iter()
+                    .any(|(_, secret, _)| secret == &credential.secret)
+                {
+                    continue;
+                }
+                let base = base_for(credential.base_url.clone());
+                candidates.push((Some(credential.label.clone()), credential.secret, base));
+            }
+        }
+        if candidates.is_empty() {
+            skipped.push(format!(
+                "{}/{}: no credential configured for this provider",
+                entry.provider, entry.model
+            ));
+            continue;
+        }
+        for (label, secret, base) in candidates {
+            if !seen.insert((
+                slug.to_owned(),
+                entry.model.clone(),
+                secret.clone(),
+                base.clone(),
+            )) {
+                continue;
+            }
+            let transport = make_judge_transport(wire, base, secret, &entry.model, profile_home);
+            let mut pool_entry =
+                hermes_providers::PoolEntry::new(slug, transport).with_model(entry.model.clone());
+            if let Some(label) = label {
+                pool_entry = pool_entry.with_credential_label(label);
+            }
+            entries.push(pool_entry);
+        }
+    }
+    if !skipped.is_empty() {
+        notice_fallback_skipped(profile_home, &skipped);
+    }
 }
 
 /// Real chat transport for the resolved provider wire when a
@@ -1317,7 +1714,10 @@ fn pool_credentials_at(profile_home: &Path, provider_slug: &str) -> Vec<PoolCred
 /// transport is the providers crate's fallback ladder
 /// ([`hermes_providers::PoolTransport`]): the env-resolved key
 /// first, then each distinct pooled credential, advancing on
-/// classified auth/rate-limit/provider errors. Without any key
+/// classified auth/rate-limit/provider errors. The ladder is
+/// then extended with the configured `fallback_providers`
+/// chain (cross-provider rungs in order; see
+/// [`make_transport_with_provider`]). Without any key
 /// — or for an unknown configured provider — the turn fails
 /// loudly naming only env-var/file names, never values: no
 /// fake replies.
@@ -1337,8 +1737,20 @@ pub fn make_transport(
 /// constructor every surface shares (chat `--provider`, doctor
 /// `--live` probe, plain chat): wire, key, base-url, and
 /// missing-key errors are identical everywhere by construction.
-/// The Codex wire keeps its single-OAuth-token path unchanged;
-/// credential-pool ladders apply to the OpenAI/Anthropic wires.
+/// The Codex wire keeps its single-OAuth-token rung (refresh
+/// wrapper included); credential-pool ladders apply to the
+/// OpenAI/Anthropic wires.
+///
+/// Fallback chain: unless the provider came from an explicit
+/// override (the operator pinned this turn's provider, so the
+/// turn's routing is unchanged), the primary credential ladder
+/// is extended with one rung per usable `fallback_providers`
+/// entry (see [`append_fallback_rungs`]) — cross-provider
+/// included, each rung carrying its own transport, model, and
+/// credential. The pool advances across rungs on
+/// fallback-eligible verdicts and sanitizes the error it
+/// finally returns. A single-rung result is returned bare
+/// (no pool wrapper), exactly as before this wiring.
 pub fn make_transport_with_provider(
     model: &str,
     profile_home: &Path,
@@ -1347,6 +1759,10 @@ pub fn make_transport_with_provider(
 ) -> Result<Arc<dyn Transport>, String> {
     let configured = config_model_provider_at(profile_home);
     let wire = chat_wire_for_at(provider_override, configured.as_deref(), model)?;
+    let explicit_override = provider_override
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"))
+        .is_some();
     // Chat endpoint: the Anthropic wire honors the configured
     // `model.base_url` (a self-hosted/proxied Anthropic-compatible
     // endpoint must be reachable), passed as the aux base so the
@@ -1358,97 +1774,112 @@ pub fn make_transport_with_provider(
         _ => String::new(),
     };
     let base_url = resolve_judge_base(wire, &aux_base, profile_home, secrets);
+    let slug = wire_slug(wire);
+    let mut entries: Vec<hermes_providers::PoolEntry> = Vec::new();
+    // Dedup key per rung: (provider slug, effective model,
+    // secret, base) — primary rungs carry the turn model as
+    // their effective model, fallback rungs their entry model.
+    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+    let primary_missing: String;
     if wire == JudgeWire::Codex {
-        let key = codex_oauth_key(profile_home).ok_or_else(|| {
-            format!(
-                "no Codex OAuth token configured: sign in so {} holds \
-                 providers.openai-codex tokens to chat with model {model}",
-                profile_home.join("auth.json").display()
-            )
-        })?;
-        return Ok(make_judge_transport(
-            wire,
-            base_url,
-            key,
-            model,
-            profile_home,
-        ));
-    }
-    let slug = match wire {
-        JudgeWire::OpenAi => "openai",
-        JudgeWire::Anthropic => "anthropic",
-        JudgeWire::Codex => unreachable!("codex returned above"),
-    };
-    let missing_key = || match wire {
-        JudgeWire::OpenAi => format!(
-            "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
-             in {} or your shell environment to chat with model {model}",
-            profile_home.join(".env").display()
-        ),
-        JudgeWire::Anthropic => format!(
-            "no Anthropic API key configured: set ANTHROPIC_API_KEY \
-             (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
-             or your shell environment to chat with model {model}",
-            profile_home.join(".env").display()
-        ),
-        JudgeWire::Codex => unreachable!("codex returned above"),
-    };
-    // Rung ladder (label, secret, base): the env-resolved primary
-    // key first — today's single-key rung — then each distinct
-    // pooled credential in `auth.json` file order. A pool entry
-    // duplicating the primary (or an earlier rung) is not rung
-    // twice. With no env key but a non-empty pool, the pool alone
-    // rungs up; with neither, the missing-key refusal fires
-    // exactly as before.
-    let primary_key = resolve_judge_key(wire, "", profile_home, secrets);
-    let pool = pool_credentials_at(profile_home, slug);
-    let mut rungs: Vec<(Option<String>, String, String)> = Vec::new();
-    if let Some(key) = &primary_key {
-        rungs.push((None, key.clone(), base_url.clone()));
-    }
-    for credential in &pool {
-        if primary_key.as_deref() == Some(credential.secret.as_str()) {
-            continue;
+        match codex_oauth_key(profile_home) {
+            Some(key) => {
+                seen.insert((
+                    slug.to_owned(),
+                    model.to_owned(),
+                    key.clone(),
+                    base_url.clone(),
+                ));
+                let transport =
+                    make_judge_transport(wire, base_url.clone(), key, model, profile_home);
+                entries.push(hermes_providers::PoolEntry::new(slug, transport));
+                primary_missing = String::new();
+            }
+            None => {
+                primary_missing = format!(
+                    "no Codex OAuth token configured: sign in so {} holds \
+                     providers.openai-codex tokens to chat with model {model}",
+                    profile_home.join("auth.json").display()
+                );
+            }
         }
-        if rungs
-            .iter()
-            .any(|(_, secret, _)| secret == &credential.secret)
-        {
-            continue;
+    } else {
+        let missing_key = || match wire {
+            JudgeWire::OpenAi => format!(
+                "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
+                 in {} or your shell environment to chat with model {model}",
+                profile_home.join(".env").display()
+            ),
+            JudgeWire::Anthropic => format!(
+                "no Anthropic API key configured: set ANTHROPIC_API_KEY \
+                 (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
+                 or your shell environment to chat with model {model}",
+                profile_home.join(".env").display()
+            ),
+            JudgeWire::Codex => unreachable!("codex handled above"),
+        };
+        // Rung ladder (label, secret, base): the env-resolved
+        // primary key first — today's single-key rung — then each
+        // distinct pooled credential in `auth.json` file order. A
+        // pool entry duplicating the primary (or an earlier rung)
+        // is not rung twice. With no env key but a non-empty
+        // pool, the pool alone rungs up; with neither, the
+        // missing-key refusal fires exactly as before (unless a
+        // configured fallback entry can still rung).
+        let primary_key = resolve_judge_key(wire, "", profile_home, secrets);
+        let pool = pool_credentials_at(profile_home, slug);
+        let mut rungs: Vec<(Option<String>, String, String)> = Vec::new();
+        if let Some(key) = &primary_key {
+            rungs.push((None, key.clone(), base_url.clone()));
         }
-        rungs.push((
-            Some(credential.label.clone()),
-            credential.secret.clone(),
-            credential
-                .base_url
-                .clone()
-                .unwrap_or_else(|| base_url.clone()),
-        ));
-    }
-    if rungs.is_empty() {
-        return Err(missing_key());
-    }
-    if rungs.len() == 1 {
-        let (_, secret, rung_base) = rungs.into_iter().next().expect("one rung");
-        return Ok(make_judge_transport(
-            wire,
-            rung_base,
-            secret,
-            model,
-            profile_home,
-        ));
-    }
-    let entries = rungs
-        .into_iter()
-        .map(|(label, secret, rung_base)| {
+        for credential in &pool {
+            if primary_key.as_deref() == Some(credential.secret.as_str()) {
+                continue;
+            }
+            if rungs
+                .iter()
+                .any(|(_, secret, _)| secret == &credential.secret)
+            {
+                continue;
+            }
+            rungs.push((
+                Some(credential.label.clone()),
+                credential.secret.clone(),
+                credential
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| base_url.clone()),
+            ));
+        }
+        primary_missing = if rungs.is_empty() {
+            missing_key()
+        } else {
+            String::new()
+        };
+        for (label, secret, rung_base) in rungs {
+            seen.insert((
+                slug.to_owned(),
+                model.to_owned(),
+                secret.clone(),
+                rung_base.clone(),
+            ));
             let transport = make_judge_transport(wire, rung_base, secret, model, profile_home);
             let mut entry = hermes_providers::PoolEntry::new(slug, transport);
             if let Some(label) = label {
                 entry = entry.with_credential_label(label);
             }
-            entry
-        })
-        .collect();
+            entries.push(entry);
+        }
+    }
+    if !explicit_override {
+        append_fallback_rungs(&mut entries, &mut seen, profile_home, secrets);
+    }
+    if entries.is_empty() {
+        return Err(primary_missing);
+    }
+    if entries.len() == 1 {
+        return Ok(entries.into_iter().next().expect("one rung").transport);
+    }
     hermes_providers::PoolTransport::new(entries)
         .map(|pool| Arc::new(pool) as Arc<dyn Transport>)
         .map_err(|error| error.to_string())
@@ -1559,22 +1990,43 @@ fn profile_config_value_at(home: &Path) -> Option<serde_json::Value> {
     merged_profile_config_at(home)
 }
 
-/// `web.search_backend`, else `web.backend`, from the profile
-/// config (upstream `_get_search_backend` pin order); `None` lets
-/// the web-search client autodetect its implemented subset.
+/// [`profile_config_value_at`] with env expansion resolved
+/// through a [`ProfileSecrets`] snapshot (see
+/// [`profile_config_values_with_secrets_at`]) — the variant
+/// registry builders holding secrets use for every string they
+/// route by.
+fn profile_config_value_with_secrets_at(
+    home: &Path,
+    secrets: &ProfileSecrets,
+) -> Option<serde_json::Value> {
+    profile_config_values_with_secrets_at(home, secrets).map(|values| values.merged)
+}
+
+/// `web.search_backend`, else legacy `web.backend`, from the
+/// profile config (upstream `_get_search_backend` pin order);
+/// `None` lets the web-search client autodetect its implemented
+/// subset. File-explicit keys are consulted FIRST (in pin order):
+/// the merged defaults always carry `web.search_backend: ""`, so
+/// reading the merged view alone would let that empty default
+/// mask an explicitly configured legacy `web.backend`. Only when
+/// neither key is file-explicit does the merged chain apply.
 fn config_web_search_backend_at(home: &Path) -> Option<String> {
-    let value = profile_config_value_at(home)?;
-    let web = value.get("web")?;
-    let pinned = web
-        .get("search_backend")
-        .or_else(|| web.get("backend"))?
-        .as_str()?
-        .trim();
-    if pinned.is_empty() {
-        None
-    } else {
-        Some(pinned.to_owned())
+    let values = profile_config_values_at(home)?;
+    let merged_web = values.merged.get("web")?;
+    let non_empty = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    for key in ["search_backend", "backend"] {
+        let explicit = values.raw.get("web").and_then(|web| web.get(key)).is_some();
+        if explicit && let Some(pinned) = non_empty(merged_web.get(key)) {
+            return Some(pinned);
+        }
     }
+    non_empty(merged_web.get("search_backend")).or_else(|| non_empty(merged_web.get("backend")))
 }
 
 /// The upstream auxiliary slot fields beyond the model:
@@ -1651,13 +2103,33 @@ fn aux_vision_missing_key_reason(wire: JudgeWire, model: &str, profile_home: &Pa
 /// unsupported slot provider): the caller omits the tool with
 /// a notice naming the actual reason instead of registering a
 /// handler that can only fail.
+#[cfg(test)]
 fn vision_config_at(
     profile_home: &Path,
     secrets: &ProfileSecrets,
     roots: Vec<PathBuf>,
     http_transport: Arc<dyn hermes_media::HttpTransport>,
 ) -> Result<hermes_tools::VisionToolConfig, String> {
-    let config_value = profile_config_value_at(profile_home);
+    vision_config_at_with_fallback_model(profile_home, secrets, roots, http_transport, None)
+}
+
+/// [`vision_config_at`] with the turn's resolved main model for
+/// the fallback branch: when the caller already resolved the
+/// turn model (the unattended path resolves it with its
+/// `python_root` before building the registry), the vision
+/// fallback uses THAT model — the same one `make_transport`
+/// was built with for the turn — instead of independently
+/// re-resolving with `python_root: None`, which diverges
+/// whenever the Python-live home carries the model. `None`
+/// keeps the historical independent resolution.
+fn vision_config_at_with_fallback_model(
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    roots: Vec<PathBuf>,
+    http_transport: Arc<dyn hermes_media::HttpTransport>,
+    fallback_model: Option<&str>,
+) -> Result<hermes_tools::VisionToolConfig, String> {
+    let config_value = profile_config_value_with_secrets_at(profile_home, secrets);
     let aux = hermes_tools::resolve_vision_model(
         config_value.as_ref(),
         secrets.get(hermes_tools::AUXILIARY_VISION_MODEL_ENV),
@@ -1697,7 +2169,9 @@ fn vision_config_at(
             ))
         }
         None => {
-            let model = resolve_chat_model(profile_home, None, secrets);
+            let model = fallback_model
+                .map(str::to_owned)
+                .unwrap_or_else(|| resolve_chat_model(profile_home, None, secrets));
             let transport = make_transport(&model, profile_home, secrets).map_err(|error| {
                 format!("main-model fallback transport unresolved (model {model}): {error}")
             })?;
@@ -2080,12 +2554,36 @@ pub fn build_core_tool_registry_with_kanban_identity(
     secrets: Option<&ProfileSecrets>,
     kanban_identity: Option<KanbanWorkerIdentityResolver>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
+    build_core_tool_registry_with_kanban_identity_and_model(
+        skills_roots,
+        profile_home,
+        secrets,
+        kanban_identity,
+        None,
+    )
+}
+
+/// [`build_core_tool_registry_with_kanban_identity`] plus the
+/// turn's resolved main model (`Some` on turns that resolved one
+/// before building the registry): the vision tool's main-model
+/// fallback then uses that exact model — the one the turn's
+/// transport was built with — instead of re-resolving
+/// independently (see [`vision_config_at_with_fallback_model`]).
+/// `None` keeps the historical independent resolution.
+pub fn build_core_tool_registry_with_kanban_identity_and_model(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    kanban_identity: Option<KanbanWorkerIdentityResolver>,
+    turn_model: Option<&str>,
+) -> Result<Arc<HermesToolRegistry>, String> {
     let registry = Arc::new(HermesToolRegistry::new());
     registry.register_file_read().map_err(|e| e.to_string())?;
+    // `register_file_tools` registers the whole family including
+    // `search_files`; a separate `register_search_files` call
+    // here double-registered it (now refused by the registry's
+    // duplicate-registration guard).
     registry.register_file_tools().map_err(|e| e.to_string())?;
-    registry
-        .register_search_files()
-        .map_err(|e| e.to_string())?;
     registry
         .register_skill_view(skills_roots.to_vec())
         .map_err(|e| e.to_string())?;
@@ -2143,7 +2641,13 @@ pub fn build_core_tool_registry_with_kanban_identity(
             .into_iter()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
             .collect();
-            match vision_config_at(profile_home, secs, roots, http_transport.clone()) {
+            match vision_config_at_with_fallback_model(
+                profile_home,
+                secs,
+                roots,
+                http_transport.clone(),
+                turn_model,
+            ) {
                 Ok(config) => {
                     registry
                         .register_vision_analyze(config)
@@ -2165,7 +2669,10 @@ pub fn build_core_tool_registry_with_kanban_identity(
     // (execute_code/browser/MCP gated there); media generation
     // egress happens only with a configured provider key, which
     // the handlers enforce before any network call.
-    let stage2_config = profile_config_value_at(profile_home);
+    let stage2_config = match secrets {
+        Some(secs) => profile_config_value_with_secrets_at(profile_home, secs),
+        None => profile_config_value_at(profile_home),
+    };
     match &kanban_identity {
         Some(resolver) => registry
             .register_kanban_tools_with_identity(profile_home, resolver.clone())
@@ -3464,11 +3971,16 @@ async fn run_unattended_turn_inner(
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let core = build_core_tool_registry_with_kanban_identity(
+    // The turn model resolved above (with `python_root`) is the
+    // same model `make_transport` just built the turn transport
+    // with; thread it into the registry so the vision tool's
+    // main-model fallback cannot diverge from it.
+    let core = build_core_tool_registry_with_kanban_identity_and_model(
         skills_roots,
         profile_home,
         Some(secrets),
         kanban_identity,
+        Some(&model),
     )?;
     let tool_names: Vec<String> = core.list().iter().map(|s| s.name.clone()).collect();
     let gate = Arc::new(
@@ -4349,12 +4861,18 @@ mod tests {
             resolve_chat_model(profile.path(), Some(python.path()), &secrets),
             "shell-model"
         );
-        // Set-but-empty shell value blocks the file layer and the
-        // first-hit-empty filter fails closed (old quirk, kept).
+        // Set-but-empty shell value still blocks the file layer
+        // for that KEY, but a blank preferred alias no longer
+        // masks the next alias (R6 fix; this previously pinned
+        // the masking quirk): resolution falls through to
+        // HERMES_LLM_API_KEY from the Python .env layer.
         let env = ProcessEnvSnapshot::from_vars([("OPENAI_API_KEY", "")]);
         let secrets = ProfileSecrets::load(&env, profile.path(), Some(python.path()));
         assert_eq!(secrets.get("OPENAI_API_KEY"), Some(""));
-        assert_eq!(judge_env_key(&JUDGE_OPENAI_KEY_ENVS, &secrets), None);
+        assert_eq!(
+            judge_env_key(&JUDGE_OPENAI_KEY_ENVS, &secrets).as_deref(),
+            Some("python-fallback")
+        );
         // Missing files contribute nothing.
         let empty = tempfile::tempdir().expect("empty tempdir");
         let bare = ProfileSecrets::load(
@@ -4496,6 +5014,218 @@ mod tests {
     }
 
     #[test]
+    fn web_search_backend_legacy_key_beats_merged_default() {
+        // R4 regression: the merged defaults always carry
+        // `web.search_backend: ""`, which used to mask a
+        // file-explicit legacy `web.backend`. The explicit chain
+        // (search_backend > backend, file keys first) must win.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.yaml"), "web:\n  backend: brave\n")
+            .expect("write config");
+        assert_eq!(
+            config_web_search_backend_at(dir.path()).as_deref(),
+            Some("brave"),
+            "legacy web.backend must not be masked by the merged default"
+        );
+        // Explicit empty search_backend does not mask backend either.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "web:\n  search_backend: \"\"\n  backend: brave\n",
+        )
+        .expect("rewrite config");
+        assert_eq!(
+            config_web_search_backend_at(dir.path()).as_deref(),
+            Some("brave")
+        );
+        // Pin order: explicit search_backend beats backend.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "web:\n  search_backend: duckduckgo\n  backend: brave\n",
+        )
+        .expect("rewrite config");
+        assert_eq!(
+            config_web_search_backend_at(dir.path()).as_deref(),
+            Some("duckduckgo")
+        );
+        // Neither key set: autodetect (None), file untouched.
+        let original = "web:\n  cache_enabled: true\n";
+        std::fs::write(dir.path().join("config.yaml"), original).expect("rewrite config");
+        assert_eq!(config_web_search_backend_at(dir.path()), None);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.yaml")).unwrap(),
+            original,
+            "reads never rewrite the file"
+        );
+    }
+
+    #[test]
+    fn config_string_readers_expand_env_refs() {
+        // R4: turn-factory string readers share the file backend's
+        // ${VAR} expansion (profile .env first, then process env).
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            "HERMES_TF_TEST_BASE=https://expanded.example.invalid/v1\n\
+             HERMES_TF_TEST_PROVIDER=anthropic\n",
+        )
+        .expect("write .env");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: \"${HERMES_TF_TEST_PROVIDER}\"\n  base_url: \"${HERMES_TF_TEST_BASE}\"\n",
+        )
+        .expect("write config");
+        assert_eq!(
+            config_model_provider_at(dir.path()).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            config_base_url_at(dir.path()).as_deref(),
+            Some("https://expanded.example.invalid/v1")
+        );
+        // Unresolved references stay literal (never blanked).
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  base_url: \"${HERMES_TF_TEST_MISSING_VAR}\"\n",
+        )
+        .expect("rewrite config");
+        assert_eq!(
+            config_base_url_at(dir.path()).as_deref(),
+            Some("${HERMES_TF_TEST_MISSING_VAR}")
+        );
+    }
+
+    #[test]
+    fn catch_up_missed_preserves_explicitness() {
+        // R4: the merged default (`true`) must not masquerade as a
+        // file-explicit setting; unset reads None so callers keep
+        // their own default handling.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.yaml"), "agent:\n  max_turns: 3\n")
+            .expect("write config");
+        assert_eq!(config_catch_up_missed_at(dir.path()), None);
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "cron:\n  catch_up_missed: false\n",
+        )
+        .expect("rewrite config");
+        assert_eq!(config_catch_up_missed_at(dir.path()), Some(false));
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "cron.catch_up_missed: true\n",
+        )
+        .expect("rewrite config");
+        assert_eq!(config_catch_up_missed_at(dir.path()), Some(true));
+    }
+
+    #[test]
+    fn resolved_route_provider_prefix_beats_configured() {
+        // R5 regression: listing used configured-before-prefix;
+        // chat precedence is explicit prefix > configured.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\n",
+        )
+        .expect("write config");
+        assert_eq!(
+            resolved_route_provider_at(dir.path(), "anthropic/claude-x"),
+            "anthropic",
+            "explicit anthropic prefix beats configured openai"
+        );
+        assert_eq!(
+            resolved_route_provider_at(dir.path(), "openai-codex/gpt-5"),
+            "openai-codex"
+        );
+        assert_eq!(
+            resolved_route_provider_at(dir.path(), "gpt-4o"),
+            "openai",
+            "configured provider still wins for bare models"
+        );
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: anthropic\n",
+        )
+        .expect("rewrite config");
+        assert_eq!(
+            resolved_route_provider_at(dir.path(), "openai/gpt-4o"),
+            "openai",
+            "explicit openai prefix beats configured anthropic"
+        );
+        assert_eq!(
+            resolved_route_provider_at(dir.path(), "claude-sonnet-4"),
+            "anthropic"
+        );
+        // Unknown listing slugs keep their pass-through behavior.
+        let bare = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            resolved_route_provider_at(bare.path(), "custom/some-model"),
+            "custom"
+        );
+        assert_eq!(resolved_route_provider_at(bare.path(), "gpt-4o"), "openai");
+    }
+
+    #[test]
+    fn judge_wire_auto_includes_codex_prefix() {
+        // R5 regression: judge auto-selection missed Codex prefixes.
+        assert_eq!(
+            judge_wire_for("auto", "openai-codex/gpt-5"),
+            Some(JudgeWire::Codex)
+        );
+        assert_eq!(
+            judge_wire_for("auto", "codex/gpt-5"),
+            Some(JudgeWire::Codex)
+        );
+        assert_eq!(judge_wire_for("", "codex/gpt-5"), Some(JudgeWire::Codex));
+        assert_eq!(
+            judge_wire_for("auto", "gpt-5"),
+            Some(JudgeWire::OpenAi),
+            "bare gpt names never infer Codex"
+        );
+        assert_eq!(
+            judge_wire_for("auto", "anthropic/claude-x"),
+            Some(JudgeWire::Anthropic)
+        );
+        assert_eq!(
+            judge_wire_for("auto", "claude-x"),
+            Some(JudgeWire::Anthropic)
+        );
+    }
+
+    #[test]
+    fn blank_preferred_env_alias_falls_through() {
+        // R6 regression: a blank preferred alias masked usable
+        // later aliases because emptiness was filtered only after
+        // the first present value won.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = ProcessEnvSnapshot::from_vars([
+            ("OPENAI_API_KEY", ""),
+            ("HERMES_LLM_API_KEY", "second-key"),
+            ("ANTHROPIC_API_KEY", "   "),
+            ("ANTHROPIC_TOKEN", "anthropic-token"),
+        ]);
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        assert_eq!(
+            judge_env_key(&JUDGE_OPENAI_KEY_ENVS, &secrets).as_deref(),
+            Some("second-key"),
+            "blank OPENAI_API_KEY must not mask HERMES_LLM_API_KEY"
+        );
+        assert_eq!(
+            judge_env_key(&JUDGE_ANTHROPIC_KEY_ENVS, &secrets).as_deref(),
+            Some("anthropic-token")
+        );
+        // Same masking shape in pooled credentials: blank
+        // access_token must not mask a usable api_key spelling.
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"credential_pool":{"anthropic":[{"id":"k1","access_token":"","api_key":"pool-key-2"}]}}"#,
+        )
+        .expect("write auth.json");
+        let pool = pool_credentials_at(dir.path(), "anthropic");
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].secret, "pool-key-2");
+    }
+
+    #[test]
     fn merged_config_defaults_under_file_values_without_rewrite() {
         let dir = tempfile::tempdir().expect("tempdir");
         let original = "model:\n  provider: anthropic\n";
@@ -4519,6 +5249,302 @@ mod tests {
         std::fs::write(dir.path().join("config.yaml"), "model: gpt-4o\n").expect("write config");
         assert_eq!(config_model_provider_at(dir.path()), None);
         assert_eq!(config_base_url_at(dir.path()), None);
+    }
+
+    fn secrets_with(vars: &[(&str, &str)], home: &Path) -> ProfileSecrets {
+        ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(vars.iter().copied()),
+            home,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn fallback_chain_extends_ladder_cross_provider() {
+        // M9 regression: `fallback_providers` entries the CLI
+        // writes must actually rung up in transport construction
+        // — after the primary credential ladder, in chain order,
+        // cross-provider included. Proven behaviorally: the
+        // primary OpenAI rung's 500 advances the pool to the
+        // anthropic fallback rung, which answers with its own
+        // wire shape and its own model.
+        let (primary_base, _primary_cap) = fake_error_server();
+        let (anthropic_base, anthropic_cap) = fake_anthropic_server("anthropic reply");
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "model:\n  provider: openai\n  base_url: \"{primary_base}\"\n\
+                 fallback_providers:\n  - provider: anthropic\n    model: claude-sonnet-4\n    base_url: \"{anthropic_base}\"\n"
+            ),
+        )
+        .expect("write config");
+        let secrets = secrets_with(
+            &[
+                ("OPENAI_API_KEY", "primary-key"),
+                ("ANTHROPIC_API_KEY", "fallback-key"),
+            ],
+            dir.path(),
+        );
+        let transport = make_transport("gpt-4o", dir.path(), &secrets)
+            .expect("primary + fallback ladder builds");
+        let req = NormalizedRequest::new(
+            "gpt-4o",
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+        );
+        let response = transport
+            .complete(&req)
+            .await
+            .expect("anthropic fallback rung answers after primary 500");
+        assert_eq!(response.text, "anthropic reply");
+        {
+            let seen = anthropic_cap.lock().unwrap();
+            assert_eq!(seen.len(), 1, "fallback rung hit exactly once: {seen:?}");
+            assert!(
+                seen[0].contains("claude-sonnet-4"),
+                "fallback rung must send its entry model: {}",
+                seen[0]
+            );
+            assert!(
+                seen[0].contains("fallback-key"),
+                "fallback rung must carry the anthropic credential"
+            );
+        }
+        // Explicit --provider pins the turn: the chain is NOT
+        // appended, so the primary's 500 surfaces as an error and
+        // the anthropic endpoint is never touched.
+        let pinned = make_transport_with_provider("gpt-4o", dir.path(), &secrets, Some("openai"))
+            .expect("pinned transport builds");
+        let err = pinned
+            .complete(&req)
+            .await
+            .expect_err("pinned provider must not fall back");
+        assert!(err.to_string().contains("500"), "{err}");
+        let seen = anthropic_cap.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "pinned turn must not touch the fallback endpoint: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_chain_rescues_missing_primary_and_skips_unsupported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Legacy single-dict `fallback_model` form (upstream
+        // get_fallback_chain merges it after fallback_providers).
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "fallback_model:\n  provider: anthropic\n  model: claude-x\n",
+        )
+        .expect("write config");
+        let secrets = secrets_with(&[("ANTHROPIC_API_KEY", "fallback-key")], dir.path());
+        // No OpenAI key anywhere: the missing primary credential
+        // no longer refuses outright when a configured fallback
+        // entry can rung.
+        let _transport = make_transport("gpt-4o", dir.path(), &secrets)
+            .expect("fallback entry rescues the missing primary key");
+        // An unsupported fallback provider is skipped (one named
+        // notice), never fatal and never silently rung.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "fallback_providers:\n  - provider: definitely-not-a-provider\n    model: x-model\n",
+        )
+        .expect("rewrite config");
+        let secrets = secrets_with(&[("OPENAI_API_KEY", "primary-key")], dir.path());
+        let _transport = make_transport("gpt-4o", dir.path(), &secrets)
+            .expect("primary still builds when its fallback entry is unusable");
+        // No credential for the fallback provider + no primary
+        // key: the ORIGINAL missing-primary-key refusal stands.
+        let secrets = secrets_with(&[], dir.path());
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "fallback_providers:\n  - provider: anthropic\n    model: claude-x\n",
+        )
+        .expect("rewrite config");
+        let err = make_transport("gpt-4o", dir.path(), &secrets)
+            .err()
+            .expect("no usable credential anywhere must refuse");
+        assert!(err.contains("OPENAI_API_KEY"), "{err}");
+    }
+
+    #[test]
+    fn vision_fallback_uses_turn_resolved_model() {
+        // R5 regression: the vision main-model fallback received
+        // an independently re-resolved model; with the turn model
+        // threaded in it must equal the turn's resolved model.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\n",
+        )
+        .expect("write config");
+        let secrets = secrets_with(&[("OPENAI_API_KEY", "test-key")], dir.path());
+        let config = vision_config_at_with_fallback_model(
+            dir.path(),
+            &secrets,
+            vec![dir.path().to_path_buf()],
+            Arc::new(hermes_media::ReqwestTransport::new()),
+            Some("turn-model-x"),
+        )
+        .expect("fallback transport resolves");
+        assert_eq!(config.model, "turn-model-x");
+        // Without a threaded turn model the historical
+        // independent resolution still applies (built-in default).
+        let config = vision_config_at(
+            dir.path(),
+            &secrets,
+            vec![dir.path().to_path_buf()],
+            Arc::new(hermes_media::ReqwestTransport::new()),
+        )
+        .expect("fallback transport resolves");
+        assert_eq!(config.model, "gpt-4o-mini");
+    }
+
+    /// Loopback server that always answers HTTP 500 (records raw
+    /// requests). Bound to `127.0.0.1:0`.
+    fn fake_error_server() -> (String, Arc<StdMutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen = captured.clone();
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                    .ok();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    }
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() > 512 {
+                        break;
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let body = "{\"error\":{\"message\":\"boom\"}}";
+                let response = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(response.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        (format!("http://{addr}/v1"), captured)
+    }
+
+    /// Loopback fake Anthropic Messages server: records every raw
+    /// request and answers with an Anthropic-shaped message whose
+    /// text block is `reply`. Bound to `127.0.0.1:0`.
+    fn fake_anthropic_server(reply: &'static str) -> (String, Arc<StdMutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen = captured.clone();
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                    .ok();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    }
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() > 512 {
+                        break;
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let body = serde_json::json!({
+                    "id": "msg_test",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4",
+                    "content": [{"type": "text", "text": reply}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(response.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        (format!("http://{addr}/v1"), captured)
+    }
+
+    #[tokio::test]
+    async fn fallback_entry_advances_after_primary_500() {
+        // M9 end-to-end: the primary rung's 500 advances the pool
+        // to the fallback entry's rung, which carries its own
+        // model and its own credential (key_env) to its own
+        // endpoint — and answers the turn.
+        let (primary_base, primary_cap) = fake_error_server();
+        let (fallback_base, fallback_cap) = fake_openai_server("fallback reply");
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            format!(
+                "model:\n  provider: openai\n  base_url: \"{primary_base}\"\n\
+                 fallback_providers:\n  - provider: openai\n    model: gpt-fallback\n    base_url: \"{fallback_base}\"\n    key_env: FALLBACK_API_KEY\n"
+            ),
+        )
+        .expect("write config");
+        std::fs::write(
+            dir.path().join(".env"),
+            "OPENAI_API_KEY=primary-key\nFALLBACK_API_KEY=fallback-key\n",
+        )
+        .expect("write .env");
+        let secrets = secrets_with(&[], dir.path());
+        let transport = make_transport("gpt-4o", dir.path(), &secrets)
+            .expect("primary + fallback ladder builds");
+        let req = NormalizedRequest::new(
+            "gpt-4o",
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+        );
+        let response = transport.complete(&req).await.expect("fallback answers");
+        assert_eq!(response.text, "fallback reply");
+        let primary_seen = primary_cap.lock().unwrap();
+        assert!(
+            primary_seen.iter().any(|raw| raw.contains("gpt-4o")),
+            "primary rung saw the turn model: {primary_seen:?}"
+        );
+        let fallback_seen = fallback_cap.lock().unwrap();
+        let joined = fallback_seen.join("\n");
+        assert!(
+            joined.contains("gpt-fallback"),
+            "fallback rung must send its entry model: {joined}"
+        );
+        assert!(
+            joined.contains("fallback-key"),
+            "fallback rung must carry its key_env credential: {joined}"
+        );
     }
 
     /// Loopback fake OpenAI server: records every raw request and

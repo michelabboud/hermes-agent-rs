@@ -37,12 +37,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hermes_contracts::ToolSpec;
-use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport};
+use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport, PinnedResolutions};
 use hermes_media::web_search::percent_decode;
 use serde_json::{Value, json};
 
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
-use crate::url_guard::{DnsResolver, validate_public_https_url, validate_public_https_url_with};
+use crate::url_guard::{
+    DnsResolver, is_public_ip, validate_public_https_url, validate_public_https_url_with,
+};
 
 /// Canonical (upstream) tool name.
 pub const WEB_EXTRACT_NAME: &str = "web_extract";
@@ -76,6 +78,9 @@ pub const MAX_STORED_TEXT_CHARS: usize = 2_000_000;
 /// `web_tools.py`: "Blocked: URL targets a private or internal
 /// network address").
 const SSRF_BLOCKED_ERROR: &str = "Blocked: URL targets a private or internal network address";
+/// Whole-call and per-hop secret-URL refusal text (upstream
+/// `url_carries_secret` gate message).
+pub(crate) const SECRET_BLOCKED_ERROR: &str = "Blocked: URL contains what appears to be an API key or token. Secrets must not be sent in URLs.";
 /// Browser-like UA sent on page fetches (upstream vision
 /// `_DOWNLOAD_USER_AGENT`).
 const FETCH_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -215,7 +220,7 @@ async fn web_extract_payload(config: &WebExtractConfig, args: &Value) -> Value {
                 if url_carries_secret(&raw) || url_carries_secret(&normalized) {
                     return json!({
                         "success": false,
-                        "error": "Blocked: URL contains what appears to be an API key or token. Secrets must not be sent in URLs."
+                        "error": SECRET_BLOCKED_ERROR
                     });
                 }
                 fetch_jobs.push((index, normalized));
@@ -233,10 +238,12 @@ async fn web_extract_payload(config: &WebExtractConfig, args: &Value) -> Value {
                 error: page.error,
             },
             Err(message) => ExtractEntry {
-                url: url.clone(),
+                // Sensitive URL components never reach the model,
+                // even on the failure path.
+                url: scrub_url_for_display(&url),
                 title: String::new(),
                 content: String::new(),
-                error: Some(message),
+                error: Some(scrub_text_urls(&message)),
             },
         };
         entries[index] = Some(entry);
@@ -369,6 +376,12 @@ async fn fetch_one(config: &WebExtractConfig, url: &str) -> Result<FetchedPage, 
     };
     let mut current_url = url.to_string();
     for hop in 0..=WEB_EXTRACT_MAX_REDIRECTS {
+        // Per-hop secret scan: a redirect target carrying a
+        // credential-shaped token is refused before it is fetched
+        // or returned (the original-URL scan above cannot see it).
+        if url_carries_secret(&current_url) {
+            return Err(SECRET_BLOCKED_ERROR.to_string());
+        }
         let budget = remaining(deadline).ok_or_else(timeout_message)?;
         let guarded: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
@@ -379,10 +392,17 @@ async fn fetch_one(config: &WebExtractConfig, url: &str) -> Result<FetchedPage, 
             )),
             None => Box::pin(validate_public_https_url(&current_url)),
         };
-        tokio::time::timeout(budget, guarded)
+        let host = tokio::time::timeout(budget, guarded)
             .await
             .map_err(|_| timeout_message())
             .and_then(|r| r.map_err(|_| SSRF_BLOCKED_ERROR.to_string()))?;
+        // Pin the validated connection address: resolve through the
+        // same seam the guard used and require every answer public,
+        // then hand those addresses to the transport so the dial
+        // cannot re-resolve the hostname to a different address
+        // than the checks above saw.
+        let resolutions =
+            pinned_resolutions_for(&current_url, &host, config.dns_resolver.as_ref()).await?;
         let budget = remaining(deadline).ok_or_else(timeout_message)?;
         let req = HttpRequest {
             method: "GET".into(),
@@ -400,11 +420,11 @@ async fn fetch_one(config: &WebExtractConfig, url: &str) -> Result<FetchedPage, 
             budget,
             config
                 .transport
-                .execute_limited(&req, WEB_EXTRACT_MAX_BYTES),
+                .execute_pinned_limited(&req, resolutions, WEB_EXTRACT_MAX_BYTES),
         )
         .await
         .map_err(|_| timeout_message())?
-        .map_err(|e| format!("web_extract fetch failed: {e}"))?;
+        .map_err(|e| scrub_text_urls(&format!("web_extract fetch failed: {e}")))?;
         if is_redirect_status(resp.status) {
             if hop >= WEB_EXTRACT_MAX_REDIRECTS {
                 return Err(format!(
@@ -427,7 +447,9 @@ async fn fetch_one(config: &WebExtractConfig, url: &str) -> Result<FetchedPage, 
         };
         let (title, content) = convert_body(&resp)?;
         return Ok(FetchedPage {
-            final_url: current_url,
+            // The final URL is model-visible: strip userinfo and
+            // credential-shaped query components before returning.
+            final_url: scrub_url_for_display(&current_url),
             title,
             content,
             error: origin_error,
@@ -996,8 +1018,190 @@ fn host_slug(url: &str) -> String {
 /// not a key. Upstream's held-profile-secrets check is NOT ported
 /// (this handler never reads profile secrets), so a word-spelled
 /// held key is refused here — the fail-closed direction.
-fn url_carries_secret(url: &str) -> bool {
+pub(crate) fn url_carries_secret(url: &str) -> bool {
     url_carries_secret_form(url) || url_carries_secret_form(&percent_decode(url))
+}
+
+/// Resolve `host` for `url` through the caller's resolver seam
+/// (system DNS when `None`) and return `(host, SocketAddr)` pinning
+/// pairs for [`HttpTransport::execute_pinned_limited`]. Every
+/// answer must be public — the same rule the SSRF guard applies —
+/// so the pinned set is validated even if a rebind flips the
+/// second resolution. The socket port is the URL's explicit port
+/// or 443 (these callers are https-only). Shared with the vision
+/// download path (same crate).
+pub(crate) async fn pinned_resolutions_for(
+    url: &str,
+    host: &str,
+    resolver: Option<&Arc<DnsResolver>>,
+) -> Result<PinnedResolutions, String> {
+    let port = url_explicit_port(url).unwrap_or(443);
+    let addrs: Vec<std::net::IpAddr> = match resolver {
+        Some(resolver) => resolver(host.to_string()).await,
+        None => match tokio::net::lookup_host((host, 443u16)).await {
+            Ok(iter) => Ok(iter.map(|a| a.ip()).collect()),
+            Err(e) => Err(e.to_string()),
+        },
+    }
+    .map_err(|_| SSRF_BLOCKED_ERROR.to_string())?;
+    if addrs.is_empty() || !addrs.iter().all(|ip| is_public_ip(*ip)) {
+        return Err(SSRF_BLOCKED_ERROR.to_string());
+    }
+    Ok(addrs
+        .into_iter()
+        .map(|ip| (host.to_string(), std::net::SocketAddr::new(ip, port)))
+        .collect())
+}
+
+/// Explicit `:port` in the URL authority, if present and parsable.
+pub(crate) fn url_explicit_port(url: &str) -> Option<u16> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    if authority.starts_with('[') {
+        // Bracketed IPv6: port follows the closing bracket.
+        let after = authority.split(']').nth(1)?;
+        return after.strip_prefix(':')?.parse().ok();
+    }
+    authority.split_once(':').and_then(|(_, p)| p.parse().ok())
+}
+
+/// Query parameter names (lowercase, percent-decoded) whose values
+/// are dropped from model-visible URLs regardless of shape: the
+/// heuristic scan cannot recognize opaque tokens, so name-based
+/// omission is the display-side defense.
+const SECRET_QUERY_NAMES: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "x-api-key",
+    "key",
+    "secret",
+    "client_secret",
+    "password",
+    "passwd",
+    "pwd",
+    "auth",
+    "authorization",
+    "signature",
+    "sig",
+    "credential",
+    "credentials",
+    "session",
+    "session_id",
+    "sessionid",
+    "jsessionid",
+];
+
+/// Whether one path segment / parameter value carries a
+/// credential-shaped token. Unlike [`url_carries_secret`] there is
+/// no URL context, so the generic `sk-` slug excuse reduces to
+/// "the match reads as separated lowercase words".
+fn segment_carries_secret(segment: &str) -> bool {
+    let decoded = percent_decode(segment);
+    for (idx, re) in secret_regexes().iter().enumerate() {
+        for m in re.find_iter(&decoded) {
+            if idx == 0 && reads_as_words(m.as_str()) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip sensitive components from a URL before it is shown to the
+/// model or embedded in an error: userinfo, the fragment,
+/// credential-shaped path segments, and query parameters that are
+/// secret-named or secret-shaped. Benign path/query survive.
+pub(crate) fn scrub_url_for_display(url: &str) -> String {
+    let no_fragment = url.split('#').next().unwrap_or(url);
+    let (head, tail) = match no_fragment.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            // Drop userinfo: everything up to the last '@'.
+            let authority = authority
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or(authority);
+            (format!("{scheme}://{authority}"), &rest[authority_end..])
+        }
+        None => (String::new(), no_fragment),
+    };
+    let (path, query) = match tail.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (tail, None),
+    };
+    let clean_path: Vec<&str> = path
+        .split('/')
+        .map(|seg| {
+            if segment_carries_secret(seg) {
+                "REDACTED"
+            } else {
+                seg
+            }
+        })
+        .collect();
+    let mut out = format!("{head}{}", clean_path.join("/"));
+    if let Some(query) = query {
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|param| {
+                let (name, value) = match param.split_once('=') {
+                    Some((n, v)) => (n, v),
+                    None => (*param, ""),
+                };
+                !SECRET_QUERY_NAMES.contains(&percent_decode(name).to_ascii_lowercase().as_str())
+                    && !segment_carries_secret(value)
+                    && !segment_carries_secret(param)
+            })
+            .collect();
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+    }
+    out
+}
+
+/// Scrub every URL-shaped token inside a free-form error string
+/// (transport errors can embed the request URL). Non-URL text is
+/// untouched; trailing sentence punctuation stays outside the URL.
+pub(crate) fn scrub_text_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        // Token start: walk back over scheme characters.
+        let start = rest[..idx]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        out.push_str(&rest[..start]);
+        let after = &rest[idx + 3..];
+        let end_rel = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+            .unwrap_or(after.len());
+        let token = &rest[start..idx + 3 + end_rel];
+        // Peel trailing sentence punctuation off the URL token.
+        let trimmed_len = token.trim_end_matches(['.', ',', ';']).len();
+        let suffix = &token[trimmed_len..];
+        let token = &token[..trimmed_len];
+        out.push_str(&scrub_url_for_display(token));
+        out.push_str(suffix);
+        rest = &rest[start + trimmed_len + suffix.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Key-prefix patterns ported from `agent/redact.py`
@@ -1156,10 +1360,12 @@ mod tests {
 
     /// Queued-response fake transport (vision-test pattern): the
     /// SSRF guard runs for real against the injected resolver, the
-    /// transport never dials.
+    /// transport never dials. Pinned resolutions are recorded so
+    /// tests can prove the dial targets the validated addresses.
     struct FakeHttp {
         responses: Mutex<VecDeque<HttpResponse>>,
         requests: Arc<Mutex<Vec<HttpRequest>>>,
+        pinned: Arc<Mutex<Vec<PinnedResolutions>>>,
     }
 
     impl FakeHttp {
@@ -1167,15 +1373,28 @@ mod tests {
             Arc::new(Self {
                 responses: Mutex::new(responses.into()),
                 requests: Arc::new(Mutex::new(Vec::new())),
+                pinned: Arc::new(Mutex::new(Vec::new())),
             })
         }
         fn captured(&self) -> Vec<HttpRequest> {
             self.requests.lock().unwrap().clone()
         }
+        fn pinned_calls(&self) -> Vec<PinnedResolutions> {
+            self.pinned.lock().unwrap().clone()
+        }
     }
 
     #[async_trait::async_trait]
     impl HttpTransport for FakeHttp {
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            resolutions: PinnedResolutions,
+        ) -> MediaResult<HttpResponse> {
+            self.pinned.lock().unwrap().push(resolutions);
+            self.execute(req).await
+        }
+
         async fn execute(&self, req: &HttpRequest) -> MediaResult<HttpResponse> {
             self.requests.lock().unwrap().push(req.clone());
             self.responses
@@ -1523,6 +1742,151 @@ mod tests {
             "{payload}"
         );
         assert_eq!(fake.captured().len(), 2);
+    }
+
+    /// Regression (M4/W2-2): a redirect to a credentialed URL is
+    /// refused per hop — before the fix only the original URL was
+    /// scanned, so the secret-bearing hop was fetched and its URL
+    /// returned. The token must appear nowhere in the payload.
+    #[tokio::test]
+    async fn redirect_to_credentialed_url_refused_and_never_echoed() {
+        let secret = "ghp_1234567890abcdef0123";
+        let fake = FakeHttp::new(vec![redirect_to(&format!(
+            "https://example.test/final?t={secret}"
+        ))]);
+        let payload = web_extract_payload(
+            &config_for(&fake),
+            &json!({"urls": ["https://example.test/start"]}),
+        )
+        .await;
+        let rows = results(&payload);
+        let err = rows[0]["error"].as_str().unwrap();
+        assert!(err.contains("API key or token"), "{payload}");
+        assert_eq!(
+            fake.captured().len(),
+            1,
+            "credentialed hop must never be fetched"
+        );
+        assert!(
+            !payload.to_string().contains(secret),
+            "secret must not be echoed: {payload}"
+        );
+    }
+
+    /// Regression (M4): an opaque (non-pattern-shaped) credential in
+    /// a redirect target is fetched but omitted from the returned
+    /// final URL, while benign query params survive.
+    #[tokio::test]
+    async fn redirect_final_url_scrubs_sensitive_query() {
+        let opaque = "opaquevalue1234567890xyz";
+        let fake = FakeHttp::new(vec![
+            redirect_to(&format!("https://example.test/final?token={opaque}&page=2")),
+            html_response(200, "<html><body><p>arrived</p></body></html>"),
+        ]);
+        let payload = web_extract_payload(
+            &config_for(&fake),
+            &json!({"urls": ["https://example.test/start"]}),
+        )
+        .await;
+        let rows = results(&payload);
+        assert_eq!(
+            rows[0]["url"], "https://example.test/final?page=2",
+            "{payload}"
+        );
+        assert!(
+            !payload.to_string().contains(opaque),
+            "opaque token must not be returned: {payload}"
+        );
+        assert_eq!(fake.captured().len(), 2);
+    }
+
+    /// Regression (M4): the transport is handed the guard-validated
+    /// addresses (pinned), and a rebind that flips the second
+    /// resolution to a private address is refused before any dial.
+    #[tokio::test]
+    async fn fetch_pins_validated_addresses_and_refuses_rebind() {
+        // Happy pin: second (pin-source) resolution returns a
+        // different but still public address; the transport must
+        // receive exactly that validated set for the URL host.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let resolver: Arc<DnsResolver> = Arc::new(move |_host: String| {
+            let counter = counter.clone();
+            Box::pin(async move {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Ok(vec!["93.184.216.34".parse::<IpAddr>().unwrap()])
+                } else {
+                    Ok(vec!["8.8.8.8".parse::<IpAddr>().unwrap()])
+                }
+            })
+        });
+        let fake = FakeHttp::new(vec![html_response(200, "<p>x</p>")]);
+        let mut config = WebExtractConfig::new(fake.clone());
+        config.dns_resolver = Some(resolver);
+        let payload =
+            web_extract_payload(&config, &json!({"urls": ["https://example.test/page"]})).await;
+        assert_eq!(results(&payload)[0]["error"], Value::Null, "{payload}");
+        let pinned = fake.pinned_calls();
+        assert_eq!(pinned.len(), 1, "one pinned call expected");
+        assert_eq!(
+            pinned[0],
+            vec![(
+                "example.test".to_string(),
+                "8.8.8.8:443".parse::<std::net::SocketAddr>().unwrap()
+            )],
+            "transport must dial the validated address set"
+        );
+
+        // Rebind: guard sees public, pin-source resolution flips
+        // private. Refused; the transport is never called.
+        let calls2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter2 = calls2.clone();
+        let rebind: Arc<DnsResolver> = Arc::new(move |_host: String| {
+            let counter2 = counter2.clone();
+            Box::pin(async move {
+                let n = counter2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Ok(vec!["93.184.216.34".parse::<IpAddr>().unwrap()])
+                } else {
+                    Ok(vec!["10.0.0.5".parse::<IpAddr>().unwrap()])
+                }
+            })
+        });
+        let fake2 = FakeHttp::new(vec![html_response(200, "<p>x</p>")]);
+        let mut config2 = WebExtractConfig::new(fake2.clone());
+        config2.dns_resolver = Some(rebind);
+        let payload2 =
+            web_extract_payload(&config2, &json!({"urls": ["https://example.test/page"]})).await;
+        let err = results(&payload2)[0]["error"].as_str().unwrap();
+        assert!(err.contains("private or internal"), "{payload2}");
+        assert!(
+            fake2.captured().is_empty() && fake2.pinned_calls().is_empty(),
+            "rebound fetch must never reach the transport"
+        );
+    }
+
+    #[test]
+    fn scrub_url_for_display_omits_sensitive_components() {
+        assert_eq!(
+            scrub_url_for_display("https://user:pass@example.test/p?q=1#frag"),
+            "https://example.test/p?q=1"
+        );
+        assert_eq!(
+            scrub_url_for_display("https://example.test/p?token=abc123&page=2"),
+            "https://example.test/p?page=2"
+        );
+        let token_url = format!("https://example.test/ghp_{}", "1234567890abcdef0123");
+        assert_eq!(
+            scrub_url_for_display(&token_url),
+            "https://example.test/REDACTED"
+        );
+        let scrubbed = scrub_text_urls(
+            "fetch failed: GET https://user:pass@example.test/x?api_key=zzz9&page=1 refused.",
+        );
+        assert!(!scrubbed.contains("pass"), "{scrubbed}");
+        assert!(!scrubbed.contains("zzz9"), "{scrubbed}");
+        assert!(scrubbed.contains("page=1"), "{scrubbed}");
     }
 
     #[tokio::test]
