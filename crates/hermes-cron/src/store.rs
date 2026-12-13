@@ -712,6 +712,10 @@ fn read_lock_pid(lock_path: &Path) -> Option<String> {
     Some(pid.to_owned())
 }
 
+/// Interactive mutations give a short-lived writer time to finish.
+const INTERACTIVE_WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const WRITER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl OwnedWriterLock {
     /// The inode is pinned by this file descriptor for the life of the
     /// flock, so it cannot be recycled while a task holds this lease.
@@ -731,11 +735,13 @@ impl OwnedWriterLock {
         .into())
     }
 
-    /// Blocking acquire (the historical `CronStore::open`
-    /// semantics): poll `LOCK_EX|LOCK_NB` until the flock is
-    /// ours. A live holder finishing later serializes ahead of
-    /// us; the kernel lock releases on holder death.
-    fn acquire_blocking(file: File) -> CronResult<Self> {
+    fn acquire(
+        file: File,
+        db_path: &Path,
+        lock_path: &Path,
+        wait: Option<std::time::Duration>,
+    ) -> CronResult<Self> {
+        let started = std::time::Instant::now();
         loop {
             match flock_exclusive_nb(&file) {
                 Ok(()) => {
@@ -743,25 +749,13 @@ impl OwnedWriterLock {
                     return Ok(Self { file });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    /// Non-blocking acquire: `Ok` guard when the flock is free,
-    /// an `InvalidState` naming the database, lock file, and
-    /// stamped holder PID when another process holds it.
-    fn try_acquire(file: File, db_path: &Path, lock_path: &Path) -> CronResult<Self> {
-        loop {
-            match flock_exclusive_nb(&file) {
-                Ok(()) => {
-                    record_lock_pid(&file);
-                    return Ok(Self { file });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let delay = wait
+                        .map(|limit| limit.saturating_sub(started.elapsed()).min(WRITER_POLL))
+                        .unwrap_or(WRITER_POLL);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                        continue;
+                    }
                     let pid = read_lock_pid(lock_path);
                     let this_pid = std::process::id().to_string();
                     let advice = if pid.as_deref() == Some(this_pid.as_str()) {
@@ -776,7 +770,7 @@ impl OwnedWriterLock {
                             "another process{holder}; close that Hermes process or wait for it to exit, then retry"
                         )
                     };
-                    return Err(CronError::InvalidState(
+                    return Err(CronError::WriterBusy(
                         format!("cron writer lock for {}", db_path.display()),
                         format!("writer lock {} is held by {advice}", lock_path.display()),
                     ));
@@ -828,7 +822,12 @@ pub fn try_acquire_writer_lock(db_path: &Path) -> CronResult<WriterLockGuard> {
         .truncate(false)
         .open(&lock_path)?;
     Ok(WriterLockGuard {
-        _inner: OwnedWriterLock::try_acquire(lock_file, db_path, &lock_path)?,
+        _inner: OwnedWriterLock::acquire(
+            lock_file,
+            db_path,
+            &lock_path,
+            Some(std::time::Duration::ZERO),
+        )?,
     })
 }
 
@@ -1310,15 +1309,21 @@ impl CronStore {
     /// path is opened, plus its sidecar lock. Sibling-owned basenames and
     /// schema init failures are errors, never silent fallbacks.
     pub fn open(path: &Path) -> CronResult<Self> {
-        Self::open_with_wait(path, true)
+        Self::open_with_wait(path, None)
     }
 
     /// Open a writer store without waiting for another writer's flock.
     pub fn try_open(path: &Path) -> CronResult<Self> {
-        Self::open_with_wait(path, false)
+        Self::open_with_wait(path, Some(std::time::Duration::ZERO))
     }
 
-    fn open_with_wait(path: &Path, wait: bool) -> CronResult<Self> {
+    /// Open a writer store with bounded patience for an interactive mutation.
+    /// This blocks the calling thread while waiting.
+    pub fn open_interactive(path: &Path) -> CronResult<Self> {
+        Self::open_with_wait(path, Some(INTERACTIVE_WRITER_WAIT))
+    }
+
+    fn open_with_wait(path: &Path, wait: Option<std::time::Duration>) -> CronResult<Self> {
         // Canonical containment guard (mirrors the `hermes-store`
         // guard): refuse Python-live-shaped, symlinked-out, and
         // multiply-linked (hardlink-aliased) files before any lock
@@ -1340,11 +1345,7 @@ impl CronStore {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        let writer_lock = if wait {
-            OwnedWriterLock::acquire_blocking(lock_file)?
-        } else {
-            OwnedWriterLock::try_acquire(lock_file, path, &lock_path)?
-        };
+        let writer_lock = OwnedWriterLock::acquire(lock_file, path, &lock_path, wait)?;
         let writer_lock_id = writer_lock.identity()?;
 
         let mut conn = open_cron_connection(&resolved)?;
@@ -1645,18 +1646,20 @@ impl CronStore {
         changed_ts: i64,
         now: &Zoned,
     ) -> CronResult<Job> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE jobs SET monitor_hash = ?2, monitor_changed_ts = ?3, \
              updated_ts = ?4 WHERE id = ?1",
             params![id, hash, changed_ts, now_ts(now)],
         )?;
-        drop(conn);
         if changed == 0 {
             return Err(CronError::NotFound(format!("job {id}")));
         }
-        self.get_job(id)?
-            .ok_or_else(|| CronError::NotFound(format!("job {id} vanished")))
+        let job = get_job_on(&tx, JOB_COLUMNS, id)?
+            .ok_or_else(|| CronError::NotFound(format!("job {id} vanished")))?;
+        tx.commit()?;
+        Ok(job)
     }
 
     /// Fetch one job by id.

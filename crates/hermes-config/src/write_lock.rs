@@ -118,6 +118,12 @@ impl ConfigWriteLock {
     /// the guard. Writers must take it before reading either
     /// `config.yaml` or `.env` and keep it through publication.
     pub fn acquire(home: &Path) -> Result<Self, ConfigError> {
+        Self::acquire_with_timeout(home, LOCK_PATIENCE)
+    }
+
+    /// Acquire the same lock with a caller-selected contention budget.
+    /// This blocks the calling thread while waiting.
+    pub fn acquire_with_timeout(home: &Path, patience: Duration) -> Result<Self, ConfigError> {
         std::fs::create_dir_all(home).map_err(|e| io_err(home, &e))?;
         let path = config_write_lock_path(home);
         let mut options = OpenOptions::new();
@@ -144,7 +150,7 @@ impl ConfigWriteLock {
                     return Ok(guard);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if started.elapsed() >= LOCK_PATIENCE {
+                    if started.elapsed() >= patience {
                         let holder = read_holder_pid(&path)
                             .map(|pid| format!(" held by pid {pid}"))
                             .unwrap_or_default();
@@ -160,8 +166,7 @@ impl ConfigWriteLock {
                     std::thread::sleep(LOCK_POLL);
                 }
                 Err(e)
-                    if e.kind() == io::ErrorKind::Interrupted
-                        && started.elapsed() < LOCK_PATIENCE =>
+                    if e.kind() == io::ErrorKind::Interrupted && started.elapsed() < patience =>
                 {
                     continue;
                 }

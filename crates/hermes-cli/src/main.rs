@@ -10054,58 +10054,6 @@ async fn delegate_continue_payload(
         .as_ref()
         .and_then(|value| value["explicit_provider"].as_bool())
         .unwrap_or(false);
-    if let Some(stamped_digest) = &spec.endpoint_sha256 {
-        let saved_effective = saved_route
-            .as_ref()
-            .is_some_and(|value| value["endpoint_source"] == "effective-primary-rung");
-        let mismatch = if explicit_provider {
-            match (&spec.provider, &spec.model) {
-                (Some(provider), Some(model)) if saved_effective => {
-                    probe.delegate_endpoint_sha256(provider, model).as_ref() != Some(stamped_digest)
-                }
-                (Some(provider), Some(model)) => probe
-                    .delegate_nominal_endpoint_sha256(provider, model)
-                    .is_some_and(|digest| &digest != stamped_digest),
-                _ => false,
-            }
-        } else {
-            current_stamps.as_ref().is_some_and(|current| {
-                let current_effective = current
-                    .route_json
-                    .as_deref()
-                    .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-                    .is_some_and(|value| value["endpoint_source"] == "effective-primary-rung");
-                let digest_mismatch = match (saved_effective, current_effective) {
-                    (true, false) => true,
-                    (false, true) => current
-                        .provider
-                        .as_deref()
-                        .zip(current.model.as_deref())
-                        .and_then(|(provider, model)| {
-                            probe.delegate_nominal_endpoint_sha256(provider, model)
-                        })
-                        .is_some_and(|digest| &digest != stamped_digest),
-                    _ => current
-                        .endpoint_sha256
-                        .as_ref()
-                        .is_some_and(|digest| digest != stamped_digest),
-                };
-                (spec.provider.is_some()
-                    && current.provider.is_some()
-                    && current.provider != spec.provider)
-                    || digest_mismatch
-            })
-        };
-        if mismatch {
-            return refuse(delegate_action_error(format!(
-                "Subagent '{sid}' ran on provider '{}', and its route now resolves to a \
-                 different provider or endpoint (the parent switched since), so its \
-                 conversation cannot continue on the same backend. \
-                 Spawn a new task instead.",
-                spec.provider.as_deref().unwrap_or("unknown")
-            )));
-        }
-    }
     let replay_toolsets = intersect_delegate_toolsets(
         spec.toolsets.as_deref(),
         current_stamps
@@ -10168,11 +10116,63 @@ async fn delegate_continue_payload(
         .unwrap_or_else(|| factory(spec.child_session_id.clone()));
     // Probe the replay turn after its stamped overrides are applied. The
     // resolved digest can differ from a legacy row's nominal digest.
-    let mut resolved = turn
-        .delegate_stamps()
-        .filter(|stamps| stamps.endpoint_sha256.is_some());
+    let resolved = turn.delegate_stamps();
+    if let Some(stamped_digest) = &spec.endpoint_sha256 {
+        let saved_effective = saved_route
+            .as_ref()
+            .is_some_and(|value| value["endpoint_source"] == "effective-primary-rung");
+        let mismatch = if explicit_provider {
+            match (&spec.provider, &spec.model) {
+                (Some(provider), Some(model)) if saved_effective => {
+                    probe.delegate_endpoint_sha256(provider, model).as_ref() != Some(stamped_digest)
+                }
+                (Some(provider), Some(model)) => probe
+                    .delegate_nominal_endpoint_sha256(provider, model)
+                    .is_some_and(|digest| &digest != stamped_digest),
+                _ => false,
+            }
+        } else {
+            let parent_switched = current_stamps.as_ref().is_some_and(|current| {
+                spec.provider.is_some()
+                    && current.provider.is_some()
+                    && current.provider != spec.provider
+            });
+            parent_switched
+                || resolved.as_ref().is_some_and(|replayed| {
+                    let replay_effective = replayed
+                        .route_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                        .is_some_and(|value| value["endpoint_source"] == "effective-primary-rung");
+                    match (saved_effective, replay_effective) {
+                        (true, false) => true,
+                        (false, true) => replayed
+                            .provider
+                            .as_deref()
+                            .zip(replayed.model.as_deref())
+                            .and_then(|(provider, model)| {
+                                probe.delegate_nominal_endpoint_sha256(provider, model)
+                            })
+                            .is_some_and(|digest| &digest != stamped_digest),
+                        _ => replayed
+                            .endpoint_sha256
+                            .as_ref()
+                            .is_some_and(|digest| digest != stamped_digest),
+                    }
+                })
+        };
+        if mismatch {
+            return refuse(delegate_action_error(format!(
+                "Subagent '{sid}' ran on provider '{}', and its route now resolves to a \
+                 different provider or endpoint, so its \
+                 conversation cannot continue on the same backend. \
+                 Spawn a new task instead.",
+                spec.provider.as_deref().unwrap_or("unknown")
+            )));
+        }
+    }
+    let mut resolved = resolved.filter(|stamps| stamps.endpoint_sha256.is_some());
     if let Some(stamps) = resolved.as_mut()
-        && spec.route_json.is_some()
         && let Some(json) = stamps.route_json.as_mut()
         && let Ok(mut route) =
             serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
@@ -10533,30 +10533,90 @@ pub(crate) fn build_job_prompt(
     hermes_agent::turn_factory::assemble_cron_prompt(job, skills_roots, extra_prompt)
 }
 
-/// Claim a job for a manual run in a short-lived store scope (the
-/// store is dropped before the turn starts so nested runs can open
-/// the same `cron.db` — the writer lock is never held across a turn).
-pub(crate) fn claim_cron_job_for_run(
-    home: &Path,
+/// Keep ownership of a manual claim until it is handed off for
+/// settlement. The blocking acquisition can finish after its caller exits.
+struct ManualCronClaim {
+    home: PathBuf,
+    runtime: tokio::runtime::Handle,
+    claim: Option<hermes_cron::ClaimedJob>,
+}
+
+impl Drop for ManualCronClaim {
+    fn drop(&mut self) {
+        if let Some(claim) = self.claim.take() {
+            let home = self.home.clone();
+            self.runtime.spawn(async move {
+                if let Err(error) = finish_cron_run(
+                    &home,
+                    &claim.job.id,
+                    &claim.token,
+                    &claim.attempt_id,
+                    false,
+                    Some("cancelled before the run result was available"),
+                )
+                .await
+                {
+                    eprintln!(
+                        "hermes-agent cron: cannot release cancelled claim for job {}: {error}",
+                        claim.job.id
+                    );
+                }
+            });
+        }
+    }
+}
+
+/// Claim a job for a manual run, dropping the writer before starting a turn.
+fn claim_cron_job_for_run(
+    home: PathBuf,
     job_id: &str,
     owner: &str,
-) -> Result<Option<hermes_cron::ClaimedJob>, String> {
-    let store = hermes_cron::CronStore::try_open(&home.join("cron.db"))
+    runtime: tokio::runtime::Handle,
+) -> Result<Option<ManualCronClaim>, String> {
+    let store = hermes_cron::CronStore::open_interactive(&home.join("cron.db"))
         .map_err(|e| format!("Cannot open cron store: {e}"))?;
-    store
+    let claim = store
         .claim_manual(
             job_id,
             owner,
             &jiff::ZonedDateTime::now(),
             hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(claim.map(|claim| ManualCronClaim {
+        home,
+        runtime,
+        claim: Some(claim),
+    }))
 }
 
-/// Settle a manual claim in a short-lived store scope (see
-/// [`claim_cron_job_for_run`] for why scopes stay turn-free).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finish_cron_run(
+const CRON_CLAIM_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// A claimed run cannot discard its token or result just because another
+/// writer holds the store. Retry contention until the token fence can decide.
+async fn retry_cron_claim_write<T: Send + 'static>(
+    db: PathBuf,
+    write: impl Fn(&hermes_cron::CronStore) -> hermes_cron::CronResult<T> + Send + Sync + 'static,
+) -> Result<T, String> {
+    let write = Arc::new(write);
+    loop {
+        let db = db.clone();
+        let write = Arc::clone(&write);
+        let result = tokio::task::spawn_blocking(move || {
+            let store = hermes_cron::CronStore::try_open(&db)?;
+            write(&store)
+        })
+        .await
+        .map_err(|e| format!("cron claim write task failed: {e}"))?;
+        match result {
+            Err(e) if e.is_contention() => tokio::time::sleep(CRON_CLAIM_RETRY_DELAY).await,
+            result => return result.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Settle a manual claim, preserving the result across writer contention.
+pub(crate) async fn finish_cron_run(
     home: &Path,
     job_id: &str,
     token: &str,
@@ -10564,36 +10624,77 @@ pub(crate) fn finish_cron_run(
     delivered: bool,
     error: Option<&str>,
 ) -> Result<(), String> {
-    let store = hermes_cron::CronStore::try_open(&home.join("cron.db"))
-        .map_err(|e| format!("Cannot open cron store: {e}"))?;
-    store
-        .finish_claim_manual(
-            job_id,
-            token,
-            attempt_id,
+    let job_id = job_id.to_owned();
+    let token = token.to_owned();
+    let attempt_id = attempt_id.to_owned();
+    let error = error.map(str::to_owned);
+    retry_cron_claim_write(home.join("cron.db"), move |store| {
+        store.finish_claim_manual(
+            &job_id,
+            &token,
+            &attempt_id,
             delivered,
             None,
-            error,
+            error.as_deref(),
             &jiff::ZonedDateTime::now(),
         )
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
-/// Release a manual claim in a short-lived store scope without
-/// running (snapshot recheck): the slot is never restored for a
-/// manual extra-fire, and the conditional release additionally
-/// guarantees an operator edit landed after the claim is never
-/// overwritten. Returns whether a slot was restored (always
-/// `false` for manual claims).
-fn release_cron_claim(
+struct ManualCronHeartbeat(tokio::task::JoinHandle<()>);
+
+impl Drop for ManualCronHeartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn start_manual_cron_heartbeat(
     home: &Path,
     claim: &hermes_cron::ClaimedJob,
-    reason: &str,
+    interval: Duration,
+) -> ManualCronHeartbeat {
+    let db = home.join("cron.db");
+    let job_id = claim.job.id.clone();
+    let token = claim.token.clone();
+    let attempt_id = claim.attempt_id.clone();
+    ManualCronHeartbeat(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let beat_job_id = job_id.clone();
+            let token = token.clone();
+            let attempt_id = attempt_id.clone();
+            let renewed = retry_cron_claim_write(db.clone(), move |store| {
+                store.heartbeat_claim(
+                    &beat_job_id,
+                    &token,
+                    &attempt_id,
+                    &jiff::ZonedDateTime::now(),
+                    hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
+                )
+            })
+            .await;
+            match renewed {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    eprintln!("hermes-agent cron: cannot renew manual claim for job {job_id}: {e}");
+                }
+            }
+        }
+    }))
+}
+
+/// Release a manual claim after the snapshot changes, without firing it.
+async fn release_cron_claim(
+    home: &Path,
+    claim: &hermes_cron::ClaimedJob,
+    reason: &'static str,
 ) -> Result<bool, String> {
-    let store = hermes_cron::CronStore::try_open(&home.join("cron.db"))
-        .map_err(|e| format!("Cannot open cron store: {e}"))?;
-    store
-        .release_claim_if_unchanged(
+    let claim = claim.clone();
+    retry_cron_claim_write(home.join("cron.db"), move |store| {
+        store.release_claim_if_unchanged(
             &claim.job.id,
             &claim.token,
             &claim.attempt_id,
@@ -10603,7 +10704,8 @@ fn release_cron_claim(
             hermes_cron::schedule_payload_fingerprint(&claim.job),
             &jiff::ZonedDateTime::now(),
         )
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Fresh snapshot of one job in a short-lived store scope.
@@ -10706,7 +10808,16 @@ async fn execute_manual_cron_run(
     // nothing.
     let mut prompt = hermes_cron::scan_assembled_cron_prompt(&assembled, !job.skills.is_empty())
         .map_err(|e| format!("{e} Job not run; nothing was changed."))?;
-    let Some(claim) = claim_cron_job_for_run(home, &job.id, owner)? else {
+    let claim_home = home.to_path_buf();
+    let claim_id = job.id.clone();
+    let claim_owner = owner.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    let claim = tokio::task::spawn_blocking(move || {
+        claim_cron_job_for_run(claim_home, &claim_id, &claim_owner, runtime)
+    })
+    .await
+    .map_err(|e| format!("cron claim task failed: {e}"))??;
+    let Some(mut pending_claim) = claim else {
         let fresh = cron_job_fresh(home, &job.id)?;
         let now_s = jiff::ZonedDateTime::now().timestamp().as_second();
         let running = fresh.claim_token.is_some()
@@ -10729,139 +10840,89 @@ async fn execute_manual_cron_run(
             skip_reason: Some(reason.to_owned()),
         });
     };
+    let claim = pending_claim.claim.as_ref().expect("manual claim acquired");
     // Snapshot recheck (agent-runner parity): the claimed row must
     // still match the job the prompt was assembled from. An edit
     // between scan and claim releases the claim honestly and runs
     // nothing — never a turn on a stale prompt.
-    if claim.job.payload != job.payload
-        || claim.job.platform != job.platform
-        || claim.job.target != job.target
-        || claim.job.skills != job.skills
+    if hermes_cron::schedule_payload_fingerprint(&claim.job)
+        != hermes_cron::schedule_payload_fingerprint(job)
+        || claim.job.monitor_hash != job.monitor_hash
     {
-        release_cron_claim(
+        let release = release_cron_claim(
             home,
-            &claim,
+            claim,
             "job changed during run setup; released without running",
-        )?;
+        )
+        .await;
+        pending_claim.claim.take();
+        release?;
         return Err(
             "job changed during run setup; the claim was released without running \
              (attempt booked failed). Re-run to use the updated job."
                 .to_owned(),
         );
     }
-    // Monitor verdicts settle under the claim (snapshot already
-    // rechecked above): failure books `failed` with the alert,
-    // unchanged books silent delivered with no turn, changed
-    // persists detection BEFORE the turn and rides the prompt.
-    if let Some(alert) = &monitor_failed {
+    let heartbeat =
+        start_manual_cron_heartbeat(home, claim, Duration::from_secs(CRON_RUN_HEARTBEAT_SECONDS));
+    let mut skip_reason = None;
+    let turn = if let Some(alert) = monitor_failed {
+        Err(alert)
+    } else if monitor_unchanged {
+        skip_reason = Some("monitor output unchanged; agent run suppressed (no_change)".to_owned());
+        Ok(None)
+    } else {
+        let detected = if let Some((hash, output, block)) = monitor_changed {
+            let changed_ts = jiff::ZonedDateTime::now().timestamp().as_second();
+            hermes_cron::scheduler::persist_monitor_state(home, &job.id, &hash, &output, changed_ts)
+                .await
+                .map(|()| prompt = format!("{prompt}\n\n{block}"))
+                .map_err(|e| format!("cannot record monitor change for job {}: {e}", job.id))
+        } else {
+            Ok(())
+        };
+        match detected {
+            Ok(()) => runner.run_job_turn(&prompt, &job.id).await.map(Some),
+            Err(error) => Err(error),
+        }
+    };
+    // Keep both the result and heartbeat alive if the caller drops the
+    // future while the completed run is waiting to settle.
+    let claim = pending_claim.claim.take().expect("manual claim acquired");
+    let settle_home = home.to_path_buf();
+    let delivered = turn.is_ok();
+    let error = turn.as_ref().err().cloned();
+    let settlement = tokio::spawn(async move {
+        let _heartbeat = heartbeat;
         finish_cron_run(
-            home,
-            &job.id,
+            &settle_home,
+            &claim.job.id,
             &claim.token,
             &claim.attempt_id,
-            false,
-            Some(alert),
+            delivered,
+            error.as_deref(),
         )
-        .map_err(|e| {
-            format!("job run failed ({alert}) and its result could not be recorded: {e}")
-        })?;
-        return Ok(CronRunReport {
-            job: cron_job_fresh(home, &job.id)?,
-            executed: true,
-            execution_success: false,
-            output: None,
-            error: Some(alert.clone()),
-            skip_reason: None,
-        });
-    }
-    if monitor_unchanged {
-        finish_cron_run(home, &job.id, &claim.token, &claim.attempt_id, true, None).map_err(
-            |e| format!("job run was suppressed but its result could not be recorded: {e}"),
-        )?;
-        return Ok(CronRunReport {
-            job: cron_job_fresh(home, &job.id)?,
-            executed: true,
-            execution_success: true,
-            output: None,
-            error: None,
-            skip_reason: Some(
-                "monitor output unchanged; agent run suppressed (no_change)".to_owned(),
-            ),
-        });
-    }
-    if let Some((hash, output, block)) = &monitor_changed {
-        let changed_ts = jiff::ZonedDateTime::now().timestamp().as_second();
-        if let Err(e) =
-            hermes_cron::scheduler::persist_monitor_state(home, &job.id, hash, output, changed_ts)
-        {
-            eprintln!(
-                "hermes-agent cron: monitor state persist failed for job {}: {e}",
-                job.id
-            );
-        }
-        prompt = format!("{prompt}\n\n{block}");
-    }
-    let heartbeat_home = home.to_path_buf();
-    let heartbeat_job = job.id.clone();
-    let heartbeat_token = claim.token.clone();
-    let heartbeat_attempt = claim.attempt_id.clone();
-    let heartbeat = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(CRON_RUN_HEARTBEAT_SECONDS)).await;
-            let renewed = hermes_cron::CronStore::try_open(&heartbeat_home.join("cron.db"))
-                .and_then(|store| {
-                    store.heartbeat_claim(
-                        &heartbeat_job,
-                        &heartbeat_token,
-                        &heartbeat_attempt,
-                        &jiff::ZonedDateTime::now(),
-                        hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
-                    )
-                });
-            if let Err(e) = renewed {
-                eprintln!(
-                    "hermes-agent cron: cannot renew manual claim for job {heartbeat_job}: {e}"
-                );
-            }
-        }
-    });
-    let turn = runner.run_job_turn(&prompt, &job.id).await;
-    heartbeat.abort();
-    match turn {
-        Ok(text) => {
-            finish_cron_run(home, &job.id, &claim.token, &claim.attempt_id, true, None)
-                .map_err(|e| format!("job ran but its result could not be recorded: {e}"))?;
-            Ok(CronRunReport {
-                job: cron_job_fresh(home, &job.id)?,
-                executed: true,
-                execution_success: true,
-                output: Some(text),
-                error: None,
-                skip_reason: None,
-            })
-        }
-        Err(error) => {
-            finish_cron_run(
-                home,
-                &job.id,
-                &claim.token,
-                &claim.attempt_id,
-                false,
-                Some(&error),
-            )
-            .map_err(|e| {
-                format!("job run failed ({error}) and its result could not be recorded: {e}")
-            })?;
-            Ok(CronRunReport {
-                job: cron_job_fresh(home, &job.id)?,
-                executed: true,
-                execution_success: false,
-                output: None,
-                error: Some(error),
-                skip_reason: None,
-            })
-        }
-    }
+        .await
+    })
+    .await
+    .map_err(|e| format!("cron result recording task failed: {e}"))?;
+    settlement.map_err(|e| match &turn {
+        Err(error) => format!("job run failed ({error}) and its result could not be recorded: {e}"),
+        Ok(None) => format!("job run was suppressed but its result could not be recorded: {e}"),
+        Ok(Some(_)) => format!("job ran but its result could not be recorded: {e}"),
+    })?;
+    let (output, error) = match turn {
+        Ok(output) => (output, None),
+        Err(error) => (None, Some(error)),
+    };
+    Ok(CronRunReport {
+        job: cron_job_fresh(home, &job.id)?,
+        executed: true,
+        execution_success: delivered,
+        output,
+        error,
+        skip_reason,
+    })
 }
 
 /// Parse a tool/edit `--deliver` value into `(platform, target,
@@ -11024,7 +11085,7 @@ fn open_existing_cron_store(home: &Path) -> Result<Option<hermes_cron::CronStore
     if !db.is_file() {
         return Ok(None);
     }
-    hermes_cron::CronStore::try_open(&db)
+    hermes_cron::CronStore::open_interactive(&db)
         .map(Some)
         .map_err(|e| format!("Cannot open cron store: {e}"))
 }
@@ -11049,14 +11110,106 @@ async fn cronjob_tool_payload(
     turn_runner: &Option<Arc<dyn CronTurnRunner>>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
-    let action_raw = args
+    let action = args
         .get("action")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let action = match action_raw {
-        "run_now" | "trigger" => "run",
-        other => other,
+    if matches!(action, "run" | "run_now" | "trigger") {
+        return cronjob_run_payload(home, skills_roots, turn_runner, args).await;
+    }
+    let home = home.to_path_buf();
+    let args = args.clone();
+    match tokio::task::spawn_blocking(move || cronjob_store_payload(&home, &args)).await {
+        Ok(payload) => payload,
+        Err(e) => cron_tool_error(format!("cron store task failed: {e}")),
+    }
+}
+
+async fn cronjob_run_payload(
+    home: &Path,
+    skills_roots: &[PathBuf],
+    turn_runner: &Option<Arc<dyn CronTurnRunner>>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let job_ref = || {
+        args.get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     };
+    let Some(token) = job_ref() else {
+        return cron_tool_error("action 'run' needs a job_id.");
+    };
+    let db = home.join("cron.db");
+    if !db.is_file() {
+        return cron_tool_error(format!(
+            "no cron job found for '{token}' (no cron store exists yet)"
+        ));
+    }
+    let job = match hermes_cron::CronReader::open(&db)
+        .and_then(|reader| reader.resolve_job_ref(&token))
+    {
+        Ok(Some(job)) => job,
+        Ok(None) => return cron_tool_error(format!("no cron job found for '{token}'")),
+        Err(e) => return cron_tool_error(e.to_string()),
+    };
+    let runner = match turn_runner {
+        Some(runner) => runner.clone(),
+        None => {
+            return cron_tool_error(
+                "cronjob run is unavailable in this turn (no turn runner wired); job not run, nothing changed",
+            );
+        }
+    };
+    let extra = args
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    // Strict scan of the run-time extra prompt
+    // (Python `cronjob_tools.py` run parity) before
+    // anything is claimed.
+    if let Some(extra_text) = extra.as_deref()
+        && let Err(blocked) = hermes_cron::scan_cron_prompt(extra_text)
+    {
+        return cron_tool_error(blocked);
+    }
+    match execute_manual_cron_run(
+        home,
+        skills_roots,
+        &job,
+        extra.as_deref(),
+        "cronjob_manage",
+        runner.as_ref(),
+    )
+    .await
+    {
+        Err(e) => cron_tool_error(e),
+        Ok(report) => {
+            let mut job_json = cron_job_json(&report.job);
+            job_json["executed"] = serde_json::json!(report.executed);
+            if report.executed {
+                job_json["execution_success"] = serde_json::json!(report.execution_success);
+                if let Some(output) = &report.output {
+                    job_json["output"] = serde_json::json!(output);
+                }
+                if let Some(error) = &report.error {
+                    job_json["execution_error"] = serde_json::json!(error);
+                }
+            } else {
+                job_json["execution_skipped"] = serde_json::json!(true);
+                job_json["skip_reason"] = serde_json::json!(report.skip_reason);
+            }
+            serde_json::json!({"success": true, "job": job_json})
+        }
+    }
+}
+
+fn cronjob_store_payload(home: &Path, args: &serde_json::Value) -> serde_json::Value {
+    let action = args
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
     let now = jiff::ZonedDateTime::now();
     let job_ref = || {
         args.get("job_id")
@@ -11128,7 +11281,7 @@ async fn cronjob_tool_payload(
             job.enabled = !paused;
             job.repeat_times = repeat;
             job.skills = skills;
-            let store = match hermes_cron::CronStore::try_open(&home.join("cron.db")) {
+            let store = match hermes_cron::CronStore::open_interactive(&home.join("cron.db")) {
                 Ok(store) => store,
                 Err(e) => return cron_tool_error(format!("Cannot open cron store: {e}")),
             };
@@ -11163,73 +11316,6 @@ async fn cronjob_tool_payload(
                     serde_json::json!({"success": true, "jobs": jobs})
                 }
                 Err(e) => cron_tool_error(e.to_string()),
-            }
-        }
-        "run" => {
-            let Some(token) = job_ref() else {
-                return cron_tool_error("action 'run' needs a job_id.");
-            };
-            let db = home.join("cron.db");
-            if !db.is_file() {
-                return cron_tool_error(format!(
-                    "no cron job found for '{token}' (no cron store exists yet)"
-                ));
-            }
-            let job = match hermes_cron::CronReader::open(&db)
-                .and_then(|reader| reader.resolve_job_ref(&token))
-            {
-                Ok(Some(job)) => job,
-                Ok(None) => return cron_tool_error(format!("no cron job found for '{token}'")),
-                Err(e) => return cron_tool_error(e.to_string()),
-            };
-            let runner = match turn_runner {
-                Some(runner) => runner.clone(),
-                None => {
-                    return cron_tool_error(
-                        "cronjob run is unavailable in this turn (no turn runner wired); job not run, nothing changed",
-                    );
-                }
-            };
-            let extra = args
-                .get("prompt")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            // Strict scan of the run-time extra prompt
-            // (Python `cronjob_tools.py` run parity) before
-            // anything is claimed.
-            if let Some(extra_text) = extra.as_deref()
-                && let Err(blocked) = hermes_cron::scan_cron_prompt(extra_text)
-            {
-                return cron_tool_error(blocked);
-            }
-            match execute_manual_cron_run(
-                home,
-                skills_roots,
-                &job,
-                extra.as_deref(),
-                "cronjob_manage",
-                runner.as_ref(),
-            )
-            .await
-            {
-                Err(e) => cron_tool_error(e),
-                Ok(report) => {
-                    let mut job_json = cron_job_json(&report.job);
-                    job_json["executed"] = serde_json::json!(report.executed);
-                    if report.executed {
-                        job_json["execution_success"] = serde_json::json!(report.execution_success);
-                        if let Some(output) = &report.output {
-                            job_json["output"] = serde_json::json!(output);
-                        }
-                        if let Some(error) = &report.error {
-                            job_json["execution_error"] = serde_json::json!(error);
-                        }
-                    } else {
-                        job_json["execution_skipped"] = serde_json::json!(true);
-                        job_json["skip_reason"] = serde_json::json!(report.skip_reason);
-                    }
-                    serde_json::json!({"success": true, "job": job_json})
-                }
             }
         }
         "pause" | "resume" | "remove" | "update" | "cancel" => {
@@ -11410,7 +11496,7 @@ async fn cronjob_tool_payload(
             }
         }
         _ => cron_tool_error(format!(
-            "unknown cronjob action '{action_raw}' (supported: create, list, update, pause, resume, remove, run, cancel)"
+            "unknown cronjob action '{action}' (supported: create, list, update, pause, resume, remove, run, cancel)"
         )),
     }
 }
@@ -12530,15 +12616,12 @@ fn doctor_lock_error_kind(err: &hermes_cron::CronError) -> &'static str {
 
 /// Whether a writer-lock probe error is flock contention (the
 /// lock is held by a live writer): `try_acquire_writer_lock`
-/// maps `WouldBlock` to `InvalidState` naming the holder, and
+/// maps `WouldBlock` to `WriterBusy` naming the holder, and
 /// any raw `WouldBlock` io error counts too. Every other error
 /// is a real probe failure, never contention.
 fn doctor_lock_is_contention(err: &hermes_cron::CronError) -> bool {
     match err {
-        hermes_cron::CronError::InvalidState(_, detail) => {
-            detail.contains("is held by another process")
-                || detail.contains("is held by this process")
-        }
+        hermes_cron::CronError::WriterBusy(..) => true,
         hermes_cron::CronError::Io(e) => e.kind() == std::io::ErrorKind::WouldBlock,
         _ => false,
     }
@@ -14224,7 +14307,7 @@ pub(crate) fn cron_add_job(
     if let Err(blocked) = hermes_cron::scan_cron_prompt(prompt) {
         return Err((false, blocked));
     }
-    let store = hermes_cron::CronStore::try_open(&home.join("cron.db"))
+    let store = hermes_cron::CronStore::open_interactive(&home.join("cron.db"))
         .map_err(|e| (true, e.to_string()))?;
     let mut job = hermes_cron::NewJob::prompt(schedule, prompt);
     job.name = name.filter(|n| !n.trim().is_empty());
@@ -14276,7 +14359,7 @@ fn cron_add_job_full(
     if let Err(blocked) = hermes_cron::scan_cron_prompt(prompt) {
         return Err((false, blocked));
     }
-    let store = hermes_cron::CronStore::try_open(&home.join("cron.db"))
+    let store = hermes_cron::CronStore::open_interactive(&home.join("cron.db"))
         .map_err(|e| (true, e.to_string()))?;
     let mut job = hermes_cron::NewJob::prompt(schedule, prompt);
     job.name = name.filter(|n| !n.trim().is_empty());
@@ -14356,7 +14439,7 @@ pub(crate) fn cron_mutate_job(home: &Path, action: &str, token: &str) -> Result<
     if !db_path.is_file() {
         return Err("No scheduled jobs yet. Nothing was changed.".to_owned());
     }
-    let store = hermes_cron::CronStore::try_open(&db_path)
+    let store = hermes_cron::CronStore::open_interactive(&db_path)
         .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
     let id = tui::cron_resolve_id(&store, token)?;
     let short: String = id.chars().take(8).collect();
@@ -14479,7 +14562,7 @@ pub(crate) fn cron_update_job(
     {
         return Err(blocked);
     }
-    let store = hermes_cron::CronStore::try_open(&db_path)
+    let store = hermes_cron::CronStore::open_interactive(&db_path)
         .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
     let id = tui::cron_resolve_id(&store, token)?;
     let job = store
@@ -14566,7 +14649,7 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Re
     for path in entries {
         if path
             .file_name()
-            .is_some_and(|name| backup_zip::is_backup_temp_name(&name.to_string_lossy()))
+            .is_some_and(|name| backup_zip::is_backup_temp_dir_name(&name.to_string_lossy()))
         {
             continue;
         }
@@ -14601,25 +14684,52 @@ fn with_file_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// the old main pathname bound to its locked inode until the atomic rename,
 /// so a kanban opener cannot create a database in a gap between renames.
 fn publish_db_locked(tmp: &Path, target: &Path, new_kanban: bool) -> Result<(), String> {
+    publish_db_locked_with_link(tmp, target, new_kanban, |from, to| {
+        std::fs::hard_link(from, to)
+    })
+}
+
+fn publish_db_locked_with_link(
+    tmp: &Path,
+    target: &Path,
+    new_kanban: bool,
+    link_new: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     if new_kanban {
-        std::fs::hard_link(tmp, target).map_err(|e| {
-            format!(
-                "cannot create kanban database {} without replacing a board opened during restore ({e}); already-published files were NOT rolled back",
-                target.display()
-            )
-        })?;
+        match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot inspect live {}: {e}", target.display())),
+            Ok(_) => {
+                return Err(format!(
+                    "cannot create kanban database {}: a board opened during restore; already-published files were NOT rolled back",
+                    target.display()
+                ));
+            }
+        }
     }
     let aside = with_file_suffix(target, ".import-old");
     let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let retained = |moved: &[(PathBuf, PathBuf)]| {
+        if moved.is_empty() {
+            "no stale sidecars were moved".to_owned()
+        } else {
+            let paths: Vec<_> = moved
+                .iter()
+                .map(|(_, old)| old.display().to_string())
+                .collect();
+            format!("stale sidecars retained at {}", paths.join(", "))
+        }
+    };
     let rollback = |moved: &[(PathBuf, PathBuf)]| {
-        let mut unrestored = moved
+        if new_kanban {
+            // A board may have appeared after the absence check.
+            return retained(moved);
+        }
+        let unrestored = moved
             .iter()
             .filter(|(live, old)| std::fs::rename(old, live).is_err())
             .map(|(_, old)| old.display().to_string())
             .collect::<Vec<_>>();
-        if new_kanban && let Err(e) = std::fs::remove_file(target) {
-            unrestored.push(format!("{} ({e})", target.display()));
-        }
         if unrestored.is_empty() {
             "the previous database files were fully restored".to_owned()
         } else {
@@ -14667,17 +14777,42 @@ fn publish_db_locked(tmp: &Path, target: &Path, new_kanban: bool) -> Result<(), 
         }
     }
     let install = if new_kanban {
-        std::fs::remove_file(tmp)
+        #[cfg(unix)]
+        if !moved_sidecars.is_empty() {
+            let parent = target.parent().expect("database has a parent");
+            std::fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| format!(
+                    "cannot sync sidecar moves for {} ({e}); {}; already-published files were NOT rolled back",
+                    target.display(),
+                    retained(&moved_sidecars),
+                ))?;
+        }
+        link_new(tmp, target).map_err(|e| {
+            format!(
+                "cannot create kanban database {} without replacing a board opened during restore ({e}); {}; already-published files were NOT rolled back",
+                target.display(),
+                retained(&moved_sidecars),
+            )
+        })?;
+        std::fs::remove_file(tmp).map_err(|e| {
+            format!(
+                "published {} but could not remove staging file {} ({e}); {}; already-published files were NOT rolled back",
+                target.display(),
+                tmp.display(),
+                retained(&moved_sidecars),
+            )
+        })
     } else {
-        std::fs::rename(tmp, target)
+        std::fs::rename(tmp, target).map_err(|e| {
+            let detail = rollback(&moved_sidecars);
+            format!(
+                "cannot publish {} ({e}); {detail}; already-published files were NOT rolled back — restore from the staging directory",
+                target.display()
+            )
+        })
     };
-    if let Err(e) = install {
-        let detail = rollback(&moved_sidecars);
-        return Err(format!(
-            "cannot publish {} ({e}); {detail}; already-published files were NOT rolled back — restore from the staging directory",
-            target.display()
-        ));
-    }
+    install?;
     let cleanup_failures = moved_sidecars
         .iter()
         .filter_map(|(_, old)| {
@@ -14713,7 +14848,7 @@ fn import_member_publishable(rel: &Path) -> bool {
             name.as_ref(),
             hermes_config::AUX_MANIFEST_NAME | hermes_config::AUX_MANIFEST_TEMP
         ) || hermes_store::auth_store::is_corrupt_auth_staging_name(&name)
-            || backup_zip::is_backup_temp_name(&name)
+            || backup_zip::is_backup_temp_dir_name(&name)
             || [".env", "config.yaml"].iter().any(|base| {
                 matches!(
                     name.strip_prefix(base),
@@ -14727,7 +14862,8 @@ fn import_member_publishable(rel: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    !(name.ends_with("-wal")
+    !(backup_zip::is_backup_temp_file_name(&name)
+        || name.ends_with("-wal")
         || name.ends_with("-shm")
         || name.ends_with("-journal")
         || name.ends_with(".lock"))
@@ -16872,15 +17008,29 @@ async fn run_cron(profile: &str, args: CronArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let home = &paths.profile_home;
-    match args.command {
+    let home = paths.profile_home;
+    let command = match args.command {
+        Some(CronCommand::Run(run)) => return run_cron_run(profile, &home, run).await,
+        command => command,
+    };
+    match tokio::task::spawn_blocking(move || run_cron_command(&home, command)).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("Cannot finish cron command: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cron_command(home: &Path, command: Option<CronCommand>) -> ExitCode {
+    match command {
         None => run_cron_list(home, false),
         Some(CronCommand::List(list)) => run_cron_list(home, list.all),
         Some(CronCommand::Create(create)) => run_cron_create(home, create),
         Some(CronCommand::Pause(id)) => run_cron_mutation(home, "pause", &id.id),
         Some(CronCommand::Resume(id)) => run_cron_mutation(home, "resume", &id.id),
         Some(CronCommand::Delete(id)) => run_cron_mutation(home, "delete", &id.id),
-        Some(CronCommand::Run(run)) => run_cron_run(profile, home, run).await,
+        Some(CronCommand::Run(_)) => unreachable!("manual runs use the async turn runner"),
         Some(CronCommand::Edit(edit)) => run_cron_edit(home, edit),
         Some(CronCommand::Cancel(_)) => cron_unavailable(
             "cancel",
@@ -22401,7 +22551,7 @@ mod tests {
     fn doctor_writer_lock_classifies_errors() {
         // Contention (flock held) is PASS-occupied-named; every
         // other probe error is FAIL-named — never a false PASS.
-        let contention = hermes_cron::CronError::InvalidState(
+        let contention = hermes_cron::CronError::WriterBusy(
             "cron writer lock for /tmp/x/state.db".to_owned(),
             "writer lock /tmp/x/state.db.writer.lock is held by another process \
              (held by pid 4242); close that Hermes process or wait for it to exit, then retry"
@@ -25235,8 +25385,13 @@ mod tests {
             assert!(!import_member_publishable(Path::new(name)), "{name}");
         }
 
+        let ordinary = "memories/notes.partial-2026-7/note.txt";
+        std::fs::create_dir_all(staging.path().join(ordinary).parent().unwrap()).unwrap();
+        std::fs::write(staging.path().join(ordinary), "ordinary member").unwrap();
+        assert!(import_member_publishable(Path::new(ordinary)));
         let result = publish_staged_import(home.path(), staging.path(), false, false).unwrap();
-        assert_eq!(result.files, 1);
+        assert_eq!(result.files, 2);
+        assert!(home.path().join(ordinary).is_file());
         assert!(home.path().join(long_name).is_file());
         assert!(!home.path().join(".hermes-partial-test").exists());
         assert!(!home.path().join(".hermes-partial-directory").exists());
@@ -25459,6 +25614,33 @@ mod tests {
         );
         assert!(!target.exists());
         assert!(tmp.exists());
+    }
+
+    #[test]
+    fn new_kanban_moves_stale_sidecars_before_link_and_leaves_them_aside_on_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("kanban.db");
+        let tmp = dir.path().join("prepared.db");
+        let wal = with_file_suffix(&target, "-wal");
+        let aside = with_file_suffix(&target, ".import-old-wal");
+        std::fs::write(&tmp, b"staged board").unwrap();
+        std::fs::write(&wal, b"stale pages").unwrap();
+
+        let error = publish_db_locked_with_link(&tmp, &target, true, |tmp, target| {
+            assert!(!target.exists());
+            assert!(!wal.exists());
+            assert_eq!(std::fs::read(&aside).unwrap(), b"stale pages");
+            std::fs::write(target, b"concurrent board")?;
+            std::fs::write(&wal, b"concurrent pages")?;
+            std::fs::hard_link(tmp, target)
+        })
+        .expect_err("the competing board wins");
+        assert!(error.contains("opened during restore"));
+        assert!(error.contains(&aside.display().to_string()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"concurrent board");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"concurrent pages");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"stale pages");
+        assert!(tmp.is_file());
     }
 
     #[test]
@@ -26743,6 +26925,7 @@ mod tests {
     struct ProbeControl {
         stamps: Arc<std::sync::Mutex<Option<hermes_cron::store::DelegationStamps>>>,
         nominal_endpoint: Arc<std::sync::Mutex<Option<String>>>,
+        replay_stamps: Arc<std::sync::Mutex<Option<hermes_cron::store::DelegationStamps>>>,
         transcript: Arc<std::sync::Mutex<Option<bool>>>,
         replays:
             Arc<std::sync::Mutex<Vec<(String, hermes_cron::delegate::DelegateReplayOverrides)>>>,
@@ -26756,6 +26939,7 @@ mod tests {
             Self {
                 stamps: Arc::new(std::sync::Mutex::new(Some(stamps))),
                 nominal_endpoint: Arc::new(std::sync::Mutex::new(None)),
+                replay_stamps: Arc::new(std::sync::Mutex::new(None)),
                 transcript: Arc::new(std::sync::Mutex::new(Some(true))),
                 replays: Arc::new(std::sync::Mutex::new(Vec::new())),
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -26840,9 +27024,13 @@ mod tests {
                 .lock()
                 .expect("replays lock")
                 .push((child_session_id.to_owned(), replay.clone()));
-            Some(Arc::new(ProbeTurn {
-                control: self.control.clone(),
-            }))
+            let mut control = self.control.clone();
+            if let Some(stamps) = control.replay_stamps.lock().unwrap().clone() {
+                assert_eq!(stamps.model, replay.model);
+                assert_eq!(stamps.provider, replay.provider);
+                control.stamps = Arc::new(std::sync::Mutex::new(Some(stamps)));
+            }
+            Some(Arc::new(ProbeTurn { control }))
         }
     }
 
@@ -27043,6 +27231,87 @@ mod tests {
             );
             assert_eq!(probe_row_count(home), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_checks_the_legacy_child_model_endpoint_on_every_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let parent = probe_stamps("openai", "parent-endpoint-a", None);
+        let mut child = probe_stamps("openai", "child-endpoint-b", None);
+        child.model = Some("child-model".to_owned());
+        let child_route = serde_json::json!({
+            "model": "child-model",
+            "provider": "openai",
+            "endpoint_sha256": "child-endpoint-b",
+            "explicit_provider": true,
+            "endpoint_source": "effective-primary-rung",
+        });
+        child.route_json = Some(child_route.to_string());
+
+        let control = ProbeControl::new(child.clone());
+        let registry = probe_registry(home, "parent-session", control.clone());
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
+            let now = jiff::ZonedDateTime::now();
+            store
+                .create_delegation("legacy", "old request", Some("parent-session"), &now)
+                .unwrap();
+            store
+                .set_delegation_child_session("legacy", "legacy-child")
+                .unwrap();
+            store
+                .set_delegation_stamps(
+                    "legacy",
+                    &hermes_cron::store::DelegationStamps {
+                        model: child.model.clone(),
+                        provider: child.provider.clone(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                store
+                    .transition_delegation(
+                        "legacy",
+                        hermes_cron::DelegationState::Pending,
+                        hermes_cron::DelegationState::Done,
+                        Some("old result"),
+                        None,
+                        &now,
+                    )
+                    .unwrap()
+            );
+        }
+        control.set_stamps(parent);
+        *control.replay_stamps.lock().unwrap() = Some(child);
+        let mut id = serde_json::json!("legacy");
+        for _ in 0..2 {
+            let result = probe_dispatch(
+                &registry,
+                serde_json::json!({
+                    "action": "continue", "subagent_id": id, "message": "resume child",
+                }),
+            )
+            .await;
+            assert_eq!(result["success"], true, "{result}");
+            id = result["subagent_id"].clone();
+            let row = probe_row(home, result["delegation_id"].as_str().unwrap());
+            assert_eq!(row.endpoint_sha256.as_deref(), Some("child-endpoint-b"));
+            let route: serde_json::Value =
+                serde_json::from_str(row.route_json.as_deref().unwrap()).unwrap();
+            assert_eq!(route["explicit_provider"], false);
+        }
+        control.set_stamps(probe_stamps("anthropic", "changed-provider", None));
+        let denied = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": id, "message": "must refuse",
+            }),
+        )
+        .await;
+        assert_eq!(denied["success"], false);
+        assert_eq!(probe_row_count(home), 3);
     }
 
     #[tokio::test]
@@ -28318,35 +28587,23 @@ mod tests {
         assert_eq!(probe_row_count(home), 1);
         drop(runner);
 
-        // A cron mutation must return while the child still owns the
-        // writer. Bound the test independently of the method under test.
-        let (send, recv) = std::sync::mpsc::channel();
         let (busy_home, job_id) = (home.to_path_buf(), job.id.clone());
-        let mutation =
-            std::thread::spawn(move || send.send(cron_mutate_job(&busy_home, "pause", &job_id)));
-        let busy = recv
-            .recv_timeout(Duration::from_secs(2))
-            .expect("cron mutation blocked on this process's writer lock")
-            .expect_err("live child must retain its writer lock");
-        mutation.join().unwrap().unwrap();
+        let mut mutation =
+            tokio::task::spawn_blocking(move || cron_mutate_job(&busy_home, "pause", &job_id));
         assert!(
-            busy.contains("held by this process") && busy.contains("delegation work"),
-            "{busy}"
+            tokio::time::timeout(Duration::from_millis(200), &mut mutation)
+                .await
+                .is_err()
         );
         assert!(cell.lock().unwrap().upgrade().is_some());
 
         // No caller or registry action drops the runner after release.
         // The child must relinquish its lease on its own.
         released.store(true, std::sync::atomic::Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let result = loop {
-            match cron_mutate_job(home, "pause", &job.id) {
-                Err(e) if e.contains("writer lock") && Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                result => break result,
-            }
-        };
+        let result = tokio::time::timeout(Duration::from_secs(5), mutation)
+            .await
+            .expect("mutation completes")
+            .expect("mutation worker");
         assert!(result.unwrap().contains("Paused job"));
         assert!(!hermes_agent::child_registry().is_live(session));
         assert!(cell.lock().unwrap().upgrade().is_none());
@@ -29927,6 +30184,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandoned_manual_cron_claim_is_settled_without_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = home.join("cron.db");
+        let job = {
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "test",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let owned_home = home.to_path_buf();
+        let job_id = job.id.clone();
+        let (acquired, observed) = tokio::sync::oneshot::channel();
+        let pending = tokio::task::spawn_blocking(move || {
+            let claim = claim_cron_job_for_run(owned_home, &job_id, "test", runtime)
+                .unwrap()
+                .unwrap();
+            acquired.send(()).unwrap();
+            claim
+        });
+        drop(pending);
+        observed.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = cron_job_fresh(home, &job.id).unwrap();
+                if row.last_status.as_deref() == Some("delivery_failed") {
+                    assert!(row.claim_token.is_none());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("unobserved claim is settled on drop");
+        let store = hermes_cron::CronStore::open(&db).unwrap();
+        let attempts = store.list_attempts(&job.id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].error.as_deref(),
+            Some("cancelled before the run result was available")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_cron_keeps_a_completed_result_after_the_caller_leaves() {
+        struct FinishesUnderLock {
+            db: PathBuf,
+            done: std::sync::Mutex<
+                Option<tokio::sync::oneshot::Sender<hermes_cron::WriterLockGuard>>,
+            >,
+        }
+        #[async_trait::async_trait]
+        impl CronTurnRunner for FinishesUnderLock {
+            async fn run_job_turn(&self, _: &str, _: &str) -> Result<String, String> {
+                let writer = hermes_cron::try_acquire_writer_lock(&self.db).unwrap();
+                assert!(
+                    self.done
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send(writer)
+                        .is_ok()
+                );
+                Err("fixture turn failure".to_owned())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = home.join("cron.db");
+        let job = {
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "test",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+        };
+        let (done, completed) = tokio::sync::oneshot::channel();
+        let owned_home = home.to_path_buf();
+        let run_job = job.clone();
+        let runner = FinishesUnderLock {
+            db: db.clone(),
+            done: std::sync::Mutex::new(Some(done)),
+        };
+        let mut run = tokio::spawn(async move {
+            execute_manual_cron_run(&owned_home, &[], &run_job, None, "test", &runner).await
+        });
+        let writer = completed.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut run)
+                .await
+                .is_err()
+        );
+        run.abort();
+        assert!(run.await.err().unwrap().is_cancelled());
+        assert!(cron_job_fresh(home, &job.id).unwrap().claim_token.is_some());
+        drop(writer);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = cron_job_fresh(home, &job.id).unwrap();
+                if row.claim_token.is_none() {
+                    assert_eq!(row.last_status.as_deref(), Some("delivery_failed"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("detached settlement records the completed outcome");
+        let attempts = hermes_cron::CronStore::open(&db)
+            .unwrap()
+            .list_attempts(&job.id)
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].error.as_deref(), Some("fixture turn failure"));
+    }
+
+    #[tokio::test]
+    async fn manual_cron_heartbeat_retries_contention_instead_of_waiting_another_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
+        let old = jiff::ZonedDateTime::now()
+            .checked_sub(jiff::Span::new().seconds(10))
+            .unwrap();
+        let input =
+            hermes_cron::NewJob::prompt(hermes_cron::Schedule::interval(30).unwrap(), "test");
+        let job = store.create_job(&input, &old).unwrap();
+        let claim = store
+            .claim_manual(&job.id, "test", &old, 300)
+            .unwrap()
+            .unwrap();
+        let original_expiry = store
+            .get_job(&job.id)
+            .unwrap()
+            .unwrap()
+            .claim_expires_ts
+            .unwrap();
+
+        let _heartbeat = start_manual_cron_heartbeat(home, &claim, Duration::from_secs(2));
+        tokio::time::sleep(Duration::from_millis(2250)).await;
+        drop(store);
+        tokio::time::timeout(Duration::from_millis(1400), async {
+            loop {
+                let job = cron_job_fresh(home, &claim.job.id).unwrap();
+                if job
+                    .claim_expires_ts
+                    .is_some_and(|expiry| expiry > original_expiry)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("heartbeat retries before the next periodic beat");
+        finish_cron_run(home, &job.id, &claim.token, &claim.attempt_id, true, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn manual_cron_monitor_fires_once_then_suppresses() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
@@ -31400,6 +31833,30 @@ mod tests {
             },
         );
         assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn auth_remove_codex_clears_login_beside_a_malformed_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let auth = home.join("auth.json");
+        longtail_write(
+            &auth,
+            r#"{"providers":{"openai-codex":{"auth_mode":"chatgpt"}},"active_provider":"openai-codex","credential_pool":"legacy malformed value"}"#,
+        );
+        let args = AuthArgs {
+            command: Some(AuthCommand::Remove(AuthRemoveArgs {
+                provider: "openai-codex".to_owned(),
+                target: None,
+            })),
+        };
+        assert_eq!(run_auth_at_home(home, args), ExitCode::SUCCESS);
+        let remaining = hermes_store::auth_store::read_for_codex_refresh(home)
+            .unwrap()
+            .unwrap();
+        assert!(remaining["providers"].get("openai-codex").is_none());
+        assert!(remaining["active_provider"].is_null());
+        assert_eq!(remaining["credential_pool"], "legacy malformed value");
     }
 
     #[test]

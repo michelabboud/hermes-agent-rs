@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -1488,6 +1488,11 @@ pub struct App {
     /// (delivered/failed) when that turn finishes, then cleared.
     /// `None` outside a cron-started turn.
     pending_cron_run: Option<PendingCronRun>,
+    /// Reserve the next turn while a manual claim is being acquired.
+    /// The value records an interruption received while awaiting the worker.
+    cron_starting: Option<(tokio::task::Id, bool)>,
+    cron_work: Option<tokio::task::JoinSet<CronWorkEvent>>,
+    cron_work_tail: Option<oneshot::Receiver<()>>,
     /// `/wake` listener sender (set by `run_loop`; `None` in unit
     /// tests that never arm the listener). Transcripts arrive as
     /// [`WakeEvent::Transcript`] and inject as user turns.
@@ -1545,6 +1550,11 @@ pub(crate) struct PendingCronRun {
     job_id: String,
     token: String,
     attempt_id: String,
+}
+
+enum CronWorkEvent {
+    Notice(Vec<String>),
+    Started(Result<(String, PendingCronRun), String>),
 }
 
 /// One open approval card: the redacted request plus the oneshot
@@ -1956,6 +1966,9 @@ impl App {
             pending_clarify: None,
             yolo: false,
             pending_cron_run: None,
+            cron_starting: None,
+            cron_work: None,
+            cron_work_tail: None,
             wake_tx: None,
             wake_armed: false,
             wake_handle: None,
@@ -2024,7 +2037,47 @@ impl App {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy
+        self.busy || self.cron_starting.is_some()
+    }
+
+    /// Preserve submission order while running the blocking work off-thread.
+    /// Claim settlements bypass this queue so they can release their tokens.
+    fn queue_cron_work(
+        &mut self,
+        starts_turn: bool,
+        work: impl FnOnce() -> CronWorkEvent + Send + 'static,
+    ) -> tokio::task::Id {
+        let (done, next) = oneshot::channel();
+        let previous = self.cron_work_tail.replace(next);
+        self.cron_work
+            .as_mut()
+            .expect("cron task set")
+            .spawn(async move {
+                if let Some(previous) = previous {
+                    // Dropping the previous sender also advances the queue.
+                    let _ = previous.await;
+                }
+                let event = tokio::task::spawn_blocking(work).await;
+                drop(done);
+                match event {
+                    Ok(event) => event,
+                    Err(error) if starts_turn => {
+                        CronWorkEvent::Started(Err(format!("Cron claim task failed: {error}")))
+                    }
+                    Err(error) => {
+                        CronWorkEvent::Notice(vec![format!("Cron mutation task failed: {error}")])
+                    }
+                }
+            })
+            .id()
+    }
+
+    fn run_cron_mutation(&mut self, work: impl FnOnce() -> Vec<String> + Send + 'static) {
+        if self.cron_work.is_some() {
+            self.queue_cron_work(false, move || CronWorkEvent::Notice(work()));
+        } else {
+            self.push_system(&work());
+        }
     }
 
     pub fn scroll_offset(&self) -> usize {
@@ -3627,7 +3680,7 @@ impl App {
                     self.input.clear();
                     self.cursor = 0;
                     self.last_empty_enter = None;
-                    if self.busy {
+                    if self.is_busy() {
                         // Only turnless passthrough slashes dispatch
                         // mid-turn (same set as the busy Enter arm);
                         // other edited drafts requeue at the front.
@@ -3694,7 +3747,7 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if self.busy {
+                if self.is_busy() {
                     // `/stop` submits mid-turn (interrupt, unchanged);
                     // turnless local commands in the passthrough set
                     // also dispatch now. Every other draft queues
@@ -6314,9 +6367,7 @@ pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
     };
     // Restores the terminal when this scope exits, on normal,
     // error, and quit paths alike (and during unwind).
-    let _restore = RestoreOnDrop;
-
-    run_loop(&mut terminal, ctx).await
+    run_loop(&mut terminal, ctx, RestoreOnDrop).await
 }
 
 /// Outcome of one local slash command in the runner.
@@ -9096,28 +9147,29 @@ fn cron_add(app: &mut App, ctx: &ChatContext, rest: &str) {
             return;
         }
     };
-    match super::cron_add_job(
-        &ctx.profile_home,
-        schedule,
-        &prompt,
-        None,
-        "local".to_owned(),
-        String::new(),
-        true,
-        None,
-        Vec::new(),
-    ) {
-        Ok(created) => app.push_system(&[format!(
-            "Added job {} ({}): {}",
-            created.id.chars().take(8).collect::<String>(),
-            cron_schedule_label(&created.schedule),
-            clip_chars(&prompt, 60)
-        )]),
-        Err((true, e)) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")])
+    let home = ctx.profile_home.clone();
+    app.run_cron_mutation(move || {
+        match super::cron_add_job(
+            &home,
+            schedule,
+            &prompt,
+            None,
+            "local".to_owned(),
+            String::new(),
+            true,
+            None,
+            Vec::new(),
+        ) {
+            Ok(created) => vec![format!(
+                "Added job {} ({}): {}",
+                created.id.chars().take(8).collect::<String>(),
+                cron_schedule_label(&created.schedule),
+                clip_chars(&prompt, 60)
+            )],
+            Err((true, e)) => vec![format!("Cannot open cron store: {e}. Nothing was changed.")],
+            Err((false, e)) => vec![format!("Cannot add job: {e}. Nothing was changed.")],
         }
-        Err((false, e)) => app.push_system(&[format!("Cannot add job: {e}. Nothing was changed.")]),
-    }
+    });
 }
 
 /// `/cron pause|resume|delete <id>`: exists-gated (store and
@@ -9135,17 +9187,20 @@ fn cron_mutate(app: &mut App, ctx: &ChatContext, action: &str, rest: &str) {
         app.push_system(&[format!("Usage: /cron {canonical} <id>")]);
         return;
     }
-    match super::cron_mutate_job(&ctx.profile_home, canonical, token) {
-        Ok(line) => app.push_system(&[line]),
-        Err(e) => app.push_system(&[e]),
-    }
+    let home = ctx.profile_home.clone();
+    let canonical = canonical.to_owned();
+    let token = token.to_owned();
+    app.run_cron_mutation(move || {
+        vec![match super::cron_mutate_job(&home, &canonical, &token) {
+            Ok(line) | Err(line) => line,
+        }]
+    });
 }
 
 /// Claim lease for a TUI-started manual run. The runner loop has
 /// no heartbeat task, so the lease covers a long interactive turn
-/// (the user is present and can cancel); an abandoned claim (quit
-/// mid-run) simply expires and the attempt stays `claimed` in the
-/// ledger — visible, never retried implicitly.
+/// (the user is present and can cancel). The normal quit path
+/// settles the claim. An interrupted process relies on expiry.
 const TUI_CRON_RUN_CLAIM_TTL_SECONDS: i64 = 3600;
 
 /// `/cron run <id> [prompt…]`: fire a job now in THIS session.
@@ -9160,99 +9215,100 @@ fn cron_run(app: &mut App, ctx: &ChatContext, rest: &str) -> SlashOutcome {
         app.push_system(&["Wait for the turn to finish first.".to_owned()]);
         return SlashOutcome::Handled;
     }
+    let home = ctx.profile_home.clone();
+    let roots = ctx.skills_roots.clone();
+    let rest = rest.to_owned();
+    let work = move || prepare_tui_cron_run(&home, &roots, &rest);
+    if app.cron_work.is_some() {
+        let id = app.queue_cron_work(true, move || CronWorkEvent::Started(work()));
+        app.cron_starting = Some((id, false));
+        SlashOutcome::Handled
+    } else {
+        match work() {
+            Ok((prompt, pending)) => {
+                let short: String = pending.job_id.chars().take(8).collect();
+                app.pending_cron_run = Some(pending);
+                submit_prompt_turn(app, &format!("⚡ Running cron job {short}…"), prompt)
+            }
+            Err(error) => {
+                app.push_system(&[error]);
+                SlashOutcome::Handled
+            }
+        }
+    }
+}
+
+fn prepare_tui_cron_run(
+    home: &Path,
+    roots: &[PathBuf],
+    rest: &str,
+) -> Result<(String, PendingCronRun), String> {
     let tokens = split_command_tokens(rest);
     let Some(token) = tokens.first() else {
-        app.push_system(&["Usage: /cron run <id> [prompt...]".to_owned()]);
-        return SlashOutcome::Handled;
+        return Err("Usage: /cron run <id> [prompt...]".to_owned());
     };
     let extra = tokens[1..].join(" ");
-    let db_path = ctx.profile_home.join("cron.db");
+    let db_path = home.join("cron.db");
     if !db_path.is_file() {
-        app.push_system(&["No scheduled jobs yet. Nothing was changed.".to_owned()]);
-        return SlashOutcome::Handled;
+        return Err("No scheduled jobs yet. Nothing was changed.".to_owned());
     }
-    let job = match cron_read_job(&db_path, token) {
-        Ok(job) => job,
-        Err(e) => {
-            app.push_system(&[e]);
-            return SlashOutcome::Handled;
-        }
-    };
-    let id = job.id.clone();
+    let job = cron_read_job(&db_path, token)?;
+    let id = &job.id;
     let short: String = id.chars().take(8).collect();
     if job.platform != "local" {
-        app.push_system(&[format!(
+        return Err(format!(
             "Cannot run job {short}: delivery to {} is not wired in this build. Nothing was changed.",
             job.platform
-        )]);
-        return SlashOutcome::Handled;
+        ));
     }
-    let prompt = match super::build_job_prompt(
+    let prompt = super::build_job_prompt(
         &job,
-        &ctx.skills_roots,
-        if extra.trim().is_empty() {
-            None
-        } else {
-            Some(extra.as_str())
-        },
-    ) {
-        Ok(prompt) => prompt,
-        Err(e) => {
-            app.push_system(&[format!("Cannot run job {short}: {e}. Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    // Tiered prompt scan BEFORE claiming (CLI
-    // `execute_manual_cron_run` parity): skill-bearing jobs get
-    // the loose assembled scan on the sanitized text; skill-less
-    // jobs get the strict scan. A block claims nothing.
-    let prompt = match hermes_cron::scan_assembled_cron_prompt(&prompt, !job.skills.is_empty()) {
-        Ok(scanned) => scanned,
-        Err(e) => {
-            app.push_system(&[format!("Cannot run job {short}: {e} Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    let now = jiff::ZonedDateTime::now();
-    let store = match hermes_cron::CronStore::try_open(&db_path) {
-        Ok(store) => store,
-        Err(e) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    let claim = match store.claim_manual(&id, "tui:cron-run", &now, TUI_CRON_RUN_CLAIM_TTL_SECONDS)
+        roots,
+        (!extra.trim().is_empty()).then_some(extra.as_str()),
+    )
+    .map_err(|e| format!("Cannot run job {short}: {e}. Nothing was changed."))?;
+    // Match the CLI scan before claiming, keeping any blocked prompts
+    // out of the attempts ledger.
+    let prompt = hermes_cron::scan_assembled_cron_prompt(&prompt, !job.skills.is_empty())
+        .map_err(|e| format!("Cannot run job {short}: {e} Nothing was changed."))?;
+    let store = hermes_cron::CronStore::open_interactive(&db_path)
+        .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
+    let fresh = store
+        .get_job(id)
+        .map_err(|e| format!("Cannot read job {short}: {e}"))?
+        .ok_or_else(|| format!("Job {short} was removed while waiting to run."))?;
+    if job.payload != fresh.payload || job.platform != fresh.platform || job.skills != fresh.skills
     {
-        Ok(claim) => claim,
-        Err(e) => {
-            app.push_system(&[format!("Cannot run job {short}: {e}. Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    drop(store);
+        return Err(format!(
+            "Job {short} changed while waiting to run. Run it again to use the updated job."
+        ));
+    }
+    let now = jiff::ZonedDateTime::now();
+    let claim = store
+        .claim_manual(id, "tui:cron-run", &now, TUI_CRON_RUN_CLAIM_TTL_SECONDS)
+        .map_err(|e| format!("Cannot run job {short}: {e}. Nothing was changed."))?;
     let Some(claim) = claim else {
-        // Re-read to name the refusal exactly (paused vs running).
-        let fresh = super::cron_job_fresh(&ctx.profile_home, &id).ok();
         let now_s = now.timestamp().as_second();
-        let running = fresh.as_ref().is_some_and(|job| {
-            job.claim_token.is_some() && job.claim_expires_ts.is_some_and(|expires| expires > now_s)
-        });
-        let line = if running {
+        let running = fresh.claim_token.is_some()
+            && fresh
+                .claim_expires_ts
+                .is_some_and(|expires| expires > now_s);
+        return Err(if running {
             format!("Job {short} is already running; nothing was run.")
         } else {
             format!(
                 "Job {short} is not runnable (paused or finished); nothing was run. Resume it first if paused."
             )
-        };
-        app.push_system(&[line]);
-        return SlashOutcome::Handled;
+        });
     };
-    app.pending_cron_run = Some(PendingCronRun {
-        job_id: claim.job.id.clone(),
-        token: claim.token,
-        attempt_id: claim.attempt_id,
-    });
-    submit_prompt_turn(app, &format!("⚡ Running cron job {short}…"), prompt)
+    Ok((
+        prompt,
+        PendingCronRun {
+            job_id: claim.job.id,
+            token: claim.token,
+            attempt_id: claim.attempt_id,
+        },
+    ))
 }
 
 /// `/cron edit <id> [--prompt TEXT|--schedule SCHED|--name NAME|…]`:
@@ -9379,18 +9435,15 @@ fn cron_edit(app: &mut App, ctx: &ChatContext, rest: &str) {
         app.push_system(&[line]);
         return;
     }
-    match super::cron_update_job(&ctx.profile_home, &token, &spec) {
-        Ok(line) => {
-            app.push_system(&[line]);
-            if origin_mapped {
-                app.push_system(&[
-                    "note: deliver 'origin' mapped to local in this build; origin delivery is not wired"
-                        .to_owned(),
-                ]);
-            }
-        }
-        Err(e) => app.push_system(&[e]),
-    }
+    let home = ctx.profile_home.clone();
+    app.run_cron_mutation(move || match super::cron_update_job(&home, &token, &spec) {
+        Ok(line) if origin_mapped => vec![
+            line,
+            "note: deliver 'origin' mapped to local in this build; origin delivery is not wired"
+                .to_owned(),
+        ],
+        Ok(line) | Err(line) => vec![line],
+    });
 }
 
 /// Format loaded cron jobs for both surfaces: one header plus
@@ -9511,140 +9564,106 @@ fn suggestions_error_line(e: &hermes_cron::CronError) -> String {
 /// list pending, accept/dismiss by ref, seed the catalog, clear
 /// resolved. Zone for naive ISO schedules is UTC (same as `/cron add`).
 fn suggestions_command(app: &mut App, ctx: &ChatContext, arg: &str) {
-    let store = hermes_cron::SuggestionStore::new(hermes_cron::SuggestionStore::path_for_profile(
-        &ctx.profile_home,
-    ));
+    let home = ctx.profile_home.clone();
+    let arg = arg.to_owned();
+    app.run_cron_mutation(move || suggestions_lines(&home, &arg));
+}
+
+fn suggestions_lines(home: &Path, arg: &str) -> Vec<String> {
+    let store =
+        hermes_cron::SuggestionStore::new(hermes_cron::SuggestionStore::path_for_profile(home));
     let mut parts = arg.splitn(2, char::is_whitespace);
     let verb = parts.next().unwrap_or("").to_lowercase();
     let rest = parts.next().map(str::trim).unwrap_or("");
     let now = jiff::ZonedDateTime::now();
     match verb.as_str() {
-        "" => {
-            let result = store.list_pending();
-            match result {
-                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-                Ok(pending) if pending.is_empty() => app.push_system(&[
-                    "No suggested automations right now.".to_owned(),
-                    "Try `/suggestions catalog` to see the curated starter set, or install a blueprint skill to get one."
-                        .to_owned(),
-                ]),
-                Ok(pending) => {
-                    let mut lines = vec![
-                        "Suggested automations — `/suggestions accept N` or `dismiss N`:"
-                            .to_owned(),
-                    ];
-                    for (i, s) in pending.iter().enumerate() {
-                        let sched = if s.job_spec.schedule.is_empty() {
-                            "?".to_owned()
-                        } else {
-                            s.job_spec.schedule.clone()
-                        };
-                        lines.push(format!(
-                            "  {}. {}  [{sched}]  ({})",
-                            i + 1,
-                            s.title,
-                            s.source
-                        ));
-                        if !s.description.trim().is_empty() {
-                            lines.push(format!("     {}", s.description.trim()));
-                        }
+        "" => match store.list_pending() {
+            Err(e) => vec![suggestions_error_line(&e)],
+            Ok(pending) if pending.is_empty() => vec![
+                "No suggested automations right now.".to_owned(),
+                "Try `/suggestions catalog` to see the curated starter set, or install a blueprint skill to get one.".to_owned(),
+            ],
+            Ok(pending) => {
+                let mut lines = vec![
+                    "Suggested automations — `/suggestions accept N` or `dismiss N`:".to_owned(),
+                ];
+                for (i, s) in pending.iter().enumerate() {
+                    let sched = if s.job_spec.schedule.is_empty() { "?" } else { &s.job_spec.schedule };
+                    let description = s.description.trim();
+                    lines.push(format!("  {}. {}  [{sched}]  ({})", i + 1, s.title, s.source));
+                    if !description.is_empty() {
+                        lines.push(format!("     {description}"));
                     }
-                    app.push_system(&lines);
                 }
+                lines
             }
-        }
+        },
         "accept" | "add" | "schedule" => {
             if rest.is_empty() {
-                app.push_system(&["Usage: /suggestions accept <number|id>".to_owned()]);
-                return;
+                return vec!["Usage: /suggestions accept <number|id>".to_owned()];
             }
-            // Pre-check so a miss never bootstraps an empty cron.db.
-            match store.get_suggestion(rest) {
-                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-                Ok(None) => app.push_system(&[format!(
-                    "No pending suggestion matches '{rest}'. Run /suggestions to list them."
-                )]),
-                Ok(Some(found)) if found.status != hermes_cron::suggestions::STATUS_PENDING => {
-                    app.push_system(&[format!(
-                        "No pending suggestion matches '{rest}'. Run /suggestions to list them."
-                    )]);
+            let not_pending = || format!(
+                "No pending suggestion matches '{rest}'. Run /suggestions to list them."
+            );
+            // A miss never bootstraps an empty cron.db. Pin the resolved
+            // ID so a list change cannot redirect a numeric selection.
+            let id = match store.get_suggestion(rest) {
+                Ok(Some(found)) if found.status == hermes_cron::suggestions::STATUS_PENDING => found.id,
+                Ok(_) => return vec![not_pending()],
+                Err(e) => return vec![suggestions_error_line(&e)],
+            };
+            let cron = match hermes_cron::CronStore::open_interactive(&home.join("cron.db")) {
+                Ok(store) => store,
+                Err(e) => return vec![format!("Cannot open cron store: {e}. Nothing was changed.")],
+            };
+            vec![match store.accept(&id, &cron, "UTC", &jiff::ZonedDateTime::now()) {
+                Ok(Some(outcome)) => {
+                    let name = outcome.job.name.as_deref().unwrap_or("automation");
+                    let schedule = cron_schedule_label(&outcome.job.schedule);
+                    let delivery = if outcome.origin_mapped_to_local { " (deliver: local in this build)" } else { "" };
+                    format!("Scheduled '{name}' ({schedule}).{delivery} Manage it with /cron.")
                 }
-                Ok(Some(_)) => {
-                    let cron = match hermes_cron::CronStore::try_open(&ctx.profile_home.join("cron.db"))
-                    {
-                        Ok(store) => store,
-                        Err(e) => {
-                            app.push_system(&[format!(
-                                "Cannot open cron store: {e}. Nothing was changed."
-                            )]);
-                            return;
-                        }
-                    };
-                    match store.accept(rest, &cron, "UTC", &now) {
-                        Ok(Some(outcome)) => {
-                            let name = outcome.job.name.clone().unwrap_or_else(|| "automation".to_owned());
-                            let mut line = format!(
-                                "Scheduled '{name}' ({}).",
-                                cron_schedule_label(&outcome.job.schedule)
-                            );
-                            if outcome.origin_mapped_to_local {
-                                line.push_str(" (deliver: local in this build)");
-                            }
-                            line.push_str(" Manage it with /cron.");
-                            app.push_system(&[line]);
-                        }
-                        Ok(None) => app.push_system(&[format!(
-                            "No pending suggestion matches '{rest}'. Run /suggestions to list them."
-                        )]),
-                        Err(e @ hermes_cron::CronError::AcceptMarkFailed(_)) => {
-                            app.push_system(&[e.to_string()]);
-                        }
-                        Err(e) => app.push_system(&[format!(
-                            "Cannot schedule suggestion: {e}. Nothing was changed."
-                        )]),
-                    }
-                }
-            }
+                Ok(None) => not_pending(),
+                Err(e @ hermes_cron::CronError::AcceptMarkFailed(_)) => e.to_string(),
+                Err(e) => format!("Cannot schedule suggestion: {e}. Nothing was changed."),
+            }]
         }
         "dismiss" | "no" | "reject" => {
             if rest.is_empty() {
-                app.push_system(&["Usage: /suggestions dismiss <number|id>".to_owned()]);
-                return;
+                return vec!["Usage: /suggestions dismiss <number|id>".to_owned()];
             }
-            match store.dismiss(rest, &now) {
-                Ok(true) => {
-                    app.push_system(&["Dismissed. Won't suggest that again.".to_owned()])
-                }
-                Ok(false) => app.push_system(&[format!("No pending suggestion matches '{rest}'.")]),
-                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-            }
+            vec![match store.dismiss(rest, &now) {
+                Ok(true) => "Dismissed. Won't suggest that again.".to_owned(),
+                Ok(false) => format!("No pending suggestion matches '{rest}'."),
+                Err(e) => suggestions_error_line(&e),
+            }]
         }
         "catalog" => match store.seed_catalog(&now) {
-            Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-            Ok(created) if created.is_empty() => app.push_system(&[
+            Err(e) => vec![suggestions_error_line(&e)],
+            Ok(created) if created.is_empty() => vec![
                 "No new catalog automations to add (already offered, dismissed, or your suggestion list is full). Run /suggestions to see pending."
                     .to_owned(),
-            ]),
+            ],
             Ok(created) => {
                 let titles: Vec<&str> = created.iter().map(|c| c.title.as_str()).collect();
-                app.push_system(&[
+                vec![
                     format!("Added {} suggestion(s): {}.", created.len(), titles.join(", ")),
                     "Run /suggestions to review.".to_owned(),
-                ]);
+                ]
             }
         },
-        "clear" => match store.clear_resolved(&now) {
-            Ok(n) => app.push_system(&[format!("Cleared {n} resolved suggestion record(s).")]),
-            Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-        },
-        _ => app.push_system(&[
+        "clear" => vec![match store.clear_resolved(&now) {
+            Ok(n) => format!("Cleared {n} resolved suggestion record(s)."),
+            Err(e) => suggestions_error_line(&e),
+        }],
+        _ => vec![
             "Usage:".to_owned(),
             "  /suggestions              list pending".to_owned(),
             "  /suggestions accept N     schedule suggestion N".to_owned(),
             "  /suggestions dismiss N    dismiss suggestion N".to_owned(),
             "  /suggestions catalog      add curated starter automations".to_owned(),
             "  /suggestions clear        housekeeping".to_owned(),
-        ]),
+        ],
     }
 }
 
@@ -9758,38 +9777,30 @@ fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                 return;
             }
         };
-    let store = match hermes_cron::CronStore::try_open(&ctx.profile_home.join("cron.db")) {
-        Ok(store) => store,
-        Err(e) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
-            return;
-        }
-    };
-    let (platform, origin_mapped) = hermes_cron::platform_for_deliver(&spec.deliver);
-    let mut job = hermes_cron::NewJob::prompt(schedule, spec.prompt.clone());
-    job.name = Some(spec.name.clone());
-    job.skills = spec.skills.clone();
-    job.platform = platform;
-    match store.create_job(&job, &now) {
-        Ok(created) => {
-            let label = cron_schedule_label(&created.schedule);
-            if origin_mapped {
-                app.push_system(&[format!(
-                    "Scheduled '{}' ({label}) (deliver: local in this build; origin delivery is not wired). Manage it with /cron.",
-                    bp.title
-                )]);
-            } else {
-                app.push_system(&[format!(
-                    "Scheduled '{}' ({label}), delivering to {}. Manage it with /cron.",
-                    bp.title, spec.deliver
-                )]);
+    let home = ctx.profile_home.clone();
+    let title = bp.title;
+    app.run_cron_mutation(move || {
+        let store = match hermes_cron::CronStore::open_interactive(&home.join("cron.db")) {
+            Ok(store) => store,
+            Err(e) => return vec![format!("Cannot open cron store: {e}. Nothing was changed.")],
+        };
+        let (platform, origin_mapped) = hermes_cron::platform_for_deliver(&spec.deliver);
+        let mut job = hermes_cron::NewJob::prompt(schedule, spec.prompt);
+        job.name = Some(spec.name);
+        job.skills = spec.skills;
+        job.platform = platform;
+        vec![match store.create_job(&job, &jiff::ZonedDateTime::now()) {
+            Ok(created) if origin_mapped => {
+                let label = cron_schedule_label(&created.schedule);
+                format!("Scheduled '{title}' ({label}) (deliver: local in this build; origin delivery is not wired). Manage it with /cron.")
             }
-        }
-        Err(e) => app.push_system(&[format!(
-            "Can't set up '{}': {e}. Nothing was changed.",
-            bp.title
-        )]),
-    }
+            Ok(created) => {
+                let label = cron_schedule_label(&created.schedule);
+                format!("Scheduled '{title}' ({label}), delivering to {}. Manage it with /cron.", spec.deliver)
+            }
+            Err(e) => format!("Can't set up '{title}': {e}. Nothing was changed."),
+        }]
+    });
 }
 
 /// Multiword `--flag` values for `/kanban` verbs: a known flag
@@ -18001,6 +18012,9 @@ fn dispatch_slash<W: Write>(
             SlashDispatch::Turnless
         }
         SlashOutcome::Interrupt => {
+            if let Some((_, cancelled)) = &mut app.cron_starting {
+                *cancelled = true;
+            }
             *pending_steer = None;
             if let Some(token) = current_cancel.take() {
                 *turn_interrupted = true;
@@ -18010,6 +18024,10 @@ fn dispatch_slash<W: Write>(
             SlashDispatch::Turnless
         }
         SlashOutcome::Steer(instruction) => {
+            if app.cron_starting.is_some() {
+                app.push_system(&["Wait for the cron job to start before steering.".to_owned()]);
+                return SlashDispatch::Turnless;
+            }
             if app.is_busy() {
                 match pending_steer.as_mut() {
                     Some(pending) => {
@@ -19030,7 +19048,7 @@ fn collect_backup_plan(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if super::backup_zip::is_backup_temp_name(&name) {
+        if super::backup_zip::is_backup_temp_dir_name(&name) {
             continue;
         }
         let metadata = std::fs::symlink_metadata(&path)
@@ -19044,7 +19062,10 @@ fn collect_backup_plan(
                 continue;
             }
             collect_backup_plan(&path, &dst_dir.join(&name), plan)?;
-        } else if kind.is_file() && !BACKUP_EXCLUDED_FILES.contains(&name.as_str()) {
+        } else if kind.is_file()
+            && !BACKUP_EXCLUDED_FILES.contains(&name.as_str())
+            && !super::backup_zip::is_backup_temp_file_name(&name)
+        {
             plan.push((path, dst_dir.join(&name)));
         }
     }
@@ -19854,7 +19875,14 @@ fn plan_backup_import(
                 caps.max_total_bytes
             ));
         }
-        if !name.split('/').any(super::backup_zip::is_backup_temp_name) {
+        if !name
+            .split('/')
+            .any(super::backup_zip::is_backup_temp_dir_name)
+            && !rel
+                .rsplit('/')
+                .next()
+                .is_some_and(super::backup_zip::is_backup_temp_file_name)
+        {
             plans.push(PlannedImportMember { entry, rel });
         }
     }
@@ -20054,10 +20082,11 @@ fn collect_backup_zip_entries(root: &std::path::Path) -> Result<Vec<(String, Vec
         }
         paths.sort();
         for path in paths {
-            if path
+            let leaf = path
                 .file_name()
-                .is_some_and(|name| super::backup_zip::is_backup_temp_name(&name.to_string_lossy()))
-            {
+                .expect("directory entry has a name")
+                .to_string_lossy();
+            if super::backup_zip::is_backup_temp_dir_name(&leaf) {
                 continue;
             }
             let meta = std::fs::symlink_metadata(&path)
@@ -20070,7 +20099,7 @@ fn collect_backup_zip_entries(root: &std::path::Path) -> Result<Vec<(String, Vec
             }
             if meta.is_dir() {
                 walk(root, &path, out)?;
-            } else if meta.is_file() {
+            } else if meta.is_file() && !super::backup_zip::is_backup_temp_file_name(&leaf) {
                 let rel = path
                     .strip_prefix(root)
                     .map_err(|_| format!("cannot relativize {}", path.display()))?;
@@ -20855,28 +20884,29 @@ fn wake_listener_loop(
     }
 }
 
-/// Quit-path cron settle: a `/cron run` claim still pending when
-/// the loop exits (quit, channel close) settles as not-delivered
-/// with a `cancelled` error, so the job is not wedged until its
-/// claim expires. The finish is token-CAS, so a raced double-settle
-/// is a harmless `Err` reported to stderr (the terminal is already
-/// unwinding). Returns `Some(line)` only on that error.
-fn settle_pending_cron_on_exit(app: &mut App, profile_home: &std::path::Path) -> Option<String> {
-    let pending = app.pending_cron_run.take()?;
-    let short: String = pending.job_id.chars().take(8).collect();
-    match super::finish_cron_run(
-        profile_home,
-        &pending.job_id,
-        &pending.token,
-        &pending.attempt_id,
-        false,
-        Some("cancelled: TUI exited before the turn completed"),
-    ) {
-        Ok(()) => None,
-        Err(e) => Some(format!(
-            "Cannot record cron job {short} result on exit: {e}"
-        )),
-    }
+fn record_cron_result(
+    tasks: &mut tokio::task::JoinSet<CronWorkEvent>,
+    home: PathBuf,
+    pending: PendingCronRun,
+    delivered: bool,
+    error: Option<String>,
+) {
+    tasks.spawn(async move {
+        let result = super::finish_cron_run(
+            &home,
+            &pending.job_id,
+            &pending.token,
+            &pending.attempt_id,
+            delivered,
+            error.as_deref(),
+        )
+        .await;
+        let lines = result.err().map_or_else(Vec::new, |e| {
+            let short: String = pending.job_id.chars().take(8).collect();
+            vec![format!("Cannot record cron job {short} result: {e}")]
+        });
+        CronWorkEvent::Notice(lines)
+    });
 }
 
 /// Order-sensitive wake-channel drain for `/wake` transcripts:
@@ -20910,8 +20940,10 @@ fn apply_wake_transcript(
 async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
+    restore: RestoreOnDrop,
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
+    app.cron_work = Some(tokio::task::JoinSet::new());
     app.model_name = ctx.model.clone();
     let tools_by_toolset = super::cli_tool_registry(
         &ctx.skills_roots,
@@ -21192,6 +21224,9 @@ async fn run_loop<W: Write>(
                             Action::Quit => break 'outer,
                             Action::None => {}
                             Action::Interrupt => {
+                                if let Some((_, cancelled)) = &mut app.cron_starting {
+                                    *cancelled = true;
+                                }
                                 pending_steer = None;
                                 if let Some(token) = current_cancel.take() {
                                     turn_interrupted = true;
@@ -21224,6 +21259,9 @@ async fn run_loop<W: Write>(
                                 // edit (its composer draft is gone).
                                 app.pending_rewind = None;
                                 if app.is_busy() {
+                                    if let Some((_, cancelled)) = &mut app.cron_starting {
+                                        *cancelled = true;
+                                    }
                                     pending_steer = None;
                                     force_pending = Some(text);
                                     if let Some(token) = current_cancel.take() {
@@ -21446,22 +21484,16 @@ async fn run_loop<W: Write>(
                 }
                 // `/cron run` settle: record the manual claim's
                 // outcome now that its turn's result has landed.
-                if let (Some(pending), Some((delivered, settle_error))) =
-                    (app.pending_cron_run.take(), cron_settle.as_ref())
+                if let Some((delivered, error)) = cron_settle
+                    && let Some(pending) = app.pending_cron_run.take()
                 {
-                    let short: String = pending.job_id.chars().take(8).collect();
-                    if let Err(e) = super::finish_cron_run(
-                        &ctx.profile_home,
-                        &pending.job_id,
-                        &pending.token,
-                        &pending.attempt_id,
-                        *delivered,
-                        settle_error.as_deref(),
-                    ) {
-                        app.push_system(&[format!(
-                            "Cannot record cron job {short} result: {e}"
-                        )]);
-                    }
+                    record_cron_result(
+                        app.cron_work.as_mut().expect("cron task set"),
+                        ctx.profile_home.clone(),
+                        pending,
+                        delivered,
+                        error,
+                    );
                 }
                 // `--once` restore: the armed turn's result has
                 // landed (completed, failed, or cancelled).
@@ -21559,6 +21591,57 @@ async fn run_loop<W: Write>(
             maybe_live = live_rx.recv() => {
                 if let Some(event) = maybe_live {
                     app.on_live(event);
+                }
+            }
+            event = app.cron_work.as_mut().expect("cron task set").join_next(),
+                if app.cron_work.as_ref().is_some_and(|tasks| !tasks.is_empty()) => {
+                match event {
+                    Some(Ok(CronWorkEvent::Notice(lines))) => app.push_system(&lines),
+                    Some(Ok(CronWorkEvent::Started(started))) => {
+                        let cancelled = app.cron_starting.take().is_none_or(|(_, cancelled)| cancelled);
+                        match started {
+                            Ok((_, pending)) if cancelled => record_cron_result(
+                                app.cron_work.as_mut().expect("cron task set"),
+                                ctx.profile_home.clone(),
+                                pending,
+                                false,
+                                Some("cancelled before the turn started".to_owned()),
+                            ),
+                            Ok((prompt, pending)) => {
+                                let short: String = pending.job_id.chars().take(8).collect();
+                                app.push_system(&[format!("⚡ Running cron job {short}…")]);
+                                app.pending_cron_run = Some(pending);
+                                let images = app.take_attached_images();
+                                app.begin_turn_with_images(&prompt, &images);
+                                pending_goal_generation = goal_generation_at(ctx);
+                                let spawn_model = effective_spawn_model(&app.model_once, &model_override);
+                                turn_used_once = app.model_once.is_some();
+                                current_cancel = Some(spawn_turn(
+                                    &turn_tx,
+                                    &live_tx,
+                                    &approval_tx,
+                                    &clarify_tx,
+                                    ctx,
+                                    &session_override,
+                                    &spawn_model,
+                                    &app.reasoning_override,
+                                    &app.service_tier_override,
+                                    &images,
+                                    &prompt,
+                                ));
+                            }
+                            Err(error) => app.push_system(&[error]),
+                        }
+                    }
+                    Some(Err(error)) => {
+                        // A failed mutation or settlement cannot release the
+                        // reserved turn of a different, still-running task.
+                        if app.cron_starting.is_some_and(|(id, _)| id == error.id()) {
+                            app.cron_starting = None;
+                        }
+                        app.push_system(&[format!("Cron task failed: {error}")]);
+                    }
+                    None => {}
                 }
             }
             maybe_notice = notice_rx.recv() => {
@@ -21727,19 +21810,61 @@ async fn run_loop<W: Write>(
         }
     }
 
-    // Quit-path drain: every `break 'outer` above (quit, channel
-    // close) funnels here, so a still-pending `/cron run` claim
-    // settles cancelled instead of wedging the job until expiry.
     if let Some(token) = current_cancel.take() {
         token.cancel();
     }
-    if let Some(line) = settle_pending_cron_on_exit(&mut app, &ctx.profile_home) {
-        eprintln!("{line}");
+    let mut cron_work = app.cron_work.take().expect("cron task set");
+    let cancelled = || Some("cancelled: TUI exited before the turn completed".to_owned());
+    if let Some(pending) = app.pending_cron_run.take() {
+        let (delivered, error) = match turn_rx.try_recv() {
+            Ok(Ok(_))
+                if !turn_interrupted && pending_steer.is_none() && force_pending.is_none() =>
+            {
+                (true, None)
+            }
+            Ok(Err(error))
+                if !turn_interrupted && pending_steer.is_none() && force_pending.is_none() =>
+            {
+                (false, Some(error))
+            }
+            _ => (false, cancelled()),
+        };
+        record_cron_result(
+            &mut cron_work,
+            ctx.profile_home.clone(),
+            pending,
+            delivered,
+            error,
+        );
     }
     disarm_wake_listener(&mut app);
     shutdown.store(true, Ordering::SeqCst);
     drop(key_rx);
     let _ = key_handle.await;
+    drop(restore);
+
+    // A claim may have landed just before quit. Settle it too, and
+    // keep finished results alive until the writer releases the store.
+    while let Some(event) = cron_work.join_next().await {
+        match event {
+            Ok(CronWorkEvent::Started(Ok((_, pending)))) => {
+                record_cron_result(
+                    &mut cron_work,
+                    ctx.profile_home.clone(),
+                    pending,
+                    false,
+                    cancelled(),
+                );
+            }
+            Ok(CronWorkEvent::Started(Err(error))) => eprintln!("{error}"),
+            Ok(CronWorkEvent::Notice(lines)) => {
+                for line in lines {
+                    eprintln!("{line}");
+                }
+            }
+            Err(error) => eprintln!("Cron task failed: {error}"),
+        }
+    }
     outcome
 }
 
@@ -21925,8 +22050,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn quit_path_settles_pending_cron_run_cancelled() {
+    #[tokio::test]
+    async fn quit_path_settles_pending_cron_run_cancelled() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx(dir.path());
         let now = jiff::ZonedDateTime::now();
@@ -21943,8 +22068,18 @@ mod tests {
         assert!(matches!(outcome, SlashOutcome::Steer(_)));
         assert!(app.pending_cron_run.is_some(), "claim armed");
         // The exit drain settles it cancelled (not delivered).
-        assert_eq!(settle_pending_cron_on_exit(&mut app, dir.path()), None);
-        assert!(app.pending_cron_run.is_none(), "claim drained");
+        let mut tasks = tokio::task::JoinSet::new();
+        record_cron_result(
+            &mut tasks,
+            dir.path().to_path_buf(),
+            app.pending_cron_run.take().unwrap(),
+            false,
+            Some("cancelled: TUI exited before the turn completed".to_owned()),
+        );
+        assert!(matches!(
+            tasks.join_next().await,
+            Some(Ok(CronWorkEvent::Notice(lines))) if lines.is_empty()
+        ));
         let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
         let row = store.get_job(&seeded).expect("get").expect("job");
         assert_ne!(
@@ -21956,8 +22091,6 @@ mod tests {
             row.claim_token.is_none(),
             "claim released: job can run again immediately"
         );
-        // Double-drain is a no-op (nothing pending).
-        assert_eq!(settle_pending_cron_on_exit(&mut app, dir.path()), None);
     }
 
     #[test]
@@ -25767,8 +25900,8 @@ mod tests {
         assert!(joined(&app).contains("No such job"), "{}", joined(&app));
     }
 
-    #[test]
-    fn cron_run_claims_and_steers_then_busy_refuses() {
+    #[tokio::test]
+    async fn cron_run_claims_and_steers_then_busy_refuses() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx(dir.path());
         let now = jiff::ZonedDateTime::now();
@@ -25831,11 +25964,66 @@ mod tests {
             true,
             None,
         )
+        .await
         .expect("settle");
         let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
         let row = store.get_job(&seeded).expect("get").expect("job");
         assert_eq!(row.last_status.as_deref(), Some("ok"));
         assert_eq!(row.repeat_completed, 0, "manual run never consumes budget");
+    }
+
+    #[tokio::test]
+    async fn tui_cron_run_waits_for_claim_and_settlement_in_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let db = dir.path().join("cron.db");
+        let store = hermes_cron::CronStore::open(&db).unwrap();
+        let job = store
+            .create_job(
+                &hermes_cron::NewJob::prompt(
+                    hermes_cron::Schedule::interval(30).unwrap(),
+                    "test job",
+                ),
+                &jiff::ZonedDateTime::now(),
+            )
+            .unwrap();
+        let mut app = App::new("default");
+        app.cron_work = Some(tokio::task::JoinSet::new());
+
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, &format!("/cron run {}", job.id)),
+            SlashOutcome::Handled
+        ));
+        assert!(app.is_busy());
+        let tasks = app.cron_work.as_mut().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), tasks.join_next())
+                .await
+                .is_err()
+        );
+        drop(store);
+        let event = tasks.join_next().await.unwrap().unwrap();
+        let CronWorkEvent::Started(Ok((_, pending))) = event else {
+            panic!("the released writer must let the cron claim start");
+        };
+        let held = hermes_cron::try_acquire_writer_lock(&db).unwrap();
+        record_cron_result(tasks, dir.path().to_path_buf(), pending, true, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), tasks.join_next())
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert!(
+            matches!(tasks.join_next().await, Some(Ok(CronWorkEvent::Notice(lines))) if lines.is_empty())
+        );
+        let row = hermes_cron::CronReader::open(&db)
+            .unwrap()
+            .get_job(&job.id)
+            .unwrap()
+            .unwrap();
+        assert!(row.claim_token.is_none());
+        assert_eq!(row.last_status.as_deref(), Some("ok"));
     }
 
     #[test]
@@ -29217,16 +29405,34 @@ mod tests {
         write_deflated_zip_for_test(
             &path,
             &[
-                ("profile/config.yaml", b"model: fixture"),
-                ("profile/skills/legitimate.md", b"content"),
-                ("profile/skills/.hermes-partial-leftover", b"stale temp"),
-                ("profile/skills/.hermes-partial-dir/child", b"stale temp"),
-                ("profile/skills/auth.json.partial-12345-6", b"legacy temp"),
+                ("profile.partial-1234-5/config.yaml", b"model: fixture"),
+                ("profile.partial-1234-5/skills/legitimate.md", b"content"),
+                (
+                    "profile.partial-1234-5/skills/notes.partial-2026-7/ordinary.md",
+                    b"keep",
+                ),
+                (
+                    "profile.partial-1234-5/skills/.hermes-partial-leftover",
+                    b"stale temp",
+                ),
+                (
+                    "profile.partial-1234-5/skills/.hermes-partial-dir/child",
+                    b"stale temp",
+                ),
+                (
+                    "profile.partial-1234-5/skills/auth.json.partial-12345-6",
+                    b"legacy temp",
+                ),
             ],
         );
         let (staged, count) = backup_import_stage(dir.path(), &path).unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
         assert!(staged.join("skills/legitimate.md").is_file());
+        assert!(
+            staged
+                .join("skills/notes.partial-2026-7/ordinary.md")
+                .is_file()
+        );
         assert!(!staged.join("skills/.hermes-partial-leftover").exists());
         assert!(!staged.join("skills/.hermes-partial-dir").exists());
         assert!(!staged.join("skills/auth.json.partial-12345-6").exists());
@@ -29235,9 +29441,9 @@ mod tests {
         std::fs::write(skills.join(".hermes-partial-leftover"), b"stale temp").unwrap();
         let mut plan = Vec::new();
         collect_backup_plan(&skills, &dir.path().join("target"), &mut plan).unwrap();
-        assert_eq!(plan.len(), 1);
+        assert_eq!(plan.len(), 2);
         let entries = collect_backup_zip_entries(&staged).unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
     }
 
     fn restored_staging_names(home: &std::path::Path) -> Vec<String> {
