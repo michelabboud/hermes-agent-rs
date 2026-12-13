@@ -12411,11 +12411,31 @@ impl SessionPort for ChatTurnSession {
             })
     }
 
+    async fn append_message_with_reasoning(
+        &self,
+        session_id: &SessionId,
+        message: hermes_contracts::ReplayMessage,
+    ) -> hermes_contracts::ContractsResult<usize> {
+        self.store
+            .append_message_with_reasoning(session_id, message)
+            .await
+            .inspect_err(|error| {
+                *self.append_error.lock().unwrap() = Some(error.to_string());
+            })
+    }
+
     async fn load_messages(
         &self,
         session_id: &SessionId,
     ) -> hermes_contracts::ContractsResult<Vec<MessageRecord>> {
         self.store.load_messages(session_id).await
+    }
+
+    async fn load_messages_with_reasoning(
+        &self,
+        session_id: &SessionId,
+    ) -> hermes_contracts::ContractsResult<Vec<hermes_contracts::ReplayMessage>> {
+        self.store.load_messages_with_reasoning(session_id).await
     }
 }
 
@@ -24729,6 +24749,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_turn_stores_and_replays_reasoning() {
+        use hermes_llm::{FakeTransport, NormalizedEvent};
+
+        let home = tempfile::tempdir().expect("profile");
+        let ctx = seed_test_context(home.path());
+        let turn = || {
+            vec![
+                NormalizedEvent::ReasoningDelta("weighing it up".to_owned()),
+                NormalizedEvent::TextDelta("reply".to_owned()),
+                NormalizedEvent::Finish {
+                    reason: Some("stop".to_owned()),
+                },
+            ]
+        };
+        let transport = Arc::new(FakeTransport::from_event_batches(vec![turn(), turn()]));
+        for prompt in ["first", "second"] {
+            run_turn_with_result(
+                &ctx,
+                prompt,
+                &[],
+                transport.clone(),
+                Arc::new(legacy_run_registry(&[]).expect("registry")),
+                chat_agent_config(&ctx),
+                None,
+                None,
+            )
+            .await
+            .expect("turn");
+        }
+        let replay = ctx
+            .store
+            .load_messages_with_reasoning(&SessionId::new(ctx.session_id.clone()))
+            .await
+            .expect("transcript");
+        let stored = replay
+            .iter()
+            .filter(|m| m.reasoning.reasoning.as_deref() == Some("weighing it up"))
+            .count();
+        assert_eq!(stored, 2, "both replies keep their reasoning");
+        let second = &transport.requests()[1];
+        assert!(
+            second
+                .messages
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["reasoning"] == "weighing it up"),
+            "the second turn replays the stored reasoning"
+        );
+    }
+
+    #[tokio::test]
     async fn incomplete_turn_shows_partial_but_cannot_be_delivered() {
         use hermes_llm::{FakeTransport, NormalizedResponse};
 
@@ -24990,7 +25060,10 @@ mod tests {
         .await
         .expect("turn timeout")
         .expect("turn succeeds");
-        assert_eq!(output.0, "OpenAI turn completed");
+        assert_eq!(
+            output.0.completed_reply().expect("completed reply"),
+            "OpenAI turn completed"
+        );
         server.await.unwrap();
     }
 
