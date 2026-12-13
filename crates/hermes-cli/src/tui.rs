@@ -46,6 +46,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use tokio::sync::{mpsc, oneshot};
 
 use super::ChatContext;
+use crate::backup_zip::{BackupImportCaps, LARGE_BACKUP_IMPORT};
 
 /// Python Ink TUI dark palette (research spec section 1), mapped
 /// to ratatui `Color::Rgb`. `#[allow(dead_code)]` keeps the full
@@ -19618,40 +19619,14 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
     ))
 }
 
-/// Max backup-zip import size in bytes (512 MiB), checked
-/// against the archive file's metadata before any bytes are
-/// read; larger archives are refused honestly instead of
-/// exhausting RAM or disk. Members stream to staging files
-/// under the per-member and aggregate expanded caps below.
-const BACKUP_ZIP_IMPORT_MAX_BYTES: usize = 512 * 1024 * 1024;
-/// Max members in an imported backup archive.
-const BACKUP_IMPORT_MAX_MEMBERS: usize = 10_000;
-/// Max expanded size of one imported member (512 MiB).
-const BACKUP_IMPORT_MAX_MEMBER_BYTES: u64 = 512 * 1024 * 1024;
-/// Max aggregate expanded size of one imported archive (2 GiB).
-const BACKUP_IMPORT_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
 /// Counter making import staging directory names unique within
 /// the process (paired with pid + nanos across processes).
 static BACKUP_IMPORT_STAGE_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Import size caps (injectable for tests; production uses
-/// [`BackupImportCaps::DEFAULT`]).
-#[derive(Clone, Copy)]
-struct BackupImportCaps {
-    max_members: usize,
-    max_member_bytes: u64,
-    max_total_bytes: u64,
-}
+const LARGE_BACKUP_IMPORT_HINT: &str =
+    "For a trusted backup, set HERMES_BACKUP_IMPORT_LARGE=1 to select the larger bounded limits.";
 
-impl BackupImportCaps {
-    const DEFAULT: Self = Self {
-        max_members: BACKUP_IMPORT_MAX_MEMBERS,
-        max_member_bytes: BACKUP_IMPORT_MAX_MEMBER_BYTES,
-        max_total_bytes: BACKUP_IMPORT_MAX_TOTAL_BYTES,
-    };
-}
 /// DOS date lower bound year (1980) for zip timestamps.
 const ZIP_DOS_MIN_YEAR: i64 = 1980;
 /// DOS date upper bound year (2107) for zip timestamps.
@@ -19839,7 +19814,7 @@ fn plan_backup_import(
         .enforce_header_consistency(true);
     if archive.len() > caps.max_members {
         return Err(format!(
-            "backup archive has {} entries, over the {}-entry import limit; nothing was restored",
+            "backup archive has {} entries, over the {}-entry import limit; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
             archive.len(),
             caps.max_members
         ));
@@ -19911,14 +19886,14 @@ fn plan_backup_import(
         let size = entry.size();
         if size > caps.max_member_bytes {
             return Err(format!(
-                "backup entry '{rel}' expands to {size} bytes, over the {}-byte per-member import limit; nothing was restored",
+                "backup entry '{rel}' expands to {size} bytes, over the {}-byte per-member import limit; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
                 caps.max_member_bytes
             ));
         }
         total_expanded = total_expanded.saturating_add(size);
         if total_expanded > caps.max_total_bytes {
             return Err(format!(
-                "backup archive expands beyond the {}-byte aggregate import limit at entry '{rel}'; nothing was restored",
+                "backup archive expands beyond the {}-byte aggregate import limit at entry '{rel}'; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
                 caps.max_total_bytes
             ));
         }
@@ -20067,13 +20042,13 @@ fn extract_planned_import_members(
             written += read as u64;
             if written > caps.max_member_bytes {
                 return Err(format!(
-                    "backup entry '{}' expands beyond the {}-byte per-member import limit; nothing was restored",
+                    "backup entry '{}' expands beyond the {}-byte per-member import limit; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
                     plan.rel, caps.max_member_bytes
                 ));
             }
             if total_written + written > caps.max_total_bytes {
                 return Err(format!(
-                    "backup archive expands beyond the {}-byte aggregate import limit at entry '{}'; nothing was restored",
+                    "backup archive expands beyond the {}-byte aggregate import limit at entry '{}'; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
                     caps.max_total_bytes, plan.rel
                 ));
             }
@@ -20158,11 +20133,21 @@ fn collect_backup_zip_entries(root: &std::path::Path) -> Result<Vec<(String, Vec
 fn backup_zip_sync(
     ctx: &ChatContext,
     dest_override: Option<&str>,
-) -> Result<(PathBuf, usize), String> {
+) -> Result<(PathBuf, usize, Option<String>), String> {
     let (snapshot_dir, _count) = backup_profile_sync(ctx)?;
     let entries = collect_backup_zip_entries(&snapshot_dir)?;
     let (dos_time, dos_date) = zip_dos_datetime(now_epoch_s() as i64);
     let bytes = write_stored_zip(&entries, dos_time, dos_date)?;
+    let warning = crate::backup_zip::restore_size_warning(
+        bytes.len() as u64,
+        entries.len(),
+        entries
+            .iter()
+            .map(|(_, data)| data.len() as u64)
+            .max()
+            .unwrap_or(0),
+        entries.iter().map(|(_, data)| data.len() as u64).sum(),
+    )?;
     let dest = match dest_override {
         Some(text) if !text.trim().is_empty() => PathBuf::from(text.trim()),
         _ => {
@@ -20181,10 +20166,8 @@ fn backup_zip_sync(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let tmp = dest.with_extension("zip.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest).map_err(|e| format!("cannot publish {}: {e}", dest.display()))?;
-    Ok((dest, entries.len()))
+    crate::backup_zip::write_private_export(&dest, &bytes)?;
+    Ok((dest, entries.len(), warning))
 }
 
 /// `/backup import`: validate a backup zip (stored or deflated) and
@@ -20218,12 +20201,14 @@ pub(crate) fn backup_import_stage(
     profile_home: &std::path::Path,
     zip_path: &std::path::Path,
 ) -> Result<(PathBuf, usize), String> {
-    backup_import_stage_with_caps(profile_home, zip_path, &BackupImportCaps::DEFAULT)
+    let setting = std::env::var_os(LARGE_BACKUP_IMPORT);
+    let caps = BackupImportCaps::for_operator_setting(setting.as_deref())?;
+    backup_import_stage_with_caps(profile_home, zip_path, &caps)
 }
 
 /// [`backup_import_stage`] with injectable caps (tests exercise
 /// the refusal paths with small caps instead of multi-hundred-
-/// MiB fixtures; production always uses the defaults above).
+/// MiB fixtures).
 fn backup_import_stage_with_caps(
     profile_home: &std::path::Path,
     zip_path: &std::path::Path,
@@ -20238,9 +20223,10 @@ fn backup_import_stage_with_caps(
         .metadata()
         .map_err(|e| format!("cannot stat {}: {e}", zip_path.display()))?
         .len();
-    if archive_len > BACKUP_ZIP_IMPORT_MAX_BYTES as u64 {
+    if archive_len > caps.max_archive_bytes {
         return Err(format!(
-            "backup archive is {archive_len} bytes, over the {BACKUP_ZIP_IMPORT_MAX_BYTES}-byte import limit; nothing was restored"
+            "backup archive is {archive_len} bytes, over the {}-byte import limit; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
+            caps.max_archive_bytes
         ));
     }
     let plans = plan_backup_import(&file, caps)?;
@@ -20280,11 +20266,16 @@ async fn run_backup_zip_task(
     let result =
         tokio::task::spawn_blocking(move || backup_zip_sync(&ctx, owned_dest.as_deref())).await;
     let line = match result {
-        Ok(Ok((path, count))) => {
-            format!(
+        Ok(Ok((path, count, warning))) => {
+            let mut line = format!(
                 "Backup zip complete: {count} file(s) written to {}",
                 path.display()
-            )
+            );
+            if let Some(warning) = warning {
+                line.push('\n');
+                line.push_str(&warning);
+            }
+            line
         }
         Ok(Err(e)) => format!(
             "Backup zip failed: {e}. The directory snapshot from this run (if any) remains under backups/."
@@ -20313,8 +20304,7 @@ async fn run_backup_import_task(tx: mpsc::Sender<String>, ctx: ChatContext, path
 /// Synchronous `/backup` snapshot (runs on the blocking pool):
 /// `state.db`/`kanban.db` via `VACUUM INTO` on their live
 /// connections (never a raw file copy of a WAL database),
-/// `cron.db` as a file copy plus WAL sidecars (its store
-/// exposes no connection), then `config.yaml`/`.env`, then
+/// `cron.db` via SQLite's online backup API, then `config.yaml`/`.env`, then
 /// recursive `skills/`+`memories/`+`plugins/` copies. Returns
 /// `(snapshot_dir, copied_file_count)`.
 fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
@@ -20329,7 +20319,14 @@ fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
         dest = backups_dir.join(format!("{base}-{suffix}"));
         suffix += 1;
     }
-    std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir.mode(0o700);
+    }
+    dir.create(&dest)
+        .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
     let mut count = 0usize;
     for name in ["config.yaml", ".env"] {
         let src = home.join(name);
@@ -20366,13 +20363,9 @@ fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
     }
     let cron_db = home.join("cron.db");
     if cron_db.is_file() {
-        copy_backup_file(&cron_db, &dest.join("cron.db"), &mut count)?;
-        for sidecar in ["cron.db-wal", "cron.db-shm"] {
-            let src = home.join(sidecar);
-            if src.is_file() {
-                copy_backup_file(&src, &dest.join(sidecar), &mut count)?;
-            }
-        }
+        hermes_store::portability::snapshot_db_readonly(home, &cron_db, &dest.join("cron.db"))
+            .map_err(|e| format!("cannot snapshot cron.db: {e}"))?;
+        count += 1;
     }
     for dir_name in ["skills", "memories", "plugins"] {
         let src_dir = home.join(dir_name);
@@ -29077,11 +29070,56 @@ mod tests {
     }
 
     #[test]
+    fn default_import_accepts_more_than_ten_thousand_exported_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.zip");
+        let mut members = vec![("config.yaml".to_owned(), b"model: x".to_vec())];
+        members.extend((0..10_000).map(|i| (format!("memories/{i}"), Vec::new())));
+        let (time, date) = zip_dos_datetime(0);
+        std::fs::write(&path, write_stored_zip(&members, time, date).unwrap()).unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        assert_eq!(
+            plan_backup_import(&file, &BackupImportCaps::DEFAULT)
+                .unwrap()
+                .len(),
+            10_001
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_zip_with_credentials_is_private_and_leaves_other_temps_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        std::fs::write(dir.path().join(".env"), "EXAMPLE=value\n").unwrap();
+        let archive = dir.path().join("chosen.zip");
+        let existing_temp = archive.with_extension("zip.tmp");
+        std::fs::write(&existing_temp, "another writer's file").unwrap();
+        let (path, _, _) = backup_zip_sync(&ctx, archive.to_str()).unwrap();
+
+        assert_eq!(path, archive);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(existing_temp).unwrap(),
+            "another writer's file"
+        );
+        let backups = dir.path().join("backups");
+        let snapshot = std::fs::read_dir(backups).unwrap().next().unwrap().unwrap();
+        assert_eq!(
+            snapshot.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
     fn backup_zip_export_then_import_stages_without_overwrite() {
         let src_dir = tempfile::tempdir().expect("tempdir");
         let src = test_ctx(src_dir.path());
         std::fs::write(src_dir.path().join("config.yaml"), "model: x\n").expect("config");
-        let (zip_path, count) = backup_zip_sync(&src, None).expect("export zip");
+        let (zip_path, count, warning) = backup_zip_sync(&src, None).expect("export zip");
+        assert!(warning.is_none());
         assert!(count >= 1, "entries: {count}");
         assert!(zip_path.is_file());
         // Import into a DIFFERENT profile: staging only, live
@@ -29147,14 +29185,17 @@ mod tests {
         let zip_path = dir.path().join("big.zip");
         write_deflated_zip_for_test(&zip_path, &[("config.yaml", &payload)]);
         let caps = BackupImportCaps {
-            max_members: BACKUP_IMPORT_MAX_MEMBERS,
             max_member_bytes: 1024,
-            max_total_bytes: BACKUP_IMPORT_MAX_TOTAL_BYTES,
+            ..BackupImportCaps::DEFAULT
         };
         let err = backup_import_stage_with_caps(&home, &zip_path, &caps)
             .expect_err("oversized member refused");
         assert!(err.contains("config.yaml"), "names the member: {err}");
         assert!(err.contains("per-member"), "names the cap: {err}");
+        assert!(
+            err.contains("HERMES_BACKUP_IMPORT_LARGE=1"),
+            "names the override: {err}"
+        );
         assert!(
             !err.contains("SECRET-MARKER"),
             "member bytes never appear in diagnostics: {err}"
@@ -29376,6 +29417,7 @@ mod tests {
             max_members: 2,
             max_member_bytes: 550,
             max_total_bytes: 1100,
+            ..BackupImportCaps::DEFAULT
         };
         for refused in [
             BackupImportCaps {
@@ -30213,6 +30255,28 @@ mod tests {
             joined(&app).contains("Usage: /kanban decompose"),
             "{}",
             joined(&app)
+        );
+    }
+
+    #[test]
+    fn backup_snapshot_includes_committed_cron_wal_jobs_without_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let ctx = test_ctx(home);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
+        store.wal_checkpoint_truncate().unwrap();
+        let job =
+            hermes_cron::NewJob::prompt(hermes_cron::Schedule::interval(30).unwrap(), "wal job");
+        let saved = store.create_job(&job, &jiff::ZonedDateTime::now()).unwrap();
+        assert!(home.join("cron.db-wal").metadata().unwrap().len() > 0);
+
+        let (snapshot, _) = backup_profile_sync(&ctx).unwrap();
+        assert!(!snapshot.join("cron.db-wal").exists());
+        assert!(!snapshot.join("cron.db-shm").exists());
+        let reader = hermes_cron::CronReader::open(&snapshot.join("cron.db")).unwrap();
+        assert_eq!(
+            reader.get_job(&saved.id).unwrap().unwrap().payload,
+            "wal job"
         );
     }
 

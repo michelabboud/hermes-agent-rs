@@ -9005,6 +9005,41 @@ struct ContextDelegateTurnFn {
     unattended: bool,
 }
 
+static DELEGATE_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct DelegateChildRegistration<'a> {
+    session_id: &'a str,
+    inbox: Arc<hermes_agent::SteerInbox>,
+}
+
+impl<'a> DelegateChildRegistration<'a> {
+    fn new(
+        session_id: &'a str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Self, String> {
+        let _lock = DELEGATE_REGISTRATION_LOCK.lock().unwrap();
+        if hermes_agent::child_registry().is_live(session_id) {
+            return Err("the previous child generation is still registered".to_owned());
+        }
+        Ok(Self {
+            session_id,
+            inbox: hermes_agent::register_child(session_id, cancel),
+        })
+    }
+}
+
+impl Drop for DelegateChildRegistration<'_> {
+    fn drop(&mut self) {
+        let _lock = DELEGATE_REGISTRATION_LOCK.lock().unwrap();
+        if hermes_agent::child_registry()
+            .inbox_for(self.session_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, &self.inbox))
+        {
+            hermes_agent::unregister_child(self.session_id);
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl hermes_cron::TurnFn for ContextDelegateTurnFn {
     async fn run_turn(
@@ -9022,7 +9057,7 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
         // iterations); unregistered when the turn settles so a
         // steer to a finished child fails by name instead of
         // queueing into the void.
-        let inbox = hermes_agent::register_child(&ctx.session_id, cancel.clone());
+        let child = DelegateChildRegistration::new(&ctx.session_id, cancel.clone())?;
         let turn = run_one_turn_inner_ex_steer(
             &ctx,
             prompt,
@@ -9030,15 +9065,13 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             &self.overrides,
             &DELEGATE_BLOCKED_TOOLS,
             self.unattended,
-            Some(inbox),
+            Some(child.inbox.clone()),
         );
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             result = turn => result,
             _ = cancel.cancelled() => Err("delegate cancelled before completion".to_owned()),
-        };
-        hermes_agent::unregister_child(&ctx.session_id);
-        result
+        }
     }
 
     /// Phase-1 spawn stamps from this turn's CURRENT resolution:
@@ -9138,14 +9171,15 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
     /// `endpoint_identity` re-resolution at continue). Only the
     /// digest leaves this function — never the URL.
     fn delegate_endpoint_sha256(&self, provider: &str, model: &str) -> Option<String> {
-        if let Some(digest) = hermes_agent::turn_factory::effective_primary_endpoint_digest(
+        hermes_agent::turn_factory::effective_primary_endpoint_digest(
             model,
             &self.ctx.profile_home,
             &self.ctx.secrets,
             Some(provider),
-        ) {
-            return Some(digest);
-        }
+        )
+    }
+
+    fn delegate_nominal_endpoint_sha256(&self, provider: &str, model: &str) -> Option<String> {
         let wire = judge_wire_for(provider, model)?;
         Some(delegate_endpoint_digest(&self.ctx, wire))
     }
@@ -9451,7 +9485,7 @@ fn delegate_runner_for(
     if let Some(runner) = slot.as_ref() {
         return Ok(runner.clone());
     }
-    let store = hermes_cron::CronStore::open(&profile_home.join("cron.db"))
+    let store = hermes_cron::CronStore::try_open(&profile_home.join("cron.db"))
         .map_err(|e| format!("delegate_task: cannot open delegation store: {e}"))?;
     let runner = Arc::new(hermes_cron::DelegateRunner::new(Arc::new(store)));
     *slot = Some(runner.clone());
@@ -9513,18 +9547,9 @@ fn delegate_owned_row(
     Ok(hermes_cron::delegate::resolve_delegation_ref(&rows, sid, parent_session).cloned())
 }
 
-/// Release the shared runner (and its store's exclusive writer
-/// flock) once no delegation is pending/running AND no child
-/// task is still live in the child registry, so short-lived
-/// `CronStore::open` callers (cronjob tool, tests) never block
-/// behind an idle registry. Row state alone is not enough
-/// (Hexe #6 delegation timeout): a timed-out child's row is
-/// CAS-marked terminal (`cancelled`) while the child task may
-/// still be live (the named zombie in
-/// `delegate_settle_after_timeout`) — evicting then would drop
-/// the runner and its cancellation-token map while the child
-/// lives, so a second cancel could never reach it. While any
-/// child is live the runner — and its token — stay registered.
+/// Release the shared runner and its writer flock once no local
+/// task or registered child still needs it. A persisted active row
+/// alone does not identify a task owned by this runner.
 fn delegate_drop_runner_if_idle(
     cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
 ) {
@@ -9534,18 +9559,17 @@ fn delegate_drop_runner_if_idle(
     let Some(runner) = slot.as_ref() else {
         return;
     };
-    let any_live = runner
-        .list_records()
-        .map(|rows| {
-            rows.iter().any(|row| {
-                !row.state.is_terminal()
-                    || row
-                        .child_session_id
+    let any_live = runner.has_active_tasks()
+        || runner
+            .list_records()
+            .map(|rows| {
+                rows.iter().any(|row| {
+                    row.child_session_id
                         .as_deref()
                         .is_some_and(|session| hermes_agent::child_registry().is_live(session))
+                })
             })
-        })
-        .unwrap_or(false);
+            .unwrap_or(true);
     if !any_live {
         *slot = None;
     }
@@ -9573,16 +9597,20 @@ async fn delegate_settle_after_timeout(
     let _ = runner.cancel(id);
     match runner.wait(id, grace).await {
         Ok(result) if result.state.is_terminal() => {
-            if let Some(child_session) = &result.child_session_id
-                && hermes_agent::child_registry().is_live(child_session)
-            {
+            let is_live = || {
+                runner.is_task_active(id)
+                    || result
+                        .child_session_id
+                        .as_deref()
+                        .is_some_and(|session| hermes_agent::child_registry().is_live(session))
+            };
+            if is_live() {
                 let deadline = Instant::now() + grace;
-                while hermes_agent::child_registry().is_live(child_session)
-                    && Instant::now() < deadline
-                {
+                while is_live() && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                if hermes_agent::child_registry().is_live(child_session) {
+                if is_live() {
+                    let child_session = result.child_session_id.as_deref().unwrap_or(id);
                     return (
                         result.state,
                         format!(
@@ -10018,7 +10046,7 @@ async fn delegate_continue_payload(
         }
         Ok(Claim::Busy) => {
             let mut payload = delegate_action_error(format!(
-                "Subagent '{sid}' is already being continued. Try again once that run settles."
+                "Subagent '{sid}' is busy: the previous task is still exiting or a continuation +                 is already being prepared. Try again once it settles."
             ));
             payload["reason"] = serde_json::json!("busy");
             return payload;
@@ -10070,27 +10098,53 @@ async fn delegate_continue_payload(
     // cannot probe skip it honestly.
     let current_stamps = probe.delegate_stamps();
     if let Some(stamped_digest) = &spec.endpoint_sha256 {
-        let explicit_provider = spec
+        let saved_route = spec
             .route_json
             .as_deref()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-            .and_then(|value| value.get("explicit_provider").cloned())
-            .and_then(|value| value.as_bool())
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+        let explicit_provider = saved_route
+            .as_ref()
+            .and_then(|value| value["explicit_provider"].as_bool())
             .unwrap_or(false);
+        let saved_effective = saved_route
+            .as_ref()
+            .is_some_and(|value| value["endpoint_source"] == "effective-primary-rung");
         let mismatch = if explicit_provider {
             match (&spec.provider, &spec.model) {
+                (Some(provider), Some(model)) if saved_effective => {
+                    probe.delegate_endpoint_sha256(provider, model).as_ref() != Some(stamped_digest)
+                }
                 (Some(provider), Some(model)) => probe
-                    .delegate_endpoint_sha256(provider, model)
+                    .delegate_nominal_endpoint_sha256(provider, model)
                     .is_some_and(|digest| &digest != stamped_digest),
                 _ => false,
             }
         } else {
             current_stamps.as_ref().is_some_and(|current| {
+                let current_effective = current
+                    .route_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                    .is_some_and(|value| value["endpoint_source"] == "effective-primary-rung");
+                let digest_mismatch = match (saved_effective, current_effective) {
+                    (true, false) => true,
+                    (false, true) => current
+                        .provider
+                        .as_deref()
+                        .zip(current.model.as_deref())
+                        .and_then(|(provider, model)| {
+                            probe.delegate_nominal_endpoint_sha256(provider, model)
+                        })
+                        .is_some_and(|digest| &digest != stamped_digest),
+                    _ => current
+                        .endpoint_sha256
+                        .as_ref()
+                        .is_some_and(|digest| digest != stamped_digest),
+                };
                 (spec.provider.is_some()
                     && current.provider.is_some()
                     && current.provider != spec.provider)
-                    || (current.endpoint_sha256.is_some()
-                        && current.endpoint_sha256.as_deref() != Some(stamped_digest.as_str()))
+                    || digest_mismatch
             })
         };
         if mismatch {
@@ -10211,9 +10265,6 @@ async fn delegate_continue_payload(
     let timeout = Duration::from_secs(DELEGATE_TASK_TIMEOUT_SECS);
     match runner.wait(&new_id, timeout).await {
         Ok(result) => {
-            if result.state.is_terminal() {
-                delegate_drop_runner_if_idle(cell);
-            }
             // Phase-1 payload kept (`new_subagent_id` = the new
             // delegation row id) alongside the stable identity:
             // `subagent_id` is the child's stable sa- id, shared
@@ -10255,9 +10306,6 @@ async fn delegate_continue_payload(
                 payload["success"] =
                     serde_json::json!(final_state == hermes_cron::DelegationState::Done);
                 payload["detail"] = serde_json::json!(detail);
-                if state.is_terminal() {
-                    delegate_drop_runner_if_idle(cell);
-                }
             }
             payload
         }
@@ -10311,7 +10359,7 @@ async fn delegate_tool_payload(
         "stop" => return delegate_stop_payload(profile_home, parent_session, runner_cell, args),
         "steer" => return delegate_steer_payload(profile_home, parent_session, args),
         "continue" => {
-            return delegate_continue_payload(
+            let payload = delegate_continue_payload(
                 profile_home,
                 parent_session,
                 delegate_turn,
@@ -10319,6 +10367,8 @@ async fn delegate_tool_payload(
                 args,
             )
             .await;
+            delegate_drop_runner_if_idle(runner_cell);
+            return payload;
         }
         _ => {}
     }
@@ -14552,22 +14602,18 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Re
     Ok(())
 }
 
-/// Publish a staged backup tree into the live profile.
-/// All-or-nothing gate before the first rename: every member
-/// is validated (including a `PRAGMA integrity_check` on a
-/// staged `state.db`, re-verified under the live writer locks
-/// immediately before publishing) and copied to a sibling
-/// temp, and every publishable database's live writer lock
-/// is taken — any failure leaves the live profile untouched.
-/// WAL/SHM/journal sidecars, `*.lock` files, and the
-/// `backups/` subtree are never published; each database
-/// swaps together with its sidecars (see
-/// [`publish_db_locked`]) so the old WAL cannot replay onto
-/// the restored database.
 /// Root-level files `--keep-host` preserves from the live
 /// profile instead of overwriting with the backup's copies.
 const KEEP_HOST_FILES: &[&str] = &["config.yaml", ".env", "auth.json"];
 const KEEP_HOST_FILE_DESCRIPTION: &str = "config.yaml, .env, auth.json, and corrupt auth backups";
+
+const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn with_file_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
 
 /// Swap one staged database temp (`cron.db` or `state.db`)
 /// into its live target while the caller holds the live
@@ -14586,15 +14632,7 @@ const KEEP_HOST_FILE_DESCRIPTION: &str = "config.yaml, .env, auth.json, and corr
 /// onto the new database). Aside cleanup failures after a
 /// successful swap are likewise reported, never swallowed.
 fn publish_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
-    let mut aside_os = target.to_path_buf().into_os_string();
-    aside_os.push(".import-old");
-    let aside = PathBuf::from(aside_os);
-    let sidecar = |base: &Path, suffix: &str| {
-        let mut os = base.to_path_buf().into_os_string();
-        os.push(suffix);
-        PathBuf::from(os)
-    };
-    const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+    let aside = with_file_suffix(target, ".import-old");
     // Attempt to put every moved-aside piece back at its live
     // name; returns the aside paths that could NOT be restored.
     let restore_aside =
@@ -14621,10 +14659,10 @@ fn publish_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
             )
         })?;
         moved_aside = true;
-        for suffix in SIDECAR_SUFFIXES {
-            let live_sidecar = sidecar(target, suffix);
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
+            let live_sidecar = with_file_suffix(target, suffix);
             if live_sidecar.exists() {
-                let aside_sidecar = sidecar(&aside, suffix);
+                let aside_sidecar = with_file_suffix(&aside, suffix);
                 if let Err(e) = std::fs::rename(&live_sidecar, &aside_sidecar) {
                     // Roll the whole set back before reporting;
                     // claim restored only if EVERY piece landed.
@@ -14694,8 +14732,8 @@ fn publish_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
             }
         }
     } else {
-        for suffix in SIDECAR_SUFFIXES {
-            let live_sidecar = sidecar(target, suffix);
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
+            let live_sidecar = with_file_suffix(target, suffix);
             if live_sidecar.exists()
                 && let Err(e) = std::fs::remove_file(&live_sidecar)
             {
@@ -14749,24 +14787,59 @@ fn import_member_publishable(rel: &Path) -> bool {
         || name.ends_with(".lock"))
 }
 
-/// Integrity gate for one staged `state.db`: opens the staged
-/// copy under its own holder and requires
-/// `PRAGMA integrity_check = ok`.
-fn verify_staged_state_db(staged_db: &Path) -> Result<(), String> {
-    let holder = StoreHolder::open_own_db(staged_db)
-        .map_err(|e| format!("staged state.db cannot be opened ({e}); nothing was changed"))?;
-    let verdict: String = holder
+/// Verify the prepared copy, whose sidecars start empty just as they
+/// will after the swap. A staged archive's WAL is never replayed here.
+fn verify_staged_import_db(copy: &Path, target: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let error = |detail: &dyn std::fmt::Display| {
+        format!(
+            "staged database for {} failed integrity_check ({detail}); nothing was changed",
+            target.display()
+        )
+    };
+    let mut header = [0; 16];
+    std::fs::File::open(copy)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|e| error(&e))?;
+    if &header != b"SQLite format 3\0" {
+        return Err(error(&"invalid SQLite header"));
+    }
+    let reader = hermes_store::ReadOnlyStore::open_read_only(copy).map_err(|e| error(&e))?;
+    let verdict: String = reader
         .with_connection(|conn| Ok(conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?))
-        .map_err(|e| {
-            format!("staged state.db integrity check failed ({e}); nothing was changed")
-        })?;
-    drop(holder);
+        .map_err(|e| error(&e))?;
     if verdict != "ok" {
-        return Err(format!(
-            "staged state.db failed integrity_check ({verdict}); nothing was changed"
-        ));
+        return Err(error(&verdict));
     }
     Ok(())
+}
+
+fn check_import_target(target: &Path) -> Result<(), String> {
+    // Inspect the leaf itself. Intermediate profile directories may
+    // be symlinks to operator-selected locations.
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "cannot publish {}: the live target is not a regular file; nothing was published",
+            target.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot inspect live target {} ({e}); nothing was published",
+            target.display()
+        )),
+    }
+}
+
+fn remove_import_temp(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot remove import temporary {} ({e})",
+            path.display()
+        )),
+    }
 }
 
 #[derive(Debug)]
@@ -14826,90 +14899,98 @@ fn publish_staged_import(
             "staged backup contains no publishable files; nothing was published".to_owned(),
         );
     }
-    // Integrity gate on the staged database before anything moves.
-    let staged_db = staging_dir.join("state.db");
-    if staged_db.is_file() {
-        verify_staged_state_db(&staged_db)?;
-    }
-    // Write every temp first (state.db last), then rename in the
-    // same order, so a failed copy publishes nothing.
-    members.sort_by_key(|rel| rel.as_path() == Path::new("state.db"));
-    let mut temps: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let cleanup = |temps: &[(PathBuf, PathBuf)]| {
-        for (tmp, _) in temps {
-            let _ = std::fs::remove_file(tmp);
-        }
-    };
-    for rel in &members {
-        let src = staging_dir.join(rel);
-        let target = profile_home.join(rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        let mut tmp_os = target.clone().into_os_string();
-        tmp_os.push(".import-tmp");
-        let tmp = PathBuf::from(tmp_os);
-        if let Err(e) = std::fs::copy(&src, &tmp) {
-            cleanup(&temps);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "cannot stage {} for publish ({e}); nothing was changed",
-                target.display()
-            ));
-        }
-        temps.push((tmp, target));
-    }
-    // Coordinate with any live writer BEFORE the first rename:
-    // take the live writer lock (the same `<db>.writer.lock`
-    // flock `CronStore::open` / `StoreHolder` hold — both derive
-    // the lock path as `<file_name>.writer.lock`, so
-    // `try_acquire_writer_lock` on a `state.db` path takes the
-    // store holder's lock) for every publishable `cron.db` AND
-    // `state.db` (root and `profiles/*`). A live holder means
-    // the publish refuses here — naming the holder — with every
-    // temp cleaned up and the live profile untouched. Winning
-    // the locks means a writer starting mid-swap waits in its
-    // `open` until the swap completes and then opens the new
-    // file.
+    // Preflight every live destination before preparing or renaming files.
     let is_db_target = |target: &Path| -> Option<&'static str> {
-        match target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .as_deref()
-        {
+        match target.file_name().and_then(|name| name.to_str()) {
             Some("cron.db") => Some("cron store"),
             Some("state.db") => Some("state store"),
             _ => None,
         }
     };
-    let mut db_locks: Vec<hermes_cron::WriterLockGuard> = Vec::new();
-    for (_tmp, target) in &temps {
-        if let Some(kind) = is_db_target(target) {
-            match hermes_cron::try_acquire_writer_lock(target) {
-                Ok(guard) => db_locks.push(guard),
-                Err(e) => {
-                    cleanup(&temps);
-                    return Err(format!(
-                        "cannot lock live {kind} {} for publish ({e}); nothing was published",
-                        target.display()
-                    ));
-                }
+    for rel in &members {
+        let target = profile_home.join(rel);
+        check_import_target(&target)?;
+        if is_db_target(&target).is_some() {
+            let aside = with_file_suffix(&target, ".import-old");
+            check_import_target(&aside)?;
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                check_import_target(&with_file_suffix(&target, suffix))?;
+                check_import_target(&with_file_suffix(&aside, suffix))?;
             }
         }
     }
-    // Re-verify the staged state.db immediately before the
-    // rename loop, while the live writer locks are held: the
-    // pre-temp integrity gate above ran before the locks, and
-    // a staged file altered in between must not publish.
-    if staged_db.is_file()
-        && let Err(e) = verify_staged_state_db(&staged_db)
-    {
-        cleanup(&temps);
-        return Err(format!(
-            "staged state.db re-verification under lock failed ({e}); nothing was published"
-        ));
-    }
+
+    // Stage all bytes first (root state.db last). Integrity checks run
+    // on the exact main files being installed, without archived sidecars.
+    members.sort_by_key(|rel| rel.as_path() == Path::new("state.db"));
+    let mut temps = Vec::new();
+    let prepared = (|| {
+        for rel in &members {
+            let src = staging_dir.join(rel);
+            let target = profile_home.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            let tmp = backup_zip::partial_sibling_path(&target);
+            let mut out = backup_zip::create_exclusive_0600(&tmp)?;
+            temps.push((tmp, target));
+            let mut input = hermes_store::portability::open_backup_source(&src)
+                .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+            std::io::copy(&mut input, &mut out)
+                .map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
+        }
+
+        let mut db_locks = Vec::new();
+        for (tmp, target) in &temps {
+            if let Some(kind) = is_db_target(target) {
+                db_locks.push(hermes_cron::try_acquire_writer_lock(target).map_err(|e| {
+                    format!(
+                        "cannot lock live {kind} {} for publish ({e}); nothing was published",
+                        target.display()
+                    )
+                })?);
+            }
+            let name = target.file_name().and_then(|name| name.to_str());
+            if matches!(name, Some("state.db" | "cron.db" | "kanban.db")) {
+                verify_staged_import_db(tmp, target)?;
+                if name == Some("cron.db") {
+                    hermes_cron::CronStore::settle_imported_delegations(tmp).map_err(|e| {
+                        format!(
+                            "cannot settle restored delegations for {} ({e}); nothing was published",
+                            target.display()
+                        )
+                    })?;
+                }
+                // Opening a WAL-format main file can create empty
+                // sidecars beside the import temp. Keep only the main.
+                for suffix in SQLITE_SIDECAR_SUFFIXES {
+                    remove_import_temp(&with_file_suffix(tmp, suffix))?;
+                }
+            }
+            check_import_target(target)?;
+        }
+        Ok::<_, String>(db_locks)
+    })();
+    let db_locks = match prepared {
+        Ok(locks) => locks,
+        Err(mut error) => {
+            for (tmp, target) in &temps {
+                let suffixes = match target.file_name().and_then(|name| name.to_str()) {
+                    Some("state.db" | "cron.db" | "kanban.db") => {
+                        &["", "-wal", "-shm", "-journal"][..]
+                    }
+                    _ => &[""][..],
+                };
+                for suffix in suffixes {
+                    if let Err(cleanup) = remove_import_temp(&with_file_suffix(tmp, suffix)) {
+                        error.push_str(&format!(". {cleanup}"));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
     let mut published = 0usize;
     for (tmp, target) in &temps {
         if is_db_target(target).is_some() {
@@ -18752,7 +18833,10 @@ fn run_sessions_at_db(db: &Path, args: SessionsArgs) -> ExitCode {
                     if !body.is_empty() {
                         body.push('\n');
                     }
-                    match std::fs::write(&export.output, body) {
+                    match backup_zip::write_private_export(
+                        Path::new(&export.output),
+                        body.as_bytes(),
+                    ) {
                         Ok(()) => {
                             println!("Exported {} message(s) to {}.", lines.len(), export.output);
                             ExitCode::SUCCESS
@@ -19310,6 +19394,9 @@ fn run_backup_zip_or_quick(home: &Path, args: &BackupArgs) -> ExitCode {
                 backup_zip::format_bytes(report.compressed_bytes)
             );
             println!("  Time:        {:.1}s", report.elapsed_secs);
+            if let Some(warning) = &report.restore_warning {
+                eprintln!("{warning}");
+            }
             if !report.skipped_dirs.is_empty() {
                 println!("\n  Excluded directories:");
                 for dir in report.skipped_dirs.iter().take(10) {
@@ -24762,6 +24849,136 @@ mod tests {
     }
 
     #[test]
+    fn publish_rejects_corrupt_databases_at_root_and_in_named_profiles() {
+        for prefix in ["", "profiles/work"] {
+            for db in ["state.db", "cron.db", "kanban.db"] {
+                let home = tempfile::tempdir().unwrap();
+                let staging = tempfile::tempdir().unwrap();
+                let rel = Path::new(prefix).join(db);
+                std::fs::create_dir_all(staging.path().join(prefix)).unwrap();
+                std::fs::write(staging.path().join(&rel), b"corrupt SQLite database").unwrap();
+                std::fs::write(staging.path().join("config.yaml"), "model: backup\n").unwrap();
+                std::fs::write(home.path().join("config.yaml"), "model: live\n").unwrap();
+
+                let error = publish_staged_import(home.path(), staging.path(), false)
+                    .expect_err("corrupt database must block the entire publish");
+                assert!(
+                    error.contains(db) && error.contains("integrity_check"),
+                    "{error}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+                    "model: live\n"
+                );
+                assert!(!home.path().join(rel).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn publish_refuses_directory_target_before_replacing_any_file() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("z-blocked")).unwrap();
+        std::fs::write(home.path().join("config.yaml"), "model: live\n").unwrap();
+        std::fs::write(staging.path().join("config.yaml"), "model: backup\n").unwrap();
+        std::fs::write(staging.path().join("z-blocked"), "incoming file").unwrap();
+
+        let error = publish_staged_import(home.path(), staging.path(), false).unwrap_err();
+        assert!(
+            error.contains("z-blocked") && error.contains("not a regular file"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+            "model: live\n"
+        );
+        assert!(home.path().join("z-blocked").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_accepts_a_symlinked_profile_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let relocated = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("profiles")).unwrap();
+        std::os::unix::fs::symlink(relocated.path(), home.path().join("profiles/work")).unwrap();
+        std::fs::create_dir_all(staging.path().join("profiles/work")).unwrap();
+        std::fs::write(
+            staging.path().join("profiles/work/config.yaml"),
+            "model: restored\n",
+        )
+        .unwrap();
+        seed_holder_db(&staging.path().join("profiles/work/state.db"), "restored");
+
+        let published = publish_staged_import(home.path(), staging.path(), false).unwrap();
+        assert_eq!(published.files, 2);
+        assert!(holder_has_session(
+            &relocated.path().join("state.db"),
+            "restored"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(relocated.path().join("config.yaml")).unwrap(),
+            "model: restored\n"
+        );
+    }
+
+    #[test]
+    fn publish_settles_imported_delegations_in_root_and_named_profiles() {
+        use hermes_cron::DelegationState::{Done, Failed, Pending, Running};
+
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let now = jiff::ZonedDateTime::now();
+        for prefix in ["", "profiles/work"] {
+            let db = staging.path().join(prefix).join("cron.db");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            for id in ["queued", "active", "completed"] {
+                store
+                    .create_delegation(id, "child task", Some("parent"), &now)
+                    .unwrap();
+                store
+                    .set_delegation_child_session(id, &format!("child-{id}"))
+                    .unwrap();
+            }
+            store
+                .transition_delegation("active", Pending, Running, None, None, &now)
+                .unwrap();
+            store
+                .transition_delegation("completed", Pending, Running, None, None, &now)
+                .unwrap();
+            store
+                .transition_delegation("completed", Running, Done, Some("saved"), None, &now)
+                .unwrap();
+        }
+        publish_staged_import(home.path(), staging.path(), false).unwrap();
+
+        for prefix in ["", "profiles/work"] {
+            let source =
+                hermes_cron::CronReader::open(&staging.path().join(prefix).join("cron.db"))
+                    .unwrap();
+            assert_eq!(
+                source.get_delegation("active").unwrap().unwrap().state,
+                Running
+            );
+            let live =
+                hermes_cron::CronReader::open(&home.path().join(prefix).join("cron.db")).unwrap();
+            let rows = live.list_delegations().unwrap();
+            for (id, expected) in [("queued", Failed), ("active", Failed), ("completed", Done)] {
+                let row = rows.iter().find(|row| row.id == id).unwrap();
+                assert_eq!(row.state, expected);
+                assert!(row.finished_ts.is_some());
+                assert_eq!(
+                    row.child_session_id.as_deref(),
+                    Some(format!("child-{id}").as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn import_member_excludes_lockfiles() {
         for rel in [
             "config.yaml.lock",
@@ -26281,6 +26498,7 @@ mod tests {
     #[derive(Clone)]
     struct ProbeControl {
         stamps: Arc<std::sync::Mutex<Option<hermes_cron::store::DelegationStamps>>>,
+        nominal_endpoint: Arc<std::sync::Mutex<Option<String>>>,
         transcript: Arc<std::sync::Mutex<Option<bool>>>,
         replays:
             Arc<std::sync::Mutex<Vec<(String, hermes_cron::delegate::DelegateReplayOverrides)>>>,
@@ -26293,6 +26511,7 @@ mod tests {
         fn new(stamps: hermes_cron::store::DelegationStamps) -> Self {
             Self {
                 stamps: Arc::new(std::sync::Mutex::new(Some(stamps))),
+                nominal_endpoint: Arc::new(std::sync::Mutex::new(None)),
                 transcript: Arc::new(std::sync::Mutex::new(Some(true))),
                 replays: Arc::new(std::sync::Mutex::new(Vec::new())),
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -26356,6 +26575,15 @@ mod tests {
                 .expect("stamps lock")
                 .as_ref()
                 .and_then(|stamps| stamps.endpoint_sha256.clone())
+        }
+
+        fn delegate_nominal_endpoint_sha256(&self, provider: &str, model: &str) -> Option<String> {
+            self.control
+                .nominal_endpoint
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| self.delegate_endpoint_sha256(provider, model))
         }
 
         fn delegate_replay_turn(
@@ -26477,6 +26705,76 @@ mod tests {
             .as_str()
             .expect("delegation id")
             .to_owned()
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_compares_legacy_nominal_endpoint_with_active_credential_override() {
+        use hermes_cron::TurnFn as _;
+
+        for explicit_provider in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            std::fs::write(home.join("config.yaml"), "model:\n  provider: openai\n").unwrap();
+            std::fs::write(
+                home.join("auth.json"),
+                serde_json::json!({
+                    "version": 1,
+                    "providers": {},
+                    "credential_pool": { "openai": [{
+                        "id": "test-credential", "priority": 0, "access_token": "fixture-token",
+                        "base_url": "https://credential-endpoint.invalid/v1"
+                    }] }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let turn = ContextDelegateTurnFn {
+                ctx: seed_test_context(home),
+                depth: 0,
+                overrides: ChatOverrides {
+                    provider: explicit_provider.then(|| "openai".to_owned()),
+                    ..ChatOverrides::default()
+                },
+                session_id: None,
+                unattended: false,
+            };
+            let current = turn.delegate_stamps().unwrap();
+            let nominal = turn
+                .delegate_nominal_endpoint_sha256("openai", &turn.ctx.model)
+                .unwrap();
+            assert_eq!(
+                current.endpoint_sha256.as_deref(),
+                Some(
+                    hermes_cron::delegate::sha256_hex(b"https://credential-endpoint.invalid/v1")
+                        .as_str()
+                )
+            );
+            assert_ne!(current.endpoint_sha256.as_deref(), Some(nominal.as_str()));
+            let mut base = current.clone();
+            base.endpoint_sha256 = Some(nominal.clone());
+            let mut route: serde_json::Value =
+                serde_json::from_str(base.route_json.as_deref().unwrap()).unwrap();
+            route.as_object_mut().unwrap().remove("endpoint_source");
+            route["endpoint_sha256"] = serde_json::json!(&nominal);
+            base.route_json = Some(route.to_string());
+
+            let control = ProbeControl::new(base);
+            let registry = probe_registry(home, "parent-session", control.clone());
+            let sid = probe_spawn(&registry, "original task", "").await;
+            control.set_stamps(current);
+            let action = serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "continue the old task"
+            });
+
+            *control.nominal_endpoint.lock().unwrap() = Some("changed nominal digest".to_owned());
+            let refusal = probe_dispatch(&registry, action.clone()).await;
+            assert_eq!(refusal["success"], false, "{refusal}");
+            assert_eq!(probe_row_count(home), 1);
+            *control.nominal_endpoint.lock().unwrap() = Some(nominal);
+            let resumed = probe_dispatch(&registry, action).await;
+            assert_eq!(resumed["success"], true, "{resumed}");
+            assert_eq!(probe_row_count(home), 2);
+        }
     }
 
     #[tokio::test]
@@ -27494,7 +27792,7 @@ mod tests {
         );
         // Endpoint re-resolution for the stamped provider agrees.
         assert_eq!(
-            turn.delegate_endpoint_sha256("anthropic", &ctx.model)
+            turn.delegate_nominal_endpoint_sha256("anthropic", &ctx.model)
                 .as_deref(),
             stamps.endpoint_sha256.as_deref()
         );
@@ -27629,6 +27927,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delegate_registration_drop_leaves_a_newer_steering_handle() {
+        let session = delegate_child_session_id();
+        let old =
+            DelegateChildRegistration::new(&session, tokio_util::sync::CancellationToken::new())
+                .unwrap();
+        assert!(
+            DelegateChildRegistration::new(&session, tokio_util::sync::CancellationToken::new())
+                .is_err()
+        );
+        let replacement =
+            hermes_agent::register_child(&session, tokio_util::sync::CancellationToken::new());
+        drop(old);
+        let actual = hermes_agent::child_registry().inbox_for(&session).unwrap();
+        assert!(Arc::ptr_eq(&actual, &replacement));
+        assert!(hermes_agent::unregister_child(&session));
+    }
+
     /// Stubborn blocking turn for the zombie-retention test:
     /// registers live like a real child turn but ignores its
     /// cancellation token entirely, finishing only when the test
@@ -27713,6 +28029,18 @@ mod tests {
             detail.contains("still live"),
             "zombie must be named, not confirmed away: {detail}"
         );
+        let refusal = delegate_continue_payload(
+            home,
+            "parent-session",
+            &None,
+            &cell,
+            &serde_json::json!({
+                "subagent_id": id, "message": "try while the old turn is still exiting"
+            }),
+        )
+        .await;
+        assert_eq!(refusal["reason"], "busy", "{refusal}");
+        assert_eq!(probe_row_count(home), 1);
         // Idle-drop must NOT evict the runner while the child is
         // live: the token map stays reachable (second cancel
         // still lands on the retained runner) and status/list
@@ -27733,7 +28061,7 @@ mod tests {
         // then does the idle-drop release the runner slot.
         released.store(true, std::sync::atomic::Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while hermes_agent::child_registry().is_live(session) {
+        while hermes_agent::child_registry().is_live(session) || runner.is_task_active(&id) {
             assert!(Instant::now() < deadline, "child never exited");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -30584,6 +30912,46 @@ mod tests {
         );
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(!missing.exists(), "list must not mint a database");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_file_export_replaces_public_output_with_a_private_copy() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        let output = dir.path().join("sessions.jsonl");
+        std::fs::write(&output, "old export").unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let code = run_sessions_at_db(
+            &db,
+            SessionsArgs {
+                command: Some(SessionsCommand::Export(SessionsExportArgs {
+                    output: output.to_str().unwrap().to_owned(),
+                    format: "jsonl".to_owned(),
+                    session_id: Some("alpha-session".to_owned()),
+                    upload: false,
+                    public: false,
+                    no_redact: false,
+                    only: None,
+                    lineage: None,
+                    delete_after_verified: false,
+                    force: false,
+                    redact: false,
+                })),
+            },
+        );
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            output.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let body = std::fs::read_to_string(output).unwrap();
+        assert_eq!(body.lines().count(), 2);
+        assert!(body.contains("alpha-session"));
     }
 
     #[test]

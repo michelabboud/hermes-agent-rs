@@ -13,8 +13,7 @@
 //! `pending -> cancelled` for cancel-before-start. First finisher wins; a
 //! losing finisher's result is discarded (the row is the authority).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::ZonedDateTime as Zoned;
@@ -299,11 +298,17 @@ pub trait TurnFn: Send + Sync {
         None
     }
 
-    /// sha256 hex digest of the base URL `provider`/`model`
-    /// resolves to through this turn's current profile resolution.
+    /// SHA-256 digest of the effective primary endpoint for the
+    /// given provider and model in the current profile.
     /// The URL itself is never returned. `None` when this seam
     /// cannot resolve honestly.
     fn delegate_endpoint_sha256(&self, _provider: &str, _model: &str) -> Option<String> {
+        None
+    }
+
+    /// SHA-256 digest of the nominal base URL, before credential
+    /// selection, for provider/model stamps written by older versions.
+    fn delegate_nominal_endpoint_sha256(&self, _provider: &str, _model: &str) -> Option<String> {
         None
     }
 
@@ -322,16 +327,29 @@ pub trait TurnFn: Send + Sync {
 /// Background delegation registry + runner over one [`CronStore`].
 pub struct DelegateRunner {
     store: Arc<CronStore>,
-    tokens: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// Keep the generation registered until its turn (including child-registry
+/// cleanup) has exited, even if cancellation already settled the row.
+struct ActiveDelegation {
+    store: Arc<CronStore>,
+    id: String,
+}
+
+impl Drop for ActiveDelegation {
+    fn drop(&mut self) {
+        self.store
+            .active_delegations
+            .lock()
+            .unwrap()
+            .remove(&self.id);
+    }
 }
 
 impl DelegateRunner {
     /// Runner over an owned store (shared with the scheduler when both run).
     pub fn new(store: Arc<CronStore>) -> Self {
-        Self {
-            store,
-            tokens: Mutex::new(HashMap::new()),
-        }
+        Self { store }
     }
 
     /// Persist `pending`, mint its cancellation token, and spawn the tokio
@@ -383,18 +401,21 @@ impl DelegateRunner {
                     .as_deref()
                     .map(|parent| self.root_session_for(parent))
             });
-        self.store
-            .insert_pending_delegation(&id, &request, &stamps, claim, &Zoned::now())?;
         let token = CancellationToken::new();
-        self.tokens
-            .lock()
-            .unwrap()
-            .insert(id.clone(), token.clone());
-        let store = self.store.clone();
-        let task_id = id.clone();
+        {
+            let mut active = self.store.active_delegations.lock().unwrap();
+            self.store
+                .insert_pending_delegation(&id, &request, &stamps, claim, &Zoned::now())?;
+            active.insert(id.clone(), token.clone());
+        }
+        let active = ActiveDelegation {
+            store: self.store.clone(),
+            id: id.clone(),
+        };
         let prompt = request.prompt;
         tokio::spawn(async move {
-            run_delegation(store, task_id, prompt, turn, token).await;
+            run_delegation(&active.store, &active.id, prompt, turn, token).await;
+            drop(active);
         });
         Ok(id)
     }
@@ -549,6 +570,7 @@ impl DelegateRunner {
     /// row wins the race against the runner's finish), then fire the token
     /// so a cooperative turn stops. `false` when already terminal/missing.
     pub fn cancel(&self, id: &str) -> CronResult<bool> {
+        let active = self.store.active_delegations.lock().unwrap();
         let now = Zoned::now();
         let cancelled = self.store.transition_delegation(
             id,
@@ -565,10 +587,24 @@ impl DelegateRunner {
             Some("cancelled by request"),
             &now,
         )?;
-        if cancelled && let Some(token) = self.tokens.lock().unwrap().get(id) {
+        if cancelled && let Some(token) = active.get(id) {
             token.cancel();
         }
         Ok(cancelled)
+    }
+
+    /// Whether the generation can still be running after its row settled.
+    pub fn is_task_active(&self, id: &str) -> bool {
+        self.store
+            .active_delegations
+            .lock()
+            .unwrap()
+            .contains_key(id)
+    }
+
+    /// Whether this store still owns any executing delegation tasks.
+    pub fn has_active_tasks(&self) -> bool {
+        !self.store.active_delegations.lock().unwrap().is_empty()
     }
 
     /// Every persisted delegation record, newest first (the
@@ -596,7 +632,10 @@ impl DelegateRunner {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let result = self.result(id)?;
-            if result.state.is_terminal() || tokio::time::Instant::now() >= deadline {
+            if result.state == DelegationState::Cancelled
+                || (result.state.is_terminal() && !self.is_task_active(id))
+                || tokio::time::Instant::now() >= deadline
+            {
                 return Ok(result);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -606,8 +645,8 @@ impl DelegateRunner {
 
 /// Task body: `pending -> running`, run the turn, fence the finish by CAS.
 async fn run_delegation(
-    store: Arc<CronStore>,
-    id: String,
+    store: &CronStore,
+    id: &str,
     prompt: String,
     turn: Arc<dyn TurnFn>,
     token: CancellationToken,
@@ -615,7 +654,7 @@ async fn run_delegation(
     let now = Zoned::now();
     let started = store
         .transition_delegation(
-            &id,
+            id,
             DelegationState::Pending,
             DelegationState::Running,
             None,
@@ -630,7 +669,7 @@ async fn run_delegation(
     let now = Zoned::now();
     if token.is_cancelled() {
         let _ = store.transition_delegation(
-            &id,
+            id,
             DelegationState::Running,
             DelegationState::Cancelled,
             None,
@@ -642,7 +681,7 @@ async fn run_delegation(
     match outcome {
         Ok(text) => {
             let _ = store.transition_delegation(
-                &id,
+                id,
                 DelegationState::Running,
                 DelegationState::Done,
                 Some(&text),
@@ -652,7 +691,7 @@ async fn run_delegation(
         }
         Err(error) => {
             let _ = store.transition_delegation(
-                &id,
+                id,
                 DelegationState::Running,
                 DelegationState::Failed,
                 None,
@@ -787,6 +826,89 @@ mod tests {
                 _ = tokio::time::sleep(Duration::from_secs(60)) => Ok("never".into()),
             }
         }
+    }
+
+    struct SlowCancellationTurn {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl TurnFn for SlowCancellationTurn {
+        async fn run_turn(
+            &self,
+            _prompt: &str,
+            cancel: CancellationToken,
+        ) -> Result<String, String> {
+            self.started.notify_one();
+            cancel.cancelled().await;
+            self.release.notified().await;
+            Err("stopped".to_owned())
+        }
+    }
+
+    async fn wait_for_task_exit(runner: &DelegateRunner, id: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runner.is_task_active(id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("old task exited");
+    }
+
+    #[tokio::test]
+    async fn cancelled_generation_stays_busy_until_its_task_exits() {
+        use DelegationContinueClaim as Claim;
+
+        let (_dir, store, runner) = setup();
+        let child = Arc::new(SlowCancellationTurn {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let request = DelegateRequest::new("old turn").with_child_session("same-transcript");
+        let id = runner.spawn(request, child.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), child.started.notified())
+            .await
+            .expect("child started");
+        assert!(runner.cancel(&id).unwrap());
+        assert_eq!(
+            runner.result(&id).unwrap().state,
+            DelegationState::Cancelled
+        );
+
+        let contender = DelegateRunner::new(store);
+        assert_eq!(
+            contender.claim_continue_status(&id, "claim").unwrap(),
+            Claim::Busy
+        );
+        child.release.notify_one();
+        wait_for_task_exit(&contender, &id).await;
+
+        assert_eq!(
+            contender.claim_continue_status(&id, "claim").unwrap(),
+            Claim::Claimed
+        );
+        let subagent_id = contender
+            .resume_spec(&id)
+            .unwrap()
+            .unwrap()
+            .subagent_id
+            .unwrap();
+        let request = DelegateRequest::new("new turn")
+            .with_child_session("same-transcript")
+            .with_subagent_id(subagent_id);
+        let next = contender
+            .spawn_claimed_continuation(&id, "claim", request, Arc::new(EchoTurn))
+            .unwrap();
+        assert_eq!(
+            contender
+                .wait(&next, Duration::from_secs(5))
+                .await
+                .unwrap()
+                .state,
+            DelegationState::Done
+        );
     }
 
     fn setup() -> (TempDir, Arc<CronStore>, DelegateRunner) {
@@ -982,6 +1104,7 @@ mod tests {
         assert!(runner.cancel(&gen2).unwrap());
         let settled = runner.wait(&gen2, Duration::from_secs(5)).await.unwrap();
         assert_eq!(settled.state, DelegationState::Cancelled);
+        wait_for_task_exit(&runner, &gen2).await;
         // Even with gen2 finished, only the latest generation claims.
         assert!(
             !runner.claim_continue(&gen1, "tok-old").unwrap(),
