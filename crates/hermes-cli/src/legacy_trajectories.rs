@@ -650,11 +650,28 @@ pub fn append_trajectories(dir: &Path, records: &[Value]) -> Result<PathBuf, Str
             )
         })?;
         line.push('\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(&path)
             .map_err(|e| format!("open trajectory file {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let permissions = file
+                .metadata()
+                .map_err(|e| format!("inspect trajectory file {}: {e}", path.display()))?
+                .permissions();
+            if permissions.mode() & 0o077 != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(permissions.mode() & 0o700))
+                    .map_err(|e| format!("secure trajectory file {}: {e}", path.display()))?;
+            }
+        }
         file.write_all(line.as_bytes())
             .map_err(|e| format!("write trajectory file {}: {e}", path.display()))?;
         file.flush()
@@ -667,7 +684,7 @@ pub fn append_trajectories(dir: &Path, records: &[Value]) -> Result<PathBuf, Str
 /// (created recursively when missing), pretty-printed with 2-space
 /// indent and no trailing newline, mirroring `_save_sample_trajectory`
 /// (`run_agent.py:1530-1545`). As in Python (`open(..., "w")`), an
-/// existing file with the same name is truncated. Returns the file
+/// existing file with the same name is replaced. Returns the file
 /// path; errors carry path context and never panic.
 pub fn save_sample(dir: &Path, record: &Value) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir)
@@ -675,16 +692,7 @@ pub fn save_sample(dir: &Path, record: &Value) -> Result<PathBuf, String> {
     let path = dir.join(new_sample_filename());
     let text = serde_json::to_string_pretty(record)
         .map_err(|e| format!("serialize sample for {path}: {e}", path = path.display()))?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("open sample file {}: {e}", path.display()))?;
-    file.write_all(text.as_bytes())
-        .map_err(|e| format!("write sample file {}: {e}", path.display()))?;
-    file.flush()
-        .map_err(|e| format!("flush sample file {}: {e}", path.display()))?;
+    crate::backup_zip::write_private_export(&path, text.as_bytes())?;
     Ok(path)
 }
 
@@ -692,6 +700,30 @@ pub fn save_sample(dir: &Path, record: &Value) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn trajectory_exports_protect_new_files_and_existing_append_targets() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join(TRAJECTORY_SAMPLES_FILENAME);
+        fs::write(&existing, "{}\n").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        let done = serde_json::json!({"completed": true});
+        let failed = serde_json::json!({"completed": false});
+        append_trajectories(dir.path(), &[done.clone(), failed]).unwrap();
+        let sample = save_sample(dir.path(), &done).unwrap();
+
+        assert_eq!(fs::read_to_string(&existing).unwrap().lines().count(), 2);
+        for path in [
+            existing,
+            dir.path().join(trajectory_filename(false)),
+            sample,
+        ] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
 
     fn msg(role: &str, content: Option<&str>) -> TrajectoryMessageInput {
         TrajectoryMessageInput {

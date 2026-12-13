@@ -21,12 +21,14 @@
 //! `mark_job_run`'s owner fence ports as [`CronStore::finish_claim`]
 //! requiring the claim token.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use jiff::ZonedDateTime as Zoned;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, TransactionBehavior, params};
+use tokio_util::sync::CancellationToken;
 
 use crate::delegate::DelegateRequest;
 use crate::schedule::{MAX_COUNTED_SLOTS, Schedule, job_catches_up, resolve_zone, zoned_at};
@@ -644,6 +646,7 @@ pub struct Attempt {
 pub struct CronStore {
     path: PathBuf,
     conn: Mutex<Connection>,
+    pub(crate) active_delegations: Mutex<HashMap<String, CancellationToken>>,
     writer_lock_id: String,
     _writer_lock: OwnedWriterLock,
 }
@@ -1171,11 +1174,71 @@ fn list_delegations_on(conn: &Connection, columns: &str) -> CronResult<Vec<Deleg
         .collect::<Result<_, _>>()?)
 }
 
+const SETTLE_INTERRUPTED_DELEGATIONS: &str = "UPDATE delegations SET state = 'failed', finished_ts = ?1, \
+     error = 'delegation interrupted before its result was saved', \
+     claim_owner = NULL, claim_expires_ts = NULL \
+     WHERE state IN ('pending', 'running')";
+
+fn open_cron_connection(path: &Path) -> CronResult<Connection> {
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    verify_opened_cron_db_identity(&conn, path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;\
+         PRAGMA foreign_keys=ON;\
+         PRAGMA busy_timeout=5000;",
+    )?;
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(CronError::InvalidState(
+            "journal_mode".into(),
+            format!("journal_mode is {mode:?}, expected WAL"),
+        ));
+    }
+    Ok(conn)
+}
+
+fn settle_legacy_delegations(path: &Path) -> CronResult<()> {
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    verify_opened_cron_db_identity(&conn, path)?;
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
+    // The base runner retains both the flock and its initialized WAL
+    // connection for the entire turn. A replacement lock file could
+    // bypass the flock. Exclusive SQLite locking also conflicts with
+    // an idle WAL connection, even outside a transaction.
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Exclusive) {
+        Ok(tx) => tx,
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    tx.execute(
+        &format!("{SETTLE_INTERRUPTED_DELEGATIONS} AND writer_lock_id IS NULL"),
+        [now_ts(&Zoned::now())],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl CronStore {
     /// Open (creating if needed) the owned `cron.db` at `path` — only that
     /// path is opened, plus its sidecar lock. Sibling-owned basenames and
     /// schema init failures are errors, never silent fallbacks.
     pub fn open(path: &Path) -> CronResult<Self> {
+        Self::open_with_wait(path, true)
+    }
+
+    /// Open a writer store without waiting for another writer's flock.
+    pub fn try_open(path: &Path) -> CronResult<Self> {
+        Self::open_with_wait(path, false)
+    }
+
+    fn open_with_wait(path: &Path, wait: bool) -> CronResult<Self> {
         // Canonical containment guard (mirrors the `hermes-store`
         // guard): refuse Python-live-shaped, symlinked-out, and
         // multiply-linked (hardlink-aliased) files before any lock
@@ -1190,34 +1253,21 @@ impl CronStore {
         {
             std::fs::create_dir_all(parent)?;
         }
+        let lock_path = writer_lock_path(&resolved);
         let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(writer_lock_path(&resolved))?;
-        let writer_lock = OwnedWriterLock::acquire_blocking(lock_file)?;
+            .open(&lock_path)?;
+        let writer_lock = if wait {
+            OwnedWriterLock::acquire_blocking(lock_file)?
+        } else {
+            OwnedWriterLock::try_acquire(lock_file, path, &lock_path)?
+        };
         let writer_lock_id = writer_lock.identity()?;
 
-        let mut conn = Connection::open_with_flags(
-            &resolved,
-            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        // Post-open identity check (TOCTOU): prove SQLite opened
-        // the validated file, not a path swapped in after the guard.
-        verify_opened_cron_db_identity(&conn, &resolved)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;\
-             PRAGMA foreign_keys=ON;\
-             PRAGMA busy_timeout=5000;",
-        )?;
-        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(CronError::InvalidState(
-                "journal_mode".into(),
-                format!("journal_mode is {mode:?}, expected WAL"),
-            ));
-        }
+        let mut conn = open_cron_connection(&resolved)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA_SQL)?;
         // Idempotent migration for databases created before the
@@ -1303,21 +1353,67 @@ impl CronStore {
         // DelegateRunner inserts with this flock held and moves an Arc of
         // the same store into the task through settlement. A separate open
         // (in either process) can acquire the same inode only once that
-        // lease has ended. Legacy rows and rows stamped with a different
-        // inode (e.g. after sidecar replacement) give us no such proof.
+        // lease has ended. Rows stamped with a different inode (e.g.
+        // after sidecar replacement) give us no such proof.
         tx.execute(
-            "UPDATE delegations SET state = 'failed', finished_ts = ?1, \
-             error = 'delegation interrupted before its result was saved' \
-             WHERE state IN ('pending', 'running') AND writer_lock_id = ?2",
+            &format!("{SETTLE_INTERRUPTED_DELEGATIONS} AND writer_lock_id = ?2"),
             params![now_ts(&Zoned::now()), writer_lock_id],
         )?;
+        let has_legacy_active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delegations \
+             WHERE state IN ('pending', 'running') AND writer_lock_id IS NULL)",
+            [],
+            |row| row.get(0),
+        )?;
         tx.commit()?;
+        if has_legacy_active {
+            // Release our own shared SQLite locks before probing for
+            // an exclusive lock. Keep the writer flock throughout.
+            conn.close().map_err(|(_, error)| error)?;
+            settle_legacy_delegations(&resolved)?;
+            conn = open_cron_connection(&resolved)?;
+        }
         Ok(Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
+            active_delegations: Mutex::new(HashMap::new()),
             writer_lock_id,
             _writer_lock: writer_lock,
         })
+    }
+
+    /// Mark interrupted delegations in an offline cron backup copy.
+    /// The caller must supply a private copy with no attached WAL or
+    /// live owner. Commit directly to the file that will be installed.
+    pub fn settle_imported_delegations(copy: &Path) -> CronResult<()> {
+        let conn = Connection::open_with_flags(
+            copy,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'delegations' AND type = 'table')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(CronError::InvalidState(
+                "journal_mode".into(),
+                format!("journal_mode is {mode:?} for the cron backup copy, expected DELETE"),
+            ));
+        }
+        // Some backups predate continuation claims altogether.
+        conn.execute(
+            "UPDATE delegations SET state = 'failed', finished_ts = ?1, \
+             error = 'delegation interrupted before its result was saved' \
+             WHERE state IN ('pending', 'running')",
+            [now_ts(&Zoned::now())],
+        )?;
+        conn.close().map_err(|(_, error)| error)?;
+        Ok(())
     }
 
     /// The owned database path this holder opened.
@@ -2945,6 +3041,7 @@ impl CronStore {
 
         let now_s = now_ts(now);
         let expires = now_s.saturating_add(ttl_seconds);
+        let active = self.active_delegations.lock().unwrap();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let found: Option<(String, Option<String>)> = tx
@@ -2986,6 +3083,9 @@ impl CronStore {
         let state = DelegationState::from_str(&state);
         if !state.is_terminal() {
             return Ok(Claim::Active(state));
+        }
+        if active.contains_key(id) {
+            return Ok(Claim::Busy);
         }
         let changed = tx.execute(
             "UPDATE delegations SET claim_owner = ?2, claim_expires_ts = ?3 \
@@ -4170,6 +4270,102 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_open_settles_interrupted_legacy_delegations() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cron.db");
+        let now = Zoned::now();
+        let store = CronStore::open(&db).unwrap();
+        store
+            .create_delegation("legacy", "previous turn", None, &now)
+            .unwrap();
+        store
+            .set_delegation_child_session("legacy", "child")
+            .unwrap();
+        // Reproduce the base-version schema, before writer_lock_id.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE delegations DROP COLUMN writer_lock_id")
+            .unwrap();
+        drop(store);
+
+        let store = CronStore::open(&db).unwrap();
+        let row = store.get_delegation("legacy").unwrap().unwrap();
+        assert_eq!(row.state, DelegationState::Failed);
+        assert!(row.finished_ts.is_some());
+        assert!(
+            store
+                .claim_delegation_continue(
+                    "legacy",
+                    "continue",
+                    &now,
+                    DELEGATION_CONTINUE_CLAIM_TTL_SECONDS
+                )
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_writer_lock_cannot_settle_live_legacy_or_stamped_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cron.db");
+        let now = Zoned::now();
+        let live = CronStore::open(&db).unwrap();
+        for id in ["legacy", "stamped"] {
+            live.create_delegation(id, "still running", None, &now)
+                .unwrap();
+            live.transition_delegation(
+                id,
+                DelegationState::Pending,
+                DelegationState::Running,
+                None,
+                None,
+                &now,
+            )
+            .unwrap();
+        }
+        live.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE delegations SET writer_lock_id = NULL WHERE id = 'legacy'",
+                [],
+            )
+            .unwrap();
+        std::fs::rename(writer_lock_path(&db), dir.path().join("original.lock")).unwrap();
+
+        let second = CronStore::open(&db).unwrap();
+        for id in ["legacy", "stamped"] {
+            assert_eq!(
+                second.get_delegation(id).unwrap().unwrap().state,
+                DelegationState::Running
+            );
+        }
+        drop(second);
+        live.transition_delegation(
+            "stamped",
+            DelegationState::Running,
+            DelegationState::Done,
+            Some("done"),
+            None,
+            &now,
+        )
+        .unwrap();
+        drop(live);
+        let reopened = CronStore::open(&db).unwrap();
+        assert_eq!(
+            reopened.get_delegation("legacy").unwrap().unwrap().state,
+            DelegationState::Failed
+        );
+        assert_eq!(
+            reopened.get_delegation("stamped").unwrap().unwrap().state,
+            DelegationState::Done
+        );
+    }
+
+    #[test]
     fn delegation_latest_generation_survives_backward_clock_change() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = CronStore::open(&dir.path().join("cron.db")).expect("store");
@@ -4411,8 +4607,8 @@ mod tests {
         let store = CronStore::open(&db).expect("open migrates");
         assert_eq!(
             store.get_delegation("d-unknown").unwrap().unwrap().state,
-            DelegationState::Pending,
-            "the old row has no verifiable writer ownership"
+            DelegationState::Failed,
+            "the exclusive SQLite open proves the legacy turn exited"
         );
         let row = store.get_delegation("d-legacy").expect("get").expect("row");
         assert_eq!(row.prompt, "old prompt");

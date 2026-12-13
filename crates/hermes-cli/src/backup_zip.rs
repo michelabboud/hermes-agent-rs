@@ -24,6 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
@@ -648,7 +649,7 @@ pub fn acquire_backup_lock(profile_home: &Path) -> Result<BackupLockGuard, Backu
 }
 
 /// Create `path` exclusively with mode `0600` on Unix.
-fn create_exclusive_0600(path: &Path) -> Result<fs::File, String> {
+pub(super) fn create_exclusive_0600(path: &Path) -> Result<fs::File, String> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -663,7 +664,7 @@ fn create_exclusive_0600(path: &Path) -> Result<fs::File, String> {
 
 /// Sibling staging path for the partial archive beside `dest`:
 /// `<name>.partial-<pid>-<counter>` in the destination directory.
-fn partial_sibling_path(dest: &Path) -> PathBuf {
+pub(super) fn partial_sibling_path(dest: &Path) -> PathBuf {
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -677,6 +678,27 @@ fn partial_sibling_path(dest: &Path) -> PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(staged_name),
         _ => PathBuf::from(staged_name),
     }
+}
+
+/// Publish an in-memory export through an exclusive owner-only sibling.
+pub(super) fn write_private_export(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = partial_sibling_path(dest);
+    let file = create_exclusive_0600(&tmp)?;
+    let publish = |mut file: fs::File| -> Result<(), String> {
+        file.write_all(bytes)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("cannot sync {}: {e}", tmp.display()))?;
+        drop(file);
+        fs::rename(&tmp, dest).map_err(|e| format!("cannot publish {}: {e}", dest.display()))
+    };
+    if let Err(error) = publish(file) {
+        return Err(match fs::remove_file(&tmp) {
+            Ok(()) => error,
+            Err(cleanup) => format!("{error}. Cannot remove {}: {cleanup}", tmp.display()),
+        });
+    }
+    Ok(())
 }
 
 /// Sibling staging path for one snapshotted database beside the
@@ -758,6 +780,66 @@ fn set_owner_only_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) const LARGE_BACKUP_IMPORT: &str = "HERMES_BACKUP_IMPORT_LARGE";
+
+/// Resource bounds shared by both ZIP exporters and both import commands.
+#[derive(Clone, Copy)]
+pub(super) struct BackupImportCaps {
+    pub(super) max_archive_bytes: u64,
+    pub(super) max_members: usize,
+    pub(super) max_member_bytes: u64,
+    pub(super) max_total_bytes: u64,
+}
+
+impl BackupImportCaps {
+    pub(super) const DEFAULT: Self = Self {
+        max_archive_bytes: 2 * 1024 * 1024 * 1024,
+        max_members: 100_000,
+        max_member_bytes: 2 * 1024 * 1024 * 1024,
+        max_total_bytes: 8 * 1024 * 1024 * 1024,
+    };
+    const LARGE: Self = Self {
+        max_archive_bytes: 128 * 1024 * 1024 * 1024,
+        max_members: 1_000_000,
+        max_member_bytes: 128 * 1024 * 1024 * 1024,
+        max_total_bytes: 512 * 1024 * 1024 * 1024,
+    };
+
+    pub(super) fn for_operator_setting(setting: Option<&std::ffi::OsStr>) -> Result<Self, String> {
+        match setting {
+            None => Ok(Self::DEFAULT),
+            Some(value) if value == "1" => Ok(Self::LARGE),
+            Some(_) => Err(format!(
+                "{LARGE_BACKUP_IMPORT} must be unset or set to 1; nothing was restored"
+            )),
+        }
+    }
+}
+
+pub(super) fn restore_size_warning(
+    archive_bytes: u64,
+    members: usize,
+    largest_member_bytes: u64,
+    total_bytes: u64,
+) -> Result<Option<String>, String> {
+    let exceeds = |caps: BackupImportCaps| {
+        archive_bytes > caps.max_archive_bytes
+            || members > caps.max_members
+            || largest_member_bytes > caps.max_member_bytes
+            || total_bytes > caps.max_total_bytes
+    };
+    if exceeds(BackupImportCaps::LARGE) {
+        return Err(format!(
+            "backup exceeds the maximum restorable size or entry count with {LARGE_BACKUP_IMPORT}=1"
+        ));
+    }
+    Ok(exceeds(BackupImportCaps::DEFAULT).then(|| {
+        format!(
+            "Warning: this archive exceeds the default restore limits. Set {LARGE_BACKUP_IMPORT}=1 when importing it."
+        )
+    }))
+}
+
 /// Report for a completed full backup.
 #[derive(Debug)]
 pub struct FullBackupReport {
@@ -769,6 +851,8 @@ pub struct FullBackupReport {
     pub original_bytes: u64,
     /// Published archive size in bytes.
     pub compressed_bytes: u64,
+    /// Warning when import needs the operator's large-archive override.
+    pub restore_warning: Option<String>,
     /// Archive-write seconds (scan excluded, as in Python).
     pub elapsed_secs: f64,
     /// Pruned directories from the walk (relative POSIX paths).
@@ -903,16 +987,17 @@ pub fn run_full_backup(
     let partial = partial_sibling_path(out_path);
     let file = create_exclusive_0600(&partial)?;
     let write_started = Instant::now();
-    let write_result: Result<u64, String> = (|| {
+    let write_result = (|| -> Result<_, String> {
         let mut writer = zip::ZipWriter::new(file);
         let mut original_bytes: u64 = 0;
+        let mut largest_member_bytes = 0;
         for entry in &collected.entries {
             let is_db = entry
                 .abs
                 .file_name()
                 .map(|n| n.to_string_lossy().ends_with(".db"))
                 .unwrap_or(false);
-            if is_db {
+            let bytes = if is_db {
                 let staged = staged_db_path(out_path);
                 let staged_size =
                     snapshot_db_readonly_checked(profile_home, &entry.abs, &staged, |meta| {
@@ -920,22 +1005,33 @@ pub fn run_full_backup(
                     })
                     .map_err(|e| format!("SQLite safe copy failed for {}: {e}", entry.rel))?;
                 write_staged_db(&mut writer, &entry.rel, &staged)?;
-                original_bytes += staged_size;
+                staged_size
             } else {
-                let copied = write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin)?;
-                original_bytes += copied;
-            }
+                write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin)?
+            };
+            original_bytes = original_bytes.saturating_add(bytes);
+            largest_member_bytes = largest_member_bytes.max(bytes);
         }
         let finished = writer
             .finish()
             .map_err(|e| format!("cannot finish backup archive: {e}"))?;
+        let compressed_bytes = finished
+            .metadata()
+            .map_err(|e| format!("cannot stat backup archive: {e}"))?
+            .len();
+        let warning = restore_size_warning(
+            compressed_bytes,
+            collected.entries.len(),
+            largest_member_bytes,
+            original_bytes,
+        )?;
         finished
             .sync_all()
             .map_err(|e| format!("cannot sync backup archive: {e}"))?;
-        Ok(original_bytes)
+        Ok((original_bytes, compressed_bytes, warning))
     })();
-    let original_bytes = match write_result {
-        Ok(bytes) => bytes,
+    let (original_bytes, compressed_bytes, restore_warning) = match write_result {
+        Ok(report) => report,
         Err(err) => {
             let _ = fs::remove_file(&partial);
             return Err(err);
@@ -950,7 +1046,6 @@ pub fn run_full_backup(
         ));
     }
     sync_parent_dir(&parent);
-    let compressed_bytes = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     // Python parity (backup.py:587): pruning runs only when the
     // destination basename itself carries the backup prefix — a
     // custom-named archive never rotates prefixed siblings out.
@@ -968,6 +1063,7 @@ pub fn run_full_backup(
         files: collected.entries.len(),
         original_bytes,
         compressed_bytes,
+        restore_warning,
         elapsed_secs,
         skipped_dirs: collected.skipped_dirs,
         pruned,
@@ -1635,6 +1731,41 @@ mod tests {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned()),
             Some("hermes-backup-1970-01-01-000000.zip".to_owned())
+        );
+    }
+
+    #[test]
+    fn oversized_backup_warns_and_has_a_bounded_restore_profile() {
+        let default = BackupImportCaps::for_operator_setting(None).unwrap();
+        let large =
+            BackupImportCaps::for_operator_setting(Some(std::ffi::OsStr::new("1"))).unwrap();
+        for (archive, members, member, total) in [
+            (default.max_archive_bytes + 1, 1, 1, 1),
+            (1, default.max_members + 1, 1, 1),
+            (
+                1,
+                1,
+                default.max_member_bytes + 1,
+                default.max_member_bytes + 1,
+            ),
+            (1, 10, 1, default.max_total_bytes + 1),
+        ] {
+            assert!(archive <= large.max_archive_bytes);
+            assert!(members <= large.max_members);
+            assert!(member <= large.max_member_bytes);
+            assert!(total <= large.max_total_bytes);
+            assert!(
+                restore_size_warning(archive, members, member, total)
+                    .unwrap()
+                    .unwrap()
+                    .contains("HERMES_BACKUP_IMPORT_LARGE=1")
+            );
+        }
+        assert!(restore_size_warning(1, 1, 1, 1).unwrap().is_none());
+        assert!(restore_size_warning(1, large.max_members + 1, 1, 1).is_err());
+        assert!(
+            BackupImportCaps::for_operator_setting(Some(std::ffi::OsStr::new("unlimited")))
+                .is_err()
         );
     }
 
