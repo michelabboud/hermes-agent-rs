@@ -288,7 +288,7 @@ fn save_curator_state(home: &Path, state: &serde_json::Value) -> Result<(), Stri
 // Cross-process run claim (upstream `agent/idle_schedule.py`).
 //
 // The claim file at `<home>/skills/.locks/curator-run` is created
-// O_EXCL with an owner record `{pid, start, machine, image}`;
+// O_EXCL with an owner record `{pid, start, machine, image, claim_id}`;
 // every unlink happens under the `<claim>.guard` file lock so a
 // takeover never removes a fresh claim. A claim whose owner is
 // provably dead (pid gone, pid reused, or this pid's pre-exec
@@ -311,9 +311,8 @@ fn process_image_token() -> String {
 }
 
 /// This machine's boot identity: the kernel boot id where procfs
-/// exposes it, else empty (owner then unprovable — the stale
-/// takeover path, upstream parity for hosts without a machine
-/// identity).
+/// exposes it, else empty. On hosts without that identity, owners
+/// outside this process image fall back to timestamp-based takeover.
 fn machine_token() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|s| s.trim().to_owned())
@@ -339,34 +338,33 @@ fn procfs_available() -> bool {
 /// `Some(false)` provably dead, `None` unprovable (upstream
 /// `_owner_alive`).
 fn claim_owner_alive(owner: Option<&serde_json::Value>, image: &str) -> Option<bool> {
-    let pid = owner?.get("pid")?.as_i64()?;
-    if pid <= 0 {
+    let owner = owner?;
+    let pid = u32::try_from(owner.get("pid")?.as_u64()?).ok()?;
+    if pid == 0 {
         return None;
     }
-    let start = owner?.get("start").and_then(serde_json::Value::as_str)?;
+    let our_pid = pid == std::process::id();
+    let recorded_image = owner.get("image").and_then(serde_json::Value::as_str);
+    // The per-image token proves a claim belongs to this running process
+    // even where procfs cannot supply a boot ID or start time.
+    if our_pid && recorded_image == Some(image) {
+        return Some(true);
+    }
+    let start = owner.get("start").and_then(serde_json::Value::as_str)?;
     let machine = owner
-        .and_then(|o| o.get("machine"))
+        .get("machine")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
     let mine = machine_token();
     if machine.is_empty() || mine.is_empty() || machine != mine {
         return None;
     }
-    if pid as u32 == std::process::id() {
-        let recorded_image = owner
-            .and_then(|o| o.get("image"))
-            .and_then(serde_json::Value::as_str);
-        if let Some(recorded) = recorded_image
-            && recorded != image
-        {
-            // Claim taken by this pid's image before an exec,
-            // which never released it: provably abandoned.
-            return Some(false);
-        }
-        return Some(true);
+    if our_pid {
+        // A different image on this boot was abandoned before exec.
+        // Claims predating the image field retain the PID-based behavior.
+        return Some(recorded_image.is_none());
     }
-    let pid_u32 = u32::try_from(pid).ok()?;
-    match proc_start_token(pid_u32) {
+    match proc_start_token(pid) {
         Some(live_start) => Some(live_start == start),
         None => procfs_available().then_some(false),
     }
@@ -408,20 +406,19 @@ fn guard_lock_path(lock_path: &Path) -> PathBuf {
     lock_path.with_file_name(format!("{file_name}.guard"))
 }
 
-/// One claimant's handle on the run claim. `held == false` is the
+/// One claimant's handle on the run claim. An absent ID is the
 /// upstream "lock dir cannot be created, run anyway" fallback:
 /// the pass proceeds but there is nothing to release.
 struct ClaimHandle {
     lock_path: PathBuf,
-    image: String,
-    held: bool,
+    id: Option<String>,
 }
 
 impl ClaimHandle {
     fn release(&self) {
-        if !self.held {
+        let Some(id) = self.id.as_deref() else {
             return;
-        }
+        };
         let guard_path = guard_lock_path(&self.lock_path);
         let Ok(guard_file) = std::fs::OpenOptions::new()
             .create(true)
@@ -435,19 +432,18 @@ impl ClaimHandle {
             return;
         };
         let owner = read_claim_owner(&self.lock_path);
-        let own_pid = std::process::id() as i64;
         let recorded = owner
             .as_ref()
-            .and_then(|o| o.get("pid"))
-            .and_then(serde_json::Value::as_i64);
-        let recorded_image = owner
-            .as_ref()
-            .and_then(|o| o.get("image"))
+            .and_then(|o| o.get("claim_id"))
             .and_then(serde_json::Value::as_str);
-        let mine = owner.is_none()
-            || (recorded == Some(own_pid) && recorded_image.is_none_or(|img| img == self.image));
-        if mine {
-            let _ = std::fs::remove_file(&self.lock_path);
+        if recorded == Some(id)
+            && let Err(error) = std::fs::remove_file(&self.lock_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "hermes-agent gateway: curator: cannot release claim {} ({error})",
+                self.lock_path.display()
+            );
         }
     }
 }
@@ -467,7 +463,7 @@ enum ClaimOutcome {
 
 /// O_EXCL-create the claim file with this process's owner record.
 /// `false` when the file already exists (or cannot be created).
-fn try_create_claim(lock_path: &Path, image: &str) -> bool {
+fn try_create_claim(lock_path: &Path, image: &str, claim_id: &str) -> bool {
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -481,6 +477,7 @@ fn try_create_claim(lock_path: &Path, image: &str) -> bool {
         "start": proc_start_token(std::process::id()).unwrap_or_default(),
         "machine": machine_token(),
         "image": image,
+        "claim_id": claim_id,
     });
     let body = format!("{owner}\n");
     if file.write_all(body.as_bytes()).is_err() {
@@ -502,16 +499,18 @@ fn claim_run(home: &Path, now_epoch: i64, image: &str) -> ClaimOutcome {
         );
         return ClaimOutcome::Held(ClaimHandle {
             lock_path,
-            image: image.to_owned(),
-            held: false,
+            id: None,
         });
     }
-    if try_create_claim(&lock_path, image) {
-        return ClaimOutcome::Held(ClaimHandle {
-            lock_path,
-            image: image.to_owned(),
-            held: true,
-        });
+    let claim_id = hermes_contracts::Uuid::new_v4().simple().to_string();
+    let held = || {
+        ClaimOutcome::Held(ClaimHandle {
+            lock_path: lock_path.clone(),
+            id: Some(claim_id.clone()),
+        })
+    };
+    if try_create_claim(&lock_path, image, &claim_id) {
+        return held();
     }
     // Contended: judge + takeover under the guard lock.
     let guard_path = guard_lock_path(&lock_path);
@@ -527,23 +526,15 @@ fn claim_run(home: &Path, now_epoch: i64, image: &str) -> ClaimOutcome {
     let Ok(_held_guard) = guard.write() else {
         return ClaimOutcome::Refused;
     };
-    if try_create_claim(&lock_path, image) {
-        return ClaimOutcome::Held(ClaimHandle {
-            lock_path,
-            image: image.to_owned(),
-            held: true,
-        });
+    if try_create_claim(&lock_path, image, &claim_id) {
+        return held();
     }
     if !claim_abandoned(&lock_path, now_epoch, image) {
         return ClaimOutcome::Refused;
     }
     let _ = std::fs::remove_file(&lock_path);
-    if try_create_claim(&lock_path, image) {
-        ClaimOutcome::Held(ClaimHandle {
-            lock_path,
-            image: image.to_owned(),
-            held: true,
-        })
+    if try_create_claim(&lock_path, image, &claim_id) {
+        held()
     } else {
         ClaimOutcome::Refused
     }
@@ -804,61 +795,46 @@ impl CuratorDriver {
         now_epoch: i64,
     ) -> (Option<String>, serde_json::Value, Vec<String>) {
         let home = &info.home;
-        // Judge resolution per profile (shared builder; a `None`
-        // judge is prune-only with a named notice — never the
-        // Python main-model fallback).
-        let secrets = info.secrets(&self.env_snapshot);
-        // An `env:<VAR>` judge api_key must resolve through this
-        // profile's secrets snapshot before any model request;
-        // unresolved is a named skip (variable name only).
-        if let Some(var) =
-            hermes_agent::curator_fork::unresolved_aux_api_key_env_ref(home, &secrets)
-        {
-            let segment = format!(
-                "llm: skipped (auxiliary.curator api_key env reference unresolved: env:{var})"
-            );
-            self.warn_once(
+        let judge = (|| {
+            // Recover any interrupted pair before the first read. Keep every
+            // .env and config.yaml read, including the builder's fallbacks and
+            // timeout, inside the same snapshot. Only the judge leaves it.
+            let _lock = hermes_config::ConfigWriteLock::acquire(home)
+                .map_err(|e| format!("auxiliary.curator config snapshot unavailable: {e}"))?;
+            let secrets = info.secrets(&self.env_snapshot);
+            if let Some(var) =
+                hermes_agent::curator_fork::unresolved_aux_api_key_env_ref(home, &secrets)
+            {
+                return Err(format!(
+                    "auxiliary.curator api_key env reference unresolved: env:{var}"
+                ));
+            }
+            let chat_model = hermes_agent::turn_factory::resolve_chat_model(
                 home,
-                &format!("auxiliary.curator api_key env reference env:{var} is not set for this profile; prune-only this pass"),
+                info.python_root.as_deref(),
+                &secrets,
             );
-            return (
-                Some(segment.clone()),
-                serde_json::json!({
-                    "status": "skipped",
-                    "model": "",
-                    "applied": [],
-                    "refused": [],
-                    "errors": [],
-                    "note": segment,
-                }),
-                vec![segment],
-            );
-        }
-        let chat_model = hermes_agent::turn_factory::resolve_chat_model(
-            home,
-            info.python_root.as_deref(),
-            &secrets,
-        );
-        let Some(judge) =
             hermes_agent::curator_fork::make_curator_consolidator(home, &chat_model, &secrets)
-        else {
-            let segment = "llm: skipped (no auxiliary.curator judge configured)".to_owned();
-            self.warn_once(
-                home,
-                "curator.consolidate is on but no auxiliary.curator judge is configured; prune-only this pass",
-            );
-            return (
-                Some(segment.clone()),
-                serde_json::json!({
-                    "status": "skipped",
-                    "model": "",
-                    "applied": [],
-                    "refused": [],
-                    "errors": [],
-                    "note": segment,
-                }),
-                vec![segment],
-            );
+                .ok_or_else(|| "no auxiliary.curator judge configured".to_owned())
+        })();
+        let judge = match judge {
+            Ok(judge) => judge,
+            Err(reason) => {
+                self.warn_once(home, &format!("{reason}; prune-only this pass"));
+                let segment = format!("llm: skipped ({reason})");
+                return (
+                    Some(segment.clone()),
+                    serde_json::json!({
+                        "status": "skipped",
+                        "model": "",
+                        "applied": [],
+                        "refused": [],
+                        "errors": [],
+                        "note": segment,
+                    }),
+                    vec![segment],
+                );
+            }
         };
         let model = judge.model().to_owned();
         let error_outcome = |e: String| -> (Option<String>, serde_json::Value, Vec<String>) {
@@ -1378,7 +1354,7 @@ impl CuratorDriver {
         let result = self.run_pass(info, &cfg, &mut state, now_epoch);
         // Release before returning (Drop does it too; explicit
         // here so the ordering is obvious at the call site).
-        claim.release();
+        drop(claim);
         match result {
             Ok(pass) => {
                 eprintln!(
@@ -1458,7 +1434,7 @@ impl CuratorDriver {
             }
         };
         let result = self.run_pass(info, &cfg, &mut state, now_epoch);
-        claim.release();
+        drop(claim);
         match result {
             Ok(pass) => CuratorProfileOutcome::Ran {
                 summary: pass.summary,
@@ -1940,6 +1916,88 @@ mod tests {
             run_json["consolidation"]["status"],
             serde_json::json!("skipped")
         );
+    }
+
+    #[test]
+    fn consolidation_skips_with_a_notice_while_profile_config_is_locked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+        let _held = hermes_config::ConfigWriteLock::acquire(home).expect("hold config lock");
+        let calls = spy();
+        let mut driver = fork_driver(
+            home,
+            env_with_key(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
+        );
+
+        let report = driver.tick_cycle_at(NOW);
+
+        assert!(matches!(
+            report.outcome_for("default"),
+            Some(CuratorProfileOutcome::Ran { .. })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "fork skipped");
+        let run = read_run_json(home);
+        assert_eq!(run["consolidation"]["status"], "skipped");
+        let note = run["consolidation"]["note"].as_str().expect("skip notice");
+        assert!(note.contains("auxiliary.curator config snapshot unavailable"));
+        assert!(note.contains("locked by another writer"));
+    }
+
+    #[test]
+    fn consolidation_recovers_the_config_pair_and_releases_its_lock_before_the_fork() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_due_state(home);
+        let config = "curator:\n  consolidate: true\nauxiliary:\n  curator:\n    provider: openai\n    model: prior-judge\n    base_url: https://prior.invalid/v1\n    api_key: env:PRIOR_CURATOR_TEST_KEY\n";
+        write_config(home, config);
+        std::fs::write(home.join("config.yaml.hermes-bak"), config).unwrap();
+        std::fs::write(
+            home.join(".env.hermes-bak"),
+            "PRIOR_CURATOR_TEST_KEY=fixture-prior\n",
+        )
+        .unwrap();
+        std::fs::write(home.join(".env"), "NEXT_CURATOR_TEST_KEY=fixture-next\n").unwrap();
+        std::fs::write(
+            home.join(hermes_config::AUX_MANIFEST_NAME),
+            serde_json::json!({
+                "generation": "interrupted",
+                "env_existed": true,
+                "config_existed": true,
+                "state": "prepared",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let calls = spy();
+        let stage = staging_runner(calls.clone());
+        let fork_home = home.to_path_buf();
+        let runner = Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+            let lock = hermes_config::ConfigWriteLock::acquire(&fork_home)
+                .expect("the config lock is free before the fork");
+            drop(lock);
+            stage(req)
+        });
+        let mut driver = fork_driver(home, env_empty(), runner, f64::INFINITY);
+
+        let report = driver.tick_cycle_at(NOW);
+
+        assert!(matches!(
+            report.outcome_for("default"),
+            Some(CuratorProfileOutcome::Ran { .. })
+        ));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "fork saw the recovered key"
+        );
+        assert_eq!(read_run_json(home)["consolidation"]["model"], "prior-judge");
+        assert!(!hermes_config::ConfigWriteLock::recovery_pending(home).unwrap());
     }
 
     #[test]
@@ -2540,6 +2598,65 @@ mod tests {
         )
         .expect("REPORT.md");
         assert!(report_md.contains("src-pkg"), "{report_md}");
+    }
+
+    #[test]
+    fn same_process_claim_stays_live_without_procfs_and_legacy_claim_still_expires() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let lock_path = curator_claim_path(home);
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let image = process_image_token();
+        let mut owner = serde_json::json!({
+            "pid": std::process::id(),
+            "start": "",
+            "machine": "",
+            "image": image,
+            "claim_id": "fixture-claim",
+        });
+        std::fs::write(&lock_path, owner.to_string()).unwrap();
+        let now = hermes_agent::turn_factory::now_unix_secs();
+        let stale_time = now + CURATOR_CLAIM_STALE_SECS + 60;
+        assert!(matches!(
+            claim_run(home, stale_time, &image),
+            ClaimOutcome::Refused
+        ));
+
+        owner["image"] = serde_json::json!("older-process-image");
+        owner.as_object_mut().unwrap().remove("claim_id");
+        std::fs::write(&lock_path, owner.to_string()).unwrap();
+        assert!(!claim_abandoned(&lock_path, now, &image));
+        assert!(claim_abandoned(&lock_path, stale_time, &image));
+    }
+
+    #[test]
+    fn claim_release_leaves_replacement_and_unreadable_claims_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let lock_path = curator_claim_path(home);
+        let image = process_image_token();
+        let ClaimOutcome::Held(first) = claim_run(home, NOW, &image) else {
+            panic!("first claim refused");
+        };
+        first.release();
+        let ClaimOutcome::Held(second) = claim_run(home, NOW, &image) else {
+            panic!("replacement claim refused");
+        };
+        let replacement = std::fs::read(&lock_path).expect("replacement claim");
+        drop(first);
+        assert_eq!(std::fs::read(&lock_path).unwrap(), replacement);
+        drop(second);
+        assert!(!lock_path.exists(), "verified owner released the claim");
+
+        let ClaimOutcome::Held(third) = claim_run(home, NOW, &image) else {
+            panic!("third claim refused");
+        };
+        std::fs::write(&lock_path, b"incomplete owner record").unwrap();
+        drop(third);
+        assert_eq!(
+            std::fs::read(&lock_path).unwrap(),
+            b"incomplete owner record"
+        );
     }
 
     #[test]

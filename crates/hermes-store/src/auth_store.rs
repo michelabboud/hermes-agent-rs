@@ -44,7 +44,17 @@ fn read(home: &Path) -> io::Result<AuthStore> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     match serde_json::from_slice::<Value>(&bytes) {
-        Ok(value) if value.is_object() => Ok(AuthStore::Valid(value)),
+        Ok(value) if value.is_object() => {
+            for section in ["providers", "credential_pool"] {
+                if value.get(section).is_some_and(|value| !value.is_object()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("auth.json section {section} must be a JSON object"),
+                    ));
+                }
+            }
+            Ok(AuthStore::Valid(value))
+        }
         _ => Ok(AuthStore::Corrupt(bytes)),
     }
 }
@@ -62,18 +72,26 @@ pub fn read_for_update(home: &Path) -> io::Result<Option<Value>> {
     }
 }
 
+#[cfg(unix)]
+fn has_private_copy_mode(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.permissions().mode() & 0o7777 == 0o600
+}
+
 fn preserved_copy_matches(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_file() && !has_private_copy_mode(&meta) {
+            // An occupied slot may be unreadable, so check before opening it.
+            return Ok(false);
+        }
+    }
     let mut existing = crate::portability::open_regular_file_no_follow(path)?;
     let meta = existing.metadata()?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "existing preserved copy must have mode 0600",
-            ));
-        }
+    if !has_private_copy_mode(&meta) {
+        return Ok(false);
     }
     if meta.len() == bytes.len() as u64 {
         let mut preserved = Vec::new();
@@ -158,6 +176,7 @@ fn preserve_corrupt(home: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 
 /// Read the store before saving new credentials. If decoding fails, durably
 /// preserve the original bytes before returning an empty-store indication.
+/// Refuse malformed sections in an object, which may contain usable credentials.
 /// The caller must hold the profile writer lock through the subsequent save.
 pub fn read_for_credential_save(home: &Path) -> io::Result<Option<Value>> {
     match read(home)? {
@@ -185,6 +204,60 @@ pub fn read_for_credential_save(home: &Path) -> io::Result<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_writers_refuse_to_replace_malformed_sections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        for section in ["providers", "credential_pool"] {
+            let original = format!(r#"{{"{section}": [{{"recoverable": true}}]}}"#);
+            fs::write(&path, &original).expect("seed malformed section");
+
+            for read in [read_for_update, read_for_credential_save] {
+                let error = read(home).expect_err("refuse malformed auth section");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains(section));
+                assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+                assert!(!home.join(CORRUPT_AUTH_STORE_NAME).exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_numbered_copies_with_other_modes_even_when_bytes_match() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let auth = home.join("auth.json");
+        let first = home.join(CORRUPT_AUTH_STORE_NAME);
+        let nonprivate = home.join("auth.json.corrupt.1");
+        let unreadable = home.join("auth.json.corrupt.2");
+        let next = home.join("auth.json.corrupt.3");
+        let original = b"invalid auth fixture";
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        fs::write(&auth, b"earlier invalid auth fixture").unwrap();
+        assert!(read_for_credential_save(home).unwrap().is_none());
+        fs::write(&nonprivate, original).unwrap();
+        fs::set_permissions(&nonprivate, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&unreadable, original).unwrap();
+        let mut before_chmod = fs::File::open(&unreadable).unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(&auth, original).unwrap();
+
+        assert!(read_for_credential_save(home).unwrap().is_none());
+
+        assert_eq!(fs::read(&first).unwrap(), b"earlier invalid auth fixture");
+        assert_eq!(fs::read(&nonprivate).unwrap(), original);
+        assert_eq!(mode(&nonprivate), 0o644);
+        let mut still_present = Vec::new();
+        before_chmod.read_to_end(&mut still_present).unwrap();
+        assert_eq!(still_present, original);
+        assert_eq!(mode(&unreadable), 0o000);
+        assert_eq!(fs::read(&next).unwrap(), original);
+        assert_eq!(mode(&next), 0o600);
+    }
 
     #[test]
     fn preserves_bounded_copies_and_reuses_an_identical_copy_at_capacity() {

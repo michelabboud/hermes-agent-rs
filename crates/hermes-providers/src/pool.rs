@@ -923,11 +923,14 @@ pub fn mark_model_cooldown(
     };
     for index in sibling_indices(entries, target) {
         let entry = &mut entries[index];
-        let existing = entry.model_cooldowns.get(model).copied().unwrap_or(0.0);
-        entry
+        if entry
             .model_cooldowns
-            .insert(model.to_owned(), existing.max(until));
-        entry.model_cooldown_kinds.insert(model.to_owned(), kind);
+            .get(model)
+            .is_none_or(|existing| until > *existing)
+        {
+            entry.model_cooldowns.insert(model.to_owned(), until);
+            entry.model_cooldown_kinds.insert(model.to_owned(), kind);
+        }
         if let Some(strikes) = strike {
             entry.transient_strikes = Some(strikes);
             entry.transient_at = Some(now);
@@ -3208,6 +3211,39 @@ mod tests {
         assert!(!names_quota_exhaustion(""));
         assert!(names_quota_exhaustion("insufficient credits"));
         assert!(!names_quota_exhaustion("rate limit exceeded"));
+    }
+
+    #[test]
+    fn shorter_model_cooldown_preserves_the_kind_of_the_later_expiry() {
+        let mut entries = vec![state("a", 0), state("b", 1)];
+        let model = "claude-x";
+        let long_expiry = mark_model_cooldown(
+            &mut entries,
+            0,
+            model,
+            &FailureOutcome {
+                status_code: Some(429),
+                reset_at: Some(5_000.0),
+                ..Default::default()
+            },
+            1_000.0,
+        )
+        .unwrap();
+        let short_expiry = mark_model_cooldown(
+            &mut entries,
+            0,
+            model,
+            &FailureOutcome {
+                status_code: Some(429),
+                reason: Some("rate limit exceeded".to_owned()),
+                ..Default::default()
+            },
+            1_001.0,
+        )
+        .unwrap();
+        assert!(short_expiry < long_expiry);
+        assert_eq!(entries[0].model_cooldowns[model], long_expiry);
+        assert_eq!(entries[0].model_cooldown_kinds[model], CooldownKind::Window);
     }
 
     #[test]
