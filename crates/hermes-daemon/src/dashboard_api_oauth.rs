@@ -92,7 +92,10 @@ use hermes_providers::oauth_pkce::{
     ExposeSecret as _, PkceAuthorization, PkceConfig, begin_pkce_manual, parse_pasted_code,
 };
 use hermes_providers::{AuthType, ProviderRegistry};
-use hermes_store::auth_store::{read_for_credential_save, read_for_update as load_auth_store};
+use hermes_store::auth_store::{
+    codex_refresh_token, read_for_codex_save, read_for_credential_save,
+    read_for_update as load_auth_store,
+};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
@@ -347,16 +350,6 @@ fn state_token(state: &Value) -> Option<&str> {
     })
 }
 
-/// Refresh token from a provider state, top-level or nested under
-/// `tokens` (see [`state_token`]).
-fn state_refresh_token(state: &Value) -> Option<&str> {
-    state_str(state, &["refresh_token", "refreshToken"]).or_else(|| {
-        state
-            .get("tokens")
-            .and_then(|tokens| state_str(tokens, &["refresh_token", "refreshToken"]))
-    })
-}
-
 /// Provider state object from the profile's own `auth.json`
 /// (`providers.<id>`; Python `get_provider_auth_state`).
 fn provider_state<'a>(auth_json: Option<&'a Value>, provider_id: &str) -> Option<&'a Value> {
@@ -504,7 +497,7 @@ fn codex_status(inputs: &StatusInputs<'_>) -> Value {
         ),
         truncate_token(token),
         Value::Null,
-        state_refresh_token(state).is_some(),
+        codex_refresh_token(state).is_some(),
     );
     card["last_refresh"] = state.get("last_refresh").cloned().unwrap_or(Value::Null);
     card
@@ -1233,44 +1226,44 @@ fn save_codex_tokens(
     refresh_token: &str,
 ) -> std::io::Result<()> {
     let last_refresh = iso_at(now_unix_f64());
-    auth.update_credentials(|store| {
-        let mut state = existing_provider_state(store, "openai-codex");
-        let prev_access = state
-            .get("tokens")
-            .and_then(|t| t.get("access_token"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        state["tokens"] = json!({
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-        });
-        state["last_refresh"] = Value::String(last_refresh.clone());
-        state["auth_mode"] = Value::String("chatgpt".to_owned());
-        store_provider_state(store, "openai-codex", state, true);
-        let entries = store
-            .get_mut("credential_pool")
-            .and_then(Value::as_object_mut)
-            .and_then(|pool| pool.get_mut("openai-codex"))
-            .and_then(Value::as_array_mut);
-        if let Some(entries) = entries {
-            for entry in entries.iter_mut().filter(|e| e.is_object()) {
-                let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
-                let is_alias = source == "manual:device_code"
-                    && prev_access.is_some()
-                    && entry.get("access_token").and_then(Value::as_str) == prev_access.as_deref();
-                if source == "device_code" || is_alias {
-                    entry["access_token"] = Value::String(access_token.to_owned());
-                    if !refresh_token.is_empty() {
-                        entry["refresh_token"] = Value::String(refresh_token.to_owned());
-                    }
-                    entry["last_refresh"] = Value::String(last_refresh.clone());
-                    for field in POOL_STATUS_FIELDS {
-                        entry[field] = Value::Null;
-                    }
+    let mut store = read_for_codex_save(auth.home)?.unwrap_or_else(empty_auth_store);
+    let mut state = existing_provider_state(&store, "openai-codex");
+    let prev_access = state
+        .get("tokens")
+        .and_then(|t| t.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    state["tokens"] = json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+    });
+    state["last_refresh"] = Value::String(last_refresh.clone());
+    state["auth_mode"] = Value::String("chatgpt".to_owned());
+    store_provider_state(&mut store, "openai-codex", state, true);
+    let entries = store
+        .get_mut("credential_pool")
+        .and_then(Value::as_object_mut)
+        .and_then(|pool| pool.get_mut("openai-codex"))
+        .and_then(Value::as_array_mut);
+    if let Some(entries) = entries {
+        for entry in entries.iter_mut().filter(|e| e.is_object()) {
+            let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
+            let is_alias = source == "manual:device_code"
+                && prev_access.is_some()
+                && entry.get("access_token").and_then(Value::as_str) == prev_access.as_deref();
+            if source == "device_code" || is_alias {
+                entry["access_token"] = Value::String(access_token.to_owned());
+                if !refresh_token.is_empty() {
+                    entry["refresh_token"] = Value::String(refresh_token.to_owned());
+                }
+                entry["last_refresh"] = Value::String(last_refresh.clone());
+                for field in POOL_STATUS_FIELDS {
+                    entry[field] = Value::Null;
                 }
             }
         }
-    })
+    }
+    auth.save(&store)
 }
 
 /// Persist a provider state built by a device-flow worker
@@ -1538,9 +1531,9 @@ async fn submit_anthropic_pkce(
 
 /// Once the exchange starts, the code stays spent even if the submit
 /// future is dropped before the endpoint's verdict arrives.
-struct PkceExchangeClaim<'a>(&'a SessionRef);
+struct PkceExchangeClaim(SessionRef);
 
-impl Drop for PkceExchangeClaim<'_> {
+impl Drop for PkceExchangeClaim {
     fn drop(&mut self) {
         let mut s = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if s.status == "pending" {
@@ -1620,22 +1613,37 @@ async fn submit_anthropic_pkce_with(
         }
         s.exchange_claimed = true;
     }
-    let _claim = PkceExchangeClaim(sess);
+    let claim = PkceExchangeClaim(sess.clone());
     match exchange(&config, &authorization, &code).await {
         Ok(payload) => {
             let access_token = json_str(&payload, "access_token").unwrap_or("").to_owned();
             let refresh_token = json_str(&payload, "refresh_token").map(str::to_owned);
             let expires_at_ms = anthropic_expires_at_ms(&payload, now_unix_ms());
-            if save_unless_cancelled(sess, &home, move |auth| {
-                save_anthropic_pkce_credentials(
-                    auth,
-                    &access_token,
-                    refresh_token.as_deref(),
-                    expires_at_ms,
-                )
-            })
-            .await
-            {
+            // The exchange consumed the code. Give settlement to a task that
+            // survives a dropped request while still honoring explicit cancel.
+            let save_task = tokio::spawn(async move {
+                let claim = claim;
+                save_unless_cancelled(&claim.0, &home, move |auth| {
+                    save_anthropic_pkce_credentials(
+                        auth,
+                        &access_token,
+                        refresh_token.as_deref(),
+                        expires_at_ms,
+                    )
+                })
+                .await
+            });
+            let saved = match save_task.await {
+                Ok(saved) => saved,
+                Err(error) => {
+                    finish_session_error(
+                        sess,
+                        format!("OAuth credential settlement failed: {error}"),
+                    );
+                    false
+                }
+            };
+            if saved {
                 PkceSubmitVerdict::Approved
             } else {
                 let s = sess.lock().expect("oauth session lock");
@@ -4372,14 +4380,38 @@ mod tests {
             let original = format!(r#"{{"{section}": ["recoverable data"], "extension": true}}"#);
             std::fs::write(&path, &original).expect("seed malformed section");
 
-            let error = save_codex_tokens(&auth, "access-fixture", "refresh-fixture")
+            let error = save_anthropic_pkce_credentials(&auth, "access-fixture", None, 100)
                 .expect_err("refuse malformed section");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             assert!(error.to_string().contains(section));
-            assert!(save_anthropic_pkce_credentials(&auth, "access-fixture", None, 100).is_err());
+            if section == "providers" {
+                let error = save_codex_tokens(&auth, "access-fixture", "refresh-fixture")
+                    .expect_err("Codex still requires an object for providers");
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains(section));
+            }
             assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
             assert!(!home.join(".anthropic_oauth.json").exists());
         }
+    }
+
+    #[test]
+    fn codex_login_preserves_a_malformed_credential_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let pool = json!(["recoverable data"]);
+        write_auth_store(home, json!({"credential_pool": pool}));
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+
+        save_codex_tokens(&auth, "access-fixture", "refresh-fixture").expect("save tokens");
+
+        let store: Value = serde_json::from_slice(&std::fs::read(home.join("auth.json")).unwrap())
+            .expect("load saved store");
+        assert_eq!(store["credential_pool"], pool);
+        assert_eq!(
+            store["providers"]["openai-codex"]["tokens"]["refresh_token"],
+            "refresh-fixture"
+        );
     }
 
     #[test]
@@ -4833,6 +4865,63 @@ mod tests {
         .await;
         assert!(matches!(retry, PkceSubmitVerdict::Failed(detail) if detail == message));
         assert!(!dir.path().join(".anthropic_oauth.json").exists());
+    }
+
+    #[tokio::test]
+    async fn dropped_anthropic_pkce_submit_after_exchange_keeps_cancel_aware_save() {
+        use std::future::Future as _;
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path();
+            let (id, sess, authorization) =
+                anthropic_test_session(home, "https://example.invalid/token".to_owned());
+            let paste = format!("paste-code#{}", authorization.state);
+            let held = hermes_config::ConfigWriteLock::acquire(home).expect("hold lock");
+            let mut submit = Box::pin(submit_anthropic_pkce_with(
+                &sess,
+                &paste,
+                async |_, _, _| {
+                    Ok(
+                        json!({"access_token": "access-fixture", "refresh_token": "refresh-fixture"}),
+                    )
+                },
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(submit.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(submit);
+            assert_eq!(sess.lock().unwrap().status, "pending");
+            assert!(!home.join(".anthropic_oauth.json").exists());
+            if cancel {
+                assert!(cancel_device_login(&id));
+            }
+            drop(held);
+
+            let status = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let status = sess.lock().unwrap().status.clone();
+                    if status != "pending" {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("detached save settles the session");
+            let credential_path = home.join(".anthropic_oauth.json");
+            if cancel {
+                assert_eq!(status, "cancelled");
+                assert!(!credential_path.exists());
+                assert!(!home.join("auth.json").exists());
+            } else {
+                assert_eq!(status, "approved");
+                let credentials: Value =
+                    serde_json::from_slice(&std::fs::read(credential_path).unwrap()).unwrap();
+                assert_eq!(credentials["accessToken"], "access-fixture");
+            }
+        }
     }
 
     #[tokio::test]
