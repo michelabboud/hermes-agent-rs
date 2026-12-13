@@ -1062,6 +1062,12 @@ mod provider_tool_wire {
             let legacy_calls = json!([
                 {"id": "call_stored", "name": "echo", "arguments": {"old": true}},
                 {"id": "call_missing", "name": "echo", "arguments": null},
+                {"id": "a.b", "name": "echo", "arguments": {"which": "dot"}},
+                {"id": "a_b", "name": "echo", "arguments": {"which": "underscore"}},
+                {"id": "duplicate", "name": "echo", "arguments": {"which": "first"}},
+                {"id": "duplicate", "name": "echo", "arguments": {"which": "second"}},
+                {"id": "", "name": "echo", "arguments": {"which": "blank"}},
+                {"name": "echo", "arguments": {"which": "missing"}},
             ]);
             session
                 .append_messages(AppendMessagesRequest {
@@ -1071,6 +1077,12 @@ mod provider_tool_wire {
                         record("assistant", None, Some(legacy_calls.clone()), None),
                         record("tool", Some("stored result"), None, Some("call_stored")),
                         record("tool", Some("orphaned result"), None, Some("call_orphan")),
+                        record("tool", Some("underscore result"), None, Some("a_b")),
+                        record("tool", Some("dot result"), None, Some("a.b")),
+                        record("tool", Some("first result"), None, Some("duplicate")),
+                        record("tool", Some("second result"), None, Some("duplicate")),
+                        record("tool", Some("blank result"), None, Some("")),
+                        record("tool", Some("missing result"), None, None),
                     ],
                 })
                 .await
@@ -1161,11 +1173,23 @@ mod provider_tool_wire {
                         }
                     }
                     let history = validate(body);
-                    assert_eq!(history.finished.len(), 2 + index);
+                    assert_eq!(history.finished.len(), 8 + index);
+                    for which in ["dot", "underscore", "first", "second", "blank", "missing"] {
+                        assert!(
+                            history.finished.values().any(|(args, result)| {
+                                *args == json!({"which": which})
+                                    && *result == format!("{which} result")
+                            }),
+                            "wrong replay result for {which}"
+                        );
+                    }
                     history.assert_result("call_stored", json!({"old": true}), "stored result");
                     let (args, output) = &history.finished["call_missing"];
                     assert_eq!(*args, json!({}));
-                    assert!(output.contains("result was not recorded"), "{output}");
+                    assert!(
+                        output.contains("outcome is unknown") && output.contains("may have run"),
+                        "{output}"
+                    );
                     if index == 1 {
                         history.assert_result("call_live", json!({"x": 1}), r#"{"echo":{"x":1}}"#);
                     }
@@ -1175,10 +1199,615 @@ mod provider_tool_wire {
             let stored = session.load_messages(&sid).await.unwrap();
             assert_eq!(stored[1].tool_calls.as_ref(), Some(&legacy_calls));
             assert_eq!(
-                stored[5].tool_calls,
+                stored[11].tool_calls,
                 Some(json!([{"id": "call_live", "name": "echo", "arguments": {"x": 1}}]))
             );
-            assert_eq!(stored[6].tool_name.as_deref(), Some("echo"));
+            assert_eq!(stored[12].tool_name.as_deref(), Some("echo"));
+        }
+    }
+
+    fn recorded_wire(encode: EncodeRequest) -> Arc<RecordingWire> {
+        Arc::new(RecordingWire {
+            encode,
+            responses: FakeTransport::new(),
+            requests: Mutex::new(Vec::new()),
+            reasoning: Vec::new(),
+        })
+    }
+
+    fn encode_chat(req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
+        OpenAiChatTransport::new(OpenAiChatConfig::new(URL, None, None)).build_body(req, stream)
+    }
+
+    fn encode_messages(req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
+        AnthropicTransport::new(AnthropicConfig::new(URL, None, None)).build_body(req, stream)
+    }
+
+    #[tokio::test]
+    async fn streamed_duplicate_blank_and_late_ids_keep_arguments_per_slot() {
+        let fixture = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"repeat","function":{"name":"echo","arguments":"{\"x\":"}},{"index":1,"id":"repeat","function":{"name":"echo","arguments":"{\"x\":"}},{"index":2,"function":{"name":"echo","arguments":"{\"x\":"}},{"index":3,"function":{"arguments":"{\"x\":"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":3,"id":"late","function":{"name":"echo","arguments":"4}"}},{"index":2,"function":{"arguments":"3}"}},{"index":1,"function":{"arguments":"2}"}},{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut accumulator = hermes_llm::SseAccumulator::new();
+        let mut events = accumulator.push_bytes(fixture.as_bytes());
+        events.extend(accumulator.finish());
+        let wire = recorded_wire(encode_chat);
+        wire.responses
+            .script_stream([Ok(events), Ok(text_events("Done"))]);
+        let registry = Arc::new(FakeRegistry::echo(None));
+        let agent = Agent::new(
+            wire.clone(),
+            Arc::new(FakeSessionPort::new()),
+            registry.clone(),
+            AgentConfig::new("gpt-4o"),
+        );
+        let result = agent
+            .run_conversation(&SessionId::new("streamed-ids"), "Run four tools")
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        let args: Vec<_> = registry
+            .dispatch_calls()
+            .into_iter()
+            .map(|call| call.arguments)
+            .collect();
+        assert_eq!(args, (1..=4).map(|x| json!({"x": x})).collect::<Vec<_>>());
+        let requests = wire.requests.lock().unwrap();
+        let history = validate_chat(&requests[1]);
+        assert_eq!(history.finished.len(), 4);
+        for x in 1..=4 {
+            assert!(history.finished.values().any(|(args, output)| {
+                *args == json!({"x": x})
+                    && serde_json::from_str::<Value>(output).unwrap() == json!({"echo": {"x": x}})
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_result_is_durable_while_next_tool_is_in_flight() {
+        struct BlockingSecond {
+            reached: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolRegistry for BlockingSecond {
+            fn register(&self, _: ToolSpec) -> ContractsResult<()> {
+                unreachable!("test registry has a fixed tool list")
+            }
+            fn list(&self) -> Vec<ToolSpec> {
+                FakeRegistry::echo(None).list()
+            }
+            fn describe(&self, name: &str) -> Option<ToolSpec> {
+                FakeRegistry::echo(None).describe(name)
+            }
+            async fn dispatch(&self, call: ToolCall) -> ContractsResult<Value> {
+                if call.arguments["x"] == 2 {
+                    self.reached.notify_one();
+                    return std::future::pending().await;
+                }
+                Ok(json!({"echo": call.arguments}))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+        let sid = SessionId::new("interrupted-tool-batch");
+        let wire = recorded_wire(encode_messages);
+        wire.responses.script_complete([Ok(NormalizedResponse {
+            text: String::new(),
+            tool_calls: (1..=2)
+                .map(|x| ToolCallReq {
+                    id: format!("call_{x}"),
+                    name: "echo".to_owned(),
+                    arguments: json!({"x": x}),
+                })
+                .collect(),
+            finish_reason: Some("tool_calls".to_owned()),
+            usage: None,
+        })]);
+        let registry = Arc::new(BlockingSecond {
+            reached: tokio::sync::Notify::new(),
+        });
+        let mut config = AgentConfig::new("claude-sonnet-4-5");
+        config.stream = false;
+        let agent = Agent::new(wire, session, registry.clone(), config.clone());
+        {
+            let turn = agent.run_conversation(&sid, "Run both tools");
+            tokio::pin!(turn);
+            tokio::select! {
+                result = &mut turn => panic!("second tool should still be in flight: {result:?}"),
+                () = registry.reached.notified() => {}
+            }
+            // Dropping the turn future models a run budget or runner loss.
+        }
+        drop(agent);
+
+        let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+        let records = session.load_messages(&sid).await.unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(records[2].content.as_deref(), Some(r#"{"echo":{"x":1}}"#));
+        let wire = recorded_wire(encode_messages);
+        wire.responses
+            .script_complete([Ok(NormalizedResponse::text("Resumed"))]);
+        let registry = Arc::new(FakeRegistry::echo(None));
+        let agent = Agent::new(wire.clone(), session, registry.clone(), config);
+        let result = agent
+            .run_conversation(&sid, "What happened?")
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        assert!(registry.dispatch_calls().is_empty());
+        let requests = wire.requests.lock().unwrap();
+        let history = validate_anthropic(&requests[0]);
+        history.assert_result("call_1", json!({"x": 1}), r#"{"echo":{"x":1}}"#);
+        let (_, output) = &history.finished["call_2"];
+        assert!(output.contains("outcome is unknown") && output.contains("may have run"));
+        assert_eq!(requests[0]["messages"][2]["content"][1]["is_error"], true);
+        assert_eq!(
+            requests[0]["messages"][2]["content"][2]["text"],
+            "What happened?"
+        );
+    }
+
+    #[tokio::test]
+    async fn overflow_with_one_large_tool_batch_shortens_results_and_retries() {
+        let calls = (1..=4)
+            .map(|x| json!({"id": format!("call_{x}"), "name": "echo", "arguments": {"x": x}}))
+            .collect::<Vec<_>>();
+        let long_result = "héllo ".repeat(4_096);
+        let mut rows = vec![
+            MessageRecord {
+                role: "user".to_owned(),
+                content: Some("Earlier request".to_owned()),
+                tool_name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                timestamp: 0.0,
+                message_uid: None,
+            },
+            MessageRecord {
+                role: "assistant".to_owned(),
+                content: None,
+                tool_name: None,
+                tool_calls: Some(json!(calls)),
+                tool_call_id: None,
+                timestamp: 0.0,
+                message_uid: None,
+            },
+        ];
+        rows.extend((1..=4).map(|x| MessageRecord {
+            role: "tool".to_owned(),
+            content: Some(long_result.clone()),
+            tool_name: Some("echo".to_owned()),
+            tool_calls: None,
+            tool_call_id: Some(format!("call_{x}")),
+            timestamp: 0.0,
+            message_uid: None,
+        }));
+        let session = Arc::new(FakeSessionPort::new());
+        let sid = SessionId::new("large-tool-batch");
+        session
+            .append_messages(AppendMessagesRequest {
+                session_id: sid.clone(),
+                messages: rows,
+            })
+            .await
+            .unwrap();
+        let wire = recorded_wire(encode_chat);
+        wire.responses.script_complete([
+            Err(TransportError::Provider(
+                "HTTP 400: context_length_exceeded".into(),
+            )),
+            Ok(NormalizedResponse::text("Recovered")),
+        ]);
+        let mut config = AgentConfig::new("gpt-4o");
+        config.stream = false;
+        config.compact_head = 2;
+        config.compact_tail = 4;
+        let agent = Agent::new(
+            wire.clone(),
+            session.clone(),
+            Arc::new(FakeRegistry::echo(None)),
+            config,
+        );
+        let result = agent
+            .run_conversation(&sid, "Latest request")
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        let requests = wire.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let before = validate_chat(&requests[0]);
+        let after = validate_chat(&requests[1]);
+        assert_eq!(after.finished.len(), 4);
+        for (id, (args, original)) in before.finished {
+            let (replayed_args, shortened) = &after.finished[&id];
+            assert_eq!(*replayed_args, args);
+            assert!(shortened.len() <= original.len() / 2);
+            assert!(shortened.contains("shortened for context"));
+        }
+        assert_eq!(requests[1]["messages"][6]["content"], "Latest request");
+        assert_eq!(
+            session.stored()[2].content.as_deref(),
+            Some(long_result.as_str())
+        );
+    }
+
+    enum Provider {
+        Chat(&'static str),
+        Messages(&'static str),
+        Responses(&'static str),
+    }
+
+    struct ProviderFixture {
+        provider: Provider,
+        replies: Mutex<std::collections::VecDeque<Value>>,
+        requests: Mutex<Vec<Value>>,
+    }
+
+    impl ProviderFixture {
+        fn new(provider: Provider, replies: impl IntoIterator<Item = Value>) -> Arc<Self> {
+            Arc::new(Self {
+                provider,
+                replies: Mutex::new(replies.into_iter().collect()),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for ProviderFixture {
+        async fn complete(
+            &self,
+            req: &NormalizedRequest,
+        ) -> Result<NormalizedResponse, TransportError> {
+            self.complete_observed(req, None).await
+        }
+
+        async fn complete_observed(
+            &self,
+            req: &NormalizedRequest,
+            observer: Option<&dyn hermes_llm::EventObserver>,
+        ) -> Result<NormalizedResponse, TransportError> {
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected model call");
+            let (body, response) = match self.provider {
+                Provider::Chat(url) => {
+                    let transport =
+                        OpenAiChatTransport::new(OpenAiChatConfig::new(url, None, None));
+                    let body = transport.build_body(req, false)?;
+                    let response =
+                        transport.parse_response(string(&body["model"]), &reply, observer)?;
+                    (body, response)
+                }
+                Provider::Messages(url) => {
+                    let transport = AnthropicTransport::new(AnthropicConfig::new(url, None, None));
+                    let body = transport.build_body(req, false)?;
+                    let response =
+                        transport.parse_response(string(&body["model"]), &reply, observer)?;
+                    (body, response)
+                }
+                Provider::Responses(url) => {
+                    let transport = CodexTransport::new(CodexConfig::new(url, None, None));
+                    let (body, aliases) = transport.build_wire(req, false)?;
+                    let response = transport.parse_response(
+                        string(&body["model"]),
+                        &reply,
+                        &aliases,
+                        observer,
+                    )?;
+                    (body, response)
+                }
+            };
+            self.requests.lock().unwrap().push(body);
+            Ok(response)
+        }
+
+        async fn stream(
+            &self,
+            _: &NormalizedRequest,
+        ) -> Result<Vec<NormalizedEvent>, TransportError> {
+            panic!("fixture expects non-streaming requests")
+        }
+    }
+
+    fn offline_agent(
+        transport: Arc<dyn Transport>,
+        session: Arc<dyn SessionPort>,
+        model: &str,
+    ) -> Agent {
+        let mut config = AgentConfig::new(model);
+        config.stream = false;
+        Agent::new(
+            transport,
+            session,
+            Arc::new(FakeRegistry::echo(None)),
+            config,
+        )
+    }
+
+    fn chat_reply(text: &str) -> Value {
+        json!({"choices": [{"message": {"content": text}, "finish_reason": "stop"}]})
+    }
+
+    #[tokio::test]
+    async fn deepseek_stream_echoes_reasoning_and_pads_legacy_assistant_rows() {
+        fn encode_deepseek(req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
+            OpenAiChatTransport::new(OpenAiChatConfig::new(
+                "https://api.deepseek.com/v1",
+                None,
+                None,
+            ))
+            .build_body(req, stream)
+        }
+
+        let fixture = concat!(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"Need "}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"reasoning_content":"a tool.","tool_calls":[{"index":0,"id":"call_a","function":{"name":"echo","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut sse = hermes_llm::SseAccumulator::new();
+        let mut events = sse.push_bytes(fixture.as_bytes());
+        events.extend(sse.finish());
+        let wire = recorded_wire(encode_deepseek);
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            Arc::new(hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db")).unwrap());
+        let sid = SessionId::new("deepseek-reasoning");
+        wire.responses
+            .script_stream([Ok(text_events("Legacy answer"))]);
+        let agent = Agent::new(
+            wire.clone(),
+            session.clone(),
+            Arc::new(FakeRegistry::echo(None)),
+            AgentConfig::new("deepseek-reasoner"),
+        );
+        assert!(
+            agent
+                .run_conversation(&sid, "First turn")
+                .await
+                .unwrap()
+                .completed
+        );
+        wire.responses
+            .script_stream([Ok(events), Ok(text_events("Done"))]);
+        assert!(
+            agent
+                .run_conversation(&sid, "Use a tool")
+                .await
+                .unwrap()
+                .completed
+        );
+
+        {
+            let requests = wire.requests.lock().unwrap();
+            assert_eq!(requests[1]["messages"][1]["reasoning_content"], " ");
+            assert_eq!(
+                requests[2]["messages"][3]["reasoning_content"],
+                "Need a tool."
+            );
+            assert!(requests[2]["messages"][3]["content"].is_null());
+            assert_eq!(requests[2]["messages"][4]["tool_call_id"], "call_a");
+        }
+        let stored = session.load_messages_with_reasoning(&sid).await.unwrap();
+        assert_eq!(
+            stored[3].reasoning.reasoning.as_deref(),
+            Some("Need a tool.")
+        );
+    }
+
+    #[tokio::test]
+    async fn kimi_complete_echoes_reasoning_and_strict_route_strips_it() {
+        let wire = ProviderFixture::new(
+            Provider::Chat("https://api.moonshot.ai/v1"),
+            [
+                json!({"choices": [{"message": {
+                "content": null, "reasoning_content": "Read the result.",
+                "tool_calls": [{"id": "call_k", "function": {"name": "echo", "arguments": "{}"}}],
+            }, "finish_reason": "tool_calls"}]}),
+                chat_reply("Done"),
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            Arc::new(hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db")).unwrap());
+        let sid = SessionId::new("kimi-reasoning");
+        let agent = offline_agent(wire.clone(), session.clone(), "kimi-k2.5");
+        assert!(
+            agent
+                .run_conversation(&sid, "Use a tool")
+                .await
+                .unwrap()
+                .completed
+        );
+        assert_eq!(
+            wire.requests.lock().unwrap()[1]["messages"][1]["reasoning_content"],
+            "Read the result."
+        );
+        let stored = session.load_messages_with_reasoning(&sid).await.unwrap();
+        assert_eq!(
+            stored[1].reasoning.reasoning_content.as_deref(),
+            Some("Read the result.")
+        );
+
+        let strict = ProviderFixture::new(
+            Provider::Chat("https://api.groq.com/openai/v1"),
+            [chat_reply("Switched")],
+        );
+        let agent = offline_agent(strict.clone(), session, "kimi-k2.5");
+        assert!(
+            agent
+                .run_conversation(&sid, "A different endpoint")
+                .await
+                .unwrap()
+                .completed
+        );
+        assert!(
+            strict.requests.lock().unwrap()[0]["messages"][1]
+                .get("reasoning_content")
+                .is_none()
+        );
+    }
+
+    fn messages_reply(text: &str) -> Value {
+        json!({"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"})
+    }
+
+    #[tokio::test]
+    async fn signed_messages_blocks_keep_wire_order_and_survive_reload() {
+        let blocks = json!([
+            {"type": "thinking", "thinking": "first thought", "signature": "sig_first"},
+            {"type": "tool_use", "id": "toolu_first", "name": "echo", "input": {"x": 1}},
+            {"type": "redacted_thinking", "data": "signed_opaque"},
+            {"type": "tool_use", "id": "toolu_second", "name": "echo", "input": {"x": 2}},
+        ]);
+        let native = "https://api.anthropic.com/v1";
+        let wire = ProviderFixture::new(
+            Provider::Messages(native),
+            [
+                json!({"content": blocks, "stop_reason": "tool_use"}),
+                messages_reply("Done"),
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+        let sid = SessionId::new("signed-reasoning");
+        let model = "claude-sonnet-4-6";
+        let agent = offline_agent(wire.clone(), session, model);
+        assert!(
+            agent
+                .run_conversation(&sid, "Use two tools")
+                .await
+                .unwrap()
+                .completed
+        );
+        assert_eq!(
+            wire.requests.lock().unwrap()[1]["messages"][1]["content"],
+            blocks
+        );
+        drop(agent);
+
+        let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+        let resumed = ProviderFixture::new(Provider::Messages(native), [messages_reply("Resumed")]);
+        let agent = offline_agent(resumed.clone(), session.clone(), model);
+        assert!(
+            agent
+                .run_conversation(&sid, "Same provider")
+                .await
+                .unwrap()
+                .completed
+        );
+        assert_eq!(
+            resumed.requests.lock().unwrap()[0]["messages"][1]["content"],
+            blocks
+        );
+
+        let relay = ProviderFixture::new(Provider::Messages(URL), [messages_reply("Switched")]);
+        let agent = offline_agent(relay.clone(), session, model);
+        assert!(
+            agent
+                .run_conversation(&sid, "Different provider")
+                .await
+                .unwrap()
+                .completed
+        );
+        let requests = relay.requests.lock().unwrap();
+        let history = validate_anthropic(&requests[0]);
+        assert_eq!(history.finished.len(), 2);
+        assert!(!requests[0].to_string().contains("signed_opaque"));
+    }
+
+    fn responses_reply(text: &str) -> Value {
+        json!({"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+        ]})
+    }
+
+    #[tokio::test]
+    async fn encrypted_responses_reasoning_replays_only_on_its_issuing_route() {
+        let direct = "https://api.openai.com/v1";
+        let oauth = "https://chatgpt.com/backend-api/codex";
+        for (issuer, other) in [(direct, oauth), (oauth, direct)] {
+            let model = "gpt-6-luna";
+            let wire = ProviderFixture::new(
+                Provider::Responses(issuer),
+                [
+                    json!({"status": "completed", "output": [
+                        {"type": "reasoning", "id": "rs_fixture", "summary": [], "encrypted_content": "opaque-fixture"},
+                        {"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "echo", "arguments": "{}"},
+                    ]}),
+                    responses_reply("Done"),
+                ],
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("state.db");
+            let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+            let sid = SessionId::new("encrypted-reasoning");
+            let agent = offline_agent(wire.clone(), session, model);
+            assert!(
+                agent
+                    .run_conversation(&sid, "Use one tool")
+                    .await
+                    .unwrap()
+                    .completed
+            );
+            {
+                let requests = wire.requests.lock().unwrap();
+                assert_eq!(
+                    requests[0]["include"],
+                    json!(["reasoning.encrypted_content"])
+                );
+                let items = requests[1]["input"].as_array().unwrap();
+                let pos = items
+                    .iter()
+                    .position(|item| item["type"] == "reasoning")
+                    .unwrap();
+                assert_eq!(
+                    items[pos],
+                    json!({"type": "reasoning", "summary": [], "encrypted_content": "opaque-fixture"})
+                );
+                assert_eq!(items[pos + 1]["call_id"], "call_a");
+                assert_eq!(items[pos + 2]["call_id"], "call_a");
+            }
+            drop(agent);
+            let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+            let stored = session.load_messages_with_reasoning(&sid).await.unwrap();
+            assert_eq!(
+                stored[1].reasoning.codex_reasoning_items.as_ref().unwrap()[0]["encrypted_content"],
+                "opaque-fixture"
+            );
+            for (endpoint, model) in [(other, "gpt-6-luna"), (issuer, "gpt-5.4")] {
+                let switched = ProviderFixture::new(
+                    Provider::Responses(endpoint),
+                    [responses_reply("Switched")],
+                );
+                let agent = offline_agent(switched.clone(), session.clone(), model);
+                assert!(
+                    agent
+                        .run_conversation(&sid, "Switch routes")
+                        .await
+                        .unwrap()
+                        .completed
+                );
+                assert!(
+                    !switched.requests.lock().unwrap()[0]
+                        .to_string()
+                        .contains("opaque-fixture")
+                );
+            }
         }
     }
 

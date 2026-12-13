@@ -63,8 +63,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_contracts::{
-    AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort, ToolCall,
-    ToolRegistry,
+    AppendMessagesRequest, EnsureSessionRequest, MessageReasoning, MessageRecord, ReplayMessage,
+    SessionId, SessionPort, ToolCall, ToolRegistry,
 };
 use hermes_llm::{NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport};
 use tokio_util::sync::CancellationToken;
@@ -208,19 +208,52 @@ struct ObserverAdapter {
 #[derive(Default)]
 struct ResponseMetadata {
     usage: Option<serde_json::Value>,
-    reasoning_items: Vec<serde_json::Value>,
+    replay_items: Vec<serde_json::Value>,
 }
 
 impl ObserverAdapter {
-    fn outcome(self, mut response: NormalizedResponse, was_stream: bool) -> ModelOutcome {
+    fn outcome(self, mut model: ModelResponse, was_stream: bool) -> ModelOutcome {
+        use serde_json::{Value, json};
+
         let metadata = self.metadata.into_inner().expect("response metadata lock");
-        if response.usage.is_none() {
-            response.usage = metadata.usage;
+        if model.response.usage.is_none() {
+            model.response.usage = metadata.usage;
         }
+        let mut details = Vec::new();
+        let mut encrypted = Vec::new();
+        for item in metadata.replay_items {
+            match item["type"].as_str() {
+                Some("reasoning") => encrypted.push(item),
+                Some("anthropic.native_assistant") => details.push(item),
+                Some("chat_completions.native_assistant") => {
+                    model.reasoning.reasoning_content = item["reasoning_content"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| model.reasoning.reasoning.take());
+                    if let Some(reasoning) = item["reasoning"].as_str() {
+                        model.reasoning.reasoning = Some(reasoning.to_owned());
+                    }
+                    if item["reasoning_details"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        details.push(json!({
+                            "type": item["type"],
+                            "_issuer_kind": item["_issuer_kind"],
+                            "_issuer_model": item["_issuer_model"],
+                            "details": item["reasoning_details"],
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        model.reasoning.reasoning_details = (!details.is_empty()).then_some(Value::Array(details));
+        model.reasoning.codex_reasoning_items =
+            (!encrypted.is_empty()).then_some(Value::Array(encrypted));
         ModelOutcome::Ok {
-            response,
+            model: Box::new(model),
             was_stream,
-            reasoning_items: metadata.reasoning_items,
         }
     }
 }
@@ -239,7 +272,7 @@ impl hermes_llm::EventObserver for ObserverAdapter {
     ) {
         *self.metadata.lock().expect("response metadata lock") = ResponseMetadata {
             usage: usage.cloned(),
-            reasoning_items: reasoning.to_vec(),
+            replay_items: reasoning.to_vec(),
         };
     }
 }
@@ -525,8 +558,8 @@ impl Agent {
         // user message only — Wave 1 skeleton; system-prompt/context
         // building belongs to hermes-context.
         let mut messages: Vec<serde_json::Value> =
-            match self.session.load_messages(session_id).await {
-                Ok(records) if !records.is_empty() => records.iter().map(record_to_json).collect(),
+            match self.session.load_messages_with_reasoning(session_id).await {
+                Ok(records) if !records.is_empty() => records.iter().map(replay_to_json).collect(),
                 _ => vec![user_json(&persisted_text)],
             };
         if !images.is_empty()
@@ -620,7 +653,7 @@ impl Agent {
             // One API call with its classifier-driven retry loop. `api_calls`
             // counts every attempt (Python: 1 original + retries).
             let mut retry = TurnRetryState::new(self.config.max_retries);
-            let (response, was_stream, reasoning_items) = loop {
+            let (model, was_stream) = loop {
                 // API-boundary interrupt check.
                 if self.cancel.is_cancelled() {
                     return Ok(TurnResult::interrupted(
@@ -641,11 +674,7 @@ impl Agent {
                     max_tokens: None,
                 };
                 match self.call_model(&req).await {
-                    ModelOutcome::Ok {
-                        response,
-                        was_stream,
-                        reasoning_items,
-                    } => break (response, was_stream, reasoning_items),
+                    ModelOutcome::Ok { model, was_stream } => break (model, was_stream),
                     ModelOutcome::Failed {
                         error,
                         partial_text,
@@ -786,6 +815,10 @@ impl Agent {
                 }
             };
 
+            let ModelResponse {
+                response,
+                mut reasoning,
+            } = *model;
             let finish = response
                 .finish_reason
                 .as_deref()
@@ -899,15 +932,22 @@ impl Agent {
                     join_truncated_parts(&parts)
                 };
 
+                if candidate != response.text {
+                    reasoning.reasoning_details = None;
+                }
                 // Stop gate: a hold persists the candidate as an interim
                 // row (kept as the pending fallback) and re-calls.
                 if let Some(gate) = &self.stop_gate
                     && stop_gate_holds < self.config.max_stop_gate_holds
                     && let GateDecision::Hold { nudge } = gate.consult(&candidate, &messages)
                 {
-                    messages.push(assistant_text_json(&candidate));
                     if let Err(err) = self
-                        .append_record(session_id, assistant_text_record(&candidate))
+                        .append_model_message(
+                            session_id,
+                            &mut messages,
+                            assistant_text_record(&candidate),
+                            reasoning,
+                        )
                         .await
                     {
                         outer_errors += 1;
@@ -928,9 +968,13 @@ impl Agent {
 
                 // Final text: persist the joined assistant row, then complete.
                 last_assistant_text = Some(candidate.clone());
-                messages.push(assistant_text_json(&candidate));
                 if let Err(err) = self
-                    .append_record(session_id, assistant_text_record(&candidate))
+                    .append_model_message(
+                        session_id,
+                        &mut messages,
+                        assistant_text_record(&candidate),
+                        reasoning,
+                    )
                     .await
                 {
                     outer_errors += 1;
@@ -976,18 +1020,17 @@ impl Agent {
             }
 
             // Tool round: persist the assistant tool-call row BEFORE any
-            // dispatch (persist-before-execute), then execute, then persist
-            // all tool results as one batch before the next model call.
+            // dispatch. Persist each result before starting another tool.
             if !response.text.is_empty() {
                 last_assistant_text = Some(response.text.clone());
             }
-            let mut assistant = assistant_tool_calls_json(&response);
-            if !reasoning_items.is_empty() {
-                assistant["codex_reasoning_items"] = serde_json::Value::Array(reasoning_items);
-            }
-            messages.push(assistant);
             if let Err(err) = self
-                .append_record(session_id, assistant_tool_calls_record(&response))
+                .append_model_message(
+                    session_id,
+                    &mut messages,
+                    assistant_tool_calls_record(&response),
+                    reasoning,
+                )
                 .await
             {
                 outer_errors += 1;
@@ -1000,8 +1043,6 @@ impl Agent {
                 ));
             }
 
-            let mut tool_records: Vec<MessageRecord> =
-                Vec::with_capacity(response.tool_calls.len());
             for call in &response.tool_calls {
                 let (content, is_error) = match self
                     .tools
@@ -1020,6 +1061,25 @@ impl Agent {
                     }
                     Err(err) => (err.to_string(), true),
                 };
+                let record = MessageRecord {
+                    role: "tool".to_owned(),
+                    content: Some(content.clone()),
+                    tool_name: Some(call.name.clone()),
+                    tool_calls: None,
+                    tool_call_id: Some(call.id.clone()),
+                    timestamp: now_epoch_secs(),
+                    message_uid: None,
+                };
+                if let Err(err) = self.append_record(session_id, record).await {
+                    outer_errors += 1;
+                    return Ok(self.persistence_failure(
+                        &err,
+                        outer_errors,
+                        last_assistant_text.clone(),
+                        api_calls,
+                        messages.len(),
+                    ));
+                }
                 if let Some(observer) = &self.observer {
                     observer.on_tool_result_full(
                         &call.name,
@@ -1029,38 +1089,15 @@ impl Agent {
                         &call.arguments,
                     );
                 }
-                tool_records.push(MessageRecord {
-                    role: "tool".to_owned(),
-                    content: Some(content.clone()),
-                    tool_name: Some(call.name.clone()),
-                    tool_calls: None,
-                    tool_call_id: Some(call.id.clone()),
-                    timestamp: now_epoch_secs(),
-                    message_uid: None,
-                });
                 messages.push(serde_json::json!({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": call.name,
                     "content": content,
                 }));
-            }
-            if let Err(err) = self
-                .session
-                .append_messages(AppendMessagesRequest {
-                    session_id: session_id.clone(),
-                    messages: tool_records,
-                })
-                .await
-            {
-                outer_errors += 1;
-                return Ok(self.persistence_failure(
-                    &err,
-                    outer_errors,
-                    last_assistant_text.clone(),
-                    api_calls,
-                    messages.len(),
-                ));
+                if self.cancel.is_cancelled() {
+                    break;
+                }
             }
             // Real progress: empty ladder resets; next call is a new iteration.
             empty_retries = 0;
@@ -1111,9 +1148,8 @@ impl Agent {
                 Ok(events) => {
                     self.replay_events(&events);
                     ModelOutcome::Ok {
-                        response: accumulate_events(events),
+                        model: Box::new(accumulate_model_response(events)),
                         was_stream: true,
-                        reasoning_items: Vec::new(),
                     }
                 }
                 Err(failure) => {
@@ -1137,7 +1173,7 @@ impl Agent {
         };
         let stream_error = if self.config.stream {
             match self.transport.stream_observed(req, Some(&adapter)).await {
-                Ok(events) => return adapter.outcome(accumulate_events(events), true),
+                Ok(events) => return adapter.outcome(accumulate_model_response(events), true),
                 Err(error) => Some(error),
             }
         } else {
@@ -1146,7 +1182,13 @@ impl Agent {
         match self.transport.complete_observed(req, Some(&adapter)).await {
             Ok(response) => {
                 self.emit_response(&response);
-                adapter.outcome(response, false)
+                adapter.outcome(
+                    ModelResponse {
+                        response,
+                        reasoning: MessageReasoning::default(),
+                    },
+                    false,
+                )
             }
             Err(error) => ModelOutcome::Failed {
                 error: stream_error.unwrap_or(error),
@@ -1166,6 +1208,21 @@ impl Agent {
                 session_id: session_id.clone(),
                 messages: vec![record],
             })
+            .await
+            .map(|_| ())
+    }
+
+    async fn append_model_message(
+        &self,
+        session_id: &SessionId,
+        messages: &mut Vec<serde_json::Value>,
+        record: MessageRecord,
+        reasoning: MessageReasoning,
+    ) -> Result<(), hermes_contracts::ContractsError> {
+        let message = ReplayMessage { record, reasoning };
+        messages.push(replay_to_json(&message));
+        self.session
+            .append_message_with_reasoning(session_id, message)
             .await
             .map(|_| ())
     }
@@ -1207,14 +1264,19 @@ impl Agent {
 /// Outcome of one model attempt inside the classifier retry loop.
 enum ModelOutcome {
     Ok {
-        response: NormalizedResponse,
+        model: Box<ModelResponse>,
         was_stream: bool,
-        reasoning_items: Vec<serde_json::Value>,
     },
     Failed {
         error: hermes_llm::TransportError,
         partial_text: Option<String>,
     },
+}
+
+/// Normalized model output plus the replay fields used by the turn loop.
+struct ModelResponse {
+    response: NormalizedResponse,
+    reasoning: MessageReasoning,
 }
 
 /// Epoch-seconds timestamp for durable message rows (Python store uses REAL).
@@ -1425,23 +1487,9 @@ fn assistant_tool_calls_record(response: &NormalizedResponse) -> MessageRecord {
     }
 }
 
-fn assistant_tool_calls_json(response: &NormalizedResponse) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("role".to_owned(), serde_json::json!("assistant"));
-    obj.insert(
-        "content".to_owned(),
-        if response.text.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::json!(response.text)
-        },
-    );
-    obj.insert("tool_calls".to_owned(), tool_calls_value(response));
-    serde_json::Value::Object(obj)
-}
-
-/// Durable record → working-transcript JSON (inverse of the row builders).
-fn record_to_json(record: &MessageRecord) -> serde_json::Value {
+/// Restore both the ordinary row and provider metadata in the working transcript.
+fn replay_to_json(message: &ReplayMessage) -> serde_json::Value {
+    let record = &message.record;
     let mut obj = serde_json::Map::new();
     obj.insert("role".to_owned(), serde_json::json!(record.role));
     if let Some(content) = &record.content {
@@ -1449,12 +1497,39 @@ fn record_to_json(record: &MessageRecord) -> serde_json::Value {
     }
     if let Some(tool_calls) = &record.tool_calls {
         obj.insert("tool_calls".to_owned(), tool_calls.clone());
+        obj.entry("content").or_insert(serde_json::Value::Null);
     }
     if let Some(tool_call_id) = &record.tool_call_id {
         obj.insert("tool_call_id".to_owned(), serde_json::json!(tool_call_id));
     }
     if let Some(tool_name) = &record.tool_name {
         obj.insert("name".to_owned(), serde_json::json!(tool_name));
+    }
+    let reasoning = &message.reasoning;
+    for (key, value) in [
+        (
+            "reasoning",
+            reasoning
+                .reasoning
+                .as_ref()
+                .map(|text| serde_json::json!(text)),
+        ),
+        (
+            "reasoning_content",
+            reasoning
+                .reasoning_content
+                .as_ref()
+                .map(|text| serde_json::json!(text)),
+        ),
+        ("reasoning_details", reasoning.reasoning_details.clone()),
+        (
+            "codex_reasoning_items",
+            reasoning.codex_reasoning_items.clone(),
+        ),
+    ] {
+        if let Some(value) = value {
+            obj.insert(key.to_owned(), value);
+        }
     }
     serde_json::Value::Object(obj)
 }
@@ -1473,20 +1548,29 @@ fn value_to_content(value: &serde_json::Value) -> String {
 /// fragment for an unknown id opens a placeholder call (empty name) so no
 /// streamed arguments are silently dropped.
 pub fn accumulate_events(events: Vec<NormalizedEvent>) -> NormalizedResponse {
+    accumulate_model_response(events).response
+}
+
+fn accumulate_model_response(events: Vec<NormalizedEvent>) -> ModelResponse {
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut calls: Vec<ToolCallReq> = Vec::new();
     let mut fragments: HashMap<String, String> = HashMap::new();
     let mut finish_reason: Option<String> = None;
     for event in events {
         match event {
             NormalizedEvent::TextDelta(delta) => text.push_str(&delta),
-            NormalizedEvent::ReasoningDelta(_) => {}
+            NormalizedEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
             NormalizedEvent::ToolCallStarted { id, name } => {
-                calls.push(ToolCallReq {
-                    id,
-                    name,
-                    arguments: serde_json::Value::Null,
-                });
+                if let Some(call) = calls.iter_mut().find(|call| call.id == id) {
+                    call.name = name;
+                } else {
+                    calls.push(ToolCallReq {
+                        id,
+                        name,
+                        arguments: serde_json::Value::Null,
+                    });
+                }
             }
             NormalizedEvent::ToolCallArgsDelta { id, fragment } => {
                 if !calls.iter().any(|call| call.id == id) {
@@ -1507,11 +1591,17 @@ pub fn accumulate_events(events: Vec<NormalizedEvent>) -> NormalizedResponse {
                 .unwrap_or_else(|_| serde_json::Value::String(fragment.clone()));
         }
     }
-    NormalizedResponse {
-        text,
-        tool_calls: calls,
-        finish_reason,
-        usage: None,
+    ModelResponse {
+        response: NormalizedResponse {
+            text,
+            tool_calls: calls,
+            finish_reason,
+            usage: None,
+        },
+        reasoning: MessageReasoning {
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            ..MessageReasoning::default()
+        },
     }
 }
 

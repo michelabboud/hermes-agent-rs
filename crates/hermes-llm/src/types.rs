@@ -116,9 +116,8 @@ impl NormalizedRequest {
 /// `"{}" if arguments is None`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallReq {
-    /// Provider tool-call id (`tool_call_id`). Empty when the provider
-    /// omitted it in every delta; the agent fills ids before storing
-    /// history (Python `types.ToolCall` docstring).
+    /// Tool-call id. Streaming slots always provide a unique id. An id
+    /// omitted from a complete response is assigned when history is replayed.
     pub id: String,
     /// Tool name.
     pub name: String,
@@ -161,12 +160,11 @@ pub enum NormalizedEvent {
     /// A non-empty assistant text fragment.
     TextDelta(String),
     /// A non-empty provider reasoning/thinking fragment. Never part
-    /// of the assistant text (accumulation ignores it); UIs render
-    /// it as a separate, usually-collapsed row.
+    /// of the assistant text. The agent keeps it for replay and UIs
+    /// can render it as a separate, usually-collapsed row.
     ReasoningDelta(String),
-    /// A tool call's name became known for the first time. `id` is the
-    /// slot's id at that moment (providers normally send id+name
-    /// together in the first delta, so it is the call id).
+    /// A tool call's name became known for the first time. Its id is
+    /// nonblank, unique in the response, and stable across fragments.
     ToolCallStarted {
         /// Tool-call id as known when the name first appeared.
         id: String,
@@ -273,8 +271,8 @@ pub trait Transport: Send + Sync {
 pub trait EventObserver: Send + Sync {
     fn on_event(&self, event: &NormalizedEvent);
 
-    /// Metadata from a successful request. Encrypted reasoning can be
-    /// replayed within the same turn, and is never assistant text.
+    /// Metadata from a successful request. Provider-tagged replay items
+    /// stay separate from assistant text and are checked at the wire boundary.
     fn on_response_metadata(
         &self,
         _usage: Option<&serde_json::Value>,

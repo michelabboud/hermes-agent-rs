@@ -30,10 +30,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
 use crate::model_route::{
-    chat_provider_for_host, hostname_of, is_openai_api_host, normalize_model_for_provider,
+    chat_provider_for_host, host_matches, hostname_of, is_openai_api_host,
+    normalize_model_for_provider,
 };
 use crate::sse::{SseAccumulator, flatten_text, normalize_finish_reason, parse_arguments};
-use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls};
+use crate::tool_history::{MISSING_TOOL_RESULT, ToolPairs, normalize_tool_calls};
 use crate::types::{
     EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
     TransportError,
@@ -188,9 +189,16 @@ impl OpenAiChatTransport {
             &requested_model,
             chat_provider_for_host(&hostname_of(&self.config.base_url)),
         );
+        let mut messages = chat_messages(&req.messages);
+        apply_reasoning_policy(
+            &mut messages,
+            &self.config.base_url,
+            &requested_model,
+            &model,
+        );
         let mut body = json!({
             "model": model,
-            "messages": chat_messages(&req.messages),
+            "messages": messages,
             "stream": stream,
         });
         if !req.tools.is_empty() {
@@ -228,6 +236,32 @@ impl OpenAiChatTransport {
         Ok(body)
     }
 
+    /// Decode a Chat Completions response and deliver its replay metadata.
+    /// `model` is the model id sent on the wire.
+    pub fn parse_response(
+        &self,
+        model: &str,
+        body: &Value,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let response = parse_complete_body(body)?;
+        if let Some(observer) = observer {
+            let message = &body["choices"][0]["message"];
+            let mut replay = json!({
+                "type": "chat_completions.native_assistant",
+                "_issuer_kind": hostname_of(&self.config.base_url),
+                "_issuer_model": model,
+            });
+            for key in ["reasoning_content", "reasoning", "reasoning_details"] {
+                if let Some(value) = message.get(key) {
+                    replay[key] = value.clone();
+                }
+            }
+            observer.on_response_metadata(response.usage.as_ref(), &[replay]);
+        }
+        Ok(response)
+    }
+
     fn post(&self, body: Value) -> reqwest::RequestBuilder {
         let mut request = self
             .client
@@ -243,7 +277,7 @@ impl OpenAiChatTransport {
 
 fn chat_messages(messages: &[Value]) -> Vec<Value> {
     let mut wire = Vec::with_capacity(messages.len());
-    let mut pending = Vec::<Value>::new();
+    let mut pairs = ToolPairs::default();
     for mut message in normalize_tool_calls(messages) {
         let Some(obj) = message.as_object_mut() else {
             wire.push(message);
@@ -251,13 +285,9 @@ fn chat_messages(messages: &[Value]) -> Vec<Value> {
         };
         match obj.get("role").and_then(Value::as_str) {
             Some("tool") => {
-                let Some(id) = obj.get("tool_call_id") else {
+                let Some(id) = pairs.result(obj.get("tool_call_id").unwrap_or(&Value::Null)) else {
                     continue;
                 };
-                let Some(index) = pending.iter().position(|expected| expected == id) else {
-                    continue;
-                };
-                pending.remove(index);
                 let content = obj.get("content").unwrap_or(&Value::Null);
                 let content = match content {
                     Value::String(_) => content.clone(),
@@ -278,26 +308,148 @@ fn chat_messages(messages: &[Value]) -> Vec<Value> {
             Some("assistant") => {
                 obj.remove("_partial");
                 obj.remove("finish_reason");
-                obj.remove("codex_reasoning_items");
+                for key in [
+                    "codex_reasoning_items",
+                    "codex_message_items",
+                    "codex_reasoning_trimmed",
+                    "anthropic_content_blocks",
+                    "_anthropic_content_blocks",
+                ] {
+                    obj.remove(key);
+                }
             }
             _ => {}
         }
-        wire.extend(
-            pending.drain(..).map(
-                |id| json!({"role": "tool", "tool_call_id": id, "content": MISSING_TOOL_RESULT}),
-            ),
-        );
-        if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
-            pending.extend(calls.iter().filter_map(|call| call.get("id")).cloned());
+        wire.extend(pairs.missing().map(missing_tool_message));
+        if obj.get("role").and_then(Value::as_str) == Some("assistant")
+            && let Some(calls) = obj.get_mut("tool_calls").and_then(Value::as_array_mut)
+        {
+            for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+                let id = pairs.call(call.get("id").unwrap_or(&Value::Null), str::to_owned);
+                call.insert("id".to_owned(), json!(id));
+            }
         }
         wire.push(message);
     }
-    wire.extend(
-        pending
-            .into_iter()
-            .map(|id| json!({"role": "tool", "tool_call_id": id, "content": MISSING_TOOL_RESULT})),
-    );
+    wire.extend(pairs.missing().map(missing_tool_message));
     wire
+}
+
+fn missing_tool_message(id: String) -> Value {
+    json!({"role": "tool", "tool_call_id": id, "content": MISSING_TOOL_RESULT})
+}
+
+/// Shape the stored Chat Completions carriers for the active route, including
+/// the required single-space pad for older assistant rows. Match hosts at
+/// label boundaries so a compatible relay cannot inherit an issuer's data.
+fn apply_reasoning_policy(messages: &mut [Value], base_url: &str, model: &str, wire_model: &str) {
+    let host = hostname_of(base_url);
+    let on_host = |domains: &[&str]| domains.iter().any(|domain| host_matches(&host, domain));
+    let model = model.to_ascii_lowercase();
+    let provider = crate::split_model_prefix(&model).map_or("", |(provider, _)| provider);
+    let strict = on_host(&[
+        "mistral.ai",
+        "groq.com",
+        "cerebras.ai",
+        "sambanova.ai",
+        "hunyuan.cloud.tencent.com",
+    ]) || matches!(provider, "mistral" | "groq" | "cerebras" | "sambanova");
+    let fireworks = on_host(&["fireworks.ai"]) || provider == "fireworks";
+    let gateway = !fireworks
+        && (on_host(&[
+            "openrouter.ai",
+            "kilo.ai",
+            "ai-gateway.vercel.sh",
+            "nousresearch.com",
+        ]) || matches!(provider, "openrouter" | "kilocode" | "ai-gateway" | "nous"));
+    let details = gateway
+        || !fireworks
+            && (on_host(&[
+                "novita.ai",
+                "tokenhub.tencentmaas.com",
+                "tokenhub-intl.tencentcloudmaas.com",
+                "minimax.io",
+                "minimaxi.com",
+            ]) || matches!(
+                provider,
+                "novita" | "tencent-tokenhub" | "minimax" | "minimax-cn"
+            ));
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    let local = host == "localhost"
+        || match ip {
+            Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+            Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Err(_) => false,
+        };
+    let alias = gateway
+        || !fireworks
+            && !details
+            && (local
+                || on_host(&["ollama.com", "upstage.ai"])
+                || matches!(provider, "ollama-cloud" | "lmstudio" | "upstage"));
+    let pad = on_host(&[
+        "api.kimi.com",
+        "moonshot.ai",
+        "moonshot.cn",
+        "api.deepseek.com",
+        "xiaomimimo.com",
+    ]) || matches!(
+        provider,
+        "kimi-coding" | "kimi-coding-cn" | "deepseek" | "xiaomi"
+    ) || ["deepseek", "mimo", "stealth/missingno"]
+        .iter()
+        .any(|family| model.contains(family));
+
+    for msg in messages.iter_mut().filter_map(Value::as_object_mut) {
+        let content = msg.remove("reasoning_content");
+        let reasoning = msg.remove("reasoning");
+        let replay = msg.remove("reasoning_details");
+        if strict || msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let text = [content.as_ref(), reasoning.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|text| !text.trim().is_empty());
+        if let Some(text) = text.or(pad.then_some(" ")) {
+            msg.insert("reasoning_content".to_owned(), json!(text));
+        }
+        if alias && let Some(text) = text {
+            msg.insert("reasoning".to_owned(), json!(text));
+        }
+        if details && let Some(items) = replay.as_ref().and_then(Value::as_array) {
+            let wire: Vec<_> = items
+                .iter()
+                .flat_map(|item| {
+                    if item["type"] == "chat_completions.native_assistant"
+                        && item["_issuer_kind"] == host
+                        && item["_issuer_model"] == wire_model
+                    {
+                        return item["details"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .collect();
+                    }
+                    // Legacy details lack provenance. Replay the readable fields only.
+                    match item["type"].as_str() {
+                        Some("reasoning.text") if item["text"].is_string() => {
+                            vec![json!({"type": "reasoning.text", "text": item["text"]})]
+                        }
+                        Some("reasoning.summary") if item["summary"].is_string() => {
+                            vec![json!({"type": "reasoning.summary", "summary": item["summary"]})]
+                        }
+                        _ => Vec::new(),
+                    }
+                })
+                .collect();
+            if !wire.is_empty() {
+                msg.insert("reasoning_details".to_owned(), json!(wire));
+            }
+        }
+    }
 }
 
 /// Bare model prefixes that accept only the provider-default
@@ -568,7 +720,16 @@ impl Transport for OpenAiChatTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_observed(req, None).await
+    }
+
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
         let body = self.build_body(req, false)?;
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
         let resp = self
             .post(body)
             .send()
@@ -585,7 +746,7 @@ impl Transport for OpenAiChatTransport {
             .map_err(|e| TransportError::Transport(e.to_string()))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
-        parse_complete_body(&value)
+        self.parse_response(&model, &value, observer)
     }
 
     async fn stream(
@@ -601,6 +762,7 @@ impl Transport for OpenAiChatTransport {
         observer: Option<&dyn EventObserver>,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
         let body = self.build_body(req, true)?;
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
         let resp = self
             .post(body)
             .send()
@@ -631,6 +793,17 @@ impl Transport for OpenAiChatTransport {
         }
         if let Some(err) = acc.stream_error() {
             return Err(TransportError::Provider(err.to_string()));
+        }
+        if let Some(observer) = observer {
+            observer.on_response_metadata(
+                acc.usage(),
+                &[json!({
+                    "type": "chat_completions.native_assistant",
+                    "_issuer_kind": hostname_of(&self.config.base_url),
+                    "_issuer_model": model,
+                    "reasoning_details": acc.reasoning_details(),
+                })],
+            );
         }
         Ok(events)
     }

@@ -1,7 +1,59 @@
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 pub(crate) const MISSING_TOOL_RESULT: &str =
-    "The tool result was not recorded before the turn ended.";
+    "The tool's outcome is unknown. The tool may have run before its result could be recorded.";
+
+pub(crate) fn raw_tool_id(id: &Value) -> String {
+    match id {
+        Value::String(id) if !id.trim().is_empty() => id.clone(),
+        Value::Number(id) => id.to_string(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn unique_tool_id(seen: &mut HashSet<String>, base: &str) -> String {
+    let base = if base.trim().is_empty() {
+        "tool_0"
+    } else {
+        base
+    };
+    let mut id = base.to_owned();
+    let mut suffix = 1;
+    while !seen.insert(id.clone()) {
+        id = format!("{base}_dup{suffix}");
+        suffix += 1;
+    }
+    id
+}
+
+/// Track original ids until their results are matched. Repeated ids in a
+/// stored batch are paired in dispatch order.
+#[derive(Default)]
+pub(crate) struct ToolPairs {
+    seen: HashSet<String>,
+    pending: Vec<(String, String)>,
+}
+
+impl ToolPairs {
+    pub(crate) fn call(&mut self, raw: &Value, sanitize: impl FnOnce(&str) -> String) -> String {
+        let raw = raw_tool_id(raw);
+        let wire = unique_tool_id(&mut self.seen, &sanitize(&raw));
+        self.pending.push((raw, wire.clone()));
+        wire
+    }
+
+    pub(crate) fn result(&mut self, raw: &Value) -> Option<String> {
+        let raw = raw_tool_id(raw);
+        let index = self.pending.iter().position(|(id, _)| id == &raw)?;
+        Some(self.pending.remove(index).1)
+    }
+
+    pub(crate) fn missing(&mut self) -> impl Iterator<Item = String> + '_ {
+        self.pending.drain(..).map(|(_, wire)| wire)
+    }
+}
 
 /// Convert a copy of the transcript to Chat Completions tool-call shape.
 /// Anthropic and Responses translate from this shape into their own wire items.

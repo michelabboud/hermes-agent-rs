@@ -15,11 +15,15 @@ pub(crate) fn hostname_of(base_url: &str) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn is_openai_api_host(host: &str) -> bool {
-    host == OPENAI_API_HOST
+pub(crate) fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
         || host
-            .strip_suffix(OPENAI_API_HOST)
-            .is_some_and(|subdomain| subdomain.ends_with('.'))
+            .strip_suffix(domain)
+            .is_some_and(|label| label.ends_with('.'))
+}
+
+pub(crate) fn is_openai_api_host(host: &str) -> bool {
+    host_matches(host, OPENAI_API_HOST)
 }
 
 pub(crate) fn chat_provider_for_host(host: &str) -> &'static str {

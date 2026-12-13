@@ -4078,6 +4078,7 @@ pub(crate) fn clone_context(ctx: &ChatContext) -> ChatContext {
         profile_name: ctx.profile_name.clone(),
         profile_home: ctx.profile_home.clone(),
         model: ctx.model.clone(),
+        provider_override: ctx.provider_override.clone(),
         secrets: ctx.secrets.clone(),
         session_id: ctx.session_id.clone(),
         store: ctx.store.clone(),
@@ -7899,7 +7900,7 @@ async fn run_btw_task(ctx: ChatContext, question: String, tx: mpsc::Sender<Strin
         })
         .collect();
     trim_snapshot_for_fork(&mut snapshot);
-    let transport = match super::make_transport(&ctx.model, &ctx.profile_home, &ctx.secrets) {
+    let transport = match super::chat_transport_for(&ctx, None) {
         Ok(transport) => transport,
         Err(e) => {
             let _ = tx.send(format!("❌ /btw failed: \"{preview}\"\n{e}")).await;
@@ -20473,7 +20474,7 @@ async fn run_compress_task(
     }
     let prompt = compress_prompt_for(&excerpt, focus.as_deref());
     let model = ctx.model.clone();
-    let transport = match super::make_transport(&model, &ctx.profile_home, &ctx.secrets) {
+    let transport = match super::chat_transport_for(&ctx, None) {
         Ok(transport) => transport,
         Err(e) => {
             let _ = tx.send(format!("Compression failed: {e}")).await;
@@ -23139,6 +23140,7 @@ mod tests {
             profile_name: "default".to_owned(),
             profile_home: home.to_path_buf(),
             model: "gpt-4o-mini".to_owned(),
+            provider_override: None,
             secrets: Arc::new(crate::ProfileSecrets::load_from_process_env(home, None)),
             session_id: "test-session".to_owned(),
             store: Arc::new(store),
