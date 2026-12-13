@@ -420,7 +420,6 @@ const GOOGLE_PROVIDER_NAMES: &[&str] = &[
     "vertex-ai",
 ];
 const NOUS_DEFAULT_BASE_URL: &str = "https://inference-api.nousresearch.com/v1";
-const CODEX_CONTEXT_VARIANT_SUFFIX: &str = "-900k";
 
 fn url_hostname(url: &str) -> String {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
@@ -438,15 +437,7 @@ fn host_matches(url: &str, name: &str) -> bool {
 /// Strip the Hermes Codex `-900k` context-variant suffix (Python
 /// `strip_codex_context_variant_suffix`).
 pub fn strip_codex_context_variant_suffix(model: &str) -> String {
-    let raw = model.trim();
-    if raw
-        .to_ascii_lowercase()
-        .ends_with(CODEX_CONTEXT_VARIANT_SUFFIX)
-    {
-        raw[..raw.len() - CODEX_CONTEXT_VARIANT_SUFFIX.len()].to_owned()
-    } else {
-        raw.to_owned()
-    }
+    hermes_llm::strip_context_variant(model.trim()).to_owned()
 }
 
 /// Resolve the billing route for a model/provider/base_url triple.
@@ -465,18 +456,22 @@ pub fn resolve_billing_route(
     let mut model = model_name.trim().to_owned();
 
     if provider_name.is_empty()
-        && let Some((inferred, bare)) = model.split_once('/')
-        && matches!(inferred, "anthropic" | "openai" | "google")
+        && let Some((inferred, id)) = hermes_llm::split_model_prefix(&model)
+        && let Some(provider) = hermes_llm::native_provider_slug(inferred)
+            .or_else(|| (inferred == "google").then_some("google"))
     {
-        provider_name = inferred.to_owned();
-        model = bare.to_owned();
+        provider_name = provider.to_owned();
+        model = id.to_owned();
+    }
+    if provider_name.is_empty() && host_matches(&url, "api.openai.com") {
+        provider_name = "openai".to_owned();
     }
     let mut bare = model.rsplit('/').next().unwrap_or("").to_owned();
 
-    if provider_name == "openai-codex" {
+    if hermes_llm::native_provider_slug(&provider_name) == Some("openai-codex") {
         return BillingRoute {
             provider: "openai-codex".to_owned(),
-            model,
+            model: hermes_llm::normalize_model_for_provider(&model, "openai-codex").into_owned(),
             base_url: url,
             billing_mode: BillingMode::SubscriptionIncluded,
         };
@@ -519,7 +514,7 @@ pub fn resolve_billing_route(
     if let Some(snapshot_provider) = snapshot_provider {
         if snapshot_provider == "openai" && (url.is_empty() || host_matches(&url, "api.openai.com"))
         {
-            bare = strip_codex_context_variant_suffix(&bare);
+            bare = hermes_llm::normalize_model_for_provider(&model, "openai").into_owned();
         }
         return BillingRoute {
             provider: snapshot_provider.to_owned(),
@@ -1371,6 +1366,23 @@ mod tests {
         let local =
             resolve_billing_route("llama", Some("custom"), Some("http://127.0.0.1:11434/v1"));
         assert_eq!(local.billing_mode, BillingMode::Unknown);
+    }
+
+    #[test]
+    fn direct_openai_pricing_matches_native_and_qualified_model_ids() {
+        let base = Some("https://api.openai.com/v1");
+        let bare = get_pricing_entry("gpt-6.2-sol", Some("openai"), base).unwrap();
+        for model in [
+            "gpt-6.2-sol",
+            "OpenAI/gpt-6.2-sol",
+            "openai-api:gpt-6.2-sol",
+        ] {
+            assert_eq!(get_pricing_entry(model, None, base), Some(bare.clone()));
+            assert_eq!(
+                get_pricing_entry(model, Some("openai-api"), base),
+                Some(bare.clone())
+            );
+        }
     }
 
     #[test]

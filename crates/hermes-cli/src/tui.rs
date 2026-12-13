@@ -4140,6 +4140,7 @@ fn produce_keys(tx: mpsc::Sender<InputEvent>, shutdown: Arc<AtomicBool>) {
 /// Model basename with the `.gguf` suffix removed (Python banner
 /// and status-bar display form; separators preserved).
 fn model_basename(model: &str) -> &str {
+    let model = super::known_wire_head(model).map_or(model, |(_, model)| model);
     let tail = model.rsplit('/').next().unwrap_or(model);
     tail.strip_suffix(".gguf").unwrap_or(tail)
 }
@@ -7477,7 +7478,13 @@ fn parse_model_args(arg: &str) -> Result<ModelArgs, String> {
                 if i + 1 < tokens.len() {
                     let value = tokens[i + 1].to_owned();
                     match token {
-                        "--provider" => parsed.provider = Some(value),
+                        "--provider" => {
+                            parsed.provider = Some(
+                                hermes_llm::native_provider_slug(&value)
+                                    .map_or(value, str::to_owned),
+                            );
+                        }
+
                         "--reasoning" => parsed.reasoning = Some(value),
                         _ => parsed.runtime = Some(value),
                     }
@@ -14365,17 +14372,15 @@ struct PendingModelSwitch {
     once: bool,
 }
 
-/// Split a `provider/model` switch target at a known wire slug
-/// (`openai`, `anthropic`/`claude`, `openai-codex`/`codex`):
-/// returns `(provider, bare_model)`. Unknown prefixes stay part
-/// of the model id (custom endpoints name their own models).
-fn model_provider_prefix(value: &str) -> Option<(String, String)> {
-    let (prefix, rest) = value.split_once('/')?;
-    let known = ["openai", "anthropic", "claude", "openai-codex", "codex"];
-    if known.contains(&prefix.to_lowercase().as_str()) && !rest.is_empty() {
-        Some((prefix.to_lowercase(), rest.to_owned()))
-    } else {
-        None
+/// Qualify a switch for the selected route. A matching native prefix
+/// already carries that route, including the colon spelling.
+fn model_switch_selector(target: &str, provider: Option<&str>) -> String {
+    let Some(provider) = provider.filter(|value| !value.eq_ignore_ascii_case("auto")) else {
+        return target.to_owned();
+    };
+    match super::known_wire_head(target) {
+        Some((prefix, _)) if prefix == provider => target.to_owned(),
+        _ => format!("{provider}/{target}"),
     }
 }
 
@@ -14396,21 +14401,14 @@ fn apply_model_switch(
             pending.effective_switch
         ));
     } else if pending.global {
-        // A `provider/model` target overrides the configured
-        // provider at apply time: persist BOTH the bare model
-        // default and its provider, so the saved route is the
-        // wire the pick was listed for (an explicit configured
-        // provider otherwise wins over the model prefix at
-        // transport resolution and silently reroutes).
-        let (default_model, provider_override) = match model_provider_prefix(&pending.target) {
-            Some((provider, bare)) => (bare, Some(provider)),
-            None => (pending.target.clone(), pending.provider.clone()),
-        };
-        match write_model_config(
-            &ctx.profile_home,
-            Some(default_model.as_str()),
-            provider_override.as_deref(),
-        ) {
+        // Persist the selected provider beside the bare default
+        // so subsequent sessions resolve the same route.
+        let (default_model, provider_override) =
+            match super::known_wire_head(&pending.effective_switch) {
+                Some((provider, bare)) => (bare, Some(provider)),
+                None => (pending.target.as_str(), pending.provider.as_deref()),
+            };
+        match write_model_config(&ctx.profile_home, Some(default_model), provider_override) {
             Ok(()) => {
                 *model_override = Some(pending.effective_switch.clone());
                 app.model_once = None;
@@ -14597,12 +14595,7 @@ fn handle_tui_command(
                     .target
                     .clone()
                     .expect("parser requires a target with --once");
-                let effective_switch = match &parsed.provider {
-                    Some(provider) if !target.starts_with(&format!("{provider}/")) => {
-                        format!("{provider}/{target}")
-                    }
-                    _ => target.clone(),
-                };
+                let effective_switch = model_switch_selector(&target, parsed.provider.as_deref());
                 let mut lines: Vec<String> = Vec::new();
                 if let Some(level) = &parsed.reasoning {
                     lines.push(format!(
@@ -14739,12 +14732,7 @@ fn handle_tui_command(
             }
             Ok(parsed) => {
                 let target = parsed.target.clone().expect("checked above");
-                let effective_switch = match &parsed.provider {
-                    Some(provider) if !target.starts_with(&format!("{provider}/")) => {
-                        format!("{provider}/{target}")
-                    }
-                    _ => target.clone(),
-                };
+                let effective_switch = model_switch_selector(&target, parsed.provider.as_deref());
                 let mut lines: Vec<String> = Vec::new();
                 if let Some(level) = &parsed.reasoning {
                     lines.push(format!(
@@ -23345,6 +23333,35 @@ mod tests {
             picked.starts_with("openai-codex/"),
             "codex prefix preserved: {picked}"
         );
+    }
+
+    #[test]
+    fn openai_alias_and_colon_selector_work_for_one_turn_and_global_model_switches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+        )
+        .expect("seed config");
+        let ctx = offline_ctx(dir.path(), "anthropic/claude-sonnet-4-6");
+        let mut app = App::new("default");
+
+        run_cmd(
+            &mut app,
+            &ctx,
+            "/model --once --provider openai-api openai:gpt-6-luna",
+        );
+        assert_eq!(app.model_once.as_deref(), Some("openai:gpt-6-luna"));
+        assert_eq!(status_model_label("openai-api:gpt-6-luna"), "gpt-6-luna");
+        assert_eq!(
+            super::super::known_context_length("openai-api:gpt-4o-mini"),
+            super::super::known_context_length("gpt-4o-mini")
+        );
+
+        run_cmd(&mut app, &ctx, "/model --global openai-api:gpt-6-luna");
+        let config = read_profile_config_value(dir.path()).expect("config parses");
+        assert_eq!(config["model"]["provider"], "openai");
+        assert_eq!(config["model"]["default"], "gpt-6-luna");
     }
 
     #[test]

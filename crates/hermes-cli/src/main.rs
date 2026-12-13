@@ -46,7 +46,7 @@ use hermes_contracts::{
 use hermes_home::{HomeResolver, ProcessEnv, validate_profile_name};
 #[cfg(test)]
 use hermes_llm::{NormalizedRequest, TransportError};
-use hermes_llm::{OpenAiChatConfig, OpenAiChatTransport, Transport};
+use hermes_llm::{OpenAiChatConfig, Transport};
 use hermes_store::StoreHolder;
 use hermes_tools::HermesToolRegistry;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -512,37 +512,28 @@ fn config_prefers_tui(paths: &EffectivePaths) -> bool {
     false
 }
 
-/// Canonical provider slug for `--provider` (clap passes the raw
-/// word; `claude`/`codex` fold to their wire names). Unknown
-/// providers are an honest error naming the value (exit 1).
+/// Canonical provider slug for `--provider`, using the same aliases as the turn factory.
 fn canonical_provider(raw: &str) -> Result<String, (u8, String)> {
-    let word = raw.trim().to_lowercase();
-    match word.as_str() {
-        "openai" => Ok("openai".to_owned()),
-        "anthropic" | "claude" => Ok("anthropic".to_owned()),
-        "openai-codex" | "codex" => Ok("openai-codex".to_owned()),
-        "auto" => Ok("auto".to_owned()),
-        _ => Err((
-            1,
-            format!(
-                "--provider '{raw}' is not available in this build \
-                 (supported: openai, anthropic, openai-codex, auto). Nothing was changed."
-            ),
-        )),
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_owned());
     }
+    hermes_llm::native_provider_slug(raw)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            (
+                1,
+                format!(
+                    "--provider '{raw}' is not available in this build \
+                     (supported: openai, anthropic, openai-codex, auto). Nothing was changed."
+                ),
+            )
+        })
 }
 
-/// Known-wire head of an explicitly qualified model
-/// (`anthropic/…`, `claude/…`, `openai-codex/…`, `codex/…`,
-/// `openai/…`) — the same set `explicit_prefix_wire` routes on in
-/// the turn factory. Returns the lowercased head and the remainder.
-fn known_wire_head(model: &str) -> Option<(String, &str)> {
-    let (head, rest) = model.trim().split_once('/')?;
-    let head = head.trim().to_ascii_lowercase();
-    match head.as_str() {
-        "anthropic" | "claude" | "openai-codex" | "codex" | "openai" => Some((head, rest)),
-        _ => None,
-    }
+/// A model explicitly qualified with a native provider, for CLI route selection.
+fn known_wire_head(model: &str) -> Option<(&'static str, &str)> {
+    let (prefix, model) = hermes_llm::split_model_prefix(model)?;
+    Some((hermes_llm::native_provider_slug(prefix)?, model))
 }
 
 /// Effective model string after `--model`/`--provider` folding.
@@ -7539,6 +7530,7 @@ async fn refresh_models_dev_cache(profile_home: &Path, url: &str) -> Result<bool
 const KNOWN_MODELS: &[(&str, usize)] = hermes_llm::OPENAI_CURATED_MODELS;
 
 fn known_context_length(model: &str) -> Option<usize> {
+    let model = known_wire_head(model).map_or(model, |(_, model)| model);
     let base = model.rsplit('/').next().unwrap_or(model);
     let base = base.strip_suffix(".gguf").unwrap_or(base);
     KNOWN_MODELS
@@ -14043,7 +14035,7 @@ fn legacy_run_registry(selected: &[String]) -> Result<HermesToolRegistry, String
 /// byte-identical to chat — a profile-`.env`-only key or endpoint
 /// reaches the wire here exactly as in chat, instead of reading
 /// process env directly and missing (or silently defaulting the
-/// endpoint to OpenAI). A real OpenAI-chat transport is used when
+/// endpoint to OpenAI). The resolved endpoint determines the wire when
 /// a key exists after overrides or a base URL was forced;
 /// otherwise the run fails loudly (no fake echo).
 fn legacy_transport(
@@ -14068,7 +14060,7 @@ fn legacy_transport(
     );
     opts.apply_to_transport_config(&mut cfg, providers);
     if cfg.api_key.is_some() || opts.base_url.is_some() {
-        Ok(Arc::new(OpenAiChatTransport::new(cfg)))
+        Ok(cfg.into_transport())
     } else {
         Err(format!(
             "no LLM API key configured: pass --api-key or set OPENAI_API_KEY \
@@ -14141,8 +14133,8 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     // `--provider` override refuses here instead of silently
     // routing the qualified model to the wrong endpoint.
     if let Some(provider) = &request.provider
-        && provider != "openai"
-        && provider != "auto"
+        && hermes_llm::native_provider_slug(provider) != Some("openai")
+        && !provider.trim().eq_ignore_ascii_case("auto")
     {
         eprintln!(
             "error: --provider '{provider}' is not available on the legacy single-query path in this build (supported: openai, auto; use `chat` for other providers). Nothing was changed."
@@ -29577,6 +29569,7 @@ mod tests {
     fn provider_canonicalization_folds_aliases_and_names_unknown() {
         assert_eq!(canonical_provider(" Claude ").unwrap(), "anthropic");
         assert_eq!(canonical_provider("codex").unwrap(), "openai-codex");
+        assert_eq!(canonical_provider(" OpenAI-API ").unwrap(), "openai");
         assert_eq!(canonical_provider("AUTO").unwrap(), "auto");
         let (code, line) = canonical_provider("bogus").expect_err("unknown provider");
         assert_eq!(code, 1);
@@ -29616,6 +29609,18 @@ mod tests {
         assert_eq!(
             folded_model("gpt-4o-mini", Some("openai/gpt-4o"), Some("openai")),
             "openai/gpt-4o"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", Some("openai-api:gpt-6-luna"), Some("openai")),
+            "openai-api:gpt-6-luna"
+        );
+        assert_eq!(
+            folded_model(
+                "gpt-4o-mini",
+                Some("openai-api:gpt-6-luna"),
+                Some("anthropic")
+            ),
+            "anthropic/gpt-6-luna"
         );
         assert_eq!(
             folded_model("gpt-4o-mini", Some("codex/gpt-x"), Some("anthropic")),

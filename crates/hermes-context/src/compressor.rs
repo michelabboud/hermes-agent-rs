@@ -645,7 +645,11 @@ fn align_boundary_backward(messages: &[MessageRecord], idx: usize) -> usize {
     let check = (0..idx).rev().find(|&i| messages[i].role != "tool");
     if let Some(i) = check
         && messages[i].role == "assistant"
-        && messages[i].tool_calls.is_some()
+        && messages[i]
+            .tool_calls
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
     {
         return i;
     }
@@ -684,18 +688,24 @@ fn tool_calls_by_id(messages: &[MessageRecord]) -> HashMap<String, (String, Opti
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_owned();
-            let function = call.get("function").cloned().unwrap_or_default();
+            let function = call
+                .get("function")
+                .filter(|value| value.is_object())
+                .unwrap_or(call);
             let name = function
                 .get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_owned();
             let skill = if name == "skill_view" {
-                function
-                    .get("arguments")
-                    .and_then(|a| a.as_str())
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+                function.get("arguments").and_then(|args| match args {
+                    serde_json::Value::String(args) => {
+                        serde_json::from_str::<serde_json::Value>(args)
+                            .ok()
+                            .and_then(|value| value["name"].as_str().map(str::to_owned))
+                    }
+                    value => value["name"].as_str().map(str::to_owned),
+                })
             } else {
                 None
             };
@@ -1068,6 +1078,41 @@ mod tests {
         // Input slice not mutated.
         assert_eq!(msgs[3].content.as_deref(), Some(big.as_str()));
         assert!(report.tokens_after < report.tokens_before);
+    }
+
+    #[test]
+    fn prune_recovers_skill_name_from_flat_and_nested_tool_calls() {
+        for arguments in [json!({"name": "rust"}), json!(r#"{"name":"rust"}"#)] {
+            for nested in [false, true] {
+                let mut assistant = msg("assistant", "");
+                let mut call = json!({"name": "skill_view", "arguments": arguments});
+                if nested {
+                    call = json!({"id": "skill_call", "type": "function", "function": call});
+                } else {
+                    call["id"] = json!("skill_call");
+                }
+                assistant.tool_calls = Some(json!([call]));
+                let mut messages = [
+                    assistant,
+                    tool_result("skill content".repeat(40), "skill_call"),
+                ];
+                assert_eq!(prune_tool_bulk(&mut messages, 2, 100), 1);
+                let summary = messages[1].content.as_deref().unwrap();
+                assert!(summary.starts_with("[skill_view]"), "{summary}");
+                assert!(
+                    summary.contains("reload with skill_view(name='rust')"),
+                    "{summary}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prune_boundary_treats_empty_tool_calls_as_an_ordinary_assistant_turn() {
+        let mut assistant = msg("assistant", "answer");
+        assistant.tool_calls = Some(json!([]));
+        let messages = [assistant, msg("user", "follow up")];
+        assert_eq!(align_boundary_backward(&messages, 1), 1);
     }
 
     #[test]

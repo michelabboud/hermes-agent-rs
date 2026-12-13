@@ -242,7 +242,19 @@ impl AnthropicTransport {
         req: &NormalizedRequest,
         stream: bool,
     ) -> Result<Value, TransportError> {
-        let model = normalize_model_name(&self.resolve_model(req)?);
+        let requested_model = self.resolve_model(req)?;
+        let model = if crate::model_route::hostname_of(&self.config.base_url) == "api.anthropic.com"
+        {
+            normalize_model_name(&requested_model)
+        } else {
+            let model = crate::normalize_model_for_provider(&requested_model, "custom");
+            // Messages-compatible relays may own vendor-qualified namespaces.
+            if crate::split_model_prefix(&model).is_some() {
+                model.into_owned()
+            } else {
+                normalize_model_name(&model)
+            }
+        };
         // Per-request cap wins over config, then the per-model
         // table. `temperature` is emitted only when the model
         // accepts sampling parameters (upstream
@@ -312,26 +324,10 @@ impl AnthropicTransport {
     }
 }
 
-/// Python `normalize_model_name` (preserve_dots = false): strip an
-/// `anthropic/` prefix, then convert dots to hyphens for Claude models
-/// only. Bedrock ids keep their namespace dots; non-Anthropic names
-/// keep dots as part of their canonical form.
+/// Native Claude IDs use hyphens in version numbers. Bedrock IDs
+/// and other vendor namespaces carry their own syntax.
 fn normalize_model_name(model: &str) -> String {
-    let stripped = match model.to_lowercase().strip_prefix("anthropic/") {
-        Some(rest) => model[model.len() - rest.len()..].to_string(),
-        None => model.to_string(),
-    };
-    const BEDROCK_PREFIXES: [&str; 11] = [
-        "global.", "us.", "eu.", "apac.", "ap.", "au.", "jp.", "ca.", "sa.", "me.", "af.",
-    ];
-    let lower = stripped.to_lowercase();
-    let is_bedrock =
-        BEDROCK_PREFIXES.iter().any(|p| lower.starts_with(p)) || lower.starts_with("anthropic.");
-    if !is_bedrock && (lower.starts_with("claude-") || lower.starts_with("anthropic/")) {
-        stripped.replace('.', "-")
-    } else {
-        stripped
-    }
+    crate::normalize_model_for_provider(model, "anthropic").into_owned()
 }
 
 /// Python `_ANTHROPIC_OUTPUT_LIMITS` (longest substring match wins).

@@ -14,6 +14,13 @@ pub(crate) fn normalize_tool_calls(messages: &[Value]) -> Vec<Value> {
         let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
             continue;
         };
+        if calls.is_empty() {
+            message
+                .as_object_mut()
+                .expect("assistant object")
+                .remove("tool_calls");
+            continue;
+        }
         for call in calls.iter_mut().filter_map(Value::as_object_mut) {
             if !call.get("function").is_some_and(Value::is_object) {
                 if !call.get("name").is_some_and(Value::is_string) {
