@@ -28,6 +28,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
+use crate::dashboard_api_models::lock_profile_config;
 use crate::state::RuntimeState;
 
 pub type DashboardState = Arc<RuntimeState>;
@@ -705,9 +706,9 @@ pub async fn put_config(
     };
     // Hold the shared config flock across re-read, merge, and
     // write so a concurrent writer's edits merge, not clobber.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut current = match read_config_file(&home) {
         Ok(v) => v,
@@ -2000,9 +2001,9 @@ pub async fn set_model(
     if model.is_empty() {
         return bad("missing model");
     }
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let current = match read_config_file(&home) {
         Ok(v) => v,
@@ -2097,9 +2098,9 @@ pub async fn put_env(
     };
     // Hold the shared config flock across re-read, merge, and
     // write so a concurrent writer's edits merge, not clobber.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut values = read_env_file(&home);
     for (key, value) in updates {
@@ -2135,9 +2136,9 @@ pub async fn delete_env(State(state): State<DashboardState>, uri: axum::http::Ur
     };
     // Hold the shared config flock across re-read and write so a
     // concurrent writer's edits merge, not clobber.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut values = read_env_file(&home);
     values.remove(&key);
@@ -2574,18 +2575,33 @@ pub async fn delete_session(
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
     let result = holder.with_connection(|conn| {
-        // Orphan children first (FK on parent_session_id), then delete.
-        conn.execute(
-            "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
-            [&id],
-        )?;
-        conn.execute("DELETE FROM messages WHERE session_id = ?1", [&id])?;
-        let removed = conn.execute("DELETE FROM sessions WHERE id = ?1", [&id])?;
-        Ok(removed)
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = state.with_inflight_sessions_for(&home, |is_inflight| {
+            if is_inflight(&id) {
+                conn.execute_batch("ROLLBACK")?;
+                return Ok(None);
+            }
+            // Orphan children first (FK on parent_session_id), then delete.
+            conn.execute(
+                "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
+                [&id],
+            )?;
+            conn.execute("DELETE FROM messages WHERE session_id = ?1", [&id])?;
+            let removed = conn.execute("DELETE FROM sessions WHERE id = ?1", [&id])?;
+            conn.execute_batch("COMMIT")?;
+            Ok(Some(removed))
+        });
+        if result.is_err()
+            && let Err(e) = conn.execute_batch("ROLLBACK")
+        {
+            eprintln!("could not roll back session deletion: {e}");
+        }
+        result
     });
     match result {
-        Ok(0) => not_found("no such session"),
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Ok(None) => err(StatusCode::CONFLICT, "Session is active"),
+        Ok(Some(0)) => not_found("no such session"),
+        Ok(Some(_)) => Json(json!({ "ok": true })).into_response(),
         Err(e) => server_err(format!("delete session: {e}")),
     }
 }
@@ -2657,15 +2673,6 @@ macro_rules! delete_sessions_loop {
     }};
 }
 
-/// Test seam for the bulk-delete fence race (X11): when set,
-/// invoked inside the delete transaction after partitioning but
-/// before the registry recheck, simulating a session that
-/// registers between the in-transaction snapshot and the
-/// deletes. Test-only; production passes through with no hook.
-#[cfg(test)]
-static BULK_DELETE_TEST_SEAM: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
-    std::sync::Mutex::new(None);
-
 /// `POST /api/sessions/bulk-delete` — upstream
 /// `web_routers/sessions.py` `bulk_delete_sessions_endpoint`:
 /// delete every requested session in one transaction; unknown ids
@@ -2684,15 +2691,20 @@ static BULK_DELETE_TEST_SEAM: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + 
 /// transaction (after the write lock is held, before
 /// partitioning) and rechecked after partitioning, so a
 /// registration landing after the handler started — but before
-/// the recheck — still fences its session. Residual window
-/// (documented): there is no shared lock between the registry
-/// mutex and this transaction (that would live in `state.rs`),
-/// so a registration landing between the recheck and the
-/// deletes themselves can still lose; cross-process turns stay
-/// covered by the write lock plus the 300s DB predicate.
+/// the recheck — still fences its session. The final registry check
+/// and commit share the registry lock so they serialize with local
+/// registrations. Other processes rely on the database predicate.
 pub async fn bulk_delete_sessions(
     State(state): State<DashboardState>,
     Json(body): Json<Value>,
+) -> Response {
+    bulk_delete_sessions_inner(state, body, || {})
+}
+
+fn bulk_delete_sessions_inner(
+    state: DashboardState,
+    body: Value,
+    after_partition: impl FnOnce(),
 ) -> Response {
     let ids_value = match body.get("ids") {
         Some(Value::Array(items)) => items.clone(),
@@ -2775,56 +2787,33 @@ pub async fn bulk_delete_sessions(
                     deletable.push(id.clone());
                 }
             }
-            // Recheck the registry after partitioning (X11): a
-            // session that registered between the in-transaction
-            // snapshot and this point fences now, before any row
-            // is deleted. The union with the snapshot ensures a
-            // registration that landed and already dropped (turn
-            // finished) is still honoured by the snapshot side.
-            #[cfg(test)]
-            {
-                let hook = {
-                    BULK_DELETE_TEST_SEAM
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone()
-                };
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
-            let inflight_recheck = state.inflight_session_ids_for(&home);
-            let inflight_after: std::collections::BTreeSet<String> = inflight_sessions
-                .union(&inflight_recheck)
-                .cloned()
-                .collect();
-            let mut still_deletable: Vec<String> = Vec::new();
-            for id in deletable {
-                if inflight_after.contains(&id) {
-                    skipped_active.push(id);
-                } else {
-                    still_deletable.push(id);
-                }
-            }
-            // Keep `skipped_active` in request-id order.
-            skipped_active.sort_by_key(|id| {
-                ids.iter()
-                    .position(|existing| existing == id)
-                    .unwrap_or(usize::MAX)
-            });
-            let deleted = delete_sessions_loop!(conn, &still_deletable);
-            Ok((deleted, skipped_active))
-        })();
-        match work {
-            Ok(v) => {
+            after_partition();
+            state.with_inflight_sessions_for(&home, |is_inflight| {
+                deletable.retain(|id| {
+                    if is_inflight(id) {
+                        skipped_active.push(id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                // Keep `skipped_active` in request-id order.
+                skipped_active.sort_by_key(|id| {
+                    ids.iter()
+                        .position(|existing| existing == id)
+                        .unwrap_or(usize::MAX)
+                });
+                let deleted = delete_sessions_loop!(conn, &deletable);
                 conn.execute_batch("COMMIT")?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
+                Ok((deleted, skipped_active))
+            })
+        })();
+        if work.is_err()
+            && let Err(e) = conn.execute_batch("ROLLBACK")
+        {
+            eprintln!("could not roll back bulk session deletion: {e}");
         }
+        work
     });
     match result {
         Ok((deleted, skipped_active)) => Json(json!({
@@ -4649,9 +4638,9 @@ pub async fn toggle_skill(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(config) => config,
@@ -6386,6 +6375,36 @@ mod tests {
         assert!(store_session_ids(&other_home).is_empty());
     }
 
+    #[tokio::test]
+    async fn single_delete_preserves_inflight_session_and_its_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("busy", "tui")],
+            &[("busy", "user", "keep me")],
+        );
+        let inflight = state.track_inflight_session(dir.path(), "busy");
+        let uri = "/api/sessions/busy".parse::<axum::http::Uri>().unwrap();
+
+        let response =
+            delete_session(State(state.clone()), uri.clone(), AxPath("busy".into())).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let store = hermes_store::ReadOnlyStore::open_read_only(&state_db_of(dir.path())).unwrap();
+        assert_eq!(
+            store
+                .load_messages(&hermes_contracts::SessionId::new("busy"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        drop(inflight);
+        let response = delete_session(State(state), uri, AxPath("busy".into())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(store_session_ids(dir.path()).is_empty());
+    }
+
     /// Recheck fence (X11): a session registered between the
     /// in-transaction snapshot and the deletes (simulated by the
     /// test seam firing inside the transaction, after
@@ -6416,29 +6435,10 @@ mod tests {
                 .expect("end sessions");
         }
         assert!(!state.has_inflight_session(dir.path(), "race"));
-        let seam_state = state.clone();
-        let seam_home = dir.path().to_path_buf();
-        struct SeamGuard;
-        impl Drop for SeamGuard {
-            fn drop(&mut self) {
-                *BULK_DELETE_TEST_SEAM
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            }
-        }
-        let _seam_guard = SeamGuard;
-        *BULK_DELETE_TEST_SEAM
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(std::sync::Arc::new(move || {
-                seam_state.register_inflight_session(&seam_home, "race");
-            }));
-        let resp = bulk_delete_sessions(
-            State(state.clone()),
-            Json(json!({ "ids": ["race", "idle"] })),
-        )
-        .await;
-        drop(_seam_guard);
+        let resp =
+            bulk_delete_sessions_inner(state.clone(), json!({ "ids": ["race", "idle"] }), || {
+                state.register_inflight_session(dir.path(), "race")
+            });
         let status = resp.status();
         let body = body_json(resp).await;
         assert_eq!(status, StatusCode::OK, "{body}");

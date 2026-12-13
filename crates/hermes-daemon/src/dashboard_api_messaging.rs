@@ -43,6 +43,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
+use crate::dashboard_api_models::lock_profile_config;
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -165,8 +166,7 @@ fn write_config_object_locked(home: &Path, map: &Map<String, Value>) -> ApiResul
 
 /// Set `platforms.<id>.enabled` in the profile's own `config.yaml`.
 fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiResult<()> {
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
+    let _lock = lock_profile_config(home)?;
     let mut config = read_config_object(home)?;
     let platforms = config
         .entry("platforms".to_owned())
@@ -1315,9 +1315,9 @@ pub async fn update_messaging_platform(
     // merge, and write; the lock drops before
     // `set_platform_enabled` takes its own for the config write.
     {
-        let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        let _lock = match lock_profile_config(&home) {
             Ok(lock) => lock,
-            Err(e) => return server_err(e.to_string()),
+            Err(e) => return e,
         };
         let mut env = read_env_file(&home);
         for key in &clear_env {
@@ -1935,8 +1935,7 @@ fn random_id() -> String {
 }
 
 fn save_env_updates(home: &Path, updates: &[(&str, &str)], removes: &[&str]) -> ApiResult<()> {
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
+    let _lock = lock_profile_config(home)?;
     let mut env = read_env_file(home);
     for key in removes {
         env.remove(*key);

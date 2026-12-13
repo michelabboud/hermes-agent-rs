@@ -34,6 +34,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
+use crate::dashboard_api_models::lock_profile_config;
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -134,8 +135,7 @@ fn mutate_config<F>(home: &Path, mutate: F) -> ApiResult<Map<String, Value>>
 where
     F: FnOnce(&mut Map<String, Value>),
 {
-    let _lock =
-        hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))?;
+    let _lock = lock_profile_config(home)?;
     let mut config = read_config(home)?;
     mutate(&mut config);
     write_config_locked(home, &config)?;

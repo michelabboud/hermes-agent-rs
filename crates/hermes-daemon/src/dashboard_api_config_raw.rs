@@ -36,6 +36,7 @@ use axum::routing::get;
 use serde_json::{Value, json};
 
 use crate::dashboard_api::{DashboardState, parse_query, profile_home};
+use crate::dashboard_api_models::lock_profile_config;
 
 fn err(status: StatusCode, detail: impl Into<String>) -> Response {
     (
@@ -111,9 +112,9 @@ pub async fn put_config_raw(
     }
     // Full-document replacement: write the editor's exact text,
     // under the shared config flock with the config mode rule.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     if let Err(e) =
         hermes_config::atomic_write_config_file(&config_path_of(&home), yaml_text.as_bytes())

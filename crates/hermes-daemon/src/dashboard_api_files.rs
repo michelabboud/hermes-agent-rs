@@ -110,6 +110,8 @@ const SENSITIVE_BASENAMES: &[&str] = &[
     "credentials",
     "credentials.db",
     "config.yaml",
+    "config.yaml.lock",
+    crate::dashboard_api_models::AUX_MANIFEST_NAME,
     ".anthropic_oauth.json",
     "google_token.json",
     "google_client_secret.json",
@@ -136,7 +138,14 @@ const OWN_DB_BASENAMES: &[&str] = &["state.db", "cron.db"];
 
 fn is_sensitive_filename(name: &str) -> bool {
     let lowered = name.to_lowercase();
-    if lowered == ".env" || lowered.starts_with(".env.") || lowered == ".envrc" {
+    if lowered == ".env"
+        || lowered.starts_with(".env.")
+        || lowered == ".envrc"
+        || lowered.starts_with("config.yaml.hermes-")
+        || lowered.starts_with("config.yaml.tmp-")
+        || lowered.starts_with(".upload.tmp-")
+        || lowered.starts_with(crate::dashboard_api_models::AUX_MANIFEST_TEMP)
+    {
         return true;
     }
     SENSITIVE_BASENAMES.contains(&lowered.as_str())
@@ -788,7 +797,7 @@ pub async fn upload_file(
         Ok(d) => d,
         Err(e) => return e,
     };
-    match pinned_atomic_write(&root, &target, &data, overwrite) {
+    match pinned_atomic_write(&root, &target, &data, overwrite, true) {
         Ok(()) => write_result(&root, &target),
         Err(e) => e,
     }
@@ -851,7 +860,7 @@ pub async fn upload_stream(
         Ok(v) => v,
         Err(e) => return e,
     };
-    match pinned_atomic_write(&root, &target, &data, overwrite) {
+    match pinned_atomic_write(&root, &target, &data, overwrite, true) {
         Ok(()) => write_result(&root, &target),
         Err(e) => e,
     }
@@ -928,7 +937,14 @@ fn chat_upload_random_hex() -> String {
 #[cfg(unix)]
 type UploadsDirHandle = std::fs::File;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+struct UploadsDirHandle {
+    // These handles deny delete sharing, pinning every parent name until
+    // the pathname-based operations finish.
+    _directories: Vec<std::fs::File>,
+}
+
+#[cfg(not(any(unix, windows)))]
 struct UploadsDirHandle;
 
 /// Prune stale staged uploads relative to the pinned uploads dir
@@ -941,17 +957,23 @@ fn prune_stale_chat_uploads(dir_handle: &UploadsDirHandle, _canonical_uploads: &
     let dir_fd = dir_handle.as_raw_fd();
     let cutoff_secs = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64 - CHAT_UPLOAD_RETENTION_SECS as i64)
+        .map(|d| i128::from(d.as_secs()) - i128::from(CHAT_UPLOAD_RETENTION_SECS))
         .unwrap_or(0);
-    // `fdopendir` takes ownership of the duplicated fd; the
-    // caller's pinned handle stays open for the whole upload.
-    let dup_fd = unsafe { libc::dup(dir_fd) };
-    if dup_fd < 0 {
+    // Reopen "." for a private directory cursor, keeping confinement and
+    // close-on-exec. fdopendir takes ownership of this descriptor.
+    let scan_fd = unsafe { libc::openat(dir_fd, c".".as_ptr(), UPLOAD_DIR_FLAGS | libc::O_RDONLY) };
+    if scan_fd < 0 {
+        eprintln!(
+            "could not open staged upload directory for pruning: {}",
+            std::io::Error::last_os_error()
+        );
         return;
     }
-    let dir = unsafe { libc::fdopendir(dup_fd) };
+    let dir = unsafe { libc::fdopendir(scan_fd) };
     if dir.is_null() {
-        unsafe { libc::close(dup_fd) };
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(scan_fd) };
+        eprintln!("could not start staged upload pruning: {e}");
         return;
     }
     loop {
@@ -959,42 +981,26 @@ fn prune_stale_chat_uploads(dir_handle: &UploadsDirHandle, _canonical_uploads: &
         if entry.is_null() {
             break;
         }
-        let name_ptr = unsafe { (*entry).d_name.as_ptr() as *const libc::c_char };
-        let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) };
-        let name_bytes = name.to_bytes();
-        if !name_bytes.starts_with(b"web-") {
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr().cast()) };
+        if !name.to_bytes().starts_with(b"web-") {
             continue;
         }
-        let Ok(c_name) = std::ffi::CString::new(name_bytes) else {
-            continue;
-        };
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::fstatat(
-                dir_fd,
-                c_name.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
+        let rc =
+            unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) };
         if rc != 0 || (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
             continue;
         }
-        if stat.st_mtime < cutoff_secs {
-            let _ = unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) };
+        if i128::from(stat.st_mtime) < cutoff_secs {
+            unlink_staged_upload(dir_handle, name);
         }
     }
     unsafe { libc::closedir(dir) };
 }
 
-/// Non-Unix prune fallback: there is no dirfd-relative API here,
-/// so re-canonicalize the pinned directory immediately before
-/// listing it and again immediately before each remove, refusing
-/// to touch anything when the pathname no longer resolves to the
-/// pinned canonical directory. Residual window: between the
-/// final verify and `remove_file` the pathname could still be
-/// swapped by a local process; this narrows but cannot close
-/// that race off Unix.
+/// Prune by pathname off Unix. Windows holds open the directory
+/// and its ancestors without delete sharing. On other platforms
+/// the canonicalization check reduces pathname races.
 #[cfg(not(unix))]
 fn prune_stale_chat_uploads(_dir_handle: &UploadsDirHandle, canonical_uploads: &Path) {
     let cutoff = std::time::SystemTime::now() - Duration::from_secs(CHAT_UPLOAD_RETENTION_SECS);
@@ -1039,43 +1045,37 @@ fn prune_stale_chat_uploads(_dir_handle: &UploadsDirHandle, canonical_uploads: &
     }
 }
 
-/// Open the canonical uploads directory once and keep the handle
-/// for the whole staging operation. Mechanism (G): on Unix the
-/// directory is opened with `O_NOFOLLOW|O_DIRECTORY`, so a final
-/// component that is a symlink is refused outright (parent
-/// components are already canonical), and staged creates go
-/// through `openat` on this pinned handle — swapping the
-/// `uploads` pathname for a symlink mid-upload cannot redirect
-/// writes into the target. The reported path is separately
-/// re-verified against the canonical directory before success
-/// ([`staged_upload_path_confined`]), so a swap still refuses the
-/// upload rather than reporting a path that resolves elsewhere.
-/// Non-Unix fallback: a plain `File::open` handle plus the
-/// re-canonicalize-and-verify dance in
-/// [`create_staged_upload_file`].
 #[cfg(unix)]
-fn open_uploads_dir_handle(uploads: &Path) -> std::io::Result<UploadsDirHandle> {
-    use std::os::unix::ffi::OsStrExt as _;
+const UPLOAD_DIR_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UPLOAD_DIR_LOOKUP: libc::c_int = libc::O_PATH;
+#[cfg(target_vendor = "apple")]
+const UPLOAD_DIR_LOOKUP: libc::c_int = libc::O_SEARCH;
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+))]
+const UPLOAD_DIR_LOOKUP: libc::c_int = libc::O_RDONLY;
+
+#[cfg(unix)]
+fn open_upload_dir_at(fd: libc::c_int, path: &std::ffi::CStr) -> std::io::Result<UploadsDirHandle> {
     use std::os::unix::io::FromRawFd as _;
-    let c_path = std::ffi::CString::new(uploads.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "upload directory path contains NUL",
-        )
-    })?;
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
+    let fd = unsafe { libc::openat(fd, path.as_ptr(), UPLOAD_DIR_FLAGS | UPLOAD_DIR_LOOKUP) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-#[cfg(not(unix))]
+#[cfg(unix)]
+fn open_uploads_dir_handle(uploads: &Path) -> std::io::Result<UploadsDirHandle> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(uploads.as_os_str().as_bytes())?;
+    open_upload_dir_at(libc::AT_FDCWD, &path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_uploads_dir_handle(uploads: &Path) -> std::io::Result<UploadsDirHandle> {
     if uploads.is_dir() {
         Ok(UploadsDirHandle)
@@ -1087,9 +1087,160 @@ fn open_uploads_dir_handle(uploads: &Path) -> std::io::Result<UploadsDirHandle> 
     }
 }
 
+/// Walk a canonical parent by descriptor. Every lookup and mkdir is
+/// relative to the directory just opened, so replacing an ancestor can
+/// never make a later operation follow a symlink.
+#[cfg(unix)]
+fn open_pinned_upload_parent(
+    root: &Path,
+    parent: &Path,
+    create_mode: Option<libc::mode_t>,
+    mut opened_component: impl FnMut(&Path),
+) -> ApiResult<UploadsDirHandle> {
+    use std::os::unix::{ffi::OsStrExt as _, io::AsRawFd as _};
+    let mut walked = PathBuf::from("/");
+    let mut current = open_uploads_dir_handle(&walked)
+        .map_err(|e| server_err(format!("Could not open filesystem root: {e}")))?;
+    for component in parent.components().skip(1) {
+        let std::path::Component::Normal(part) = component else {
+            return Err(forbidden("Invalid upload directory component"));
+        };
+        walked.push(part);
+        let part = std::ffi::CString::new(part.as_bytes())
+            .map_err(|_| bad("Upload directory contains NUL"))?;
+        let opened = open_upload_dir_at(current.as_raw_fd(), &part);
+        let opened = match (opened, create_mode) {
+            (Err(e), Some(mode))
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && walked.starts_with(root)
+                    && walked != root =>
+            {
+                let rc = unsafe { libc::mkdirat(current.as_raw_fd(), part.as_ptr(), mode) };
+                if rc != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(server_err(format!(
+                            "Could not create upload directory: {e}"
+                        )));
+                    }
+                }
+                open_upload_dir_at(current.as_raw_fd(), &part)
+            }
+            (opened, _) => opened,
+        };
+        current = opened.map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => {
+                forbidden("Upload directory contains a symlink or non-directory component")
+            }
+            Some(libc::ENOENT) => bad("Parent directory does not exist"),
+            _ => server_err(format!("Could not open upload directory: {e}")),
+        })?;
+        opened_component(&walked);
+    }
+    Ok(current)
+}
+
+#[cfg(windows)]
+fn open_pinned_upload_parent(
+    root: &Path,
+    parent: &Path,
+    create_mode: Option<u32>,
+    _opened_component: impl FnMut(&Path),
+) -> ApiResult<UploadsDirHandle> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    const FILE_TRAVERSE: u32 = 0x20;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let options = {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        options
+    };
+    let ancestors: Vec<&Path> = parent
+        .ancestors()
+        .take_while(|path| path.is_absolute())
+        .collect();
+    let mut directories = Vec::with_capacity(ancestors.len());
+    for path in ancestors.into_iter().rev() {
+        let opened = match options.open(path) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && create_mode.is_some()
+                    && path.starts_with(root)
+                    && path != root =>
+            {
+                if let Err(e) = std::fs::create_dir(path)
+                    && e.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(server_err(format!(
+                        "Could not create upload directory: {e}"
+                    )));
+                }
+                options.open(path)
+            }
+            opened => opened,
+        };
+        let directory =
+            opened.map_err(|e| server_err(format!("Could not open upload directory: {e}")))?;
+        let meta = directory
+            .metadata()
+            .map_err(|e| server_err(format!("Could not inspect upload directory: {e}")))?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(forbidden(
+                "Upload directory contains a reparse point or non-directory component",
+            ));
+        }
+        directories.push(directory);
+    }
+    Ok(UploadsDirHandle {
+        _directories: directories,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_pinned_upload_parent(
+    root: &Path,
+    parent: &Path,
+    create_mode: Option<u32>,
+    _opened_component: impl FnMut(&Path),
+) -> ApiResult<UploadsDirHandle> {
+    let rel_parent = parent
+        .strip_prefix(root)
+        .map_err(|_| forbidden("Upload target escapes profile root"))?;
+    let mut walked = root.to_path_buf();
+    for component in rel_parent.components() {
+        if std::fs::canonicalize(&walked).ok().as_deref() != Some(walked.as_path()) {
+            return Err(forbidden("Upload directory changed during upload"));
+        }
+        walked.push(component);
+        if create_mode.is_some()
+            && !walked.is_dir()
+            && let Err(e) = std::fs::create_dir(&walked)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(server_err(format!(
+                "Could not create upload directory: {e}"
+            )));
+        }
+    }
+    if std::fs::canonicalize(parent).ok().as_deref() != Some(parent) {
+        return Err(forbidden("Upload directory changed during upload"));
+    }
+    open_uploads_dir_handle(parent)
+        .map_err(|e| server_err(format!("Could not open upload directory: {e}")))
+}
+
 /// Create one staged upload file by bare name, relative to the
-/// pinned uploads dir handle (Unix `openat` with `O_EXCL`, mode
-/// 0600, no symlink following). The name is minted by the caller
+/// pinned uploads dir handle (Unix `openat` with `O_EXCL`, the
+/// caller's creation mode, and no symlink following). The name is minted by the caller
 /// (`web-<hex>-<safe-name>`, no separators). Non-Unix fallback
 /// re-canonicalizes the directory immediately before the create
 /// and verifies the staged file's canonical parent right after.
@@ -1098,6 +1249,7 @@ fn create_staged_upload_file(
     dir_handle: &UploadsDirHandle,
     _canonical_uploads: &Path,
     name: &str,
+    mode: u32,
 ) -> std::io::Result<std::fs::File> {
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
     let c_name = std::ffi::CString::new(name).map_err(|_| {
@@ -1111,7 +1263,7 @@ fn create_staged_upload_file(
             dir_handle.as_raw_fd(),
             c_name.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600 as libc::mode_t,
+            mode as libc::mode_t,
         )
     };
     if fd < 0 {
@@ -1125,6 +1277,7 @@ fn create_staged_upload_file(
     _dir_handle: &UploadsDirHandle,
     canonical_uploads: &Path,
     name: &str,
+    _mode: u32,
 ) -> std::io::Result<std::fs::File> {
     let canon_dir = std::fs::canonicalize(canonical_uploads)?;
     if canon_dir != canonical_uploads {
@@ -1160,23 +1313,33 @@ fn create_staged_upload_file(
 /// handle (Unix `unlinkat`), so cleanup cannot be redirected by a
 /// swapped `uploads` pathname either.
 #[cfg(unix)]
-fn remove_staged_upload_file(dir_handle: &UploadsDirHandle, _canonical_uploads: &Path, name: &str) {
+fn unlink_staged_upload(dir_handle: &UploadsDirHandle, name: &std::ffi::CStr) {
     use std::os::unix::io::AsRawFd as _;
-    let Ok(c_name) = std::ffi::CString::new(name) else {
-        return;
-    };
-    let rc = unsafe { libc::unlinkat(dir_handle.as_raw_fd(), c_name.as_ptr(), 0) };
-    let _ = rc;
+    if unsafe { libc::unlinkat(dir_handle.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("could not remove staged upload: {e}");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn remove_staged_upload_file(dir_handle: &UploadsDirHandle, _canonical_uploads: &Path, name: &str) {
+    match std::ffi::CString::new(name) {
+        Ok(name) => unlink_staged_upload(dir_handle, &name),
+        Err(e) => eprintln!("invalid staged upload name: {e}"),
+    }
 }
 
 #[cfg(not(unix))]
 fn remove_staged_upload_file(_dir_handle: &UploadsDirHandle, canonical_uploads: &Path, name: &str) {
-    // Re-canonicalize and verify immediately before removing: a
-    // swapped pathname must never redirect this unlink outside
-    // the pinned directory. Residual (documented): the verify-to
-    // -remove window above still exists off Unix.
-    if std::fs::canonicalize(canonical_uploads).ok().as_deref() == Some(canonical_uploads) {
-        let _ = std::fs::remove_file(canonical_uploads.join(name));
+    // Check again before cleanup. The pathname can still change on platforms
+    // where these operations are pathname-based.
+    if std::fs::canonicalize(canonical_uploads).ok().as_deref() == Some(canonical_uploads)
+        && let Err(e) = std::fs::remove_file(canonical_uploads.join(name))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("could not remove staged upload: {e}");
     }
 }
 
@@ -1203,8 +1366,28 @@ fn cleanup_staged_upload(
 /// that same directory.
 fn staged_upload_path_confined(canonical_uploads: &Path, candidate: &Path) -> bool {
     match candidate.canonicalize() {
-        Ok(canonical) => canonical.parent() == Some(canonical_uploads),
+        Ok(canonical) => canonical == candidate && canonical.parent() == Some(canonical_uploads),
         Err(_) => false,
+    }
+}
+
+fn pinned_parent_matches(dir_handle: &UploadsDirHandle, parent: &Path) -> bool {
+    if parent.canonicalize().ok().as_deref() != Some(parent) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        matches!(
+            (dir_handle.metadata(), std::fs::symlink_metadata(parent)),
+            (Ok(pinned), Ok(current))
+                if current.is_dir() && pinned.ino() == current.ino() && pinned.dev() == current.dev()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir_handle;
+        true
     }
 }
 
@@ -1217,6 +1400,7 @@ fn staged_upload_path_confined(canonical_uploads: &Path, candidate: &Path) -> bo
 #[cfg(unix)]
 fn publish_staged_upload_file(
     dir_handle: &UploadsDirHandle,
+    _canonical_parent: &Path,
     temp_name: &str,
     final_name: &str,
     overwrite: bool,
@@ -1231,28 +1415,69 @@ fn publish_staged_upload_file(
     })?;
     if overwrite {
         let rc = unsafe { libc::renameat(dir_fd, c_temp.as_ptr(), dir_fd, c_final.as_ptr()) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        return if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    match rename_upload_no_replace(dir_fd, &c_temp, &c_final) {
+        Ok(()) => return Ok(()),
+        // Older kernels or filesystems can lack the exclusive rename.
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) => {}
+        Err(e) => return Err(e),
+    }
+    // On filesystems without exclusive rename, linking is still atomic
+    // and fails with EEXIST rather than overwriting a racing publisher.
+    let rc = unsafe { libc::linkat(dir_fd, c_temp.as_ptr(), dir_fd, c_final.as_ptr(), 0) };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            // Some filesystems report EPERM for a hard-link attempt even
+            // when the caller owns the staged file.
+            Some(libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP) => {
+                std::io::Error::new(std::io::ErrorKind::Unsupported, error)
+            }
+            _ => error,
+        });
+    }
+    unlink_staged_upload(dir_handle, &c_temp);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_upload_no_replace(
+    fd: libc::c_int,
+    from: &std::ffi::CStr,
+    to: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            fd,
+            from.as_ptr(),
+            fd,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_vendor = "apple")]
+    let rc = unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
         Ok(())
     } else {
-        // `linkat` fails with EEXIST instead of replacing: that
-        // is the no-overwrite refusal, with the temp still
-        // owned by the caller for cleanup.
-        let rc = unsafe { libc::linkat(dir_fd, c_temp.as_ptr(), dir_fd, c_final.as_ptr(), 0) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let _ = unsafe { libc::unlinkat(dir_fd, c_temp.as_ptr(), 0) };
-        Ok(())
+        Err(std::io::Error::last_os_error())
     }
 }
 
-/// Non-Unix publish fallback: re-canonicalize the pinned parent
-/// immediately before the pathname rename/link and refuse when
-/// it no longer resolves to the pinned canonical directory.
-/// Residual (documented): between that verify and the rename the
-/// pathname could still swap off Unix.
+/// Publish by pathname off Unix. On Windows the caller holds the
+/// directory names in place via the open handles.
 #[cfg(not(unix))]
 fn publish_staged_upload_file(
     _dir_handle: &UploadsDirHandle,
@@ -1272,100 +1497,91 @@ fn publish_staged_upload_file(
     if overwrite {
         std::fs::rename(&from, &to)
     } else {
-        std::fs::hard_link(&from, &to)?;
-        let _ = std::fs::remove_file(&from);
-        Ok(())
+        publish_without_replace(&from, &to)
     }
 }
 
-/// Atomically write `bytes` at `target` — a path already
-/// resolved under the canonical root by `resolve_write_target`
-/// — through the same pinned-dir staging discipline as the chat
-/// multipart upload: the parent directory is created if needed,
-/// canonicalized and verified against the resolved parent,
-/// pinned open once, the bytes are staged to a fresh temp file
-/// relative to that handle, the pathname is re-verified before
-/// publish, and the publish itself is handle-relative (Unix) or
-/// verify-then-rename (non-Unix, residual documented on
-/// [`publish_staged_upload_file`]). A post-publish pathname
-/// verify refuses (and removes via the handle) a result whose
-/// reported path no longer resolves into the pinned parent.
-fn pinned_atomic_write(root: &Path, target: &Path, bytes: &[u8], overwrite: bool) -> ApiResult<()> {
+#[cfg(windows)]
+fn publish_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "MoveFileExW"]
+        fn move_file_ex_w(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+    // Same-directory move, without MOVEFILE_REPLACE_EXISTING or a copy fallback.
+    if unsafe { move_file_ex_w(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn publish_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    if let Err(e) = std::fs::remove_file(from) {
+        eprintln!("could not remove published upload staging file: {e}");
+    }
+    Ok(())
+}
+
+/// Stage and publish within the directory that was actually opened.
+fn pinned_atomic_write(
+    root: &Path,
+    target: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+    create_parents: bool,
+) -> ApiResult<()> {
+    pinned_atomic_write_inner(root, target, bytes, overwrite, create_parents, || {}, || {})
+}
+
+fn pinned_atomic_write_inner(
+    root: &Path,
+    target: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+    create_parents: bool,
+    before_publish: impl FnOnce(),
+    after_publish: impl FnOnce(),
+) -> ApiResult<()> {
     use std::io::Write as _;
-    let Some(file_name) = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(ToOwned::to_owned)
-    else {
+    let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else {
         return Err(bad("Path points to a directory"));
     };
-    let parent_path = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(root)
-        .to_path_buf();
-    let rel_parent = parent_path
-        .strip_prefix(root)
-        .map_err(|_| forbidden("Upload target escapes profile root"))?;
-    let mut walked = root.to_path_buf();
-    for comp in rel_parent.components() {
-        walked.push(comp);
-        match std::fs::symlink_metadata(&walked) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(forbidden(
-                        "Upload directory contains a symlink or non-directory component",
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(ce) = std::fs::create_dir(&walked)
-                    && ce.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return Err(server_err(format!(
-                        "Could not create upload directory: {ce}"
-                    )));
-                }
-                let meta = std::fs::symlink_metadata(&walked)
-                    .map_err(|me| server_err(format!("Could not stat upload directory: {me}")))?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(forbidden(
-                        "Upload directory contains a symlink or non-directory component",
-                    ));
-                }
-            }
-            Err(e) => {
-                return Err(server_err(format!(
-                    "Could not inspect upload directory: {e}"
-                )));
-            }
-        }
+    if file_name.contains('\0') {
+        return Err(bad("Upload filename contains NUL"));
     }
-    let canonical_parent = match parent_path.canonicalize() {
-        Ok(p) => p,
-        Err(e) => {
-            return Err(server_err(format!(
-                "Could not resolve upload directory: {e}"
-            )));
-        }
+    let Some(parent) = target.parent().filter(|parent| parent.starts_with(root)) else {
+        return Err(forbidden("Upload target escapes profile root"));
     };
-    if canonical_parent != parent_path {
+    let dir_handle =
+        open_pinned_upload_parent(root, parent, create_parents.then_some(0o777), |_| {})?;
+    if !pinned_parent_matches(&dir_handle, parent) {
         return Err(forbidden("Upload directory changed during upload"));
     }
-    let dir_handle = match open_uploads_dir_handle(&canonical_parent) {
-        Ok(h) => h,
-        Err(e) => {
-            return Err(server_err(format!("Could not open upload directory: {e}")));
-        }
+    let mode = if create_parents {
+        0o644
+    } else {
+        #[cfg(unix)]
+        let mode = existing_upload_mode(&dir_handle, file_name)
+            .map_err(|e| server_err(format!("Could not inspect write target: {e}")))?
+            .unwrap_or(0o644);
+        #[cfg(not(unix))]
+        let mode = 0o644;
+        mode
     };
     let mut staged: Option<(String, std::fs::File)> = None;
     for _attempt in 0..16 {
         let temp_name = format!(
-            ".{file_name}.tmp-{}-{}",
+            ".upload.tmp-{}-{}",
             std::process::id(),
             chat_upload_random_hex()
         );
-        match create_staged_upload_file(&dir_handle, &canonical_parent, &temp_name) {
+        match create_staged_upload_file(&dir_handle, parent, &temp_name, mode) {
             Ok(file) => {
                 staged = Some((temp_name, file));
                 break;
@@ -1377,52 +1593,75 @@ fn pinned_atomic_write(root: &Path, target: &Path, bytes: &[u8], overwrite: bool
     let Some((temp_name, mut file)) = staged else {
         return Err(server_err("Could not stage file: name collision"));
     };
-    // Managed uploads were created 0644 by the previous
-    // pathname-based atomic write; the pinned create is 0600,
-    // so widen the staged file to the historical mode before
-    // publishing (Unix only; the mode is not widened on disk
-    // beyond the profile home).
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o644 as libc::mode_t) };
-    }
     let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = write_result {
-        remove_staged_upload_file(&dir_handle, &canonical_parent, &temp_name);
+        remove_staged_upload_file(&dir_handle, parent, &temp_name);
         return Err(server_err(format!("Could not stage file: {e}")));
     }
-    // Re-verify the pathname still resolves to the pinned
-    // parent immediately before publishing.
-    if parent_path.canonicalize().ok().as_deref() != Some(canonical_parent.as_path()) {
-        remove_staged_upload_file(&dir_handle, &canonical_parent, &temp_name);
+    before_publish();
+    if !pinned_parent_matches(&dir_handle, parent) {
+        remove_staged_upload_file(&dir_handle, parent, &temp_name);
         return Err(forbidden("Upload directory changed during upload"));
     }
-    #[cfg(unix)]
-    let publish_result = publish_staged_upload_file(&dir_handle, &temp_name, &file_name, overwrite);
-    #[cfg(not(unix))]
-    let publish_result = publish_staged_upload_file(
-        &dir_handle,
-        &canonical_parent,
-        &temp_name,
-        &file_name,
-        overwrite,
-    );
+    let publish_result =
+        publish_staged_upload_file(&dir_handle, parent, &temp_name, file_name, overwrite);
     if let Err(e) = publish_result {
-        remove_staged_upload_file(&dir_handle, &canonical_parent, &temp_name);
-        if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists {
-            return Err(err(StatusCode::CONFLICT, "File already exists"));
-        }
-        return Err(server_err(format!("Could not stage file: {e}")));
-    }
-    if !staged_upload_path_confined(&canonical_parent, target) {
+        remove_staged_upload_file(&dir_handle, parent, &temp_name);
         if !overwrite {
-            remove_staged_upload_file(&dir_handle, &canonical_parent, &file_name);
+            match e.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    return Err(err(StatusCode::CONFLICT, "File already exists"));
+                }
+                std::io::ErrorKind::Unsupported => {
+                    return Err(err(
+                        StatusCode::NOT_IMPLEMENTED,
+                        "This filesystem does not support publishing without overwrite",
+                    ));
+                }
+                _ => {}
+            }
         }
+        return Err(server_err(format!("Could not publish uploaded file: {e}")));
+    }
+    after_publish();
+    if !pinned_parent_matches(&dir_handle, parent) || !staged_upload_path_confined(parent, target) {
+        // Publication already committed in the pinned directory. Unlinking
+        // now could destroy the replacement or another writer's newer file.
         return Err(forbidden("Upload directory changed during upload"));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn existing_upload_mode(dir: &UploadsDirHandle, name: &str) -> std::io::Result<Option<u32>> {
+    use std::os::unix::io::AsRawFd as _;
+    let name = std::ffi::CString::new(name)?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        let stat = unsafe { stat.assume_init() };
+        if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "write target is no longer a regular file",
+            ));
+        }
+        return Ok(Some(u32::from((stat.st_mode & 0o777) as u16)));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(e)
+    }
 }
 
 pub async fn chat_file_upload(
@@ -1461,57 +1700,23 @@ pub async fn chat_file_upload(
         Err(e) => return e,
     };
     let uploads_candidate = canonical_home.join("uploads");
-    let uploads = if std::fs::symlink_metadata(&uploads_candidate).is_ok() {
-        let canonical_uploads = match uploads_candidate.canonicalize() {
-            Ok(p) => p,
-            Err(e) => {
-                return server_err(format!("Could not resolve upload directory: {e}"));
-            }
-        };
-        if !canonical_uploads.starts_with(&canonical_home) {
-            return forbidden("Upload directory is outside the profile home");
-        }
-        if !canonical_uploads.is_dir() {
-            return server_err("Upload path is not a directory");
-        }
-        canonical_uploads
-    } else {
-        if let Err(e) = std::fs::create_dir_all(&uploads_candidate) {
-            return server_err(format!("Could not create upload directory: {e}"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(
-                &uploads_candidate,
-                std::fs::Permissions::from_mode(0o700),
-            );
-        }
-        // A create racing a planted symlink must still land (and
-        // be verified) under the canonical home: canonicalize the
-        // freshly created dir and apply the same confinement
-        // checks as the pre-existing branch.
-        let canonical_uploads = match uploads_candidate.canonicalize() {
-            Ok(p) => p,
-            Err(e) => {
-                return server_err(format!("Could not resolve upload directory: {e}"));
-            }
-        };
-        if !canonical_uploads.starts_with(&canonical_home) {
-            return forbidden("Upload directory is outside the profile home");
-        }
-        if !canonical_uploads.is_dir() {
-            return server_err("Upload path is not a directory");
-        }
-        canonical_uploads
+    let uploads = match std::fs::symlink_metadata(&uploads_candidate) {
+        Ok(_) => match uploads_candidate.canonicalize() {
+            Ok(path) if path.starts_with(&canonical_home) => path,
+            Ok(_) => return forbidden("Upload directory is outside the profile home"),
+            Err(e) => return server_err(format!("Could not resolve upload directory: {e}")),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => uploads_candidate,
+        Err(e) => return server_err(format!("Could not inspect upload directory: {e}")),
     };
-    // Pin the canonical uploads dir for the whole lifecycle
-    // first, then prune stale files through that handle — the
-    // prune must never run by pathname before the handle is open.
-    let uploads_handle = match open_uploads_dir_handle(&uploads) {
-        Ok(handle) => handle,
-        Err(e) => return server_err(format!("Could not open upload directory: {e}")),
-    };
+    let uploads_handle =
+        match open_pinned_upload_parent(&canonical_home, &uploads, Some(0o700), |_| {}) {
+            Ok(handle) => handle,
+            Err(e) => return e,
+        };
+    if !pinned_parent_matches(&uploads_handle, &uploads) {
+        return forbidden("Upload directory changed during upload");
+    }
     prune_stale_chat_uploads(&uploads_handle, &uploads);
 
     // Stream the single `file` field into a fresh staged file;
@@ -1572,7 +1777,7 @@ pub async fn chat_file_upload(
             // Create relative to the pinned dir handle (openat on
             // Unix), never by pathname: a swapped `uploads` path
             // cannot redirect the staged file (G).
-            match create_staged_upload_file(&uploads_handle, &uploads, &candidate_name) {
+            match create_staged_upload_file(&uploads_handle, &uploads, &candidate_name, 0o600) {
                 Ok(file) => {
                     target = Some(uploads.join(&candidate_name));
                     target_name = Some(candidate_name);
@@ -1660,7 +1865,9 @@ pub async fn chat_file_upload(
     // Final pathname verification (G): the create was pinned to
     // the dir handle, but the reported path is only honest while
     // the canonical uploads pathname still resolves to that dir.
-    if !staged_upload_path_confined(&uploads, &path) {
+    if !pinned_parent_matches(&uploads_handle, &uploads)
+        || !staged_upload_path_confined(&uploads, &path)
+    {
         cleanup_staged_upload(&uploads_handle, &uploads, target_name.as_deref(), &path);
         return forbidden("Upload directory changed during upload");
     }
@@ -1911,7 +2118,7 @@ pub async fn fs_write_text(
     if !parent_ok {
         return bad("Parent directory does not exist");
     }
-    match pinned_atomic_write(&root, &target, content.as_bytes(), true) {
+    match pinned_atomic_write(&root, &target, content.as_bytes(), true, false) {
         Ok(()) => Json(json!({
             "ok": true,
             "path": target.display().to_string(),
@@ -4482,8 +4689,8 @@ mod tests {
             "symlinked uploads pathname refused as a dir handle"
         );
         let name = "web-pinned-test.txt";
-        let mut file =
-            create_staged_upload_file(&handle, &canonical_uploads, name).expect("pinned create");
+        let mut file = create_staged_upload_file(&handle, &canonical_uploads, name, 0o600)
+            .expect("pinned create");
         file.write_all(b"pinned-bytes").expect("write staged");
         drop(file);
         assert!(
@@ -4577,13 +4784,14 @@ mod tests {
         let handle = open_uploads_dir_handle(&canonical_parent).expect("dir handle");
         let temp_name = ".final.txt.tmp-pinned-test";
         let mut staged =
-            create_staged_upload_file(&handle, &canonical_parent, temp_name).expect("stage");
+            create_staged_upload_file(&handle, &canonical_parent, temp_name, 0o600).expect("stage");
         staged.write_all(b"pinned-bytes").expect("write staged");
         drop(staged);
         let hidden = dir.path().join("parent-hidden");
         std::fs::rename(&parent, &hidden).expect("rename parent aside");
         std::os::unix::fs::symlink(outside.path(), &parent).expect("symlink swap");
-        publish_staged_upload_file(&handle, temp_name, "final.txt", true).expect("pinned publish");
+        publish_staged_upload_file(&handle, &canonical_parent, temp_name, "final.txt", true)
+            .expect("pinned publish");
         assert!(
             !outside.path().join("final.txt").exists(),
             "published file must not land in the symlink target"
@@ -4595,11 +4803,12 @@ mod tests {
         );
         // No-overwrite publish over the just-published file refuses.
         let temp2 = ".final.txt.tmp-pinned-test-2";
-        let mut staged2 =
-            create_staged_upload_file(&handle, &canonical_parent, temp2).expect("stage second");
+        let mut staged2 = create_staged_upload_file(&handle, &canonical_parent, temp2, 0o600)
+            .expect("stage second");
         staged2.write_all(b"second").expect("write second");
         drop(staged2);
-        let refused = publish_staged_upload_file(&handle, temp2, "final.txt", false);
+        let refused =
+            publish_staged_upload_file(&handle, &canonical_parent, temp2, "final.txt", false);
         assert_eq!(
             refused.unwrap_err().kind(),
             std::io::ErrorKind::AlreadyExists,
@@ -5036,6 +5245,262 @@ mod tests {
         assert_eq!(body["error"], "not_implemented");
     }
 
+    #[tokio::test]
+    async fn json_and_multipart_upload_publish_new_files_and_conflict_without_overwrite() {
+        use axum::extract::FromRequest as _;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let upload = |path: &str, payload: &str| {
+            json!({
+                "path": path,
+                "data_url": format!("data:text/plain;base64,{}", BASE64.encode(payload)),
+                "overwrite": false,
+            })
+        };
+        let json_upload = upload_file(
+            State(state.clone()),
+            uri("/api/files/upload"),
+            Json(upload("nested/json.txt", "json")),
+        )
+        .await;
+        assert_eq!(json_upload.status(), StatusCode::OK);
+        let json_retry = upload_file(
+            State(state.clone()),
+            uri("/api/files/upload"),
+            Json(upload("nested/json.txt", "new")),
+        )
+        .await;
+        assert_eq!(json_retry.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            std::fs::read(dir.path().join("nested/json.txt")).unwrap(),
+            b"json"
+        );
+
+        for (bytes, expected_status) in [
+            ("multipart", StatusCode::OK),
+            ("replacement", StatusCode::CONFLICT),
+        ] {
+            let data = format!(
+                "--upload-boundary\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\nnested/multipart.txt\r\n\
+                 --upload-boundary\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\nfalse\r\n\
+                 --upload-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"payload.txt\"\r\n\r\n{bytes}\r\n--upload-boundary--\r\n"
+            );
+            let request = axum::http::Request::builder()
+                .header(
+                    "content-type",
+                    "multipart/form-data; boundary=upload-boundary",
+                )
+                .body(axum::body::Body::from(data))
+                .unwrap();
+            let multipart = Multipart::from_request(request, &state)
+                .await
+                .expect("multipart");
+            assert_eq!(
+                upload_stream(State(state.clone()), multipart)
+                    .await
+                    .status(),
+                expected_status
+            );
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("nested/multipart.txt")).unwrap(),
+            b"multipart"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_upload_pins_parent_names_until_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ancestor = root.join("ancestor");
+        let parent = ancestor.join("parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let moved = root.join("moved");
+        let handle = open_pinned_upload_parent(&root, &parent, None, |_| {}).unwrap();
+
+        assert!(std::fs::rename(&ancestor, &moved).is_err());
+        assert!(parent.exists());
+        drop(handle);
+        std::fs::rename(&ancestor, &moved).unwrap();
+        assert!(moved.join("parent").is_dir());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn upload_can_walk_an_ancestor_with_search_only_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ancestor = root.join("search-only");
+        let parent = ancestor.join("child");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let target = parent.join("upload.txt");
+
+        let result = pinned_atomic_write(&root, &target, b"payload", true, true);
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_ok());
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn upload_parent_walk_pins_ancestor_before_creating_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ancestor = root.join("ancestor");
+        let moved = root.join("moved");
+        let parent = ancestor.join("new/nested");
+        std::fs::create_dir(&ancestor).unwrap();
+        let handle = open_pinned_upload_parent(&root, &parent, Some(0o700), |opened| {
+            if opened == ancestor {
+                std::fs::rename(&ancestor, &moved).unwrap();
+                std::os::unix::fs::symlink(outside.path(), &ancestor).unwrap();
+            }
+        })
+        .expect("walk original anchored directory");
+        assert!(!pinned_parent_matches(&handle, &parent));
+        assert!(!outside.path().join("new").exists());
+        assert!(moved.join("new/nested").is_dir());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn publish_conflict_after_staging_preserves_racing_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("race.txt");
+        let refusal = pinned_atomic_write_inner(
+            &root,
+            &target,
+            b"staged",
+            false,
+            true,
+            || std::fs::write(&target, b"racing writer").unwrap(),
+            || panic!("conflict must not publish"),
+        )
+        .expect_err("no-overwrite at publish time");
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&target).unwrap(), b"racing writer");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn upload_parent_replacement_after_staging_or_publish_is_refused_without_data_loss() {
+        for swap_after_publish in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let parent = root.join("parent");
+            let hidden = root.join("original_parent");
+            let target = parent.join("file.txt");
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::write(&target, b"original").unwrap();
+            let swap = || {
+                std::fs::rename(&parent, &hidden).unwrap();
+                std::fs::create_dir(&parent).unwrap();
+                std::fs::write(&target, b"unrelated").unwrap();
+            };
+            let refusal = pinned_atomic_write_inner(
+                &root,
+                &target,
+                b"replaced",
+                true,
+                true,
+                || {
+                    if !swap_after_publish {
+                        swap()
+                    }
+                },
+                || {
+                    if swap_after_publish {
+                        swap()
+                    }
+                },
+            )
+            .expect_err("replacement directory must not be reported");
+            assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+            assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
+            let expected = if swap_after_publish {
+                &b"replaced"[..]
+            } else {
+                &b"original"[..]
+            };
+            assert_eq!(std::fs::read(hidden.join("file.txt")).unwrap(), expected);
+            assert_eq!(std::fs::read_dir(&hidden).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn repeated_pruning_on_the_same_handle_can_find_new_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_handle = open_uploads_dir_handle(dir.path()).unwrap();
+        let stale =
+            std::time::SystemTime::now() - Duration::from_secs(CHAT_UPLOAD_RETENTION_SECS + 60);
+        for name in ["web-before.txt", "web-after.txt"] {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+            prune_stale_chat_uploads(&dir_handle, dir.path());
+            assert!(!path.exists());
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn fs_write_text_preserves_existing_private_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.txt");
+        std::fs::write(&path, b"before").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let response = fs_write_text(
+            State(test_state(dir.path())),
+            uri("/api/fs/write-text"),
+            Json(json!({"path": "private.txt", "content": "after"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(std::fs::read(&path).unwrap(), b"after");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test]
+    async fn file_browser_refuses_aux_recovery_artifacts_and_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        for name in [
+            "config.yaml.hermes-bak",
+            "config.yaml.hermes-staged",
+            "config.yaml.hermes-rollback",
+            "config.yaml.lock",
+            "aux-pair-generation.json",
+        ] {
+            std::fs::write(dir.path().join(name), b"fixture").unwrap();
+            let response = read_file(
+                State(state.clone()),
+                uri(&format!("/api/files/read?path={name}")),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}");
+            let response = upload_file(
+                State(state.clone()),
+                uri("/api/files/upload"),
+                Json(json!({"path": name, "data_url": "data:text/plain;base64,eA==", "overwrite": true})),
+            ).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}");
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"fixture");
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn pinned_atomic_write_refuses_no_overwrite_and_intermediate_symlink_before_mkdir() {
@@ -5043,8 +5508,8 @@ mod tests {
         let root = std::fs::canonicalize(dir.path()).expect("canon root");
         let outside = tempfile::tempdir().expect("outside");
         let target_existing = root.join("existing.txt");
-        pinned_atomic_write(&root, &target_existing, b"first", false).expect("first write");
-        let err = pinned_atomic_write(&root, &target_existing, b"second", false)
+        pinned_atomic_write(&root, &target_existing, b"first", false, true).expect("first write");
+        let err = pinned_atomic_write(&root, &target_existing, b"second", false, true)
             .expect_err("no-overwrite must refuse 409");
         assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
         assert_eq!(
@@ -5054,7 +5519,7 @@ mod tests {
 
         std::os::unix::fs::symlink(outside.path(), root.join("escape")).expect("symlink parent");
         let escaped_target = root.join("escape/nested/pwn.txt");
-        let err = pinned_atomic_write(&root, &escaped_target, b"evil", true)
+        let err = pinned_atomic_write(&root, &escaped_target, b"evil", true, true)
             .expect_err("intermediate symlink refused before mkdir");
         assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
         assert!(
